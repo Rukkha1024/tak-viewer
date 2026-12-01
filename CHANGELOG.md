@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.82.0 — 2026-12-01
+
+- View → Settings… → Hotkey… opens a four-column shortcut list. Search by text or press a key combination to find it. Sort to put assigned User keys first.
+- Double-click a Comment Type row or click its pencil to assign a key. Enter saves, Esc cancels, and Delete or Backspace clears the selected shortcut. The popup names the command that already uses a conflicting key.
+
 ## v0.80.4 — 2026-11-27
 
 - Ctrl+S and Save in the close question work again on the WSL drive (`Z:`). Save closes the old file before it puts the new one in its place.

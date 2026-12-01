@@ -35,6 +35,8 @@ mod overlay_dirty;
 mod takm_save;
 #[path = "app_comment_types.rs"]
 mod comment_types_ui;
+#[path = "app_hotkeys.rs"]
+mod hotkeys;
 #[path = "app_progress.rs"]
 mod progress_edit;
 #[path = "app_file_ops.rs"]
@@ -227,6 +229,9 @@ pub struct Settings {
     pub marker_order: Vec<String>,
     /// Names put first in each Labeling scope. An empty list overrides the legacy fallback.
     pub marker_orders: BTreeMap<String, Vec<String>>,
+    /// Comment type name → key combination. An empty value represents Clear.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    comment_hotkeys: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -262,6 +267,7 @@ impl Default for Settings {
             graph_layout: graph::tracks::Layout::default(),
             marker_order: Vec::new(),
             marker_orders: BTreeMap::new(),
+            comment_hotkeys: BTreeMap::new(),
         }
     }
 }
@@ -496,6 +502,7 @@ pub struct TakViewerApp {
     show_warnings: bool,
     /// "설정" window (menu "보기 → 설정…").
     show_settings: bool,
+    hotkey_window: hotkeys::Window,
     labeling_reorder: bool,
     comment_types: comment_types_ui::State,
     /// A view's floating graph asked for the GRAPH pane this frame (applied after drawing).
@@ -757,6 +764,7 @@ impl TakViewerApp {
             show_help: false,
             show_warnings: false,
             show_settings: auto.as_ref().is_some_and(|shot| shot.comment_types),
+            hotkey_window: Default::default(),
             labeling_reorder: false,
             comment_types: Default::default(),
             graph_to_panel: false,
@@ -2064,6 +2072,10 @@ impl TakViewerApp {
     /// markers and its range (no range = the current frame). Nothing happens when
     /// `comment_ready` says no.
     fn make_comment(&mut self, ctx: &egui::Context, slot: usize) {
+        self.make_typed_comment(ctx, slot, "", None);
+    }
+
+    fn make_typed_comment(&mut self, ctx: &egui::Context, slot: usize, name: &str, meaning: Option<String>) {
         if self.comment_ready(slot).is_err() {
             self.retry_comment_ids(ctx, slot);
             self.say_no_comments(ctx, slot);
@@ -2072,13 +2084,20 @@ impl TakViewerApp {
         let v = &self.views[slot];
         let (start, end) = v.range.unwrap_or((v.pb.frame, v.pb.frame));
         let markers = self.selected_names(slot);
-        self.add_comment(ctx, slot, markers, start, end);
+        self.add_typed_comment(ctx, slot, markers, (start, end), name.to_owned(), meaning);
     }
 
     /// A new comment in view `slot`: shown at once, appended by the writer thread, kept for
     /// Ctrl+Z (the redo part goes). The range is cleared, the selection stays; the cleared range
     /// is part of the same undo action (v0.15.1).
     fn add_comment(&mut self, ctx: &egui::Context, slot: usize, markers: Vec<String>, start: i64, end: i64) {
+        self.add_typed_comment(ctx, slot, markers, (start, end), String::new(), None);
+    }
+
+    fn add_typed_comment(
+        &mut self, ctx: &egui::Context, slot: usize, markers: Vec<String>, (start, end): (i64, i64),
+        comment_type: String, type_meaning: Option<String>,
+    ) {
         self.views[slot].sync_shared();
         let next = if let Some(location)=&self.views[slot].remote { Some(self.views[slot].comments.list.next_id().max(self.ssh.documents.get(location).map_or(1,|doc|doc.next_comment_id))) }
             else { self.views[slot].comments.id_pool.as_mut().and_then(Iterator::next) };
@@ -2086,7 +2105,7 @@ impl TakViewerApp {
             self.notice = Some("Comment 번호를 준비 중이에요. 잠시 뒤 다시 눌러 주세요.".into());
             return;
         };
-        let c = Comment { id, markers, start, end, comment_type: String::new(), type_meaning: None, text: String::new() };
+        let c = Comment { id, markers, start, end, comment_type, type_meaning, text: String::new() };
         // What changed before it (e.g. frames moved while `M` was held) comes first.
         self.observe(true);
         if !self.write_change(ctx, slot, EventKind::Add, &c) {
@@ -3142,6 +3161,7 @@ impl TakViewerApp {
                     ui.separator();
                     if ui.button("Settings…").clicked() {
                         ui.close_menu();
+                        self.hotkey_window.close();
                         self.show_settings = true;
                     }
                 });
@@ -3998,7 +4018,11 @@ impl TakViewerApp {
             Some(Pane::Comments) => key_focus::Target::Comments,
             _ => key_focus::Target::Blocked,
         };
-        key_focus::begin_frame(ctx, self.capture.is_some() || self.dirty_prompt.is_some()
+        let hotkey_open = self.hotkey_window.open;
+        if hotkey_open && self.dirty_prompt.is_none() {
+            self.hotkey_window.read_keys(ctx);
+        }
+        key_focus::begin_frame(ctx, hotkey_open || self.capture.is_some() || self.dirty_prompt.is_some()
             || self.hold.is_some() || self.comment_edit.is_some() || self.typing(ctx) || self.layout_strip.is_renaming()
             || self.scene_marker_menu.is_open(), initial_focus);
         let now = ctx.input(|i| i.time);
@@ -4022,7 +4046,7 @@ impl TakViewerApp {
             || !self.desktop_hover.paths.is_empty() || self.desktop_hover.position.is_some() {
             self.read_desktop_drop(ctx);
         }
-        let global_keys = !self.typing(ctx) && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()
+        let global_keys = !hotkey_open && !self.typing(ctx) && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()
             && self.capture.is_none() && !self.scene_marker_menu.is_open()
             && !crate::ui::explorer_menu::is_open(ctx)
             && !ctx.input(|input| input.key_down(Key::M)) && !ctx.memory(|m| m.any_popup_open());
@@ -4077,14 +4101,14 @@ impl TakViewerApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        if self.labeling_reorder && self.dirty_prompt.is_none() && self.hold.is_none()
+        if !hotkey_open && self.labeling_reorder && self.dirty_prompt.is_none() && self.hold.is_none()
             && self.comment_edit.is_none() && !self.scene_marker_menu.is_open()
             && exact_key(ctx, Key::Escape, false, false, false)
         {
             self.labeling_reorder = false;
             ctx.memory_mut(|memory| memory.close_popup());
             egui::DragAndDrop::clear_payload(ctx);
-        } else if self.ssh.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)
+        } else if !hotkey_open && self.ssh.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.ssh.cancel_all();
         }
@@ -4113,12 +4137,14 @@ impl TakViewerApp {
         // watching): its Esc and its key-up come before the rest.
         // The type strip closes on the next action elsewhere (it uses nothing up).
         self.type_strip_input(ctx);
-        if self.capture.is_none() {
-            self.comment_edit_keys(ctx);
-        }
-        self.handle_hold(ctx);
-        if self.capture.is_none() {
-            self.handle_keys(ctx, now);
+        if !hotkey_open {
+            if self.capture.is_none() {
+                self.comment_edit_keys(ctx);
+            }
+            self.handle_hold(ctx);
+            if self.capture.is_none() {
+                self.handle_keys(ctx, now);
+            }
         }
         if global_keys && exact_key(ctx, Key::S, true, true, false) {
             self.start_menu_capture();
@@ -4432,6 +4458,13 @@ impl TakViewerApp {
                 self.notice = None;
             }
         }
+        if hotkey_open {
+            let locked = self.dirty_prompt.is_some();
+            let can_edit = eframe::App::persist_egui_memory(self);
+            self.show_settings |= self.hotkey_window.show(
+                ctx, area, &self.comment_types.types, &mut self.settings.comment_hotkeys, can_edit, locked,
+            );
+        }
         if self.show_settings {
             let names_before = self.settings.channel_names.clone();
             let can_reset_order = !self.settings.marker_orders.is_empty() || !self.settings.marker_order.is_empty();
@@ -4443,6 +4476,7 @@ impl TakViewerApp {
             };
             let mut marker_order_action = None;
             let mut open = true;
+            let mut hotkey_opened = false;
             let mut channel_catalog = BTreeMap::<String, (String, usize)>::new();
             let all_views = self.views.iter().chain(
                 self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|layout| layout.views.iter()),
@@ -4466,6 +4500,11 @@ impl TakViewerApp {
                 .default_pos(egui::pos2((area.center().x - 250.0).max(area.left()), area.top() + 42.0))
                 .vscroll(true).show(ctx, |ui| {
                 if self.dirty_prompt.is_some() { ui.disable(); }
+                ui.horizontal_wrapped(|ui| {
+                    hotkey_opened = ui.button("Hotkey…").clicked();
+                    ui.label(RichText::new("Open keyboard shortcuts for Comment types and viewer.").size(11.0).color(theme::TEXT_DIM));
+                });
+                ui.separator();
                 ui.label(RichText::new("Floating Graphs").color(theme::TEXT_DIM));
                 ui.horizontal(|ui| {
                     ui.label("Graph Background");
@@ -4495,6 +4534,11 @@ impl TakViewerApp {
                 Some(crate::ui::marker_order::Action::UseFileOrder) => self.clear_marker_orders(),
                 None => {}
             }
+            if hotkey_opened {
+                self.hotkey_window.open();
+                self.hold = None;
+                open = false;
+            }
             if !open { self.close_comment_type_settings(); }
             self.show_settings = open;
         }
@@ -4512,6 +4556,7 @@ impl TakViewerApp {
         }
         // Current click geometry and higher-priority widgets settle before destructive keys.
         key_focus::finish_frame(ctx);
+        self.comment_type_hotkey(ctx);
         self.graph_fit_keys(ctx);
         self.comment_list_keys(ctx);
         self.editor_list_keys(ctx);
@@ -4716,6 +4761,9 @@ impl eframe::App for TakViewerApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
+        if self.hotkey_window.open {
+            return;
+        }
         // egui processes Tab focus traversal before update(), even with Ctrl held.
         // Normalize to our existing PageUp/Down path before that happens. The frame's
         // popup, capture, held-M and dirty-dialog guards still decide whether to switch.
@@ -10019,6 +10067,152 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn hotkey_editor_captures_a_key_rejects_conflicts_and_adds_one_typed_comment() {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("hotkey-type");
+        let mut app = comment_app(&ctx, &dir, false);
+        app.show_settings = true;
+        frame_with(&ctx, &mut app, vec![]);
+        let out = frame_with(&ctx, &mut app, vec![]);
+        let menu = text_rects(&out, "Hotkey…")[0].center();
+        assert_eq!(text_rects(&out, "Open keyboard shortcuts for Comment types and viewer.").len(), 1);
+        click_at(&ctx, &mut app, menu);
+        assert!(app.hotkey_window.open);
+        assert!(!app.show_settings);
+        frame_with(&ctx, &mut app, vec![]);
+        let out = frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(text_rects(&out, "Keybinding").len(), 1);
+        let command = text_rects(&out, "Add Comment: File bad")[0].center();
+        let prompt = "Press desired key combination and then press ENTER.";
+        let out = click_at(&ctx, &mut app, command);
+        assert!(text_rects(&out, prompt).is_empty(), "first row click only selects");
+        let out = click_at(&ctx, &mut app, command);
+        assert_eq!(text_rects(&out, prompt).len(), 1);
+        let centered = || {
+            let (hotkey, capture) = ctx.memory(|memory| (
+                memory.area_rect(egui::Id::new("Hotkey")).unwrap(),
+                memory.area_rect(egui::Id::new("hotkey_capture")).unwrap(),
+            ));
+            assert!((hotkey.center() - capture.center()).length() < 1.0, "{hotkey:?} / {capture:?}");
+            assert!((capture.width() - 420.0).abs() < 1.0);
+        };
+        centered();
+        let key = Modifiers::ALT;
+        let out = frame_with(&ctx, &mut app, vec![
+            key_event(Key::Space, true, Modifiers::NONE),
+            key_event(Key::Space, false, Modifiers::NONE),
+        ]);
+        assert_eq!(text_rects(&out, "같은 키를 ‘Play or Stop’에서 쓰고 있어요.").len(), 1);
+        centered();
+        assert!(!app.views[0].pb.playing);
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+        assert!(app.settings.comment_hotkeys.is_empty());
+        run_frame(&ctx, &mut app, &[(key, Key::K), (Modifiers::NONE, Key::Enter)]);
+        assert_eq!(app.settings.comment_hotkeys["File bad"], "Alt+K");
+        let out = frame_with(&ctx, &mut app, vec![]);
+        assert!(text_rects(&out, prompt).is_empty());
+        let hotkey = ctx.memory(|memory| memory.area_rect(egui::Id::new("Hotkey")).unwrap());
+        let pencil = egui::pos2(hotkey.left() + 24.0, command.y);
+        let out = click_at(&ctx, &mut app, pencil);
+        assert_eq!(text_rects(&out, prompt).len(), 1);
+        run_frame(&ctx, &mut app, &[(key, Key::J), (Modifiers::NONE, Key::Escape)]);
+        assert_eq!(app.settings.comment_hotkeys["File bad"], "Alt+K");
+        let out = frame_with(&ctx, &mut app, vec![]);
+        assert!(text_rects(&out, prompt).is_empty());
+        run_frame(&ctx, &mut app, &[(key, Key::K)]);
+        assert!(ids(&app).is_empty(), "viewer shortcut is blocked in Hotkey");
+
+        click_at(&ctx, &mut app, text_rects(&out, "< Settings")[0].center());
+        assert!(!app.hotkey_window.open && app.show_settings);
+        app.show_settings = false;
+        let scene_center = app.views[0].scene_rect.center();
+        click_at(&ctx, &mut app, scene_center);
+        app.views[0].select(0, false);
+        app.views[0].range = Some((2, 5));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::K)]);
+        assert!(ids(&app).is_empty(), "modifiers must match exactly");
+        frame_with(&ctx, &mut app, vec![key_event(Key::K, true, key)]);
+        frame_with(&ctx, &mut app, vec![key_event(Key::K, true, key)]);
+        frame_with(&ctx, &mut app, vec![key_event(Key::K, false, key)]);
+        assert_eq!(ids(&app), vec![1], "key repeat never adds another Comment");
+        let comment = app.views[0].comments.list.get(1).unwrap();
+        assert_eq!((&*comment.comment_type, comment.type_meaning.as_deref()),
+            ("File bad", Some("the whole file has a problem")));
+        assert_eq!((comment.start, comment.end, comment.markers.as_slice()), (2, 5, &["M".to_owned()][..]));
+
+        app.start_comment_edit(1, Field::Text);
+        run_frame(&ctx, &mut app, &[(key, Key::K)]);
+        assert_eq!(ids(&app), vec![1], "Comment text edit keeps the key");
+        app.cancel_comment_edit();
+        file_matches_memory(&ctx, &mut app, &dir);
+        let events = file_events(&dir);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Add);
+        assert_eq!(events[0].comment_type, "File bad");
+        undo_key(&ctx, &mut app);
+        assert!(ids(&app).is_empty());
+        assert_eq!(app.views[0].range, Some((2, 5)));
+        redo_key(&ctx, &mut app);
+        assert_eq!(ids(&app), vec![1]);
+        until_saved(&ctx, &mut app);
+    }
+
+    #[test]
+    fn hotkey_search_records_exact_keys_sorts_and_clears_only_selected_comment_keys() {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("hotkey-table");
+        let mut app = comment_app(&ctx, &dir, false);
+        app.settings.comment_hotkeys.insert("Range OK".into(), "Alt+K".into());
+        app.settings.comment_hotkeys.insert("Range bad".into(), "Alt+Shift+K".into());
+        app.hotkey_window.open();
+        frame_with(&ctx, &mut app, vec![]);
+        let out = frame_with(&ctx, &mut app, vec![]);
+        let hint = text_rects(&out, "Type to search in keybindings")[0];
+        let edge = ctx.memory(|memory| memory.area_rect(egui::Id::new("Hotkey")).unwrap().right());
+        let sort = egui::pos2(edge - 24.0, hint.center().y);
+        let record = sort - egui::vec2(24.0, 0.0);
+        let y = |out, label| text_rects(out, label)[0].center().y;
+        assert!(y(&out, "Add Comment: File bad") < y(&out, "Add Comment: Range OK"));
+        let out = click_at(&ctx, &mut app, sort);
+        assert!(y(&out, "Add Comment: Range OK") < y(&out, "Add Comment: File bad"));
+        let out = click_at(&ctx, &mut app, sort);
+        assert!(y(&out, "Add Comment: File bad") < y(&out, "Add Comment: Range OK"));
+
+        click_at(&ctx, &mut app, hint.center());
+        frame_with(&ctx, &mut app, vec![egui::Event::Text("Range bad".into())]);
+        let out = click_at(&ctx, &mut app, record);
+        assert_eq!(text_rects(&out, "Press a key to search").len(), 1);
+        let out = frame_with(&ctx, &mut app, vec![
+            key_event(Key::K, true, Modifiers::ALT),
+            key_event(Key::K, false, Modifiers::ALT),
+            egui::Event::Text("k".into()),
+        ]);
+        assert_eq!(text_rects(&out, "Add Comment: Range OK").len(), 1);
+        assert!(text_rects(&out, "Add Comment: Range bad").is_empty());
+        assert!(ids(&app).is_empty());
+        let out = click_at(&ctx, &mut app, record - egui::vec2(24.0, 0.0));
+        assert_eq!(text_rects(&out, "Add Comment: Range bad").len(), 1);
+        let out = click_at(&ctx, &mut app, record);
+        assert_eq!(text_rects(&out, "Add Comment: Range bad").len(), 1);
+        assert!(text_rects(&out, "Add Comment: Range OK").is_empty());
+        let out = click_at(&ctx, &mut app, record - egui::vec2(24.0, 0.0));
+        assert_eq!(text_rects(&out, "Add Comment: Range OK").len(), 1);
+
+        for (name, key) in [("Range OK", Key::Delete), ("Range bad", Key::Backspace)] {
+            let out = frame_with(&ctx, &mut app, vec![]);
+            let row = text_rects(&out, &format!("Add Comment: {name}"))[0].center();
+            click_at(&ctx, &mut app, row);
+            click_at(&ctx, &mut app, hint.center());
+            run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
+            assert!(!app.settings.comment_hotkeys[name].is_empty(), "search owns its editing keys");
+            click_at(&ctx, &mut app, row);
+            run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
+            assert_eq!(app.settings.comment_hotkeys[name], "");
+        }
+        assert!(ids(&app).is_empty());
     }
 
     #[test]
