@@ -415,6 +415,8 @@ fn run_window(
             .with_drag_and_drop(true),
         persistence_path: if command_run { None } else { data.map(|dir| dir.join("app.ron")) },
         persist_window: !command_run && !only,
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(app::install_keypad_message_hook)),
         ..Default::default()
     };
     eframe::run_native(

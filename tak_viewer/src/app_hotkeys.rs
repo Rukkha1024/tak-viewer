@@ -36,6 +36,168 @@ impl Stroke {
     }
 }
 
+const DIGITS: [Key; 10] = [
+    Key::Num0,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
+
+#[cfg(any(windows, test))]
+thread_local! {
+    // One note per native digit press, including unmodified presses and repeats. egui
+    // gives the number row and keypad the same physical digit and drops Num Lock itself.
+    static NATIVE_DIGITS: std::cell::RefCell<std::collections::VecDeque<(Key, bool)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn note_native_digit(digit: Key, shift_stripped: bool) {
+    NATIVE_DIGITS.with_borrow_mut(|presses| presses.push_back((digit, shift_stripped)));
+}
+
+#[cfg(windows)]
+pub(crate) fn install_keypad_message_hook(
+    builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>,
+) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CLEAR, VK_NUMLOCK, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+
+    const KEYPAD_ZERO_SCAN: u16 = 0x52;
+    let mut remapped_zero = false;
+    builder.with_msg_hook(move |message| {
+        // winit passes a valid MSG for the duration of this callback.
+        let message = unsafe { &*message.cast::<MSG>() };
+        let scan = (message.lParam >> 16) as u16 & 0x01ff;
+        let vkey = message.wParam as u16;
+        let mut remap = false;
+        if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            if let Some((digit, navigation)) = windows_digit(scan, vkey) {
+                // GetKeyState follows this thread's message queue, so the toggle belongs
+                // to this press even if Num Lock changes before egui paints its next frame.
+                let num_lock_on = unsafe { GetKeyState(VK_NUMLOCK.into()) & 1 != 0 };
+                let shift_stripped = navigation && num_lock_on;
+                if scan == KEYPAD_ZERO_SCAN {
+                    remapped_zero = shift_stripped || unsafe { GetKeyState(VK_SHIFT.into()) < 0 };
+                    remap = remapped_zero;
+                    if !remap && !num_lock_on {
+                        // This Insert may be replaced by a clipboard action with no key event.
+                        return false;
+                    }
+                }
+                note_native_digit(digit, shift_stripped);
+            }
+        } else if matches!(message.message, WM_KEYUP | WM_SYSKEYUP) && scan == KEYPAD_ZERO_SCAN {
+            remap = std::mem::take(&mut remapped_zero);
+        }
+        if remap {
+            // egui-winit consumes Ctrl+Insert / Shift+Insert before RawInput.
+            // egui has no Clear key, so VK_CLEAR makes it fall back to the original
+            // keypad scan code on both press and release, regardless of Num Lock.
+            let digit = MSG {
+                wParam: VK_CLEAR.into(),
+                ..*message
+            };
+            unsafe { DispatchMessageW(&digit) };
+        }
+        remap
+    });
+}
+
+#[cfg(windows)]
+fn windows_digit(scan: u16, vkey: u16) -> Option<(Key, bool)> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_CLEAR, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_NUMPAD0, VK_PRIOR,
+        VK_RIGHT, VK_UP,
+    };
+
+    // Bit 8 is the extended-key flag. Dedicated navigation keys have it set.
+    let row = [0x0b, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a];
+    let pad = [0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49];
+    let navigation = [
+        VK_INSERT, VK_END, VK_DOWN, VK_NEXT, VK_LEFT, VK_CLEAR, VK_RIGHT, VK_HOME, VK_UP, VK_PRIOR,
+    ];
+    if let Some(index) = row.iter().position(|&code| code == scan) {
+        return (vkey == u16::from(b'0') + index as u16).then_some((DIGITS[index], false));
+    }
+    let index = pad.iter().position(|&code| code == scan)?;
+    if vkey == navigation[index] {
+        Some((DIGITS[index], true))
+    } else {
+        (vkey == VK_NUMPAD0 + index as u16).then_some((DIGITS[index], false))
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn restore_keypad_shift(
+    raw: &mut egui::RawInput,
+    recording: bool,
+    commands: Option<(&TypeList, &Bindings)>,
+) {
+    NATIVE_DIGITS.with_borrow_mut(|presses| {
+        if !raw.focused {
+            presses.clear();
+            return;
+        }
+        if presses.is_empty() {
+            return;
+        }
+        for event in &mut raw.events {
+            let egui::Event::Key {
+                key,
+                physical_key: Some(digit),
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if (*key, *digit) == (Key::Insert, Key::Num0) {
+                continue;
+            }
+            let Some(index) = presses.iter().position(|(physical, _)| physical == digit) else {
+                continue;
+            };
+            let Some((_, true)) = presses.remove(index) else {
+                continue;
+            };
+            if modifiers.shift {
+                continue;
+            }
+            let reported = Stroke::new(*key, *modifiers);
+            let restored = Stroke::new(
+                *digit,
+                Modifiers {
+                    shift: true,
+                    ..*modifiers
+                },
+            );
+            if recording
+                || commands.is_some_and(|(types, bindings)| {
+                    comment_command(restored, types, bindings).is_some()
+                        || comment_command(reported, types, bindings).is_some()
+                })
+            {
+                // Keep the logical key for egui's press/release tracking. Restore Shift
+                // before core shortcuts can mistake this for unmodified navigation.
+                modifiers.shift = true;
+            }
+        }
+    });
+}
+
 impl fmt::Display for Stroke {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for modifier in self.modifiers() {
@@ -250,15 +412,7 @@ impl TakViewerApp {
         let commands = ctx.input_mut(|input| {
             let mut commands = Vec::new();
             input.events.retain(|event| {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = event
-                {
-                    let stroke = Stroke::new(*key, *modifiers);
+                if let Some(stroke) = pressed_key_stroke(event) {
                     if let Some(row) = comment_command(
                         stroke,
                         &self.comment_types.types,
@@ -327,6 +481,11 @@ impl Window {
         self.draft = None;
         self.selected = None;
         self.last_row_click = None;
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn records_keys(&self) -> bool {
+        self.open && (self.draft.is_some() || self.record_keys)
     }
 
     pub(super) fn read_keys(&mut self, ctx: &egui::Context) {
@@ -942,22 +1101,30 @@ fn show_capture(
         });
 }
 
+fn pressed_key_stroke(event: &egui::Event) -> Option<Stroke> {
+    let egui::Event::Key {
+        key,
+        physical_key,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    } = event
+    else {
+        return None;
+    };
+    let key = physical_key
+        .filter(|key| modifiers.shift && DIGITS.contains(key))
+        .unwrap_or(*key);
+    Some(Stroke::new(key, *modifiers))
+}
+
 fn pressed_stroke(event: &egui::Event) -> Option<Stroke> {
     let key = match event {
-        egui::Event::Key {
-            key,
-            pressed: true,
-            repeat: false,
-            modifiers,
-            ..
-        } => {
-            return Some(Stroke::new(*key, *modifiers));
-        }
         // egui-winit can deliver clipboard actions in place of key presses.
         egui::Event::Copy => Key::C,
         egui::Event::Cut => Key::X,
         egui::Event::Paste(_) => Key::V,
-        _ => return None,
+        _ => return pressed_key_stroke(event),
     };
     Some(Stroke { key, mods: COMMAND })
 }
@@ -1155,6 +1322,179 @@ fn icon_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CTRL_ALT: Modifiers = Modifiers {
+        ctrl: true,
+        alt: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+
+    fn digit_event(logical: Key, physical_key: Option<Key>, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key: logical,
+            physical_key,
+            modifiers,
+            pressed: true,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn hotkey_keypad_restores_shift_only_with_native_evidence() {
+        let navigation = [
+            Key::Num0,
+            Key::End,
+            Key::ArrowDown,
+            Key::PageDown,
+            Key::ArrowLeft,
+            Key::Num5,
+            Key::ArrowRight,
+            Key::Home,
+            Key::ArrowUp,
+            Key::PageUp,
+        ];
+        let shifted = Modifiers {
+            shift: true,
+            ..CTRL_ALT
+        };
+        for (digit, logical) in DIGITS.into_iter().zip(navigation) {
+            let stripped = digit_event(logical, Some(digit), CTRL_ALT);
+            let mut raw = egui::RawInput {
+                focused: true,
+                modifiers: CTRL_ALT,
+                events: vec![
+                    stripped.clone(),
+                    stripped,
+                    digit_event(logical, Some(digit), shifted),
+                    digit_event(digit, Some(digit), shifted),
+                ],
+                ..Default::default()
+            };
+            for stripped in [false, true, true, false] {
+                note_native_digit(digit, stripped);
+            }
+            restore_keypad_shift(&mut raw, true, None);
+            assert_eq!(
+                raw.modifiers, CTRL_ALT,
+                "frame modifiers still reflect the backend"
+            );
+            let expected = [
+                Stroke::new(logical, CTRL_ALT),
+                Stroke::new(digit, shifted),
+                Stroke::new(digit, shifted),
+                Stroke::new(digit, shifted),
+            ];
+            for (event, stroke) in raw.events.iter().zip(expected) {
+                assert_eq!(pressed_key_stroke(event), Some(stroke));
+                assert_eq!(pressed_stroke(event), Some(stroke));
+            }
+        }
+        for physical in [Some(Key::End), None] {
+            assert_eq!(
+                pressed_key_stroke(&digit_event(Key::End, physical, CTRL_ALT)),
+                Some(Stroke::new(Key::End, CTRL_ALT))
+            );
+        }
+        for mods in [Modifiers::NONE, CTRL_ALT] {
+            let mut raw = egui::RawInput {
+                events: vec![digit_event(Key::End, Some(Key::Num1), mods)],
+                ..Default::default()
+            };
+            note_native_digit(Key::Num1, false);
+            restore_keypad_shift(&mut raw, true, None);
+            assert_eq!(
+                pressed_key_stroke(&raw.events[0]),
+                Some(Stroke::new(Key::End, mods))
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_shifted_symbols_keep_their_key_unless_they_come_from_a_digit() {
+        let shifted = Modifiers {
+            shift: true,
+            ..CTRL_ALT
+        };
+        assert_eq!(
+            Key::from_name("!"),
+            None,
+            "egui 0.29 uses the physical fallback"
+        );
+        for (logical, physical) in [
+            (Key::Questionmark, Key::Slash),
+            (Key::Colon, Key::Semicolon),
+            (Key::Pipe, Key::Backslash),
+            (Key::Plus, Key::Equals),
+        ] {
+            assert_eq!(
+                pressed_key_stroke(&digit_event(logical, Some(physical), shifted)),
+                Some(Stroke::new(logical, shifted))
+            );
+        }
+        assert_eq!(
+            pressed_key_stroke(&digit_event(Key::Plus, Some(Key::Num1), shifted)),
+            Some(Stroke::new(Key::Num1, shifted))
+        );
+    }
+
+    #[test]
+    fn hotkey_shifted_keypad_zero_survives_clipboard_translation() {
+        let mut raw = egui::RawInput {
+            // The Windows message hook makes egui fall back to the digit's scan code,
+            // while ordinary Ctrl+Insert still produces Copy.
+            events: vec![
+                digit_event(Key::Num0, Some(Key::Num0), CTRL_ALT),
+                egui::Event::Copy,
+            ],
+            ..Default::default()
+        };
+        note_native_digit(Key::Num0, true);
+        restore_keypad_shift(&mut raw, true, None);
+        assert_eq!(
+            pressed_stroke(&raw.events[0]),
+            "Ctrl+Alt+Shift+0".parse().ok()
+        );
+        assert_eq!(
+            pressed_stroke(&raw.events[1]),
+            Some(Stroke {
+                key: Key::C,
+                mods: COMMAND
+            })
+        );
+        assert_eq!(pressed_key_stroke(&raw.events[1]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hotkey_windows_digit_messages_distinguish_keypad_and_dedicated_navigation() {
+        let navigation = [
+            (0x52, 0x2d),
+            (0x4f, 0x23),
+            (0x50, 0x28),
+            (0x51, 0x22),
+            (0x4b, 0x25),
+            (0x4c, 0x0c),
+            (0x4d, 0x27),
+            (0x47, 0x24),
+            (0x48, 0x26),
+            (0x49, 0x21),
+        ];
+        for (i, (scan, vk)) in navigation.into_iter().enumerate() {
+            assert_eq!(windows_digit(scan, vk), Some((DIGITS[i], true)));
+            assert_eq!(windows_digit(scan | 0x100, vk), None);
+            assert_eq!(
+                windows_digit(scan, 0x60 + i as u16),
+                Some((DIGITS[i], false))
+            );
+            assert_eq!(windows_digit(scan, 0x10), None, "fake Shift message");
+            let row = if i == 0 { 0x0b } else { i as u16 + 1 };
+            assert_eq!(
+                windows_digit(row, 0x30 + i as u16),
+                Some((DIGITS[i], false))
+            );
+        }
+    }
 
     #[test]
     fn hotkey_parse_format_round_trip_and_exact_modifiers() {

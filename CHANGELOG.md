@@ -1,5 +1,9 @@
 # 변경 사항
 
+## v0.82.1 — 2026-12-01
+
+- Fix Windows Shift + digit shortcuts. Number-row and number-pad digits use the same shortcut in Hotkey capture, Record Keys and Comment commands. Dedicated End keeps its own shortcut.
+
 ## v0.82.0 — 2026-12-01
 
 - View → Settings… → Hotkey… opens a four-column shortcut list. Search by text or press a key combination to find it. Sort to put assigned User keys first.

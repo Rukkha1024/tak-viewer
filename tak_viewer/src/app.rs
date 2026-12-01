@@ -37,6 +37,8 @@ mod takm_save;
 mod comment_types_ui;
 #[path = "app_hotkeys.rs"]
 mod hotkeys;
+#[cfg(windows)]
+pub(crate) use hotkeys::install_keypad_message_hook;
 #[path = "app_progress.rs"]
 mod progress_edit;
 #[path = "app_file_ops.rs"]
@@ -4761,6 +4763,14 @@ impl eframe::App for TakViewerApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
+        #[cfg(any(windows, test))]
+        hotkeys::restore_keypad_shift(
+            raw,
+            self.dirty_prompt.is_none() && self.hotkey_window.records_keys(),
+            (!self.settings.comment_hotkeys.is_empty() && self.comment_types.ready()
+                && !self.hotkey_window.open && !self.typing(ctx))
+                .then_some((&self.comment_types.types, &self.settings.comment_hotkeys)),
+        );
         if self.hotkey_window.open {
             return;
         }
@@ -10157,6 +10167,80 @@ mod tests {
         assert_eq!(app.views[0].range, Some((2, 5)));
         redo_key(&ctx, &mut app);
         assert_eq!(ids(&app), vec![1]);
+        until_saved(&ctx, &mut app);
+    }
+
+    #[test]
+    fn hotkey_shift_digit_records_searches_and_runs_the_same_comment_command() {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("hotkey-shift-digit");
+        let mut app = comment_app(&ctx, &dir, false);
+        let ctrl_alt = Modifiers { alt: true, ..ctrl() };
+        let shifted = Modifiers { shift: true, ..ctrl_alt };
+        let tap = |logical, physical, modifiers| [true, false].map(|pressed| egui::Event::Key {
+            key: logical, physical_key: Some(physical), pressed, repeat: false, modifiers,
+        }).to_vec();
+        app.hotkey_window.open();
+        frame_with(&ctx, &mut app, vec![]);
+        let out = frame_with(&ctx, &mut app, vec![]);
+        let shifted_row = text_rects(&out, "Add Comment: File bad")[0].center();
+        let end_row = text_rects(&out, "Add Comment: Range bad")[0].center();
+        let hint = text_rects(&out, "Type to search in keybindings")[0];
+        let edge = ctx.memory(|m| m.area_rect(egui::Id::new("Hotkey")).unwrap().right());
+        let record = egui::pos2(edge - 48.0, hint.center().y);
+
+        click_at(&ctx, &mut app, shifted_row);
+        click_at(&ctx, &mut app, shifted_row);
+        hotkeys::note_native_digit(Key::Num1, true);
+        frame_with(&ctx, &mut app, tap(Key::End, Key::Num1, ctrl_alt));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+        assert_eq!(app.settings.comment_hotkeys["File bad"], "Ctrl+Alt+Shift+1");
+
+        click_at(&ctx, &mut app, end_row);
+        click_at(&ctx, &mut app, end_row);
+        frame_with(&ctx, &mut app, tap(Key::End, Key::End, ctrl_alt));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+        assert_eq!(app.settings.comment_hotkeys["Range bad"], "Ctrl+Alt+End");
+
+        click_at(&ctx, &mut app, record);
+        for (logical, physical, modifiers, native, expected, other) in [
+            (Key::End, Key::Num1, ctrl_alt, Some(true), "File bad", "Range bad"),
+            (Key::End, Key::Num1, shifted, Some(true), "File bad", "Range bad"),
+            (Key::Num1, Key::Num1, shifted, Some(false), "File bad", "Range bad"),
+            (Key::End, Key::End, ctrl_alt, None, "Range bad", "File bad"),
+            (Key::End, Key::Num1, ctrl_alt, Some(false), "Range bad", "File bad"),
+        ] {
+            if let Some(native) = native {
+                hotkeys::note_native_digit(physical, native);
+            }
+            let out = frame_with(&ctx, &mut app, tap(logical, physical, modifiers));
+            assert_eq!(text_rects(&out, &format!("Add Comment: {expected}")).len(), 1);
+            assert!(text_rects(&out, &format!("Add Comment: {other}")).is_empty());
+        }
+        assert!(ids(&app).is_empty());
+
+        app.hotkey_window.close();
+        frame_with(&ctx, &mut app, vec![]);
+        let scene = app.views[0].scene_rect.center();
+        click_at(&ctx, &mut app, scene);
+        app.views[0].select(0, false);
+        app.views[0].range = Some((2, 5));
+        for (logical, physical, modifiers, native, expected) in [
+            (Key::End, Key::Num1, ctrl_alt, Some(true), "File bad"),
+            (Key::End, Key::Num1, shifted, Some(true), "File bad"),
+            (Key::Num1, Key::Num1, shifted, Some(false), "File bad"),
+            (Key::End, Key::End, ctrl_alt, None, "Range bad"),
+            (Key::End, Key::Num1, ctrl_alt, Some(false), "Range bad"),
+        ] {
+            let before = ids(&app).len();
+            if let Some(native) = native {
+                hotkeys::note_native_digit(physical, native);
+            }
+            frame_with(&ctx, &mut app, tap(logical, physical, modifiers));
+            let ids = ids(&app);
+            assert_eq!(ids.len(), before + 1);
+            assert_eq!(app.views[0].comments.list.get(*ids.last().unwrap()).unwrap().comment_type, expected);
+        }
         until_saved(&ctx, &mut app);
     }
 
