@@ -365,18 +365,18 @@ pub struct Layers<'a> {
     pub own: bool,
     /// The laid-over file shown, and its frame: its markers as white rings (and its sticks as
     /// thin white lines, plan step 8).
-    pub overlay: Option<(&'a ViewData, i64)>,
+    pub overlays: [Option<(&'a ViewData, i64)>; 2],
 }
 
 impl Default for Layers<'_> {
     fn default() -> Self {
-        Layers { own: true, overlay: None }
+        Layers { own: true, overlays: [None; 2] }
     }
 }
 
 /// A marker of a file laid over the view (plan step 7): a white ring, same radius as a dot.
-fn overlay_ring(painter: &egui::Painter, center: Pos2, r: f32) {
-    painter.circle_stroke(center, r, Stroke::new(OVERLAY_RING_W, theme::OVERLAY_RING));
+fn overlay_ring(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    painter.circle_stroke(center, r, Stroke::new(OVERLAY_RING_W, color));
 }
 
 /// Line width of an overlay ring (points).
@@ -479,9 +479,14 @@ pub fn show(
     if opts.axes {
         axes(&painter, &view);
     }
-    // "Perspective" right of the name tag; notes below it.
-    let (hud_x, note_y) = if tag.x > 0.0 { (tag.x + 10.0, tag.y + 4.0) } else { (10.0, 26.0) };
-    let hud_y = if tag.y > 0.0 { (tag.y - 13.0) / 2.0 } else { 8.0 };
+    // Camera label beside the file tags when it fits, otherwise on the next line.
+    let (hud_x, hud_y, note_y) = if tag.x <= 0.0 {
+        (10.0, 8.0, 26.0)
+    } else if rect.width() - tag.x < 108.0 {
+        (10.0, tag.y + 4.0, tag.y + 22.0)
+    } else {
+        (tag.x + 10.0, (tag.y - 13.0) / 2.0, tag.y + 4.0)
+    };
     let hud_label = capture_label.unwrap_or_else(|| cam.preset.label());
     painter.text(rect.left_top() + vec2(hud_x, hud_y), Align2::LEFT_TOP, hud_label, FontId::proportional(13.0), theme::HUD_TEXT);
     let show_follow = cam.follow && capture_label.is_none();
@@ -506,8 +511,11 @@ pub fn show(
     // This file's markers hidden (name tag 1 / key 1): nothing of them is drawn or clicked.
     let own = layers.own;
     // Plan step 8: the laid-over file's sticks, thin white, under everything of this file.
-    if let (Some((od, of)), true) = (layers.overlay, opts.sticks) {
-        sticks_in(&painter, &view, od, of, opts.standard_sticks, Some(Stroke::new(OVERLAY_STICK_W, theme::OVERLAY_STICK)));
+    if opts.sticks {
+        for ((od, of), color) in layers.overlays.into_iter().zip(theme::OVERLAY_COLORS)
+            .filter_map(|(source, color)| source.map(|source| (source, color))) {
+            sticks_in(&painter, &view, od, of, opts.standard_sticks, Some(Stroke::new(OVERLAY_STICK_W, color)));
+        }
     }
     if own && opts.sticks {
         sticks(&painter, &view, data, frame, opts.standard_sticks);
@@ -549,9 +557,10 @@ pub fn show(
     }
     // The laid-over file: white rings over the dots (a marker in the same place in both files is
     // a dot with a white edge; one that differs stands apart). Not in `projected`: never clicked.
-    if let Some((od, of)) = layers.overlay {
+    for ((od, of), color) in layers.overlays.into_iter().zip(theme::OVERLAY_COLORS)
+        .filter_map(|(source, color)| source.map(|source| (source, color))) {
         for p in project_markers(&view, od, of, opts, &BTreeSet::new()) {
-            overlay_ring(&painter, p.pos, p.radius);
+            overlay_ring(&painter, p.pos, p.radius, color);
         }
     }
 
@@ -572,7 +581,10 @@ pub fn show(
                     view.project(v3(c.x, top + 0.22, c.z)).map(|(pos, _)| pos)
                 })
             };
-            if let Some(pos) = anchor {
+            if let Some(mut pos) = anchor {
+                if tag.x > 0.0 && pos.x <= rect.left() + tag.x + 8.0 {
+                    pos.y = pos.y.max(rect.top() + tag.y + 12.0);
+                }
                 asset_pill(&painter, pos, &data.take.assets[ai].name);
             }
         }
@@ -775,7 +787,7 @@ mod tests {
                     state.1 = ui.max_rect();
                     let rect = state.1;
                     state.2 = show(ui, rect, Rect::NOTHING, vec2(0.0, 0.0), &[], Some(&data), 0, &mut state.0,
-                        &SceneOptions::default(), &selected, Some(0), None, None, None, false, None, Layers { own: true, overlay: None });
+                        &SceneOptions::default(), &selected, Some(0), None, None, None, false, None, Layers { own: true, overlays: [None; 2] });
                 });
             })
         };

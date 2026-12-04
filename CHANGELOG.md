@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.85.0 — 2026-12-04
+
+- Ctrl/Shift-click 3D file tags, then choose 겹쳐 보기 from a picked tag. The first picked view shows up to three files. Other views stay open. One undo restores the whole overlay change.
+- File 2 has white rings and lines. File 3 uses light violet. Keys 1/2/3 toggle visibility. Explorer Add Overlay fills the next free slot. Slot numbers stay when an overlay is removed.
+- Comments record file 3 after the existing fields. Older viewers still read the rows.
+- Moving a 3D view to a new tab keeps overlay edits and ongoing reads. Undo keeps unrelated reads running. Reopening a closed group refuses a duplicate source. If the 30-file limit blocks Undo, the action stays.
+- Esc closes a popup or editor before clearing picked tags. Graph hover stays light on recordings with many gaps.
+
 ## v0.84.0 — 2026-12-04
 
 - Pattern Based fills every selected marker in one press. One selected marker is enough. Pick references and calculate from the open file alone. Max. Gap Size still limits the fill. Default 75 frames. Raise it for longer gaps.

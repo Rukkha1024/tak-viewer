@@ -73,13 +73,13 @@ fn all_primary_occurrences_switch_once_preserving_hidden_state_and_real_overlay_
         app.views[slot].fit_pending = false;
     }
     let overlay_path = PathBuf::from("overlay_dirty.takm");
-    app.views[0].overlay = Some(crate::views::Overlay::from_data(overlay_path.clone(), crate::views::sample_data(&overlay_path.to_string_lossy(), &["A", "B"])));
+    app.views[0].overlays[0] = Some(crate::views::Overlay::from_data(overlay_path.clone(), crate::views::sample_data(&overlay_path.to_string_lossy(), &["A", "B"])));
     dirtify(app.views[0].overlay_owner_mut().unwrap());
     let overlay_document = app.views[0].overlay_document_id();
-    let overlay_data = app.views[0].overlay.as_ref().unwrap().data.clone();
-    app.views[0].hold_overlay("incoming_overlay.tak".into(), false);
-    let overlay_sender = app.views[0].overlay_load.as_ref().unwrap().held.as_ref().unwrap().clone();
-    app.views[0].shown = [false, true];
+    let overlay_data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
+    app.views[0].hold_overlay(0, "incoming_overlay.tak".into(), false);
+    let overlay_sender = app.views[0].overlay_loads[0].as_ref().unwrap().held.as_ref().unwrap().clone();
+    app.views[0].shown = [false, true, true];
     app.views[0].pb.playing = true;
     let second = app.new_layout_tab();
     app.open(&ctx, source.into());
@@ -111,10 +111,10 @@ fn all_primary_occurrences_switch_once_preserving_hidden_state_and_real_overlay_
     }
     assert!(hidden.views[0].pb.playing);
     assert_eq!(hidden.views[0].overlay_document_id(), overlay_document);
-    assert!(Arc::ptr_eq(&hidden.views[0].overlay.as_ref().unwrap().data, &overlay_data));
+    assert!(Arc::ptr_eq(&hidden.views[0].overlays[0].as_ref().unwrap().data, &overlay_data));
     assert!(hidden.views[0].overlay_owner().unwrap().marker_dirty());
-    assert_eq!(hidden.views[0].shown, [false, true]);
-    assert!(hidden.views[0].overlay_load.is_some());
+    assert_eq!(hidden.views[0].shown, [false, true, true]);
+    assert!(hidden.views[0].overlay_loads[0].is_some());
     app.undo_redo(&ctx, false);
     assert!(app.dirty_prompt.is_none(), "unmodified overlay is never removed");
     assert_eq!(app.views[0].path(), Some(source));
@@ -122,12 +122,12 @@ fn all_primary_occurrences_switch_once_preserving_hidden_state_and_real_overlay_
     assert_eq!(hidden.views[0].path(), Some(source));
     assert_eq!(hidden.views[1].path(), Some(source));
     assert_eq!(hidden.views[0].overlay_document_id(), overlay_document);
-    assert!(Arc::ptr_eq(&hidden.views[0].overlay.as_ref().unwrap().data, &overlay_data));
+    assert!(Arc::ptr_eq(&hidden.views[0].overlays[0].as_ref().unwrap().data, &overlay_data));
     app.undo_redo(&ctx, true);
     assert_eq!(app.views[0].path(), Some(output));
     let hidden = app.layout_tabs.tab(first.unwrap()).unwrap().layout.as_ref().unwrap();
     assert_eq!(hidden.views[1].path(), Some(output));
-    assert_eq!(hidden.views[0].shown, [false, true]);
+    assert_eq!(hidden.views[0].shown, [false, true, true]);
     overlay_sender.send(crate::views::LoadMsg::Markers(Err("still attached".into()))).unwrap();
 }
 
@@ -137,11 +137,11 @@ fn destination_already_overlaid_refuses_the_whole_batch_and_preserves_the_dirty_
     let source = Path::new("overlaid_source.tak");
     let output = Path::new("overlaid_source.takm");
     let mut app = app(&ctx, source);
-    app.views[0].overlay = Some(crate::views::Overlay::from_data(output.into(), crate::views::sample_data(&output.to_string_lossy(), &["A", "B"])));
+    app.views[0].overlays[0] = Some(crate::views::Overlay::from_data(output.into(), crate::views::sample_data(&output.to_string_lossy(), &["A", "B"])));
     dirtify(app.views[0].overlay_owner_mut().unwrap());
     let document = app.views[0].overlay_owner().unwrap().edit_document.clone().unwrap();
-    let data = app.views[0].overlay.as_ref().unwrap().data.clone();
-    app.views[0].shown = [false, true];
+    let data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
+    app.views[0].shown = [false, true, true];
     app.observe(false);
     let count = app.history.undo.len();
     app.switch_to_takm(&ctx, source, output);
@@ -150,10 +150,10 @@ fn destination_already_overlaid_refuses_the_whole_batch_and_preserves_the_dirty_
     assert!(app.takm_job.is_none());
     assert_eq!(app.history.undo.len(), count);
     assert!(app.notice.as_ref().unwrap().contains("이미 이 화면에 얹어"));
-    assert!(Arc::ptr_eq(&app.views[0].overlay.as_ref().unwrap().data, &data));
+    assert!(Arc::ptr_eq(&app.views[0].overlays[0].as_ref().unwrap().data, &data));
     assert_eq!(app.views[0].overlay_document_id(), document.lock().ok().map(|doc| doc.id()));
     assert!(app.views[0].overlay_owner().unwrap().marker_dirty());
-    assert_eq!(app.views[0].shown, [false, true]);
+    assert_eq!(app.views[0].shown, [false, true, true]);
 }
 
 #[test]
@@ -282,8 +282,8 @@ fn failed_destination_read_keeps_every_primary_overlay_and_history_unchanged() {
     std::fs::write(&output, b"invalid TAKM").unwrap();
     let mut app = app(&ctx, &source);
     let document = app.views[0].document_id();
-    app.views[0].hold_overlay("pending_overlay.tak".into(), false);
-    let sender = app.views[0].overlay_load.as_ref().unwrap().held.as_ref().unwrap().clone();
+    app.views[0].hold_overlay(0, "pending_overlay.tak".into(), false);
+    let sender = app.views[0].overlay_loads[0].as_ref().unwrap().held.as_ref().unwrap().clone();
     app.observe(false);
     let count = app.history.undo.len();
     app.switch_to_takm(&ctx, &source, &output);
@@ -292,7 +292,7 @@ fn failed_destination_read_keeps_every_primary_overlay_and_history_unchanged() {
     finish(&ctx, &mut app);
     assert_eq!(app.views[0].document_id(), document);
     assert_eq!(app.history.undo.len(), count);
-    assert!(app.views[0].overlay_load.is_some());
+    assert!(app.views[0].overlay_loads[0].is_some());
     sender.send(crate::views::LoadMsg::Markers(Err("preserved".into()))).unwrap();
     assert!(app.takm_note.as_ref().unwrap().0.contains("화면은 그대로"));
 }
@@ -306,9 +306,9 @@ fn cap_uses_final_distinct_set_and_refuses_without_partial_switch() {
     let first = app.layout_tabs.active_id().unwrap();
     // Keep the original as an unchanged overlay, so conversion would add a distinct source.
     let shared = app.views[0].shared_file().unwrap();
-    app.views[0].start_shared_overlay(source.into(), shared, false);
+    app.views[0].start_shared_overlay(0, source.into(), shared, false);
     let (_, overlay, _) = app.views[0].poll_overlay().unwrap();
-    app.views[0].overlay = Some(overlay.unwrap());
+    app.views[0].overlays[0] = Some(overlay.unwrap());
     for n in 0..MAX_OPEN_FILES - 1 {
         if n % 4 == 0 { app.new_layout_tab(); }
         shown(&mut app, n % 4, &PathBuf::from(format!("cap_other_{n}.tak")));
@@ -397,8 +397,8 @@ fn deferred_emg_owner_survives_conversion_undo_redo_in_an_unchanged_original_ove
     let source_document = app.views[0].document_id();
     let shared = app.views[0].shared_file().unwrap();
     shown(&mut app, 1, Path::new("emg_overlay_host.tak"));
-    app.views[1].start_shared_overlay(source.into(), shared, false);
-    app.views[1].overlay = Some(app.views[1].poll_overlay().unwrap().1.unwrap());
+    app.views[1].start_shared_overlay(0, source.into(), shared, false);
+    app.views[1].overlays[0] = Some(app.views[1].poll_overlay().unwrap().1.unwrap());
     shown(&mut app, 2, output);
     app.observe(false);
     app.switch_to_takm(&ctx, source, output);

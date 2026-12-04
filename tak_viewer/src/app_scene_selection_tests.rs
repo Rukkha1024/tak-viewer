@@ -101,7 +101,7 @@ fn scene_ctrl_a_checks_current_frame_projection_and_layer_visibility() {
     view.show(tak_core::view_data::ViewData::build(take), rx, 11, 1.0, 0.0);
     view.cam = Camera { yaw: 0.0, pitch: 0.0, distance: 2.0, pivot: v3(0.0, 1.0, 0.0), ..Camera::default() };
     view.fit_pending = false;
-    view.overlay = Some(views::Overlay::from_data("overlay.tak".into(), views::sample_data("overlay.tak", &["Other"])));
+    view.overlays[0] = Some(views::Overlay::from_data("overlay.tak".into(), views::sample_data("overlay.tak", &["Other"])));
     view.select(1, false);
     key_focus::select_visible(view, &app.settings.scene);
     let names = |view: &View| -> Vec<String> {

@@ -1000,6 +1000,18 @@ pub fn paint_view_tag(ui: &egui::Ui, painter: &egui::Painter, tag: &ViewTag, cho
     }
 }
 
+pub fn paint_view_pick(painter: &egui::Painter, tag: Rect, order: usize) {
+    let blue = theme::ACTIVE_VIEW;
+    painter.rect_stroke(tag.shrink(1.0), 4.0, Stroke::new(1.5, blue));
+    let label = if order == 1 { "1 Base".to_owned() } else { order.to_string() };
+    let font = egui::FontId::proportional(11.0);
+    let text = painter.layout_no_wrap(label, font, theme::TAB_TEXT_ACTIVE);
+    let pad = egui::vec2(5.0, 2.0);
+    let badge = Rect::from_min_size(egui::pos2(tag.left() + 3.0, tag.bottom() - 2.0), text.size() + 2.0 * pad);
+    painter.rect_filled(badge, 3.0, blue);
+    painter.galley(badge.min + pad, text, theme::TAB_TEXT_ACTIVE);
+}
+
 /// Where a file dropped on a 3D view goes, from the pointer's place in the view (the same
 /// split as egui_dock's drop preview for tabs): the middle half = into that view, else the
 /// side whose edge is nearest along the diagonals (VS Code editor drop).

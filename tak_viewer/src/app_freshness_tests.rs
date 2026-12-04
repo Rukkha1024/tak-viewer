@@ -30,7 +30,7 @@ mod freshness_tests {
             time: "2026-11-16T00:00:00+09:00".into(), kind: comments::Kind::Add, id,
             markers: vec![], start: 0, end: 0, comment_type: String::new(), text: text.into(),
             shown_a: "1".into(), shown_b: String::new(),
-            file_a: comments::file_label(path, fixed), file_b: String::new(),
+            file_a: comments::file_label(path, fixed), file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: None, expected: None,
         }]).unwrap();
     }
@@ -363,7 +363,7 @@ mod freshness_tests {
         wait(&ctx, &mut app, |app| !app.views[0].busy());
         app.overlay_on(&ctx, path.clone());
         assert_eq!(app.views[0].overlay_reading_path(), Some(path.as_path()));
-        wait(&ctx, &mut app, |app| app.views[0].overlay.is_some() && !app.views[0].busy());
+        wait(&ctx, &mut app, |app| app.views[0].overlays[0].is_some() && !app.views[0].busy());
         let fresh = app.views[0].overlay_document_id();
         assert_ne!(fresh, old);
         assert_eq!(app.views[0].overlay_owner().unwrap().comments.list.len(), 1);

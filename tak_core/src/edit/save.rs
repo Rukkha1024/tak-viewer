@@ -512,7 +512,7 @@ mod tests {
     fn event(id: u64, file: String) -> comments::Event {
         comments::Event { time: "2026-01-01T00:00:00+00:00".into(), kind: comments::Kind::Add, id,
             markers: vec!["M".into()], start: 1, end: 2, comment_type: String::new(), text: format!("event {id}"),
-            shown_a: "1".into(), shown_b: String::new(), file_a: file, file_b: String::new(), operation: None, expected: None }
+            shown_a: "1".into(), shown_b: String::new(), file_a: file, file_b: String::new(), shown_c: String::new(), file_c: String::new(), operation: None, expected: None }
     }
     fn saved(f: &mut Fixture) -> (PathBuf, SaveOutcome) {
         f.edit(1.0);

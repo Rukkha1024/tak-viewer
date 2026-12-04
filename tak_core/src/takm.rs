@@ -1314,7 +1314,7 @@ mod tests {
             shown_a: "1".into(),
             shown_b: String::new(),
             file_a: "walk_001.takm|1".into(),
-            file_b: String::new(),
+            file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: None,
             expected: None,
         }

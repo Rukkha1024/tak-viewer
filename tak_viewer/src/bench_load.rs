@@ -113,8 +113,8 @@ pub fn parse(args: &[String]) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn validate_ui_count(files: usize, overlays: usize) -> Result<(), String> {
-    if files == 0 || files > MAX_VIEWS || overlays > files {
-        Err(format!("--bench는 3D 화면을 {MAX_VIEWS}개까지 열고 화면마다 파일 하나를 겹쳐 볼 수 있어요. 최대 {MAX_OPEN_FILES}개 동시 읽기는 --bench-load를 써요."))
+    if files == 0 || files > MAX_VIEWS || overlays > files * crate::views::OVERLAY_LIMIT {
+        Err(format!("--bench는 3D 화면을 {MAX_VIEWS}개까지 열고 화면마다 파일 두 개까지 겹쳐 볼 수 있어요. 최대 {MAX_OPEN_FILES}개 동시 읽기는 --bench-load를 써요."))
     } else { Ok(()) }
 }
 
@@ -314,7 +314,8 @@ mod tests {
         assert!(validate_ui_count(4, 0).is_ok());
         assert!(validate_ui_count(2, 2).is_ok());
         assert!(validate_ui_count(4, 4).is_ok());
-        for pair in [(12, 0), (5, 0), (4, 5), (1, 2), (0, 0)] { assert!(validate_ui_count(pair.0, pair.1).is_err()); }
+        assert!(validate_ui_count(1, 2).is_ok());
+        for pair in [(12, 0), (5, 0), (4, 9), (1, 3), (0, 0)] { assert!(validate_ui_count(pair.0, pair.1).is_err()); }
     }
 
     #[test]

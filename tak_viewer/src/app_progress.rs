@@ -89,11 +89,11 @@ impl TakViewerApp {
         let mut views = |views: &[View], ui: &[marker_edit::MarkerUi]| {
             for (view, ui) in views.iter().zip(ui) {
                 collect(view, ui.has_pending_work());
-                if let Some(owner) = view.overlay_owner() {
+                for owner in view.overlay_owners() {
                     collect(owner, false);
                 }
                 if let Target::Local(path) = target {
-                    if view.overlay_target() == Some(path.as_path()) && view.overlay_load.is_some()
+                    if view.overlay_loads.iter().flatten().any(|load| load.path == *path)
                     {
                         collect(view, true);
                         // A loading overlay need not have an owner yet.
@@ -315,7 +315,7 @@ impl TakViewerApp {
         };
         let mut apply_host = |view: &mut View| {
             apply(view);
-            if let Some(owner) = view.overlay_owner_mut() {
+            for owner in view.overlay_owners_mut() {
                 apply(owner);
             }
         };

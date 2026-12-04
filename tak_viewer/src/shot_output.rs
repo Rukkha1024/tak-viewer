@@ -19,7 +19,7 @@ pub const USAGE: &str =
   --crop-only         전체 PNG 생략. 자른 그림은 OUT.crop.png
   --regions           영역 좌표를 OUT.regions.json에 저장
   --frame N   --select A,B   --select-visible   --plate INDEX|NAME   --range A-B
-  --overlay FILE (repeat)   --hide 1|2   --hover NAME
+  --overlay FILE (repeat)   --hide 1|2|3   --hover NAME
   --comments   --pick-comment ID   --edit-comment ID[:markers|frames|comment|type]   --type-strip ID
   --edit-tools   --edit-pattern   --edit-split   --edit-bottom   --menu-capture
   --shot-update menu|ready|progress|restart (headless screenshot only)
@@ -71,6 +71,7 @@ pub(crate) struct MarkerOrderPreview {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub size: Option<[f32; 2]>,
+    pub(crate) overlay_picks: bool,
     pub(crate) marker_order: Option<MarkerOrderPreview>,
     pub(crate) update_preview: Option<crate::update::Preview>,
     crop: Option<Crop>,
@@ -83,6 +84,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             size: None,
+            overlay_picks: false,
             marker_order: None,
             update_preview: None,
             crop: None,
@@ -140,6 +142,7 @@ pub fn parse(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 rest.extend([arg.clone(), value(arg, &mut input)?]);
                 continue;
             }
+            "--shot-overlay-picks" => options.overlay_picks = true,
             "--size" => options.size = Some(capture::parse_size(&value(arg, &mut input)?)?),
             "--crop" | "--crop-panel" => {
                 if options.crop.is_some() {

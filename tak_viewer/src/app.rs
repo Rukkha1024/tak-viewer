@@ -593,6 +593,9 @@ pub struct TakViewerApp {
     /// A click on a view's overlay name tag this frame: (view, which file, ✕), applied after
     /// drawing.
     overlay_click: Option<(usize, usize, bool)>,
+    view_picks: overlay::ViewPicks,
+    apply_view_overlays: bool,
+    overlay_menu_shot: Option<egui::Pos2>,
     /// "`.takm`으로 저장" running in the background (`app_takm.rs`), one at a time.
     takm_job: Option<takm_save::Job>,
     progress_job: Option<progress_edit::Job>,
@@ -829,6 +832,9 @@ impl TakViewerApp {
             strip_pick: None,
             overlay_note: None,
             overlay_click: None,
+            view_picks: Default::default(),
+            apply_view_overlays: false,
+            overlay_menu_shot: None,
             takm_job: None,
             progress_job: None,
             file_job: None,
@@ -1182,7 +1188,7 @@ impl TakViewerApp {
             self.notice = Some("겹쳐 본 파일의 읽기나 저장을 마친 뒤 다시 열어 주세요.".into());
             return;
         }
-        if self.views[slot].overlay_owner().is_some_and(View::owns_shared_file_work)
+        if self.views[slot].overlay_owners().any(View::owns_shared_file_work)
             && self.has_other_reference_for_overlay(slot, false) && !self.handoff_overlay_file_work(slot) {
             self.discard_identity_candidate();
             self.notice = Some("겹쳐 본 파일의 읽기를 마친 뒤 다시 열어 주세요.".into());
@@ -1210,7 +1216,7 @@ impl TakViewerApp {
         self.ensure_open_view(slot);
         self.remember(slot);
         // A file laid over this view goes with the file it was laid over (plan step 7).
-        drop_later(self.views[slot].take_overlay());
+        self.remove_view_overlays(slot);
         let restore = if self.no_persist { None } else { views::recall(&self.settings.file_memory, &path).cloned() };
         if let Some(shared) = shared {
             self.next_file_id += 1;
@@ -1273,33 +1279,21 @@ impl TakViewerApp {
     /// frame and camera), and the view leaves its first tab. A tab's only view already is a
     /// one-view tab and stays. Two undo steps: the first puts the view back, the second removes
     /// the new tab.
-    fn move_view_to_new_tab(&mut self, ctx: &egui::Context, slot: usize) {
-        if self.dirty_prompt.is_some() || !self.open_views().contains(&slot) || self.open_views().len() < 2 { return; }
-        let Some(first) = self.layout_tabs.active_id() else { return };
-        let Some(path) = self.views[slot].target().map(Path::to_path_buf) else {
-            self.notice = Some("파일을 읽는 중이라 새 탭으로 옮길 수 없어요. 다 읽은 뒤 다시 해 주세요.".into());
-            return;
-        };
-        self.remember(slot);
-        let (frame, cam, range) = (self.views[slot].pb.frame, self.views[slot].cam.clone(), self.views[slot].range);
-        let overlay = self.views[slot].overlay_path().map(Path::to_path_buf);
-        self.explorer_action(ctx, WsAction::OpenNewTab(path.clone()));
-        let Some(second) = self.layout_tabs.active_id().filter(|&id| id != first) else { return };
-        let k = self.active;
-        if self.views[k].target() == Some(path.as_path()) && self.views[k].data.is_some() {
-            self.views[k].pb.set_frame(frame, ctx.input(|i| i.time));
-            self.views[k].cam = cam;
-            self.views[k].range = range;
-        }
-        if let Some(overlay) = overlay { self.overlay_on(ctx, overlay); }
-        self.observe(false);
-        // Close the original view in its own tab. The file stays open in the new tab, so no
-        // save question appears and the loaded data is shared.
-        if self.switch_layout_tab_internal(first) {
-            self.observe(false);
-            self.close_view(slot);
-            self.observe(true);
-            if self.switch_layout_tab_internal(second) { self.observe(false); }
+    fn move_view_to_new_tab(&mut self, _ctx: &egui::Context, slot: usize) {
+        let open = self.open_views();
+        if self.dirty_prompt.is_some() || !open.contains(&slot) || open.len() < 2 { return; }
+        let Some(source) = self.layout_tabs.active_id() else { return };
+        if self.views[slot].target().is_none() { return; }
+        let original = dock::editor_layout(&self.dock);
+        let active = self.active;
+        let mut split = self.dock.clone();
+        dock::remove_view(&mut split, slot as u8);
+        let remaining = dock::editor_layout(&split);
+        let remaining_active = if active == slot { open.into_iter().find(|&other| other != slot).unwrap() } else { active };
+        let destination = self.new_layout_tab();
+        let transfer = layout_controller::ViewTransfer { source, destination, slot, original, remaining, active, remaining_active };
+        if self.transfer_layout_view(&transfer, true) && !self.no_persist {
+            self.history.push(vec![undo::Part::ViewTransfer(Box::new(transfer))]);
         }
     }
 
@@ -1330,7 +1324,7 @@ impl TakViewerApp {
             self.notice = Some("겹쳐 본 파일의 읽기나 저장을 마친 뒤 다시 닫아 주세요.".into());
             return;
         }
-        if !self.restoring_layout && self.views[slot].overlay_owner().is_some_and(View::owns_shared_file_work)
+        if !self.restoring_layout && self.views[slot].overlay_owners().any(View::owns_shared_file_work)
             && self.has_other_reference_for_overlay(slot, false) && !self.handoff_overlay_file_work(slot) {
             self.notice = Some("겹쳐 본 파일의 읽기를 마친 뒤 다시 닫아 주세요.".into());
             return;
@@ -1344,6 +1338,7 @@ impl TakViewerApp {
         self.prepare_close_remote_view(slot);
         if let Some(path) = previous_remote { self.pending_shared_promotions.push(path); }
         let mut view = std::mem::take(&mut self.views[slot]);
+        Self::park_overlay_readers(&mut view, &mut self.pending_shared_promotions);
         if let Some(path) = &previous_load {
             let restore = view.restore.clone();
             view.wait_for_shared(path.clone(), restore);
@@ -1528,9 +1523,9 @@ impl TakViewerApp {
                         }
                     }
                     // `--hide 1|2` (plan step 7): that file's markers hidden where a file is laid over.
-                    if v.overlay.is_some() {
+                    if v.has_overlays() {
                         for &h in &auto.hide {
-                            v.shown[h] = false;
+                            if h == 0 || v.overlays[h - 1].is_some() { v.shown[h] = false; }
                         }
                     }
                 }
@@ -1605,6 +1600,10 @@ impl TakViewerApp {
                 }
                 if auto.menu_capture {
                     self.start_menu_capture();
+                }
+                if auto.output.overlay_picks {
+                    ctx.style_mut(|style| style.animation_time = 0.0);
+                    self.pick_views_for_shot(&open);
                 }
                 self.apply_graph_probe(ctx);
                 // Text drawn while several files load depends on timing and decides where later
@@ -2065,18 +2064,25 @@ impl TakViewerApp {
         if kind != EventKind::Add {
             event.expected = self.views[slot].comments.list.get(c.id).cloned();
         }
-        // With a file laid over this view (plan step 7): which of the two were shown, and the
-        // second file (same `name|size` form). Without one the line is as before.
         let v = &self.views[slot];
-        if let Some(o) = &v.overlay {
-            let flag = |on: bool| if on { "1" } else { "0" }.to_owned();
-            (event.shown_a, event.shown_b) = (flag(v.shown[0]), flag(v.shown[1]));
-            event.file_b = comments::file_label(&o.path, o.data.take.file_size);
-        }
+        Self::record_comment_files(v, &mut event);
         self.views[slot].comments.list.apply(&event);
         self.send_comment(ctx, slot, path, event);
         self.views[slot].publish_shared_file();
         true
+    }
+
+    fn record_comment_files(v: &View, event: &mut Event) {
+        let flag = |on: bool| if on { "1" } else { "0" }.to_owned();
+        event.shown_a = flag(!v.has_overlays() || v.shown[0]);
+        if let Some(o) = &v.overlays[0] {
+            event.shown_b = flag(v.shown[1]);
+            event.file_b = comments::file_label(&o.path, o.data.take.file_size);
+        }
+        if let Some(o) = &v.overlays[1] {
+            event.shown_c = flag(v.shown[2]);
+            event.file_c = comments::file_label(&o.path, o.data.take.file_size);
+        }
     }
 
     /// A short press of `M` / `Comment` button / ⋯ item: a comment of view `slot`'s selected
@@ -2572,7 +2578,7 @@ impl TakViewerApp {
                             self.comment_outstanding = self.comment_outstanding.saturating_sub(events.len());
                             let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
                             for host in self.views.iter_mut().chain(hidden) {
-                                let view = if host.file_id == tag { host } else if let Some(owner) = host.overlay_owner_mut().filter(|owner| owner.file_id == tag) { owner } else { continue };
+                                let view = if host.file_id == tag { host } else if let Some(owner) = host.overlay_owners_mut().find(|owner| owner.file_id == tag) { owner } else { continue };
                                 view.sync_shared();
                                 view.comments.pending = view.comments.pending.saturating_sub(events.len());
                                 if view.comments.pending == 0 { view.comments.pending_since = None; }
@@ -2598,7 +2604,7 @@ impl TakViewerApp {
             }
             let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
             for host in self.views.iter_mut().chain(hidden) {
-                let v = if host.file_id == d.tag && host.data.is_some() { host } else if let Some(owner) = host.overlay_owner_mut().filter(|owner| owner.file_id == d.tag && owner.data.is_some()) { owner } else { continue };
+                let v = if host.file_id == d.tag && host.data.is_some() { host } else if let Some(owner) = host.overlay_owners_mut().find(|owner| owner.file_id == d.tag && owner.data.is_some()) { owner } else { continue };
                 v.sync_shared();
                 v.comments.pending = v.comments.pending.saturating_sub(1);
                 if v.comments.pending == 0 { v.comments.pending_since = None; }
@@ -2922,10 +2928,9 @@ impl TakViewerApp {
         if edit_keys_allowed && exact_key(ctx, Key::V, false, true, false) {
             if let Some(data) = &v.data { v.range = Some((data.start_frame, data.end_frame)); }
         }
-        // Plan step 7: `1` / `2` hide or show the markers of this view's own file / the file laid
-        // over it (as a click on name tag 1 / 2). Nothing without an overlay.
-        for (key, which) in [(Key::Num1, 0), (Key::Num2, 1)] {
-            if pressed(key) && v.overlay.is_some() {
+        // Keys and file tags toggle the same numbered slots.
+        for (key, which) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2)] {
+            if pressed(key) && v.has_overlays() && (which == 0 || v.overlays[which - 1].is_some()) {
                 v.shown[which] = !v.shown[which];
             }
         }
@@ -3482,13 +3487,16 @@ impl TakViewerApp {
         // Plan step 7: whose markers are drawn (the laid-over file at the same place from the
         // first frame, `View::overlay_frame`).
         let follow_target = if capturing { None } else { v.update_follow_target() };
-        let overlay_frame = v.overlay_frame();
+        let overlay_frames = std::array::from_fn::<_, { views::OVERLAY_LIMIT }, _>(|i| v.overlay_frame_at(i));
         let layers = scene::Layers {
-            own: v.shown[0] || v.overlay.is_none(),
-            overlay: v.overlay.as_ref().zip(overlay_frame).filter(|_| v.shown[1]).map(|(o, f)| (o.data.as_ref(), f)),
+            own: v.shown[0] || !v.has_overlays(),
+            overlays: std::array::from_fn(|i| {
+                let (o, f) = v.overlays[i].as_ref().zip(overlay_frames[i])?;
+                v.shown[i + 1].then_some((o.data.as_ref(), f))
+            }),
         };
         let own_shown = layers.own && v.data.is_some();
-        let overlay_shown = layers.overlay.is_some() && v.data.is_some();
+        let overlay_shown = layers.overlays.iter().any(Option::is_some) && v.data.is_some();
         let measurement = v.measurement(layers.own && scene_opts.measurements && !v.is_ssh_preview());
         let display_frame = v.data.as_ref().map_or(v.pb.frame, |data| data.display_frame(v.pb.frame));
         for &cover in &covers {
@@ -3511,8 +3519,10 @@ impl TakViewerApp {
             if let Some(paint) = own_shown.then(|| v.pending_first_paint()).flatten() {
                 self.painted_markers.push(paint);
             }
-            if let Some(paint) = overlay_shown.then(|| v.overlay_owner().and_then(View::pending_first_paint)).flatten() {
-                self.painted_markers.push(paint);
+            for (i, overlay) in v.overlays.iter().enumerate() {
+                if let Some(paint) = overlay.as_ref().filter(|_| v.shown[i + 1]).and_then(|o| o.owner().pending_first_paint()) {
+                    self.painted_markers.push(paint);
+                }
             }
         }
         let quick = quick_available && self.marker_ui[slot].labeling.mode == crate::ui::labeling::LabelingMode::QuickLabel && v.armed_label.is_some();
@@ -3620,7 +3630,7 @@ impl TakViewerApp {
             // v0.27.0: every selected marker (up to `panels::GRAPH_MAX`) in the same lanes.
             let (graphed, total) = panels::graphed(d, &v.selected, mi);
             // Plan step 9: the file laid over the view, dashed in the same lanes.
-            v.lanes.prepare_arc(d, v.file_id, &graphed, v.overlay.as_ref().map(|o| (o.path.as_path(), &o.data)), v.shown, ui.ctx(), false);
+            v.lanes.prepare_arc(d, v.file_id, &graphed, v.overlays.each_ref().map(|o| o.as_ref().map(|o| (o.path.as_path(), &o.data))), v.shown, ui.ctx(), false);
             let (lanes, gaps, drawn) = v.lanes.get(d, v.file_id, &graphed);
             let names: Vec<&str> = graphed.iter().map(|&k| d.markers[k].name.as_str()).collect();
             let spans = v.comments.spans.get_many(&v.comments.list, v.file_id, &names, v.picked);
@@ -3719,6 +3729,7 @@ impl TakViewerApp {
         }
         if let Some(t) = &tag {
             dock::paint_view_tag(ui, &over, t, chosen, true);
+            if let Some(order) = self.view_pick_order(slot) { dock::paint_view_pick(&over, t.rect, order); }
         }
         if let Some(t) = &overlay_tags {
             self.overlay_tags_ui(ui, &over, slot, rect, t);
@@ -3971,6 +3982,8 @@ impl egui_dock::TabViewer for Tabs<'_> {
     fn on_tab_button(&mut self, tab: &mut Pane, response: &egui::Response) {
         let Pane::View(k) = *tab else { return };
         let k = usize::from(k);
+        self.app.view_tag_input(k, response);
+        self.app.record_overlay_menu_shot(k, response.rect.center());
         if self.lone[k] {
             let label = self.view_title(k).unwrap_or_else(|| tab.title().to_owned());
             self.tags[k] = Some(dock::ViewTag { rect: response.rect, label, hovered: response.hovered(), dragged: response.dragged() });
@@ -3978,6 +3991,18 @@ impl egui_dock::TabViewer for Tabs<'_> {
             let r = response.rect;
             let line = egui::Stroke::new(2.0_f32, theme::ACTIVE_VIEW);
             response.ctx.layer_painter(response.layer_id).hline(r.x_range(), r.top() + 1.0, line);
+        }
+        if !self.lone[k] {
+            if let Some(order) = self.app.view_pick_order(k) {
+                dock::paint_view_pick(&response.ctx.layer_painter(response.layer_id), response.rect, order);
+            }
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Pane,
+        _surface: egui_dock::SurfaceIndex, _node: egui_dock::NodeIndex) {
+        if let Pane::View(slot) = *tab {
+            self.app.view_overlay_menu(ui, usize::from(slot));
         }
     }
 
@@ -4133,6 +4158,7 @@ impl TakViewerApp {
         // Background loads: markers ready? Then force plates / EMG.
         self.start_next_launch_tab(ctx);
         self.poll_loads(ctx);
+        self.prune_view_picks();
         for path in std::mem::take(&mut self.pending_shared_promotions) { self.promote_shared_waiter(ctx, &path); }
         self.poll_hidden_file_work(ctx);
         self.poll_marker_jobs(ctx);
@@ -4319,6 +4345,7 @@ impl TakViewerApp {
         }
         // A name tag of a laid-over view clicked (plan step 7): hide / show, ✕ = take it off.
         // (The press on the tag chose its view above, `pressed_view`.)
+        if std::mem::take(&mut self.apply_view_overlays) { self.lay_picked_views(ctx); }
         if let Some((slot, which, close)) = self.overlay_click.take() {
             self.name_tag_click(slot, which, close);
         }
@@ -4601,7 +4628,7 @@ impl TakViewerApp {
         let local_progress = self.explorer.progress.has_work();
         if local_progress || self.ssh.progress_visible() {
             let minimized = ctx.input(|input| input.viewport().minimized).unwrap_or(false);
-            let opening = self.views.iter().any(|v| v.loading.is_some() || v.overlay_load.is_some()
+            let opening = self.views.iter().any(|v| v.loading.is_some() || v.overlay_loading()
                 || v.waiting_shared_path().is_some()) || self.hidden_file_work_pending();
             if local_progress {
                 self.explorer.progress.finish_frame(ctx, minimized || opening);
@@ -4641,7 +4668,7 @@ pub struct BenchView {
     /// Step times of the open in ms (container, channels, markers, view, analog).
     pub steps: Vec<(&'static str, f64)>,
     /// The file laid over this view and ms from asking until it was on screen (plan step 7).
-    pub overlay: Option<(String, Option<f64>)>,
+    pub overlays: Vec<(String, Option<f64>)>,
 }
 
 impl TakViewerApp {
@@ -4667,7 +4694,7 @@ impl TakViewerApp {
                     emg_failure: v.emg_failure.clone(),
                     fallback: v.analog_fallback.clone(),
                     steps: v.load_steps.clone(),
-                    overlay: v.overlay_target().map(|p| (p.display().to_string(), v.overlay_ms)),
+                    overlays: (0..views::OVERLAY_LIMIT).filter_map(|i| v.overlay_target_at(i).map(|p| (p.display().to_string(), v.overlay_ms[i]))).collect(),
                 }
             })
             .collect();
@@ -4679,7 +4706,7 @@ impl TakViewerApp {
                     && view.scene_rect.is_positive()
             }),
             analog_pending: open.iter().any(|&k| self.views[k].analog_rx.is_some() || self.views[k].data.as_ref().is_some_and(|d| d.analog_pending)),
-            overlay_pending: open.iter().any(|&k| self.views[k].overlay_load.is_some()),
+            overlay_pending: open.iter().any(|&k| self.views[k].overlay_loading()),
             error: self.error.clone(),
             views,
         }
@@ -6618,13 +6645,13 @@ mod tests {
         app.views[0].pb.set_frame(6, 0.0);
         app.views[0].select(1, false);
         app.views[0].range = Some((2, 7));
-        app.views[0].shown = [false, true];
+        app.views[0].shown = [false, true, true];
         app.views[0].cam.yaw += 0.4;
         let yaw = app.views[0].cam.yaw;
         let data = app.views[0].data.clone().unwrap();
         let document = app.views[0].edit_document.clone().unwrap();
         let file_id = app.views[0].file_id;
-        let overlay_data = app.views[0].overlay.as_ref().unwrap().data.clone();
+        let overlay_data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
         let overlay_document = app.views[0].overlay_owner().unwrap().edit_document.clone().unwrap();
         frame_with(&ctx, &mut app, vec![]);
         let before = steps(&app, 0).0;
@@ -6639,19 +6666,19 @@ mod tests {
         assert_eq!(app.active, 0);
         assert_eq!(app.views[0].target(), Some(files[0].as_path()));
         assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
-        assert!(app.views[0].loading.is_none() && app.views[0].overlay_load.is_none(),
+        assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none(),
             "undo restores both live files without starting another read");
         assert_eq!(app.views[0].file_id, file_id);
         assert!(std::sync::Arc::ptr_eq(&data, app.views[0].data.as_ref().unwrap()));
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
-        assert!(std::sync::Arc::ptr_eq(&overlay_data, &app.views[0].overlay.as_ref().unwrap().data),
+        assert!(std::sync::Arc::ptr_eq(&overlay_data, &app.views[0].overlays[0].as_ref().unwrap().data),
             "reopening retains the same overlay without another read");
         assert!(std::sync::Arc::ptr_eq(&overlay_document,
             app.views[0].overlay_owner().unwrap().edit_document.as_ref().unwrap()));
         assert_eq!(app.views[0].pb.frame, 6);
         assert_eq!(app.views[0].range, Some((2, 7)));
         assert_eq!(app.views[0].primary, Some(1));
-        assert_eq!(app.views[0].shown, [false, true]);
+        assert_eq!(app.views[0].shown, [false, true, true]);
         assert_eq!(app.views[0].cam.yaw, yaw);
         assert_eq!(steps(&app, 0), (before, 1));
         redo_key(&ctx, &mut app);
@@ -7475,6 +7502,8 @@ mod tests {
             shown_b: String::new(),
             file_a: "a.tak|0".into(),
             file_b: String::new(),
+            shown_c: String::new(),
+            file_c: String::new(),
             operation: None,
             expected: None,
         };
@@ -11367,6 +11396,7 @@ mod tests {
     }
 
     include!("app_editor_batch_tests.rs");
+    include!("app_overlay_review_tests.rs");
     include!("app_file_ops_tests.rs");
     include!("app_explorer_menu_tests.rs");
 
@@ -11466,14 +11496,14 @@ mod tests {
         // (as its name tag, below); clicked twice it is shown again.
         let at = editor_at(&ctx, &mut app, &row("b.tak"));
         click_at(&ctx, &mut app, at);
-        assert_eq!((app.active, dock::views(&app.dock), app.file_count(), app.views[0].shown), (0, vec![0, 1], 3, [true, false]));
+        assert_eq!((app.active, dock::views(&app.dock), app.file_count(), app.views[0].shown), (0, vec![0, 1], 3, [true, false, true]));
         click_at(&ctx, &mut app, at);
-        assert_eq!(app.views[0].shown, [true, true]);
+        assert_eq!(app.views[0].shown, [true, true, true]);
         // A row of a view without one only chooses it.
         let at = editor_at(&ctx, &mut app, &row("c.tak"));
         let n = steps(&app, 0);
         click_at(&ctx, &mut app, at);
-        assert_eq!((app.active, app.views[1].shown, steps(&app, 0)), (1, [true, true], n), "no action");
+        assert_eq!((app.active, app.views[1].shown, steps(&app, 0)), (1, [true, true, true], n), "no action");
         // × on the laid-over file takes it off; Ctrl+Z puts it back.
         let x = editor_x(&ctx, &mut app, &row("b.tak"));
         click_at(&ctx, &mut app, x);
@@ -11528,16 +11558,16 @@ mod tests {
         click_at(&ctx, &mut by_row, at);
         tag_click(&ctx2, &mut by_tag, "2 b.tak");
         assert_eq!(state(&by_row), state(&by_tag), "the row = the name tag");
-        assert_eq!((by_row.active, by_row.views[0].shown, steps(&by_row, 0)), (0, [true, false], (n.0 + 1, 0)));
+        assert_eq!((by_row.active, by_row.views[0].shown, steps(&by_row, 0)), (0, [true, false, true], (n.0 + 1, 0)));
         assert_eq!(by_row.overlay_note, None);
         assert_eq!(hidden(&by_row), vec![vec![false, true], vec![false]]);
         assert!(editor_lines(&ctx, &mut by_row).contains(&"b.tak · Hidden".to_owned()), "dim with · Hidden at once");
         // One Ctrl+Z puts it back, one Ctrl+Y hides it again, with the same notes.
         for (c, app) in [(&ctx, &mut by_row), (&ctx2, &mut by_tag)] {
             undo_key(c, app);
-            assert_eq!((app.views[0].shown, note(app).as_str()), ([true, true], "Undo · b.tak shown"));
+            assert_eq!((app.views[0].shown, note(app).as_str()), ([true, true, true], "Undo · b.tak shown"));
             redo_key(c, app);
-            assert_eq!((app.views[0].shown, note(app).as_str()), ([true, false], "Redo · b.tak hidden"));
+            assert_eq!((app.views[0].shown, note(app).as_str()), ([true, false, true], "Redo · b.tak hidden"));
         }
         assert_eq!(state(&by_row), state(&by_tag));
         // Row a.tak = name tag 1 (the view's own file).
@@ -11545,10 +11575,10 @@ mod tests {
         click_at(&ctx, &mut by_row, at);
         tag_click(&ctx2, &mut by_tag, "1 a.tak");
         assert_eq!(state(&by_row), state(&by_tag));
-        assert_eq!((by_row.views[0].shown, steps(&by_row, 0).0), ([false, false], n.0 + 2));
+        assert_eq!((by_row.views[0].shown, steps(&by_row, 0).0), ([false, false, true], n.0 + 2));
         assert_eq!(hidden(&by_row), vec![vec![true, true], vec![false]]);
         undo_key(&ctx, &mut by_row);
-        assert_eq!((by_row.views[0].shown, note(&by_row).as_str()), ([true, false], "Undo · a.tak shown"));
+        assert_eq!((by_row.views[0].shown, note(&by_row).as_str()), ([true, false, true], "Undo · a.tak shown"));
         // A file still being read over view 1 has no name tag yet: its rows only choose view 1.
         let d = take_files(&dir, &["d.tak"]).remove(0);
         by_row.activate(1);
@@ -11560,7 +11590,7 @@ mod tests {
             let at = editor_at(&ctx, &mut by_row, text);
             by_row.activate(0);
             click_at(&ctx, &mut by_row, at);
-            assert_eq!((by_row.active, by_row.views[1].shown, steps(&by_row, 0)), (1, [true, true], k), "{text}");
+            assert_eq!((by_row.active, by_row.views[1].shown, steps(&by_row, 0)), (1, [true, true, true], k), "{text}");
         }
         // Once it is on screen (laying it over = one action), its row hides it like name tag 2.
         overlay_arrive(&ctx, &mut by_row, 1);
@@ -11568,7 +11598,7 @@ mod tests {
         by_row.activate(0);
         let at = editor_at(&ctx, &mut by_row, "d.tak");
         click_at(&ctx, &mut by_row, at);
-        assert_eq!((by_row.active, by_row.views[1].shown, steps(&by_row, 0).0), (1, [true, false], k.0 + 2));
+        assert_eq!((by_row.active, by_row.views[1].shown, steps(&by_row, 0).0), (1, [true, false, true], k.0 + 2));
     }
 
     #[test]
@@ -11672,7 +11702,11 @@ mod tests {
 
     /// The file view `k` is reading for its overlay arrives as `take`; two frames.
     fn overlay_arrive_as(ctx: &egui::Context, app: &mut TakViewerApp, k: usize, take: tak_core::tak::Take) {
-        let tx = app.views[k].overlay_load.as_mut().expect("an overlay being read").held.take().expect("a held overlay load");
+        overlay_arrive_at(ctx, app, k, 0, take);
+    }
+
+    fn overlay_arrive_at(ctx: &egui::Context, app: &mut TakViewerApp, k: usize, index: usize, take: tak_core::tak::Take) {
+        let tx = app.views[k].overlay_loads[index].as_mut().expect("an overlay being read").held.take().expect("a held overlay load");
         tx.send(views::LoadMsg::Markers(Ok((tak_core::view_data::ViewData::build(take), vec![])))).unwrap();
         frame_with(ctx, app, vec![]);
         frame_with(ctx, app, vec![]);
@@ -11680,7 +11714,7 @@ mod tests {
 
     /// The overlay of view `k` arrives fitting its file (10 frames, 100 Hz).
     fn overlay_arrive(ctx: &egui::Context, app: &mut TakViewerApp, k: usize) {
-        let p = app.views[k].overlay_load.as_ref().expect("an overlay being read").path.clone();
+        let p = app.views[k].overlay_loads[0].as_ref().expect("an overlay being read").path.clone();
         overlay_arrive_as(ctx, app, k, overlay_take(&p, 9, 100.0));
     }
 
@@ -11713,7 +11747,7 @@ mod tests {
     /// Where marker `m` of view `k`'s overlay is drawn now.
     fn ring_on_screen(app: &TakViewerApp, k: usize, m: usize) -> egui::Pos2 {
         let v = &app.views[k];
-        let o = v.overlay.as_ref().expect("an overlay");
+        let o = v.overlays[0].as_ref().expect("an overlay");
         v.cam.view(v.scene_rect).project(o.data.markers[m].position(v.overlay_frame().unwrap()).unwrap()).unwrap().0
     }
 
@@ -11733,10 +11767,10 @@ mod tests {
         let before = app.history.kinds();
         lay_over(&ctx, &mut app, &f[1]);
         assert_eq!(app.views[0].overlay_target(), Some(f[1].as_path()), "being read on its own (background) load");
-        assert!(app.views[0].overlay.is_none() && app.history.kinds() == before, "not taken before it is on screen");
+        assert!(app.views[0].overlays[0].is_none() && app.history.kinds() == before, "not taken before it is on screen");
         overlay_arrive(&ctx, &mut app, 0);
         assert_eq!(app.views[0].overlay_path(), Some(f[1].as_path()));
-        assert_eq!((app.views[0].shown, app.file_count()), ([true, true], 2));
+        assert_eq!((app.views[0].shown, app.file_count()), ([true, true, true], 2));
         let mut kinds = before.clone();
         kinds.push("Layout".into());
         assert_eq!(app.history.kinds(), kinds, "laying a file over is one action");
@@ -11778,14 +11812,14 @@ mod tests {
         let before = app.history.kinds();
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive_as(&ctx, &mut app, 0, overlay_take(&f[1], 19, 100.0));
-        assert!(app.views[0].overlay.is_none() && app.views[0].overlay_load.is_none());
+        assert!(app.views[0].overlays[0].is_none() && app.views[0].overlay_loads[0].is_none());
         let note = app.overlay_note.clone().expect("a reason in the status bar").0;
         assert_eq!(note, "얹을 수 없어요: 프레임 수가 달라요 (a.tak 10개, b.tak 20개)");
         let out = frame_with(&ctx, &mut app, vec![]);
         assert_eq!(text_rects(&out, &note).len(), 1, "shown in the status bar");
         lay_over(&ctx, &mut app, &f[2]);
         overlay_arrive_as(&ctx, &mut app, 0, overlay_take(&f[2], 9, 120.0));
-        assert!(app.views[0].overlay.is_none());
+        assert!(app.views[0].overlays[0].is_none());
         assert_eq!(app.overlay_note.clone().unwrap().0, "얹을 수 없어요: 프레임 속도가 달라요 (a.tak 100 Hz, c.tak 120 Hz)");
         assert_eq!(app.history.kinds(), before, "a refused file is no action");
         assert_eq!(app.file_count(), 1);
@@ -11804,28 +11838,29 @@ mod tests {
         let primary_document = app.views[1].edit_document.clone().unwrap();
         app.activate(0);
         lay_over(&ctx, &mut app, &f[0]);
-        assert!(app.views[0].overlay.is_none() && app.views[0].overlay_load.is_none());
+        assert!(app.views[0].overlays[0].is_none() && app.views[0].overlay_loads[0].is_none());
         assert!(app.overlay_note.take().unwrap().0.contains("이 화면에 열린 파일"));
 
         // A primary in another view supplies this overlay without another reader.
         lay_over(&ctx, &mut app, &f[1]);
-        assert!(app.views[0].overlay_load.is_none());
-        assert!(std::sync::Arc::ptr_eq(&primary_data, &app.views[0].overlay.as_ref().unwrap().data));
+        assert!(app.views[0].overlay_loads[0].is_none());
+        assert!(std::sync::Arc::ptr_eq(&primary_data, &app.views[0].overlays[0].as_ref().unwrap().data));
         assert!(std::sync::Arc::ptr_eq(&primary_document,
             app.views[0].overlay_owner().unwrap().edit_document.as_ref().unwrap()));
 
         // An overlay can in turn supply other overlays and ordinary primary views.
         lay_over(&ctx, &mut app, &f[2]);
-        overlay_arrive(&ctx, &mut app, 0);
-        let shared_data = app.views[0].overlay.as_ref().unwrap().data.clone();
-        let shared_document = app.views[0].overlay_owner().unwrap().edit_document.clone().unwrap();
+        overlay_arrive_at(&ctx, &mut app, 0, 1, overlay_take(&f[2], 9, 100.0));
+        let second = app.views[0].overlays[1].as_ref().unwrap();
+        let shared_data = second.data.clone();
+        let shared_document = second.owner().edit_document.clone().unwrap();
         lay_over(&ctx, &mut app, &f[2]);
-        assert!(app.views[0].overlay_load.is_none());
+        assert!(!app.views[0].overlay_loading());
         assert!(app.overlay_note.take().unwrap().0.contains("이미 이 화면에 얹혀"));
         app.activate(1);
         lay_over(&ctx, &mut app, &f[2]);
-        assert!(app.views[1].overlay_load.is_none());
-        assert!(std::sync::Arc::ptr_eq(&shared_data, &app.views[1].overlay.as_ref().unwrap().data));
+        assert!(app.views[1].overlay_loads[0].is_none());
+        assert!(std::sync::Arc::ptr_eq(&shared_data, &app.views[1].overlays[0].as_ref().unwrap().data));
         assert!(std::sync::Arc::ptr_eq(&shared_document, app.views[1].overlay_owner().unwrap().edit_document.as_ref().unwrap()));
 
         app.open_side(&ctx, f[2].clone());
@@ -11857,7 +11892,7 @@ mod tests {
         app.activate(0);
         lay_over(&ctx, &mut app, &f[3]);
         overlay_arrive(&ctx, &mut app, 0);
-        let overlay_data = app.views[0].overlay.as_ref().unwrap().data.clone();
+        let overlay_data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
         let overlay_document = app.views[0].overlay_owner().unwrap().edit_document.clone().unwrap();
 
         // An overlay uses a file reference, not one of the four 3D view slots.
@@ -11885,7 +11920,7 @@ mod tests {
         let slot = app.active;
         arrive(&ctx, &mut app, slot);
         lay_over(&ctx, &mut app, &f[MAX_OPEN_FILES - 1]);
-        assert!(app.views[slot].overlay_load.is_some());
+        assert!(app.views[slot].overlay_loads[0].is_some());
         assert_eq!(app.open_file_identities(None).len(), MAX_OPEN_FILES);
         app.new_layout_tab();
         app.open(&ctx, f[MAX_OPEN_FILES].clone());
@@ -11900,12 +11935,104 @@ mod tests {
         assert_eq!(app.views[1].waiting_shared_path(), Some(f[8].as_path()));
         app.activate(0);
         lay_over(&ctx, &mut app, &f[MAX_OPEN_FILES]);
-        assert!(app.views[0].overlay_load.is_none() && app.views[0].overlay.is_none());
+        assert!(app.views[0].overlay_loads[0].is_none() && app.views[0].overlays[0].is_none());
         assert!(app.notice.take().is_some_and(|n| n.contains("30개까지")));
         app.switch_layout_tab(first_tab);
         assert_eq!(app.open_views(), vec![0, 1, 2, 3]);
         assert_eq!(app.file_count(), 8, "refused opens leave existing views and overlays intact");
-        assert!(std::sync::Arc::ptr_eq(&overlay_data, &app.views[0].overlay.as_ref().unwrap().data));
+        assert!(std::sync::Arc::ptr_eq(&overlay_data, &app.views[0].overlays[0].as_ref().unwrap().data));
+    }
+
+    #[test]
+    fn picked_tags_put_two_open_files_over_the_first_pick_as_one_undo() {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("picked_view_overlay");
+        let (mut app, files) = overlay_app(&ctx, &dir.to_path_buf(), &["one.tak", "two.tak", "three.tak"]);
+        for file in &files[1..] {
+            app.open_side(&ctx, file.clone());
+            frame_with(&ctx, &mut app, vec![]);
+            arrive_all(&ctx, &mut app);
+        }
+        let tag = |app: &mut TakViewerApp, slot: usize| {
+            let out = frame_with(&ctx, app, vec![]);
+            let name = files[slot].file_name().unwrap().to_str().unwrap();
+            let scene = app.views[slot].scene_rect;
+            text_rects(&out, name).into_iter().find(|r| scene.contains(r.center())).unwrap().center()
+        };
+        for (order, slot) in [1, 2, 0].into_iter().enumerate() {
+            let at = tag(&mut app, slot);
+            click_with(&ctx, &mut app, at, if order == 0 { Modifiers::CTRL } else { Modifiers::SHIFT });
+            assert_eq!(app.view_pick_order(slot), Some(order + 1));
+        }
+        let at = tag(&mut app, 1);
+        frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE,
+        }]);
+        let out = frame_with(&ctx, &mut app, vec![egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE,
+        }]);
+        let action = text_rects(&out, overlay::VIEW_OVERLAY_MENU).into_iter().next().or_else(|| {
+            text_rects(&frame_with(&ctx, &mut app, vec![]), overlay::VIEW_OVERLAY_MENU).into_iter().next()
+        }).expect("picked tag context menu");
+        let before = steps(&app, 0).0;
+        let source_data = [app.views[2].data.clone().unwrap(), app.views[0].data.clone().unwrap()];
+        click_at(&ctx, &mut app, action.center());
+        assert_eq!(steps(&app, 0), (before + 1, 0));
+        assert_eq!(app.active, 1);
+        for (index, source) in source_data.iter().enumerate() {
+            assert!(std::sync::Arc::ptr_eq(&app.views[1].overlays[index].as_ref().unwrap().data, source));
+        }
+        assert_eq!(app.views[0].path(), Some(files[0].as_path()));
+        assert_eq!(app.views[2].path(), Some(files[2].as_path()));
+        undo_key(&ctx, &mut app);
+        assert!(!app.views[1].has_overlays());
+        redo_key(&ctx, &mut app);
+        assert_eq!(app.views[1].overlay_path_at(0), Some(files[2].as_path()));
+        assert_eq!(app.views[1].overlay_path_at(1), Some(files[0].as_path()));
+        let at = tag(&mut app, 0);
+        click_with(&ctx, &mut app, at, Modifiers::CTRL);
+        assert_eq!(app.view_pick_order(0), Some(1));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
+        assert_eq!(app.view_pick_order(0), None);
+    }
+
+    #[test]
+    fn explorer_fills_two_slots_then_keys_and_tag_three_close_work_independently() {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("three_overlay_slots");
+        let (mut app, mut files) = pair_app(&ctx, &dir.to_path_buf());
+        files.extend(take_files(&dir.to_path_buf(), &["c.tak", "d.tak"]));
+        for (index, file) in files[1..3].iter().enumerate() {
+            lay_over(&ctx, &mut app, file);
+            overlay_arrive_at(&ctx, &mut app, 0, index, pair_take(file, &["M", "N"], false));
+            assert_eq!(app.views[0].overlay_path_at(index), Some(file.as_path()));
+        }
+        lay_over(&ctx, &mut app, &files[3]);
+        assert!(app.overlay_note.as_ref().unwrap().0.contains("3개까지만"));
+        assert!(!app.views[0].overlay_loading());
+        let marker = marker_index(&app, "M");
+        app.views[0].select(marker, false);
+        wait_marker_graph(&ctx, &mut app, 0);
+        let both = app.views[0].lanes.drew().clone();
+        assert_eq!(both.dash_colors, vec![theme::OVERLAY_COLORS.to_vec(); 3]);
+        let tab = app.layout_tabs.active_id().unwrap();
+        app.editor_action(&ctx, crate::ui::open_editors::EditorAction::ToggleShown(tab, 0, 2));
+        assert!(!app.views[0].shown[2]);
+        wait_marker_graph(&ctx, &mut app, 0);
+        let hidden = app.views[0].lanes.drew();
+        assert_eq!(hidden.dash_colors, vec![vec![theme::OVERLAY_COLORS[0]]; 3]);
+        assert_eq!(hidden.ranges, both.ranges);
+        app.editor_action(&ctx, crate::ui::open_editors::EditorAction::ToggleShown(tab, 0, 2));
+        for (i, key) in [Key::Num1, Key::Num2, Key::Num3].into_iter().enumerate() {
+            run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
+            assert!(!app.views[0].shown[i]);
+        }
+        let out = frame_with(&ctx, &mut app, vec![]);
+        let third = text_rects(&out, "3 c.tak · Hidden")[0];
+        click_at(&ctx, &mut app, egui::pos2(third.right() + 14.0, third.center().y));
+        assert!(app.views[0].overlay_path_at(1).is_none());
+        assert_eq!(app.views[0].overlay_path_at(0), Some(files[1].as_path()));
+        assert_eq!(app.views[0].shown, [false, false, true]);
     }
 
     #[test]
@@ -11921,7 +12048,7 @@ mod tests {
         let out = frame_with(&ctx, &mut app, vec![]);
         let t1 = text_rects(&out, "1 a.tak")[0];
         let out = click_at(&ctx, &mut app, t1.center());
-        assert_eq!(app.views[0].shown, [false, true]);
+        assert_eq!(app.views[0].shown, [false, true, true]);
         assert_eq!(text_rects(&out, "1 a.tak · Hidden").len(), 1);
         let out = frame_with(&ctx, &mut app, vec![]);
         let n_dot = dot_on_screen(&app, 0, 1);
@@ -11931,33 +12058,33 @@ mod tests {
         idle(&ctx, &mut app);
         let t1 = text_rects(&out, "1 a.tak · Hidden")[0];
         click_at(&ctx, &mut app, t1.center());
-        assert_eq!(app.views[0].shown, [true, true]);
+        assert_eq!(app.views[0].shown, [true, true, true]);
         // Keys: 2 hides the rings, 1 the dots.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num2)]);
         let out = frame_with(&ctx, &mut app, vec![]);
-        assert_eq!(app.views[0].shown, [true, false]);
+        assert_eq!(app.views[0].shown, [true, false, true]);
         assert_eq!(circles_at(&out, ring_on_screen(&app, 0, 1)), (0, 0));
         assert_eq!(text_rects(&out, "2 b.tak · Hidden").len(), 1);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
-        assert_eq!(app.views[0].shown, [false, false]);
+        assert_eq!(app.views[0].shown, [false, false, true]);
         assert_eq!(steps(&app, 0).0, n + 4, "each hide / show is one action");
         // Undo / redo one by one.
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, false], "Undo · a.tak shown"));
+        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, false, true], "Undo · a.tak shown"));
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, true], "Undo · b.tak shown"));
+        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, true, true], "Undo · b.tak shown"));
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([false, true], "Undo · a.tak hidden"));
+        assert_eq!((app.views[0].shown, note(&app).as_str()), ([false, true, true], "Undo · a.tak hidden"));
         redo_key(&ctx, &mut app);
         redo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, false], "Redo · b.tak hidden"));
+        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, false, true], "Redo · b.tak hidden"));
         // Without an overlay the keys do nothing.
         app.overlay_off(0);
         frame_with(&ctx, &mut app, vec![]);
-        assert_eq!(app.views[0].shown, [true, true], "taking it off shows the first file again");
+        assert_eq!(app.views[0].shown, [true, true, true], "taking it off shows the first file again");
         let k = steps(&app, 0).0;
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
-        assert_eq!((app.views[0].shown, steps(&app, 0).0), ([true, true], k));
+        assert_eq!((app.views[0].shown, steps(&app, 0).0), ([true, true, true], k));
     }
 
     #[test]
@@ -11976,7 +12103,7 @@ mod tests {
         let x = egui::pos2(t2.right() + 4.0 + 10.0, t2.center().y);
         // A click on tag 2 left of the ✕ only hides; the ✕ takes it off.
         click_at(&ctx, &mut app, x);
-        assert_eq!((app.views[0].overlay_target(), app.views[0].shown), (None, [true, true]));
+        assert_eq!((app.views[0].overlay_target(), app.views[0].shown), (None, [true, true, true]));
         assert_eq!(steps(&app, 0).0, n + 1, "one action");
         let out = frame_with(&ctx, &mut app, vec![]);
         assert!(text_rects(&out, "2 b.tak").is_empty() && text_rects(&out, "1 a.tak · Hidden").is_empty());
@@ -11984,7 +12111,7 @@ mod tests {
         undo_key(&ctx, &mut app);
         assert_eq!(note(&app), "Undo · Overlay b.tak");
         overlay_arrive(&ctx, &mut app, 0);
-        assert_eq!((app.views[0].overlay_path(), app.views[0].shown), (Some(f[1].as_path()), [false, true]));
+        assert_eq!((app.views[0].overlay_path(), app.views[0].shown), (Some(f[1].as_path()), [false, true, true]));
         assert_eq!(steps(&app, 0), (n, 1), "its arrival is no action and keeps the redo side");
         redo_key(&ctx, &mut app);
         assert_eq!((app.views[0].overlay_target(), note(&app).as_str()), (None, "Redo · Overlay off"));
@@ -12015,10 +12142,10 @@ mod tests {
         assert_eq!(note(&app), "Undo · Open a.tak · Overlay b.tak");
         assert_eq!(app.views[0].overlay_target(), Some(f[1].as_path()), "coming again");
         // The overlay waits for its view's own file (they are compared on arrival).
-        let tx = app.views[0].overlay_load.as_mut().unwrap().held.take().unwrap();
+        let tx = app.views[0].overlay_loads[0].as_mut().unwrap().held.take().unwrap();
         tx.send(views::LoadMsg::Markers(Ok((tak_core::view_data::ViewData::build(overlay_take(&f[1], 9, 100.0)), vec![])))).unwrap();
         frame_with(&ctx, &mut app, vec![]);
-        assert!(app.views[0].overlay.is_none() && app.views[0].overlay_load.is_some());
+        assert!(app.views[0].overlays[0].is_none() && app.views[0].overlay_loads[0].is_some());
         arrive(&ctx, &mut app, 0);
         assert_eq!((app.views[0].path(), app.views[0].overlay_path()), (Some(f[0].as_path()), Some(f[1].as_path())));
         assert_eq!(steps(&app, 0), (n, 1));
@@ -12123,7 +12250,7 @@ mod tests {
         let wide = app.views[0].scene_rect;
         let narrow = egui::Rect::from_min_size(wide.min, egui::vec2(420.0, wide.height()));
         let t = app.overlay_tags(&ctx, 0, narrow, None).unwrap();
-        assert!(t.tags[1].right() <= narrow.right() && t.close.right() <= narrow.right(), "{:?} {narrow:?}", t.tags);
+        assert!(t.tags[1].right() <= narrow.right() && t.close[0].right() <= narrow.right(), "{:?} {narrow:?}", t.tags);
         assert!(t.labels[0].starts_with("1 00") && t.labels[0].contains('…') && t.labels[0].ends_with(".tak · copy"), "{}", t.labels[0]);
         assert!(t.labels[1].starts_with("2 00") && t.labels[1].ends_with(".tak · raw"), "{}", t.labels[1]);
     }
@@ -12186,7 +12313,7 @@ mod tests {
         frame_with(ctx, &mut app, vec![]);
         lay_over(ctx, &mut app, &f[1]);
         overlay_arrive_as(ctx, &mut app, 0, stick_take(&f[1], b, b_gone));
-        assert!(app.views[0].overlay.is_some());
+        assert!(app.views[0].overlays[0].is_some());
         app
     }
 
@@ -12236,7 +12363,7 @@ mod tests {
         let v = &app.views[0];
         let view = v.cam.view(v.scene_rect);
         let mut at: Vec<egui::Pos2> = v.data.iter().flat_map(|d| d.markers.iter().filter_map(|m| m.position(v.pb.frame))).filter_map(|p| view.project(p).map(|x| x.0)).collect();
-        if let (Some(o), Some(f)) = (v.overlay.as_ref(), v.overlay_frame()) {
+        if let (Some(o), Some(f)) = (v.overlays[0].as_ref(), v.overlay_frame()) {
             at.extend(o.data.markers.iter().filter_map(|m| m.position(f)).filter_map(|p| view.project(p).map(|x| x.0)));
         }
         let (mut dots, mut rings) = (vec![], vec![]);
@@ -12297,7 +12424,7 @@ mod tests {
         };
         assert_eq!(shown(&mut app), (2, 2, 4));
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num2)]);
-        assert_eq!(app.views[0].shown, [true, false]);
+        assert_eq!(app.views[0].shown, [true, false, true]);
         assert_eq!(shown(&mut app), (0, 2, 0), "b hidden: no white sticks, no rings");
         // Shown again; then key 1 hides a: b's white sticks stay, a's sticks go.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num2)]);
@@ -12305,7 +12432,7 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
         assert_eq!(shown(&mut app), (2, 0, 4), "a hidden");
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
-        assert_eq!(app.views[0].shown, [true, true]);
+        assert_eq!(app.views[0].shown, [true, true, true]);
         // Taken off: none of b's lines.
         app.overlay_off(0);
         assert_eq!(shown(&mut app), (0, 2, 0));
@@ -12324,7 +12451,7 @@ mod tests {
             let ring = |m| ring_on_screen(&app, 0, m);
             let dot = |m| dot_on_screen(&app, 0, m);
             assert_eq!(white_line(&shapes, ring(0), ring(1)).len(), 1, "frame {frame}: b's A–B");
-            let b_c = app.views[0].overlay.as_ref().unwrap().data.markers[2].position(frame).is_some();
+            let b_c = app.views[0].overlays[0].as_ref().unwrap().data.markers[2].position(frame).is_some();
             let wbc = if b_c { white_line(&shapes, ring(1), ring(2)).len() } else { 0 };
             let a_c = app.views[0].data.as_ref().unwrap().markers[2].position(frame).is_some();
             let obc = if a_c { own_line(&shapes, dot(1), dot(2)).len() } else { 0 };
@@ -12467,7 +12594,7 @@ mod tests {
         assert_eq!(builds.1, 1);
 
         // Key 2 hides the dashed line, key 1 the solid one; the range never moves.
-        for (key, shown, solid, dashed) in [(Key::Num2, [true, false], 3, 0), (Key::Num1, [false, false], 0, 0), (Key::Num2, [false, true], 0, 6), (Key::Num1, [true, true], 3, 6)] {
+        for (key, shown, solid, dashed) in [(Key::Num2, [true, false, true], 3, 0), (Key::Num1, [false, false, true], 0, 0), (Key::Num2, [false, true, true], 0, 6), (Key::Num1, [true, true, true], 3, 6)] {
             run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
             wait_marker_graph(&ctx, &mut app, 0);
             let d = app.views[0].lanes.drew().clone();
@@ -12903,11 +13030,11 @@ mod tests {
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive_as(&ctx, &mut app, 0, pair_take(&f[1], &["M", "N", "U"], true));
         let both = drawn_graph(&mut app);
-        assert_eq!(both.dash_colors, lane_colors(2));
+        assert_eq!(both.dash_colors, vec![vec![theme::OVERLAY_COLORS[0]; 2]; 3]);
         assert_eq!(both.colors, three.colors);
         assert!(both.legend && both.dashed > 0);
         assert!(near(both.ranges[0], (0.0, 300.0)), "x of N in b (150 mm) is inside: {:?}", both.ranges[0]);
-        for (key, shown) in [(Key::Num2, [true, false]), (Key::Num1, [false, false]), (Key::Num2, [false, true]), (Key::Num1, [true, true])] {
+        for (key, shown) in [(Key::Num2, [true, false, true]), (Key::Num1, [false, false, true]), (Key::Num2, [false, true, true]), (Key::Num1, [true, true, true])] {
             run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
             let d = drawn_graph(&mut app);
             assert_eq!(app.views[0].shown, shown);
@@ -12933,7 +13060,7 @@ mod tests {
             let p = before.point(0, f, x_of_n).expect("lane X drawn");
             frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
             let h = drawn_graph(&mut app);
-            assert_eq!((h.hovered, h.hover_lanes), (Some(graph::Curve { marker: 1, laid_over: false }), 3), "float {float}");
+            assert_eq!((h.hovered, h.hover_lanes), (Some(graph::Curve { marker: 1, file_slot: 0 }), 3), "float {float}");
             assert_eq!(h.hover_text.map(|t| t.0).as_deref(), Some("N"), "float {float}");
             assert_eq!((h.colors, h.ranges), (before.colors.clone(), before.ranges.clone()), "nothing else changes");
             assert_eq!((app.history.undo.len(), app.views[0].pb.frame, &app.views[0].selected), (undo, frame, &selected), "float {float}");

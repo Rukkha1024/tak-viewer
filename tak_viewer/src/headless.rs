@@ -337,7 +337,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
             println!("    process at forceplates: {}", ProcessMemory::describe(memory.1));
         }
         println!("    steps (ms): {}", steps.join(", "));
-        if let Some((file, ms)) = &v.overlay {
+        for (file, ms) in &v.overlays {
             println!("    laid over it: {file}, on screen {:.1} ms after asking", ms.unwrap_or(f64::NAN));
         }
     }
@@ -361,7 +361,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     if BENCH_HOVER.load(std::sync::atomic::Ordering::Relaxed) {
         println!("  hover (--bench-hover): every marker graph hovered on its markers' curves in turn and off them, another every 2nd frame");
     }
-    let laid = st.views.iter().filter(|v| v.overlay.is_some()).count();
+    let laid = st.views.iter().map(|v| v.overlays.len()).sum::<usize>();
     if laid > 0 {
         println!("  files laid over views (white rings drawn while playing): {laid}, files in all: {}", st.views.len() + laid);
     }
@@ -406,7 +406,7 @@ mod tests {
             loaded: true, markers_shown: true, analog_pending: false, overlay_pending: false, error: None,
             views: files.iter().map(|(file, lazy, fallback)| BenchView {
                 file: (*file).to_owned(), markers_ms: Some(20.0), analog_ms: Some(40.0),
-                lazy_analog: *lazy, fallback: fallback.map(str::to_owned), emg_failure: None, steps: vec![], overlay: None,
+                lazy_analog: *lazy, fallback: fallback.map(str::to_owned), emg_failure: None, steps: vec![], overlays: vec![],
             }).collect(),
         }
     }
@@ -486,6 +486,7 @@ fn run_with_probe(mut initial: Vec<PathBuf>, mut auto: Option<AutoShot>, capture
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]));
     let start = Instant::now();
     let mut events: Vec<Event> = Vec::new();
+    let mut release_overlay_menu = None;
     loop {
         if probe.is_none() && start.elapsed() > TIMEOUT {
             eprintln!("headless: stopped after {} s without finishing", TIMEOUT.as_secs());
@@ -510,6 +511,16 @@ fn run_with_probe(mut initial: Vec<PathBuf>, mut auto: Option<AutoShot>, capture
         let out = ctx.run(raw, |ctx| app.frame(ctx));
         let elapsed = t0.elapsed();
         events.extend(app.scene_menu_shot_hover().map(Event::PointerMoved));
+        if let Some(at) = release_overlay_menu.take() {
+            events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Secondary,
+                pressed: false, modifiers: egui::Modifiers::NONE });
+        }
+        if let Some(at) = app.take_overlay_menu_shot() {
+            events.push(Event::PointerMoved(at));
+            events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Secondary,
+                pressed: true, modifiers: egui::Modifiers::NONE });
+            release_overlay_menu = Some(at);
+        }
         if let Some(p) = &mut probe {
             if let Some(trace) = &p.timeline {
                 textures.set(&out.textures_delta);

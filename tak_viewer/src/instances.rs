@@ -20,6 +20,8 @@ pub struct WindowView {
     pub slot: usize,
     pub file: String,
     pub overlay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_3: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<LoadState>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,10 +36,16 @@ impl WindowView {
             slot,
             file,
             overlay,
+            overlay_3: None,
             state: None,
             error: None,
             markers_ms: None,
         }
+    }
+
+    pub fn with_third(mut self, overlay: Option<String>) -> Self {
+        self.overlay_3 = overlay;
+        self
     }
 
     pub fn with_state(mut self, state: LoadState) -> Self {

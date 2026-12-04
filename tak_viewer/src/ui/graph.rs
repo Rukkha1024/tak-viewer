@@ -30,7 +30,7 @@ pub struct Key<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Curve {
     pub marker: usize,
-    pub laid_over: bool,
+    pub file_slot: usize,
 }
 
 /// Width of a curve (points) and of a one-sample dot's radius.
@@ -253,6 +253,7 @@ struct BackgroundSources {
     pair: Option<Pair>,
     more: Vec<Vec<Lane>>,
     more_pairs: Vec<Vec<Lane>>,
+    third: Vec<Vec<Lane>>,
 }
 
 /// One worker prepares every curve of a device graph together, so faint raw extrema and
@@ -264,6 +265,7 @@ struct BackgroundPrepared {
     pair_lanes: Vec<DrawnLane>,
     more_lanes: Vec<Thinned>,
     more_pair_lanes: Vec<Thinned>,
+    third_lanes: Vec<Thinned>,
 }
 
 /// One lane's complete curves: compact solid points first, then a mesh for one marker when
@@ -351,7 +353,7 @@ struct ShapesKey {
     /// Frames in view and the lane's value range (with its padding and the legend strip).
     x: (f64, f64),
     y: (f64, f64, f32),
-    shown: [bool; 2],
+    shown: [bool; 3],
     /// What the cached/promoted triangles depend on too (`curve_shapes`).
     clip: Rect,
     pixels_per_point: f32,
@@ -520,9 +522,30 @@ impl Decorations {
 /// curve is hovered over the same lane, and after the mouse leaves, so hovering in and out
 /// again costs nothing; another curve makes only this one lane's one curve again.
 struct HoverShapes {
+    curve: Curve,
+    lane: LaneShapes,
+}
+
+struct HoverJob {
     key: ShapesKey,
     curve: Curve,
-    shapes: Vec<Shape>,
+    result: std::sync::mpsc::Receiver<HoverShapes>,
+}
+
+fn build_hover(key: ShapesKey, curve: Curve, data: &DrawnLane, color: Color32, map: Map) -> HoverShapes {
+    let mut tess = egui::epaint::Tessellator::new(key.pixels_per_point, key.options, [1, 1], vec![]);
+    tess.set_clip_rect(key.clip);
+    let one = std::iter::once((data, color));
+    let none = std::iter::empty();
+    let (shapes, _drew) = if curve.file_slot > 0 {
+        curve_shapes(&mut tess, one, none, |f| map.x(f), |v| map.y(v), HOVER_W, HOVER_DOT_R, false)
+    } else {
+        curve_shapes(&mut tess, none, one, |f| map.x(f), |v| map.y(v), HOVER_W, HOVER_DOT_R, false)
+    };
+    HoverShapes { curve, lane: LaneShapes {
+        key, shapes: std::sync::Arc::new(shapes), stream: None, promote_after: None,
+        #[cfg(test)] drew: _drew,
+    } }
 }
 
 /// Where a lane's frames and values are on screen (as `show` draws them), for the hover hit
@@ -786,9 +809,12 @@ pub struct Drawn {
     /// Their laid-over file's marker of the same name, dashed, in the same order (`set_more_pairs`;
     /// an empty list = that marker has none).
     more_pairs: Vec<Vec<Lane>>,
+    third: Vec<Vec<Lane>>,
     /// Both as drawn (`thin`), each marker thinned on its own, a few per frame (`Thinned`).
     more_lanes: Vec<Thinned>,
     more_pair_lanes: Vec<Thinned>,
+    third_lanes: Vec<Thinned>,
+    marker_slots: Option<[bool; 3]>,
     /// Counts every change of the thinned points (`ShapesKey::version`).
     version: u64,
     /// Per lane, its curves as painted (`LaneShapes`).
@@ -809,6 +835,7 @@ pub struct Drawn {
     hovered: Option<Curve>,
     /// Per lane, the hovered curve drawn thick (`HoverShapes`).
     hover_shapes: Vec<Option<HoverShapes>>,
+    hover_jobs: Vec<Option<HoverJob>>,
 }
 
 /// The second file laid over a view, for the graph of the selected marker (plan step 9,
@@ -904,6 +931,7 @@ impl Drawn {
             pair: replacement.pair.take(),
             more: std::mem::take(&mut replacement.more),
             more_pairs: std::mem::take(&mut replacement.more_pairs),
+            third: std::mem::take(&mut replacement.third),
         };
         crate::views::drop_later(self.background_sources.replace(sources));
         self.invalidate_background_source();
@@ -922,10 +950,12 @@ impl Drawn {
                             std::mem::replace(&mut self.pair_lanes, prepared.pair_lanes),
                             std::mem::replace(&mut self.more_lanes, prepared.more_lanes),
                             std::mem::replace(&mut self.more_pair_lanes, prepared.more_pair_lanes),
+                            std::mem::replace(&mut self.third_lanes, prepared.third_lanes),
                             std::mem::replace(&mut self.background_primary, prepared.primary),
                             std::mem::replace(&mut self.pair, prepared.sources.pair),
                             std::mem::replace(&mut self.more, prepared.sources.more),
                             std::mem::replace(&mut self.more_pairs, prepared.sources.more_pairs),
+                            std::mem::replace(&mut self.third, prepared.sources.third),
                             self.background_sources.take(),
                         );
                         crate::views::drop_later(Some(retired));
@@ -942,7 +972,7 @@ impl Drawn {
             // all sample scanning, including extrema and overlays, happens on this worker.
             let source = lanes.to_vec();
             let sources = self.background_sources.clone().unwrap_or_else(|| BackgroundSources {
-                pair: self.pair.clone(), more: self.more.clone(), more_pairs: self.more_pairs.clone(),
+                pair: self.pair.clone(), more: self.more.clone(), more_pairs: self.more_pairs.clone(), third: self.third.clone(),
             });
             let wake = ctx.clone();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -956,6 +986,7 @@ impl Drawn {
                     pair_lanes: sources.pair.as_ref().map_or_else(Vec::new, |pair| pair.lanes.iter().map(|lane| thin(lane, &vr, cols)).collect()),
                     more_lanes: all(&sources.more),
                     more_pair_lanes: all(&sources.more_pairs),
+                    third_lanes: all(&sources.third),
                     primary: source,
                     sources,
                 };
@@ -983,6 +1014,16 @@ impl Drawn {
         self.invalidate_background_source();
         self.pair = pair;
         self.key = None;
+    }
+
+    pub fn set_marker_overlays(&mut self, third: Vec<Vec<Lane>>) {
+        self.third = third;
+        self.invalidate_background_source();
+    }
+
+    pub fn set_file_slots(&mut self, shown: [bool; 3]) {
+        self.marker_slots = Some(shown);
+        self.set_shown([shown[0], shown[1]]);
     }
 
     /// Which of the two files are shown now (cheap, every frame).
@@ -1112,21 +1153,23 @@ fn dashes(pts: &[Pos2], dash: f32, gap: f32) -> Vec<Vec<Pos2>> {
 /// Legend of the two line styles at the top right of the first lane `lr` (in the strip kept
 /// free for it): a short solid line and `1`, a short dashed line and `2`, the numbers of the
 /// name tags. A hidden file's part is dim, like its name tag. Shapes and two digits, no hover.
-fn legend_rect(lr: Rect) -> Rect {
+fn legend_rect(lr: Rect, count: usize) -> Rect {
     const SAMPLE: f32 = 18.0;
-    let w = 4.0 + SAMPLE + 4.0 + 7.0 + 10.0 + SAMPLE + 4.0 + 7.0 + 4.0;
+    let w = 8.0 + count as f32 * (SAMPLE + 4.0 + 7.0) + count.saturating_sub(1) as f32 * 10.0;
     Rect::from_min_size(pos2(lr.right() - w - 4.0, lr.top() + 1.0), vec2(w, LEGEND_H - 2.0))
 }
 
-fn legend(painter: &egui::Painter, lr: Rect, shown: [bool; 2]) -> Rect {
+fn legend(painter: &egui::Painter, lr: Rect, shown: [bool; 3], present: [bool; 2]) -> Rect {
     const SAMPLE: f32 = 18.0;
     let font = FontId::proportional(11.0);
-    let r = legend_rect(lr);
+    let r = legend_rect(lr, 1 + present.iter().filter(|&&has| has).count());
     painter.rect_filled(r, 2.0, Color32::from_black_alpha(120));
     let y = r.center().y;
     let mut x = r.left() + 4.0;
     for (i, on) in shown.into_iter().enumerate() {
-        let color = if on { theme::TEXT } else { theme::TEXT.gamma_multiply(0.35) };
+        if i > 0 && !present[i - 1] { continue; }
+        let color = if i == 0 { theme::TEXT } else { theme::OVERLAY_COLORS[i - 1] };
+        let color = if on { color } else { color.gamma_multiply(0.35) };
         let stroke = Stroke::new(1.4_f32, color);
         let line = [pos2(x, y), pos2(x + SAMPLE, y)];
         if i == 0 {
@@ -1136,7 +1179,7 @@ fn legend(painter: &egui::Painter, lr: Rect, shown: [bool; 2]) -> Rect {
                 painter.add(Shape::line(piece, stroke));
             }
         }
-        painter.text(pos2(x + SAMPLE + 4.0, y), Align2::LEFT_CENTER, if i == 0 { "1" } else { "2" }, font.clone(), color);
+        painter.text(pos2(x + SAMPLE + 4.0, y), Align2::LEFT_CENTER, (i + 1).to_string(), font.clone(), color);
         x += SAMPLE + 4.0 + 7.0 + 10.0;
     }
     r
@@ -1149,30 +1192,30 @@ const COLUMN_W: f32 = 2.0;
 
 /// Thin a lane out for a plot `cols` columns wide: of the samples that fall into one column
 /// only the first, the lowest, the highest and the last are kept (in time order), so a spike
-/// is never dropped and the number of points depends on the width (and the number of gaps),
-/// not on how many samples the file has. Also the min / max over the frames in view.
+/// is never dropped. Share columns across runs to bound the number of points even for dense
+/// gaps. Keep each point's original run to avoid joining across gaps.
 fn thin(lane: &Lane, vr: &ViewRange, cols: usize) -> DrawnLane {
     let mut span=crate::bench_timing::span("graph.decimate");span.counts(||(lane.runs.iter().map(Vec::len).sum(),0));
     // (column, first, lowest, highest, last)
-    type Column = (i64, [f64; 2], [f64; 2], [f64; 2], [f64; 2]);
-    fn flush(out: &mut Vec<[f64; 2]>, (_, first, min, max, last): Column) {
-        out.push(first);
-        let (a, b) = if min[0] <= max[0] { (min, max) } else { (max, min) };
-        for p in [a, b] {
-            if p != first && p != last && out.last() != Some(&p) {
-                out.push(p);
-            }
-        }
-        if last != first {
-            out.push(last);
-        }
-    }
+    type Sample = (usize, [f64; 2]);
+    type Column = (i64, Sample, Sample, Sample, Sample);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let per_frame = cols.max(1) as f64 / (vr.hi - vr.lo);
-    let mut runs = Vec::new();
-    for run in lane.runs.iter() {
-        let mut out = Vec::new();
-        let mut cur: Option<Column> = None;
+    let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut last_run = None;
+    let mut flush = |(_, first, min, max, last): Column| {
+        let (a, b) = if min.1[0] <= max.1[0] { (min, max) } else { (max, min) };
+        for (run, point) in [first, a, b, last] {
+            if last_run != Some(run) {
+                runs.push(Vec::new());
+                last_run = Some(run);
+            }
+            let out = runs.last_mut().expect("sample has a run");
+            if out.last().is_none_or(|p| p[0] < point[0]) { out.push(point); }
+        }
+    };
+    let mut cur: Option<Column> = None;
+    for (run_id, run) in lane.runs.iter().enumerate() {
         for p in in_view(run, vr) {
             if p[0] < vr.lo - 1.0 || p[0] > vr.hi + 1.0 || !p[1].is_finite() {
                 continue;
@@ -1181,32 +1224,26 @@ fn thin(lane: &Lane, vr: &ViewRange, cols: usize) -> DrawnLane {
                 lo = lo.min(p[1]);
                 hi = hi.max(p[1]);
             }
-            let col = ((p[0] - vr.lo) * per_frame).floor() as i64;
+            let col = (((p[0] - vr.lo) * per_frame).floor() as i64).clamp(-1, cols as i64);
+            let sample = (run_id, *p);
             match &mut cur {
                 Some((c, _, min, max, last)) if *c == col => {
-                    if p[1] < min[1] {
-                        *min = *p;
+                    if p[1] < min.1[1] {
+                        *min = sample;
                     }
-                    if p[1] > max[1] {
-                        *max = *p;
+                    if p[1] > max.1[1] {
+                        *max = sample;
                     }
-                    *last = *p;
+                    *last = sample;
                 }
                 _ => {
-                    if let Some(done) = cur.take() {
-                        flush(&mut out, done);
-                    }
-                    cur = Some((col, *p, *p, *p, *p));
+                    if let Some(done) = cur.take() { flush(done); }
+                    cur = Some((col, sample, sample, sample, sample));
                 }
             }
         }
-        if let Some(done) = cur.take() {
-            flush(&mut out, done);
-        }
-        if !out.is_empty() {
-            runs.push(out);
-        }
     }
+    if let Some(done) = cur { flush(done); }
     DrawnLane { lo, hi, runs: runs.into() }
 }
 
@@ -1216,6 +1253,33 @@ fn in_view<'a>(run: &'a [[f64; 2]], vr: &ViewRange) -> &'a [[f64; 2]] {
     let a = run.partition_point(|p| p[0] < vr.lo - 1.0);
     let b = run.partition_point(|p| p[0] <= vr.hi + 1.0);
     &run[a..b.max(a)]
+}
+
+/// Gap ranges are sorted and merged. Keep exact marks at ordinary density. For
+/// subpixel gaps, draw their covered columns without scanning all of the ranges.
+fn nav_gap_spans(gaps: &[(i64, i64)], vr: ViewRange, plot: Rect, mut emit: impl FnMut(f32, f32)) {
+    let from = gaps.partition_point(|&(_, end)| (end as f64 + 0.5) < vr.lo);
+    let to = gaps.partition_point(|&(start, _)| (start as f64 - 0.5) <= vr.hi);
+    let gaps = &gaps[from..to.max(from)];
+    let columns = plot.width().ceil().max(1.0) as usize;
+    let x = |f: f64| plot.left() + ((f - vr.lo) / (vr.hi - vr.lo)) as f32 * plot.width();
+    let left = |start: i64| x((start as f64 - 0.5).max(vr.lo));
+    let right = |start, end: i64| x((end as f64 + 0.5).min(vr.hi)).max(left(start) + 1.0);
+    if gaps.len() <= columns {
+        for &(start, end) in gaps { emit(left(start), right(start, end)); }
+        return;
+    }
+    let mut filled = None;
+    for column in 0..columns {
+        let pixel = plot.left() + column as f32;
+        let i = gaps.partition_point(|&(start, end)| right(start, end) <= pixel);
+        if gaps.get(i).is_some_and(|&(start, _)| left(start) < pixel + 1.0) {
+            filled.get_or_insert(pixel);
+        } else if let Some(start) = filled.take() {
+            emit(start, pixel);
+        }
+    }
+    if let Some(start) = filled { emit(start, plot.right()); }
 }
 
 /// One lane's curves (`LaneShapes`): the second file's dashed curves first (the marker's, then the
@@ -1482,9 +1546,9 @@ fn show_inner(
     if ui.is_sizing_pass() || !ui.is_visible() || ui.ctx().will_discard() {
         let with_legend = cache.as_ref().is_some_and(|drawn|
             drawn.pair.as_ref().is_some_and(|pair| !pair.lanes.is_empty())
-                || drawn.more_pairs.iter().any(|lanes| !lanes.is_empty()));
+                || drawn.more_pairs.iter().chain(&drawn.third).any(|lanes| !lanes.is_empty()));
         if with_legend && !lanes.is_empty() {
-            let rect = legend_rect(Rect::from_min_size(plot.min, vec2(plot.width(), lane_h)));
+            let rect = legend_rect(Rect::from_min_size(plot.min, vec2(plot.width(), lane_h)), 3);
             crate::app::key_focus::region(ui, rect, crate::app::key_focus::Target::Blocked);
         }
         return goto;
@@ -1532,12 +1596,21 @@ fn show_inner(
         }
     }
     // Plan step 9: the second file's dashed lines, and which files are shown.
-    let [show_first, show_second] = drawn.pair.as_ref().map_or([true, false], |p| p.shown);
-    let with_legend = !drawn.pair_lanes.is_empty() || drawn.more_pair_lanes.iter().any(|m| !m.lanes.is_empty());
+    let shown = drawn.marker_slots.unwrap_or_else(|| {
+        let [a, b] = drawn.pair.as_ref().map_or([true, false], |p| p.shown);
+        [a, b, false]
+    });
+    let [show_first, show_second, show_third] = shown;
+    let present = [
+        !drawn.pair_lanes.is_empty() || drawn.more_pair_lanes.iter().any(|m| !m.lanes.is_empty()),
+        drawn.third_lanes.iter().any(|m| !m.lanes.is_empty()),
+    ];
+    let with_legend = present[0] || present[1];
     #[cfg(test)]
     let mut drew = Drew { legend: with_legend, bands: spans.len(), ..Drew::default() };
     drawn.shapes.resize_with(lanes.len(), || None);
     drawn.hover_shapes.resize_with(lanes.len(), || None);
+    drawn.hover_jobs.resize_with(lanes.len(), || None);
     let (pixels_per_point, options) = (ui.ctx().pixels_per_point(), ui.ctx().tessellation_options(|o| *o));
     let decoration_geometry = |rect| DecorationGeometry {
         rect, clip: painter.clip_rect(), plot_x: (plot.left(), plot.width()),
@@ -1581,13 +1654,13 @@ fn show_inner(
             .filter_map(|(li, m)| {
                 let rect = lane_rect(li);
                 // Only the lane under the pointer is looked into (a few curves, not every lane).
-                let curves = if rect.contains(p) { curves_in(drawn, li, [show_first, show_second]) } else { Vec::new() };
+                let curves = if rect.contains(p) { curves_in(drawn, li, shown) } else { Vec::new() };
                 Some(HitLane { rect, map: (*m)?, curves })
             })
             .collect();
         // A forced hover is of its marker even where another curve lies on the same spot (a
         // real pointer there would get the earlier marker).
-        drawn.hover_force.map(|k| Curve { marker: k, laid_over: false }).or_else(|| hit(&hit_lanes, p))
+        drawn.hover_force.map(|k| Curve { marker: k, file_slot: 0 }).or_else(|| hit(&hit_lanes, p))
     });
     // A repaint only when what is hovered changes (the mouse moving repaints anyway).
     if hovered != drawn.hovered {
@@ -1597,7 +1670,16 @@ fn show_inner(
 
     for (li, (lane, thinned)) in lanes.iter().zip(&drawn.lanes).enumerate() {
         let lr = lane_rect(li);
-        let dashed = drawn.pair_lanes.get(li);
+        let second_color = |default| if drawn.marker_slots.is_some() { theme::OVERLAY_COLORS[0] } else { default };
+        let dashed_curves = || {
+            let second = drawn.pair_lanes.get(li).map(|d| (d, second_color(lane.color))).into_iter()
+                .chain(drawn.more_pair_lanes.iter().zip(&drawn.more).filter_map(|(p, m)| {
+                    Some((p.lanes.get(li)?, second_color(m.get(li)?.color)))
+                })).filter(|_| show_second);
+            let third = drawn.third_lanes.iter().filter_map(|t| t.lanes.get(li))
+                .map(|lane| (lane, theme::OVERLAY_COLORS[1])).filter(|_| show_third);
+            second.chain(third)
+        };
         let (lo, hi) = ranges[li];
         drawn.decorations.paint_lane(&painter, LaneDecorationKey {
             geometry: decoration_geometry(lr), index: li, lane_h,
@@ -1612,7 +1694,6 @@ fn show_inner(
         };
         let (ylo, yhi) = (map.ylo, map.yhi);
         let keep = if li == 0 && with_legend { LEGEND_H.min(lr.height() * 0.3) } else { 0.0 };
-        let y_of = |v: f64| lr.bottom() - 3.0 - ((v - ylo) / (yhi - ylo)) as f32 * (lr.height() - 6.0 - keep);
         let lane_painter = painter.with_clip_rect(lr);
         // Tint before tessellation can round AA colours differently from tinting an existing
         // mesh. Such painters retain the prior immediate single-marker mesh representation.
@@ -1624,7 +1705,7 @@ fn show_inner(
             lane: lr,
             x: (vr.lo, vr.hi),
             y: (ylo, yhi, keep),
-            shown: [show_first, show_second],
+            shown,
             clip: lane_painter.clip_rect(),
             pixels_per_point,
             options,
@@ -1660,9 +1741,7 @@ fn show_inner(
             }
             if drawn.shapes[li].as_ref().map(|m| &m.key) != Some(&mesh_key) && drawn.mesh_rx[li].is_none() {
                 let _span = crate::bench_timing::span("graph.queue_worker_mesh");
-                let dashed: Vec<_> = dashed.map(|d| (d.clone(),lane.color)).into_iter()
-                    .chain(drawn.more_pair_lanes.iter().zip(&drawn.more).filter_map(|(p,m)| Some((p.lanes.get(li)?.clone(),m.get(li)?.color))))
-                    .filter(|_|show_second).collect();
+                let dashed: Vec<_> = dashed_curves().map(|(lane, color)| (lane.clone(), color)).collect();
                 let solid: Vec<_> = std::iter::once((thinned.clone(),lane.color))
                     .chain(drawn.more_lanes.iter().zip(&drawn.more).filter_map(|(p,m)| Some((p.lanes.get(li)?.clone(),m.get(li)?.color))))
                     .filter(|_|show_first).collect();
@@ -1690,8 +1769,7 @@ fn show_inner(
             // The second file's curves first, dashed, so the first file's solid lines are on
             // top: the (first) marker's, then the other markers' of a graph of several
             // (v0.27.0), all in the lane's color (v0.29.0; v0.27.0 had a color per marker).
-            let more_dashed = drawn.more_pair_lanes.iter().zip(&drawn.more).filter_map(|(p, m)| Some((p.lanes.get(li)?, m.get(li)?.color)));
-            let dashed = dashed.map(|d| (d, lane.color)).into_iter().chain(more_dashed).filter(|_| show_second);
+            let dashed = dashed_curves();
             let more_solid = drawn.more_lanes.iter().zip(&drawn.more).filter_map(|(t, m)| Some((t.lanes.get(li)?, m.get(li)?.color)));
             let solid = std::iter::once((thinned, lane.color)).chain(more_solid).filter(|_| show_first);
             // The dashes' triangles as egui makes them for this lane (`curve_shapes`).
@@ -1734,36 +1812,51 @@ fn show_inner(
             #[cfg(test)]
             drew.add(&m.drew);
         }
-        // v0.29.0: the hovered marker's curve again over the lane's curves, thicker and lighter
-        // (the lane's shapes stay as they are). Made again only for another curve or when the
-        // lane's shapes change: one curve of one lane, a small part of what the lane costs.
+        // One hover job per lane. A late result for a changed pointer or zoom is discarded.
         let Some(c) = hovered else { continue };
-        let kept = drawn.hover_shapes[li].as_ref().is_some_and(|h| h.curve == c && h.key == shapes_key);
-        if !kept {
-            let made = curves_in(drawn, li, [show_first, show_second]).into_iter().find(|(x, _)| *x == c).and_then(|(_, d)| {
-                // Done at once (as the first marker), counted in the frame's graph work by its
-                // points on screen (at most four per 2 pt column, not the file's samples).
-                spend(d.runs.iter().map(Vec::len).sum(), true);
-                let light = theme::lerp(curve_color(drawn, lanes, c.marker, li)?, Color32::WHITE, HOVER_LIGHTEN);
-                let mut tess = egui::epaint::Tessellator::new(pixels_per_point, options, [1, 1], vec![]);
-                tess.set_clip_rect(shapes_key.clip);
-                let one = std::iter::once((d, light));
-                let none = std::iter::empty();
-                let (shapes, _) = if c.laid_over {
-                    curve_shapes(&mut tess, one, none, |f| x_of(f, &vr), y_of, HOVER_W, HOVER_DOT_R, false)
-                } else {
-                    curve_shapes(&mut tess, none, one, |f| x_of(f, &vr), y_of, HOVER_W, HOVER_DOT_R, false)
-                };
-                Some(shapes)
+        let matches = |h: &HoverShapes| h.curve == c && h.lane.key == shapes_key;
+        if let Some(job) = &drawn.hover_jobs[li] {
+            match job.result.try_recv() {
+                Ok(ready) => {
+                    if job.curve == c && job.key == shapes_key {
+                        crate::views::drop_later(drawn.hover_shapes[li].replace(ready));
+                    } else { crate::views::drop_later(Some(ready)); }
+                    drawn.hover_jobs[li] = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => drawn.hover_jobs[li] = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if drawn.hover_jobs[li].is_none() && !drawn.hover_shapes[li].as_ref().is_some_and(matches) {
+            let data = curves_in(drawn, li, shown).into_iter().find(|(x, _)| *x == c).and_then(|(_, d)| {
+                let color = if drawn.marker_slots.is_some() && c.file_slot > 0 { theme::OVERLAY_COLORS[c.file_slot - 1] }
+                    else { curve_color(drawn, lanes, c.marker, li)? };
+                Some((d.clone(), theme::lerp(color, Color32::WHITE, HOVER_LIGHTEN)))
             });
-            drawn.hover_shapes[li] = made.map(|shapes| HoverShapes { key: shapes_key.clone(), curve: c, shapes });
             #[cfg(test)]
             {
                 drew.hover_made += 1;
             }
+            if let Some((data, light)) = data {
+                let key = shapes_key.clone();
+                if cfg!(test) {
+                    drawn.hover_shapes[li] = Some(build_hover(key, c, &data, light, map));
+                } else {
+                    let (tx, result) = std::sync::mpsc::channel();
+                    let wake = ui.ctx().clone();
+                    drawn.hover_jobs[li] = Some(HoverJob { key: key.clone(), curve: c, result });
+                    crate::work_queue::geometry(move || {
+                        let mut ready = build_hover(key, c, &data, light, map);
+                        ready.lane.promote();
+                        ready.lane.stream();
+                        let _ = tx.send(ready);
+                        wake.request_repaint();
+                    });
+                }
+            }
         }
-        if let Some(h) = drawn.hover_shapes[li].as_ref().filter(|h| h.curve == c && h.key == shapes_key) {
-            lane_painter.extend(h.shapes.iter().cloned());
+        if let Some(h) = drawn.hover_shapes[li].as_mut().filter(|h| matches(h)) {
+            h.lane.paint(&lane_painter, None);
             #[cfg(test)]
             {
                 drew.hover_lanes += 1;
@@ -1775,17 +1868,13 @@ fn show_inner(
     let nav = Rect::from_min_max(pos2(rect.left(), rect.bottom() - NAV_H), rect.max);
     drawn.decorations.prepare_nav(&painter, NavDecorationKey { geometry: decoration_geometry(nav), bg: look.nav_bg });
     painter.add(drawn.decorations.nav.as_ref().unwrap().background.clone());
-    for &(a, b) in gaps {
-        let (fa, fb) = (a as f64 - 0.5, b as f64 + 0.5);
-        if fb < vr.lo || fa > vr.hi {
-            continue;
-        }
+    nav_gap_spans(gaps, vr, plot, |left, right| {
         let r = Rect::from_min_max(
-            pos2(x_of(fa.max(vr.lo), &vr), nav.top() + 2.0),
-            pos2(x_of(fb.min(vr.hi), &vr).max(x_of(fa.max(vr.lo), &vr) + 1.0), nav.bottom() - 2.0),
+            pos2(left, nav.top() + 2.0),
+            pos2(right, nav.bottom() - 2.0),
         );
         painter.rect_filled(r, 0.0, theme::NAV_GAP);
-    }
+    });
     painter.extend(drawn.decorations.nav.as_ref().unwrap().ticks.iter().cloned());
     let cx = x_of(frame as f64, &vr);
     if cx >= plot.left() && cx <= plot.right() {
@@ -1793,14 +1882,14 @@ fn show_inner(
     }
     // Plan step 9: which line is which file, over everything (only with the dashed curves).
     if with_legend && !lanes.is_empty() {
-        let legend_rect = legend(&painter, Rect::from_min_size(plot.min, vec2(plot.width(), lane_h)), [show_first, show_second]);
+        let legend_rect = legend(&painter, Rect::from_min_size(plot.min, vec2(plot.width(), lane_h)), shown, present);
         crate::app::key_focus::region(ui, legend_rect, crate::app::key_focus::Target::Blocked);
     }
     // v0.29.0: the hovered marker's name next to the pointer, plain small text (no box: the
     // user's edit of mockup ①), `· 2` for the laid-over file's curve; inside the lanes.
     if let (Some(c), Some(p)) = (hovered, pointer) {
         if let Some(name) = drawn.names.get(c.marker) {
-            let text = if c.laid_over { format!("{name} · 2") } else { name.clone() };
+            let text = if c.file_slot > 0 { format!("{name} · {}", c.file_slot + 1) } else { name.clone() };
             let galley = painter.layout_no_wrap(text, FontId::proportional(HOVER_FONT), theme::HUD_TEXT);
             let at = hover_text_at(p, galley.size(), plot);
             #[cfg(test)]
@@ -1828,14 +1917,14 @@ fn show_inner(
 fn lane_range(drawn: &Drawn, li: usize) -> (f64, f64) {
     let thinned = &drawn.lanes[li];
     let (lo, hi) = drawn.pair_lanes.get(li).map_or((thinned.lo, thinned.hi), |d| (thinned.lo.min(d.lo), thinned.hi.max(d.hi)));
-    let others = drawn.more_lanes.iter().chain(&drawn.more_pair_lanes).filter_map(|m| m.lanes.get(li));
+    let others = drawn.more_lanes.iter().chain(&drawn.more_pair_lanes).chain(&drawn.third_lanes).filter_map(|m| m.lanes.get(li));
     others.fold((lo, hi), |(lo, hi), d| (lo.min(d.lo), hi.max(d.hi)))
 }
 
 /// The curves drawn in lane `li` (v0.29.0 hover), in graph order, each marker's own curve
 /// (`shown[0]`) before its laid-over one (`shown[1]`). A marker whose lanes are not built or
 /// not thinned yet (put off to a later frame) has none.
-fn curves_in(d: &Drawn, li: usize, shown: [bool; 2]) -> Vec<(Curve, &DrawnLane)> {
+fn curves_in(d: &Drawn, li: usize, shown: [bool; 3]) -> Vec<(Curve, &DrawnLane)> {
     let mut out = Vec::new();
     for k in 0..d.names.len() {
         let (own, over) = if k == 0 {
@@ -1843,9 +1932,10 @@ fn curves_in(d: &Drawn, li: usize, shown: [bool; 2]) -> Vec<(Curve, &DrawnLane)>
         } else {
             (d.more_lanes.get(k - 1).and_then(|t| t.lanes.get(li)), d.more_pair_lanes.get(k - 1).and_then(|t| t.lanes.get(li)))
         };
-        for (lane, laid_over, on) in [(own, false, shown[0]), (over, true, shown[1])] {
+        let third = d.third_lanes.get(k).and_then(|t| t.lanes.get(li));
+        for (file_slot, (lane, on)) in [own, over, third].into_iter().zip(shown).enumerate() {
             if let (Some(lane), true) = (lane, on) {
-                out.push((Curve { marker: k, laid_over }, lane));
+                out.push((Curve { marker: k, file_slot }, lane));
             }
         }
     }
@@ -1868,13 +1958,34 @@ fn forced_pointer(drawn: &Drawn, maps: &[Option<Map>], k: usize, frame: i64, plo
     let li = 1.min(maps.len().checked_sub(1)?);
     let m = maps[li]?;
     let x = (m.x(frame as f64) + FORCED_HOVER_DX).clamp(plot.left() + 1.0, plot.right() - 1.0);
-    let (_, own) = curves_in(drawn, li, [true, false]).into_iter().find(|(c, _)| c.marker == k)?;
+    let (_, own) = curves_in(drawn, li, [true, false, false]).into_iter().find(|(c, _)| c.marker == k)?;
     let (top, bottom) = span_at(own, m.frame(x - HOVER_HALF_W), m.frame(x + HOVER_HALF_W), &m)?;
     Some(pos2(x, (top + bottom) / 2.0))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlay_review_fragmented_curves_have_a_pixel_bound_without_bridging_gaps() {
+        use super::*;
+        let cols = 150;
+        let lane = Lane {
+            letter: "X".into(),
+            color: Color32::WHITE,
+            unit: "mm",
+            runs: (0..90_000).map(|i| vec![[2.0 * i as f64, (i % 103) as f64]]).collect::<Vec<_>>().into(),
+        };
+        let range = ViewRange::full(0, 180_000);
+        let thinned = thin(&lane, &range, cols);
+        assert_eq!((thinned.lo, thinned.hi), (0.0, 102.0));
+        assert!(thinned.runs.iter().all(|run| run.len() == 1), "gaps must not become solid lines");
+        assert!(thinned.runs.iter().map(Vec::len).sum::<usize>() <= 4 * (cols + 2));
+        let gaps: Vec<_> = (1..180_000).step_by(2).map(|f| (f, f)).collect();
+        let plot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(150.0, 60.0));
+        let mut marks = Vec::new();
+        super::nav_gap_spans(&gaps, range, plot, |a, b| marks.push((a, b)));
+        assert_eq!(marks, vec![(0.0, 150.0)]);
+    }
     use super::{nice_step, thin, Lane, ViewRange};
     use eframe::egui::Color32;
 
@@ -2851,7 +2962,7 @@ mod tests {
         drawn.push_more(lanes.clone()); // Invalidates an in-flight result of the same range.
         assert!(tx.send(BackgroundPrepared { primary: Vec::new(), sources: Default::default(),
             lanes: Vec::new(), pair_lanes: Vec::new(),
-            more_lanes: Vec::new(), more_pair_lanes: Vec::new() }).is_ok());
+            more_lanes: Vec::new(), more_pair_lanes: Vec::new(), third_lanes: Vec::new() }).is_ok());
         drawn.prepare_background(&lanes, range, 200, key, &ctx);
         assert!(drawn.key.is_none(), "a matching range must not accept an obsolete source generation");
         let watchdog = crate::work_queue::TestWatchdog::new();
@@ -2986,13 +3097,13 @@ mod tests {
         use eframe::egui::{pos2, Rect};
         let m = test_map();
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 100.0));
-        let own = |k| Curve { marker: k, laid_over: false };
+        let own = |k| Curve { marker: k, file_slot: 0 };
         // Marker 0 at 50 (y 50), marker 1 at 60 (y 40.6), marker 2 at 50 too (a tie with 0),
         // marker 0's laid-over curve at 30 (y 68.8), marker 3 only up to frame 400 (a gap after).
         let (a, b, c) = (drawn_lane(vec![flat_run(0, 999, 50.0)]), drawn_lane(vec![flat_run(0, 999, 60.0)]), drawn_lane(vec![flat_run(0, 999, 50.0)]));
         let over = drawn_lane(vec![flat_run(0, 999, 30.0)]);
         let short = drawn_lane(vec![flat_run(0, 400, 80.0)]);
-        let curves = vec![(own(0), &a), (Curve { marker: 0, laid_over: true }, &over), (own(1), &b), (own(2), &c), (own(3), &short)];
+        let curves = vec![(own(0), &a), (Curve { marker: 0, file_slot: 1 }, &over), (own(1), &b), (own(2), &c), (own(3), &short)];
         let lanes = [HitLane { rect, map: m, curves: curves.clone() }];
         assert!((m.y(50.0) - 50.0).abs() < 1e-4 && (m.y(60.0) - 40.6).abs() < 1e-4);
         // On a curve; the tie of markers 0 and 2 goes to 0.
@@ -3001,7 +3112,7 @@ mod tests {
         assert_eq!(hit(&lanes, pos2(500.0, 44.0)), Some(own(1)), "3.4 from marker 1, 6 from marker 0");
         assert_eq!(hit(&lanes, pos2(500.0, 46.0)), Some(own(0)), "4 from marker 0, 5.4 from marker 1");
         // The laid-over (dashed) curve.
-        assert_eq!(hit(&lanes, pos2(500.0, 70.0)), Some(Curve { marker: 0, laid_over: true }));
+        assert_eq!(hit(&lanes, pos2(500.0, 70.0)), Some(Curve { marker: 0, file_slot: 1 }));
         // Farther than the reach: nothing.
         assert_eq!(hit(&lanes, pos2(500.0, 40.6 - HOVER_REACH - 0.5)), None);
         assert_eq!(hit(&lanes, pos2(500.0, 40.6 - HOVER_REACH + 0.5)), Some(own(1)));
@@ -3034,14 +3145,14 @@ mod tests {
         // B thinned, C pushed but not thinned yet (put off to a later frame).
         d.more_lanes = vec![Thinned { key: Some((0, 0, 1)), lanes: vec![drawn_lane(vec![flat_run(0, 9, 3.0)])] }, Thinned::default()];
         let got = |shown| curves_in(&d, 0, shown).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
-        let c = |marker, laid_over| Curve { marker, laid_over };
-        assert_eq!(got([true, true]), vec![c(0, false), c(0, true), c(1, false)]);
-        assert_eq!(got([false, true]), vec![c(0, true)], "the view's own file hidden (key 1)");
-        assert_eq!(got([true, false]), vec![c(0, false), c(1, false)], "the laid-over file hidden (key 2)");
+        let c = |marker, laid_over| Curve { marker, file_slot: usize::from(laid_over) };
+        assert_eq!(got([true, true, false]), vec![c(0, false), c(0, true), c(1, false)]);
+        assert_eq!(got([false, true, false]), vec![c(0, true)], "the view's own file hidden (key 1)");
+        assert_eq!(got([true, false, false]), vec![c(0, false), c(1, false)], "the laid-over file hidden (key 2)");
         // A graph without names (force plate, device): nothing to hover.
         let mut plate = Drawn::default();
         plate.lanes = d.lanes.drain(..).collect();
-        assert!(curves_in(&plate, 0, [true, true]).is_empty());
+        assert!(curves_in(&plate, 0, [true, true, false]).is_empty());
     }
 
     #[test]
@@ -3164,7 +3275,7 @@ mod tests {
         // The pointer on LKNE's curve in the Y lane.
         let p = g.at(1, 2000.0, 50.0);
         let (shapes, d, goto) = g.hover(p);
-        assert_eq!((d.hovered, d.hover_lanes, goto), (Some(Curve { marker: 1, laid_over: false }), 3, None), "hovering takes no click");
+        assert_eq!((d.hovered, d.hover_lanes, goto), (Some(Curve { marker: 1, file_slot: 0 }), 3, None), "hovering takes no click");
         // Its curve again in all three lanes, twice as wide, a little lighter; nothing else changed:
         // without those three lines and the name, the very same shapes.
         let light = |c: Color32| theme::lerp(c, Color32::WHITE, HOVER_LIGHTEN);
@@ -3199,7 +3310,7 @@ mod tests {
         g.frame(vec![]);
         let (lkne, rkne) = (g.at(1, 2000.0, 50.0), g.at(1, 2000.0, -40.0));
         let (_, d, _) = g.hover(lkne);
-        assert_eq!((d.hovered, d.remade), (Some(Curve { marker: 1, laid_over: false }), 0));
+        assert_eq!((d.hovered, d.remade), (Some(Curve { marker: 1, file_slot: 0 }), 0));
         let (_, d, _) = g.frame(vec![eframe::egui::Event::PointerMoved(g.at(1, 2000.0, 20.0))]);
         assert_eq!((d.hovered, d.hover_made, d.remade), (None, 0, 0));
         // Back on LKNE: kept, nothing made; RKNE: its three lanes only.
@@ -3216,14 +3327,14 @@ mod tests {
         let (base, _, _) = g.frame(vec![]);
         // LKNE of the laid-over file at 80.
         let (shapes, d, _) = g.hover(g.at(1, 2000.0, 80.0));
-        assert_eq!((d.hovered, d.hover_lanes), (Some(Curve { marker: 1, laid_over: true }), 3));
+        assert_eq!((d.hovered, d.hover_lanes), (Some(Curve { marker: 1, file_slot: 1 }), 3));
         assert_eq!(d.hover_text.unwrap().0, "LKNE · 2");
         // Dashes are one mesh per lane: three meshes more.
         let meshes = |s: &[eframe::egui::epaint::ClippedShape]| s.iter().filter(|c| matches!(c.shape, eframe::egui::Shape::Mesh(_))).count();
         assert_eq!(meshes(&shapes), meshes(&base) + 3);
         // The view's own LKNE (50) is its own curve still.
         let (_, d, _) = g.hover(g.at(1, 2000.0, 50.0));
-        assert_eq!((d.hovered, d.hover_text.unwrap().0), (Some(Curve { marker: 1, laid_over: false }), "LKNE".to_string()));
+        assert_eq!((d.hovered, d.hover_text.unwrap().0), (Some(Curve { marker: 1, file_slot: 0 }), "LKNE".to_string()));
     }
 
     #[test]
@@ -3282,7 +3393,7 @@ mod tests {
         g.frame(vec![]);
         let v = (2000.0_f64 * 0.01).sin() * 2.0;
         let (shapes, d, _) = g.hover(g.at(1, 2000.0, v));
-        assert_eq!((d.hovered, d.hover_lanes, d.hover_text.map(|t| t.0)), (Some(Curve { marker: 0, laid_over: false }), 3, Some("LASI".to_string())));
+        assert_eq!((d.hovered, d.hover_lanes, d.hover_text.map(|t| t.0)), (Some(Curve { marker: 0, file_slot: 0 }), 3, Some("LASI".to_string())));
         assert_eq!(thick(&shapes).len(), 3);
         // No names (a force plate or device graph): nothing, ever.
         let mut plate = HoverGraph::new(false, false);
@@ -3297,7 +3408,7 @@ mod tests {
         let mut g = HoverGraph::new(true, false);
         g.drawn.set_hover_force(Some(2));
         let (_, d, _) = g.frame(vec![]);
-        assert_eq!((d.hovered, d.hover_lanes), (Some(Curve { marker: 2, laid_over: false }), 3));
+        assert_eq!((d.hovered, d.hover_lanes), (Some(Curve { marker: 2, file_slot: 0 }), 3));
         let m = d.maps[1].unwrap();
         let (text, r) = d.hover_text.unwrap();
         assert_eq!(text, "RKNE");

@@ -168,7 +168,8 @@ pub fn parse(args: &[String]) -> (Option<AutoShot>, Vec<String>) {
                 match args[i + 1].trim() {
                     "1" => hide.push(0),
                     "2" => hide.push(1),
-                    other => eprintln!("--hide: '{other}' is not 1 or 2"),
+                    "3" => hide.push(2),
+                    other => eprintln!("--hide: '{other}' is not 1, 2 or 3"),
                 }
                 i += 2;
             }

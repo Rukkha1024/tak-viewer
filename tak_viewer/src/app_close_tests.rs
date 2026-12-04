@@ -13,7 +13,7 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         app.views[0].select(0, true);
         app.views[0].range = Some((2, 7));
         app.views[0].cam.yaw += 0.4;
-        app.views[0].shown = [false, true];
+        app.views[0].shown = [false, true, true];
         frame_with(&ctx, &mut app, vec![]);
         app.quiet();
         let spot = app.views[0].spot().unwrap();
@@ -21,7 +21,7 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         let data = app.views[0].data.clone().unwrap();
         let document = app.views[0].edit_document.clone().unwrap();
         let file_id = app.views[0].file_id;
-        let overlay_data = app.views[0].overlay.as_ref().unwrap().data.clone();
+        let overlay_data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
         let before = steps(&app, 0).0;
         let layout = dock::shape(&app.dock);
         match entry {
@@ -41,10 +41,10 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         assert!(dock::has(&app.dock, Pane::Empty));
         assert_eq!(steps(&app, 0), (before + 1, 0), "{entry}: close is one action");
         undo_key(&ctx, &mut app);
-        assert!(app.views[0].loading.is_none() && app.views[0].overlay_load.is_none());
+        assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
         assert!(std::sync::Arc::ptr_eq(app.views[0].data.as_ref().unwrap(), &data));
         assert!(std::sync::Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &document));
-        assert!(std::sync::Arc::ptr_eq(&app.views[0].overlay.as_ref().unwrap().data, &overlay_data));
+        assert!(std::sync::Arc::ptr_eq(&app.views[0].overlays[0].as_ref().unwrap().data, &overlay_data));
         assert_eq!(app.views[0].file_id, file_id, "{entry}: undo restores the live file");
         assert_eq!(app.open_views(), vec![0]);
         assert_eq!(dock::shape(&app.dock), layout);
@@ -52,7 +52,7 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         assert_eq!(app.views[0].selection(), selected);
         assert_eq!(app.views[0].range, Some((2, 7)));
         assert_eq!(app.views[0].overlay_path(), Some(files[1].as_path()));
-        assert_eq!(app.views[0].shown, [false, true]);
+        assert_eq!(app.views[0].shown, [false, true, true]);
         assert_eq!(steps(&app, 0), (before, 1));
         redo_key(&ctx, &mut app);
         assert!(app.open_views().is_empty());
@@ -75,7 +75,7 @@ fn last_close_snapshot_survives_later_file_memory_changes() {
     app.settings.file_memory[0].frame = 8;
     app.settings.file_memory[0].selected.clear();
     undo_key(&ctx, &mut app);
-    assert!(app.views[0].loading.is_none() && app.views[0].overlay_load.is_none());
+    assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
     assert_eq!(app.views[0].pb.frame, 3);
     assert_eq!(app.views[0].primary, Some(1));
 }
@@ -90,27 +90,27 @@ fn last_close_repeated_live_restore_keeps_document_range_overlay_and_selection()
     app.views[0].pb.set_frame(6, 0.0);
     app.views[0].select(1, false);
     app.views[0].range = Some((2, 7));
-    app.views[0].shown = [false, true];
+    app.views[0].shown = [false, true, true];
     frame_with(&ctx, &mut app, vec![]);
     let document = app.views[0].edit_document.clone().unwrap();
     let data = app.views[0].data.clone().unwrap();
     let selected = app.views[0].edit_selection_state();
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     undo_key(&ctx, &mut app);
-    assert!(app.views[0].loading.is_none() && app.views[0].overlay_load.is_none());
+    assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
     assert_eq!(app.views[0].edit_selection_state(), selected);
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     assert!(app.open_views().is_empty());
     undo_key(&ctx, &mut app);
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
-    assert!(app.views[0].loading.is_none() && app.views[0].overlay_load.is_none());
+    assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
     assert!(std::sync::Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &document));
     assert!(std::sync::Arc::ptr_eq(app.views[0].data.as_ref().unwrap(), &data));
     assert_eq!(app.views[0].edit_selection_state(), selected);
     assert_eq!(app.views[0].pb.frame, 6);
     assert_eq!(app.views[0].primary, Some(1));
     assert_eq!(app.views[0].range, Some((2, 7)));
-    assert_eq!(app.views[0].shown, [false, true]);
+    assert_eq!(app.views[0].shown, [false, true, true]);
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn last_close_during_quiet_overlay_replacement_preserves_the_incoming_overlay() 
     let (mut app, files) = overlay_app(&ctx, &dir, &["a.tak", "b.tak", "c.tak"]);
     lay_over(&ctx, &mut app, &files[1]);
     overlay_arrive(&ctx, &mut app, 0);
-    lay_over(&ctx, &mut app, &files[2]);
+    app.start_overlay(&ctx, 0, files[2].clone(), false);
     overlay_arrive(&ctx, &mut app, 0);
     undo_key(&ctx, &mut app);
     assert_eq!(app.views[0].overlay_path(), Some(files[2].as_path()));

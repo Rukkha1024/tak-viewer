@@ -455,7 +455,7 @@ fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOpti
     let tak = menu::take(path);
     let writable = menu::may_write(path);
     menu::workspace_file(tak, if tak { writable } else { can_change_file(path, options.open_files) },
-        st.clipboard.is_some() && writable, options.overlay && !options.open_files.contains(&path.to_path_buf()), options.beside)
+        st.clipboard.is_some() && writable, options.overlay, options.beside)
 }
 
 pub(super) fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {

@@ -557,6 +557,8 @@ mod tests {
             shown_b: String::new(),
             file_a: String::new(),
             file_b: String::new(),
+            shown_c: String::new(),
+            file_c: String::new(),
             operation: None,
             expected: None,
         };

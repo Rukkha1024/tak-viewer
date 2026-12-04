@@ -101,7 +101,7 @@ pub(super) fn select_visible(view: &mut View, options: &SceneOptions) {
     let Some(data) = view.data.as_deref() else { return; };
     let rect = view.scene_rect;
     if !rect.is_positive() { return; }
-    let markers: Vec<_> = if view.shown[0] || view.overlay.is_none() {
+    let markers: Vec<_> = if view.shown[0] || !view.has_overlays() {
         // Project with no selected exceptions to the Unlabeled switch.
         scene::project_markers(&view.cam.view(rect), data, view.pb.frame, options, &Default::default())
             .into_iter().filter(|p| rect.contains(p.pos)).map(|p| p.marker).collect()
@@ -149,11 +149,14 @@ impl TakViewerApp {
             }
         }
         // An editing list consumes Esc first. Else preserve the existing range-first rule.
-        if focus != Target::Workspace && !self.explorer.is_renaming(ctx.cumulative_pass_nr())
-            && exact_key(ctx, Key::Escape, false, false, false) {
-            let view = &mut self.views[self.active];
-            if view.range.is_some() { view.range = None; }
-            else { view.clear_selection(); view.picked = None; }
+        if !self.explorer.is_renaming(ctx.cumulative_pass_nr()) {
+            if !self.view_picks.is_empty() && exact_key(ctx, Key::Escape, false, false, false) {
+                self.view_picks.clear();
+            } else if focus != Target::Workspace && exact_key(ctx, Key::Escape, false, false, false) {
+                let view = &mut self.views[self.active];
+                if view.range.is_some() { view.range = None; }
+                else { view.clear_selection(); view.picked = None; }
+            }
         }
     }
 }

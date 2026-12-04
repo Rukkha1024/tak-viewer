@@ -63,13 +63,13 @@ pub struct Group {
 pub struct EditorRowId {
     pub tab_id: u64,
     pub slot: usize,
-    pub overlay: bool,
+    pub file_slot: usize,
     pub path: PathBuf,
 }
 
 impl Group {
     pub fn row_id(&self, index: usize) -> EditorRowId {
-        EditorRowId { tab_id: self.tab_id, slot: self.slot, overlay: index != 0, path: self.entries[index].path.clone() }
+        EditorRowId { tab_id: self.tab_id, slot: self.slot, file_slot: self.entries[index].mark.unwrap_or(0), path: self.entries[index].path.clone() }
     }
 }
 
@@ -158,7 +158,7 @@ pub enum EditorAction {
     /// Close this view's file (× on its own file).
     Close(u64, usize),
     /// Take the file laid over this view off (× on the laid-over file).
-    OverlayOff(u64, usize),
+    OverlayOff(u64, usize, usize),
     /// Add this folder to WORKSPACE (`폴더 추가`).
     AddFolder(PathBuf),
     /// `폴더 추가` while WORKSPACE is full: say why.
@@ -332,8 +332,9 @@ fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &Ed
         return menu::batch(selected.selected.len(), takes.len(), progress, 0, 0, false, true);
     }
     menu::editors_file(menu::take(entry_path(entry)), entry.connected && !entry.loading && menu::may_write(entry_path(entry)),
-        entry.dirty && entry.connected && !entry.loading, row.overlay, entry.add_folder.is_none(),
-        entry.remote.is_none(), groups.len() > 1, groups.iter().any(|g| g.entries.iter().all(|entry| !entry.dirty)))
+        entry.dirty && entry.connected && !entry.loading, row.file_slot > 0, entry.add_folder.is_none(),
+        entry.remote.is_none(), groups.len() > 1, groups.iter().any(|g| g.entries.iter().all(|entry| !entry.dirty)),
+        row.file_slot == 0 && groups.iter().any(|g| g.tab_id == row.tab_id && g.slot == row.slot && g.entries.len() > 1))
 }
 
 fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &EditorSelection, groups: &[Group]) -> Option<EditorAction> {
@@ -375,7 +376,7 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
             p.circle_filled(mark, 4.5, dim(theme::ASSET_COLORS[0]));
         }
         Some(_) => {
-            p.circle_stroke(mark, 4.5, Stroke::new(scene::OVERLAY_RING_W, dim(theme::OVERLAY_RING)));
+            p.circle_stroke(mark, 4.5, Stroke::new(scene::OVERLAY_RING_W, dim(theme::OVERLAY_COLORS[e.mark.expect("overlay mark") - 1])));
         }
         None => file_icon(&p, mark, TAK_ICON),
     }
@@ -438,7 +439,7 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
         return Some(EditorAction::Select { id: g.row_id(j), ctrl: modifiers.ctrl || modifiers.command, shift: modifiers.shift });
     }
     if x_resp.clicked() {
-        return Some(if j == 0 { EditorAction::Close(g.tab_id, g.slot) } else { EditorAction::OverlayOff(g.tab_id, g.slot) });
+        return Some(if j == 0 { EditorAction::Close(g.tab_id, g.slot) } else { EditorAction::OverlayOff(g.tab_id, g.slot, row_id.file_slot - 1) });
     }
     if let Some((dir, _, b)) = button {
         if b.clicked() {
@@ -652,7 +653,7 @@ mod tests {
             for (name, expected) in [
                 ("a.takw", EditorAction::Close(41, 0)),
                 ("b.takw", EditorAction::Close(73, 0)),
-                ("c.takw", EditorAction::OverlayOff(73, 0)),
+                ("c.takw", EditorAction::OverlayOff(73, 0, 0)),
             ] {
                 let at = pos2(CLOSE_X, at_text(&out, name).center().y);
                 run(&ctx, &groups, false, &mut folded, Some(at), false);
@@ -695,7 +696,7 @@ mod tests {
         }
         let x_of = |r: Rect| pos2(CLOSE_X, r.center().y);
         assert_eq!(click(x_of(at_text(&out, "a.takmcopy")), false, &mut folded), Some(EditorAction::Close(17, 0)));
-        assert_eq!(click(x_of(raw), false, &mut folded), Some(EditorAction::OverlayOff(17, 0)));
+        assert_eq!(click(x_of(raw), false, &mut folded), Some(EditorAction::OverlayOff(17, 0, 0)));
         assert_eq!(click(x_of(c), false, &mut folded), Some(EditorAction::Close(17, 2)));
         let add = at_text(&out, ADD_FOLDER).center();
         assert_eq!(click(add, false, &mut folded), Some(EditorAction::AddFolder(PathBuf::from("/x/S02"))));

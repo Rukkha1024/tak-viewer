@@ -83,7 +83,7 @@ impl TakViewerApp {
             current_graph_selection(view)
         };
         let combined = layout == Layout::Combined;
-        let overlay = view.overlay.as_ref().map(|o| (o.path.as_path(), &o.data));
+        let overlay = view.overlays.each_ref().map(|o| o.as_ref().map(|o| (o.path.as_path(), &o.data)));
         view.lanes.prepare_arc(data, view.file_id, &graphed, overlay, view.shown, ui.ctx(), combined);
         let names: Vec<_> = graphed.iter().map(|&k| data.markers[k].name.as_str()).collect();
         let spans = view.comments.spans.get_many(&view.comments.list, view.file_id, &names, view.picked);

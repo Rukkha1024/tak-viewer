@@ -118,6 +118,12 @@ impl TakViewerApp {
         RemoteOwner { tab: self.layout_tabs.active_id(), slot }
     }
 
+    pub(super) fn relocate_remote_reads(&mut self, from: layout_tabs::TabId, to: layout_tabs::TabId, slot: usize) {
+        for read in self.ssh_reads.values_mut() {
+            if read.owner == (RemoteOwner { tab: Some(from), slot }) { read.owner.tab = Some(to); }
+        }
+    }
+
     fn remote_view(&self, owner: RemoteOwner) -> Option<&View> {
         if owner.tab == self.layout_tabs.active_id() { return self.views.get(owner.slot); }
         self.layout_tabs.tab(owner.tab?)?.layout.as_ref()?.views.get(owner.slot)
@@ -505,7 +511,7 @@ impl TakViewerApp {
             if let Some(shared) = self.find_shared_file(&key, slot) {
                 self.next_file_id += 1;
                 self.views[slot].restore = restore;
-                drop_later(self.views[slot].take_overlay());
+                self.remove_view_overlays(slot);
                 drop_later(self.views[slot].show_shared_file(shared, self.next_file_id, self.settings.speed, ctx.input(|i| i.time)));
                 self.views[slot].remote = Some(location);
                 self.views[slot].comments.target = self.views[slot].path().map(|p| Ok(p.to_path_buf()));
@@ -528,7 +534,7 @@ impl TakViewerApp {
             }
             if let Some(i) = self.ssh_cache.iter().position(|c| c.key == key) {
                 let c = self.ssh_cache.remove(i).unwrap();
-                drop_later(self.views[slot].take_overlay());
+                self.remove_view_overlays(slot);
                 self.views[slot].cancel_load();
                 self.views[slot].restore = c.spot.or(restore);
                 self.show_remote(ctx, slot, location, c.data, c.comments);
@@ -577,7 +583,8 @@ impl TakViewerApp {
         let comment_label=self.ssh.documents.get(&location).map(|document|remote_comment_label(&location,document.fixed_len,data.take.file_size));
         let frame = self.ssh_probe_frame;
         let v = self.remote_view_mut(owner)?;
-        drop_later(v.take_overlay());
+        let promotions: Vec<_> = v.overlay_reading_paths().map(|path| Self::bound_overlay_identity(v, path)).collect();
+        drop_later(Some(v.take_overlays()));
         let requested = v.restore.is_none().then(|| data.preview_initial_frame().or(frame)).flatten();
         drop_later(v.show_shared(
             data,
@@ -599,6 +606,7 @@ impl TakViewerApp {
         v.remote_warning = None;
         let document=v.document_id();
         let saved=v.comments.list.clone();
+        self.pending_shared_promotions.extend(promotions);
         if let Some(document)=document {self.remote_edits.entry(document).or_default().saved=saved;}
         Some(file_id)
     }

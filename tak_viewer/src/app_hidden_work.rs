@@ -2,6 +2,7 @@
 //! mutation; frame polling uses the pending sets. Deferred EMG demand is a document event.
 use super::*;
 use layout_tabs::TabId;
+use views::OVERLAY_LIMIT;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use tak_core::edit::DocumentId;
@@ -12,10 +13,10 @@ type Location = (TabId, usize);
 struct Topology {
     primary: Option<PathBuf>,
     primary_ready: bool,
-    overlay: Option<PathBuf>,
-    overlay_loaded: Option<PathBuf>,
-    overlay_ready: bool,
-    overlay_wait: Option<PathBuf>,
+    overlay: [Option<PathBuf>; OVERLAY_LIMIT],
+    overlay_loaded: [Option<PathBuf>; OVERLAY_LIMIT],
+    overlay_ready: [bool; OVERLAY_LIMIT],
+    overlay_wait: [Option<PathBuf>; OVERLAY_LIMIT],
 }
 
 impl Topology {
@@ -26,21 +27,21 @@ impl Topology {
                 && view.loading.is_none()
                 && view.remote_loading.is_none()
                 && view.waiting_shared_path().is_none(),
-            overlay: view.overlay_target().map(Path::to_path_buf),
-            overlay_loaded: view.overlay_shared_target(),
-            overlay_ready: view.overlay.is_some(),
-            overlay_wait: view.overlay_waiting_shared_path().map(Path::to_path_buf),
+            overlay: std::array::from_fn(|i| view.overlay_target_at(i).map(Path::to_path_buf)),
+            overlay_loaded: view.overlays.each_ref().map(|o| o.as_ref().and_then(|o| o.owner().shared_target())),
+            overlay_ready: view.overlays.each_ref().map(Option::is_some),
+            overlay_wait: std::array::from_fn(|i| view.overlay_waiting_path_at(i).map(Path::to_path_buf)),
         }
     }
 }
 
 struct SlotWork {
     primary: Option<DocumentId>,
-    overlay: Option<DocumentId>,
+    overlay: [Option<DocumentId>; OVERLAY_LIMIT],
     saving: bool,
     marker_job: bool,
     primary_analog: bool,
-    overlay_analog: bool,
+    overlay_analog: [bool; OVERLAY_LIMIT],
     topology: Topology,
     editor_revision: u64,
 }
@@ -112,7 +113,10 @@ impl HiddenWork {
     fn unindex_slot(&mut self, location: Location) -> Option<SlotWork> {
         let old = self.slots.remove(&location)?;
         Self::remove_ref(&mut self.primary_aliases, old.primary, location);
-        Self::remove_ref(&mut self.overlay_aliases, old.overlay, location);
+        for (document, analog) in old.overlay.into_iter().zip(old.overlay_analog) {
+            Self::remove_ref(&mut self.overlay_aliases, document, location);
+            if analog { Self::remove_ref(&mut self.analog, document, location); }
+        }
         if old.saving {
             Self::remove_ref(&mut self.saves, old.primary, location);
         }
@@ -121,9 +125,6 @@ impl HiddenWork {
         }
         if old.primary_analog {
             Self::remove_ref(&mut self.analog, old.primary, location);
-        }
-        if old.overlay_analog {
-            Self::remove_ref(&mut self.analog, old.overlay, location);
         }
         self.files.remove(&location);
         self.overlays.remove(&location);
@@ -149,11 +150,11 @@ impl HiddenWork {
             *self.visits.entry(location.0).or_default() += 1;
         }
         view.subscribe_emg_work(&self.wake_tx);
-        if let Some(owner) = view.overlay_owner_mut() {
+        for owner in view.overlay_owners_mut() {
             owner.subscribe_emg_work(&self.wake_tx);
         }
         let primary = view.document_id();
-        let overlay = view.overlay_document_id();
+        let overlay = view.overlays.each_ref().map(|o| o.as_ref().and_then(views::Overlay::document_id));
         let topology = Topology::of(view);
         let editor_changed = self
             .slots
@@ -167,14 +168,14 @@ impl HiddenWork {
         if view.file_work_pending() {
             self.files.insert(location);
         }
-        if view.overlay_load.is_some() || view.overlay_owner().is_some_and(View::file_work_pending)
+        if view.overlay_loading() || view.overlay_owners().any(View::file_work_pending)
         {
             self.overlays.insert(location);
         }
         let saving = ui.has_save();
         let marker_job = ui.has_marker_job();
         let primary_analog = view.analog_work_pending();
-        let overlay_analog = view.overlay_owner().is_some_and(View::analog_work_pending);
+        let overlay_analog = view.overlays.each_ref().map(|o| o.as_ref().is_some_and(|o| o.owner().analog_work_pending()));
         if let Some(document) = primary {
             self.primary_aliases
                 .entry(document)
@@ -190,12 +191,13 @@ impl HiddenWork {
                 self.analog.entry(document).or_default().insert(location);
             }
         }
-        if let Some(document) = overlay {
+        for (document, analog) in overlay.into_iter().zip(overlay_analog) {
+            let Some(document) = document else { continue };
             self.overlay_aliases
                 .entry(document)
                 .or_default()
                 .insert(location);
-            if overlay_analog {
+            if analog {
                 self.analog.entry(document).or_default().insert(location);
             }
         }
@@ -249,7 +251,7 @@ impl TakViewerApp {
                                 DocumentWork::Analog => {
                                     (view.document_id() == Some(document)
                                         && view.analog_work_pending())
-                                        || view.overlay_owner().is_some_and(|owner| {
+                                        || view.overlay_owners().any(|owner| {
                                             owner.document_id() == Some(document)
                                                 && owner.analog_work_pending()
                                         })
@@ -366,25 +368,18 @@ impl TakViewerApp {
         saving
     }
 
-    pub(super) fn overlay_work_locations(&mut self) -> Vec<Location> {
+    pub(super) fn overlay_work_locations(&mut self) -> Vec<(TabId, usize, DocumentId)> {
         self.refresh_hidden_work();
-        let mut pending: Vec<_> = self
-            .overlay_marker_ui
-            .keys()
-            .filter_map(|document| self.hidden_work.overlay_aliases.get(document))
-            .flat_map(|aliases| aliases.iter().copied())
-            .collect();
+        let mut pending: Vec<_> = self.overlay_marker_ui.keys().flat_map(|&document| {
+            self.hidden_work.overlay_aliases.get(&document).into_iter().flatten()
+                .map(move |&(tab, slot)| (tab, slot, document))
+        }).collect();
         if let Some(tab) = self.layout_tabs.active_id() {
-            pending.extend(
-                self.views
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, view)| {
-                        view.overlay_document_id()
-                            .is_some_and(|id| self.overlay_marker_ui.contains_key(&id))
-                    })
-                    .map(|(slot, _)| (tab, slot)),
-            );
+            for (slot, view) in self.views.iter().enumerate() {
+                for document in view.overlay_owners().filter_map(View::document_id) {
+                    if self.overlay_marker_ui.contains_key(&document) { pending.push((tab, slot, document)); }
+                }
+            }
         }
         pending
     }
@@ -407,12 +402,12 @@ impl TakViewerApp {
             .hidden_work
             .slots
             .values()
-            .filter_map(|slot| slot.topology.overlay_wait.clone())
+            .flat_map(|slot| slot.topology.overlay_wait.iter().flatten().cloned())
             .collect();
         paths.extend(
             self.views
                 .iter()
-                .filter_map(|view| view.overlay_waiting_shared_path().map(Path::to_path_buf)),
+                .flat_map(|view| (0..OVERLAY_LIMIT).filter_map(|i| view.overlay_waiting_path_at(i).map(Path::to_path_buf))),
         );
         paths.into_iter().collect()
     }

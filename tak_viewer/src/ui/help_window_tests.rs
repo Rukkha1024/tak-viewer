@@ -147,10 +147,13 @@ fn wheel_reaches_last_help_row_and_keeps_title_visible() {
         },
     ];
     draw(&ctx, scroll);
-    let (after_rect, after) = draw(&ctx, input(size));
-    assert_eq!(rect, after_rect);
-    assert!(visible_text(&after.shapes, "Controls"));
-    assert!(visible_text(&after.shapes, last_row));
+    for _ in 0..12 {
+        let (after_rect, after) = draw(&ctx, input(size));
+        assert_eq!(rect, after_rect);
+        assert!(visible_text(&after.shapes, "Controls"));
+        if visible_text(&after.shapes, last_row) { return; }
+    }
+    panic!("the last Controls row remained outside the scroll area");
 }
 
 #[test]

@@ -562,7 +562,7 @@ mod tests {
             shown_a: "1".into(),
             shown_b: String::new(),
             file_a: "sample.takm|123".into(),
-            file_b: String::new(),
+            file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: Some(format!("test-operation-{id}")),
             expected: None,
         }

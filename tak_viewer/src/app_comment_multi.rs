@@ -19,7 +19,7 @@ impl TakViewerApp {
                 view.comment_selection.set_order(&order);
             };
             update(host);
-            if let Some(owner) = host.overlay_owner_mut() { update(owner); }
+            for owner in host.overlay_owners_mut() { update(owner); }
         }
     }
 
@@ -101,11 +101,7 @@ impl TakViewerApp {
         for c in items {
             let mut event = Event::of(kind, c, capture::local_iso_time(), file_a.clone());
             if kind != EventKind::Add { event.expected = v.comments.list.get(c.id).cloned(); }
-            if let Some(o) = &v.overlay {
-                event.shown_a = if v.shown[0] { "1" } else { "0" }.into();
-                event.shown_b = if v.shown[1] { "1" } else { "0" }.into();
-                event.file_b = comments::file_label(&o.path, o.data.take.file_size);
-            }
+            Self::record_comment_files(v, &mut event);
             events.push(event);
         }
         self.comment_batches.push(PendingBatch { tag, tokens: events.iter().filter_map(|e| e.operation.clone()).collect(), before, selection });
@@ -159,7 +155,7 @@ impl TakViewerApp {
             let batch = self.comment_batches.remove(index);
             let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
             for host in self.views.iter_mut().chain(hidden) {
-                let v = if host.file_id == batch.tag { host } else if let Some(owner) = host.overlay_owner_mut().filter(|owner| owner.file_id == batch.tag) { owner } else { continue };
+                let v = if host.file_id == batch.tag { host } else if let Some(owner) = host.overlay_owners_mut().find(|owner| owner.file_id == batch.tag) { owner } else { continue };
                 v.sync_shared();
                 if let Some(latest) = &done.batch_latest {
                     for (id, _) in &batch.before { v.comments.list.reload_one(*id, latest.get(*id).cloned()); }

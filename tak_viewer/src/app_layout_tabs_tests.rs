@@ -329,8 +329,8 @@ fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reade
         let mut host = View::default();
         let (_tx, rx) = std::sync::mpsc::channel();
         host.show(views::sample_data("reader_carrier.tak", &["M"]), rx, file_id, 1.0, 0.0);
-        host.start_shared_overlay(path.to_path_buf(), shared, false);
-        host.overlay = Some(host.poll_overlay().unwrap().1.unwrap());
+        host.start_shared_overlay(0, path.to_path_buf(), shared, false);
+        host.overlays[0] = Some(host.poll_overlay().unwrap().1.unwrap());
         assert!(view.transfer_primary_work_to_overlay(&mut host));
         drop_later(view.clear());
         *view = host;
@@ -387,10 +387,10 @@ fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reade
 
                 // Restore the older item, leaving the newer sole reader owner closed.
                 if tab {
-                    assert!(app.restore_closed_tab_internal(target_tab));
+                    assert!(app.restore_closed_tab_internal(&ctx, target_tab));
                 } else {
                     assert_eq!(app.layout_tabs.active_id(), Some(target_tab));
-                    assert!(app.restore_closed_view_for_history(target_tab, 0, &target_path, target_file_id));
+                    assert!(app.restore_closed_view_for_history(&ctx, target_tab, 0, &target_path, target_file_id));
                     dock::add_view(&mut app.dock, 0, dock::NOMINAL_AREA);
                     app.activate(0);
                 }

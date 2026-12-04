@@ -117,7 +117,7 @@ impl TakViewerApp {
                     if let Some(document) = view.document_id() {
                         documents.push(document);
                     }
-                    if let Some(owner) = view.overlay_owner() {
+                    for owner in view.overlay_owners() {
                         owner.subscribe_editor_updates(&cache.update_tx);
                         if let Some(document) = owner.document_id() {
                             documents.push(document);
@@ -178,11 +178,11 @@ impl TakViewerApp {
             let Some(own) = view.shared_target() else {
                 continue;
             };
-            let over = if view.overlay_load.is_some() {
-                view.overlay_target().map(Path::to_path_buf)
-            } else {
-                view.overlay_shared_target()
-            };
+            let overlays = std::array::from_fn::<_, { views::OVERLAY_LIMIT }, _>(|index| {
+                view.overlay_loads[index].as_ref().map(|load| load.path.clone())
+                    .or_else(|| view.overlays[index].as_ref().and_then(|o| o.owner().shared_target()))
+            });
+            let has_overlay = overlays.iter().any(Option::is_some);
             let entry = |path: &Path, index: usize| {
                 let remote = (index == 0).then(|| view.remote_loading.as_ref().map(|(_, location, _)| location)
                     .or(view.remote.as_ref()).filter(|location| location.memory_key() == path)).flatten();
@@ -196,23 +196,23 @@ impl TakViewerApp {
                     } else {
                         None
                     },
-                    mark: over.as_ref().map(|_| index),
-                    hidden: view.overlay.is_some() && !view.shown[index],
+                    mark: has_overlay.then_some(index),
+                    hidden: view.has_overlays() && !view.shown[index],
                     loading: if index == 0 {
                         view.loading.is_some()
                     } else {
-                        view.overlay_load.is_some()
+                        view.overlay_loads[index - 1].is_some()
                     },
                     remote: remote.cloned(),
                     connected: remote.is_none_or(|loc| self.ssh.is_connected(&loc.host)),
                     progress: {
-                        let owner = if index == 0 { Some(view) } else { view.overlay_owner() };
+                        let owner = if index == 0 { Some(view) } else { view.overlays[index - 1].as_ref().map(views::Overlay::owner) };
                         owner.filter(|v| v.path() == Some(path)).and_then(View::take_progress)
                     },
                     dirty: if index == 0 {
                         view.marker_dirty() || (view.remote.is_some() && (view.comments.pending > 0 || view.comments.failed.is_some()))
                     } else {
-                        view.overlay_marker_dirty()
+                        view.overlays[index - 1].as_ref().is_some_and(views::Overlay::marker_dirty)
                     },
                     add_folder: if index == 0
                         && (view.remote.is_some() || view.remote_loading.is_some())
@@ -228,7 +228,7 @@ impl TakViewerApp {
                 }
             };
             let mut entries = vec![entry(&own, 0)];
-            entries.extend(over.as_ref().map(|path| entry(path, 1)));
+            entries.extend(overlays.iter().enumerate().filter_map(|(i, path)| Some(entry(path.as_ref()?, i + 1))));
             groups.push(Group {
                 tab_id,
                 tab_name: tab_name.to_owned(),
@@ -267,8 +267,8 @@ impl TakViewerApp {
         match &a {
             EditorAction::Activate(tab, slot) | EditorAction::ToggleShown(tab, slot, _) => {
                 let rows = self.editor_rows();
-                let overlay = matches!(&a, EditorAction::ToggleShown(_, _, 1));
-                if let Some(id) = rows.iter().find(|id| id.tab_id == *tab && id.slot == *slot && id.overlay == overlay).cloned() {
+                let file_slot = if let EditorAction::ToggleShown(_, _, which) = &a { *which } else { 0 };
+                if let Some(id) = rows.iter().find(|id| id.tab_id == *tab && id.slot == *slot && id.file_slot == file_slot).cloned() {
                     self.editor_selection.click(&rows, id, false, false);
                 }
             }
@@ -295,9 +295,9 @@ impl TakViewerApp {
                     self.close_editor(k);
                 }
             }
-            EditorAction::OverlayOff(tab, k) => {
+            EditorAction::OverlayOff(tab, k, index) => {
                 if self.activate_editor_view(tab, k) {
-                    self.overlay_off(k);
+                    self.overlay_off_at(k, index);
                 }
             }
             EditorAction::AddFolder(dir) => {
@@ -332,9 +332,9 @@ impl TakViewerApp {
             |loc| file_ops::remote_path_text(&loc.host, &loc.path));
         match command {
             Save if entry.dirty && !entry.loading && entry.connected => {
-                if row.overlay {
+                if row.file_slot > 0 {
                     if self.activate_editor_view(row.tab_id, row.slot) {
-                        self.with_overlay_owner(ctx, row.slot, |app| app.save_markers(ctx, row.slot, false, false));
+                        self.with_overlay_owner_at(ctx, row.slot, row.file_slot - 1, |app| app.save_markers(ctx, row.slot, false, false));
                     }
                 } else {
                     self.save_editor(ctx, row.tab_id, row.slot);
@@ -370,6 +370,12 @@ impl TakViewerApp {
             CopyName => ctx.copy_text(entry.remote.as_ref().map_or_else(|| file_ops::name_of(&entry.path),
                 |loc| super::explorer_menu_app::remote_name(&loc.path).to_owned())),
             Close => self.begin_editor_batch(ctx, selected, None),
+            RemoveAllOverlays => {
+                let overlays = self.editor_rows().into_iter().filter(|other| {
+                    other.tab_id == row.tab_id && other.slot == row.slot && other.file_slot > 0
+                }).collect();
+                self.begin_editor_batch(ctx, overlays, None);
+            }
             CloseOthers => self.close_other_editors(ctx, row.tab_id, row.slot),
             CloseSaved => self.close_saved_editors(ctx),
             CloseAll => self.close_all_editors(ctx),
@@ -543,7 +549,7 @@ mod tests {
             },
         );
         app.activate(2);
-        app.views[2].overlay = Some(views::Overlay::from_data(
+        app.views[2].overlays[0] = Some(views::Overlay::from_data(
             editor_path("over.tak"),
             views::sample_data(editor_path("over.tak").to_str().unwrap(), &["M"]),
         ));
@@ -629,7 +635,7 @@ mod tests {
             app.views[0].target(),
             Some(editor_path("active.tak").as_path())
         );
-        app.editor_action(&ctx, EditorAction::OverlayOff(first, 2));
+        app.editor_action(&ctx, EditorAction::OverlayOff(first, 2, 0));
         assert_eq!((app.layout_tabs.active_id(), app.active), (Some(first), 2));
         assert!(app.views[2].overlay_target().is_none());
     }

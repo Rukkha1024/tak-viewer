@@ -18,6 +18,17 @@ fn file_identity(path: &Path) -> PathBuf {
     tak_core::takm::canonical_target(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[derive(Clone)]
+pub(super) struct ViewTransfer {
+    pub source: TabId,
+    pub destination: TabId,
+    pub slot: usize,
+    pub original: EditorLayout,
+    pub remaining: EditorLayout,
+    pub active: usize,
+    pub remaining_active: usize,
+}
+
 impl TakViewerApp {
     pub(super) fn notice_open_file_limit(&mut self) {
         self.notice = Some(format!("서로 다른 파일은 전체에서 {MAX_OPEN_FILES}개까지 열 수 있어요. 다른 파일을 닫고 다시 시도해 주세요."));
@@ -92,12 +103,24 @@ impl TakViewerApp {
         for slot in playing { self.views[slot].pb.playing = true; }
     }
     pub(super) fn add_view_file_identities(view: &View, files: &mut HashSet<PathBuf>) {
+        Self::add_view_file_identities_keeping(view, files, |_| true);
+    }
+
+    pub(super) fn add_view_file_identities_keeping(view: &View, files: &mut HashSet<PathBuf>, keep_pending: impl Fn(usize) -> bool) {
         // The displayed source and pending replacement both count until the switch completes.
         if let Some(path) = view.path() { files.insert(Self::bound_primary_identity(view, path)); }
         if let Some(path) = view.shared_target() { files.insert(Self::bound_primary_identity(view, &path)); }
-        if let Some(path) = view.overlay_path() { files.insert(Self::bound_overlay_identity(view, path)); }
-        if let Some(path) = view.overlay_shared_target() { files.insert(Self::bound_overlay_identity(view, &path)); }
-        if let Some(load) = &view.overlay_load { files.insert(Self::bound_overlay_identity(view, &load.path)); }
+        for overlay in view.overlays.iter().flatten() {
+            files.insert(Self::bound_overlay_identity(view, &overlay.path));
+        }
+        for (index, load) in view.overlay_loads.iter().enumerate() {
+            if let Some(load) = load.as_ref().filter(|_| keep_pending(index)) {
+                files.insert(Self::bound_overlay_identity(view, &load.path));
+            }
+        }
+        for owner in view.overlay_owners() {
+            if let Some(path) = owner.shared_target() { files.insert(Self::bound_primary_identity(owner, &path)); }
+        }
     }
 
     pub(super) fn open_file_identities(&self, _exclude_active_slot: Option<usize>) -> HashSet<PathBuf> {
@@ -115,7 +138,7 @@ impl TakViewerApp {
 
     pub(super) fn allow_replace_overlay(&mut self, path: &Path, _slot: usize) -> bool {
         let mut files = self.open_file_identities(None);
-        files.insert(self.admit_identity(path));
+        files.insert(if self.restoring_layout { self.known_identity(path) } else { self.admit_identity(path) });
         if files.len() <= MAX_OPEN_FILES { return true; }
         self.discard_identity_candidate();
         self.notice_open_file_limit();
@@ -151,11 +174,9 @@ impl TakViewerApp {
                 if let Some(ready) = retained.can_adopt_from_view(source) { return Some(ready); }
             }
         }
-        for host in live() {
-            if host.overlay_shared_target().is_some_and(|p| Self::bound_overlay_identity(host, &p) == wanted) {
-                if let Some(owner) = host.overlay_owner() {
-                    if let Some(ready) = retained.can_adopt_from_view(owner) { return Some(ready); }
-                }
+        for owner in live().flat_map(View::overlay_owners) {
+            if owner.shared_target().is_some_and(|p| Self::bound_primary_identity(owner, &p) == wanted) {
+                if let Some(ready) = retained.can_adopt_from_view(owner) { return Some(ready); }
             }
         }
         if self.restoring_layout {
@@ -164,8 +185,8 @@ impl TakViewerApp {
                 if source.shared_target().is_some_and(|p| Self::same_local_path(&p, path)) {
                     if let Some(ready) = retained.can_adopt_from_view(source) { return Some(ready); }
                 }
-                if source.overlay_path().is_some_and(|p| Self::same_local_path(p, path)) {
-                    if let Some(owner) = source.overlay_owner() {
+                for owner in source.overlay_owners() {
+                    if owner.shared_target().is_some_and(|p| Self::same_local_path(&p, path)) {
                         if let Some(ready) = retained.can_adopt_from_view(owner) { return Some(ready); }
                     }
                 }
@@ -183,8 +204,8 @@ impl TakViewerApp {
                 } else if self.file_is_loading_elsewhere(&path, usize::MAX) { return false; }
             }
         }
-        if let Some(path) = view.overlay_shared_target() {
-            let Some(owner) = view.overlay_owner() else { return false; };
+        for owner in view.overlay_owners() {
+            let Some(path) = owner.shared_target() else { continue };
             if let Some(ready) = self.retained_adoption_ready(owner, &path) {
                 if !ready { return false; }
             } else if self.file_is_loading_elsewhere(&path, usize::MAX) { return false; }
@@ -212,18 +233,19 @@ impl TakViewerApp {
                 }
             }
         }
-        if let Some(path) = view.overlay_shared_target() {
+        for owner in view.overlay_owners_mut() {
+            let Some(path) = owner.shared_target() else { continue };
             if let Some(shared) = self.find_shared_file(&path, usize::MAX) {
-                if !view.overlay_owner_mut().is_some_and(|owner| owner.adopt_shared_preserving_state(shared, self.layout_time)) {
+                if !owner.adopt_shared_preserving_state(shared, self.layout_time) {
                     self.notice = Some("겹쳐 본 파일의 편집이나 저장이 아직 끝나지 않았어요. 작업을 마친 뒤 다시 열어 주세요.".into());
                     return false;
                 }
-                view.sync_shared();
             } else if self.file_is_loading_elsewhere(&path, usize::MAX) {
                 self.notice = Some("겹쳐 본 파일을 읽는 중이에요. 읽기가 끝난 뒤 다시 열어 주세요.".into());
                 return false;
             }
         }
+        view.sync_shared();
         true
     }
 
@@ -275,7 +297,7 @@ impl TakViewerApp {
         if self.marker_ui[slot].has_pending_work() { return false; }
         if !outside_tab {
             for other in 0..MAX_VIEWS {
-                if other == slot || self.views[other].overlay_document_id() != Some(document) { continue; }
+                if other == slot || self.views[other].overlay_index(document).is_none() { continue; }
                 let (source, target) = if slot < other {
                     let (left, right) = self.views.split_at_mut(other); (&mut left[slot], &mut right[0])
                 } else {
@@ -287,7 +309,7 @@ impl TakViewerApp {
         for tab in self.layout_tabs.tabs_mut() {
             let Some(runtime) = &mut tab.layout else { continue };
             for target in &mut runtime.views {
-                if target.overlay_document_id() == Some(document) && self.views[slot].transfer_primary_work_to_overlay(target) { return true; }
+                if target.overlay_index(document).is_some() && self.views[slot].transfer_primary_work_to_overlay(target) { return true; }
             }
         }
         false
@@ -295,21 +317,22 @@ impl TakViewerApp {
 
     pub(super) fn has_other_overlay_for_primary(&self, slot: usize, outside_tab: bool) -> bool {
         let Some(document) = self.views[slot].document_id() else { return false };
-        (!outside_tab && self.views.iter().enumerate().any(|(other, view)| other != slot && view.overlay_document_id() == Some(document)))
+        (!outside_tab && self.views.iter().enumerate().any(|(other, view)| other != slot && view.overlay_index(document).is_some()))
             || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter())
-                .any(|view| view.overlay_document_id() == Some(document))
+                .any(|view| view.overlay_index(document).is_some())
     }
 
     pub(super) fn has_other_reference_for_overlay(&self, slot: usize, outside_tab: bool) -> bool {
-        let Some(document) = self.views[slot].overlay_document_id() else { return false };
-        (!outside_tab && self.views.iter().enumerate().any(|(other, view)| other != slot
-            && (view.document_id() == Some(document) || view.overlay_document_id() == Some(document))))
-            || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter())
-                .any(|view| view.document_id() == Some(document) || view.overlay_document_id() == Some(document))
+        self.views[slot].overlay_owners().filter_map(View::document_id).any(|document| {
+            (!outside_tab && self.views.iter().enumerate().any(|(other, view)| other != slot
+                && (view.document_id() == Some(document) || view.overlay_index(document).is_some())))
+                || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter())
+                    .any(|view| view.document_id() == Some(document) || view.overlay_index(document).is_some())
+        })
     }
 
     /// Restore exactly the view that was moved to reopen history by a close action.
-    pub(super) fn restore_closed_view_for_history(&mut self, tab: TabId, slot: usize, path: &Path, file_id: usize) -> bool {
+    pub(super) fn restore_closed_view_for_history(&mut self, ctx: &egui::Context, tab: TabId, slot: usize, path: &Path, file_id: usize) -> bool {
         let item = self.layout_tabs.take_closed_where(|item| match item {
             ClosedItem::View { tab_id, index, view } => *tab_id == tab && *index == slot
                 && view.view.file_id == file_id && view.view.target() == Some(path),
@@ -326,6 +349,7 @@ impl TakViewerApp {
         drop_later(Some(std::mem::replace(&mut self.views[slot], closed.view)));
         drop_later(Some(std::mem::replace(&mut self.marker_ui[slot], closed.marker_ui)));
         self.handoff_closed_file_work(slot);
+        self.resume_reopened_overlay_reads(ctx, slot);
         true
     }
 
@@ -333,7 +357,8 @@ impl TakViewerApp {
     pub(super) fn remember_closed_view_for_history(&mut self, tab: TabId, slot: usize) -> bool {
         if slot >= MAX_VIEWS || self.views[slot].target().is_none() { return false; }
         let layout = dock::editor_layout(&self.dock);
-        let view = std::mem::take(&mut self.views[slot]);
+        let mut view = std::mem::take(&mut self.views[slot]);
+        Self::park_overlay_readers(&mut view, &mut self.pending_shared_promotions);
         let marker_ui = std::mem::take(&mut self.marker_ui[slot]);
         let evicted = self.layout_tabs.record_closed_view(tab, slot, ClosedLayoutView { view, marker_ui, slot, layout });
         drop_later(evicted);
@@ -375,7 +400,7 @@ impl TakViewerApp {
                     if !closed.marker_ui.has_pending_work() {
                         if let Some(candidate) = candidate(&closed.view) { return Some(candidate); }
                     }
-                    if let Some(candidate) = closed.view.overlay_owner().and_then(candidate) { return Some(candidate); }
+                    if let Some(candidate) = closed.view.overlay_owners().find_map(candidate) { return Some(candidate); }
                 }
                 ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
                 ClosedItem::Tab(closed) => {
@@ -384,7 +409,7 @@ impl TakViewerApp {
                         if !runtime.marker_ui[slot].has_pending_work() {
                             if let Some(candidate) = candidate(view) { return Some(candidate); }
                         }
-                        if let Some(candidate) = view.overlay_owner().and_then(candidate) { return Some(candidate); }
+                        if let Some(candidate) = view.overlay_owners().find_map(candidate) { return Some(candidate); }
                     }
                 }
             }
@@ -396,21 +421,17 @@ impl TakViewerApp {
     /// opened or restored primary/overlay sharing its document before the view is used.
     pub(super) fn handoff_closed_file_work(&mut self, slot: usize) {
         let primary = self.views[slot].document_id();
-        let overlay = self.views[slot].overlay_document_id();
-        if primary.is_none() && overlay.is_none() { return; }
+        if primary.is_none() && !self.views[slot].has_overlays() { return; }
         for item in self.layout_tabs.closed_items_mut().rev() {
             let mut transfer = |source: &mut View| {
                 if source.owns_shared_file_work() {
                     if source.document_id().is_some() && source.document_id() == primary {
                         source.transfer_shared_loads(&mut self.views[slot]);
-                    } else if source.document_id().is_some() && source.document_id() == overlay {
+                    } else {
                         source.transfer_primary_work_to_overlay(&mut self.views[slot]);
                     }
                 }
-                if source.overlay_document_id().is_some()
-                    && (source.overlay_document_id() == primary || source.overlay_document_id() == overlay) {
-                    source.transfer_overlay_work_to(&mut self.views[slot]);
-                }
+                source.transfer_overlay_work_to(&mut self.views[slot]);
             };
             match item {
                 ClosedItem::View { view: closed, .. } => transfer(&mut closed.view),
@@ -451,14 +472,14 @@ impl TakViewerApp {
             match item {
                 ClosedItem::View { view: closed, .. } => {
                     if !closed.marker_ui.has_pending_work() { reconcile(&mut closed.view); }
-                    if let Some(owner) = closed.view.overlay_owner_mut() { reconcile(owner); }
+                    for owner in closed.view.overlay_owners_mut() { reconcile(owner); }
                 }
                 ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
                 ClosedItem::Tab(closed) => {
                     if let Some(runtime) = &mut closed.tab.layout {
                         for (slot, view) in runtime.views.iter_mut().enumerate() {
                             if !runtime.marker_ui[slot].has_pending_work() { reconcile(view); }
-                            if let Some(owner) = view.overlay_owner_mut() { reconcile(owner); }
+                            for owner in view.overlay_owners_mut() { reconcile(owner); }
                         }
                     }
                 }
@@ -497,6 +518,7 @@ impl TakViewerApp {
         if self.promote_remote_shared_waiter(ctx, path) { return; }
         if self.find_shared_file(path, usize::MAX).is_some() {
             self.attach_shared_waiters(ctx, path);
+            self.promote_overlay_waiter(ctx, path);
             return;
         }
         if self.file_is_loading_elsewhere(path, usize::MAX) { return; }
@@ -530,6 +552,7 @@ impl TakViewerApp {
                 }
             }
         }
+        self.promote_overlay_waiter(ctx, path);
     }
 
     /// Only tabs with already-running file reads or an explicit EMG request are visited.
@@ -556,8 +579,7 @@ impl TakViewerApp {
             view.poll_comments();
             view.poll_analog();
             if !view.document_id().is_some_and(|id| saving.contains(&id)) { view.request_emg(ctx); }
-            let overlay_can_start = !view.overlay_document_id().is_some_and(|id| saving.contains(&id));
-            view.poll_overlay_file_work_gated(ctx, overlay_can_start);
+            view.poll_overlay_file_work_gated(ctx, |id| !id.is_some_and(|id| saving.contains(&id)));
             self.reindex_hidden_slot(tab, slot);
         }
         for path in arrived {
@@ -600,7 +622,7 @@ impl TakViewerApp {
         self.focused_tab = focused;
         self.type_strip = strip;
         if let Some(mut prompt) = prompt {
-            if self.overlay_prompt_slot().is_some() { self.dirty_prompt = Some(prompt); return; }
+            if self.overlay_prompt().is_some() { self.dirty_prompt = Some(prompt); return; }
             self.views[prompt.slot].sync_shared();
             if prompt.saving && !self.marker_saving(prompt.slot) {
                 prompt.saving = false;
@@ -747,6 +769,7 @@ impl TakViewerApp {
         }
         dock::set_editor_layout(&mut self.dock, &runtime.layout);
         self.views = runtime.views;
+        self.view_picks.clear();
         self.marker_ui = runtime.marker_ui;
         self.settings.graph_boxes = runtime.graph_boxes;
         self.settings.plate_boxes = runtime.plate_boxes;
@@ -774,6 +797,42 @@ impl TakViewerApp {
         if !self.layout_tabs.activate(id) { return false; }
         let runtime = self.layout_tabs.active_mut().and_then(|tab| tab.layout.take()).unwrap_or_default();
         self.install_layout_runtime(runtime);
+        true
+    }
+
+    pub(super) fn transfer_layout_view(&mut self, transfer: &ViewTransfer, forward: bool) -> bool {
+        let ViewTransfer { source, destination, slot, original, remaining, active, remaining_active } = transfer;
+        let (&from, &to) = if forward { (source, destination) } else { (destination, source) };
+        let slot = *slot;
+        let contains = |tab| {
+            let view = if self.layout_tabs.active_id() == Some(tab) { &self.views[slot] }
+                else { &self.layout_tabs.tab(tab)?.layout.as_ref()?.views[slot] };
+            Some(view.target().is_some())
+        };
+        if contains(from) != Some(true) || contains(to) != Some(false) { return false; }
+        if self.layout_tabs.active_id() != Some(from) { self.switch_layout_tab_internal(from); }
+        let other = self.layout_tabs.tab_mut(to).and_then(|tab| tab.layout.as_mut()).expect("inactive destination");
+        std::mem::swap(&mut self.views[slot], &mut other.views[slot]);
+        std::mem::swap(&mut self.marker_ui[slot], &mut other.marker_ui[slot]);
+        std::mem::swap(&mut self.settings.graph_boxes[slot], &mut other.graph_boxes[slot]);
+        std::mem::swap(&mut self.settings.plate_boxes[slot], &mut other.plate_boxes[slot]);
+        std::mem::swap(&mut self.settings.plate_channels[slot], &mut other.plate_channels[slot]);
+        if forward {
+            dock::set_editor_layout(&mut self.dock, remaining);
+            self.active = *remaining_active;
+            other.layout = EditorLayout::Leaf { slots: vec![slot as u8], active: slot as u8 };
+            other.active = slot;
+        } else {
+            dock::set_editor_layout(&mut self.dock, &EditorLayout::Empty);
+            self.active = 0;
+            other.layout = original.clone();
+            other.active = *active;
+        }
+        if let Some(failure) = self.window_failures.remove(&(from, slot)) { self.window_failures.insert((to, slot), failure); }
+        self.relocate_remote_reads(from, to, slot);
+        self.switch_layout_tab_internal(to);
+        self.editor_selection.retain(&self.editor_rows());
+        self.observe(false);
         true
     }
 
@@ -819,7 +878,7 @@ impl TakViewerApp {
     }
 
     /// Move a closed whole tab back to the strip without rereading its loaded file data.
-    pub(super) fn restore_closed_tab_internal(&mut self, id: TabId) -> bool {
+    pub(super) fn restore_closed_tab_internal(&mut self, ctx: &egui::Context, id: TabId) -> bool {
         if !self.allow_restore_tab(id) { return false; }
         let Some(mut closed) = self.layout_tabs.take_closed_tab(id) else { return false };
         if let Some(runtime) = &mut closed.tab.layout {
@@ -836,7 +895,10 @@ impl TakViewerApp {
         let restored = self.layout_tabs.restore_tab(closed);
         let runtime = self.layout_tabs.tab_mut(restored).and_then(|tab| tab.layout.take()).unwrap_or_default();
         self.install_layout_runtime(runtime);
-        for slot in 0..MAX_VIEWS { self.handoff_closed_file_work(slot); }
+        for slot in 0..MAX_VIEWS {
+            self.handoff_closed_file_work(slot);
+            self.resume_reopened_overlay_reads(ctx, slot);
+        }
         self.pending_shared_promotions.extend(self.views.iter().filter_map(|v| v.waiting_shared_path().map(Path::to_path_buf)));
         true
     }
@@ -860,7 +922,10 @@ impl TakViewerApp {
             }
         }
         if was_active { self.stash_layout_runtime(); }
-        let Some(closed) = self.layout_tabs.take_tab(id) else { return false };
+        let Some(mut closed) = self.layout_tabs.take_tab(id) else { return false };
+        if let Some(runtime) = &mut closed.tab.layout {
+            for view in &mut runtime.views { Self::park_overlay_readers(view, &mut self.pending_shared_promotions); }
+        }
         let evicted = self.layout_tabs.remember_closed(ClosedItem::Tab(closed));
         drop_later(evicted);
         if was_active {
@@ -973,7 +1038,7 @@ impl TakViewerApp {
             Item::Tab(id) => {
                 let before_active = self.layout_tabs.active_id();
                 self.observe(true);
-                if self.restore_closed_tab_internal(id) {
+                if self.restore_closed_tab_internal(ctx, id) {
                     self.observe(false);
                     if !self.no_persist {
                         if let Some(snapshot) = self.tab_undo_snapshot(id) {
@@ -1022,6 +1087,7 @@ impl TakViewerApp {
                 self.views[use_slot] = closed.view;
                 self.marker_ui[use_slot] = closed.marker_ui;
                 self.handoff_closed_file_work(use_slot);
+                self.resume_reopened_overlay_reads(ctx, use_slot);
                 if let Some(path) = self.views[use_slot].waiting_shared_path() { self.pending_shared_promotions.push(path.to_path_buf()); }
                 fn slots(layout: &EditorLayout, out: &mut Vec<u8>) {
                     match layout {

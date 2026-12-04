@@ -11,7 +11,7 @@ fn editor_batch_close_is_one_action_and_reopens_as_one_recent_item() {
     app.views[0].range = Some((2, 7));
     app.views[0].labels.list_selection[0].anchor = Some([2; 16]);
     let anchors = app.views[0].labels.list_selection.clone();
-    app.views[0].shown = [false, true];
+    app.views[0].shown = [false, true, true];
     app.select_all_editors();
     let selection = app.editor_selection.clone();
     let layout = dock::shape(&app.dock);
@@ -21,21 +21,21 @@ fn editor_batch_close_is_one_action_and_reopens_as_one_recent_item() {
     assert_eq!(steps(&app, 0).0, before + 1, "one close action including the list selection");
     undo_key(&ctx, &mut app);
     arrive_all(&ctx, &mut app);
-    if app.views[0].overlay_load.is_some() { overlay_arrive(&ctx, &mut app, 0); }
+    if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
     assert_eq!(app.open_views().len(), 2);
     assert_eq!(app.views[0].pb.frame, 6);
     assert_eq!(app.views[0].primary, Some(1));
     assert_eq!(app.views[0].range, Some((2, 7)));
     assert_eq!(app.views[0].labels.list_selection, anchors);
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
-    assert_eq!(app.views[0].shown, [false, true]);
+    assert_eq!(app.views[0].shown, [false, true, true]);
     assert_eq!(app.editor_selection, selection);
     assert_eq!(dock::shape(&app.dock), layout);
     redo_key(&ctx, &mut app);
     assert!(app.open_views().is_empty());
     run_frame(&ctx, &mut app, &[(Modifiers { ctrl: true, shift: true, ..Modifiers::NONE }, Key::T)]);
     arrive_all(&ctx, &mut app);
-    if app.views[0].overlay_load.is_some() { overlay_arrive(&ctx, &mut app, 0); }
+    if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
     assert_eq!(app.open_views().len(), 2);
     assert_eq!(app.editor_selection, selection);
     assert_eq!(app.views[0].labels.list_selection, anchors);
@@ -51,7 +51,7 @@ fn editor_batch_overlay_only_keeps_both_base_views_and_restores_with_one_undo() 
     let _dir_guard = comment_dir("editor_batch_overlay");
     let dir = _dir_guard.to_path_buf();
     let (mut app, files) = editors_app(&ctx, &dir);
-    let id = app.editor_rows().into_iter().find(|id| id.overlay).unwrap();
+    let id = app.editor_rows().into_iter().find(|id| id.file_slot > 0).unwrap();
     let shown = app.views[0].shown;
     app.editor_action(&ctx, EditorAction::Select { id: id.clone(), ctrl: true, shift: false });
     assert_eq!(app.views[0].shown, shown, "modified selection must not toggle visibility");
@@ -61,7 +61,7 @@ fn editor_batch_overlay_only_keeps_both_base_views_and_restores_with_one_undo() 
     assert!(app.views[0].overlay_target().is_none());
     assert_eq!(steps(&app, 0).0, before + 1);
     undo_key(&ctx, &mut app);
-    if app.views[0].overlay_load.is_some() { overlay_arrive(&ctx, &mut app, 0); }
+    if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
     assert!(app.editor_selection.selected.contains(&id));
 }
@@ -98,7 +98,7 @@ fn editor_batch_discard_then_cancel_preserves_all_views_and_both_pending_documen
     assert_eq!(steps(&app, 0).0, before + 1);
     undo_key(&ctx, &mut app);
     arrive_all(&ctx, &mut app);
-    if app.views[0].overlay_load.is_some() { overlay_arrive(&ctx, &mut app, 0); }
+    if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
     assert!(app.views[0].comments.failed.is_none(), "discarded edits stay discarded after undo");
     assert!(app.views[1].comments.failed.is_none());
 }
@@ -121,13 +121,13 @@ fn editor_batch_reopen_uses_free_slots_and_preserves_a_file_opened_later() {
     assert!(app.dock.find_tab(&Pane::Labeling).is_none(), "reopening tab layouts preserves current shared side panels");
     arrive_all(&ctx, &mut app);
     let rows = app.editor_rows();
-    let overlay = rows.iter().find(|row| row.overlay).expect("the original overlay occurrence is restored");
+    let overlay = rows.iter().find(|row| row.file_slot > 0).expect("the original overlay occurrence is restored");
     assert_eq!(app.layout_tabs.active_id(), Some(overlay.tab_id));
-    if app.views[overlay.slot].overlay_load.is_some() { overlay_arrive(&ctx, &mut app, overlay.slot); }
+    if app.views[overlay.slot].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, overlay.slot); }
     assert!(app.views[overlay.slot].overlay_target().is_some());
     assert_eq!(rows.len(), 4, "two original base views, their overlay, and the later file");
     assert_eq!(app.open_views().len(), 2, "the original two-view tab is restored separately");
-    let later_row = rows.iter().find(|row| row.path == later && !row.overlay).expect("the later file keeps its own tab/view occurrence");
+    let later_row = rows.iter().find(|row| row.path == later && row.file_slot == 0).expect("the later file keeps its own tab/view occurrence");
     assert_ne!(later_row.tab_id, overlay.tab_id);
     assert_eq!(app.editor_selection.selected.len(), 3);
 }
@@ -247,11 +247,11 @@ fn editor_batch_overlay_final_dirty_reference_prompts_before_unloading() {
     app.close_view(0);
     assert!(app.dirty_prompt.is_none());
     app.observe(false);
-    let row = app.editor_rows().into_iter().find(|row| row.overlay).unwrap();
+    let row = app.editor_rows().into_iter().find(|row| row.file_slot > 0).unwrap();
     app.editor_selection.selected.insert(row.clone());
     app.close_selected_editors(&ctx);
     assert!(app.dirty_prompt.is_some());
-    assert_eq!(app.overlay_prompt_slot(), Some(1));
+    assert_eq!(app.overlay_prompt(), Some((1, 0)));
     assert!(app.views[1].overlay_target().is_some());
     app.cancel_dirty_transition(&ctx);
     assert!(app.views[1].overlay_target().is_some());
@@ -263,7 +263,7 @@ fn editor_batch_overlay_final_dirty_reference_prompts_before_unloading() {
     assert!(!document.lock().unwrap().is_dirty());
     app.undo_redo(&ctx, false);
     assert_eq!(app.views[1].overlay_target(), Some(files[0].as_path()));
-    if app.views[1].overlay_load.is_some() { overlay_arrive(&ctx, &mut app, 1); }
+    if app.views[1].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 1); }
     assert_eq!(app.views[1].overlay_target(), Some(files[0].as_path()));
     assert!(!document.lock().unwrap().is_dirty(), "discarded edits stay discarded after undo");
 }
@@ -320,7 +320,7 @@ fn editor_batch_undo_and_recent_reopen_restore_tab_order_with_shared_overlays() 
     assert_eq!(order_before, vec![first, second]);
     let rows_before = app.editor_rows();
     assert_eq!(rows_before.len(), 5);
-    assert_eq!(rows_before.iter().filter(|row| row.overlay).count(), 2);
+    assert_eq!(rows_before.iter().filter(|row| row.file_slot > 0).count(), 2);
     app.select_all_editors();
     let selected_before = app.editor_selection.clone();
     app.close_selected_editors(&ctx);
@@ -374,7 +374,7 @@ fn editor_batch_three_custom_ordered_tabs_restore_after_all_tabs_exist() {
     assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), original_order);
     let original_rows = app.editor_rows();
     assert_eq!(original_rows.len(), 7);
-    assert_eq!(original_rows.iter().filter(|row| row.overlay).count(), 3);
+    assert_eq!(original_rows.iter().filter(|row| row.file_slot > 0).count(), 3);
     app.select_all_editors();
     let original_selection = app.editor_selection.clone();
     app.close_selected_editors(&ctx);

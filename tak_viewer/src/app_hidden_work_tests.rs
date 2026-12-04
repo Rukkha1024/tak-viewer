@@ -6,7 +6,7 @@ fn hidden_work_idle_hidden_tabs_receive_zero_work_visits_across_600_frames() {
     let mut app = one_view(&ctx);
     let mut hidden = Vec::new();
     for index in 0..MAX_OPEN_FILES / 2 {
-        app.views[0].overlay = Some(views::Overlay::from_data(
+        app.views[0].overlays[0] = Some(views::Overlay::from_data(
             format!("idle_overlay_{index}.tak").into(),
             views::sample_data(&format!("idle_overlay_{index}.tak"), &["M"]),
         ));
@@ -109,9 +109,9 @@ fn hidden_work_indexed_hidden_file_comment_and_overlay_work_finishes_then_become
     app.hold_loads = true;
     app.views[0].hold_load("hidden_arrival.takm".into(), None);
     let marker_tx = app.views[0].held.take().unwrap();
-    app.views[0].hold_overlay("hidden_overlay.tak".into(), false);
+    app.views[0].hold_overlay(0, "hidden_overlay.tak".into(), false);
     let overlay_tx = app.views[0]
-        .overlay_load
+        .overlay_loads[0]
         .as_mut()
         .unwrap()
         .held
@@ -294,8 +294,8 @@ fn hidden_work_explicit_shared_emg_wakes_only_hidden_owner_including_late_subscr
                     1.0,
                     0.0,
                 );
-                host.start_shared_overlay(path.clone(), shared.clone(), false);
-                host.overlay = Some(host.poll_overlay().unwrap().1.unwrap());
+                host.start_shared_overlay(0, path.clone(), shared.clone(), false);
+                host.overlays[0] = Some(host.poll_overlay().unwrap().1.unwrap());
                 assert!(app.views[0].transfer_primary_work_to_overlay(&mut host));
                 app.views[0] = host;
             }
@@ -394,13 +394,13 @@ fn hidden_work_overlay_replacement_arrival_wakes_follower_without_another_layout
     let mut app = one_view(&ctx);
     app.hold_loads = true;
     let source = app.layout_tabs.active_id().unwrap();
-    app.views[0].overlay = Some(views::Overlay::from_data(
+    app.views[0].overlays[0] = Some(views::Overlay::from_data(
         "previous_overlay.tak".into(),
         views::sample_data("previous_overlay.tak", &["M"]),
     ));
-    app.views[0].hold_overlay("replacement_overlay.tak".into(), false);
+    app.views[0].hold_overlay(0, "replacement_overlay.tak".into(), false);
     let sender = app.views[0]
-        .overlay_load
+        .overlay_loads[0]
         .as_mut()
         .unwrap()
         .held
@@ -416,7 +416,7 @@ fn hidden_work_overlay_replacement_arrival_wakes_follower_without_another_layout
         0.0,
     );
     app.ensure_open_view(0);
-    app.views[0].wait_overlay_shared("replacement_overlay.tak".into(), false);
+    app.views[0].wait_overlay_shared(0, "replacement_overlay.tak".into(), false);
     let visible = app.new_layout_tab();
     // Establish the exact pending topology: C is requested while old B remains visible.
     for _ in 0..3 {

@@ -6,25 +6,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Occurrence { pub tab: u64, pub slot: usize, pub overlay: bool }
+pub(super) struct Occurrence { pub tab: u64, pub slot: usize, pub file_slot: usize }
 
 impl Occurrence {
-    fn of(row: &EditorRowId) -> Self { Self { tab: row.tab_id, slot: row.slot, overlay: row.overlay } }
+    fn of(row: &EditorRowId) -> Self { Self { tab: row.tab_id, slot: row.slot, file_slot: row.file_slot } }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ClosePlan { rows: Vec<EditorRowId>, views: BTreeSet<(u64, usize)>, overlays: BTreeSet<(u64, usize)> }
+struct ClosePlan { rows: Vec<EditorRowId>, views: BTreeSet<(u64, usize)>, overlays: BTreeSet<(u64, usize, usize)> }
 
 impl ClosePlan {
     fn gather(selected: &BTreeSet<EditorRowId>, displayed: &[EditorRowId]) -> Self {
         let rows: Vec<_> = displayed.iter().filter(|row| selected.contains(*row)).cloned().collect();
-        let views: BTreeSet<_> = rows.iter().filter(|row| !row.overlay).map(|row| (row.tab_id, row.slot)).collect();
-        let overlays = rows.iter().filter(|row| row.overlay && !views.contains(&(row.tab_id, row.slot))).map(|row| (row.tab_id, row.slot)).collect();
+        let views: BTreeSet<_> = rows.iter().filter(|row| row.file_slot == 0).map(|row| (row.tab_id, row.slot)).collect();
+        let overlays = rows.iter().filter(|row| row.file_slot > 0 && !views.contains(&(row.tab_id, row.slot))).map(|row| (row.tab_id, row.slot, row.file_slot - 1)).collect();
         Self { rows, views, overlays }
     }
     fn removes(&self, occurrence: Occurrence) -> bool {
         self.views.contains(&(occurrence.tab, occurrence.slot))
-            || occurrence.overlay && self.overlays.contains(&(occurrence.tab, occurrence.slot))
+            || occurrence.file_slot > 0 && self.overlays.contains(&(occurrence.tab, occurrence.slot, occurrence.file_slot - 1))
     }
     fn valid(&self, displayed: &[EditorRowId]) -> bool { self.rows.iter().all(|row| displayed.contains(row)) }
     fn rebind(&mut self, old: &Path, new: &Path) { for row in &mut self.rows { if row.path == old { row.path = new.into(); } } }
@@ -60,13 +60,13 @@ impl TakViewerApp {
         let views = if self.layout_tabs.active_id() == Some(occurrence.tab) { &self.views }
             else { &self.layout_tabs.tab(occurrence.tab)?.layout.as_ref()?.views };
         let view = views.get(occurrence.slot)?;
-        if occurrence.overlay { view.overlay_owner() } else { Some(view) }
+        if occurrence.file_slot == 0 { Some(view) } else { view.overlays[occurrence.file_slot - 1].as_ref().map(views::Overlay::owner) }
     }
 
     fn batch_owner_busy(&self, occurrence: Occurrence) -> bool {
         let Some(view) = self.batch_owner(occurrence) else { return false };
         if view.comments.pending > 0 { return true; }
-        if occurrence.overlay {
+        if occurrence.file_slot > 0 {
             view.document_id().and_then(|id| self.overlay_marker_ui.get(&id)).is_some_and(marker_edit::MarkerUi::has_pending_work)
         } else if self.layout_tabs.active_id() == Some(occurrence.tab) {
             self.marker_ui[occurrence.slot].has_pending_work()
@@ -112,7 +112,7 @@ impl TakViewerApp {
         // A failed/pending Comment writer still belongs to its primary occurrence. Main's
         // single-view close refuses to abandon it while an alias survives. Refuse the whole
         // gesture now, before prompts or any clean row closes; marker-dirty aliases may close.
-        for row in displayed.iter().filter(|row| !row.overlay && plan.removes(Occurrence::of(row))) {
+        for row in displayed.iter().filter(|row| row.file_slot == 0 && plan.removes(Occurrence::of(row))) {
             let owner = Occurrence::of(row);
             let Some(view) = self.batch_owner(owner) else { continue };
             if view.comments.pending == 0 && view.comments.failed.is_none() { continue; }
@@ -135,12 +135,12 @@ impl TakViewerApp {
                 && self.batch_owner(other).is_some_and(|view| view.document_id() == Some(document)));
             if remains { continue; }
             // The prompt owns the actual running command, including a hidden-tab owner.
-            removed.sort_by_key(|&owner| (!self.batch_owner_busy(owner), owner.overlay, owner));
+            removed.sort_by_key(|&owner| (!self.batch_owner_busy(owner), owner.file_slot, owner));
             prompts.push(removed[0]);
         }
         for (path, mut removed) in fallback {
             if displayed.iter().any(|row| !plan.removes(Occurrence::of(row)) && self.known_identity(&row.path) == path) { continue; }
-            removed.sort_by_key(|&owner| (!self.batch_owner_busy(owner), owner.overlay, owner));
+            removed.sort_by_key(|&owner| (!self.batch_owner_busy(owner), owner.file_slot, owner));
             prompts.push(removed[0]);
         }
         prompts.sort_by_key(|owner| displayed.iter().position(|row| Occurrence::of(row) == *owner).unwrap_or(usize::MAX));
@@ -161,7 +161,7 @@ impl TakViewerApp {
             if !self.batch_switch(owner.tab) { return; }
             pending.current = Some(owner);
             self.editor_batch.pending = Some(pending);
-            let guarded = if owner.overlay { self.guard_overlay_dirty(owner.slot, marker_edit::PendingTransition::EditorBatch) }
+            let guarded = if owner.file_slot > 0 { self.guard_overlay_dirty(owner.slot, owner.file_slot - 1, marker_edit::PendingTransition::EditorBatch) }
                 else { self.guard_primary_dirty(owner.slot, marker_edit::PendingTransition::EditorBatch) };
             if guarded { return; }
             pending = self.editor_batch.pending.take().expect("unguarded batch retained");
@@ -188,7 +188,7 @@ impl TakViewerApp {
         }
         for &owner in &pending.discards {
             if !self.batch_switch(owner.tab) { return; }
-            let discarded = if owner.overlay { self.with_overlay_owner(ctx, owner.slot, |app| app.discard_editor_work(ctx, owner.slot)).unwrap_or(false) }
+            let discarded = if owner.file_slot > 0 { self.with_overlay_owner_at(ctx, owner.slot, owner.file_slot - 1, |app| app.discard_editor_work(ctx, owner.slot)).unwrap_or(false) }
                 else { self.discard_editor_work(ctx, owner.slot) };
             if !discarded { return; }
         }
@@ -201,8 +201,8 @@ impl TakViewerApp {
         let saved_pushed = self.history.pushed;
         // Keep all ordinary close guards and worker handoffs enabled. Preflight above has
         // already resolved every document's decision; the final view closes its whole tab.
-        for &(tab, slot) in &pending.plan.overlays {
-            if self.batch_switch(tab) { self.overlay_off(slot); self.observe(true); }
+        for &(tab, slot, index) in &pending.plan.overlays {
+            if self.batch_switch(tab) { self.overlay_off_at(slot, index); self.observe(true); }
         }
         for &(tab, slot) in &pending.plan.views {
             if self.batch_switch(tab) { self.close_view(slot); self.observe(true); }
@@ -258,7 +258,7 @@ impl TakViewerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn row(tab: u64, slot: usize, overlay: bool, path: &str) -> EditorRowId { EditorRowId { tab_id: tab, slot, overlay, path: path.into() } }
+    fn row(tab: u64, slot: usize, overlay: bool, path: &str) -> EditorRowId { EditorRowId { tab_id: tab, slot, file_slot: usize::from(overlay), path: path.into() } }
     #[test]
     fn close_plan_deduplicates_per_view_without_collapsing_hidden_tab_occurrences() {
         let displayed = vec![row(1, 0, false, "a.tak"), row(1, 0, true, "b.tak"), row(2, 0, false, "a.tak"), row(2, 0, true, "b.tak")];
@@ -267,8 +267,8 @@ mod tests {
         assert!(plan.overlays.is_empty());
         let plan = ClosePlan::gather(&BTreeSet::from([displayed[0].clone(), displayed[3].clone()]), &displayed);
         assert_eq!(plan.views, BTreeSet::from([(1, 0)]));
-        assert_eq!(plan.overlays, BTreeSet::from([(2, 0)]));
-        assert!(plan.removes(Occurrence { tab: 1, slot: 0, overlay: true }));
-        assert!(!plan.removes(Occurrence { tab: 2, slot: 0, overlay: false }));
+        assert_eq!(plan.overlays, BTreeSet::from([(2, 0, 0)]));
+        assert!(plan.removes(Occurrence { tab: 1, slot: 0, file_slot: 1 }));
+        assert!(!plan.removes(Occurrence { tab: 2, slot: 0, file_slot: 0 }));
     }
 }

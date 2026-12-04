@@ -60,8 +60,10 @@ pub const SELECT_SECONDARY: Color32 = Color32::from_rgb(0xff, 0xe8, 0x2a);
 pub const NAME_TAG_BG: Color32 = Color32::from_rgba_premultiplied(0x10, 0x10, 0x10, 0xc0);
 /// Markers of a file laid over a view (plan step 7): hollow white rings.
 pub const OVERLAY_RING: Color32 = Color32::WHITE;
+pub const OVERLAY_COLORS: [Color32; 2] = [OVERLAY_RING, Color32::from_rgb(0xB4, 0x8C, 0xFF)];
 /// Sticks of a file laid over a view (plan step 8): thin white lines.
-pub const OVERLAY_STICK: Color32 = Color32::WHITE;
+#[cfg(test)]
+pub const OVERLAY_STICK: Color32 = OVERLAY_COLORS[0];
 /// Left-drag selection box (implementation choice: faint white fill, light grey edge).
 pub const BOX_SELECT_FILL: Color32 = Color32::from_rgba_premultiplied(0x18, 0x18, 0x18, 0x18);
 pub const BOX_SELECT_EDGE: Color32 = Color32::from_rgb(0xd0, 0xd0, 0xd0);

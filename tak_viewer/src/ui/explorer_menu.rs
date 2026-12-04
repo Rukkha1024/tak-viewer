@@ -9,7 +9,7 @@ use super::explorer::{ACTIVE_SEL_BG, FG, FG_DIM, SIDEBAR_BG};
 pub enum Command {
     Open, Beside, NewTab, Overlay, Convert, ShowWorkspace, ShowFiles, CopyPath, CopyName,
     Cut, Copy, Paste, Rename, Delete, NewFolder, Find, ConvertFolder, RenameShown, ResetShown,
-    RemoveRoot, AddRoot, Save, Close, CloseOthers, CloseSaved, CloseAll, Progress(i64),
+    RemoveRoot, AddRoot, Save, Close, RemoveAllOverlays, CloseOthers, CloseSaved, CloseAll, Progress(i64),
 }
 
 #[derive(Debug, PartialEq)]
@@ -172,7 +172,7 @@ pub fn workspace_folder(root: bool, named: Option<&str>, available: bool, writab
 }
 
 pub fn editors_file(tak: bool, convertible: bool, dirty: bool, overlay: bool, in_workspace: bool,
-    local: bool, others: bool, saved: bool) -> Menu {
+    local: bool, others: bool, saved: bool, host_has_overlays: bool) -> Menu {
     use Command::*;
     let mut menu = Menu::new(258.0);
     if dirty { menu.item("Save", CMD[4], Save); }
@@ -184,6 +184,7 @@ pub fn editors_file(tak: bool, convertible: bool, dirty: bool, overlay: bool, in
         m.item("Copy Name", "", CopyName);
     });
     menu.group(|m| {
+        if host_has_overlays { m.item("Remove All Overlays", "", RemoveAllOverlays); }
         m.item(if overlay { "Remove Overlay" } else { "Close" }, "", Close);
         if others { m.item("Close Others", "", CloseOthers); }
         if saved { m.item("Close Saved", "", CloseSaved); }
@@ -374,14 +375,14 @@ mod tests {
 
     #[test]
     fn open_editors_dirty_tak_saved_takm_and_overlay_menu_order() {
-        assert_eq!(labels(editors_file(true, true, true, false, true, true, true, true)), [
+        assert_eq!(labels(editors_file(true, true, true, false, true, true, true, true, false)), [
             "Save", "Save as .takm", "—", "Show in WORKSPACE", "Show in File Explorer",
             "Copy Path", "Copy Name", "—", "Close", "Close Others", "Close Saved", "Close All",
         ]);
-        assert_eq!(labels(editors_file(false, true, false, true, false, true, true, true)), [
+        assert_eq!(labels(editors_file(false, true, false, true, false, true, true, true, false)), [
             "Show in File Explorer", "Copy Path", "Copy Name", "—", "Remove Overlay", "Close Others", "Close Saved", "Close All",
         ]);
-        assert_eq!(labels(editors_file(false, false, false, false, false, false, false, false)), [
+        assert_eq!(labels(editors_file(false, false, false, false, false, false, false, false, false)), [
             "Copy Path", "Copy Name", "—", "Close", "Close All",
         ]);
     }

@@ -43,7 +43,7 @@ impl TakViewerApp {
                 for p in [v.path().map(Path::to_path_buf), v.shared_target()] .into_iter().flatten() {
                     ids.insert(v.bound_identity(&p).unwrap_or(p));
                 }
-                for p in [v.overlay_path().map(Path::to_path_buf), v.overlay_shared_target(), v.overlay_load.as_ref().map(|l| l.path.clone())].into_iter().flatten() {
+                for p in v.overlay_paths().map(Path::to_path_buf).chain(v.overlay_owners().filter_map(View::shared_target)) {
                     ids.insert(v.overlay_bound_identity(&p).unwrap_or(p));
                 }
             }

@@ -286,7 +286,7 @@ fn multi_real_labeling_and_dirty_batch(
     multi_real_wait(ctx, app, "real shared overlay", |app| app.views[1].overlay_path() == Some(path)
         && !app.views[1].busy() && app.views[1].overlay_document_id() == document_id);
     app.views[0].pb.set_frame(frame + 1, 0.0);
-    app.views[1].shown = [true, false];
+    app.views[1].shown = [true, false, true];
     app.observe(false);
     let before_rows = app.editor_rows();
     assert_eq!(before_rows.len(), 5, "four real base occurrences and one real overlay");
@@ -325,7 +325,7 @@ fn multi_real_labeling_and_dirty_batch(
     assert_eq!(app.editor_selection, selected_before);
     assert_eq!(app.layout_tabs.active_id(), Some(second_tab));
     assert_eq!(app.views[1].overlay_document_id(), document_id);
-    assert_eq!(app.views[1].shown, [true, false]);
+    assert_eq!(app.views[1].shown, [true, false, true]);
     assert!(!document.lock().unwrap().is_dirty(), "undo never resurrects discarded real marker edits");
     multi_real_wait(ctx, app, "discarded real view refresh", |app| app.open_views().iter().all(|&slot|
         !app.views[slot].busy() && !app.marker_job_running(slot) && !app.marker_saving(slot) && app.views[slot].edit_refresh.is_none()));

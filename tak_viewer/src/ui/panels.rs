@@ -298,7 +298,7 @@ pub struct LaneCache {
     async_key: Option<MarkerJobKey>,
     async_job: Option<MarkerJob>,
     async_source: Option<std::sync::Arc<ViewData>>,
-    async_overlay: Option<std::sync::Arc<ViewData>>,
+    async_overlay: [Option<std::sync::Arc<ViewData>>; 2],
 }
 
 impl Drop for LaneCache {
@@ -316,7 +316,7 @@ struct MarkerJobKey {
     revision: Option<tak_core::edit::Revision>,
     combined: bool,
     markers: Vec<usize>,
-    overlay: Option<(PathBuf, usize)>,
+    overlays: [Option<(PathBuf, usize)>; 2],
 }
 
 struct MarkerJob {
@@ -330,6 +330,7 @@ struct PreparedMarkers {
     more: Vec<Vec<Lane>>,
     pair: Option<graph::Pair>,
     more_pairs: Vec<Vec<Lane>>,
+    third: Vec<Vec<Lane>>,
     gaps: Vec<(i64, i64)>,
     names: Vec<String>,
 }
@@ -363,8 +364,8 @@ impl LaneCache {
         data: &std::sync::Arc<ViewData>,
         file_id: usize,
         markers: &[usize],
-        over: Option<(&Path, &std::sync::Arc<ViewData>)>,
-        shown: [bool; 2],
+        over: [Option<(&Path, &std::sync::Arc<ViewData>)>; 2],
+        shown: [bool; 3],
         ctx: &egui::Context,
         combined: bool,
     ) {
@@ -377,9 +378,7 @@ impl LaneCache {
             revision: data.edit_revision,
             combined,
             markers: markers.to_vec(),
-            overlay: over.map(|(path, source)| {
-                (path.to_path_buf(), std::sync::Arc::as_ptr(source) as usize)
-            }),
+            overlays: over.map(|source| source.map(|(path, source)| (path.to_path_buf(), std::sync::Arc::as_ptr(source) as usize))),
         };
         self.async_mode = true;
         if self.async_key.as_ref() != Some(&key) || (self.async_job.is_none() && self.built == 0) {
@@ -389,9 +388,9 @@ impl LaneCache {
             }
             self.async_key = Some(key.clone());
             crate::views::drop_later(Some((self.async_source.replace(data.clone()),
-                std::mem::replace(&mut self.async_overlay, over.map(|(_, source)| source.clone())))));
+                std::mem::replace(&mut self.async_overlay, over.map(|source| source.map(|(_, source)| source.clone()))))));
             self.key = Some((file_id, markers.to_vec()));
-            self.pair_key = key.overlay.as_ref().map(|(path, _)| path.clone());
+            self.pair_key = key.overlays.iter().flatten().next().map(|(path, _)| path.clone());
             self.built = 0;
             self.pairs_built = 0;
             crate::views::drop_later(Some((
@@ -400,7 +399,7 @@ impl LaneCache {
                 std::mem::take(&mut self.drawn),
             )));
             let data = data.clone();
-            let overlay = over.map(|(_, source)| source.clone());
+            let overlays = over.map(|source| source.map(|(_, source)| source.clone()));
             let wake = ctx.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cancelled = cancel.clone();
@@ -417,6 +416,7 @@ impl LaneCache {
                 let mut more = Vec::new();
                 let mut pair = None;
                 let mut more_pairs = Vec::new();
+                let mut third = Vec::new();
                 for (index, &mi) in key.markers.iter().enumerate() {
                     if is_cancelled() {
                         return;
@@ -427,7 +427,7 @@ impl LaneCache {
                     } else {
                         more.push(built);
                     }
-                    if let Some(other) = overlay.as_deref() {
+                    for (slot, other) in overlays.iter().enumerate().filter_map(|(i, o)| Some((i, o.as_deref()?))) {
                         let shift = (data.start_frame - other.start_frame) as f64;
                         let mut dashed = same_name(&data, mi, other)
                             .map_or_else(Vec::new, |found| marker_lanes(other, found));
@@ -438,7 +438,9 @@ impl LaneCache {
                         {
                             point[0] += shift;
                         }
-                        if index == 0 {
+                        if slot == 1 {
+                            third.push(dashed);
+                        } else if index == 0 {
                             pair = Some(graph::Pair {
                                 lanes: dashed,
                                 shown: [true, true],
@@ -476,6 +478,7 @@ impl LaneCache {
                         p.lanes = curves.next().unwrap();
                         more_pairs = curves.collect();
                     }
+                    third = graph::conveniences::combine(third.into_iter()).collect();
                     lanes[0].letter.clear();
                     names = names.into_iter().flat_map(|name| [name.clone(), name.clone(), name]).collect();
                 }
@@ -485,6 +488,7 @@ impl LaneCache {
                     more,
                     pair,
                     more_pairs,
+                    third,
                     gaps,
                     names,
                 });
@@ -502,6 +506,7 @@ impl LaneCache {
                         self.gaps = result.gaps;
                         self.drawn = graph::Drawn::background();
                         self.drawn.set_names(result.names);
+                        self.drawn.set_marker_overlays(result.third);
                         if let Some(pair) = result.pair {
                             self.drawn.set_pair(Some(pair));
                         }
@@ -529,7 +534,7 @@ impl LaneCache {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        self.drawn.set_shown(shown);
+        self.drawn.set_file_slots(shown);
     }
 
     /// Includes both topology and the subsequent pixel-column thinning worker. The caller
@@ -2008,7 +2013,7 @@ mod deck_tests {
             shown_a: "1".into(),
             shown_b: String::new(),
             file_a: String::new(),
-            file_b: String::new(),
+            file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: None,
             expected: None,
         }
@@ -2275,12 +2280,12 @@ mod deck_tests {
         let expected_pair = expected.pair_now().unwrap().lanes.clone();
         let ctx = egui::Context::default();
         let mut actual = LaneCache::default();
-        actual.prepare_arc(&data, 7, &order[..1], Some((path, &other)), [true, true], &ctx, false);
-        actual.prepare_arc(&data, 7, &order, Some((path, &other)), [true, false], &ctx, false);
+        actual.prepare_arc(&data, 7, &order[..1], [Some((path, &other)), None], [true, true, true], &ctx, false);
+        actual.prepare_arc(&data, 7, &order, [Some((path, &other)), None], [true, false, true], &ctx, false);
         let watchdog = crate::work_queue::TestWatchdog::new();
         while actual.built() != (3, 3) {
             watchdog.pause(|| format!("marker worker must publish. {}", actual.marker_graph_state()));
-            actual.prepare_arc(&data, 7, &order, Some((path, &other)), [true, false], &ctx, false);
+            actual.prepare_arc(&data, 7, &order, [Some((path, &other)), None], [true, false, true], &ctx, false);
         }
         let (lanes, gaps, drawn) = actual.get(&data, 7, &order);
         assert_eq!(gaps, expected_gaps);

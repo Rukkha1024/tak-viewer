@@ -222,10 +222,10 @@ fn delete_focus_graph_name_tag_footer_and_overlay_legends_block_marker_delete() 
                 let (_tx, rx) = std::sync::mpsc::channel();
                 app.views[0].show(labeled("focus-delete.tak"), rx, 11, 1.0, 0.0);
                 app.views[0].select(0, false);
-                app.views[0].overlay = Some(views::Overlay::from_data(
+                app.views[0].overlays[0] = Some(views::Overlay::from_data(
                     "focus-overlay.tak".into(), labeled("focus-overlay.tak"),
                 ));
-                app.views[0].shown = [true, true];
+                app.views[0].shown = [true, true, true];
             }
             let out = wait_marker_graph(&ctx, &mut app, 0);
             let bounds = if floating { app.views[0].graph_rect.unwrap() }

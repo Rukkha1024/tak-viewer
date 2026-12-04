@@ -523,9 +523,11 @@ pub(super) enum PendingTransition {
     },
     OverlayOff {
         slot: usize,
+        index: Option<usize>,
     },
     ReplaceOverlay {
         slot: usize,
+        index: usize,
         path: PathBuf,
         quiet: bool,
     },
@@ -964,7 +966,7 @@ fn label_marker_source(view: &View) -> Result<Uid, &'static str> {
     }
     view.data.as_ref()
         .and_then(|data| data.markers.get(*view.selected.first()?))
-        .filter(|marker| (view.shown[0] || view.overlay.is_none()) && marker.present(view.pb.frame))
+        .filter(|marker| (view.shown[0] || !view.has_overlays()) && marker.present(view.pb.frame))
         .map(|marker| marker.uid)
         .ok_or("현재 프레임의 3D 화면에서 점을 선택해 주세요.")
 }
@@ -994,27 +996,19 @@ impl TakViewerApp {
     }
 
     fn save_destination_open_elsewhere(&self, slot: usize, path: &Path) -> bool {
-        let active = self.open_views().into_iter().any(|k| {
-            let same_overlay = self.views[slot].document_id().is_some()
-                && self.views[slot].document_id() == self.views[k].overlay_document_id();
-            (k != slot
-                && !self.views[slot].shares_document(&self.views[k])
-                && self.views[k]
-                    .target()
-                    .is_some_and(|p| Self::same_local_path(p, path)))
-                || (!same_overlay && (self.views[k]
-                    .overlay_target()
-                    .is_some_and(|p| Self::same_local_path(p, path))
-                || self.views[k]
-                    .overlay_paths()
-                    .any(|p| Self::same_local_path(p, path))))
-        });
-        active || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter()).any(|view| {
-            let same_overlay = self.views[slot].document_id().is_some()
-                && self.views[slot].document_id() == view.overlay_document_id();
-            (!self.views[slot].shares_document(view) && view.shared_target().is_some_and(|p| Self::same_local_path(&p, path)))
-                || (!same_overlay && (view.overlay_target().is_some_and(|p| Self::same_local_path(p, path))
-                    || view.overlay_paths().any(|p| Self::same_local_path(p, path))))
+        let source = &self.views[slot];
+        let overlay_has_path = |view: &View| {
+            view.overlay_owners().any(|owner| !source.shares_document(owner)
+                && owner.shared_target().is_some_and(|p| Self::same_local_path(&p, path)))
+                || view.overlay_loads.iter().flatten().any(|load| Self::same_local_path(&load.path, path))
+        };
+        self.open_views().into_iter().any(|k| {
+            let view = &self.views[k];
+            (k != slot && !source.shares_document(view) && view.target().is_some_and(|p| Self::same_local_path(p, path)))
+                || overlay_has_path(view)
+        }) || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter()).any(|view| {
+            (!source.shares_document(view) && view.shared_target().is_some_and(|p| Self::same_local_path(&p, path)))
+                || overlay_has_path(view)
         })
     }
     pub(super) fn quick_label_available(&self, ctx: &egui::Context, slot: usize) -> bool {
@@ -1130,7 +1124,7 @@ impl TakViewerApp {
             runtime.views.iter().enumerate().any(|(slot, view)| view.marker_dirty()
                 || view.comments.pending > 0 || view.comments.failed.is_some()
                 || runtime.marker_ui[slot].has_pending_work()
-                || view.overlay_owner().is_some_and(|owner| owner.marker_dirty() || owner.comments.pending > 0
+                || view.overlay_owners().any(|owner| owner.marker_dirty() || owner.comments.pending > 0
                     || owner.comments.failed.is_some() || owner.document_id().is_some_and(|id| self.overlay_marker_ui.contains_key(&id))))
                 .then_some(tab.id)
         }) {
@@ -1176,8 +1170,9 @@ impl TakViewerApp {
             } => self.open_remote_in(ctx, slot, location, cached),
             PendingTransition::CloseView { slot } => self.close_view(slot),
             PendingTransition::CloseLayoutTab { id } => self.close_layout_tab(id),
-            PendingTransition::OverlayOff { slot } => self.overlay_off(slot),
-            PendingTransition::ReplaceOverlay { slot, path, quiet } => self.start_overlay(ctx, slot, path, quiet),
+            PendingTransition::OverlayOff { slot, index: None } => self.overlay_off(slot),
+            PendingTransition::OverlayOff { slot, index: Some(index) } => self.overlay_off_at(slot, index),
+            PendingTransition::ReplaceOverlay { slot, index, path, quiet } => self.start_overlay_at(ctx, slot, index, path, quiet),
             PendingTransition::OverlayBridgeComplete => self.finish_overlay_dirty_bridge(ctx),
             PendingTransition::SwitchTakm { tak, takm } => {
                 self.switch_to_takm(ctx, &tak, &takm);
@@ -1189,8 +1184,8 @@ impl TakViewerApp {
 
     pub(super) fn discard_pending_transition(&mut self, ctx: &egui::Context) {
         if !self.overlay_owner_scope {
-            if let Some(slot) = self.overlay_prompt_slot() {
-                self.with_overlay_owner(ctx, slot, |app| app.discard_pending_transition(ctx));
+            if let Some((slot, index)) = self.overlay_prompt() {
+                self.with_overlay_owner_at(ctx, slot, index, |app| app.discard_pending_transition(ctx));
                 return;
             }
         }
@@ -1255,8 +1250,8 @@ impl TakViewerApp {
 
     pub(super) fn dirty_dialog(&mut self, ctx: &egui::Context) {
         if !self.overlay_owner_scope {
-            if let Some(slot) = self.overlay_prompt_slot() {
-                self.with_overlay_owner(ctx, slot, |app| app.dirty_dialog(ctx));
+            if let Some((slot, index)) = self.overlay_prompt() {
+                self.with_overlay_owner_at(ctx, slot, index, |app| app.dirty_dialog(ctx));
                 return;
             }
         }
@@ -1375,8 +1370,8 @@ impl TakViewerApp {
 
     pub(super) fn poll_comment_retry_transition(&mut self, ctx: &egui::Context) {
         if !self.overlay_owner_scope {
-            if let Some(slot) = self.overlay_prompt_slot() {
-                self.with_overlay_owner(ctx, slot, |app| app.poll_comment_retry_transition(ctx));
+            if let Some((slot, index)) = self.overlay_prompt() {
+                self.with_overlay_owner_at(ctx, slot, index, |app| app.poll_comment_retry_transition(ctx));
                 return;
             }
         }
@@ -1433,7 +1428,7 @@ impl TakViewerApp {
         // Hidden followers may retain an old analog_pending flag until activation. Only the
         // owner has live work, so old display snapshots cannot keep a save waiting forever.
         let pending = |view: &View| view.document_id() == Some(document) && view.analog_work_pending();
-        let owns = |view: &View| pending(view) || view.overlay_owner().is_some_and(&pending);
+        let owns = |view: &View| pending(view) || view.overlay_owners().any(&pending);
         self.views.iter().any(&owns) || self.hidden_document_work(document, hidden_work::DocumentWork::Analog)
     }
 
@@ -1441,7 +1436,7 @@ impl TakViewerApp {
                                   refreshed: Result<Option<tak_core::tak::fast_read::AnalogJob>, String>) -> Option<String> {
         fn clear(view: &mut View, document: DocumentId) {
             if view.document_id() == Some(document) { view.clear_deferred_emg_reader(); }
-            if let Some(owner) = view.overlay_owner_mut().filter(|owner| owner.document_id() == Some(document)) {
+            if let Some(owner) = view.overlay_owners_mut().find(|owner| owner.document_id() == Some(document)) {
                 owner.clear_deferred_emg_reader();
             }
         }
@@ -1468,14 +1463,14 @@ impl TakViewerApp {
                         view.emg_requested = true;
                     }
                 };
-                for view in &mut self.views { apply(view); if let Some(owner) = view.overlay_owner_mut() { apply(owner); } }
+                for view in &mut self.views { apply(view); for owner in view.overlay_owners_mut() { apply(owner); } }
                 for tab in self.layout_tabs.tabs_mut() {
                     if let Some(runtime) = &mut tab.layout {
-                        for view in &mut runtime.views { apply(view); if let Some(owner) = view.overlay_owner_mut() { apply(owner); } }
+                        for view in &mut runtime.views { apply(view); for owner in view.overlay_owners_mut() { apply(owner); } }
                     }
                 }
                 for item in self.layout_tabs.closed_items_mut() {
-                    let apply_host = |view: &mut View| { apply(view); if let Some(owner) = view.overlay_owner_mut() { apply(owner); } };
+                    let apply_host = |view: &mut View| { apply(view); for owner in view.overlay_owners_mut() { apply(owner); } };
                     match item {
                         layout_tabs::ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
                         layout_tabs::ClosedItem::View { view, .. } => apply_host(&mut view.view),
@@ -1507,9 +1502,11 @@ impl TakViewerApp {
         save_as: bool,
         close_after: bool,
     ) {
-        if !self.overlay_owner_scope && self.overlay_prompt_slot() == Some(slot) {
-            self.with_overlay_owner(ctx, slot, |app| app.save_markers(ctx, slot, save_as, close_after));
-            return;
+        if !self.overlay_owner_scope {
+            if let Some((host, index)) = self.overlay_prompt().filter(|(host, _)| *host == slot) {
+                self.with_overlay_owner_at(ctx, host, index, |app| app.save_markers(ctx, slot, save_as, close_after));
+                return;
+            }
         }
         self.views[slot].sync_shared();
         let view = &self.views[slot];
@@ -3780,12 +3777,12 @@ mod integration_tests {
         assert_eq!(app.history.kinds().len(), before);
         assert_eq!(app.views[1].path(), Some(Path::new("host.tak")), "the dialog never replaces the displayed host");
         app.cancel_dirty_transition(&ctx);
-        assert!(app.views[1].overlay.is_some());
+        assert!(app.views[1].overlays[0].is_some());
         assert!(document.lock().unwrap().is_dirty());
         app.overlay_off(1);
         app.discard_pending_transition(&ctx);
         assert!(app.dirty_prompt.is_none());
-        assert!(app.views[1].overlay.is_none());
+        assert!(app.views[1].overlays[0].is_none());
         assert!(!document.lock().unwrap().is_dirty());
 
     }
@@ -3805,10 +3802,10 @@ mod integration_tests {
                 _ => app.close_view(1),
             }
             assert!(app.dirty_prompt.is_some(), "operation={operation}");
-            assert!(app.views[1].overlay.as_ref().unwrap().marker_dirty());
+            assert!(app.views[1].overlays[0].as_ref().unwrap().marker_dirty());
             app.cancel_dirty_transition(&ctx);
             assert_eq!(app.views[1].path(), Some(Path::new("host.tak")));
-            assert!(app.views[1].overlay.as_ref().unwrap().marker_dirty());
+            assert!(app.views[1].overlays[0].as_ref().unwrap().marker_dirty());
         }
     }
 
@@ -3827,9 +3824,9 @@ mod integration_tests {
         assert!(app.dirty_prompt.is_some());
         assert!(!app.ssh.is_busy(), "dirty checking runs before any remote request");
         assert_eq!(app.views[1].path(), Some(Path::new("host.tak")));
-        assert!(app.views[1].overlay.as_ref().unwrap().marker_dirty());
+        assert!(app.views[1].overlays[0].as_ref().unwrap().marker_dirty());
         app.cancel_dirty_transition(&ctx);
-        assert!(app.views[1].overlay.as_ref().unwrap().marker_dirty());
+        assert!(app.views[1].overlays[0].as_ref().unwrap().marker_dirty());
     }
 
     #[test]
@@ -3857,7 +3854,7 @@ mod integration_tests {
         assert!(overlay_doc.lock().unwrap().is_dirty());
         app.cancel_dirty_transition(&ctx);
         assert!(app.layout_tabs.tab(tab).is_some());
-        assert!(app.views[1].overlay.is_some());
+        assert!(app.views[1].overlays[0].is_some());
         assert!(overlay_doc.lock().unwrap().is_dirty());
         app.close_layout_tab(tab);
         app.discard_pending_transition(&ctx);
@@ -4053,12 +4050,12 @@ mod integration_tests {
         app.poll_overlay_marker_work(&ctx);
         assert!(!app.dirty_prompt.as_ref().unwrap().saving);
         assert!(!app.save_destination_reserved(Path::new("reserved_overlay.takm")));
-        assert!(app.views[1].overlay.as_ref().unwrap().marker_dirty());
+        assert!(app.views[1].overlays[0].as_ref().unwrap().marker_dirty());
         app.cancel_dirty_transition(&ctx);
-        assert!(app.views[1].overlay.is_some());
+        assert!(app.views[1].overlays[0].is_some());
         app.overlay_off(1);
         app.discard_pending_transition(&ctx);
-        assert!(app.views[1].overlay.is_none());
+        assert!(app.views[1].overlays[0].is_none());
         assert!(app.overlay_marker_ui.is_empty());
     }
 
@@ -4099,7 +4096,7 @@ mod integration_tests {
         app.overlay_off(1);
         app.save_markers(&ctx, 1, false, true);
         wait_for(&ctx, &mut app, |app| app.dirty_prompt.is_none());
-        assert!(app.views[1].overlay.is_none(), "Save completes the originally requested overlay removal");
+        assert!(app.views[1].overlays[0].is_none(), "Save completes the originally requested overlay removal");
         assert!(destination.is_file(), "save failed: {:?}", app.takm_note);
         assert!(!document.lock().unwrap().is_dirty());
         let (prepared, _) = PreparedInput::read_from_path(&destination).unwrap();
@@ -4116,7 +4113,7 @@ mod integration_tests {
         assert_eq!(after.modified().ok(), source_meta.modified().ok());
         app.observe(true);
         app.undo_redo(&ctx, false);
-        wait_for(&ctx, &mut app, |app| app.views[1].overlay.is_some() && !app.views[1].overlay_owner().unwrap().analog_work_pending());
+        wait_for(&ctx, &mut app, |app| app.views[1].overlays[0].is_some() && !app.views[1].overlay_owner().unwrap().analog_work_pending());
         assert!(TakViewerApp::same_local_path(app.views[1].overlay_path().unwrap(), &destination));
         assert_eq!(app.views[1].overlay_document_id(), Some(expected.document_id()));
         assert!(app.layout_restore_files.is_empty());
@@ -4136,12 +4133,12 @@ mod integration_tests {
         app.undo_redo(&ctx, true);
         assert!(app.dirty_prompt.is_some());
         app.cancel_dirty_transition(&ctx);
-        assert!(app.views[1].overlay.is_some());
+        assert!(app.views[1].overlays[0].is_some());
         app.undo_redo(&ctx, true);
         assert!(app.dirty_prompt.is_some());
         app.discard_pending_transition(&ctx);
         assert!(app.dirty_prompt.is_none());
-        assert!(app.views[1].overlay.is_none());
+        assert!(app.views[1].overlays[0].is_none());
         assert!(!document.lock().unwrap().is_dirty());
         assert!(app.layout_restore_files.is_empty());
         println!("shared overlay Save/Discard/Cancel + Undo/Redo fixture: {}", destination.display());
@@ -4226,9 +4223,9 @@ mod integration_tests {
                     dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
                     let (_tx, rx) = mpsc::channel();
                     app.views[1].show(views::sample_data("carrier.tak", &["M"]), rx, 12, 1.0, 0.0);
-                    app.views[1].start_shared_overlay("labeling.tak".into(), shared.clone(), false);
+                    app.views[1].start_shared_overlay(0, "labeling.tak".into(), shared.clone(), false);
                     let (_, result, _) = app.views[1].poll_overlay().unwrap();
-                    app.views[1].overlay = Some(result.unwrap());
+                    app.views[1].overlays[0] = Some(result.unwrap());
                     let mut source = std::mem::take(&mut app.views[0]);
                     assert!(source.transfer_primary_work_to_overlay(&mut app.views[1]));
                     drop_later(source.clear());
@@ -4250,7 +4247,7 @@ mod integration_tests {
                 )), 1.0)).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while app.document_analog_work_pending(slot) {
-                    for view in &mut app.views { view.poll_analog(); view.poll_overlay_file_work_gated(&ctx, false); }
+                    for view in &mut app.views { view.poll_analog(); view.poll_overlay_file_work(&ctx); }
                     app.poll_hidden_file_work(&ctx);
                     assert!(Instant::now() < deadline, "hidden={hidden}, overlay={overlay}");
                     std::thread::yield_now();

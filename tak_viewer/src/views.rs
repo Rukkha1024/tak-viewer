@@ -345,6 +345,9 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
 /// are drawn as white rings at the view's frame with the view's camera. Display only: no
 /// selection, Labels, graphs or comments of its own. Accepted only when its frame count and
 /// frame rate are the view's (`overlay_mismatch`).
+pub const OVERLAY_LIMIT: usize = 2;
+pub const FILE_SLOTS: usize = 1 + OVERLAY_LIMIT;
+
 pub struct Overlay {
     pub path: PathBuf,
     pub data: Arc<ViewData>,
@@ -369,7 +372,7 @@ impl Overlay {
         Self { path, data: owner.data.as_ref().expect("shown overlay data").clone(), owner, shown_document }
     }
 
-    fn from_shared(_path: PathBuf, shared: SharedFile) -> Result<Self, String> {
+    pub fn from_shared(_path: PathBuf, shared: SharedFile) -> Result<Self, String> {
         let mut owner = Box::new(View::default());
         drop_later(owner.show_shared_file(shared, 0, 1.0, 0.0));
         let data = owner.data.as_ref().cloned().ok_or_else(|| "공유 중인 파일을 열 수 없어요".to_owned())?;
@@ -391,7 +394,7 @@ impl Overlay {
         if self.owner.shares_document(target) {
             return !self.owner.owns_shared_file_work() || self.owner.transfer_shared_loads(target);
         }
-        if let Some(other) = target.overlay.as_mut() {
+        for other in target.overlays.iter_mut().flatten() {
             if self.owner.shares_document(&other.owner) {
                 return !self.owner.owns_shared_file_work() || self.owner.transfer_shared_loads(&mut other.owner);
             }
@@ -578,16 +581,11 @@ pub struct View {
     /// The chosen plate's open graph over the 3D in the last frame; None while it is
     /// folded, no plate is chosen or the forces are still loading.
     pub plate_rect: Option<egui::Rect>,
-    /// The second file laid over this 3D (plan step 7), and one being read for it (it takes
-    /// the place of `overlay` once it arrives and fits). Both go when this view shows another
-    /// file or closes. Not saved in the settings.
-    pub overlay: Option<Overlay>,
-    pub overlay_load: Option<OverlayLoad>,
-    /// Whose markers are drawn while an overlay is on: [this view's file, the overlay] (name
-    /// tags `1` / `2`, keys 1 / 2). Both true without an overlay.
-    pub shown: [bool; 2],
-    /// `--bench`: ms from asking for the overlay until it was on screen.
-    pub overlay_ms: Option<f64>,
+    /// Fixed slots keep file numbers stable when an overlay is removed.
+    pub overlays: [Option<Overlay>; OVERLAY_LIMIT],
+    pub overlay_loads: [Option<OverlayLoad>; OVERLAY_LIMIT],
+    pub shown: [bool; FILE_SLOTS],
+    pub overlay_ms: [Option<f64>; OVERLAY_LIMIT],
     /// Tests: the sending end of a load started with `hold_load` (no reading thread).
     #[cfg(test)]
     pub held: Option<std::sync::mpsc::Sender<LoadMsg>>,
@@ -670,10 +668,10 @@ impl Default for View {
             scene_rect: egui::Rect::NOTHING,
             graph_rect: None,
             plate_rect: None,
-            overlay: None,
-            overlay_load: None,
-            shown: [true; 2],
-            overlay_ms: None,
+            overlays: Default::default(),
+            overlay_loads: Default::default(),
+            shown: [true; FILE_SLOTS],
+            overlay_ms: Default::default(),
             #[cfg(test)]
             held: None,
         }
@@ -710,19 +708,19 @@ impl View {
     }
 
     pub fn overlay_bound_identity(&self, path: &Path) -> Option<PathBuf> {
-        if let Some(load) = &self.overlay_load {
+        for load in self.overlay_loads.iter().flatten() {
             if load.path == path {
                 return load.identity.clone().or_else(|| load.source.as_ref().and_then(|view| view.bound_identity(path)));
             }
         }
-        self.overlay.as_ref().filter(|overlay| overlay.path == path)
+        self.overlays.iter().flatten().find(|overlay| overlay.path == path)
             .and_then(|overlay| overlay.owner.bound_identity(path))
     }
 
     pub fn set_pending_identity(&mut self, identity: PathBuf) { self.pending_identity = Some(identity); }
 
-    pub fn set_overlay_pending_identity(&mut self, identity: PathBuf) {
-        if let Some(load) = &mut self.overlay_load { load.identity = Some(identity); }
+    pub fn set_overlay_pending_identity(&mut self, index: usize, identity: PathBuf) {
+        if let Some(load) = &mut self.overlay_loads[index] { load.identity = Some(identity); }
     }
 
     /// Candidate for an ordinary disk open after its final live reference was closed.
@@ -748,8 +746,8 @@ impl View {
         drop_later(std::mem::replace(&mut self.fresh_open_candidate, candidate));
     }
 
-    pub fn set_overlay_fresh_open_candidate(&mut self, candidate: Option<RetainedDocument>) {
-        if let Some(load) = self.overlay_load.as_mut() {
+    pub fn set_overlay_fresh_open_candidate(&mut self, index: usize, candidate: Option<RetainedDocument>) {
+        if let Some(load) = self.overlay_loads[index].as_mut() {
             let source = load.source.get_or_insert_with(|| Box::new(View::default()));
             source.set_fresh_open_candidate(candidate);
         }
@@ -997,7 +995,8 @@ impl View {
 
     pub fn sync_shared(&mut self) -> bool {
         let primary = self.shared_file.clone().is_some_and(|shared| self.sync_shared_file(&shared));
-        let overlay = self.overlay.as_mut().is_some_and(Overlay::sync_shared);
+        let mut overlay = false;
+        for source in self.overlays.iter_mut().flatten() { overlay |= source.sync_shared(); }
         if overlay { drop_later(Some(std::mem::take(&mut self.lanes))); }
         primary || overlay
     }
@@ -1008,7 +1007,7 @@ impl View {
         #[cfg(test)] self.background_work_checks.set(self.background_work_checks.get() + 1);
         self.remote_loading.is_some() || self.loading.is_some() || self.analog_work_pending()
             || self.comments_rx.is_some() || self.comments.id_rx.is_some() || self.lazy_job_rx.is_some()
-            || self.overlay.as_ref().is_some_and(|overlay| overlay.owner.file_work_pending())
+            || self.overlays.iter().flatten().any(|overlay| overlay.owner.file_work_pending())
             || (self.lazy_job.is_some() && self.shared_file.as_ref()
                 .is_some_and(|shared| shared.0.lock().ok().is_some_and(|state| state.emg_demand)))
     }
@@ -1132,75 +1131,78 @@ impl View {
 
     /// Markers, the comment file, force plates or the overlay's markers still coming.
     pub fn busy(&self) -> bool {
-        self.remote_loading.is_some() || self.loading.is_some() || self.waiting_shared.is_some() || self.analog_rx.is_some() || self.emg_rx.is_some() || self.analog_merge.is_some() || !self.analog_queue.is_empty() || self.comments_rx.is_some() || self.overlay_load.is_some() || self.devices.graphs_pending()
-            || self.overlay.as_ref().is_some_and(|overlay| overlay.owner.busy())
+        self.remote_loading.is_some() || self.loading.is_some() || self.waiting_shared.is_some() || self.analog_rx.is_some() || self.emg_rx.is_some() || self.analog_merge.is_some() || !self.analog_queue.is_empty() || self.comments_rx.is_some() || self.overlay_loading() || self.devices.graphs_pending()
+            || self.overlays.iter().flatten().any(|overlay| overlay.owner.busy())
     }
 
-    /// The laid-over file on screen.
-    pub fn overlay_path(&self) -> Option<&Path> {
-        self.overlay.as_ref().map(|o| o.path.as_path())
+    pub fn has_overlays(&self) -> bool { self.overlays.iter().any(Option::is_some) }
+    pub fn overlay_loading(&self) -> bool { self.overlay_loads.iter().any(Option::is_some) }
+
+    pub fn overlay_path_at(&self, index: usize) -> Option<&Path> {
+        self.overlays[index].as_ref().map(|o| o.path.as_path())
     }
 
-    pub fn overlay_shared_target(&self) -> Option<PathBuf> {
-        self.overlay.as_ref().and_then(|overlay| overlay.owner.shared_target())
+    pub fn overlay_target_at(&self, index: usize) -> Option<&Path> {
+        self.overlay_loads[index].as_ref().map(|l| l.path.as_path()).or_else(|| self.overlay_path_at(index))
     }
 
-    pub fn overlay_owner(&self) -> Option<&View> { self.overlay.as_ref().map(Overlay::owner) }
-
-    pub fn overlay_owner_mut(&mut self) -> Option<&mut View> { self.overlay.as_mut().map(Overlay::owner_mut) }
-
-    /// The laid-over file being read, else the one on screen (what counts for "at most 4 files").
-    pub fn overlay_target(&self) -> Option<&Path> {
-        self.overlay_load.as_ref().map(|l| l.path.as_path()).or_else(|| self.overlay_path())
-    }
-
-    /// Both laid-over files of this view (on screen and being read): no file twice.
     pub fn overlay_paths(&self) -> impl Iterator<Item = &Path> {
-        self.overlay_path().into_iter().chain(self.overlay_load.as_ref().map(|l| l.path.as_path()))
+        self.overlays.iter().flatten().map(|o| o.path.as_path())
+            .chain(self.overlay_loads.iter().flatten().map(|l| l.path.as_path()))
     }
 
-    /// A ready overlay also supplies the canonical file identity for ordinary view opens.
+    pub fn overlay_owners(&self) -> impl Iterator<Item = &View> {
+        self.overlays.iter().flatten().map(Overlay::owner)
+    }
+
+    pub fn overlay_owners_mut(&mut self) -> impl Iterator<Item = &mut View> {
+        self.overlays.iter_mut().flatten().map(Overlay::owner_mut)
+    }
+
+    pub fn overlay_index(&self, document: DocumentId) -> Option<usize> {
+        self.overlays.iter().position(|o| o.as_ref().is_some_and(|o| o.document_id() == Some(document)))
+    }
+
     pub fn shared_overlay_file(&mut self, path: &Path) -> Option<SharedFile> {
-        let overlay = self.overlay.as_mut()?;
+        let overlay = self.overlays.iter_mut().flatten().find(|o| o.path == path || o.owner.shared_target().as_deref() == Some(path))?;
         overlay.sync_shared();
-        if overlay.path != path && !same_file_path(&overlay.path, path) { return None; }
         overlay.shared_file()
     }
 
-    /// The actual reader, excluding a follower which is waiting for this file elsewhere.
-    pub fn overlay_reading_path(&self) -> Option<&Path> {
-        self.overlay_load.as_ref().filter(|load| !load.waiting_shared && load.shared.is_none()).map(|load| load.path.as_path())
+    pub fn overlay_reading_paths(&self) -> impl Iterator<Item = &Path> {
+        (0..OVERLAY_LIMIT).filter_map(|index| self.overlay_reading_path_at(index))
     }
 
-    pub fn overlay_waiting_shared_path(&self) -> Option<&Path> {
-        self.overlay_load.as_ref().filter(|load| load.waiting_shared).map(|load| load.path.as_path())
+    pub fn overlay_reading_path_at(&self, index: usize) -> Option<&Path> {
+        self.overlay_loads[index].as_ref().filter(|load| !load.waiting_shared && load.shared.is_none()).map(|load| load.path.as_path())
     }
 
-    pub fn attach_overlay_shared(&mut self, path: &Path, shared: SharedFile) -> bool {
-        let Some(load) = self.overlay_load.as_mut().filter(|load| load.waiting_shared && (load.path == path || same_file_path(&load.path, path))) else { return false };
-        load.shared = Some(shared);
-        load.waiting_shared = false;
-        true
+    pub fn overlay_waiting_path_at(&self, index: usize) -> Option<&Path> {
+        self.overlay_loads[index].as_ref().filter(|load| load.waiting_shared).map(|load| load.path.as_path())
     }
 
-    pub fn start_shared_overlay(&mut self, path: PathBuf, shared: SharedFile, quiet: bool) {
-        self.wait_overlay_shared(path, quiet);
-        let load = self.overlay_load.as_mut().expect("created shared overlay wait");
+    pub fn attach_overlay_shared(&mut self, index: usize, shared: SharedFile) {
+        let load = self.overlay_loads[index].as_mut().expect("waiting overlay");
         load.shared = Some(shared);
         load.waiting_shared = false;
     }
 
-    pub fn wait_overlay_shared(&mut self, path: PathBuf, quiet: bool) {
-        self.cancel_overlay_load();
+    pub fn start_shared_overlay(&mut self, index: usize, path: PathBuf, shared: SharedFile, quiet: bool) {
+        self.wait_overlay_shared(index, path, quiet);
+        self.attach_overlay_shared(index, shared);
+    }
+
+    pub fn wait_overlay_shared(&mut self, index: usize, path: PathBuf, quiet: bool) {
+        self.cancel_overlay_load(index);
         let (_tx, rx) = channel();
-        self.overlay_load = Some(OverlayLoad {
+        self.overlay_loads[index] = Some(OverlayLoad {
             path, identity: None, rx, quiet, started: Instant::now(), source: None, shared: None, waiting_shared: true,
             #[cfg(test)] held: None,
         });
     }
 
-    pub fn cancel_overlay_load(&mut self) {
-        if let Some(mut load) = self.overlay_load.take() {
+    pub fn cancel_overlay_load(&mut self, index: usize) {
+        if let Some(mut load) = self.overlay_loads[index].take() {
             if let Some(source) = &mut load.source { source.cancel_load(); }
             drop_later(Some(load));
         }
@@ -1208,12 +1210,12 @@ impl View {
 
     /// Markers appear first; preserve the one reader's forceplate, Comment and lazy EMG jobs
     /// so opening this same file in a primary view never requires another full marker read.
-    pub fn start_overlay(&mut self, ctx: &egui::Context, path: PathBuf, quiet: bool) {
-        self.cancel_overlay_load();
+    pub fn start_overlay(&mut self, index: usize, ctx: &egui::Context, path: PathBuf, quiet: bool) {
+        self.cancel_overlay_load(index);
         let mut source = Box::new(View::default());
         source.start_load(ctx, path.clone(), None);
         let (_, rx) = source.loading.take().expect("overlay reader started");
-        self.overlay_load = Some(OverlayLoad {
+        self.overlay_loads[index] = Some(OverlayLoad {
             path,
             identity: None,
             rx,
@@ -1227,24 +1229,24 @@ impl View {
 
     /// Tests: like `start_overlay`, but the test sends the markers through `held`.
     #[cfg(test)]
-    pub fn hold_overlay(&mut self, path: PathBuf, quiet: bool) {
-        self.cancel_overlay_load();
+    pub fn hold_overlay(&mut self, index: usize, path: PathBuf, quiet: bool) {
+        self.cancel_overlay_load(index);
         let (tx, rx) = channel();
-        self.overlay_load = Some(OverlayLoad { path, identity: None, rx, quiet, started: Instant::now(), held: Some(tx), source: None, shared: None, waiting_shared: false });
+        self.overlay_loads[index] = Some(OverlayLoad { path, identity: None, rx, quiet, started: Instant::now(), held: Some(tx), source: None, shared: None, waiting_shared: false });
     }
 
     /// The overlay's markers, once they are in and this view shows its own file (not while
     /// that is being read: the two are compared on arrival). (file, data or why not, quiet).
-    pub fn poll_overlay(&mut self) -> Option<(PathBuf, Result<Overlay, String>, bool)> {
+    pub fn poll_overlay_at(&mut self, index: usize) -> Option<(PathBuf, Result<Overlay, String>, bool)> {
         if self.loading.is_some() || self.waiting_shared.is_some() || self.data.is_none() {
             return None;
         }
-        let pending = self.overlay_load.as_ref()?;
+        let pending = self.overlay_loads[index].as_ref()?;
         if pending.waiting_shared { return None; }
         if let Some(shared) = pending.shared.clone() {
-            let load = self.overlay_load.take()?;
+            let load = self.overlay_loads[index].take()?;
             let result = Overlay::from_shared(load.path.clone(), shared);
-            if result.is_ok() { self.overlay_ms = Some(ms_since(load.started)); }
+            if result.is_ok() { self.overlay_ms[index] = Some(ms_since(load.started)); }
             return Some((load.path, result, load.quiet));
         }
         let msg = match pending.rx.try_recv() {
@@ -1252,9 +1254,9 @@ impl View {
             Ok(LoadMsg::Analog(..)) | Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("읽기가 중간에 끝났어요".to_owned()),
         };
-        let mut load = self.overlay_load.take()?;
+        let mut load = self.overlay_loads[index].take()?;
         if msg.is_ok() {
-            self.overlay_ms = Some(ms_since(load.started));
+            self.overlay_ms[index] = Some(ms_since(load.started));
         }
         let path = load.path;
         let mut source = load.source.take().unwrap_or_else(|| Box::new(View::default()));
@@ -1270,62 +1272,78 @@ impl View {
         Some((path, result, load.quiet))
     }
 
-    /// Take the overlay off (and stop reading one): both files shown again. Returns its owner,
-    /// to be freed off the drawing thread.
-    pub fn take_overlay(&mut self) -> Option<Overlay> {
-        self.cancel_overlay_load();
-        self.shown = [true; 2];
-        self.overlay.take()
+    pub fn take_overlay_at(&mut self, index: usize) -> Option<Overlay> {
+        self.cancel_overlay_load(index);
+        self.shown[index + 1] = true;
+        let removed = self.overlays[index].take();
+        if !self.has_overlays() { self.shown[0] = true; }
+        removed
     }
 
-    /// Handoff before removing this overlay. A primary view or overlay sharing its document
-    /// receives the only running file workers. Marker edit/save jobs remain app-owned.
+    pub fn take_overlays(&mut self) -> [Option<Overlay>; OVERLAY_LIMIT] {
+        std::array::from_fn(|index| self.take_overlay_at(index))
+    }
+
     pub fn transfer_overlay_work_to(&mut self, target: &mut View) -> bool {
-        self.overlay.as_mut().is_some_and(|overlay| overlay.transfer_work_to(target))
+        let mut transferred = false;
+        for overlay in self.overlays.iter_mut().flatten() {
+            transferred |= overlay.transfer_work_to(target);
+        }
+        transferred
     }
 
-    /// A surviving overlay can keep file readers alive when its final primary view closes.
-    /// The caller still moves MarkerUi jobs separately or guards that close until they end.
     pub fn transfer_primary_work_to_overlay(&mut self, target: &mut View) -> bool {
-        let Some(overlay) = target.overlay.as_mut() else { return false };
-        if !self.shares_document(&overlay.owner) { return false; }
-        !self.owns_shared_file_work() || self.transfer_shared_loads(&mut overlay.owner)
+        let Some(index) = self.document_id().and_then(|id| target.overlay_index(id)) else { return false };
+        let owner = target.overlays[index].as_mut().expect("matching overlay").owner_mut();
+        !self.owns_shared_file_work() || self.transfer_shared_loads(owner)
     }
-
-    pub fn overlay_document_id(&self) -> Option<DocumentId> { self.overlay.as_ref()?.document_id() }
-
-    pub fn overlay_marker_dirty(&self) -> bool { self.overlay.as_ref().is_some_and(Overlay::marker_dirty) }
 
     pub fn overlay_analog_work_pending(&self) -> bool {
-        self.overlay.as_ref().is_some_and(|overlay| overlay.owner.analog_work_pending()
-            || overlay.owner.data.as_ref().is_some_and(|data| data.analog_pending))
+        self.overlay_owners().any(|owner| owner.analog_work_pending()
+            || owner.data.as_ref().is_some_and(|data| data.analog_pending))
     }
 
-    /// Poll already-running jobs even during a save, but only start EMG with the
-    /// controller's document-wide permission. Save workers wait for those existing jobs.
     pub fn poll_overlay_file_work(&mut self, ctx: &egui::Context) {
-        self.poll_overlay_file_work_gated(ctx, false);
+        self.poll_overlay_file_work_gated(ctx, |_| false);
     }
 
-    pub fn poll_overlay_file_work_gated(&mut self, ctx: &egui::Context, allow_emg: bool) {
-        let changed = if let Some(overlay) = self.overlay.as_mut() {
+    pub fn poll_overlay_file_work_gated(&mut self, ctx: &egui::Context, allow_emg: impl Fn(Option<DocumentId>) -> bool) {
+        let mut changed = false;
+        for overlay in self.overlays.iter_mut().flatten() {
             if overlay.owner.file_work_pending() {
                 overlay.owner.poll_started_comment_ids();
                 overlay.owner.poll_comments();
                 overlay.owner.poll_analog();
-                if allow_emg { overlay.owner.request_emg(ctx); }
+                if allow_emg(overlay.document_id()) { overlay.owner.request_emg(ctx); }
             }
-            overlay.sync_shared()
-        } else { false };
+            changed |= overlay.sync_shared();
+        }
         if changed { drop_later(Some(std::mem::take(&mut self.lanes))); }
     }
 
-    /// The overlay's frame shown with this view's frame: the same place from the first frame
-    /// (the same number when both start alike, as two versions of one recording do).
-    pub fn overlay_frame(&self) -> Option<i64> {
-        let (d, o) = (self.data.as_ref()?, self.overlay.as_ref()?);
+    pub fn overlay_frame_at(&self, index: usize) -> Option<i64> {
+        let (d, o) = (self.data.as_ref()?, self.overlays[index].as_ref()?);
         Some(self.pb.frame - d.start_frame + o.data.start_frame)
     }
+
+    #[cfg(test)]
+    pub fn overlay_path(&self) -> Option<&Path> { self.overlay_path_at(0) }
+    #[cfg(test)]
+    pub fn overlay_target(&self) -> Option<&Path> { self.overlay_target_at(0) }
+    #[cfg(test)]
+    pub fn overlay_owner(&self) -> Option<&View> { self.overlay_owners().next() }
+    #[cfg(test)]
+    pub fn overlay_owner_mut(&mut self) -> Option<&mut View> { self.overlay_owners_mut().next() }
+    #[cfg(test)]
+    pub fn overlay_document_id(&self) -> Option<DocumentId> { self.overlay_owner()?.document_id() }
+    #[cfg(test)]
+    pub fn overlay_reading_path(&self) -> Option<&Path> { self.overlay_reading_paths().next() }
+    #[cfg(test)]
+    pub fn overlay_waiting_shared_path(&self) -> Option<&Path> { self.overlay_waiting_path_at(0) }
+    #[cfg(test)]
+    pub fn overlay_frame(&self) -> Option<i64> { self.overlay_frame_at(0) }
+    #[cfg(test)]
+    pub fn poll_overlay(&mut self) -> Option<(PathBuf, Result<Overlay, String>, bool)> { self.poll_overlay_at(0) }
 
     /// Read markers and Comments off the UI thread. Initial forceplates wait for the
     /// marker scene. The other analog job remains deferred until a device requests it.
@@ -2001,7 +2019,7 @@ impl View {
     pub fn clear(&mut self) -> Option<Arc<ViewData>> {
         self.cancel_load();
         // The laid-over file goes with the view (plan step 7).
-        drop_later(self.take_overlay());
+        drop_later(Some(self.take_overlays()));
         let mut old = std::mem::take(self);
         drop_later(old.edit_document.take());
         drop_later(old.restore_edit_document.take());
@@ -2351,7 +2369,7 @@ impl View {
 
     /// Fit all selected points visible at the current frame.
     pub fn focus_selected(&mut self) {
-        if self.overlay.is_some() && !self.shown[0] { return; }
+        if self.has_overlays() && !self.shown[0] { return; }
         let Some(data) = &self.data else { return };
         let mut positions = self.selected.iter().filter_map(|&index| {
             data.markers.get(index)?.position(self.pb.frame)
@@ -2612,11 +2630,11 @@ mod tests {
     fn shared_overlay_consumes_marker_edit_publications_and_keeps_the_dirty_document_alive() {
         let mut owner = editable_selection_view();
         let mut host = overlay_host();
-        host.start_shared_overlay("selection.tak".into(), owner.shared_file().unwrap(), false);
+        host.start_shared_overlay(0, "selection.tak".into(), owner.shared_file().unwrap(), false);
         let (_, overlay, quiet) = host.poll_overlay().unwrap();
         assert!(!quiet);
-        host.overlay = Some(overlay.unwrap());
-        assert!(Arc::ptr_eq(owner.data.as_ref().unwrap(), &host.overlay.as_ref().unwrap().data));
+        host.overlays[0] = Some(overlay.unwrap());
+        assert!(Arc::ptr_eq(owner.data.as_ref().unwrap(), &host.overlays[0].as_ref().unwrap().data));
         assert_eq!(owner.document_id(), host.overlay_document_id());
         owner.select(0, false);
         let snapshot = owner.edit_document.as_ref().unwrap().lock().unwrap().snapshot();
@@ -2624,14 +2642,14 @@ mod tests {
             selection: owner.edit_selection_state(), range: None, current_frame: 0,
         }).unwrap().patch.unwrap();
         owner.apply_marker_patch(&patch, true).unwrap();
-        assert!(host.overlay_marker_dirty(), "dirty status reads the same document before a marker rebuild");
+        assert!(host.overlays[0].as_ref().unwrap().marker_dirty(), "dirty status reads the same document before a marker rebuild");
         let updated = owner.data.as_ref().unwrap().rebuild_markers(&patch.after_snapshot()).unwrap();
         owner.publish_edited_view(updated).unwrap();
         host.sync_shared();
-        assert!(!host.overlay.as_ref().unwrap().data.markers[0].present(0));
+        assert!(!host.overlays[0].as_ref().unwrap().data.markers[0].present(0));
         let document = host.overlay_document_id();
         drop(owner);
-        assert!(host.overlay_marker_dirty(), "the final overlay reference still needs Save/Discard/Cancel");
+        assert!(host.overlays[0].as_ref().unwrap().marker_dirty(), "the final overlay reference still needs Save/Discard/Cancel");
         let overlay_owner = host.overlay_owner_mut().unwrap();
         assert_eq!(overlay_owner.document_id(), document);
         let snapshot = overlay_owner.edit_document.as_ref().unwrap().lock().unwrap().snapshot();
@@ -2642,22 +2660,22 @@ mod tests {
         overlay_owner.edit_refresh = Some(snapshot.revision());
         overlay_owner.publish_edited_view(saved).unwrap();
         host.sync_shared();
-        assert!(!host.overlay_marker_dirty());
-        assert_eq!(host.overlay_shared_target(), Some(destination));
+        assert!(!host.overlays[0].as_ref().unwrap().marker_dirty());
+        assert_eq!(host.overlay_owner().unwrap().shared_target(), Some(destination));
         assert_eq!(host.overlay_document_id(), document);
     }
 
     #[test]
     fn overlay_only_file_opens_as_primary_without_reading_or_copying_markers() {
         let mut host = overlay_host();
-        host.overlay = Some(Overlay::from_data("selection.tak".into(), sample_data("selection.tak", &["A"])));
+        host.overlays[0] = Some(Overlay::from_data("selection.tak".into(), sample_data("selection.tak", &["A"])));
         let (tx, rx) = channel();
         let cancel = host.overlay_owner_mut().unwrap().load_cancel.clone();
         host.overlay_owner_mut().unwrap().analog_rx = Some((0, rx));
         let shared = host.shared_overlay_file(Path::new("selection.tak")).unwrap();
         let mut primary = View::default();
         primary.show_shared_file(shared, 12, 1.0, 0.0);
-        assert!(Arc::ptr_eq(&host.overlay.as_ref().unwrap().data, primary.data.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&host.overlays[0].as_ref().unwrap().data, primary.data.as_ref().unwrap()));
         assert!(primary.loading.is_none() && primary.comments_rx.is_none());
         assert!(host.transfer_overlay_work_to(&mut primary));
         assert!(host.overlay_owner().unwrap().analog_rx.is_none());
@@ -2666,7 +2684,7 @@ mod tests {
         assert_eq!(*id, 12);
         tx.send(LoadMsg::Analog(Err("sent through original reader".into()), 0.0)).unwrap();
         assert!(matches!(moved_rx.try_recv(), Ok(LoadMsg::Analog(Err(reason), _)) if reason == "sent through original reader"));
-        host.take_overlay();
+        host.take_overlay_at(0);
         assert!(!primary.load_cancel.load(Ordering::SeqCst));
     }
 
@@ -2675,8 +2693,8 @@ mod tests {
         let mut owner = selection_view();
         let mut host = overlay_host();
         let shared = owner.shared_file().unwrap();
-        host.start_shared_overlay("selection.tak".into(), shared.clone(), false);
-        host.overlay = Some(host.poll_overlay().unwrap().1.unwrap());
+        host.start_shared_overlay(0, "selection.tak".into(), shared.clone(), false);
+        host.overlays[0] = Some(host.poll_overlay().unwrap().1.unwrap());
         let (_tx, rx) = channel();
         owner.analog_rx = Some((owner.file_id, rx));
         let cancel = owner.load_cancel.clone();
@@ -2693,14 +2711,14 @@ mod tests {
     #[test]
     fn overlay_waiter_has_no_reader_and_keeps_previous_overlay_until_shared_attach() {
         let mut host = overlay_host();
-        host.overlay = Some(Overlay::from_data("old.tak".into(), sample_data("old.tak", &["M"])));
-        host.wait_overlay_shared("selection.tak".into(), true);
+        host.overlays[0] = Some(Overlay::from_data("old.tak".into(), sample_data("old.tak", &["M"])));
+        host.wait_overlay_shared(0, "selection.tak".into(), true);
         assert_eq!(host.overlay_reading_path(), None);
         assert_eq!(host.overlay_waiting_shared_path(), Some(Path::new("selection.tak")));
         assert!(host.poll_overlay().is_none());
         assert_eq!(host.overlay_path(), Some(Path::new("old.tak")));
         let mut owner = selection_view();
-        assert!(host.attach_overlay_shared(Path::new("selection.tak"), owner.shared_file().unwrap()));
+        host.attach_overlay_shared(0, owner.shared_file().unwrap());
         let (path, overlay, quiet) = host.poll_overlay().unwrap();
         assert!(quiet);
         assert_eq!(path, Path::new("selection.tak"));
@@ -2723,9 +2741,9 @@ mod tests {
         let selected = retained.edit_selection_state();
         retained.remote = Some(crate::ssh::RemoteLocation { host: "readonly-server".into(), path: "selection.tak".into() });
         retained.remote_warning = Some("read only".into());
-        retained.overlay = Some(Overlay::from_data("second.tak".into(), sample_data("second.tak", &["M"])));
-        retained.shown = [false, true];
-        let overlay = retained.overlay.as_ref().unwrap().data.clone();
+        retained.overlays[0] = Some(Overlay::from_data("second.tak".into(), sample_data("second.tak", &["M"])));
+        retained.shown = [false, true, true];
+        let overlay = retained.overlays[0].as_ref().unwrap().data.clone();
         let previous_document = retained.document_id();
         let mut fresh = selection_view();
         fresh.comments.list.apply(&event);
@@ -2745,19 +2763,19 @@ mod tests {
         assert_eq!(retained.edit_selection_state(), selected);
         assert_eq!(retained.remote.as_ref().unwrap().host, "readonly-server");
         assert_eq!(retained.remote_warning.as_deref(), Some("read only"));
-        assert_eq!(retained.shown, [false, true]);
-        assert!(Arc::ptr_eq(&retained.overlay.as_ref().unwrap().data, &overlay));
+        assert_eq!(retained.shown, [false, true, true]);
+        assert!(Arc::ptr_eq(&retained.overlays[0].as_ref().unwrap().data, &overlay));
     }
 
     #[test]
     fn retained_overlay_owner_can_adopt_but_independent_dirty_documents_cannot_be_erased() {
         let mut host = overlay_host();
-        host.overlay = Some(Overlay::from_data("selection.tak".into(), sample_data("selection.tak", &["A"])));
+        host.overlays[0] = Some(Overlay::from_data("selection.tak".into(), sample_data("selection.tak", &["A"])));
         let mut fresh = selection_view();
         assert!(host.overlay_owner_mut().unwrap().adopt_shared_preserving_state(fresh.shared_file().unwrap(), 1.0));
         host.sync_shared();
         assert_eq!(host.overlay_document_id(), fresh.document_id());
-        assert!(Arc::ptr_eq(&host.overlay.as_ref().unwrap().data, fresh.data.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&host.overlays[0].as_ref().unwrap().data, fresh.data.as_ref().unwrap()));
         let mut dirty = editable_selection_view();
         dirty.select(0, false);
         let snapshot = dirty.edit_document.as_ref().unwrap().lock().unwrap().snapshot();
@@ -2807,16 +2825,16 @@ mod tests {
         let mut host = overlay_host();
         let mut data = sample_data("lazy_overlay.tak", &["M"]);
         data.emg_pending = true;
-        host.overlay = Some(Overlay::from_data("lazy_overlay.tak".into(), data));
+        host.overlays[0] = Some(Overlay::from_data("lazy_overlay.tak".into(), data));
         let (_tx, rx) = channel();
         let owner = host.overlay_owner_mut().unwrap();
         owner.lazy_job_rx = Some(rx);
         owner.devices.request_emg = true;
         let shared = owner.shared_file().unwrap();
-        host.poll_overlay_file_work_gated(&ctx, false);
+        host.poll_overlay_file_work(&ctx);
         assert!(!shared.0.lock().unwrap().emg_demand);
         assert!(!host.overlay_owner().unwrap().emg_requested);
-        host.poll_overlay_file_work_gated(&ctx, true);
+        host.poll_overlay_file_work_gated(&ctx, |_| true);
         assert!(shared.0.lock().unwrap().emg_demand);
     }
 
@@ -3422,6 +3440,8 @@ mod tests {
             shown_b: String::new(),
             file_a: String::new(),
             file_b: String::new(),
+            shown_c: String::new(),
+            file_c: String::new(),
             operation: None,
             expected: None,
         };

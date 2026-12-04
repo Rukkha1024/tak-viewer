@@ -61,7 +61,7 @@ use tak_core::comment_command;
 use tak_core::summary_command;
 
 const MAX_OPEN_FILES: usize = 30;
-const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] (up to 4 views, one overlay per view)";
+const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] (up to 4 views, two overlays per view)";
 
 fn main() -> eframe::Result<()> {
     let mut args: Vec<String> = std::env::args().collect();
@@ -309,6 +309,10 @@ fn main() -> eframe::Result<()> {
         Some(c) => vec![c.tak.clone()],
         None => rest.iter().map(PathBuf::from).collect(),
     };
+    if auto.as_ref().is_some_and(|shot| shot.output.overlay_picks)
+        && (!headless || !(2..=views::MAX_VIEWS).contains(&initial.len()) || tab_shot.is_some()) {
+        cli_exit(2, "--shot-overlay-picks는 --headless --screenshot에 파일을 2개부터 4개까지 넣어 써 주세요.");
+    }
     if tab_shot.is_some() && (auto.is_none() || !(1..=MAX_OPEN_FILES).contains(&initial.len())
         || initial.iter().any(|p| !desktop_drop::supported(p))
         || auto.as_ref().is_some_and(|shot| !shot.overlays.is_empty())) {
@@ -350,6 +354,7 @@ fn usage() -> String {
         shot_output::USAGE,
         "Headless label screenshot: tak_viewer --headless --screenshot out.png --range A-B --shot-label SOURCE=TARGET file.takm",
         "  --shot-label =TARGET   Arm only. NAME=NAME confirms the same label.",
+        "Headless view-tag menu: --shot-overlay-picks with --headless --screenshot and 2–4 local files",
         "Headless 3D marker menu: --shot-marker-menu menu|info|label with --select and --frame",
         help_shot::USAGE,
         "Headless layout tabs: --shot-tabs [N[:POINTS]] with --screenshot and 1–30 local TAK/TAKM files",

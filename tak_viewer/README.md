@@ -111,7 +111,8 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | M hold / tap, Comment button | Held interval / picked range or current frame |
 | T | Cycle representative Comment type |
 | Timeline Comment click / right-click | Jump/select / delete single |
-| 1 / 2 or overlay tags | Toggle primary/overlay visibility |
+| 1 / 2 / 3 or file tags | Toggle that file in the active view |
+| Ctrl/Shift-click file tags | Pick 3D views in order. Right-click a pick to lay files over the first view. Esc clears picks |
 
 Follow and projection per view. Right drag leaves orthographic mode. `View` trail switch draws up to eight selected markers. 3D behavior.
 
@@ -203,8 +204,9 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --edit-tools / --edit-pattern | Foreground tools / Pattern selection |
 | --edit-split / --edit-bottom | Tools below Labeling / above GRAPH |
 | --labeling-link | Show Labeling with 3D link on. `--select` drives the linked group. Settings untouched |
-| --overlay file | Nth overlay assigned Nth view; repeat option |
-| --hide 1\|2 | Hide corresponding layer in overlaid views |
+| --overlay file | Repeat in view order. The second pass fills slot 3 |
+| --hide 1\|2\|3 | Hide the corresponding file in overlaid views |
+| --shot-overlay-picks | With `--headless --screenshot` and 2–4 local files, show ordered view picks and their right-click menu |
 | --hover NAME | Force marker hover, Y lane at cursor+12 pt; absent marker warns; screenshot only, not capture |
 | --graph-zoom A-B | Set graph time bounds with a graph layout |
 | --graph-layout channels\|tracks\|combined | Dock GRAPH. Also works with `--bench` |
@@ -343,7 +345,7 @@ tak_viewer.exe --bench-edit pattern|cubic FILE (--most-gaps N | --markers NAME,u
 tak_viewer.exe --bench-value-zoom FRAMES file.tak [--graph-layout channels|combined] [--bench-select N] [--bench-detached] [--bench-trace] [--bench-screenshot out.png]
 ~~~
 
-- `--bench` runs up to four views without a window. Default 300 playing frames. Add one overlay per view in view order. `--bench-select N` selects the first N markers. `--bench-hover` alternates curves and outside every two frames. `--bench-emg` includes demand loading and device graphs. `--bench-trace` records per-frame wall and main-thread CPU time. `--bench-workspace DIR` lists one local folder before timing normal file open. Combine graph layout and device hooks when measuring those panels.
+- `--bench` runs up to four views without a window. Default 300 playing frames. Repeat `--overlay` in view order, with a second pass for slot 3. `--bench-select N` selects the first N markers. `--bench-hover` alternates curves and outside every two frames. `--bench-emg` includes demand loading and device graphs. `--bench-trace` records per-frame wall and main-thread CPU time. `--bench-workspace DIR` lists one local folder before timing normal file open. Combine graph layout and device hooks when measuring those panels.
 - `--bench-load` retains 1–30 file models concurrently without views. Memory samples overlap across the whole process.
 - `--bench-progress` reads only saved Progress. All benchmark commands leave settings untouched. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
 - `--bench-edit` runs Fill All, or Fill Selected with an inclusive `--range`, on a private local document. For Pattern Based, `--set-markers N|all` selects structural set tracks. `--inject FRAMES` hides recorded interior runs in memory. With `--markers`, `--inject-at FRAME` starts every injected gap at the same frame and requires both recorded anchors on each track. Set `--max-gap FRAMES` explicitly for timing comparisons with longer gaps. `--prepared` waits for preparation before timing the first press. `--repeat N` counts the first run and defaults to 6. The viewer undoes each round. Pattern Based fills the selected tracks in one action. `--successive` dispatches one target per action. `--support-reference` records a suitable reference for a legacy one-target probe. The receipt reports publication and first CPU paint separately. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)

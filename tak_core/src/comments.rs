@@ -77,6 +77,8 @@ pub struct Event {
     /// `file_label`: TAK file name and size, so a CSV is not mixed up with another file.
     pub file_a: String,
     pub file_b: String,
+    pub shown_c: String,
+    pub file_c: String,
     /// Optional operation key for idempotent retries; absent in older tails.
     pub operation: Option<String>,
     /// In-memory state on which an edit/delete was based; never serialized.
@@ -99,7 +101,7 @@ impl Event {
             shown_a: "1".into(),
             shown_b: String::new(),
             file_a,
-            file_b: String::new(),
+            file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: Some(match &c.type_meaning {
                 Some(meaning) => format!("{}{TYPE_MEANING_SUFFIX}{meaning}", new_operation_token()),
                 None => new_operation_token(),
@@ -433,6 +435,13 @@ pub fn encode(e: &Event) -> String {
         line.push(',');
         line.push_str(&field(&format!("operation={operation}")));
     }
+    if !e.file_c.is_empty() {
+        if e.operation.is_none() { line.push(','); }
+        line.push(',');
+        line.push_str(&field(&format!("shown_c={}", e.shown_c)));
+        line.push(',');
+        line.push_str(&field(&format!("file_c={}", e.file_c)));
+    }
     line + EOL
 }
 
@@ -476,6 +485,8 @@ fn decode(f: &[String]) -> Option<Event> {
         shown_b: f[9].clone(),
         file_a: f[10].clone(),
         file_b: f[11].clone(),
+        shown_c: f.get(13).and_then(|s| s.strip_prefix("shown_c=")).unwrap_or_default().to_owned(),
+        file_c: f.get(14).and_then(|s| s.strip_prefix("file_c=")).unwrap_or_default().to_owned(),
         operation,
         expected: None,
     })
@@ -1062,7 +1073,7 @@ mod tests {
             shown_a: "1".into(),
             shown_b: String::new(),
             file_a: "a.tak|1234".into(),
-            file_b: String::new(),
+            file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: None,
             expected: None,
         }
@@ -1091,6 +1102,25 @@ mod tests {
         // Plain fields are not quoted; the header is the column list.
         assert_eq!(encode(&ev(Kind::Delete, 3, &["M"], 5, 5)), "2026-11-13T14:05:09+09:00,delete,3,M,5,5,,,1,,a.tak|1234,\r\n");
         assert_eq!(header_line(), "time,kind,comment_id,markers,frame_start,frame_end,comment_type,comment_text,shown_a,shown_b,file_a,file_b\r\n");
+    }
+
+    #[test]
+    fn third_file_fields_follow_the_operation_and_old_rows_keep_their_values() {
+        let old = "t,add,1,M,1,2,,,0,1,a.takm|1,b.tak|2\r\n";
+        let mut event = ev(Kind::Add, 2, &["M"], 1, 2);
+        event.operation = Some("overlay-test".into());
+        event.shown_b = "1".into();
+        event.file_b = "b.tak|2".into();
+        event.shown_c = "0".into();
+        event.file_c = "c, third.takm|3".into();
+        let new = encode(&event);
+        assert!(new.contains(",operation=overlay-test,shown_c=0,\"file_c=c, third.takm|3\""));
+        let tail = parse(&(header_line() + old + &new));
+        assert_eq!(tail.events.len(), 2);
+        let row = &tail.events[0];
+        assert_eq!((&*row.shown_a, &*row.shown_b, &*row.file_b), ("0", "1", "b.tak|2"));
+        assert!(row.shown_c.is_empty() && row.file_c.is_empty());
+        assert_eq!(tail.events[1], event);
     }
 
     #[test]

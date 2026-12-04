@@ -333,9 +333,9 @@ impl TakViewerApp {
                             .map(|r| format!("{}:{}", r.host, r.path))
                             .or_else(|| view.path().map(|p| p.to_string_lossy().into_owned()))?;
                         let overlay = view
-                            .overlay_path()
+                            .overlay_path_at(0)
                             .map(|p| p.to_string_lossy().into_owned());
-                        Some(WindowView::new(slot, file, overlay))
+                        Some(WindowView::new(slot, file, overlay).with_third(view.overlay_path_at(1).map(|p| p.to_string_lossy().into_owned())))
                     })
                     .collect();
                 Some(WindowTab {
@@ -382,7 +382,7 @@ impl TakViewerApp {
                             .map(|r| format!("{}:{}", r.host, r.path))
                             .or_else(|| view.target().map(|p| p.to_string_lossy().into_owned()))?;
                         let overlay = view
-                            .overlay_path()
+                            .overlay_path_at(0)
                             .map(|p| p.to_string_lossy().into_owned());
                         let ready = view.data.is_some()
                             && view.loading.is_none()
@@ -393,7 +393,7 @@ impl TakViewerApp {
                         } else {
                             LoadState::Loading
                         };
-                        Some(WindowView::new(slot, file, overlay).with_state(state))
+                        Some(WindowView::new(slot, file, overlay).with_third(view.overlay_path_at(1).map(|p| p.to_string_lossy().into_owned())).with_state(state))
                     })
                     .collect();
                 Some(WindowTab {

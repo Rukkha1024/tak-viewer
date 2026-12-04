@@ -186,7 +186,7 @@ impl TakViewerApp {
             let out = match &job.phase { Phase::Read { out, .. } => out, _ => &job.tak };
             if self.takm_view(waiting).is_some_and(|view| {
                 ((view.loading.is_some() || view.waiting_shared_path().is_some()) && view.shared_target().is_some_and(|path| same_path(&path, out, &job.identities)))
-                    || view.overlay_load.as_ref().is_some_and(|load| same_path(&load.path, out, &job.identities))
+                    || view.overlay_loads.iter().flatten().any(|load| same_path(&load.path, out, &job.identities))
             }) {
                 self.takm_job = Some(job);
                 return;
@@ -296,9 +296,8 @@ impl TakViewerApp {
             let Some(view) = self.takm_view(location) else { continue };
             paths.extend(view.path().map(Path::to_path_buf));
             paths.extend(view.shared_target());
-            paths.extend(view.overlay_path().map(Path::to_path_buf));
-            paths.extend(view.overlay_shared_target());
-            paths.extend(view.overlay_load.as_ref().map(|load| load.path.clone()));
+            paths.extend(view.overlay_paths().map(Path::to_path_buf));
+            paths.extend(view.overlay_owners().filter_map(View::shared_target));
         }
         paths.retain(|path| !job.identities.contains_key(path));
         paths.sort(); paths.dedup();
@@ -326,7 +325,7 @@ impl TakViewerApp {
             }
         };
         for location in self.takm_live_locations() {
-            if let Some(view) = self.takm_view(location) { add(view); if let Some(owner) = view.overlay_owner() { add(owner); } }
+            if let Some(view) = self.takm_view(location) { add(view); for owner in view.overlay_owners() { add(owner); } }
         }
         identities
     }
@@ -335,11 +334,11 @@ impl TakViewerApp {
         for location in self.takm_live_locations() {
             let Some(view) = self.takm_view(location) else { continue };
             let primary = view.shared_target().is_some_and(|path| same_path(&path, out, identities)) && view.loading.is_none() && view.waiting_shared_path().is_none();
-            let overlay = view.overlay_shared_target().is_some_and(|path| same_path(&path, out, identities));
+            let overlay = view.overlay_owners().filter_map(View::shared_target).any(|path| same_path(&path, out, identities));
             if !primary && !overlay { continue; }
             let view = self.takm_view_mut(location).expect("matched live view");
             if primary { if let Some(shared) = view.shared_file() { return Some(shared); } }
-            if overlay { if let Some(shared) = view.overlay_owner_mut().and_then(View::shared_file) { return Some(shared); } }
+            if overlay { if let Some(shared) = view.overlay_owners_mut().find(|owner| owner.shared_target().is_some_and(|path| same_path(&path, out, identities))).and_then(View::shared_file) { return Some(shared); } }
         }
         None
     }
@@ -347,7 +346,7 @@ impl TakViewerApp {
     fn takm_loading_location(&self, out: &Path, identities: &Identities) -> Option<Location> {
         self.takm_live_locations().into_iter().find(|&location| self.takm_view(location).is_some_and(|view| {
             ((view.loading.is_some() || view.waiting_shared_path().is_some()) && view.shared_target().is_some_and(|path| same_path(&path, out, identities)))
-                || view.overlay_load.as_ref().is_some_and(|load| same_path(&load.path, out, identities))
+                || view.overlay_loads.iter().flatten().any(|load| same_path(&load.path, out, identities))
         }))
     }
 
@@ -408,8 +407,8 @@ impl TakViewerApp {
     /// final set because retained Views swap atomically without starting another reader.
     fn allow_takm_batch(&mut self, locations: &[Location], out: &Path, identities: &Identities, replacing: bool) -> bool {
         if locations.iter().any(|&location| self.takm_view(location).is_some_and(|view| {
-            view.overlay_shared_target().is_some_and(|path| same_path(&path, out, identities))
-                || view.overlay_load.as_ref().is_some_and(|load| same_path(&load.path, out, identities))
+            view.overlay_owners().filter_map(View::shared_target).any(|path| same_path(&path, out, identities))
+                || view.overlay_loads.iter().flatten().any(|load| same_path(&load.path, out, identities))
         })) {
             self.notice = Some("바꾸려는 .takm을 이미 이 화면에 얹어 보고 있어요. 그 파일을 내린 뒤 다시 바꿔 주세요.".into());
             return false;
@@ -422,9 +421,8 @@ impl TakViewerApp {
                 if let Some(path) = view.path() { files.insert(path_identity(path, identities)); }
                 if let Some(path) = view.shared_target() { files.insert(path_identity(&path, identities)); }
             }
-            if let Some(path) = view.overlay_path() { files.insert(path_identity(path, identities)); }
-            if let Some(path) = view.overlay_shared_target() { files.insert(path_identity(&path, identities)); }
-            if let Some(load) = &view.overlay_load { files.insert(path_identity(&load.path, identities)); }
+            for path in view.overlay_paths() { files.insert(path_identity(path, identities)); }
+            for path in view.overlay_owners().filter_map(View::shared_target) { files.insert(path_identity(&path, identities)); }
         }
         files.insert(path_identity(out, identities));
         if files.len() <= MAX_OPEN_FILES { return true; }
@@ -474,8 +472,8 @@ impl TakViewerApp {
                 .is_some_and(|data| data.analog_pending || plate < data.plates.len()));
             incoming.fresh = false;
             incoming.fit_pending = false;
-            incoming.overlay = old.overlay.take();
-            incoming.overlay_load = old.overlay_load.take();
+            incoming.overlays = std::mem::take(&mut old.overlays);
+            incoming.overlay_loads = std::mem::take(&mut old.overlay_loads);
             incoming.shown = old.shown;
             incoming.overlay_ms = old.overlay_ms;
             let current = incoming.document_id().expect("TAKM document");
@@ -526,7 +524,7 @@ impl TakViewerApp {
             if !checked.insert(entry.current) { continue; }
             let survives = locations.iter().any(|&location| self.takm_view(location).is_some_and(|view| {
                 (!removed.contains(&location) && view.document_id() == Some(entry.current))
-                    || view.overlay_document_id() == Some(entry.current)
+                    || view.overlay_index(entry.current).is_some()
             }));
             if !survives && (view.marker_dirty() || view.comments.pending > 0 || view.comments.failed.is_some()) {
                 if let Some(tab) = entry.location.tab {
@@ -570,8 +568,8 @@ impl TakViewerApp {
         }
         for entry in &mut batch.occurrences {
             let Some(live) = self.takm_view_mut(entry.location) else { return false };
-            entry.other.overlay = live.overlay.take();
-            entry.other.overlay_load = live.overlay_load.take();
+            entry.other.overlays = std::mem::take(&mut live.overlays);
+            entry.other.overlay_loads = std::mem::take(&mut live.overlay_loads);
             entry.other.shown = live.shown;
             entry.other.overlay_ms = live.overlay_ms;
             entry.other.sync_shared();
@@ -594,7 +592,7 @@ impl TakViewerApp {
                 let Some(target) = self.takm_view_mut(location) else { continue };
                 if document.is_some() && target.document_id() == document {
                     if entry.other.transfer_shared_loads(target) { break; }
-                } else if document.is_some() && target.overlay_document_id() == document
+                } else if document.is_some_and(|id| target.overlay_index(id).is_some())
                     && entry.other.transfer_primary_work_to_overlay(target) { break; }
             }
         }

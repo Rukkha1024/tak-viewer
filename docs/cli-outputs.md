@@ -104,6 +104,8 @@ Print `capture: N shots -> PATH` and a WSL spelling when available. Shot PNGs us
 
 ## Screenshots and PNG comparison
 
+Repeat `--overlay FILE` in view order. A second pass fills slot 3. Use `--hide 1|2|3` for the corresponding file. `--shot-overlay-picks` takes a headless PNG of 2–4 file tags with pick order and the first tag's menu.
+
 Standalone screenshot writes the requested full PNG unless `--crop-only` is set. A requested crop writes `<stem>.crop.png`. Empty or hidden crop → exit 1. Full and crop PNG sizes are checked after writing. Print `screenshot saved: PATH (WxH)` per image and `screenshot (WSL): PATH (WxH)` where available. Help-window and SSH screenshot hooks have their own printers and options.
 
 | Region sidecar field | Meaning |
@@ -157,6 +159,7 @@ Conversion stdout carries output path, source and output size, dropped camera by
 | `pid`, `session_id`, `interactive_desktop`, `version`, `only` | Numeric PID. Other fields nullable when unavailable. Desktop flag means an actively connected Windows user session | Same |
 | `tabs` | Nullable. Each tab has `name` and `views[]` in slot order | Same shape. Launch snapshot retains original named files, including failed or closed views |
 | View `slot`, `file`, `overlay` | Zero-based view slot, loaded file path, nullable overlay | Slot, requested file path, nullable overlay |
+| View `overlay_3` | File 3 path, omitted when empty | File 3 path, omitted when empty |
 | View `state`, `error`, `markers_ms` | Omitted | Omitted when unavailable. State = `loading`, `ready`, `failed`. Failed view carries reason. Marker time is ms from that view's open start |
 | `first_tab_draw_ms` | Omitted | Present after the first marker frame. Milliseconds from app build start, excluding OS/GPU presentation |
 
