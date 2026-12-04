@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.86.0 — 2026-12-05
+
+- Use View → Record my actions to save a text record of what you do. A red timer shows while recording. The status bar gives the log path when recording stops.
+- Include manual seeks during playback, held step keys, selection names, panel changes and capture folders. Keep committed search and Comment text.
+- Report SSH failures by host, action and reason. Report skipped lines when storage falls behind. Mark an unfinished recording if closing times out.
+
 ## v0.85.2 — 2026-12-05
 
 - Build and run TAK Viewer natively on Apple Silicon. The Mac bundle uses local signing.

@@ -1067,7 +1067,7 @@ impl TakViewerApp {
                     before,
                     after,
                 });
-                self.history.push(vec![part]);
+                self.push_history(vec![part]);
             }
         }
     }
@@ -1151,9 +1151,15 @@ impl TakViewerApp {
         if let Some(reason) = self
             .comment_registration_error
             .as_ref()
-            .or_else(|| self.views.iter().find_map(|v| v.comments.failed.as_ref()))
+            .or_else(|| self.views.iter().find_map(|v| {
+                v.comments.failed.as_ref().filter(|_| v.remote.is_none())
+            }))
         {
             self.notice = Some(format!("Comment를 저장하지 못해 닫지 않았어요: {reason}"));
+            return;
+        }
+        if self.views.iter().any(|v| v.remote.is_some() && v.comments.failed.is_some()) {
+            self.notice = Some("서버에 Comment를 저장하지 못해 닫지 않았어요.".into());
             return;
         }
         self.request_exit(ctx);
@@ -1314,8 +1320,12 @@ impl TakViewerApp {
                     self.finish_transition(ctx, prompt.transition);
                 }
             }
-            2 => self.discard_pending_transition(ctx),
+            2 => {
+                self.log_menu("Unsaved changes", "Discard");
+                self.discard_pending_transition(ctx);
+            }
             3 => {
+                self.log_menu("Unsaved changes", "Cancel");
                 self.cancel_dirty_transition(ctx);
                 self.cancel_editor_batch();
             }
@@ -1502,6 +1512,8 @@ impl TakViewerApp {
         save_as: bool,
         close_after: bool,
     ) {
+        self.log_action("save", if save_as { "Save As" } else { "Save" },
+            || serde_json::json!({"view": slot + 1, "close_after": close_after}));
         if !self.overlay_owner_scope {
             if let Some((host, index)) = self.overlay_prompt().filter(|(host, _)| *host == slot) {
                 self.with_overlay_owner_at(ctx, host, index, |app| app.save_markers(ctx, slot, save_as, close_after));
@@ -1856,6 +1868,8 @@ impl TakViewerApp {
                             ),
                             ctx.input(|i| i.time),
                         ));
+                        self.log_action("save_complete", "Saved marker edits",
+                            || serde_json::json!({"destination": action_log::path_text(&destination), "view": slot + 1}));
                         if close_after && !self.views[slot].marker_dirty() {
                             if self.dirty_prompt.as_ref().is_some_and(|prompt| prompt.slot == slot) {
                                 if let Some(prompt) = self.dirty_prompt.take() { self.finish_transition(ctx, prompt.transition); }
@@ -2081,6 +2095,14 @@ impl TakViewerApp {
     }
 
     fn start_marker_command(&mut self, ctx: &egui::Context, slot: usize, command: MarkerCommand) {
+        self.log_action("edit_request", match command {
+            MarkerCommand::Label { .. } => "Assign label",
+            MarkerCommand::Unlabel(_) => "Unlabel",
+            MarkerCommand::Delete(_) => "Remove Marker",
+            MarkerCommand::Fill { .. } => "Fill gaps",
+            MarkerCommand::Smooth { .. } => "Smooth",
+        }, || serde_json::json!({"view": slot + 1, "selection":
+            super::action_log::selection_json(&self.views[slot], &self.views[slot].selection())}));
         self.views[slot].sync_shared();
         let now = ctx.input(|i| i.time);
         let is_label = matches!(command, MarkerCommand::Label { .. });
@@ -2872,6 +2894,8 @@ impl TakViewerApp {
     pub(super) fn labeling_action(&mut self, ctx: &egui::Context, slot: usize, action: LabelingAction) {
         match &action {
             LabelingAction::SetReorder(enabled) => {
+                self.log_action("label_reorder", "Changed label order editing",
+                    || serde_json::json!({"enabled": enabled, "view": slot + 1}));
                 self.labeling_reorder = *enabled;
                 return;
             }

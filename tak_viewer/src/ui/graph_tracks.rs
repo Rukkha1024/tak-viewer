@@ -85,6 +85,8 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn scroll_offset(&self) -> f32 { self.offset }
+
     #[cfg(test)]
     pub(crate) fn hold_marker_order(&mut self) -> std::sync::mpsc::Sender<()> {
         let (release, gate) = std::sync::mpsc::channel();

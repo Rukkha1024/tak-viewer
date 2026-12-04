@@ -95,7 +95,7 @@ impl TakViewerApp {
                 self.takm_note = Some((format!("Saving {} as .takm on the server…", crate::file_ops::name_of(Path::new(&location.path))), now));
                 self.remote_convert = Some(RemoteConvert { location, rx });
             }
-            Err(why) => self.takm_note = Some((why, now)),
+            Err(why) => self.ssh_failure_note(&location.host, "Convert to TAKM", &why, why.clone(), now),
         }
     }
 
@@ -113,7 +113,10 @@ impl TakViewerApp {
                 let _ = self.ssh.refresh(&job.location.host);
                 format!("Saved {name} on the server")
             }
-            Err(why) => why,
+            Err(why) => {
+                self.ssh_failure_note(&job.location.host, "Convert to TAKM", &why, why.clone(), ctx.input(|i| i.time));
+                return;
+            }
         };
         self.takm_note = Some((line, ctx.input(|i| i.time)));
     }

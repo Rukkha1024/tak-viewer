@@ -704,6 +704,10 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
         egui::Frame::none().fill(INPUT_BG).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
             let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Find Files").frame(false).desired_width(w - 12.0));
             if std::mem::take(&mut st.focus_search) { response.request_focus(); }
+            if response.lost_focus() {
+                crate::app::action_log::ui_action(ui.ctx(), "search", "Committed file search", ||
+                    serde_json::json!({"query": st.filter, "folder": st.scope.as_deref().map(crate::app::action_log::path_text)}));
+            }
         });
     });
     ui.add_space(4.0);

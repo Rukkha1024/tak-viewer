@@ -814,9 +814,11 @@ impl Updater {
                         if retry.is_some() {
                             ui.horizontal(|ui| {
                                 if ui.button("Retry").clicked() {
+                                    crate::app::action_log::ui_action(ui.ctx(), "update", "Retry", || serde_json::Value::Null);
                                     action = Some(Action::Build);
                                 }
                                 if ui.button("Check Again").clicked() {
+                                    crate::app::action_log::ui_action(ui.ctx(), "update", "Check Again", || serde_json::Value::Null);
                                     action = Some(Action::Check);
                                 }
                             });
@@ -874,9 +876,11 @@ fn ready(ui: &mut egui::Ui, version: &str, action: &mut Option<Action>) {
     ));
     ui.horizontal(|ui| {
         if ui.button("Update").clicked() {
+            crate::app::action_log::ui_action(ui.ctx(), "update", "Update", || serde_json::json!({"version": version}));
             *action = Some(Action::Build);
         }
         if ui.button("Not now").clicked() {
+            crate::app::action_log::ui_action(ui.ctx(), "update", "Not now", || serde_json::Value::Null);
             *action = Some(Action::Decline);
         }
     });
@@ -898,9 +902,11 @@ fn installed(
             .add_enabled(can_restart, egui::Button::new("Restart"))
             .clicked()
         {
+            crate::app::action_log::ui_action(ui.ctx(), "update", "Restart", || serde_json::json!({"version": version}));
             *action = Some(Action::Restart);
         }
         if ui.button("Later").clicked() {
+            crate::app::action_log::ui_action(ui.ctx(), "update", "Later", || serde_json::Value::Null);
             *action = Some(Action::Later);
         }
     });

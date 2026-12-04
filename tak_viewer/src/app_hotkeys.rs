@@ -312,6 +312,14 @@ const CORE: &[(&str, Key, u8, &str)] = &[
 
 type Bindings = BTreeMap<String, String>;
 
+/// Use registered shortcuts only. Text and clipboard events never enter the log.
+pub(super) fn action_log_keys(events: &[egui::Event], bindings: &Bindings) -> Vec<String> {
+    events.iter().filter_map(pressed_key_stroke).filter(|stroke| {
+        CORE.iter().any(|&(_, key, mods, _)| *stroke == Stroke { key, mods }) ||
+            bindings.values().any(|value| value.parse::<Stroke>().ok() == Some(*stroke))
+    }).map(|stroke| stroke.to_string()).collect()
+}
+
 fn binding(bindings: &Bindings, name: &str) -> Option<Stroke> {
     bindings.get(name)?.parse().ok()
 }
@@ -774,6 +782,14 @@ impl Window {
                     source: "Default",
                 }),
         );
+        rows.push(Row {
+            id: id.with("record_actions"),
+            command: Cow::Borrowed(super::action_log_writer::LABEL),
+            name: None,
+            stroke: None,
+            scope: "Viewer",
+            source: "Default",
+        });
         rows.retain(|row| {
             if self.record_keys {
                 self.recorded

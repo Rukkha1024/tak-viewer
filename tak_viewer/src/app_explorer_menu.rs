@@ -26,7 +26,7 @@ impl TakViewerApp {
     fn record_workspace_selection(&mut self, before: explorer::Selection) {
         if self.no_persist || before == self.explorer.selection { return; }
         self.observe(true);
-        self.history.push(vec![Part::WorkspaceSelection { before, after: self.explorer.selection.clone() }]);
+        self.push_history(vec![Part::WorkspaceSelection { before, after: self.explorer.selection.clone() }]);
         self.history.merge_open = false;
     }
 
@@ -35,7 +35,7 @@ impl TakViewerApp {
         let before = std::mem::replace(&mut self.explorer.clipboard, after.clone());
         if !self.no_persist {
             self.observe(true);
-            self.history.push(vec![Part::FileClipboard { before, after }]);
+            self.push_history(vec![Part::FileClipboard { before, after }]);
             self.history.merge_open = false;
         }
     }
@@ -53,12 +53,15 @@ impl TakViewerApp {
         self.set_folder_scope(after.clone(), after.is_some());
         if !self.no_persist {
             self.observe(true);
-            self.history.push(vec![Part::FolderScope { before, after }]);
+            self.push_history(vec![Part::FolderScope { before, after }]);
             self.history.merge_open = false;
         }
     }
 
     pub(super) fn workspace_menu_command(&mut self, ctx: &egui::Context, command: Command, paths: Vec<PathBuf>) {
+        self.log_action("explorer_menu", "Chose workspace menu item",
+            || serde_json::json!({"menu": "Workspace", "command": format!("{command:?}"),
+                "files": paths.iter().map(|p| action_log::path_text(p)).collect::<Vec<_>>()}));
         use Command::*;
         let Some(path) = paths.first() else { return };
         let local = |p: &Path| !workspace::is_remote_root_key(p);

@@ -7,6 +7,11 @@ pub struct PlaybackControls {
     reverse: bool,
 }
 
+impl PlaybackControls {
+    pub fn bounds(self) -> Option<(i64, i64)> { self.range }
+    pub fn reverse(self) -> bool { self.reverse }
+}
+
 #[derive(Clone, Debug)]
 pub struct Playback {
     pub frame: i64,

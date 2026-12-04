@@ -12,6 +12,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--check` | English text, `check.json` object, optional per-file capture folders | 1 | 0 complete, 1 incomplete or I/O failure, 2 arguments |
 | `--capture` | Shot PNGs, optional sheet, `captures.json` object and printed location | 1 | 0 completed run, 1 load/render/write failure, 2 arguments. Inspect notes and files for per-shot evidence |
 | `--screenshot` | Full PNG, optional crop PNG and `--regions` object | Unversioned | 0 verified, 1 load/render/write failure, 2 arguments |
+| `--action-log-demo` | Action JSON Lines file, menu PNG and capture folder. Prints the log path | Unversioned | 0 finished, 1 load, edit, render or write failure, 2 arguments |
 | `checks/compare_png.py` | Text or `--json` object to stdout, optional diff PNG | Unversioned | 0 equal outside ignored regions, 1 size mismatch or differing pixels outside ignores, 2 invalid args/file |
 | `--to-takm` | Per-file line and TAKM output. `--verify` adds verdict to the line | — | 0 complete, 1 conversion or verification failure, 2 arguments |
 | `--verify-takm` | One object or array, optional envelope | 1 per object or envelope | 0 all fixed verdicts pass, 1 any failed verdict or write failure, 2 arguments |
@@ -33,6 +34,16 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 Fields required unless marked optional. `null` means the field exists without a value. Frames use viewer numbering and inclusive endpoints. Marker kinds (where present) = `template`, `skeleton_extra`, `other_parent`, `unlabeled`, `unknown`. UIDs = hex strings. Paths use host syntax unless a WSL field is supplied.
 
 `--summary` and `--check` use simple English for results and help. Reasons for refusals, failed reads and failed writes stay in Korean. Use JSON fields and codes for scripts. Human notes, error details and view labels can change wording.
+
+## Action log
+
+- Start with `View → Record my actions`. Each window starts off. Turn it off to see `Actions saved: <path>` in the status bar. Normal window exit also closes the log.
+- Read UTF-8 JSON Lines in `experiments/tak_action_logs/<time>_<active local file or fallback>/actions.jsonl`. Resolve the repo from the active local take, other open local takes, then launch paths. Standalone macOS uses its temporary viewer folder when no repo is found. Paths with invalid UTF-8 use replacement characters.
+- Each line has `local_time` (ISO 8601), `elapsed_ms` (monotonic from start), `kind`, `text`, `window` (process ID), and `details`. `start` carries version, tabs and files, active view, frame, selection and camera. `stop` gives the number of complete lines including start and stop. `dropped` counts events skipped when the queue filled. Close waits at most two seconds across recording writers. A surviving `incomplete` file or a missing stop line indicates an unfinished log.
+- Gesture kinds end in `_start` / `_end`. Read `before` and `after` in the end line. Held step keys use `step_start` and `step_end` with the key name. Timeline and frame-field seeks remain visible during playback. Playback ticks update the final frame in `playback_end`. A wheel burst ends after a short pause. An undo or redo line names the action, including its parts when available.
+- Free text comes from committed fields such as Comments and searches. SSH failures identify the host, action and a short Korean reason category. SSH login fields, Python command contents, raw subprocess diagnostics and raw input events stay private. Capture completion gives the folder path. Lines flush about once a second.
+- `--bench-record-actions` with `--bench` writes a normal action log on the same read-only workload. See [benchmarks](../tak_viewer/README.md#benchmarks).
+- `--action-log-demo TAKE OUT_DIR` prints the completed log path. `OUT_DIR` must be new. Contains `recording-menu.png` and the `capture/` folder. Take edits stay in memory. Destination guards apply to the output folder.
 
 ## Reader dump
 

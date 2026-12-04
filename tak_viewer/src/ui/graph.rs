@@ -62,6 +62,11 @@ struct ViewRange {
     hi: f64,
 }
 
+pub(crate) fn action_log_extent(ctx: &egui::Context, id: Id) -> Option<(f64, f64)> {
+    ctx.data(|data| data.get_temp::<ViewRange>(id))
+        .map(|range| (range.lo, range.hi))
+}
+
 impl ViewRange {
     fn full(first: i64, last: i64) -> Self {
         Self { lo: first as f64 - 0.5, hi: last as f64 + 0.5 }

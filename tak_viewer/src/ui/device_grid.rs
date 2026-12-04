@@ -425,6 +425,7 @@ fn toolbar(ui: &mut Ui, st: &mut State, saved: &mut Vec<Layout>, data: &ViewData
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list(
     ui: &mut Ui,
     data: &Arc<ViewData>,
@@ -433,6 +434,7 @@ fn list(
     chosen: Option<usize>,
     filters: &SharedFilters,
     names: &ChannelNames,
+    recording: bool,
 ) -> Option<Action> {
     let _timing = crate::bench_timing::enabled().then(|| crate::bench_timing::span("device_grid.list"));
     let mut action = None;
@@ -548,6 +550,7 @@ fn list(
                                 ui,
                                 filter,
                                 device_filter::sample_rate(data, di),
+                                recording,
                             );
                             // Expanding a list uses metadata only; a visible cell demands samples.
                             drop(guard);
@@ -724,6 +727,7 @@ pub fn show(
     filters: &SharedFilters,
     saved: &mut Vec<Layout>,
     names: &ChannelNames,
+    recording: bool,
 ) -> Option<Action> {
     let _timing = crate::bench_timing::enabled().then(|| crate::bench_timing::span("device_grid.show"));
     if !ui.is_visible() {
@@ -753,7 +757,7 @@ pub fn show(
                 st.folded = Some(false);
             }
         } else {
-            action = list(ui, data, st, file_id, chosen, filters, names);
+            action = list(ui, data, st, file_id, chosen, filters, names, recording);
         }
     });
     let grid = Rect::from_min_max(pos2(left.right() + 5.0, area.top()), area.max);
@@ -1093,6 +1097,7 @@ mod tests {
                             &self.filters,
                             &mut self.saved,
                             &ChannelNames::default(),
+                            false,
                         );
                     });
                 },

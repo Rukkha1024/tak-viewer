@@ -23,6 +23,21 @@ pub(super) struct Change {
     cut_clipboard: Option<explorer::Clipboard>,
 }
 
+impl Change {
+    pub(super) fn log_label(&self) -> String { self.done.label() }
+
+    pub(super) fn log_details(&self) -> serde_json::Value {
+        use super::action_log::path_text;
+        use serde_json::json;
+        match &self.done {
+            Done::Folder(path) | Done::FolderGone(path) => json!({"folder": path_text(path)}),
+            Done::Moved(pairs) => json!({"moves": pairs.iter().map(|(a, b)| (path_text(a), path_text(b))).collect::<Vec<_>>()}),
+            Done::Present(paths) => json!({"files": paths.iter().map(|p| path_text(p)).collect::<Vec<_>>()}),
+            Done::Trashed(files) => json!({"files": files.iter().map(|f| path_text(&f.original)).collect::<Vec<_>>()}),
+        }
+    }
+}
+
 enum Work {
     Run(Op),
     Undo(Arc<Change>),
@@ -151,7 +166,7 @@ impl TakViewerApp {
                     let label = done.label();
                     let cut_clipboard = job.cut_clipboard.filter(|clip| self.explorer.clipboard.as_ref() == Some(clip));
                     if cut_clipboard.is_some() { self.explorer.clipboard = None; }
-                    self.history.push(vec![Part::Files(Arc::new(Change { done, cut_clipboard }))]);
+                    self.push_history(vec![Part::Files(Arc::new(Change { done, cut_clipboard }))]);
                     self.history.merge_open = false;
                     self.takm_note = Some((skipped.map_or_else(|| format!("{label} · Ctrl+Z"), |s| format!("{label} · Ctrl+Z · {s}")), now));
                 } else if let Some(s) = skipped {

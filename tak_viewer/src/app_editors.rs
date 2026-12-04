@@ -319,6 +319,8 @@ impl TakViewerApp {
 
     fn editor_menu_command(&mut self, ctx: &egui::Context, command: crate::ui::explorer_menu::Command,
         row: crate::ui::open_editors::EditorRowId, selected: std::collections::BTreeSet<crate::ui::open_editors::EditorRowId>) {
+        self.log_action("explorer_menu", "Chose Open Editors menu item",
+            || serde_json::json!({"menu": "Open Editors", "command": format!("{command:?}"), "row": format!("{row:?}")}));
         use crate::ui::explorer_menu::{self as menu, Command::*};
         use crate::ui::open_editors::entry_path;
         use crate::file_ops;

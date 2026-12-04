@@ -61,7 +61,7 @@ use tak_core::comment_command;
 use tak_core::summary_command;
 
 const MAX_OPEN_FILES: usize = 30;
-const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] (up to 4 views, two overlays per view)";
+const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
 
 fn main() -> eframe::Result<()> {
     let mut args: Vec<String> = std::env::args().collect();
@@ -206,6 +206,16 @@ fn main() -> eframe::Result<()> {
     if args.get(1).is_some_and(|a| a == "--bench-edit") {
         std::process::exit(app::edit_bench::run(&args[2..]));
     }
+    if args.get(1).is_some_and(|a| a == "--action-log-demo") {
+        let [_, _, take, out] = args.as_slice() else {
+            cli_exit(2, "Use --action-log-demo TAKE OUT_DIR");
+        };
+        match app::action_log_demo::run(workspace::resolve_path(take), workspace::resolve_path(out)) {
+            Ok(path) => println!("{}", path.display()),
+            Err(error) => cli_exit(1, &error),
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--bench") {
         // `--bench [frames] <file.tak>…`: open speed and frame time, up to 4 files side by side
         // (`headless::bench`, never a window).
@@ -245,7 +255,9 @@ fn main() -> eframe::Result<()> {
             headless::BENCH_PREPARE_PATTERN.store(true, std::sync::atomic::Ordering::Relaxed);
             args.remove(i);
         }
-        let rest: Vec<&String> = args.iter().skip(1).filter(|a| *a != "--bench").collect();
+        let record_actions = args.iter().any(|arg| arg == "--bench-record-actions");
+        let rest: Vec<&String> = args.iter().skip(1)
+            .filter(|a| *a != "--bench" && *a != "--bench-record-actions").collect();
         let frames = rest.first().and_then(|a| a.parse::<usize>().ok());
         let files: Vec<PathBuf> =
             rest.iter().skip(usize::from(frames.is_some())).map(|a| workspace::resolve_path(a)).collect();
@@ -257,7 +269,7 @@ fn main() -> eframe::Result<()> {
             eprintln!("{error}");
             std::process::exit(2);
         }
-        std::process::exit(headless::bench(files, overlays, frames.unwrap_or(300), [1600.0, 960.0], folder));
+        std::process::exit(headless::bench(files, overlays, frames.unwrap_or(300), [1600.0, 960.0], folder, record_actions));
     }
     if let Err(error) = app::label_shot::take_probe(&mut args, headless) {
         eprintln!("{error}");
@@ -375,6 +387,7 @@ fn usage() -> String {
         "Headless drop preview: --drop-preview x,y <incoming files …> last, with --screenshot",
         BENCH_USAGE,
         &bench_load_usage,
+        "Action log demo: tak_viewer --action-log-demo TAKE OUT_DIR",
         "tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json\nDevice screenshot or benchmark: --device-chain DEVICE=CHAIN (repeat) --device-open DEVICE --device-bypass\nDevice grid: --device-grid CxR --device-cells CELLS --device-list folded --device-fill DEVICE --channel-names NAMES --device-drag DEVICE:CELL --device-pane-size WxH",
         comment_types::LIST_USAGE,
         "Headless marker order screenshot: --shot-marker-order [PREFIX:]NAME[,NAME…] with --headless --screenshot and a take (prefix: menu, off or settings)",

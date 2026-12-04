@@ -190,7 +190,7 @@ impl TakViewerApp {
                 {
                     Ok(rx) => Work::Remote(rx),
                     Err(reason) => {
-                        self.takm_note = Some((reason, ctx.input(|i| i.time)));
+                        self.ssh_failure_note(&location.host, "Save Progress", &reason, reason.clone(), ctx.input(|i| i.time));
                         return;
                     }
                 }
@@ -242,8 +242,13 @@ impl TakViewerApp {
             },
         };
         if let Err(reason) = result {
-            self.progress_batch_failed(&job.pick, &reason);
-            self.takm_note = Some((reason, now));
+            if let Target::Remote(location) = &job.pick.target {
+                self.progress_batch_failed(&job.pick, Self::ssh_reason(&reason));
+                self.ssh_failure_note(&location.host, "Save Progress", &reason, reason.clone(), now);
+            } else {
+                self.progress_batch_failed(&job.pick, &reason);
+                self.takm_note = Some((reason, now));
+            }
             return;
         }
         self.finish_progress_history(job.pick, job.replay, now);

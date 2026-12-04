@@ -7,6 +7,8 @@ use tak_core::edit::{DocumentId, EditError, EditPatch, EditSelection, LabelKey, 
 use tak_core::playback::PlaybackControls;
 use super::marker_edit::PanelSetting;
 use crate::ui::panels::{fold_indices, fold_keys, FoldKey};
+use serde_json::{json, Value};
+use super::action_log::path_text;
 
 /// At most this many actions are kept (the oldest go first). Not a limit on comments.
 pub(super) const MAX_UNDO: usize = 500;
@@ -107,6 +109,119 @@ impl LayoutSnap {
 
     fn changes_overlay(&self, to: &Self, slot: usize, index: usize) -> bool {
         self.changes_primary(to, slot) || self.overlays[slot][index] != to.overlays[slot][index]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+struct PanelPlace {
+    surface: usize,
+    node: usize,
+    tab: usize,
+    visible: bool,
+    position: Option<[f32; 2]>,
+    size: Option<[f32; 2]>,
+}
+
+impl PanelPlace {
+    fn of(dock: &DockState<Pane>, pane: Pane) -> Option<Self> {
+        let (surface, node, tab) = dock.find_tab(&pane)?;
+        let leaf = &dock[surface][node];
+        let window = match dock.iter_surfaces().nth(surface.0) {
+            Some(egui_dock::Surface::Window(_, state)) => Some(state.rect()),
+            _ => None,
+        };
+        let rect = window.or_else(|| leaf.rect())
+            .filter(|r| r.is_finite() && r.is_positive());
+        let visible = matches!(leaf, egui_dock::Node::Leaf { active, .. } if *active == tab);
+        Some(Self {
+            surface: surface.0, node: node.0, tab: tab.0, visible,
+            position: rect.map(|r| [r.min.x, r.min.y]),
+            size: rect.map(|r| [r.width(), r.height()]),
+        })
+    }
+
+    fn change(before: Option<Self>, after: Option<Self>) -> Option<&'static str> {
+        match (before, after) {
+            (None, None) => None,
+            (None, Some(_)) => Some("Opened"),
+            (Some(_), None) => Some("Closed"),
+            (Some(a), Some(b)) if a.surface == 0 && b.surface != 0 => Some("Floated"),
+            (Some(a), Some(b)) if a.surface != 0 && b.surface == 0 => Some("Docked"),
+            (Some(a), Some(b)) if (a.surface, a.node, a.tab) != (b.surface, b.node, b.tab) => Some("Moved"),
+            (Some(a), Some(b)) if a.size != b.size => Some("Resized"),
+            (Some(a), Some(b)) if a.position != b.position => Some("Moved"),
+            (Some(a), Some(b)) if a.visible != b.visible && b.visible => Some("Activated"),
+            _ => None,
+        }
+    }
+}
+
+fn log_layout(before: &LayoutSnap, after: &LayoutSnap) -> (String, Value, Value) {
+    let mut changes = Vec::new();
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for pane in Pane::PANELS.into_iter().chain((0..MAX_VIEWS).map(|slot| Pane::View(slot as u8))) {
+        let name = match pane {
+            Pane::View(slot) => format!("3D View {}", slot + 1),
+            _ => pane.title().to_owned(),
+        };
+        let a = PanelPlace::of(&before.dock, pane);
+        let b = PanelPlace::of(&after.dock, pane);
+        if let Some(change) = PanelPlace::change(a, b) {
+            changes.push(format!("{change} {name}"));
+        }
+        if a.is_some() { old.push(json!({"panel": name, "place": a})); }
+        if b.is_some() { new.push(json!({"panel": name, "place": b})); }
+    }
+    let text = if changes.is_empty() {
+        let names: Vec<_> = new.iter().filter_map(|pane| pane["panel"].as_str()).collect();
+        format!("Resized layout for {}", names.join(", "))
+    } else {
+        changes.join(", ")
+    };
+    let details = |snap: &LayoutSnap, panels: Vec<Value>| json!({
+        "files": snap.files.each_ref().map(|p| p.as_deref().map(path_text)),
+        "overlays": snap.overlays.each_ref().map(|slots| slots.each_ref().map(|p| p.as_deref().map(path_text))),
+        "shown": snap.shown, "active_view": snap.active + 1,
+        "shape": snap.shape, "panels": panels, "hidden": snap.hidden,
+    });
+    (text, details(before, old), details(after, new))
+}
+
+fn comment_json(c: &Comment) -> Value {
+    json!({"id": c.id, "frames": [c.start, c.end], "markers": c.markers,
+        "type": c.comment_type, "meaning": c.type_meaning, "text": c.text})
+}
+
+enum LoggedPart {
+    Ready(&'static str, String, Value),
+    DeletedComments {
+        file: PathBuf,
+        rows: Arc<Vec<Comment>>,
+        owner: Option<(Option<layout_tabs::TabId>, usize)>,
+    },
+}
+
+impl LoggedPart {
+    fn kind_text(&self) -> (&'static str, &str) {
+        match self {
+            Self::Ready(kind, text, _) => (kind, text),
+            Self::DeletedComments { .. } => ("comment_delete", "Deleted Comments"),
+        }
+    }
+
+    fn into_json(self) -> Value {
+        match self {
+            Self::Ready(kind, text, data) => json!({"kind": kind, "text": text, "data": data}),
+            Self::DeletedComments { file, rows, owner } => {
+                let mut data = json!({"file": path_text(&file),
+                    "change": {"before": rows.iter().map(comment_json).collect::<Vec<_>>()}});
+                if let Some((tab, slot)) = owner {
+                    data = json!({"layout_tab": tab, "view": slot + 1, "data": data});
+                }
+                json!({"kind": "comment_delete", "text": "Deleted Comments", "data": data})
+            }
+        }
     }
 }
 
@@ -350,6 +465,184 @@ pub(super) enum Part {
 }
 
 impl Part {
+    fn action_log(&self, app: &TakViewerApp) -> LoggedPart {
+        if let Part::Comment { file, change: Change::DeletedMany(rows), .. } = self.inner() {
+            let owner = match self {
+                Part::View { tab, slot, .. } => Some((*tab, *slot)),
+                _ => None,
+            };
+            return LoggedPart::DeletedComments { file: file.clone(), rows: Arc::clone(rows), owner };
+        }
+        if let Part::View { tab, slot, part } = self {
+            let (kind, text, data) = part.action_log_at(app.views.get(*slot));
+            return LoggedPart::Ready(kind, text, json!({"layout_tab": tab, "view": slot + 1, "data": data}));
+        }
+        let (kind, text, data) = self.action_log_at(Some(app.view()));
+        LoggedPart::Ready(kind, text, data)
+    }
+
+    // Exhaustive: a new undo part must name its recorded action and choose safe details.
+    fn action_log_at(&self, view: Option<&View>) -> (&'static str, String, Value) {
+        use super::action_log::{camera_json, selection_json};
+        let values = |before, after| json!({"before": before, "after": after});
+        let pair = |kind, text: &str, data| (kind, text.to_owned(), data);
+        let result = match self {
+            Part::View { part, .. } => return part.action_log_at(view),
+            Part::Frame { before, after, .. } => pair("frame", &format!("Go to frame {after}"), values(json!(before), json!(after))),
+            Part::Camera { before, after, .. } => pair("camera", "Changed camera", values(camera_json(*before), camera_json(*after))),
+            Part::Selection { before, after, .. } => {
+                let selection = |s: &Selection| view.map_or_else(|| json!(s.order), |v| selection_json(v, s));
+                let summary = |s: &Selection| {
+                    let comments: BTreeSet<_> = s.comments.ids().chain(s.comment).collect();
+                    if !comments.is_empty() {
+                        let ids = comments.iter().take(4).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                        return format!("Comments {ids} ({})", comments.len());
+                    }
+                    let markers = s.order.iter().take(4).filter_map(|&i| {
+                        view?.data.as_ref()?.markers.get(i).map(|m| m.name.as_str())
+                    }).collect::<Vec<_>>().join(", ");
+                    if s.order.is_empty() { "none".into() } else { format!("markers {markers} ({})", s.order.len()) }
+                };
+                pair("selection", &format!("Selection: {} → {}", summary(before), summary(after)),
+                    values(selection(before), selection(after)))
+            }
+            Part::PanelSetting { before, after, .. } => pair("tool_setting", "Changed marker tool settings", values(json!(format!("{before:?}")), json!(format!("{after:?}")))),
+            Part::Range { before, after, .. } => pair("range", "Changed frame range", values(json!(before), json!(after))),
+            Part::PlaybackControls { before, after, .. } => pair("playback_controls", "Changed working range or direction",
+                values(json!({"range": before.bounds(), "reverse": before.reverse()}),
+                    json!({"range": after.bounds(), "reverse": after.reverse()}))),
+            Part::Plate { before, after, .. } => pair("plate", "Changed force plate", values(json!(before), json!(after))),
+            Part::GraphLock { before, after, .. } => pair("graph_lock", "Changed graph selection lock", values(json!(before.is_some()), json!(after.is_some()))),
+            Part::Speed { before, after, .. } => pair("speed", "Changed playback speed", values(json!(before), json!(after))),
+            Part::Folds { before, after, .. } => pair("marker_fold", "Changed marker group folds", json!({
+                "folded": after.difference(before).map(|key| format!("{key:?}")).collect::<Vec<_>>(),
+                "opened": before.difference(after).map(|key| format!("{key:?}")).collect::<Vec<_>>(),
+            })),
+            Part::Channels { before, after, .. } => pair("device_channel", "Changed device channels", values(json!(before), json!(after))),
+            Part::DeviceGrid { before, after, .. } => pair("device_grid", "Changed device grid", values(
+                json!({"layout": before.layout, "folded": before.folded}), json!({"layout": after.layout, "folded": after.folded}))),
+            Part::Comment { change, cleared, .. } => {
+                let (kind, text, data) = match change {
+                    Change::Added(c) => ("comment_add", "Added Comment", json!({"after": comment_json(c), "cleared_range": cleared})),
+                    Change::Deleted(c) => ("comment_delete", "Deleted Comment", json!({"before": comment_json(c)})),
+                    Change::DeletedMany(rows) => ("comment_delete", "Deleted Comments", json!({"count": rows.len()})),
+                    Change::Edited { before, after } => ("comment_edit", "Edited Comment", values(comment_json(before), comment_json(after))),
+                };
+                pair(kind, text, data)
+            }
+            Part::MarkerEdit { patch, .. } => {
+                let result = &patch.result;
+                let kind = match result.message.split(' ').next() {
+                    Some("Label") => "label_assign",
+                    Some("Unlabel") => "unlabel",
+                    Some("Delete") => "marker_delete",
+                    Some("Fill") => "fill",
+                    Some("Smooth") => "smooth",
+                    _ => "marker_edit",
+                };
+                pair(kind, &result.message, json!({
+                    "frames": [patch.affected.first, patch.affected.last], "samples": result.samples,
+                    "skipped": result.skipped, "changes": patch.changes.iter().map(|change| json!({
+                        "uid": tak_core::tak::uid_hex(&change.uid),
+                        "before": change.before.as_ref().map(|track| &track.name),
+                        "after": change.after.as_ref().map(|track| &track.name),
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            Part::Progress(pick) => pair("progress", "Changed take progress", json!({
+                "file": path_text(pick.target.path()), "before": pick.before.label(), "after": pick.after.label(),
+            })),
+            Part::Files(change) => pair("explorer_file", &change.log_label(), change.log_details()),
+            Part::CommentTypes(change) => pair("comment_types", "Changed Comment type settings", values(json!(change.before.rows()), json!(change.after.rows()))),
+            Part::Layout { before, after } => {
+                let (panels, old, new) = log_layout(before, after);
+                let opened = before.files.iter().zip(&after.files).any(|(a,b)| a != b && b.is_some());
+                let closed = before.files.iter().zip(&after.files).any(|(a,b)| a.is_some() && a != b);
+                let overlay = before.overlays != after.overlays || before.shown != after.shown;
+                let (kind, text) = match (opened, closed, overlay) {
+                    (true, true, _) => ("file_replace", "Replaced an open take"),
+                    (true, false, _) => ("file_open", "Opened take"),
+                    (false, true, _) => ("file_close", "Closed take"),
+                    (false, false, true) => ("overlay", "Changed overlay"),
+                    (false, false, false) => ("panel_layout", panels.as_str()),
+                };
+                pair(kind, text, values(old, new))
+            }
+            Part::ViewTransfer(transfer) => pair("view_transfer", "Moved view to another tab", json!({
+                "before": transfer.source, "after": transfer.destination, "view": transfer.slot + 1,
+            })),
+            Part::TakmSwitch { .. } => pair("convert", "Switched to converted TAKM", Value::Null),
+            Part::EditorSelection { before, after } => pair("editor_selection", "Changed open editors selection", values(
+                json!(format!("{:?}", before.selected)), json!(format!("{:?}", after.selected)))),
+            Part::WorkspaceSelection { before, after } => {
+                let files = |s: &explorer::Selection| json!(s.selected.iter().map(|p| path_text(p)).collect::<Vec<_>>());
+                pair("workspace_selection", "Changed workspace selection", values(files(before), files(after)))
+            }
+            Part::FileClipboard { before, after } => {
+                let clip = |c: &Option<explorer::Clipboard>| c.as_ref().map(|c| json!({
+                    "files": c.paths.iter().map(|p| path_text(p)).collect::<Vec<_>>(), "cut": c.cut}));
+                pair("file_clipboard", "Changed file clipboard", values(json!(clip(before)), json!(clip(after))))
+            }
+            Part::FolderScope { before, after } => pair("folder_scope", "Changed Find in Folder scope",
+                values(json!(before.as_deref().map(path_text)), json!(after.as_deref().map(path_text)))),
+            Part::EditorBatch { archive, close_after } => pair("editor_batch", if *close_after { "Closed open editors" } else { "Reopened closed editors" },
+                json!({"batch": archive.id, "count": archive.rows.len()})),
+            Part::Options { before, after, .. } => {
+                let (mut old, mut new) = (serde_json::Map::new(), serde_json::Map::new());
+                macro_rules! changed {
+                    ($field:ident) => { if before.$field != after.$field {
+                        old.insert(stringify!($field).into(), json!(before.$field));
+                        new.insert(stringify!($field).into(), json!(after.$field));
+                    } };
+                }
+                changed!(scene); changed!(graph_float); changed!(graph_layout); changed!(opacity);
+                changed!(graph_boxes); changed!(plate_boxes); changed!(plate_channels);
+                changed!(device_layouts); changed!(channel_names); changed!(labeling_increment);
+                changed!(labeling_link); changed!(marker_order); changed!(marker_orders);
+                let mut layout_changes = Vec::new();
+                if before.graph_float != after.graph_float {
+                    layout_changes.push(if after.graph_float { "Floated GRAPH".into() } else { "Docked GRAPH".into() });
+                }
+                for (name, a, b) in [
+                    ("marker graph", &before.graph_boxes, &after.graph_boxes),
+                    ("force plate graph", &before.plate_boxes, &after.plate_boxes),
+                ] {
+                    for (slot, (a, b)) in a.iter().zip(b).enumerate() {
+                        if a == b { continue; }
+                        let verb = if a.size != b.size { "Resized" } else if a.pos != b.pos { "Moved" }
+                            else if b.collapsed { "Collapsed" } else { "Expanded" };
+                        layout_changes.push(format!("{verb} {name} in 3D View {}", slot + 1));
+                    }
+                }
+                let data = values(json!(old), json!(new));
+                if layout_changes.is_empty() {
+                    pair("view_options", &format!("Changed {}", before.words(after)), data)
+                } else {
+                    pair("panel_layout", &layout_changes.join(", "), data)
+                }
+            }
+            Part::Folders { before, after } => {
+                let folders = |s: &Folders| json!({"roots": s.roots.iter().map(|p| path_text(p)).collect::<Vec<_>>(),
+                    "names": s.names.iter().map(|(p, name)| (path_text(p), name)).collect::<BTreeMap<_, _>>(),
+                    "expanded": s.expanded.iter().map(|p| path_text(p)).collect::<BTreeSet<_>>(),
+                    "workspace_folded": s.section_collapsed, "editors_folded": s.editors_collapsed});
+                pair("workspace_folders", "Changed workspace folders or folds", values(folders(before), folders(after)))
+            }
+            Part::Sort { before, after } => pair("comment_sort", "Sorted Comments", values(json!(format!("{before:?}")), json!(format!("{after:?}")))),
+            Part::TabSwitch { before, after } => pair("tab_switch", "Switched layout tab", values(json!(before), json!(after))),
+            Part::TabRename { id, before, after } => pair("tab_rename", "Renamed layout tab", json!({"layout_tab": id, "before": before, "after": after})),
+            Part::TabMove { id, before, after } => pair("tab_move", "Moved layout tab", json!({"layout_tab": id, "before": before, "after": after})),
+            Part::TabLifecycle { id, before_open, after_open, snapshot, .. } => pair("tab_lifecycle", if *after_open { "Opened layout tab" } else { "Closed layout tab" },
+                json!({"layout_tab": id, "before": before_open, "after": after_open, "name": snapshot.name})),
+        };
+        let (kind, text, data) = result;
+        let data = match self.file() {
+            Some(file) => json!({"file": path_text(file), "change": data}),
+            None => data,
+        };
+        (kind, text, data)
+    }
+
     fn inner(&self) -> &Part {
         match self { Part::View { part, .. } => part.inner(), _ => self }
     }
@@ -647,6 +940,48 @@ fn comment_now(change: &Change, redo: bool) -> Option<&Comment> {
 }
 
 impl TakViewerApp {
+    pub(super) fn push_history(&mut self, parts: Vec<Part>) {
+        if self.action_log.on() {
+            let logged: Vec<_> = parts.iter().filter(|part| !part.is_noop() && !self.log_gesture_covers(part))
+                .map(|part| part.action_log(self)).collect();
+            if let Some(part) = logged.first() {
+                let (kind, text) = part.kind_text();
+                self.log_history_parts(kind, text.to_owned(), logged);
+            }
+        }
+        self.history.push(parts);
+    }
+
+    fn log_gesture_covers(&self, part: &Part) -> bool {
+        use super::action_log::MotionKind;
+        let Part::View { slot, part, .. } = part else { return false };
+        let kind = match part.inner() {
+            Part::Frame { after, .. } => return self.action_log.covers_frame(*slot, *after),
+            Part::Camera { .. } => MotionKind::Camera,
+            Part::Range { .. } => MotionKind::Range,
+            Part::PlaybackControls { before, after, .. } if before.reverse() == after.reverse() => MotionKind::WorkingRange,
+            _ => return false,
+        };
+        self.action_log.tracks(*slot, kind)
+    }
+
+    fn log_history_replay(&self, parts: &[Part], redo: bool) {
+        if self.action_log.on() {
+            self.log_history_parts(if redo { "redo" } else { "undo" }, if redo { "Redo" } else { "Undo" }.into(),
+                parts.iter().map(|part| part.action_log(self)).collect());
+        }
+    }
+
+    fn log_history_parts(&self, kind: &'static str, text: String, parts: Vec<LoggedPart>) {
+        let defer = parts.iter().any(|p| matches!(p, LoggedPart::DeletedComments { .. }));
+        let details = move || json!({"parts": parts.into_iter().map(LoggedPart::into_json).collect::<Vec<_>>()});
+        if defer {
+            self.log_deferred_action(kind, text, details);
+        } else {
+            self.log_action(kind, text, details);
+        }
+    }
+
     /// Explicitly pushed controls use the same per-view identity as observed changes.
     pub(super) fn view_undo_part(&self, slot: usize, part: Part) -> Part {
         Part::View { tab: self.layout_tabs.active_id(), slot, part: Box::new(part) }
@@ -747,7 +1082,7 @@ impl TakViewerApp {
         let part = Part::EditorSelection { before, after: self.editor_selection.clone() };
         if self.history.pushed > pushed {
             if let Some(action) = self.history.undo.last_mut() { action.push(part); }
-        } else { self.history.push(vec![part]); }
+        } else { self.push_history(vec![part]); }
     }
 
     /// Plain activation keeps its historical undo behavior while remembering the selected
@@ -786,7 +1121,7 @@ impl TakViewerApp {
     }
 
     pub(super) fn push_editor_batch_history(&mut self, archive: Arc<EditorBatchArchive>, close_after: bool) {
-        self.history.push(vec![Part::EditorBatch { archive, close_after }]);
+        self.push_history(vec![Part::EditorBatch { archive, close_after }]);
         self.history.merge_open = false;
         self.prune_editor_batch_archives();
     }
@@ -1214,8 +1549,8 @@ impl TakViewerApp {
         }
         self.history.base = Some(base);
         // What belongs to files first, then what belongs to the whole app.
-        self.history.push(file_parts);
-        self.history.push(app_parts);
+        self.push_history(file_parts);
+        self.push_history(app_parts);
     }
 
     fn rebind_restored_view_ids(&mut self) {
@@ -1275,7 +1610,7 @@ impl TakViewerApp {
         }
         if !self.no_persist {
             let parts = parts.into_iter().map(|part| self.view_undo_part(slot, part)).collect();
-            self.history.push(parts);
+            self.push_history(parts);
         }
     }
 
@@ -1300,7 +1635,7 @@ impl TakViewerApp {
         self.observe(true);
         let file = self.views.get(slot).and_then(View::path).ok_or(EditError::NotLoaded)?.to_path_buf();
         self.views[slot].apply_marker_patch(patch, true)?;
-        self.history.push(vec![self.view_undo_part(slot, Part::MarkerEdit { file, patch: patch.clone() })]);
+        self.push_history(vec![self.view_undo_part(slot, Part::MarkerEdit { file, patch: patch.clone() })]);
         self.observe(false);
         Ok(())
     }
@@ -1572,7 +1907,7 @@ impl TakViewerApp {
     pub(super) fn finish_progress_history(&mut self, pick: crate::take_progress::Pick, replay: Option<bool>, now: f64) {
         if self.progress_batch_took(pick.clone()) { return; }
         match replay {
-            None => self.history.push(vec![Part::Progress(pick)]),
+            None => self.push_history(vec![Part::Progress(pick)]),
             Some(redo) => {
                 let (from, to) = if redo { (&mut self.history.redo, &mut self.history.undo) }
                     else { (&mut self.history.undo, &mut self.history.redo) };
@@ -1604,7 +1939,7 @@ impl TakViewerApp {
             let word = if redo { "Redo" } else { "Undo" };
             self.history.note = Some((format!("{word} · Comment types"), now));
         } else if change.before != change.after {
-            self.history.push(vec![Part::CommentTypes(change)]);
+            self.push_history(vec![Part::CommentTypes(change)]);
             self.history.note = Some(("Saved Comment types".into(), now));
         }
     }
@@ -1637,18 +1972,21 @@ impl TakViewerApp {
             (picks.len() > 1 && picks.len() == action.len()).then_some(picks)
         });
         if let Some(picks) = picks {
+            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
             self.replay_progress_batch(ctx, picks, redo);
             return;
         }
         let files = (if redo { self.history.redo.last() } else { self.history.undo.last() })
             .and_then(|action| match action.as_slice() { [Part::Files(done)] => Some(done.clone()), _ => None });
         if let Some(done) = files {
+            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
             self.replay_file_change(ctx, done, redo);
             return;
         }
         let progress = (if redo { self.history.redo.last() } else { self.history.undo.last() })
             .and_then(|action| match action.as_slice() { [Part::Progress(pick)] => Some(pick.clone()), _ => None });
         if let Some(mut pick) = progress {
+            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
             if !redo { std::mem::swap(&mut pick.before, &mut pick.after); }
             pick.stamp = None;
             self.start_progress(ctx, pick, Some(redo));
@@ -1658,6 +1996,7 @@ impl TakViewerApp {
             [Part::EditorBatch { archive, close_after }] => Some((archive.clone(), *close_after)), _ => None,
         });
         if let Some((archive, close_after)) = batch {
+            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
             if redo == close_after {
                 self.begin_editor_batch(ctx, archive.rows.iter().cloned().collect(), Some(redo));
             } else if self.restore_editor_batch(ctx, &archive, false) { self.finish_editor_batch_replay(redo); }
@@ -1675,6 +2014,7 @@ impl TakViewerApp {
                 return;
             };
             if let [Part::CommentTypes(change)] = top.as_slice() {
+                self.log_history_replay(top, redo);
                 self.replay_comment_types(change.clone(), redo);
                 return;
             }
@@ -1761,6 +2101,7 @@ impl TakViewerApp {
                         if self.guard_layout_tab_undo(id, redo) { return; }
                     }
                     let parts = if redo { self.history.redo.pop() } else { self.history.undo.pop() }.unwrap_or_default();
+                    self.log_history_replay(&parts, redo);
                     if let [Part::ViewTransfer(transfer)] = parts.as_slice() {
                         let moved = self.transfer_layout_view(transfer, redo);
                         if moved != redo { self.history.redo.push(parts); } else { self.history.undo.push(parts); }

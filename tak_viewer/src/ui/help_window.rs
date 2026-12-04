@@ -76,6 +76,9 @@ fn draw_sections(ui: &mut egui::Ui) {
 type Rows = &'static [(&'static str, &'static str)];
 
 const SECTIONS: &[(&str, Rows)] = &[
+    ("Action Log", &[
+        ("View → Record my actions", "Start or stop a text log of what you do in this window."),
+    ]),
     ("3D View", &[
         ("Left click / Ctrl+click / Shift+click", "Pick one marker / add or remove it / add it to your picks."),
         ("Alt+click", "Look at one marker without adding a label."),

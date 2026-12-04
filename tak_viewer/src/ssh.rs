@@ -38,7 +38,8 @@ pub enum SshAction {
         location: RemoteLocation,
         side: bool,
     },
-    Notice(String),
+    Notice(&'static str),
+    Failure { host: String, action: &'static str, message: String },
     Menu { command: crate::ui::explorer_menu::Command, location: RemoteLocation, platform: String },
 }
 

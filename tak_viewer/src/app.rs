@@ -27,6 +27,12 @@ mod graph_conveniences;
 #[path = "app_undo.rs"]
 mod undo;
 use undo::History;
+#[path = "app_action_log_writer.rs"]
+mod action_log_writer;
+#[path = "app_action_log.rs"]
+pub(crate) mod action_log;
+#[path = "app_action_log_demo.rs"]
+pub(crate) mod action_log_demo;
 #[path = "app_overlay.rs"]
 mod overlay;
 #[path = "app_overlay_dirty.rs"]
@@ -568,6 +574,7 @@ pub struct TakViewerApp {
     hold: Option<Hold>,
     /// Ctrl+Z / Ctrl+Y for every action, one history for the whole app (`app_undo.rs`, v0.16.0).
     history: History,
+    action_log: action_log::ActionLog,
     /// COMMENTS pane (v0.17.0): how it is sorted (one for the app, this session only; an undo
     /// action), its row order (made again only on change), the cell being edited (a double
     /// click, v0.17.1; Enter saves, Esc cancels), the comment to scroll to ((file, id): just
@@ -822,6 +829,7 @@ impl TakViewerApp {
             deck_action: None,
             hold: None,
             history: History::default(),
+            action_log: Default::default(),
             comment_sort: comment_list::Sort::default(),
             comment_order: comment_list::Order::default(),
             comment_edit: None,
@@ -942,6 +950,9 @@ impl TakViewerApp {
     /// Make a view the active one (and its tab the focused one, so both agree).
     fn activate(&mut self, slot: usize) {
         if self.active != slot {
+            self.log_action("active_view", "Changed active view", || serde_json::json!({
+                "before": self.active + 1, "after": slot + 1, "file": self.views[slot].target(),
+            }));
             self.active = slot;
             self.explorer.reveal = self.views[slot].target().map(Path::to_path_buf);
         }
@@ -1010,6 +1021,7 @@ impl TakViewerApp {
         if let Some((surface, node, _)) = self.dock.find_tab(&Pane::Labeling) {
             self.dock.set_focused_node_and_surface((surface, node));
         }
+        self.log_action("label_reorder", "Started label order editing", || serde_json::json!({"enabled": true}));
         self.labeling_reorder = true;
     }
 
@@ -1293,7 +1305,7 @@ impl TakViewerApp {
         let destination = self.new_layout_tab();
         let transfer = layout_controller::ViewTransfer { source, destination, slot, original, remaining, active, remaining_active };
         if self.transfer_layout_view(&transfer, true) && !self.no_persist {
-            self.history.push(vec![undo::Part::ViewTransfer(Box::new(transfer))]);
+            self.push_history(vec![undo::Part::ViewTransfer(Box::new(transfer))]);
         }
     }
 
@@ -1655,6 +1667,7 @@ impl TakViewerApp {
         if self.capture.is_some() {
             return;
         }
+        self.log_action("capture_request", "Save Captures", || serde_json::Value::Null);
         self.capture = Some(CaptureRun::new(CapturePlan {
             tak: d.take.path.clone(),
             out: None,
@@ -1936,6 +1949,9 @@ impl TakViewerApp {
             Some(d) => run.finish(&d, workspace::to_wsl_path(&capture::absolute(&d.take.path))),
             None => vec![],
         };
+        self.log_action("capture", "Finished saving captures", || serde_json::json!({
+            "folder": run.out_dir.as_deref().map(action_log::path_text), "saved": !run.output_failed, "pictures": run.records.len(),
+        }));
         let v = self.view_mut();
         if let Some(c) = run.restore_cam {
             v.cam = c;
@@ -2887,30 +2903,21 @@ impl TakViewerApp {
         if edit_keys_allowed && !key_focus::keys_blocked(ctx) && scene_modes::plain_scene_press(ctx, Key::L) {
             self.settings.scene.names = !self.settings.scene.names;
         }
-        let v = &mut self.views[self.active];
+        let slot = self.active;
         // Consume keys before widgets so a focused button/slider never steals Space or arrows.
         let pressed = |key: Key| exact_key(ctx, key, false, false, false);
         if pressed(Key::Space) {
-            v.pb.toggle(now);
+            self.views[slot].pb.toggle(now);
         }
-        if pressed(Key::ArrowRight) {
-            v.pb.step(1, now);
+        for (key, delta) in [(Key::ArrowRight, 1), (Key::ArrowLeft, -1), (Key::ArrowUp, 10),
+            (Key::ArrowDown, -10), (Key::Home, i64::MIN / 2), (Key::End, i64::MAX / 2)] {
+            if pressed(key) {
+                let before = self.views[slot].pb.frame;
+                self.views[slot].pb.step(delta, now);
+                self.log_step_key(slot, key, before);
+            }
         }
-        if pressed(Key::ArrowLeft) {
-            v.pb.step(-1, now);
-        }
-        if pressed(Key::ArrowUp) {
-            v.pb.step(10, now);
-        }
-        if pressed(Key::ArrowDown) {
-            v.pb.step(-10, now);
-        }
-        if pressed(Key::Home) {
-            v.pb.step(i64::MIN / 2, now);
-        }
-        if pressed(Key::End) {
-            v.pb.step(i64::MAX / 2, now);
-        }
+        let v = &mut self.views[slot];
         // Motive Z / Shift+Z: nearest boundary across all selected trajectories.
         let shift_z = edit_keys_allowed && exact_key(ctx, Key::Z, false, true, false);
         let z = edit_keys_allowed && pressed(Key::Z);
@@ -3028,6 +3035,7 @@ impl TakViewerApp {
                 ui.menu_button("File", |ui| {
                     let command = |mac, other| if cfg!(target_os = "macos") { mac } else { other };
                     if ui.button(command("Open File… (Cmd+O)", "Open File… (Ctrl+O)")).clicked() {
+                        self.log_menu("File", "Open File…");
                         ui.close_menu();
                         self.pick_file(ctx, false);
                     }
@@ -3037,6 +3045,7 @@ impl TakViewerApp {
                         .clicked()
                     {
                         ui.close_menu();
+                        self.log_menu("File", "Open Beside…");
                         self.pick_file(ctx, true);
                     }
                     if ui
@@ -3045,29 +3054,35 @@ impl TakViewerApp {
                         .clicked()
                     {
                         ui.close_menu();
+                        self.log_menu("File", "Add Folder…");
                         self.pick_folder();
                     }
                     if ui.button(command("Open by Path… (Cmd+L)", "Open by Path… (Ctrl+L)")).clicked() {
+                        self.log_menu("File", "Open by Path…");
                         ui.close_menu();
                         self.open_path_dialog();
                     }
                     if ui.add_enabled(self.view().data.is_some(), egui::Button::new(command("Save (Cmd+S)", "Save (Ctrl+S)"))).clicked() {
+                        self.log_menu("File", "Save");
                         ui.close_menu();
                         self.save_markers(ctx, self.active, false, false);
                     }
                     if ui.add_enabled(self.view().data.is_some(), egui::Button::new("Save As…")).clicked() {
+                        self.log_menu("File", "Save As…");
                         ui.close_menu();
                         self.save_markers(ctx, self.active, true, false);
                     }
                     // `.takm` step ③: the active view's TAK as `.takm` (dim, with the reason).
                     let takm = self.takm_allowed(self.current_path());
                     if ui.add_enabled(takm.is_ok(), egui::Button::new("Save as .takm")).clicked() {
+                        self.log_menu("File", "Save as .takm");
                         ui.close_menu();
                         if let Ok(t) = takm.clone() {
                             self.save_takm(ctx, t);
                         }
                     }
                     if let Err(why) = &takm {
+                        self.log_notice("File menu", Some(why));
                         ui.label(RichText::new(why).size(11.5).color(theme::TEXT_DIM));
                     }
                     ui.separator();
@@ -3077,6 +3092,7 @@ impl TakViewerApp {
                         }
                         for r in self.settings.recent_workspaces.clone() {
                             if ui.button(&r).on_hover_text("Add to Workspace").clicked() {
+                                self.log_menu("File → Recent Folders", &r);
                                 ui.close_menu();
                                 self.open_workspace(PathBuf::from(r));
                             }
@@ -3088,6 +3104,7 @@ impl TakViewerApp {
                         }
                         for r in self.settings.recent.clone() {
                             if ui.button(&r).clicked() {
+                                self.log_menu("File → Recent Files", &r);
                                 ui.close_menu();
                                 self.open(ctx, PathBuf::from(r));
                             }
@@ -3099,25 +3116,34 @@ impl TakViewerApp {
                         .clicked()
                     {
                         ui.close_menu();
+                        self.log_menu("File", "Save Captures");
                         self.start_menu_capture();
                     }
                     if let Some(p) = self.current_path().and_then(workspace::to_wsl_path) {
                         if ui.button("Copy WSL Path").on_hover_text(&p).clicked() {
+                            self.log_menu("File", "Copy WSL Path");
                             ui.close_menu();
                             ctx.output_mut(|o| o.copied_text = p);
                         }
                     }
                     ui.separator();
                     if ui.button("Exit").clicked() {
+                        self.log_menu("File", "Exit");
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
                 ui.menu_button("View", |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
+                    let mut recording = self.action_log.on();
+                    if ui.checkbox(&mut recording, action_log_writer::LABEL).changed() {
+                        self.toggle_action_log(ctx);
+                    }
+                    ui.separator();
                     ui.label(RichText::new("Panel Groups").color(theme::TEXT_DIM));
                     for (side, label) in SIDE_TOGGLES {
                         let mut on = dock::side_open(&self.dock, self.dock_area, side);
                         if ui.checkbox(&mut on, label).changed() {
+                            self.log_menu("View", label);
                             self.toggle_side(side);
                         }
                     }
@@ -3134,6 +3160,7 @@ impl TakViewerApp {
                     ] {
                         let mut on = dock::has(&self.dock, pane);
                         if ui.checkbox(&mut on, label).changed() {
+                            self.log_menu("View", label);
                             if on {
                                 self.show_pane(pane);
                             } else {
@@ -3143,9 +3170,11 @@ impl TakViewerApp {
                     }
                     let mut float = self.settings.graph_float;
                     if ui.checkbox(&mut float, "Float Graph").on_hover_text("Turn off to put Graph below 3D.").changed() {
+                        self.log_menu("View", "Float Graph");
                         self.set_graph_float(float);
                     }
                     if ui.button("Reset Layout").clicked() {
+                        self.log_menu("View", "Reset Layout");
                         ui.close_menu();
                         let open: Vec<u8> = dock::views(&self.dock);
                         self.dock = dock::default_layout_for(&open);
@@ -3171,11 +3200,13 @@ impl TakViewerApp {
                     ui.add_enabled(false, egui::Checkbox::new(&mut s.bones, "Skeleton Bones (Soon)"));
                     ui.separator();
                     if ui.button("Fit View (Shift+F)").clicked() {
+                        self.log_menu("View", "Fit View (Shift+F)");
                         ui.close_menu();
                         self.fit_all();
                     }
                     ui.separator();
                     if ui.button("Settings…").clicked() {
+                        self.log_menu("View", "Settings…");
                         ui.close_menu();
                         self.hotkey_window.close();
                         self.show_settings = true;
@@ -3183,8 +3214,13 @@ impl TakViewerApp {
                 });
                 let update_preview = self.update_preview();
                 let menu = crate::update::help_menu(ui, !self.no_persist, update_preview);
-                if menu.controls { self.show_help = true; }
-                if menu.check { self.updater.open(ctx); }
+                if menu.controls { self.log_menu("Help", "Controls"); self.show_help = true; }
+                if menu.check { self.log_menu("Help", "Check for Updates"); self.updater.open(ctx); }
+                if let Some(elapsed) = self.action_log.elapsed() {
+                    let seconds = elapsed.as_secs();
+                    ui.label(RichText::new(format!("● Recording {:02}:{:02}", seconds / 60, seconds % 60))
+                        .color(egui::Color32::from_rgb(255, 100, 100)).strong());
+                }
                 // Side toggles at the right end (VS Code layout controls): left, bottom, right.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
@@ -3212,6 +3248,13 @@ impl TakViewerApp {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 let text = |s: String| RichText::new(s).size(12.0).color(theme::STATUS_TEXT);
+                if let Some((note, since)) = &self.action_log.note {
+                    const NOTE_S: f64 = 12.0;
+                    if now - since < NOTE_S {
+                        ui.label(text(note.clone()).strong()).on_hover_text(note);
+                        ctx.request_repaint_after(Duration::from_secs_f64(NOTE_S - (now - since) + 0.05));
+                    }
+                }
                 if self.updater.updating(self.update_preview()) {
                     ui.label(text("Updating…".into()).strong());
                 }
@@ -3392,6 +3435,8 @@ impl TakViewerApp {
             } else {
                 self.open(ctx, path);
             }
+        } else {
+            self.log_action("open_cancelled", "Canceled Open dialog", || serde_json::json!({"beside": side}));
         }
     }
 
@@ -3920,13 +3965,14 @@ impl egui_dock::TabViewer for Tabs<'_> {
             }
             Pane::Devices => {
                 ui.add_space(4.0);
+                let recording = app.action_log.on();
                 if let Some(size) = crate::device_grid::PROBE.get().and_then(|p|p.pane) {
                     let rect=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(size[0],size[1]));
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect),|ui| {
-                        panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names)
+                        panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names,recording)
                     }).inner
                 } else {
-                    panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names)
+                    panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names,recording)
                 }
             }
             Pane::Empty | Pane::LayoutTabs | Pane::View(_) | Pane::Explorer | Pane::Comments | Pane::Labels | Pane::Labeling | Pane::EditTools => None,
@@ -4026,6 +4072,7 @@ impl Drop for GraphFrame {
 impl TakViewerApp {
     /// One UI frame. Called by the window backend (`eframe::App::update`) and by `--headless`.
     pub fn frame(&mut self, ctx: &egui::Context) {
+        self.log_frame_begin(ctx);
         if self.updater.poll() {
             self.exit_approved = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -4148,11 +4195,13 @@ impl TakViewerApp {
             && self.comment_edit.is_none() && !self.scene_marker_menu.is_open()
             && exact_key(ctx, Key::Escape, false, false, false)
         {
+            self.log_action("label_reorder", "Finished label order editing", || serde_json::json!({"enabled": false}));
             self.labeling_reorder = false;
             ctx.memory_mut(|memory| memory.close_popup());
             egui::DragAndDrop::clear_payload(ctx);
         } else if !hotkey_open && self.ssh.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.log_action("ssh", "Canceled SSH work", || serde_json::json!({"command": "Cancel"}));
             self.ssh.cancel_all();
         }
         // Background loads: markers ready? Then force plates / EMG.
@@ -4196,14 +4245,17 @@ impl TakViewerApp {
         if global_keys && exact_key(ctx, Key::S, true, true, false) {
             self.start_menu_capture();
         }
+        self.log_playback_edges(ctx);
         // A reverse-playback screenshot holds its initial frame for a repeatable picture.
         if !self.auto.as_ref().is_some_and(|shot| shot.reverse_playing && shot.stage > 0) {
             // Every view plays on its own (no frame matching between views).
             for k in self.open_views() {
                 let pb = &mut self.views[k].pb;
+                let before = pb.frame;
                 if pb.tick(now) || pb.playing {
                     ctx.request_repaint();
                 }
+                self.log_playback_tick(k, before);
             }
         }
         self.close_hold_on_wrap(ctx);
@@ -4473,6 +4525,8 @@ impl TakViewerApp {
                 if let Some(dir) = &dir {
                     ui.horizontal(|ui| {
                         if ui.button("Open Folder").clicked() {
+                            self.log_action("capture_open_folder", "Opened capture folder", ||
+                                serde_json::json!({"folder": action_log::path_text(dir)}));
                             #[cfg(target_os = "macos")]
                             match std::process::Command::new("/usr/bin/open").arg(dir).spawn() {
                                 Ok(mut child) => {
@@ -4509,9 +4563,14 @@ impl TakViewerApp {
         if hotkey_open {
             let locked = self.dirty_prompt.is_some();
             let can_edit = eframe::App::persist_egui_memory(self);
+            let before = self.action_log.on().then(|| self.settings.comment_hotkeys.clone());
             self.show_settings |= self.hotkey_window.show(
                 ctx, area, &self.comment_types.types, &mut self.settings.comment_hotkeys, can_edit, locked,
             );
+            if let Some(before) = before.filter(|before| before != &self.settings.comment_hotkeys) {
+                self.log_action("hotkey_settings", "Changed Comment shortcuts",
+                    || serde_json::json!({"before": before, "after": self.settings.comment_hotkeys}));
+            }
         }
         if self.show_settings {
             let names_before = self.settings.channel_names.clone();
@@ -4583,6 +4642,7 @@ impl TakViewerApp {
                 None => {}
             }
             if hotkey_opened {
+                self.log_menu("Settings", "Hotkey…");
                 self.hotkey_window.open();
                 self.hold = None;
                 open = false;
@@ -4623,6 +4683,7 @@ impl TakViewerApp {
         self.follow_scene_key(ctx);
         // Last: what a person changed this frame becomes an undo action (`app_undo.rs`).
         self.graph_in_one_place();
+        self.log_frame_end(ctx);
         self.observe_frame(ctx);
         self.suspend_pattern_build_if_busy();
         let local_progress = self.explorer.progress.has_work();
@@ -4819,6 +4880,10 @@ impl TakViewerApp {
 }
 
 impl eframe::App for TakViewerApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.finish_action_log();
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
@@ -6816,6 +6881,107 @@ mod tests {
         frame_with(ctx, &mut app, vec![]);
         frame_with(ctx, &mut app, vec![]);
         app
+    }
+
+    #[test]
+    fn action_log_records_headless_camera_playback_seeks_held_key_and_search() {
+        use serde_json::Value;
+        let ctx = egui::Context::default();
+        let temp = tak_core::test_support::TempDir::new("action_log_headless");
+        let mut app = one_view(&ctx);
+        app.workspace.add_root(temp.as_ref().to_path_buf());
+        app.explorer.set_folds(&mut app.workspace, Default::default(), false);
+        app.start_test_action_log(&ctx, temp.join("record"));
+        frame_with(&ctx, &mut app, vec![]);
+        let camera_before = app.view().cam;
+        let from = app.view().scene_rect.center();
+        drag_with(&ctx, &mut app, from, from + egui::vec2(75.0, 30.0), egui::PointerButton::Secondary);
+        assert_ne!(app.view().cam, camera_before);
+
+        // Leave playback running long enough to move the controls without clock drift.
+        app.view_mut().pb.rate = 0.5;
+        key_down(&ctx, &mut app, Key::Space);
+        key_up(&ctx, &mut app, Key::Space);
+        assert!(app.view().pb.playing);
+        let bar = Bar::of(&app, 0);
+        click_at(&ctx, &mut app, bar.seek(4.0));
+        assert_eq!(app.view().pb.frame, 4);
+        drag(&ctx, &mut app, bar.seek(1.0), bar.seek(5.0));
+        assert_eq!(app.view().pb.frame, 5);
+        let field = ctx.read_response(panels::frame_box_id(0).with("hot")).unwrap().rect;
+        click_at(&ctx, &mut app, field.center());
+        frame_with(&ctx, &mut app, vec![egui::Event::Text("3".into())]);
+        key_down(&ctx, &mut app, Key::Enter);
+        key_up(&ctx, &mut app, Key::Enter);
+        assert_eq!(app.view().pb.frame, 3);
+        assert!(app.view().pb.playing);
+
+        key_down(&ctx, &mut app, Key::ArrowRight);
+        let playback_end = app.view().pb.frame;
+        assert_eq!(playback_end, 4);
+        assert!(!app.view().pb.playing);
+        for _ in 0..3 {
+            let mut repeat = key_event(Key::ArrowRight, true, Modifiers::NONE);
+            if let egui::Event::Key { repeat, .. } = &mut repeat { *repeat = true; }
+            frame_with(&ctx, &mut app, vec![repeat]);
+        }
+        key_up(&ctx, &mut app, Key::ArrowRight);
+        assert_eq!(app.view().pb.frame, 7);
+
+        // Playback ticks that end a non-looping run update only the playback pair.
+        app.view_mut().pb.rate = 100.0;
+        app.view_mut().pb.looping = false;
+        key_down(&ctx, &mut app, Key::Space);
+        key_up(&ctx, &mut app, Key::Space);
+        for _ in 0..8 { frame_with(&ctx, &mut app, vec![]); }
+        assert_eq!(app.view().pb.frame, 9);
+        assert!(!app.view().pb.playing);
+
+        let ui = frame_with(&ctx, &mut app, vec![]);
+        let find = text_rects(&ui, "Find Files")[0].center();
+        click_at(&ctx, &mut app, find);
+        frame_with(&ctx, &mut app, vec![egui::Event::Paste("committed marker search".into())]);
+        key_down(&ctx, &mut app, Key::Enter);
+        key_up(&ctx, &mut app, Key::Enter);
+        assert_eq!(app.explorer.filter, "committed marker search");
+        app.view_mut().select(0, false);
+        frame_with(&ctx, &mut app, vec![]);
+        dock::hide(&mut app.dock, Pane::Explorer);
+        frame_with(&ctx, &mut app, vec![]);
+        let path = app.finish_action_log().unwrap().unwrap();
+        let lines: Vec<Value> = std::fs::read_to_string(path).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let of_kind = |kind: &str| lines.iter().filter(|line| line["kind"] == kind).collect::<Vec<_>>();
+        let pair = |start: &str, end: &str| {
+            let (a, b) = (of_kind(start), of_kind(end));
+            assert_eq!(a.len(), 1, "{start}: {lines:?}");
+            assert_eq!(b.len(), 1, "{end}: {lines:?}");
+            assert_eq!(a[0]["details"]["gesture"], b[0]["details"]["gesture"]);
+            assert_ne!(b[0]["details"]["before"], b[0]["details"]["after"]);
+            b[0]
+        };
+        pair("camera_start", "camera_end");
+        assert_eq!(pair("scrub_start", "scrub_end")["details"]["after"], 5);
+        let step = pair("step_start", "step_end");
+        assert_eq!(step["details"]["key"], "Right");
+        assert_eq!(step["details"]["before"], 3);
+        assert_eq!(step["details"]["after"], 7);
+        assert_eq!(of_kind("playback_start").len(), 2);
+        assert_eq!(of_kind("playback_end").iter().map(|l| l["details"]["after"].as_i64().unwrap()).collect::<Vec<_>>(),
+            [playback_end, 9]);
+        let frames = of_kind("frame");
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["details"]["context"]["control"], "Timeline");
+        assert_eq!(frames[0]["details"]["after"], 4);
+        assert_eq!(frames[1]["details"]["context"]["control"], "Frame field");
+        assert_eq!(frames[1]["details"]["after"], 3);
+        assert_eq!(of_kind("search")[0]["details"]["data"]["query"], "committed marker search");
+        let selection = of_kind("selection");
+        assert!(selection.iter().any(|l| l["text"].as_str().unwrap().contains("markers M (1)")));
+        let layouts = of_kind("panel_layout");
+        let closed = layouts.iter().find(|l| l["text"].as_str().unwrap().contains("Closed EXPLORER")).unwrap();
+        let changed = &closed["details"]["data"]["parts"][0]["data"];
+        assert_ne!(changed["before"], changed["after"]);
     }
 
     #[test]

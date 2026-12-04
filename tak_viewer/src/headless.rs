@@ -134,7 +134,7 @@ fn emg_frame_ready(state: &crate::app::BenchState, pending: bool) -> Result<bool
     Ok(!pending)
 }
 
-pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [f32; 2], folder: Option<PathBuf>) -> i32 {
+pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [f32; 2], folder: Option<PathBuf>, record_actions: bool) -> i32 {
     let ctx = egui::Context::default();
     let start = Instant::now();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
@@ -175,6 +175,9 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     }
     let opened = Instant::now();
     app.bench_open(&ctx, &files);
+    if record_actions {
+        app.start_action_log(&ctx);
+    }
     if !overlays.is_empty() {
         app.overlay_args(&ctx, &overlays);
     }
@@ -194,6 +197,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     let mut pattern_results = None;
     loop {
         if opened.elapsed() > TIMEOUT {
+            if record_actions { let _ = app.finish_action_log(); }
             eprintln!("bench: stopped after {} s", TIMEOUT.as_secs());
             return 1;
         }
@@ -313,6 +317,13 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
         }
     }
     let st = app.bench_state();
+    if record_actions {
+        match app.finish_action_log() {
+            Ok(Some(path)) => println!("  Actions saved: {}", path.display()),
+            Ok(None) => { eprintln!("bench: 행동 기록이 없습니다."); return 1; }
+            Err(error) => { eprintln!("bench: 행동 기록을 저장할 수 없어요. {error}"); return 1; }
+        }
+    }
     let stats = |v: &[f64]| (v.iter().sum::<f64>() / v.len().max(1) as f64, v.iter().cloned().fold(0.0, f64::max));
     println!("bench: {} file(s), window {}x{}", st.views.len(), size[0], size[1]);
     if let Some(probe) = crate::ui::graph::tracks::PROBE.get() {
@@ -398,7 +409,7 @@ mod tests {
     #[ignore = "requires a prepared local TAKM timing fixture"]
     fn local_takm_first_pose_bench() {
         let path = PathBuf::from(std::env::var_os("TAK_LOCAL_STAGE_BENCH").expect("TAK_LOCAL_STAGE_BENCH"));
-        assert_eq!(bench(vec![path], vec![], 1, [1100.0, 720.0], None), 0);
+        assert_eq!(bench(vec![path], vec![], 1, [1100.0, 720.0], None, false), 0);
     }
 
     fn ready_state(files: &[(&str, bool, Option<&str>)]) -> BenchState {
@@ -450,7 +461,7 @@ mod tests {
         let path = dir.join("markers_only.tak");
         std::fs::write(&path, tak_core::sample_tak::sample_tak()).unwrap();
         let previous = BENCH_EMG.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let code = bench(vec![path], vec![], 1, [900.0, 600.0], None);
+        let code = bench(vec![path], vec![], 1, [900.0, 600.0], None, false);
         BENCH_EMG.store(previous, std::sync::atomic::Ordering::Relaxed);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(code, 2, "an inapplicable EMG measurement must not report success");

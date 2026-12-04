@@ -109,7 +109,7 @@ impl TakViewerApp {
                 before,
                 after: view.graph_view.lock.clone(),
             };
-            self.history.push(vec![self.view_undo_part(slot, action)]);
+            self.push_history(vec![self.view_undo_part(slot, action)]);
         }
     }
 

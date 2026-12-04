@@ -201,6 +201,9 @@ impl TakViewerApp {
         }
         let mut root = std::mem::take(&mut self.scene_marker_menu.root);
         if let Some((index, pos)) = picked.zip(response.interact_pointer_pos()) {
+            self.log_action("scene_marker_menu", "Opened 3D marker menu", || serde_json::json!({
+                "view": slot + 1, "marker": self.views[slot].data.as_ref().and_then(|d| d.markers.get(index)).map(|m| &m.name),
+            }));
             let view = &mut self.views[slot];
             if !view.selected.contains(&index) {
                 view.select(index, false);
@@ -270,6 +273,11 @@ impl TakViewerApp {
                     })
                 })
                 .inner;
+            if info.inner.is_some() {
+                self.log_notice("marker_info", Some("Marker Info"));
+            } else {
+                self.log_notice("marker_info", None);
+            }
             let label = ui
                 .add_enabled_ui(can_edit && selection.source.is_some(), |ui| {
                     ui.menu_button("Label Marker", |ui| {
@@ -347,6 +355,11 @@ impl TakViewerApp {
             if self.views[slot].file_id != file_id || self.dirty_prompt.is_some() {
                 return;
             }
+            self.log_menu("3D marker", match action {
+                Action::Label(..) => "Label Marker",
+                Action::Unlabel => "Unlabel Marker(s)",
+                Action::Remove => "Remove Marker",
+            });
             match action {
                 Action::Label(uid, key) => self.assign_point_label(ctx, slot, uid, key, true),
                 Action::Unlabel => self.unlabel_selected(ctx, slot),

@@ -80,7 +80,7 @@ impl TakViewerApp {
         }
         let count = items.len();
         let label = if count == 1 { format!("Comment {} deleted · Ctrl+Z", items[0].id) } else { format!("{count} Comments deleted · Ctrl+Z") };
-        self.push_comment(slot, if count == 1 && single { Change::Deleted(items[0].clone()) } else { Change::DeletedMany(items) }, None);
+        self.push_comment(slot, if count == 1 && single { Change::Deleted(items[0].clone()) } else { Change::DeletedMany(items.into()) }, None);
         self.history.merge_open = false;
         self.history.note = Some((label, ctx.input(|i| i.time)));
     }

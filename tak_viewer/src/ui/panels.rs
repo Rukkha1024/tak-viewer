@@ -1532,7 +1532,9 @@ fn timeline(
     // range too) is drawn at the new frame.
     if resp.dragged() || resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
+            let before = pb.frame;
             pb.set_frame(frame_at(pos.x), now);
+            crate::app::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Timeline", resp.dragged());
         }
     }
     // Band strip: its own shade, the comment blocks, the range as a yellow dashed box with a
@@ -1736,7 +1738,9 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
         let resp = ui.add_sized(size, egui::TextEdit::singleline(&mut text).id(id).font(font).margin(pad).horizontal_align(egui::Align::Center));
         if resp.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if let Ok(f) = text.trim().parse::<i64>() {
+                let before = pb.frame;
                 pb.set_frame(f, now);
+                crate::app::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", false);
             }
         }
         ui.data_mut(|d| d.insert_temp(id, text));
@@ -1760,8 +1764,10 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
             pb.playing = false;
         }
         if let Some(f) = super::scrub::drag(ui, &resp, pb.frame, pb.first, pb.last) {
+            let before = pb.frame;
             pb.playing = false;
             pb.set_frame(f, now);
+            crate::app::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", true);
         }
     }
     ui.label(RichText::new(format!("/ {}", pb.last)).color(theme::TEXT_DIM));

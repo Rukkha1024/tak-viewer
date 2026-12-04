@@ -171,7 +171,7 @@ impl CommentsLoad {
 pub enum Change {
     Added(comments::Comment),
     Deleted(comments::Comment),
-    DeletedMany(Vec<comments::Comment>),
+    DeletedMany(Arc<Vec<comments::Comment>>),
     Edited { before: comments::Comment, after: comments::Comment },
 }
 

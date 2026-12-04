@@ -846,7 +846,7 @@ impl TakViewerApp {
         self.observe(false);
         if !self.no_persist {
             if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                self.history.push(vec![undo::Part::TabLifecycle { id, before_open: false, after_open: true, before_active, after_active: Some(id), snapshot }]);
+                self.push_history(vec![undo::Part::TabLifecycle { id, before_open: false, after_open: true, before_active, after_active: Some(id), snapshot }]);
             }
         }
         id
@@ -859,7 +859,7 @@ impl TakViewerApp {
         if self.no_persist { return; }
         let Some(id) = self.layout_tabs.active_id() else { return };
         if let Some(snapshot) = self.tab_undo_snapshot(id) {
-            self.history.push(vec![undo::Part::TabLifecycle {
+            self.push_history(vec![undo::Part::TabLifecycle {
                 id, before_open: false, after_open: true,
                 before_active: None, after_active: Some(id), snapshot,
             }]);
@@ -873,7 +873,7 @@ impl TakViewerApp {
         self.finish_layout_playback();
         if self.switch_layout_tab_internal(id) {
             self.observe(false);
-            if !self.no_persist { self.history.push(vec![undo::Part::TabSwitch { before, after: id }]); }
+            if !self.no_persist { self.push_history(vec![undo::Part::TabSwitch { before, after: id }]); }
         }
     }
 
@@ -959,7 +959,7 @@ impl TakViewerApp {
             self.observe(false);
             if !self.no_persist {
                 if let Some(snapshot) = snapshot {
-                    self.history.push(vec![undo::Part::TabLifecycle { id, before_open: true, after_open: false, before_active, after_active: self.layout_tabs.active_id(), snapshot }]);
+                    self.push_history(vec![undo::Part::TabLifecycle { id, before_open: true, after_open: false, before_active, after_active: self.layout_tabs.active_id(), snapshot }]);
                 }
             }
         }
@@ -1006,7 +1006,7 @@ impl TakViewerApp {
                 let Some(before) = self.layout_tabs.tab(id).map(|tab| tab.name.clone()) else { return };
                 if self.layout_tabs.rename(id, &name) == Ok(true) && !self.no_persist {
                     self.observe(true);
-                    self.history.push(vec![undo::Part::TabRename { id, before, after: name }]);
+                    self.push_history(vec![undo::Part::TabRename { id, before, after: name }]);
                 }
             }
             layout_tabs::TabAction::Move { id, to_index } => {
@@ -1014,7 +1014,7 @@ impl TakViewerApp {
                 if self.layout_tabs.move_tab(id, to_index) && !self.no_persist {
                     let after = self.layout_tabs.tabs().iter().position(|tab| tab.id == id).unwrap_or(before);
                     self.observe(true);
-                    self.history.push(vec![undo::Part::TabMove { id, before, after }]);
+                    self.push_history(vec![undo::Part::TabMove { id, before, after }]);
                 }
             }
         }
@@ -1023,6 +1023,7 @@ impl TakViewerApp {
     pub(super) fn reopen_layout_item(&mut self) { self.reopen_layout_item_with_context(&egui::Context::default()); }
 
     pub(super) fn reopen_layout_item_with_context(&mut self, ctx: &egui::Context) {
+        self.log_action("reopen", "Reopen closed view or tab", || serde_json::Value::Null);
         if matches!(self.layout_tabs.last_closed(), Some(ClosedItem::Batch { .. })) { self.reopen_editor_batch(ctx); return; }
         enum Item { Tab(TabId), View(TabId, HashSet<PathBuf>) }
         let Some(item) = self.layout_tabs.last_closed().map(|item| match item {
@@ -1042,7 +1043,7 @@ impl TakViewerApp {
                     self.observe(false);
                     if !self.no_persist {
                         if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                            self.history.push(vec![undo::Part::TabLifecycle {
+                            self.push_history(vec![undo::Part::TabLifecycle {
                                 id, before_open: false, after_open: true,
                                 before_active, after_active: self.layout_tabs.active_id(), snapshot,
                             }]);

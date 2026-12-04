@@ -28,6 +28,20 @@ enum Input {
     Folder(String, String),
 }
 
+impl Input {
+    fn target(&self) -> (&str, &'static str) {
+        match self {
+            Self::Connect(host) => (host, "Connect"),
+            Self::Disconnect(host) => (host, "Disconnect"),
+            Self::Platform(host, _) => (host, "Change platform"),
+            Self::Python(host, _) => (host, "Change Python"),
+            Self::Navigate(host, _) => (host, "Open path"),
+            Self::Refresh(host) => (host, "Refresh"),
+            Self::Folder(host, _) => (host, "Toggle folder"),
+        }
+    }
+}
+
 fn path_input(ui: &mut Ui, rect: Rect, path: &mut String, windows: bool) -> (egui::Response, Option<String>) {
     let hint = if windows { "Drives" } else { "/" };
     let response = ui.put(rect, egui::TextEdit::singleline(path).id_source("path")
@@ -164,6 +178,8 @@ pub fn show(
         .galley(title_pos + vec2(0.35, 0.0), title, FG_DIM);
     if response.clicked() {
         manager.collapsed = !manager.collapsed;
+        crate::app::action_log::ui_action(ui.ctx(), "ssh", "Toggled SSH section", ||
+            serde_json::json!({"collapsed": manager.collapsed}));
     }
     if manager.collapsed {
         return actions;
@@ -215,7 +231,12 @@ pub fn show(
                 if right > alias_left + platform_w { ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, &status, FontId::proportional(11.0), FG_DIM); }
                 if chip_response.clicked() {
                     inputs.push(if matches!(host.state, HostState::Connected | HostState::Connecting) { Input::Disconnect(host.alias.clone()) } else { Input::Connect(host.alias.clone()) });
-                } else if response.clicked() { host.expanded = !host.expanded; }
+                } else if response.clicked() {
+                    host.expanded = !host.expanded;
+                    crate::app::action_log::ui_action(ui.ctx(), "ssh_host_fold",
+                        if host.expanded { "Expanded SSH host" } else { "Collapsed SSH host" },
+                        || serde_json::json!({"host": host.alias, "expanded": host.expanded}));
+                }
                 response.context_menu(|ui| {
                     ui.label(RichText::new("Server Type").size(11.0).color(FG_DIM));
                     let enabled = matches!(host.state, HostState::Off | HostState::Lost);
@@ -316,10 +337,11 @@ pub fn show(
                                     if connected {
                                         let side = ui.input(|i| if cfg!(target_os = "macos") { i.modifiers.mac_cmd } else { i.modifiers.ctrl });
                                         actions.push(SshAction::Open { location: location.clone(), side });
+                                    } else {
+                                        actions.push(SshAction::Notice("연결 버튼을 눌러 다시 연결한 뒤 열어 주세요."));
                                     }
-                                    else { actions.push(SshAction::Notice("연결 버튼을 눌러 다시 연결한 뒤 열어 주세요.".into())); }
                                 }
-                                if response.drag_started() { actions.push(SshAction::Notice(REMOTE_DRAG_NOTE.into())); }
+                                if response.drag_started() { actions.push(SshAction::Notice(REMOTE_DRAG_NOTE)); }
                                 if let Some(command) = menu::popup(ui, &response, Section::Ssh, preview, ||
                                     menu::remote_file(tak, connected, beside)) {
                                     actions.push(SshAction::Menu { command, location, platform: String::new() });
@@ -333,23 +355,38 @@ pub fn show(
         }
     });
     for input in inputs {
-        let result = match input {
-            Input::Connect(host) => manager.connect(&host),
+        // Record only explicit safe fields. Python commands, SSH config, keys and
+        // subprocess output can contain credentials.
+        crate::app::action_log::ui_action(ui.ctx(), "ssh", "Used SSH control", || {
+            use serde_json::json;
+            match &input {
+                Input::Connect(host) => json!({"command": "Connect", "host": host}),
+                Input::Disconnect(host) => json!({"command": "Disconnect", "host": host}),
+                Input::Platform(host, platform) => json!({"command": "Change platform", "host": host, "platform": platform}),
+                Input::Python(host, _) => json!({"command": "Change Python", "host": host}),
+                Input::Navigate(host, path) => json!({"command": "Open path", "host": host, "path": path}),
+                Input::Refresh(host) => json!({"command": "Refresh", "host": host}),
+                Input::Folder(host, path) => json!({"command": "Toggle folder", "host": host, "path": path}),
+            }
+        });
+        let result = match &input {
+            Input::Connect(host) => manager.connect(host),
             Input::Disconnect(host) => {
-                manager.disconnect(&host);
+                manager.disconnect(host);
                 Ok(())
             }
             Input::Platform(host, platform) => {
-                manager.set_platform(&host, &platform);
+                manager.set_platform(host, platform);
                 Ok(())
             }
-            Input::Python(host, command) => manager.set_python(&host, &command),
-            Input::Navigate(host, path) => manager.navigate(&host, path),
-            Input::Refresh(host) => manager.refresh(&host),
-            Input::Folder(host, path) => manager.toggle_folder(&host, &path),
+            Input::Python(host, command) => manager.set_python(host, command),
+            Input::Navigate(host, path) => manager.navigate(host, path.clone()),
+            Input::Refresh(host) => manager.refresh(host),
+            Input::Folder(host, path) => manager.toggle_folder(host, path),
         };
         if let Err(message) = result {
-            actions.push(SshAction::Notice(message));
+            let (host, action) = input.target();
+            actions.push(SshAction::Failure { host: host.into(), action, message });
         }
     }
     actions

@@ -76,6 +76,10 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn zoom_scales(&self) -> [[f64; 3]; 2] {
+        [self.channels.0, self.combined.0]
+    }
+
     pub(crate) fn zoom(&mut self, combined: bool) -> &mut ValueZoom {
         if combined { &mut self.combined } else { &mut self.channels }
     }
@@ -102,9 +106,13 @@ pub(in crate::ui) fn axis_legend(ui: &mut Ui) {
 }
 
 pub(crate) fn fit_button(ui: &mut Ui, has_range: bool) -> bool {
-    ui.add_enabled(has_range, egui::Button::new("Zoom Fit").small())
+    let clicked = ui.add_enabled(has_range, egui::Button::new("Zoom Fit").small())
         .on_hover_text("Fit yellow range (F) · Full take (Shift+F)")
-        .clicked()
+        .clicked();
+    if clicked {
+        crate::app::action_log::ui_action(ui.ctx(), "graph_time", "Zoom Fit", || serde_json::Value::Null);
+    }
+    clicked
 }
 
 pub(crate) fn auto_button(ui: &mut Ui, zoom: &mut ValueZoom) {
@@ -112,6 +120,8 @@ pub(crate) fn auto_button(ui: &mut Ui, zoom: &mut ValueZoom) {
         .on_hover_text("Reset value zoom")
         .clicked()
     {
+        crate::app::action_log::ui_action(ui.ctx(), "graph_value", "Auto Extents", ||
+            serde_json::json!({"before": zoom.0, "after": [1.0, 1.0, 1.0]}));
         *zoom = ValueZoom::default();
     }
 }

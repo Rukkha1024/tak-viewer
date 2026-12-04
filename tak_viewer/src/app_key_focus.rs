@@ -151,6 +151,7 @@ impl TakViewerApp {
         // An editing list consumes Esc first. Else preserve the existing range-first rule.
         if !self.explorer.is_renaming(ctx.cumulative_pass_nr()) {
             if !self.view_picks.is_empty() && exact_key(ctx, Key::Escape, false, false, false) {
+                self.log_action("view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
                 self.view_picks.clear();
             } else if focus != Target::Workspace && exact_key(ctx, Key::Escape, false, false, false) {
                 let view = &mut self.views[self.active];

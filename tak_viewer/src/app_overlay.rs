@@ -210,8 +210,14 @@ impl TakViewerApp {
                 if view.data.is_some() && view.loading.is_none() && view.waiting_shared_path().is_none()
                     && view.remote_loading.is_none() {
                     self.view_picks.toggle(slot, view.file_id);
+                    self.log_action("view_tag_pick", "Toggled view tag pick", || serde_json::json!({
+                        "view": slot + 1, "picked": self.view_pick_order(slot),
+                    }));
                 }
             } else {
+                if !self.view_picks.0.is_empty() {
+                    self.log_action("view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
+                }
                 self.view_picks.clear();
             }
         }
@@ -223,6 +229,7 @@ impl TakViewerApp {
 
     pub(super) fn view_overlay_menu(&mut self, ui: &mut egui::Ui, slot: usize) {
         if self.can_lay_picks(slot) && ui.button(VIEW_OVERLAY_MENU).clicked() {
+            self.log_menu("3D view tag", VIEW_OVERLAY_MENU);
             self.apply_view_overlays = true;
             ui.close_menu();
         }

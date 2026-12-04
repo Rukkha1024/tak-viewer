@@ -541,6 +541,10 @@ fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<La
     let stroke = Stroke::new(1.0_f32, theme::TEXT_DIM);
     ui.painter().circle_stroke(center, 2.5, stroke);
     ui.painter().line_segment([center + vec2(2.0, 2.0), center + vec2(4.0, 4.0)], stroke);
+    if response.lost_focus() {
+        crate::app::action_log::ui_action(ui.ctx(), "search", "Committed marker search", ||
+            serde_json::json!({"query": filter}));
+    }
     if response.changed() {
         *action = Some(LabelingAction::SetFilter(filter));
     }

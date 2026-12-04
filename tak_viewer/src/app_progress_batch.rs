@@ -84,7 +84,13 @@ impl TakViewerApp {
                 self.progress_batch = Some(batch);
                 return;
             }
-            let why = self.takm_note.as_ref().map_or_else(String::new, |(line, _)| line.clone());
+            let why = self.takm_note.as_ref().map_or("", |note| {
+                if Some(note) == self.action_log.private_save_notice.as_ref() {
+                    Self::ssh_reason(&note.0)
+                } else {
+                    &note.0
+                }
+            });
             batch.failed.push(format!("{name}: {why}"));
         }
         let now = ctx.input(|i| i.time);
@@ -97,7 +103,7 @@ impl TakViewerApp {
             None => {
                 // Only the files that were written belong to the step.
                 if !batch.done.is_empty() {
-                    self.history.push(batch.done.into_iter().map(Part::Progress).collect());
+                    self.push_history(batch.done.into_iter().map(Part::Progress).collect());
                     self.history.merge_open = false;
                 }
                 self.takm_note = Some((line, now));

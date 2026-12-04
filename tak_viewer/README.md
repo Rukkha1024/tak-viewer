@@ -122,6 +122,8 @@ Labeling honors saved 3D-selection link and increment settings. A/S steps throug
 
 ## Agent commands
 
+- `--action-log-demo TAKE OUT_DIR` runs a headless recording through viewer controls. Moves one frame, picks a marker, assigns one label in memory, undoes/redoes, saves captures, orbits and stops. Saves the checked menu PNG in `OUT_DIR`. Use a take with editable marker data and two distinct labels. [Action log outputs](../docs/cli-outputs.md#action-log)
+
 Run `tak_viewer.exe --help` (alias `-h`) for built-in help. `--version` (alias `-V`) prints the app version. With positional paths alone, open the GUI.
 
 Use `--headless` for automated screenshots and captures. Same app, CPU renderer. [CLI outputs](../docs/cli-outputs.md)
@@ -336,6 +338,8 @@ Adds accept current choices, all four first-run names and eight retired names: `
 Directory lists sort by path. `--recursive` descends without following directory links. `--by` filters by last writer, including in single-file lists. `--json FILE` writes the receipt to a file. `--envelope` gives versioned batch output and selects the batch shape for a single listed file. [Comment receipts](../docs/cli-outputs.md#comments)
 
 ### Benchmarks
+
+- Add `--bench-record-actions` to the ordinary `--bench` command to measure with recording on. Uses the normal action-log folder and stops recording at the end. [Outputs](../docs/cli-outputs.md#action-log)
 
 ~~~text
 tak_viewer.exe --bench [frames] file.takm [more files …] [--overlay file …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR]

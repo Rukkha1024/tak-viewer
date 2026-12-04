@@ -375,6 +375,14 @@ fn default_out_dir_for_root(tak: &Path, stamp: &str, root: Option<&Path>, temp: 
 /// folder is the claim (it fails if the folder exists), so two runs never share one.
 pub fn new_dir(base: &Path) -> Result<PathBuf, String> {
     let fail = |p: &Path, e: std::io::Error| format!("폴더를 만들 수 없어요: {} ({e})", p.display());
+    new_dir_with(base, fail, || format!("같은 이름 폴더가 너무 많아요: {}", base.display()))
+}
+
+pub(crate) fn new_dir_with<E>(
+    base: &Path,
+    fail: impl Fn(&Path, std::io::Error) -> E,
+    exhausted: impl FnOnce() -> E,
+) -> Result<PathBuf, E> {
     if let Some(parent) = base.parent() {
         std::fs::create_dir_all(parent).map_err(|e| fail(parent, e))?;
     }
@@ -387,7 +395,7 @@ pub fn new_dir(base: &Path) -> Result<PathBuf, String> {
             Err(e) => return Err(fail(&p, e)),
         }
     }
-    Err(format!("같은 이름 폴더가 너무 많아요: {}", base.display()))
+    Err(exhausted())
 }
 
 /// The wall clock now: [year, month, day, hour, minute, second] in local time and the local
@@ -427,14 +435,14 @@ pub fn local_clock() -> ([i64; 6], Option<i32>) {
     #[cfg(not(windows))]
     {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         { local_clock_at(secs) }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         { (tak_core::comments::civil_from_unix(secs), None) }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn local_clock_at(secs: i64) -> ([i64; 6], Option<i32>) {
     let time: libc::time_t = secs;
     let mut result = std::mem::MaybeUninit::<libc::tm>::uninit();

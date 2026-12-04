@@ -308,9 +308,10 @@ pub fn new_step(kind: usize, fs: Option<f64>) -> Step {
     }
 }
 /// Each step remains one readable sentence. Horizontal scrolling preserves it on narrow panes.
-pub fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>) {
+pub fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, recording: bool) {
     let _timing = crate::bench_timing::enabled().then(|| crate::bench_timing::span("device_filter.controls"));
     let computing = device.pending();
+    let before = recording.then(|| device.settings.clone());
     ui.horizontal(|ui| {
         ui.checkbox(&mut device.settings.enabled, "Filter");
         ui.label(
@@ -486,6 +487,14 @@ pub fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>) {
             }
         }
     });
+    if let Some(before) = before.filter(|before| before != &device.settings) {
+        let after = &device.settings;
+        crate::app::action_log::ui_action(ui.ctx(), "device_filter", "Changed device filter", ||
+            serde_json::json!({
+                "before": {"enabled": before.enabled, "show_raw": before.show_raw, "steps": format!("{:?}", before.steps)},
+                "after": {"enabled": after.enabled, "show_raw": after.show_raw, "steps": format!("{:?}", after.steps)},
+            }));
+    }
     ui.label(
         RichText::new("Display only · file values unchanged")
             .small()
@@ -929,7 +938,7 @@ mod control_tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    controls(ui, device, Some(1000.0));
+                    controls(ui, device, Some(1000.0), false);
                     ui.label("after_controls");
                 });
             },

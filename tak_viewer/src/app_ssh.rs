@@ -400,6 +400,7 @@ impl TakViewerApp {
             }
             Err(reason) => {
                 self.finish_remote_waiters(path);
+                self.log_ssh_failure(&location.host, "Open take", &reason);
                 self.ssh_note = Some((reason, ctx.input(|i| i.time)));
             }
         }
@@ -412,8 +413,17 @@ impl TakViewerApp {
             SshAction::AddWorkspace { location, platform } => {
                 self.add_remote_workspace(ctx, location, platform);
             }
-            SshAction::Notice(s) => self.ssh_note = Some((s, ctx.input(|i| i.time))),
+            SshAction::Notice(s) => {
+                self.log_action("notice", s, || serde_json::json!({"channel": "ssh_control", "notice": s}));
+                self.ssh_note = Some((s.into(), ctx.input(|i| i.time)));
+            }
+            SshAction::Failure { host, action, message } => {
+                self.log_ssh_failure(&host, action, &message);
+                self.ssh_note = Some((message, ctx.input(|i| i.time)));
+            }
             SshAction::Menu { command, location, platform } => {
+                self.log_action("ssh_menu", "Chose SSH menu item", ||
+                    serde_json::json!({"command": format!("{command:?}"), "host": location.host, "path": location.path}));
                 use crate::ui::explorer_menu::Command::*;
                 match command {
                     Open | Beside => self.remote_action(ctx, SshAction::Open { location, side: command == Beside }),
@@ -425,6 +435,8 @@ impl TakViewerApp {
                 }
             }
             SshAction::Open { location, side } => {
+                self.log_action("ssh_open", "Opened remote take", ||
+                    serde_json::json!({"host": location.host, "path": location.path, "beside": side}));
                 let key = location.memory_key();
                 self.ssh_sources.insert(key.clone(), location.clone());
                 let mut slot = self.active;
@@ -553,6 +565,7 @@ impl TakViewerApp {
                 self.record_implicit_file_open(created);
             }
             Err(why) => {
+                self.log_ssh_failure(&location.host, "Open take", &why);
                 self.ssh_note = Some((why, ctx.input(|i| i.time)));
                 self.history.quiet_layout = true;
                 if self.views[slot].data.is_none() && self.open_views().len() > 1 {
@@ -645,7 +658,11 @@ impl TakViewerApp {
             let target = self.views[slot].data.as_ref().unwrap().analog_target();
             let failure = match self.ssh.request_analog(location.clone(), target) {
                 Ok(id) => { self.track_remote_read(id, slot, location.clone()); None }
-                Err(why) => { self.ssh_note = Some((why.clone(), ctx.input(|i| i.time))); Some(why) }
+                Err(why) => {
+                    self.log_ssh_failure(&location.host, "Read analog channels", &why);
+                    self.ssh_note = Some((why.clone(), ctx.input(|i| i.time)));
+                    Some(why)
+                }
             };
             self.visit_remote_views(|_, view| {
                 if view.remote.as_ref() == Some(&location) {
@@ -827,6 +844,12 @@ impl TakViewerApp {
                     message,
                     kind,
                 } => {
+                    let action = if request_id.is_some() { "Read take" } else { "SSH connection" };
+                    self.log_ssh_failure(&host, action, match kind {
+                        SshErrorKind::Lost => "connection lost",
+                        SshErrorKind::Changed => "source_changed",
+                        SshErrorKind::Failed => &message,
+                    });
                     let warning = match kind {
                         SshErrorKind::Lost => Some(LOST),
                         SshErrorKind::Changed => Some(CHANGED),
@@ -992,6 +1015,36 @@ impl TakViewerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_failures_keep_diagnostics_out_of_action_lines_and_visible_notices() {
+        let temp = tak_core::test_support::TempDir::new("ssh_action_failure");
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.start_test_action_log(&ctx, temp.join("record"));
+        let diagnostic = "Permission denied: private-key-path /synthetic/confidential";
+        app.remote_save_failure(&ctx, "lab", diagnostic);
+        app.remote_action(&ctx, SshAction::Failure {
+            host: "lab".into(), action: "Change Python", message: diagnostic.into(),
+        });
+        app.apply_ssh_events(&ctx, vec![SshEvent::Error {
+            request_id: None, host: "lab".into(), message: diagnostic.into(), kind: SshErrorKind::Lost,
+        }]);
+        assert!(app.takm_note.as_ref().unwrap().0.contains(diagnostic));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.frame(ctx));
+        let path = app.finish_action_log().unwrap().unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(!contents.contains("private-key-path"));
+        let lines: Vec<serde_json::Value> = contents.lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        for action in ["Save take", "Change Python", "SSH connection"] {
+            assert!(lines.iter().any(|line| {
+                let data = &line["details"]["data"];
+                line["kind"] == "notice" && data["action"] == action && data["host"] == "lab"
+                    && data["reason"].as_str().is_some_and(|reason| reason.ends_with("어요."))
+            }), "{action}: {contents}");
+        }
+    }
 
     fn next_tab(app: &mut TakViewerApp) -> layout_tabs::TabId {
         let previous = app.layout_tabs.active_id().unwrap();
@@ -1956,11 +2009,15 @@ impl TakViewerApp {
             }
             Err(reason) => {
                 self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=Some(reason.clone());view.publish_shared_file();}});
-                self.takm_note = Some((format!("서버에 저장 못 했어요: {reason}"),ctx.input(|i|i.time)));
+                self.remote_save_failure(ctx, &location.host, &reason);
                 if let Some(prompt)=&mut self.dirty_prompt {prompt.saving=false;}
             }
         }
         ctx.request_repaint_after(Duration::from_millis(30));
+    }
+
+    fn remote_save_failure(&mut self, ctx: &egui::Context, host: &str, reason: &str) {
+        self.ssh_failure_note(host, "Save take", reason, format!("서버에 저장 못 했어요: {reason}"), ctx.input(|i| i.time));
     }
     fn reconcile_remote_write_prompt(&mut self,ctx:&egui::Context,id:tak_core::edit::DocumentId){
         let matches=self.dirty_prompt.as_ref().is_some_and(|prompt|self.views.get(prompt.slot).and_then(View::document_id)==Some(id));
@@ -1990,7 +2047,7 @@ impl TakViewerApp {
                                 reason
                             };
                             self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=Some(reason.clone());view.publish_shared_file();}});
-                            self.takm_note=Some((format!("서버에 저장 못 했어요: {reason}"),ctx.input(|i|i.time)));
+                            self.remote_save_failure(ctx, &job.location.host, &reason);
                             if let Some(prompt)=&mut self.dirty_prompt {prompt.saving=false;}
                         }
                         Ok(written) if written.outcome.existing => {
