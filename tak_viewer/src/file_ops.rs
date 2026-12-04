@@ -454,8 +454,12 @@ pub mod trash {
     pub enum Place {
         /// Linux home trash: the moved file and its info file.
         Home { file: PathBuf, info: PathBuf },
-        /// The system trash (Windows Recycle Bin / macOS Trash), found again by its old path.
+        /// The Windows Recycle Bin entry, found again by its old path.
+        #[cfg_attr(target_os = "macos", allow(dead_code))]
         System,
+        /// Exact location returned by Mac Trash, including any name chosen to avoid a collision.
+        #[cfg(target_os = "macos")]
+        Mac(Option<PathBuf>),
     }
 
     pub const NO_TRASH: &str = "휴지통이 없는 위치라 지우지 않았어요.";
@@ -573,6 +577,11 @@ pub mod trash {
                 Ok(())
             }
             Place::System => system_restore(&t.original),
+            #[cfg(target_os = "macos")]
+            Place::Mac(file) => {
+                let file = file.as_deref().ok_or("맥에서는 휴지통에서 직접 꺼내 주세요.")?;
+                mac_restore(file, &t.original)
+            }
         }
     }
 
@@ -605,8 +614,60 @@ pub mod trash {
     #[cfg(target_os = "macos")]
     fn system_put(p: &Path) -> Result<Trashed, String> {
         let _ = is_drive_path;
-        ::trash::delete(p).map_err(|e| format!("휴지통으로 옮기지 못했어요 ({e})"))?;
-        Ok(Trashed { original: p.to_path_buf(), place: Place::System })
+        let file = mac_trash_item(p).map_err(|e| format!("휴지통으로 옮기지 못했어요 ({e})"))?;
+        Ok(Trashed { original: p.to_path_buf(), place: Place::Mac(file) })
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn mac_trash_item(p: &Path) -> Result<Option<PathBuf>, String> {
+        use objc2_foundation::{NSFileManager, NSURL};
+        use std::ffi::{CStr, CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        use std::ptr::NonNull;
+
+        let path = CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: the CString is valid and NUL-terminated through the call.
+            let url = unsafe {
+                NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                    NonNull::new(path.as_ptr().cast_mut()).unwrap(), false, None,
+                )
+            };
+            let mut trashed = None;
+            NSFileManager::defaultManager()
+                .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
+                .map_err(|e| e.to_string())?;
+            Ok(trashed.map(|url| {
+                // SAFETY: a file URL returns a NUL-terminated path, copied while it is alive.
+                let path = unsafe { CStr::from_ptr(url.fileSystemRepresentation().as_ptr()) };
+                PathBuf::from(OsStr::from_bytes(path.to_bytes()))
+            }))
+        })
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    fn mac_trash_item(p: &Path) -> Result<Option<PathBuf>, std::io::Error> {
+        // Keep synthetic files in the test directory, outside the user's Trash.
+        let file = p.with_file_name(format!(".trashed-{}", name_of(p)));
+        std::fs::rename(p, &file)?;
+        Ok(Some(file))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_restore(file: &Path, original: &Path) -> Result<(), String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
+        let from = path(file)?;
+        let to = path(original)?;
+        // SAFETY: both paths are valid C strings. RENAME_EXCL refuses even a new name that
+        // appeared after the initial check, including a dangling symlink.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        Err(format!("휴지통에서 꺼내지 못했어요 ({error})"))
     }
 
     #[cfg(target_os = "macos")]
@@ -647,6 +708,10 @@ pub mod trash {
             }
             #[cfg(not(target_os = "windows"))]
             Place::System => {}
+            #[cfg(target_os = "macos")]
+            Place::Mac(file) => {
+                if let Some(file) = file { let _ = std::fs::remove_file(file); }
+            }
         }
     }
 }
@@ -658,7 +723,7 @@ pub(crate) mod tests {
     /// Where test folders go: a place with a trash. Linux: under $HOME (the home trash takes
     /// files on the home disk). Windows: the temp folder on a drive (the Recycle Bin).
     pub(crate) fn test_base() -> PathBuf {
-        if cfg!(windows) { std::env::temp_dir() } else { PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache") }
+        if cfg!(any(windows, target_os = "macos")) { std::env::temp_dir() } else { PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache") }
     }
 
     /// A test folder, removed after.
@@ -787,6 +852,11 @@ pub(crate) mod tests {
             }
             trash::Place::System => {
                 assert!(cfg!(windows), "system trash only on Windows drive paths here");
+                None
+            }
+            #[cfg(target_os = "macos")]
+            trash::Place::Mac(file) => {
+                assert_eq!(std::fs::read(file.as_ref().unwrap()).unwrap(), b"takm bytes");
                 None
             }
         };

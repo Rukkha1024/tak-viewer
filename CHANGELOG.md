@@ -1,5 +1,12 @@
 # 변경 사항
 
+## v0.85.2 — 2026-12-05
+
+- Build and run TAK Viewer natively on Apple Silicon. The Mac bundle uses local signing.
+- On Mac, Command-click an SSH file to open it beside the current view. Command+Z can restore an Explorer file from the Mac Trash if its old name is free.
+- Native Mac screenshots honor the requested size even when the regular viewer window was saved maximized.
+- In a Mac build from a Git archive, Check for Updates tells you to install the new release with the install script.
+
 ## v0.85.1 — 2026-12-04
 
 - Show overlay file 3 in red (`#FF3B3B`) in the 3D view, OPEN EDITORS and marker graphs. File 2 stays white.

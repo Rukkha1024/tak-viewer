@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "tak_core"
-version = "0.85.1"
+version = "0.85.2"
 dependencies = [
  "flate2",
  "memchr",
@@ -2981,12 +2981,14 @@ dependencies = [
 
 [[package]]
 name = "tak_viewer"
-version = "0.85.1"
+version = "0.85.2"
 dependencies = [
  "ab_glyph",
  "eframe",
  "egui_dock",
  "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "png",
  "raw-window-handle",
  "rfd",

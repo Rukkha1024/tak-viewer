@@ -777,11 +777,27 @@ mod tests {
             // Share mode 0 fails with a sharing violation while any other handle is open.
             OpenOptions::new().read(true).share_mode(0).open(path).is_err()
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let target = std::fs::canonicalize(path).unwrap();
             std::fs::read_dir("/proc/self/fd").unwrap().flatten()
                 .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|p| p == target))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("/usr/sbin/lsof")
+                .args(["-a", "-p"])
+                .arg(std::process::id().to_string())
+                .args(["-F", "f", "--"])
+                .arg(path)
+                .output()
+                .expect("run the macOS open-file probe");
+            assert!(output.stderr.is_empty(), "lsof: {}", String::from_utf8_lossy(&output.stderr));
+            match output.status.code() {
+                Some(0) => output.stdout.split(|&byte| byte == b'\n').any(|line| line.starts_with(b"f")),
+                Some(1) if output.stdout.is_empty() => false,
+                _ => panic!("unexpected lsof result: {output:?}"),
+            }
         }
     }
 
@@ -789,6 +805,12 @@ mod tests {
     fn in_place_save_closes_the_destination_before_replacing_it() {
         let mut f = Fixture::new("closed_before_replace");
         let (out, first) = saved(&mut f);
+        #[cfg(target_os = "macos")]
+        {
+            let held_open = File::open(&out).unwrap();
+            assert!(open_in_this_process(&out), "the probe must find a known open handle");
+            drop(held_open);
+        }
         f.edit(2.0);
         let req = SaveRequest { snapshot: f.doc.snapshot(), source: out.clone(), destination: out.clone(),
             expected_source: first.version.clone(), expected_destination: first.version };

@@ -14,6 +14,7 @@ pub(crate) const MENU_ITEM: &str = "Check for Updates…";
 
 const SOURCE_MISSING: &str = "뷰어를 빌드한 소스 폴더를 찾을 수 없어요.";
 const NOT_A_CHECKOUT: &str = "소스 폴더에 Git 작업 기록이 없어요.";
+const MAC_RELEASE_INSTALL: &str = "이 앱은 설치 스크립트로 업데이트해요. 새 버전으로 다시 설치해 주세요.";
 const GIT_MISSING: &str = "Git을 찾을 수 없어요. Git을 설치한 뒤 다시 확인해 주세요.";
 const NO_UPSTREAM: &str = "현재 작업에서 업데이트를 받을 곳이 설정되어 있지 않아요.";
 const DIRTY: &str =
@@ -315,10 +316,10 @@ fn check() -> Result<Option<Plan>, &'static str> {
         .parent()
         .ok_or(SOURCE_MISSING)?;
     if !source.is_dir() || !source.join("Cargo.toml").is_file() {
-        return Err(SOURCE_MISSING);
+        return Err(if cfg!(target_os = "macos") { MAC_RELEASE_INSTALL } else { SOURCE_MISSING });
     }
     if !source.join(".git").exists() {
-        return Err(NOT_A_CHECKOUT);
+        return Err(if cfg!(target_os = "macos") { MAC_RELEASE_INSTALL } else { NOT_A_CHECKOUT });
     }
     let target = RestartTarget::current()?;
     let Some(available) = check_git(|args| run_git(source, args))? else {

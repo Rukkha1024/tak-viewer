@@ -313,7 +313,10 @@ pub fn show(
                                     }
                                 }
                                 if response.clicked() {
-                                    if connected { actions.push(SshAction::Open { location: location.clone(), side: ui.input(|i| i.modifiers.ctrl) }); }
+                                    if connected {
+                                        let side = ui.input(|i| if cfg!(target_os = "macos") { i.modifiers.mac_cmd } else { i.modifiers.ctrl });
+                                        actions.push(SshAction::Open { location: location.clone(), side });
+                                    }
                                     else { actions.push(SshAction::Notice("연결 버튼을 눌러 다시 연결한 뒤 열어 주세요.".into())); }
                                 }
                                 if response.drag_started() { actions.push(SshAction::Notice(REMOTE_DRAG_NOTE.into())); }

@@ -426,7 +426,15 @@ fn run_window(
             .with_inner_size(size)
             .with_min_inner_size(min_size)
             .with_drag_and_drop(true),
-        persistence_path: if command_run { None } else { data.map(|dir| dir.join("app.ron")) },
+        persistence_path: if command_run && cfg!(target_os = "macos") {
+            // None makes eframe load the normal app storage, including its saved window size.
+            // Command windows already disable writes. Read an empty source for their geometry.
+            Some(PathBuf::from("/dev/null"))
+        } else if command_run {
+            None
+        } else {
+            data.map(|dir| dir.join("app.ron"))
+        },
         persist_window: !command_run && !only,
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(app::install_keypad_message_hook)),
