@@ -16,6 +16,42 @@ impl PreparedInput {
     /// by placeholders. Save must copy those ranges from the source, never serialize zeros.
     pub fn read_from_path(path: &Path) -> Result<(PreparedInput, Take), EditError> {
         let source = super::source::Source::read(path)?;
+        Self::from_source(path, &source)
+    }
+
+    /// Read the raw edit records and creation streams from the same source.
+    /// The caller checks the source stamp and captures a second version before install.
+    pub fn read_local_edit(
+        path: &Path,
+        canonical: std::path::PathBuf,
+    ) -> Result<(PreparedInput, super::save::FileVersion, super::label::CreationStreams), EditError> {
+        let (input, version, creation, _) = Self::read_local_edit_with_check(path, canonical, false)?;
+        Ok((input, version, creation))
+    }
+
+    /// Keep a native read plan only for a prepared press. Save still uses the ordinary version.
+    pub fn read_local_edit_with_check(
+        path: &Path,
+        canonical: std::path::PathBuf,
+        check: bool,
+    ) -> Result<(Self, super::save::FileVersion, super::label::CreationStreams, Option<super::NativeContentCheck>), EditError> {
+        let mut layout = None;
+        let mut source = super::source::Source::read_with_layout(path, check.then_some(&mut layout))?;
+        let version = super::save::FileVersion::from_edit_source(canonical, &source)?;
+        let (input, _) = Self::from_source(path, &source)?;
+        let content = layout.and_then(|layout| super::NativeContentCheck::new(&source, layout));
+        let mut take_bytes = |name| {
+            let stream = source.streams.iter_mut().find(|s| s.name == name)
+                .ok_or(EditError::UnsupportedLayout)?;
+            Ok(std::mem::take(&mut stream.bytes))
+        };
+        let creation = super::label::CreationStreams::from_streams(
+            take_bytes("Nodes.dat")?, take_bytes("Channels.dat")?,
+        );
+        Ok((input, version, creation, content))
+    }
+
+    fn from_source(path: &Path, source: &super::source::Source) -> Result<(PreparedInput, Take), EditError> {
         let nodes_bytes = &source.unique("Nodes.dat")?.bytes;
         let channel_bytes = &source.unique("Channels.dat")?.bytes;
         let meta_bytes = &source.unique("MetaData.dat")?.bytes;
@@ -81,7 +117,10 @@ impl PreparedInput {
         let last_frame = u32::try_from(take.end_frame).map_err(|_| EditError::InvalidRange)?;
         let first_node = properties.first().map_or(nodes_bytes.len(), |r| r.start);
         let input = DocumentInput { streams: streams.into(), nodes_prefix: Arc::from(&nodes_bytes[..first_node]), channels_prefix: Arc::from(&channel_bytes[..first_channel]), tracks, labels, first_frame, last_frame };
-        Ok((PreparedInput::new(input)?.for_source(path.to_path_buf()), take))
+        let pattern = super::document::PatternSource::from_take(&take);
+        let mut prepared = PreparedInput::new(input)?.for_source(path.to_path_buf());
+        prepared.bind_pattern_source(pattern);
+        Ok((prepared, take))
     }
 }
 
@@ -103,6 +142,10 @@ mod tests {
         let takm_path = crate::takm::convert(&tak_path, None).unwrap().out;
         for path in [&tak_path, &takm_path] {
             let (input, take) = PreparedInput::read_from_path(path).unwrap();
+            let canonical = crate::takm::canonical_target(path).unwrap();
+            let (shared, version, _) = PreparedInput::read_local_edit(path, canonical).unwrap();
+            assert_eq!(version, super::super::save::FileVersion::capture(path).unwrap());
+            assert!(shared.matches_shown_take(&take));
             assert!(take.analog.is_empty(), "edit preparation decoded analog samples: {}", path.display());
             assert_eq!(take.plates.len(), full.plates.len());
             assert_eq!(take.assets.len(), full.assets.len());
@@ -112,6 +155,26 @@ mod tests {
             assert_eq!(take.warnings, full.warnings);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_match_requires_the_displayed_pattern_clock_and_skeleton_declaration() {
+        let dir = crate::test_support::TempDir::new("pattern_displayed_inputs");
+        let path = dir.join("take.tak");
+        std::fs::write(&path, crate::sample_tak::sample_tak_with_devices()).unwrap();
+        let (input, shown) = PreparedInput::read_from_path(&path).unwrap();
+        assert!(input.matches_shown_take(&shown));
+        let mut other = shown.clone();
+        other.frame_rate *= 2.;
+        assert!(!input.matches_shown_take(&other));
+        let mut other = shown.clone();
+        other.assets[0].uid[0] ^= 1;
+        assert!(!input.matches_shown_take(&other));
+        let mut other = shown;
+        let set = &mut other.assets[0].markerset_name;
+        *set = if set.as_deref() == Some(super::super::pattern::long::DECLARATION) { None }
+            else { Some(super::super::pattern::long::DECLARATION.into()) };
+        assert!(!input.matches_shown_take(&other));
     }
 
     #[test]

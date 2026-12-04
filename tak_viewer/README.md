@@ -115,7 +115,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 
 Follow and projection per view. Right drag leaves orthographic mode. `View` trail switch draws up to eight selected markers. 3D behavior.
 
-Pattern Based: select references first, target last; check Fill Target then Fill Selected/All or Shift+C. Two-reference failure cases → editing contract. Undo coverage/merge/exclusions → undo table.
+Select one or more tracks for Pattern Based. Fill Target lists the selected tracks. Drag a frame range and use Fill Selected or Shift+C. Fill All uses the full take for the selected tracks. Max. Gap Size limits the full gap length in frames and defaults to 75. Longer gaps count among the remaining gaps. Edit rules · Undo table
 
 Labeling honors saved 3D-selection link and increment settings. A/S steps through visible labels. Right-click a named row → `Label Marker` to assign its label to the single selected 3D point. `%` shows the take share with a point.
 
@@ -339,12 +339,14 @@ Directory lists sort by path. `--recursive` descends without following directory
 tak_viewer.exe --bench [frames] file.takm [more files …] [--overlay file …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR]
 tak_viewer.exe --bench-load file1.tak file2.takm …
 tak_viewer.exe --bench-progress file.tak file.takm …
+tak_viewer.exe --bench-edit pattern|cubic FILE (--most-gaps N | --markers NAME,uid:HEX,… | --set-markers N|all) [--range A-B] [--max-gap FRAMES] [--repeat N] [--inject FRAMES] [--inject-at FRAME] [--successive] [--support-reference] [--prepared]
 tak_viewer.exe --bench-value-zoom FRAMES file.tak [--graph-layout channels|combined] [--bench-select N] [--bench-detached] [--bench-trace] [--bench-screenshot out.png]
 ~~~
 
 - `--bench` runs up to four views without a window. Default 300 playing frames. Add one overlay per view in view order. `--bench-select N` selects the first N markers. `--bench-hover` alternates curves and outside every two frames. `--bench-emg` includes demand loading and device graphs. `--bench-trace` records per-frame wall and main-thread CPU time. `--bench-workspace DIR` lists one local folder before timing normal file open. Combine graph layout and device hooks when measuring those panels.
 - `--bench-load` retains 1–30 file models concurrently without views. Memory samples overlap across the whole process.
 - `--bench-progress` reads only saved Progress. All benchmark commands leave settings untouched. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
+- `--bench-edit` runs Fill All, or Fill Selected with an inclusive `--range`, on a private local document. For Pattern Based, `--set-markers N|all` selects structural set tracks. `--inject FRAMES` hides recorded interior runs in memory. With `--markers`, `--inject-at FRAME` starts every injected gap at the same frame and requires both recorded anchors on each track. Set `--max-gap FRAMES` explicitly for timing comparisons with longer gaps. `--prepared` waits for preparation before timing the first press. `--repeat N` counts the first run and defaults to 6. The viewer undoes each round. Pattern Based fills the selected tracks in one action. `--successive` dispatches one target per action. `--support-reference` records a suitable reference for a legacy one-target probe. The receipt reports publication and first CPU paint separately. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
 - `--bench-value-zoom`, `--bench-time-zoom` and `--bench-pan` send right-drag, wheel or middle-drag at 60 Hz to a paused GRAPH. Use 4–10,000 frames and a local TAK. Choose Channels (default) or Combined, and 1–8 markers. Use `--bench-detached` for the detached graph. `--bench-screenshot` saves the settled graph after release. Compare UI and tessellation time and check the trace for curve builds and stale extents. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
 
 ### Device filter and grid hooks

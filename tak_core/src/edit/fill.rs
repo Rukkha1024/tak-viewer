@@ -7,6 +7,12 @@ use crate::tak::Uid;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+#[doc(hidden)]
+pub use super::pattern;
+#[path = "pattern/document_fill.rs"]
+mod document_fill;
+pub use document_fill::PreparedPattern;
+
 pub const DEFAULT_MAX_GAP_FRAMES: u32 = 75;
 const CUBIC_HARD_LIMIT: u32 = 75;
 
@@ -25,7 +31,6 @@ pub enum FillScope {
 pub struct FillRequest {
     pub method: FillMethod,
     pub targets: Vec<Uid>,
-    pub references: Vec<Uid>,
     pub range: (u32, u32),
     pub max_gap: u32,
     pub selection: EditSelection,
@@ -43,7 +48,7 @@ impl FillRequest {
         let doc = input.input().ok_or(EditError::NotLoaded)?;
         if method == FillMethod::PatternBased && scope == FillScope::Everything {
             return Err(EditError::Other(
-                "Pattern Fill Everything is disabled: choose a target and references".into(),
+                "Pattern Fill Everything is disabled".into(),
             ));
         }
         let actual_range = if scope == FillScope::Selected {
@@ -70,29 +75,9 @@ impl FillRequest {
         if chosen.is_empty() {
             return Err(EditError::Other("Select at least one marker".into()));
         }
-        let (targets, references) = if method == FillMethod::PatternBased {
-            if chosen.len() < 2 {
-                return Err(EditError::Other(
-                    "Pattern Based: select reference markers, then the target last".into(),
-                ));
-            }
-            let target = selection
-                .primary
-                .filter(|id| chosen.contains(id))
-                .ok_or_else(|| {
-                    EditError::Other("Pattern fill requires a last-selected marker".into())
-                })?;
-            (
-                vec![target],
-                chosen.into_iter().filter(|id| *id != target).collect(),
-            )
-        } else {
-            (chosen, Vec::new())
-        };
         Ok(Self {
             method,
-            targets,
-            references,
+            targets: chosen,
             range: actual_range,
             max_gap,
             selection,
@@ -158,10 +143,10 @@ fn packed(frame: u32, p: [f64; 3]) -> Result<RawSample, &'static str> {
     }
     Ok(RawSample::new(frame, out))
 }
-fn validate_request<'a>(
-    input: &'a DocumentSnapshot,
+fn validate_request(
+    input: &DocumentSnapshot,
     request: &FillRequest,
-) -> Result<Vec<&'a Arc<RawTrack>>, EditError> {
+) -> Result<(), EditError> {
     let doc = input.input().ok_or(EditError::NotLoaded)?;
     if request.range.0 > request.range.1
         || request.range.0 < doc.first_frame
@@ -186,32 +171,7 @@ fn validate_request<'a>(
             ));
         }
     }
-    if request.method == FillMethod::PatternBased {
-        if request.targets.len() != 1 {
-            return Err(EditError::Other("Pattern fill requires one target".into()));
-        }
-        if request.references.is_empty() {
-            return Err(EditError::Other(
-                "Pattern Based: select reference markers, then the target last".into(),
-            ));
-        }
-        for uid in &request.references {
-            if !seen.insert(*uid) {
-                return Err(EditError::DuplicateUid);
-            }
-        }
-        request
-            .references
-            .iter()
-            .map(|id| {
-                input.track(id).ok_or_else(|| {
-                    EditError::Other("Reference is not in the active document".into())
-                })
-            })
-            .collect()
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(())
 }
 
 impl NumericalFill {
@@ -221,7 +181,33 @@ impl NumericalFill {
         input: &DocumentSnapshot,
         request: &FillRequest,
     ) -> Result<FillOutcome, EditError> {
-        let refs = validate_request(input, request)?;
+        self.fill_detailed_with_patch_events(input, request, |_| {})
+    }
+
+    /// Same fill path with phase boundaries for the viewer action benchmark.
+    #[doc(hidden)]
+    pub fn fill_detailed_with_patch_events(
+        &self,
+        input: &DocumentSnapshot,
+        request: &FillRequest,
+        patch_event: impl FnMut(bool),
+    ) -> Result<FillOutcome, EditError> {
+        self.fill_with_preparation(input, request, None, None, patch_event)
+    }
+
+    /// Reuse worker-prepared observations if they match the current document exactly.
+    pub fn fill_with_preparation(
+        &self,
+        input: &DocumentSnapshot,
+        request: &FillRequest,
+        prepared: Option<&PreparedPattern>,
+        profile: Option<&mut pattern::Profile>,
+        mut patch_event: impl FnMut(bool),
+    ) -> Result<FillOutcome, EditError> {
+        validate_request(input, request)?;
+        if request.method == FillMethod::PatternBased {
+            return document_fill::fill(input, request, prepared, profile, patch_event);
+        }
         let doc = input.input().ok_or(EditError::NotLoaded)?;
         let (lo, hi) = request.range;
         let mut skipped = Vec::new();
@@ -248,9 +234,7 @@ impl NumericalFill {
                             Some("gap not wholly inside selection")
                         } else if size > u64::from(request.max_gap) {
                             Some("gap exceeds Max. Gap Size")
-                        } else if request.method == FillMethod::Cubic
-                            && size > u64::from(CUBIC_HARD_LIMIT)
-                        {
+                        } else if size > u64::from(CUBIC_HARD_LIMIT) {
                             Some("cubic gap exceeds 75 frames")
                         } else if a == doc.first_frame || b == doc.last_frame {
                             Some("boundary gap has no two-sided anchors")
@@ -261,10 +245,7 @@ impl NumericalFill {
                         };
                         let pending = match rejected {
                             Some(reason) => Err(reason),
-                            None => match request.method {
-                                FillMethod::Cubic => cubic_gap(track, a, b),
-                                FillMethod::PatternBased => pattern_gap(track, &refs, a, b),
-                            },
+                            None => cubic_gap(track, a, b),
                         };
                         match pending {
                             Ok(samples) => {
@@ -302,23 +283,24 @@ impl NumericalFill {
             }
         }
         result.skipped = skipped.len();
-        let method_name = match request.method {
-            FillMethod::Cubic => "Cubic",
-            FillMethod::PatternBased => "Pattern Based",
-        };
         result.message = format!(
-            "Fill · {} · {} gaps · {} frames · {} skipped",
-            method_name, result.gaps, result.samples, result.skipped
+            "Fill · Cubic · {} gaps · {} frames · {} skipped",
+            result.gaps, result.samples, result.skipped
         );
         let patch = match affected {
-            Some((first, last)) => Some(EditPatch::prepare(
-                input,
-                changes,
-                request.selection.clone(),
-                request.selection.clone(),
-                AffectedFrames { first, last },
-                result.clone(),
-            )?),
+            Some((first, last)) => {
+                patch_event(true);
+                let patch = EditPatch::prepare(
+                    input,
+                    changes,
+                    request.selection.clone(),
+                    request.selection.clone(),
+                    AffectedFrames { first, last },
+                    result.clone(),
+                )?;
+                patch_event(false);
+                Some(patch)
+            }
             None => None,
         };
         Ok(FillOutcome {
@@ -393,292 +375,6 @@ fn cubic_gap(track: &RawTrack, a: u32, b: u32) -> Result<Vec<RawSample>, &'stati
         .collect()
 }
 
-fn pattern_point(
-    track: &RawTrack,
-    refs: &[&Arc<RawTrack>],
-    a: u32,
-    b: u32,
-    frame: u32,
-) -> Result<[f64; 3], &'static str> {
-    let left = a - 1;
-    let right = b + 1;
-    let visible: Vec<_> = refs
-        .iter()
-        .filter_map(|r| {
-            Some((
-                sample_at(r, left)?,
-                sample_at(r, frame)?,
-                sample_at(r, right)?,
-            ))
-        })
-        .collect();
-    let need = refs.len().min(3);
-    if visible.len() < need {
-        return Err("reference gap: insufficient common references");
-    }
-    let ltarget = point(sample_at(track, left).ok_or("missing left target anchor")?)?;
-    let rtarget = point(sample_at(track, right).ok_or("missing right target anchor")?)?;
-    let lpoints: Vec<_> = visible
-        .iter()
-        .map(|v| point(v.0))
-        .collect::<Result<_, _>>()?;
-    let cpoints: Vec<_> = visible
-        .iter()
-        .map(|v| point(v.1))
-        .collect::<Result<_, _>>()?;
-    let rpoints: Vec<_> = visible
-        .iter()
-        .map(|v| point(v.2))
-        .collect::<Result<_, _>>()?;
-    let weight = f64::from(frame - left) / f64::from(right - left);
-    if refs.len() == 2 {
-        return twist_predict(&lpoints, &cpoints, &rpoints, ltarget, rtarget, weight);
-    }
-    let (l, r) = if refs.len() == 1 {
-        (
-            std::array::from_fn(|i| ltarget[i] + cpoints[0][i] - lpoints[0][i]),
-            std::array::from_fn(|i| rtarget[i] + cpoints[0][i] - rpoints[0][i]),
-        )
-    } else {
-        (
-            rigid_predict(&lpoints, &cpoints, ltarget)?,
-            rigid_predict(&rpoints, &cpoints, rtarget)?,
-        )
-    };
-    Ok(std::array::from_fn(|i| l[i] + weight * (r[i] - l[i])))
-}
-fn pattern_gap(
-    track: &RawTrack,
-    refs: &[&Arc<RawTrack>],
-    a: u32,
-    b: u32,
-) -> Result<Vec<RawSample>, &'static str> {
-    (a..=b)
-        .map(|f| packed(f, pattern_point(track, refs, a, b, f)?))
-        .collect()
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
-}
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-fn unit(v: [f64; 3], reason: &'static str) -> Result<[f64; 3], &'static str> {
-    let size = dot(v, v).sqrt();
-    if !size.is_finite() || size <= 1e-12 {
-        return Err(reason);
-    }
-    Ok(v.map(|x| x / size))
-}
-fn pair_center(pair: &[[f64; 3]]) -> [f64; 3] {
-    std::array::from_fn(|i| (pair[0][i] + pair[1][i]) / 2.0)
-}
-fn pair_axis(pair: &[[f64; 3]]) -> Result<[f64; 3], &'static str> {
-    unit(
-        std::array::from_fn(|i| pair[1][i] - pair[0][i]),
-        "coincident references: two-reference line has no direction",
-    )
-}
-/// Column-vector, right-hand axis-angle rotation; matches candidates.py::axis_rotation.
-fn axis_rotated(axis: [f64; 3], angle: f64, p: [f64; 3]) -> Result<[f64; 3], &'static str> {
-    let [x, y, z] = unit(axis, "zero or nonfinite direction")?;
-    let skew = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
-    let (sin, cos) = angle.sin_cos();
-    let rotation: [[f64; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            let square: f64 = (0..3).map(|k| skew[i][k] * skew[k][j]).sum();
-            let identity = if i == j { 1.0 } else { 0.0 };
-            identity + sin * skew[i][j] + (1.0 - cos) * square
-        })
-    });
-    Ok(rotation.map(|row| dot(row, p)))
-}
-fn minimal_pair_predict(
-    reference: &[[f64; 3]],
-    observed: &[[f64; 3]],
-    target: [f64; 3],
-) -> Result<[f64; 3], &'static str> {
-    let (a, b) = (pair_axis(reference)?, pair_axis(observed)?);
-    let normal = cross(a, b);
-    let sin_angle = dot(normal, normal).sqrt();
-    let cos_angle = dot(a, b).clamp(-1.0, 1.0);
-    let ca = pair_center(reference);
-    let offset = std::array::from_fn(|i| target[i] - ca[i]);
-    let rotated = if sin_angle <= 1e-12 {
-        if cos_angle < 0.0 {
-            return Err("antiparallel references: shortest arc has no unique axis");
-        }
-        offset
-    } else {
-        axis_rotated(
-            normal.map(|x| x / sin_angle),
-            sin_angle.atan2(cos_angle),
-            offset,
-        )?
-    };
-    let cb = pair_center(observed);
-    Ok(std::array::from_fn(|i| cb[i] + rotated[i]))
-}
-/// Exact two-reference policy from methods/candidates.py::predict_gap(twist_blend).
-/// Both endpoint offsets use direct shortest arcs, then axial position, radius and
-/// the shortest signed radial angle are blended. Ambiguous geometry skips the gap.
-fn twist_predict(
-    left: &[[f64; 3]],
-    current: &[[f64; 3]],
-    right: &[[f64; 3]],
-    ltarget: [f64; 3],
-    rtarget: [f64; 3],
-    weight: f64,
-) -> Result<[f64; 3], &'static str> {
-    let lpred = minimal_pair_predict(left, current, ltarget)?;
-    let rpred = minimal_pair_predict(right, current, rtarget)?;
-    let center = pair_center(current);
-    let axis = pair_axis(current)?;
-    let loff = std::array::from_fn(|i| lpred[i] - center[i]);
-    let roff = std::array::from_fn(|i| rpred[i] - center[i]);
-    let (lz, rz) = (dot(loff, axis), dot(roff, axis));
-    let lr = std::array::from_fn(|i| loff[i] - lz * axis[i]);
-    let rr = std::array::from_fn(|i| roff[i] - rz * axis[i]);
-    let (lsize, rsize) = (dot(lr, lr).sqrt(), dot(rr, rr).sqrt());
-    if lsize.min(rsize) <= 1e-12 {
-        return Err("twist angle undefined for on-axis target");
-    }
-    let theta = dot(axis, cross(lr, rr)).atan2(dot(lr, rr));
-    if (theta.abs() - std::f64::consts::PI).abs() <= 1e-12 {
-        return Err("180 degree endpoint twist has ambiguous branch");
-    }
-    let radial = axis_rotated(axis, weight * theta, lr.map(|x| x / lsize))?;
-    let axial = (1.0 - weight) * lz + weight * rz;
-    let radius = (1.0 - weight) * lsize + weight * rsize;
-    Ok(std::array::from_fn(|i| {
-        center[i] + axial * axis[i] + radius * radial[i]
-    }))
-}
-
-/// Horn proper rigid transform; same degeneracy rule and Jacobi sweep as `trajectory.py`.
-fn rigid_predict(
-    reference: &[[f64; 3]],
-    observed: &[[f64; 3]],
-    target: [f64; 3],
-) -> Result<[f64; 3], &'static str> {
-    if reference.len() != observed.len() || reference.len() < 3 {
-        return Err("rigid fit needs at least three references");
-    }
-    let center = |p: &[[f64; 3]]| -> ([f64; 3], Vec<[f64; 3]>) {
-        let mean = std::array::from_fn(|i| p.iter().map(|v| v[i]).sum::<f64>() / p.len() as f64);
-        (
-            mean,
-            p.iter()
-                .map(|v| std::array::from_fn(|i| v[i] - mean[i]))
-                .collect(),
-        )
-    };
-    let (ca, a) = center(reference);
-    let (cb, b) = center(observed);
-    for cloud in [&a, &b] {
-        let scale = cloud
-            .iter()
-            .map(|p| p.iter().map(|v| v * v).sum::<f64>())
-            .fold(0.0_f64, f64::max);
-        let mut best = 0.0_f64;
-        for p in cloud.iter() {
-            for q in cloud.iter() {
-                let cross = [
-                    p[1] * q[2] - p[2] * q[1],
-                    p[2] * q[0] - p[0] * q[2],
-                    p[0] * q[1] - p[1] * q[0],
-                ];
-                best = best.max(cross.iter().map(|v| v * v).sum());
-            }
-        }
-        if scale == 0.0 || best <= scale * scale * 1e-12 || !scale.is_finite() || !best.is_finite()
-        {
-            return Err("rigid reference geometry is collinear or degenerate");
-        }
-    }
-    let s: [[f64; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| a.iter().zip(&b).map(|(p, q)| p[i] * q[j]).sum())
-    });
-    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = s;
-    let mut m = [
-        [xx + yy + zz, yz - zy, zx - xz, xy - yx],
-        [yz - zy, xx - yy - zz, xy + yx, zx + xz],
-        [zx - xz, xy + yx, -xx + yy - zz, yz + zy],
-        [xy - yx, zx + xz, yz + zy, -xx - yy + zz],
-    ];
-    let mut eig: [[f64; 4]; 4] =
-        std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
-    for _ in 0..80 {
-        let (mut p, mut q) = (0, 1);
-        for i in 0..4 {
-            for j in i + 1..4 {
-                if m[i][j].abs() > m[p][q].abs() {
-                    (p, q) = (i, j);
-                }
-            }
-        }
-        let scale = (0..4).map(|i| m[i][i].abs()).fold(1e-300_f64, f64::max);
-        if m[p][q].abs() <= 1e-14 * scale {
-            break;
-        }
-        let angle = 0.5 * (2.0 * m[p][q]).atan2(m[q][q] - m[p][p]);
-        let (si, co) = angle.sin_cos();
-        let (pp, qq, pq) = (m[p][p], m[q][q], m[p][q]);
-        for i in 0..4 {
-            if i != p && i != q {
-                let (ip, iq) = (m[i][p], m[i][q]);
-                m[i][p] = co * ip - si * iq;
-                m[p][i] = m[i][p];
-                m[i][q] = si * ip + co * iq;
-                m[q][i] = m[i][q];
-            }
-            let (vp, vq) = (eig[i][p], eig[i][q]);
-            eig[i][p] = co * vp - si * vq;
-            eig[i][q] = si * vp + co * vq;
-        }
-        m[p][p] = co * co * pp - 2.0 * co * si * pq + si * si * qq;
-        m[q][q] = si * si * pp + 2.0 * co * si * pq + co * co * qq;
-        m[p][q] = 0.0;
-        m[q][p] = 0.0;
-    }
-    let mut index = 0;
-    for i in 1..4 {
-        if m[i][i] > m[index][index] {
-            index = i;
-        }
-    }
-    let [w, x, y, z] = std::array::from_fn(|i| eig[i][index]);
-    let rot = [
-        [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y - z * w),
-            2.0 * (x * z + y * w),
-        ],
-        [
-            2.0 * (x * y + z * w),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - x * w),
-        ],
-        [
-            2.0 * (x * z - y * w),
-            2.0 * (y * z + x * w),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
-    ];
-    let out = std::array::from_fn(|i| {
-        cb[i] + (0..3).map(|j| rot[i][j] * (target[j] - ca[j])).sum::<f64>()
-    });
-    if out.iter().all(|v| v.is_finite()) {
-        Ok(out)
-    } else {
-        Err("non-finite rigid result")
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -720,20 +416,21 @@ mod tests {
             last_frame: last,
         };
         let mut doc = EditDocument::unloaded(PathBuf::from("fixture.tak"));
-        doc.install_input(doc.revision(), input).unwrap();
+        let prepared = super::super::PreparedInput::new(input)
+            .unwrap()
+            .with_pattern_source(100.0, vec![uid(7)]);
+        doc.install_prepared(doc.revision(), prepared).unwrap();
         doc
     }
     fn request(
         method: FillMethod,
         targets: Vec<Uid>,
-        refs: Vec<Uid>,
         range: (u32, u32),
         max_gap: u32,
     ) -> FillRequest {
         FillRequest {
             method,
             targets,
-            references: refs,
             range,
             max_gap,
             selection: EditSelection::default(),
@@ -753,7 +450,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &before,
-                &request(FillMethod::Cubic, vec![uid(1), uid(2)], vec![], (2, 5), 3),
+                &request(FillMethod::Cubic, vec![uid(1), uid(2)], (2, 5), 3),
             )
             .unwrap();
         assert_eq!(
@@ -795,7 +492,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &snap,
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (0, 155), 100),
+                &request(FillMethod::Cubic, vec![uid(1)], (0, 155), 100),
             )
             .unwrap();
         assert_eq!(
@@ -813,7 +510,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &snap,
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (3, 20), 75),
+                &request(FillMethod::Cubic, vec![uid(1)], (3, 20), 75),
             )
             .unwrap();
         assert!(out.patch.is_none());
@@ -822,7 +519,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &snap,
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (2, 76), 74),
+                &request(FillMethod::Cubic, vec![uid(1)], (2, 76), 74),
             )
             .unwrap();
         assert!(out.patch.is_none());
@@ -835,7 +532,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &doc.snapshot(),
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (0, 4), 3),
+                &request(FillMethod::Cubic, vec![uid(1)], (0, 4), 3),
             )
             .unwrap();
         let after = out.patch.unwrap().after_snapshot();
@@ -852,413 +549,13 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &doc.snapshot(),
-                &request(FillMethod::Cubic, vec![uid(2), uid(3)], vec![], (0, 4), 3),
+                &request(FillMethod::Cubic, vec![uid(2), uid(3)], (0, 4), 3),
             )
             .unwrap();
         assert!(out.patch.is_none());
         assert_eq!(out.result.skipped, 2);
     }
-    #[test]
-    fn pattern_translation_fills_long_gap_when_limit_raised() {
-        let target = track(1, [0, 78], |f| [10.0 + f as f32, 2.0, 3.0]);
-        let reference = track(2, 0..=78, |f| [f as f32, 0.0, 0.0]);
-        let doc = document(vec![target, reference], 0, 78);
-        let snap = doc.snapshot();
-        let out = NumericalFill
-            .fill_detailed(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2)],
-                    (0, 78),
-                    77,
-                ),
-            )
-            .unwrap();
-        assert_eq!((out.result.gaps, out.result.samples), (1, 77));
-        let after = out.patch.unwrap().after_snapshot();
-        assert_eq!(
-            sample_at(after.track(&uid(1)).unwrap(), 40).unwrap().xyz(),
-            [50.0, 2.0, 3.0]
-        );
-        let out = NumericalFill
-            .fill_detailed(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2)],
-                    (0, 78),
-                    75,
-                ),
-            )
-            .unwrap();
-        assert!(out.patch.is_none());
-        assert_eq!(out.result.skipped, 1);
-    }
-    #[test]
-    fn pattern_rigid_rotation_and_reference_dropout_are_per_gap() {
-        let target = track(1, [0, 4, 5, 9], |f| [10.0 + f as f32, 10.0, 0.0]);
-        let ref2 = track(2, 0..=9, |f| [f as f32, 0.0, 0.0]);
-        let ref3 = track(3, 0..=9, |f| [f as f32, 1.0, 0.0]);
-        let ref4 = track(4, (0..=9).filter(|f| *f != 2), |f| [f as f32, 0.0, 1.0]);
-        let doc = document(vec![target, ref2, ref3, ref4], 0, 9);
-        let snap = doc.snapshot();
-        let out = NumericalFill
-            .fill_detailed(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3), uid(4)],
-                    (0, 9),
-                    5,
-                ),
-            )
-            .unwrap();
-        assert_eq!(
-            (out.result.gaps, out.result.samples, out.result.skipped),
-            (1, 3, 1)
-        );
-        let after = out.patch.unwrap().after_snapshot();
-        assert!(sample_at(after.track(&uid(1)).unwrap(), 1).is_none());
-        assert_eq!(
-            sample_at(after.track(&uid(1)).unwrap(), 7).unwrap().xyz(),
-            [17.0, 10.0, 0.0]
-        );
-        let reference = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let observed = [[1.0, 2.0, 0.0], [1.0, 3.0, 0.0], [0.0, 2.0, 0.0]];
-        let p = rigid_predict(&reference, &observed, [2.0, 3.0, 4.0]).unwrap();
-        assert!(
-            (p[0] + 2.0).abs() < 1e-12 && (p[1] - 4.0).abs() < 1e-12 && (p[2] - 4.0).abs() < 1e-12
-        );
-    }
-    #[test]
-    fn pattern_two_reference_twist_blends_radius_axial_position_and_is_reversible() {
-        // The reference line translates, while the target's radius changes 1 -> 3
-        // and its unobserved twist changes from +Y to +Z around the +X axis.
-        let target = track(1, [0, 4], |f| {
-            if f == 0 {
-                [2.0, 1.0, 0.0]
-            } else {
-                [10.0, 8.0, -1.0]
-            }
-        });
-        let r2 = track(2, 0..=4, |f| [f as f32 - 1.0, 2.0 * f as f32, -(f as f32)]);
-        let r3 = track(3, 0..=4, |f| [f as f32 + 1.0, 2.0 * f as f32, -(f as f32)]);
-        let mut doc = document(vec![target, r2, r3], 0, 4);
-        let before = doc.snapshot();
-        let out = NumericalFill
-            .fill_detailed(
-                &before,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3)],
-                    (0, 4),
-                    3,
-                ),
-            )
-            .unwrap();
-        assert_eq!(
-            (out.result.gaps, out.result.samples, out.result.skipped),
-            (1, 3, 0)
-        );
-        let patch = out.patch.unwrap();
-        doc.apply(&patch, true).unwrap();
-        let after = doc.snapshot();
-        for frame in 1..4 {
-            let w = f64::from(frame) / 4.0;
-            let angle = w * std::f64::consts::FRAC_PI_2;
-            let radius = 1.0 + 2.0 * w;
-            let expected = [
-                f64::from(frame) + 2.0 + 4.0 * w,
-                2.0 * f64::from(frame) + radius * angle.cos(),
-                -f64::from(frame) + radius * angle.sin(),
-            ];
-            let actual = point(sample_at(after.track(&uid(1)).unwrap(), frame).unwrap()).unwrap();
-            for axis in 0..3 {
-                assert!((actual[axis] - expected[axis]).abs() < 5e-7);
-            }
-        }
-        // At the midpoint a Cartesian blend would shrink the radius to sqrt(2.5).
-        let mid = point(sample_at(after.track(&uid(1)).unwrap(), 2).unwrap()).unwrap();
-        assert!(((mid[1] - 4.0).hypot(mid[2] + 2.0) - 2.0).abs() < 5e-7);
-        for original in pts(&before, uid(1)) {
-            assert_eq!(
-                sample_at(after.track(&uid(1)).unwrap(), original.frame()),
-                Some(original)
-            );
-        }
-        for id in [uid(2), uid(3)] {
-            assert_eq!(pts(&before, id), pts(&after, id));
-        }
-        doc.apply(&patch, false).unwrap();
-        assert_eq!(pts(&doc.snapshot(), uid(1)), pts(&before, uid(1)));
-        doc.apply(&patch, true).unwrap();
-        assert_eq!(pts(&doc.snapshot(), uid(1)), pts(&after, uid(1)));
-    }
-    #[test]
-    fn pattern_two_reference_shortest_arc_matches_known_rotation_and_translation() {
-        let truth = |f: u32| {
-            let angle = f64::from(f) * 0.8 / 12.0;
-            let (sin, cos) = angle.sin_cos();
-            [
-                angle + 0.2 * cos - 0.7 * sin,
-                angle * angle + 0.2 * sin + 0.7 * cos,
-                -angle + 0.3,
-            ]
-            .map(|x| x as f32)
-        };
-        let target = track(1, [0, 12], truth);
-        let reference = |n, sign| {
-            track(n, 0..=12, |f| {
-                let angle = f64::from(f) * 0.8 / 12.0;
-                [
-                    angle + sign * angle.cos(),
-                    angle * angle + sign * angle.sin(),
-                    -angle,
-                ]
-                .map(|x| x as f32)
-            })
-        };
-        let doc = document(vec![target, reference(2, -1.0), reference(3, 1.0)], 0, 12);
-        let out = NumericalFill
-            .fill_detailed(
-                &doc.snapshot(),
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3)],
-                    (0, 12),
-                    11,
-                ),
-            )
-            .unwrap();
-        assert_eq!((out.result.gaps, out.result.skipped), (1, 0));
-        let after = out.patch.unwrap().after_snapshot();
-        for frame in 1..12 {
-            let actual = sample_at(after.track(&uid(1)).unwrap(), frame)
-                .unwrap()
-                .xyz();
-            for (actual, expected) in actual.into_iter().zip(truth(frame)) {
-                assert!((actual - expected).abs() < 2e-7);
-            }
-        }
-    }
-    #[test]
-    fn pattern_two_reference_dropout_at_either_anchor_or_interior_skips_whole_gap() {
-        for bad_frame in [0, 2, 4] {
-            for nonfinite in [false, true] {
-                let target = track(1, [0, 4, 5, 9], |f| [f as f32, 1.0, 0.0]);
-                let r2 = track(2, 0..=9, |f| [f as f32 - 1.0, 0.0, 0.0]);
-                let r3 = track(3, (0..=9).filter(|f| nonfinite || *f != bad_frame), |f| {
-                    [
-                        if nonfinite && f == bad_frame {
-                            f32::NAN
-                        } else {
-                            f as f32 + 1.0
-                        },
-                        0.0,
-                        0.0,
-                    ]
-                });
-                let doc = document(vec![target, r2, r3], 0, 9);
-                let out = NumericalFill
-                    .fill_detailed(
-                        &doc.snapshot(),
-                        &request(
-                            FillMethod::PatternBased,
-                            vec![uid(1)],
-                            vec![uid(2), uid(3)],
-                            (0, 9),
-                            3,
-                        ),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    (out.result.gaps, out.result.samples, out.result.skipped),
-                    (1, 3, 1)
-                );
-                assert_eq!((out.skipped[0].first, out.skipped[0].last), (1, 3));
-                assert!(out.skipped[0].reason.contains(if nonfinite {
-                    "non-finite"
-                } else {
-                    "reference gap"
-                }));
-                let after = out.patch.unwrap().after_snapshot();
-                for frame in 1..4 {
-                    assert!(sample_at(after.track(&uid(1)).unwrap(), frame).is_none());
-                }
-                assert_eq!(
-                    sample_at(after.track(&uid(1)).unwrap(), 7).unwrap().xyz(),
-                    [7.0, 1.0, 0.0]
-                );
-            }
-        }
-    }
-    #[test]
-    fn pattern_two_reference_ambiguous_geometry_skips_whole_gap_with_reason() {
-        for (case, reason) in [
-            (0, "coincident"),
-            (1, "antiparallel"),
-            (2, "on-axis"),
-            (3, "on-axis"),
-            (4, "180 degree"),
-        ] {
-            let target = track(1, [0, 4], |f| {
-                if (case == 2 && f == 0) || (case == 3 && f == 4) {
-                    [0.0; 3]
-                } else {
-                    [0.0, if case == 4 && f == 4 { -1.0 } else { 1.0 }, 0.0]
-                }
-            });
-            let line = |f| {
-                if f == 2 && case == 0 {
-                    0.0
-                } else if f == 2 && case == 1 {
-                    -1.0
-                } else {
-                    1.0
-                }
-            };
-            let r2 = track(2, 0..=4, |f| [-line(f), 0.0, 0.0]);
-            let r3 = track(3, 0..=4, |f| [line(f), 0.0, 0.0]);
-            let doc = document(vec![target, r2, r3], 0, 4);
-            let out = NumericalFill
-                .fill_detailed(
-                    &doc.snapshot(),
-                    &request(
-                        FillMethod::PatternBased,
-                        vec![uid(1)],
-                        vec![uid(2), uid(3)],
-                        (0, 4),
-                        3,
-                    ),
-                )
-                .unwrap();
-            assert!(out.patch.is_none(), "case {case}");
-            assert_eq!(
-                (out.result.gaps, out.result.samples, out.result.skipped),
-                (0, 0, 1)
-            );
-            assert!(
-                out.skipped[0].reason.contains(reason),
-                "case {case}: {}",
-                out.skipped[0].reason
-            );
-        }
-    }
-    #[test]
-    fn two_reference_thresholds_and_endpoints_match_research_policy() {
-        let pair = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-        let tiny = [[0.0; 3], [1e-12, 0.0, 0.0]];
-        assert!(pair_axis(&tiny).is_err());
-        assert!(pair_axis(&[[0.0; 3], [1.0001e-12, 0.0, 0.0]]).is_ok());
-        let almost_same = [[-1.0, -4e-13, 0.0], [1.0, 4e-13, 0.0]];
-        assert_eq!(
-            minimal_pair_predict(&pair, &almost_same, [0.0, 1.0, 0.0]).unwrap(),
-            [0.0, 1.0, 0.0]
-        );
-        let almost_opposite = [[1.0, -4e-13, 0.0], [-1.0, 4e-13, 0.0]];
-        assert!(
-            minimal_pair_predict(&pair, &almost_opposite, [0.0, 1.0, 0.0])
-                .unwrap_err()
-                .contains("antiparallel")
-        );
-        let ltarget = [2.0, 1.0, 0.0];
-        let rtarget = [6.0, 0.0, 3.0];
-        for (weight, expected) in [(0.0, ltarget), (1.0, rtarget)] {
-            let actual = twist_predict(&pair, &pair, &pair, ltarget, rtarget, weight).unwrap();
-            for axis in 0..3 {
-                assert!((actual[axis] - expected[axis]).abs() < 1e-14);
-            }
-        }
-        assert!(
-            twist_predict(&pair, &pair, &pair, [0.0, 1e-12, 0.0], rtarget, 0.5)
-                .unwrap_err()
-                .contains("on-axis")
-        );
-        for (epsilon, rejected) in [(4e-13_f64, true), (2e-12_f64, false)] {
-            let opposite = [0.0, -epsilon.cos(), epsilon.sin()];
-            let result = twist_predict(&pair, &pair, &pair, [0.0, 1.0, 0.0], opposite, 0.5);
-            assert_eq!(result.is_err(), rejected);
-        }
-    }
-    #[test]
-    fn pattern_allows_two_references_rejects_three_collinear_and_allows_three_of_four() {
-        let target = track(1, [0, 4], |f| [f as f32, 3.0, 0.5]);
-        let r2 = track(2, 0..=4, |f| [f as f32, 0.0, 0.0]);
-        let r3 = track(3, 0..=4, |f| [f as f32, 1.0, 0.0]);
-        let r4 = track(4, 0..=4, |f| [f as f32, 2.0, 0.0]);
-        let r5 = track(5, 0..=4, |f| [f as f32, 0.0, 1.0]);
-        let doc = document(vec![target, r2, r3, r4, r5], 0, 4);
-        let snap = doc.snapshot();
-        assert!(NumericalFill
-            .fill(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3)],
-                    (0, 4),
-                    5
-                )
-            )
-            .unwrap()
-            .is_some());
-        let out = NumericalFill
-            .fill_detailed(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3), uid(4)],
-                    (0, 4),
-                    5,
-                ),
-            )
-            .unwrap();
-        assert!(out.patch.is_none());
-        assert!(out.skipped[0].reason.contains("collinear"));
-        let out = NumericalFill
-            .fill_detailed(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3), uid(5)],
-                    (0, 4),
-                    5,
-                ),
-            )
-            .unwrap();
-        assert_eq!(out.result.gaps, 1);
-        let target = track(1, [0, 4], |f| [f as f32, 3.0, 0.0]);
-        let r2 = track(2, 0..=4, |f| [f as f32, 0.0, 0.0]);
-        let r3 = track(3, 0..=4, |f| [f as f32, 1.0, 0.0]);
-        let r4 = track(4, (0..=4).filter(|f| *f != 2), |f| [f as f32, 1.0, 1.0]);
-        let r5 = track(5, 0..=4, |f| [f as f32, 0.0, 1.0]);
-        let doc = document(vec![target, r2, r3, r4, r5], 0, 4);
-        let snap = doc.snapshot();
-        let out = NumericalFill
-            .fill_detailed(
-                &snap,
-                &request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    vec![uid(2), uid(3), uid(4), uid(5)],
-                    (0, 4),
-                    5,
-                ),
-            )
-            .unwrap();
-        assert_eq!(
-            (out.result.gaps, out.result.samples, out.result.skipped),
-            (1, 3, 0)
-        );
-    }
+
     #[test]
     fn scope_construction_and_validation() {
         let doc = document(
@@ -1293,8 +590,7 @@ mod tests {
             selection.clone(),
         )
         .unwrap();
-        assert_eq!(all.targets, vec![uid(1)]);
-        assert_eq!(all.references, vec![uid(2)]);
+        assert_eq!(all.targets, vec![uid(1), uid(2)]);
         assert_eq!(all.range, (0, 2));
         assert!(FillRequest::for_scope(
             &snap,
@@ -1317,85 +613,24 @@ mod tests {
         assert!(NumericalFill
             .fill(
                 &snap,
-                &request(FillMethod::Cubic, vec![uid(1), uid(1)], vec![], (0, 2), 1)
+                &request(FillMethod::Cubic, vec![uid(1), uid(1)], (0, 2), 1)
             )
             .is_err());
         assert!(NumericalFill
             .fill(
                 &snap,
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (0, 2), 0)
+                &request(FillMethod::Cubic, vec![uid(1)], (0, 2), 0)
             )
             .is_err());
         assert!(NumericalFill
             .fill(
                 &snap,
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (0, 3), 1)
+                &request(FillMethod::Cubic, vec![uid(1)], (0, 3), 1)
             )
             .is_err());
     }
 
-    #[test]
-    fn last_selected_target_matches_explicit_numeric_fill_and_preserves_selection() {
-        let tracks = vec![
-            track(1, [0, 1, 4, 5], |f| [f as f32 + 5.0, 2.0, 1.0]),
-            track(2, 0..=5, |f| [f as f32, 0.0, 0.0]),
-            track(3, 0..=5, |f| [f as f32, 1.0, 0.0]),
-            track(4, 0..=5, |f| [f as f32, 0.0, 1.0]),
-        ];
-        for references in [
-            vec![uid(2)],
-            vec![uid(2), uid(3)],
-            vec![uid(2), uid(3), uid(4)],
-        ] {
-            for scope in [FillScope::Selected, FillScope::All] {
-                let mut doc = document(tracks.clone(), 0, 5);
-                let snap = doc.snapshot();
-                let mut selection = EditSelection::default();
-                selection.selected.extend(references.iter().copied());
-                selection.selected.insert(uid(1));
-                selection.order = references.iter().rev().copied().chain([uid(1)]).collect();
-                selection.primary = Some(uid(1));
-                let resolved = FillRequest::for_scope(
-                    &snap,
-                    FillMethod::PatternBased,
-                    scope,
-                    Some((2, 3)),
-                    75,
-                    selection.clone(),
-                )
-                .unwrap();
-                assert_eq!(resolved.targets, vec![uid(1)]);
-                assert_eq!(resolved.references, references);
-                let mut explicit = request(
-                    FillMethod::PatternBased,
-                    vec![uid(1)],
-                    references.clone(),
-                    resolved.range,
-                    75,
-                );
-                explicit.selection = selection.clone();
-                let resolved_patch = NumericalFill
-                    .fill_detailed(&snap, &resolved)
-                    .unwrap()
-                    .patch
-                    .unwrap();
-                let explicit_patch = NumericalFill
-                    .fill_detailed(&snap, &explicit)
-                    .unwrap()
-                    .patch
-                    .unwrap();
-                assert_eq!(
-                    pts(&resolved_patch.after_snapshot(), uid(1)),
-                    pts(&explicit_patch.after_snapshot(), uid(1))
-                );
-                assert_eq!(resolved_patch.selection_before, selection);
-                assert_eq!(resolved_patch.selection_after, selection);
-                doc.apply(&resolved_patch, true).unwrap();
-                doc.apply(&resolved_patch, false).unwrap();
-                assert_eq!(pts(&doc.snapshot(), uid(1)), pts(&snap, uid(1)));
-            }
-        }
-    }
+
     #[test]
     fn empty_track_and_last_representable_frame_do_not_overflow() {
         let empty = track(1, [], |_| [0.0; 3]);
@@ -1403,7 +638,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &doc.snapshot(),
-                &request(FillMethod::Cubic, vec![uid(1)], vec![], (0, 9), 10),
+                &request(FillMethod::Cubic, vec![uid(1)], (0, 9), 10),
             )
             .unwrap();
         assert!(out.patch.is_none());
@@ -1417,7 +652,7 @@ mod tests {
         let out = NumericalFill
             .fill_detailed(
                 &doc.snapshot(),
-                &request(FillMethod::Cubic, vec![uid(2)], vec![], (last - 2, last), 1),
+                &request(FillMethod::Cubic, vec![uid(2)], (last - 2, last), 1),
             )
             .unwrap();
         let post = out.patch.unwrap().after_snapshot();
@@ -1427,6 +662,209 @@ mod tests {
                 .xyz(),
             [1.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn pattern_uses_one_snapshot_for_mixed_targets_and_clips_at_range_edges() {
+        let path = |f: u32, y: f32| [f as f32 * 0.005, y, 0.0];
+        let mut set = track(1, (4..80).filter(|&f| f != 30), |f| path(f, 0.03));
+        set.label = Some(super::super::LabelKey { parent: uid(7), slot: 1 });
+        let mut extra = track(2, (0..76).filter(|&f| f != 30), |f| path(f, 0.08));
+        extra.label = Some(super::super::LabelKey { parent: uid(7), slot: -1 });
+        let reference = track(3, (0..80).filter(|&f| f != 30), |f| path(f, 0.0));
+        let mut doc = document(vec![set, extra, reference], 0, 79);
+        let before = doc.snapshot();
+        let mut request = request(FillMethod::PatternBased, vec![uid(2), uid(1)], (1, 78), 75);
+        request.selection.selected.extend([uid(1), uid(2)]);
+        request.selection.order.extend([uid(2), uid(1)]);
+        request.selection.primary = Some(uid(1));
+        let first = NumericalFill.fill_detailed(&before, &request).unwrap();
+        let prepared = PreparedPattern::new(&before).unwrap().unwrap();
+        let ready = NumericalFill
+            .fill_with_preparation(&before, &request, Some(&prepared), None, |_| {}).unwrap();
+        assert_eq!(ready.result, first.result);
+        assert_eq!(ready.skipped, first.skipped);
+        assert_eq!(ready.patch.unwrap().changes, first.patch.as_ref().unwrap().changes);
+        let repeated = NumericalFill
+            .fill_with_preparation(&before, &request, Some(&prepared), None, |_| {}).unwrap();
+        assert_eq!(repeated.result, first.result);
+        assert_eq!(repeated.skipped, first.skipped);
+        assert_eq!(repeated.patch.unwrap().changes, first.patch.as_ref().unwrap().changes);
+        assert_eq!((first.result.tracks, first.result.samples, first.result.skipped), (2, 6, 2));
+        let patch = first.patch.unwrap();
+        assert_eq!(patch.selection_before, patch.selection_after);
+        let after = patch.after_snapshot();
+        for (target, filled, clipped) in [(uid(1), 1..4, 0), (uid(2), 76..79, 79)] {
+            let track = after.track(&target).unwrap();
+            assert!(sample_at(track, 30).is_none(), "frame with every marker missing");
+            assert!(sample_at(track, clipped).is_none());
+            for frame in filled {
+                let actual = sample_at(track, frame).unwrap().xyz();
+                let expected = path(frame, if target == uid(1) { 0.03 } else { 0.08 });
+                for (a, b) in actual.into_iter().zip(expected) {
+                    assert!((a - b).abs() < 1e-6, "frame {frame}, {actual:?}");
+                }
+            }
+        }
+        request.targets.reverse();
+        request.selection.order.reverse();
+        request.selection.primary = Some(uid(2));
+        let reverse = NumericalFill.fill_detailed(&before, &request).unwrap().patch.unwrap();
+        assert_eq!(patch.changes, reverse.changes);
+        doc.apply(&patch, true).unwrap();
+        assert!(!prepared.matches(&doc.snapshot()));
+        let updated = PreparedPattern::new(&doc.snapshot()).unwrap().unwrap();
+        assert!(updated.matches(&doc.snapshot()));
+        doc.apply(&patch, false).unwrap();
+        assert_eq!(doc.revision(), before.revision());
+        assert!(!updated.matches(&doc.snapshot()));
+        assert!(prepared.matches(&doc.snapshot()));
+    }
+
+    #[test]
+    fn pattern_long_document_gate_preserves_prepared_bits_and_mixed_targets() {
+        use crate::edit::pattern::{long, Profile};
+        let parent = uid(100);
+        let hide = |index| match index {
+            0 => 100..400,
+            2 | 39 => 100..500,
+            _ => 0..0,
+        };
+        let mut tracks = (0..40).map(|i| {
+            let mut t = track(i as u8 + 1, (0..840).filter(|f| !hide(i).contains(f)), |f| {
+                let phase = f as f32 * 0.014;
+                let offset = i as f32;
+                [
+                    offset * 0.021 + 0.034 * (phase + offset * 0.47).sin(),
+                    (offset * 1.9).cos() * 0.3 + 0.025 * (phase + offset * 0.26).cos(),
+                    (offset * 1.37).sin() * 0.21 + 0.031 * phase.sin(),
+                ]
+            });
+            if i < 39 { t.name = format!("Subject:{}", long::MARKERS[i].0); }
+            t.label = Some(super::super::LabelKey { parent, slot: if i < 39 { i as i32 + 1 } else { -1 } });
+            t
+        }).collect::<Vec<_>>();
+        tracks.rotate_left(7);
+        let make_document = |mut tracks: Vec<RawTrack>, declared: bool, signature: bool| {
+            if !signature { tracks[1].name = "Subject:unknown".into(); }
+            let input = DocumentInput {
+                streams: Arc::from([]), nodes_prefix: Arc::from([]), channels_prefix: Arc::from([]),
+                tracks, labels: vec![], first_frame: 0, last_frame: 839,
+            };
+            let mut input = super::super::PreparedInput::new(input).unwrap();
+            input.set_pattern_source(20.0, vec![parent], if declared { vec![parent] } else { vec![] });
+            let mut doc = EditDocument::unloaded(PathBuf::from("named.tak"));
+            doc.install_prepared(doc.revision(), input).unwrap();
+            doc
+        };
+        let mut doc = make_document(tracks.clone(), true, true);
+        let before = doc.snapshot();
+        let mut request = request(FillMethod::PatternBased, vec![uid(1), uid(3), uid(40)], (0, 839), 500);
+        let mut profile = Profile::default();
+        let patch = NumericalFill.fill_with_preparation(&before, &request, None, Some(&mut profile), |_| {})
+            .unwrap().patch.unwrap();
+        assert!(!profile.composition["n02"].is_zero());
+        let prepared = PreparedPattern::new(&before).unwrap().unwrap();
+        request.targets.reverse();
+        let warm = NumericalFill.fill_with_preparation(&before, &request, Some(&prepared), None, |_| {})
+            .unwrap().patch.unwrap();
+        assert_eq!(patch.changes, warm.changes);
+        let incumbent = make_document(tracks.clone(), false, true);
+        let fallback = NumericalFill.fill_detailed(&incumbent.snapshot(), &request).unwrap().patch.unwrap();
+        let failed_signature = make_document(tracks, true, false);
+        let failed = NumericalFill.fill_detailed(&failed_signature.snapshot(), &request).unwrap().patch.unwrap();
+        for (old, invalid) in fallback.changes.iter().zip(failed.changes.iter()) {
+            assert_eq!(old.after.as_ref().unwrap().samples, invalid.after.as_ref().unwrap().samples);
+        }
+        // Composition includes the eligible through-15-second set rule.
+        assert_ne!(pts(&patch.after_snapshot(), uid(1)), pts(&fallback.after_snapshot(), uid(1)));
+        assert_eq!(pts(&patch.after_snapshot(), uid(40)), pts(&fallback.after_snapshot(), uid(40)));
+        assert_ne!(pts(&patch.after_snapshot(), uid(3)), pts(&fallback.after_snapshot(), uid(3)));
+        doc.apply(&patch, true).unwrap();
+        doc.apply(&patch, false).unwrap();
+        assert_eq!(doc.revision(), before.revision());
+        assert!(prepared.matches(&doc.snapshot()));
+    }
+
+    #[test]
+    fn pattern_reports_only_the_unsupported_runs_inside_the_selection() {
+        let path = |f: u32| [f as f32 * 0.01, 0.0, 0.05];
+        let target = track(1, (0..80).filter(|f| !(20..30).contains(f)), path);
+        let donor = track(2, (0..80).filter(|f| !matches!(f, 21 | 24 | 25 | 29)), path);
+        let doc = document(vec![target, donor], 0, 79);
+        let req = request(FillMethod::PatternBased, vec![uid(1)], (21, 29), 75);
+        let outcome = NumericalFill.fill_detailed(&doc.snapshot(), &req).unwrap();
+        assert_eq!(outcome.result.samples, 5);
+        let runs: Vec<_> = outcome.skipped.iter().map(|s| (s.uid, s.first, s.last)).collect();
+        assert_eq!(runs, [(uid(1), 21, 21), (uid(1), 24, 25), (uid(1), 29, 29)]);
+        assert_eq!(outcome.result.skipped, 3);
+    }
+
+    #[test]
+    fn preparation_requires_the_metadata_bound_to_the_observations() {
+        let coords = |f: u32| [f as f32 * 0.01, (f as f32 * 0.1).sin(), 0.0];
+        let mut target = track(1, (0..100).filter(|f| !(30..45).contains(f)), coords);
+        target.label = Some(super::super::LabelKey { parent: uid(7), slot: 1 });
+        let input = document(vec![target, track(2, 0..100, coords)], 0, 99);
+        let records = super::super::PreparedInput::new(input.snapshot().input().unwrap().clone()).unwrap();
+        let unloaded = EditDocument::unloaded(PathBuf::from("synthetic"));
+        let install = |source| {
+            let mut doc = unloaded.clone();
+            doc.install_prepared(doc.revision(), source).unwrap();
+            doc.snapshot()
+        };
+        let original = install(records.clone().with_pattern_source(10.0, vec![uid(7)]));
+        let req = request(FillMethod::PatternBased, vec![uid(1)], (30, 44), 15);
+        for rebound in [
+            records.clone().with_pattern_source(100.0, vec![uid(7)]),
+            records.clone().with_pattern_source(10.0, vec![]),
+        ] {
+            let other = install(rebound);
+            let old = PreparedPattern::new(&original).unwrap().unwrap();
+            assert!(!old.matches(&other));
+            let fresh = NumericalFill.fill_detailed(&other, &req).unwrap();
+            let refreshed = old.refresh(&other).unwrap().unwrap();
+            let actual = NumericalFill.fill_with_preparation(&other, &req, Some(&refreshed), None, |_| {}).unwrap();
+            assert_eq!(actual.result, fresh.result);
+            assert_eq!(actual.skipped, fresh.skipped);
+            assert_eq!(actual.patch.unwrap().changes, fresh.patch.unwrap().changes);
+        }
+    }
+
+    #[test]
+    fn pattern_enforces_max_gap_before_clipping_or_routing() {
+        for (length, limit) in [(50, 50), (2000, 2100)] {
+            let first = 40;
+            let stop = first + length;
+            let end = stop + 60;
+            let path = |f: u32| [f as f32 * 0.005, 0.0, 0.0];
+            let target = track(1, (0..end).filter(|f| !(first..stop).contains(f)), path);
+            let donor = track(2, 0..end, path);
+            let doc = document(vec![target, donor], 0, end - 1).snapshot();
+            let range = (first + 1, stop - 1);
+            let mut req = request(FillMethod::PatternBased, vec![uid(1)], range, length - 1);
+            let skipped = NumericalFill.fill_detailed(&doc, &req).unwrap();
+            assert!(skipped.patch.is_none());
+            assert_eq!(skipped.result.skipped, 1);
+            assert_eq!((skipped.skipped[0].first, skipped.skipped[0].last), range);
+            assert_eq!(skipped.skipped[0].reason, "gap exceeds Max. Gap Size");
+
+            req.max_gap = limit;
+            let filled = NumericalFill.fill_detailed(&doc, &req).unwrap();
+            assert!(filled.patch.is_some());
+            assert_eq!(filled.result.samples, (length - 1) as usize);
+            assert_eq!(filled.result.skipped, 0);
+        }
+    }
+
+    #[test]
+    fn pattern_with_no_reference_produces_no_patch() {
+        let t = track(1, (0..65).filter(|&f| f != 10), |f| [f as f32, 1.0, 0.0]);
+        let doc = document(vec![t], 0, 64);
+        let request = request(FillMethod::PatternBased, vec![uid(1)], (10, 10), 75);
+        let outcome = NumericalFill.fill_detailed(&doc.snapshot(), &request).unwrap();
+        assert!(outcome.patch.is_none());
+        assert_eq!(outcome.result.skipped, 1);
     }
 }
 
@@ -1509,38 +947,22 @@ mod numeric_crosscheck {
             let snap = doc.snapshot();
             let target = snap.track(&uid(0)).unwrap();
             let mut fills = serde_json::Map::new();
-            for (name, method, ids) in [
-                ("cubic", FillMethod::Cubic, vec![]),
-                ("pattern1", FillMethod::PatternBased, vec![uid(1)]),
-                (
-                    "pattern3",
-                    FillMethod::PatternBased,
-                    vec![uid(1), uid(2), uid(3)],
-                ),
-            ] {
-                let req = FillRequest {
-                    method,
-                    targets: vec![uid(0)],
-                    references: ids.clone(),
-                    range: (a, b),
-                    max_gap: 75,
-                    selection: EditSelection::default(),
-                };
-                let refs: Vec<_> = ids.iter().map(|id| snap.track(id).unwrap()).collect();
-                let double: Vec<_> = (a..=b)
-                    .map(|f| {
-                        match method {
-                            FillMethod::Cubic => cubic_point(target, a, b, f),
-                            FillMethod::PatternBased => pattern_point(target, &refs, a, b, f),
-                        }
-                        .unwrap()
-                    })
-                    .collect();
-                let out = NumericalFill.fill_detailed(&snap, &req).unwrap();
-                assert_eq!(out.result.gaps, 1);
-                let post = out.patch.unwrap().after_snapshot();
-                fills.insert(name.into(),json!({"double":double,"stored":number_points(post.track(&uid(0)).unwrap(),a,b)}));
-            }
+            let request = FillRequest {
+                method: FillMethod::Cubic,
+                targets: vec![uid(0)],
+                range: (a, b),
+                max_gap: 75,
+                selection: EditSelection::default(),
+            };
+            let double: Vec<_> = (a..=b)
+                .map(|frame| cubic_point(target, a, b, frame).unwrap())
+                .collect();
+            let out = NumericalFill.fill_detailed(&snap, &request).unwrap();
+            assert_eq!(out.result.gaps, 1);
+            let post = out.patch.unwrap().after_snapshot();
+            fills.insert("cubic".into(), json!({
+                "double": double, "stored": number_points(post.track(&uid(0)).unwrap(), a, b),
+            }));
             let smooth_track = snap.track(&uid(1)).unwrap();
             let sa = first + 2;
             let sb = last - 2;

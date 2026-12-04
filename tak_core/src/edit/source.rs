@@ -1,6 +1,7 @@
 //! Selective original-stream access shared by edit preparation, creation and conflict checks.
 //! Layout 2 edits use the verified logical archive streams.
 use super::EditError;
+use super::source_check::NativeLayout;
 use crate::{tak, takm};
 use tak::container::{Container, u16_at, u32_at, END};
 use tak::fast_read::{StreamMap, read_exact_at};
@@ -22,6 +23,7 @@ pub(super) struct Source {
     pub header: Vec<u8>,
     pub table_bytes: Vec<u8>,
     pub seal: Option<[u8;32]>,
+    pub archive_digest: Option<[u8;32]>,
     pub tail_start: u64,
     pub v2_tail: Option<Vec<u8>>,
     pub len: u64,
@@ -42,6 +44,10 @@ fn fill(file: &File, img: &mut [u8], unit: u64, sectors: &[u32]) -> Result<(),Ed
 }
 impl Source {
     pub fn read(path: &Path) -> Result<Self,EditError> {
+        Self::read_with_layout(path, None)
+    }
+
+    pub(super) fn read_with_layout(path: &Path, layout: Option<&mut Option<NativeLayout>>) -> Result<Self,EditError> {
         let file = File::open(path).map_err(error)?;
         let metadata = file.metadata().map_err(error)?;
         let stamp = (metadata.len(), metadata.modified().ok());
@@ -49,7 +55,10 @@ impl Source {
         let mut streams = Vec::new();
         let mut magic = [0;8]; read_exact_at(&file,&mut magic,0).map_err(error)?;
         if takm::v2::is_archive(&file, len).map_err(error)? {
-            let (fixed, tail, identity) = takm::restore_for_write(&file, len).map_err(error)?;
+            let archive = takm::v2::Archive::open(&file, len).map_err(error)?;
+            let (identity, archive_digest) = archive.verify_seal().map_err(error)?;
+            let fixed = archive.restore_logical().map_err(error)?;
+            let tail = archive.journal().map_err(error)?.bytes;
             let logical = takm::v2_write::Logical::parse(&fixed).map_err(error)?;
             let mut offset = takm::HEADER_LEN;
             for row in &logical.index.streams {
@@ -72,6 +81,7 @@ impl Source {
                 header: fixed[..takm::HEADER_LEN as usize].to_vec(),
                 table_bytes: fixed[logical.table_at..logical.table_end].to_vec(),
                 seal: Some(fixed[logical.table_end..].try_into().map_err(error)?),
+                archive_digest: Some(archive_digest),
                 tail_start: takm::v2_write::comment_header(identity),
                 v2_tail: Some(tail),
                 len,
@@ -106,7 +116,7 @@ impl Source {
             let sectors=(0..count).map(|i|u32_at(&img,76+4*i).map_err(error)).collect::<Result<Vec<_>,_>>()?;
             fill(&file,&mut img,unit,&sectors)?;
             let mut fat=Vec::new();
-            for sector in sectors {
+            for &sector in &sectors {
                 let off=(sector as u64+1)*unit;
                 let bytes=img.get(off as usize..(off+unit) as usize).ok_or(EditError::UnsupportedLayout)?;
                 fat.extend(bytes.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())));
@@ -120,6 +130,17 @@ impl Source {
                 let (sector,offsets)=c.physical_sectors(entry).map_err(error)?;
                 let chain=offsets.into_iter().map(|off|u32::try_from(off/sector-1).map_err(error)).collect::<Result<Vec<_>,_>>()?;
                 streams.push(Stream {name,index,map:StreamMap {sector,chain,len:c.entries[entry].size,flat:None},bytes:vec![],deferred:vec![]});
+            }
+            if let Some(layout) = layout {
+                let mut offsets: Vec<_> = sectors.into_iter().chain(dir).chain(mini)
+                    .map(|sector| (u64::from(sector) + 1) * unit).collect();
+                offsets.sort_unstable();
+                offsets.dedup();
+                let mut pieces = vec![(0, img[..512].to_vec())];
+                pieces.extend(offsets.into_iter().map(|offset| {
+                    (offset, img[offset as usize..(offset + unit).min(len) as usize].to_vec())
+                }));
+                *layout = Some(pieces);
             }
             (None,vec![],vec![],None,len)
         };
@@ -137,7 +158,7 @@ impl Source {
         }
         let after=file.metadata().map_err(error)?;
         if stamp!=(after.len(),after.modified().ok()){return Err(EditError::FileChangedOnDisk);}
-        Ok(Self {streams,table,header,table_bytes,seal,tail_start,v2_tail:None,len})
+        Ok(Self {streams,table,header,table_bytes,seal,archive_digest:None,tail_start,v2_tail:None,len})
     }
     pub fn unique(&self,name:&str)->Result<&Stream,EditError>{
         let mut hits=self.streams.iter().filter(|s|s.name==name);

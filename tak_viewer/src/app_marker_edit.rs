@@ -8,26 +8,31 @@ use crate::ui::labeling::{
     UnlabeledRow, MarkerList, SelectionGesture,
 };
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use tak_core::edit::delete::{delete_samples, DeleteRequest};
-use tak_core::edit::fill::{FillMethod, FillRequest, FillScope as CoreFillScope, NumericalFill};
+use tak_core::edit::fill::{FillMethod, FillRequest, FillScope as CoreFillScope, NumericalFill, PreparedPattern};
 use tak_core::edit::label::{
     next_label_in_order, CreationStreams, LabelEditor, LabelRequest, LabelScope, UnlabelRequest,
 };
 use tak_core::edit::save::{self, FileVersion, SaveOutcome, SaveRequest, TakmSave};
 use tak_core::edit::smooth::{NumericalSmooth, SmoothRequest, SmoothScope as CoreSmoothScope};
 use tak_core::edit::{
-    DocumentId, DocumentSnapshot, EditError, EditPatch, EditSelection, LabelKey, PreparedInput,
+    DocumentId, DocumentSnapshot, EditError, EditPatch, EditSelection, LabelKey, NativeContentCheck, PreparedInput,
     Revision,
 };
 use tak_core::tak::{MarkerKind, Uid};
-use tak_core::view_data::GroupKind;
+use tak_core::view_data::{GroupKind, ViewData};
+
+#[path = "app_edit_bench.rs"]
+pub(crate) mod edit_bench;
+use edit_bench::{mark, Stamp};
 
 #[derive(Default)]
 pub(super) struct MarkerUi {
     #[cfg(test)]
     pub(super) pending_work_checks: std::cell::Cell<usize>,
     file_id: usize,
+    pub(super) pattern_painted_file: Option<usize>,
     pub(super) labeling: LabelingState,
     tools: EditToolsState,
     job: Option<MarkerJob>,
@@ -122,16 +127,362 @@ impl MarkerCommand {
             Self::Fill { selection, .. } | Self::Smooth { selection, .. } => selection,
         }
     }
+
+    fn is_pattern_fill(&self) -> bool {
+        matches!(self, Self::Fill { method: FillMethod::PatternBased, .. })
+    }
 }
 
 struct Prepared {
     input: PreparedInput,
     session: PreparedSession,
+    content: Option<NativeContentCheck>,
 }
+
+type SampleHide = (Uid, u32, u32);
+const PATTERN_REFRESH: &str = "마커 화면을 갱신 중이에요. 끝나면 다시 눌러 주세요.";
+const PREPARE_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+static PATTERN_PREPARING: AtomicBool = AtomicBool::new(false);
+
+struct PatternPermit;
+impl PatternPermit {
+    fn acquire() -> Option<Self> {
+        PATTERN_PREPARING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| Self)
+    }
+}
+impl Drop for PatternPermit {
+    fn drop(&mut self) { PATTERN_PREPARING.store(false, Ordering::Release); }
+}
+
+struct PreparedSolve {
+    input: PreparedPattern,
+    _permit: PatternPermit,
+}
+
+struct WarmPattern {
+    raw: Option<Prepared>,
+    source: Option<NativeEditStamp>,
+    verified_view: std::sync::Weak<ViewData>,
+    solve: PreparedSolve,
+    built: std::time::Duration,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NativeEditStamp {
+    length: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u128),
+    changed: (i64, i64),
+}
+
+impl NativeEditStamp {
+    fn capture(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        Self::from_file(&file)
+    }
+
+    #[cfg(windows)]
+    fn capture_wsl(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+        Self::from_file(&file)
+    }
+
+    fn from_file(file: &std::fs::File) -> Option<Self> {
+        let info = file.metadata().ok()?;
+        #[cfg(unix)]
+        let (identity, changed) = {
+            use std::os::unix::fs::MetadataExt;
+            ((info.dev(), info.ino().into()), (info.ctime(), info.ctime_nsec()))
+        };
+        #[cfg(windows)]
+        let (identity, changed) = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileBasicInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+                BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO,
+            };
+            // Each information class writes its matching native structure to the supplied buffer.
+            let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+            let mut id = std::mem::MaybeUninit::<FILE_ID_INFO>::zeroed();
+            let handle = file.as_raw_handle() as isize;
+            unsafe {
+                if GetFileInformationByHandleEx(handle, FileBasicInfo, basic.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32) == 0
+                {
+                    return None;
+                }
+                let basic = basic.assume_init();
+                let identity = if GetFileInformationByHandleEx(handle, FileIdInfo, id.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32) != 0
+                {
+                    let id = id.assume_init();
+                    (id.VolumeSerialNumber, u128::from_le_bytes(id.FileId.Identifier))
+                } else {
+                    // exFAT exposes a legacy file index and creation time.
+                    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+                    if GetFileInformationByHandle(handle, info.as_mut_ptr()) == 0 {
+                        return None;
+                    }
+                    let info = info.assume_init();
+                    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+                    (info.dwVolumeSerialNumber.into(), index.into())
+                };
+                (identity, (basic.ChangeTime, basic.CreationTime))
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        return None;
+        #[cfg(any(unix, windows))]
+        (identity.1 != 0 && changed != (0, 0)).then_some(Self {
+            length: info.len(),
+            modified: info.modified().ok()?,
+            identity,
+            changed,
+        })
+    }
+
+    #[cfg(windows)]
+    fn check_wsl(&self, actual: Option<Self>) -> Result<(), String> {
+        match actual.as_ref() {
+            Some(actual) if actual == self => Ok(()),
+            Some(actual) if actual.length != self.length || actual.modified != self.modified => {
+                Err("파일을 연 뒤 원본이 바뀌었어요. 다시 열어 주세요.".into())
+            }
+            _ => Err(edit_error(EditError::FileChangedOnDisk)),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_wsl_share(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false; };
+    match prefix.kind() {
+        Prefix::UNC(host, _) | Prefix::VerbatimUNC(host, _) => host.to_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$")
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PatternKey {
+    file: usize,
+    document: DocumentId,
+    revision: Revision,
+    hides: Vec<SampleHide>,
+}
+
+impl PatternKey {
+    fn same_file(&self, other: &Self) -> bool {
+        self.file == other.file && self.document == other.document && self.hides == other.hides
+    }
+}
+
+enum PatternState {
+    Building {
+        rx: mpsc::Receiver<Option<WarmPattern>>,
+        cancelled: Arc<AtomicBool>,
+    },
+    Ready(WarmPattern),
+    Previous(PreparedSolve),
+    Unavailable,
+}
+
+#[derive(Default)]
+pub(super) struct PatternCache(Option<(PatternKey, PatternState)>);
+
+impl PatternCache {
+    fn clear(&mut self) {
+        if let Some((_, PatternState::Building { cancelled, .. })) = &self.0 {
+            cancelled.store(true, Ordering::Release);
+        }
+        drop_later(self.0.take());
+    }
+
+    fn poll(&mut self, key: &PatternKey) {
+        if let Some((known, state)) = &mut self.0 {
+            if !known.same_file(key) {
+                self.clear();
+            } else if known != key {
+                match state {
+                    PatternState::Ready(WarmPattern { raw: None, .. }) => {
+                        let Some((_, PatternState::Ready(ready))) = self.0.take() else { unreachable!() };
+                        self.0 = Some((key.clone(), PatternState::Previous(ready.solve)));
+                    }
+                    PatternState::Previous(_) => *known = key.clone(),
+                    _ => self.clear(),
+                }
+            }
+        }
+        if let Some((_, state)) = &mut self.0 {
+            if let PatternState::Building { rx, .. } = state {
+                match rx.try_recv() {
+                    Ok(Some(result)) => *state = PatternState::Ready(result),
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => *state = PatternState::Unavailable,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, key: &PatternKey) -> Option<WarmPattern> {
+        self.poll(key);
+        if !matches!(self.0, Some((_, PatternState::Ready(_)))) {
+            self.clear();
+            return None;
+        }
+        let Some((_, PatternState::Ready(prepared))) = self.0.take() else { unreachable!() };
+        Some(prepared)
+    }
+}
+
+impl Drop for PatternCache {
+    fn drop(&mut self) { self.clear(); }
+}
+
+#[cfg(test)]
+mod pattern_cache_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn native_stamp_distinguishes_files_with_the_same_length_and_modified_time() {
+        let dir = tak_core::test_support::TempDir::new("pattern_source_stamp");
+        let path = dir.join("take.tak");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let Some(before) = NativeEditStamp::capture(&path) else {
+            // This filesystem uses the full source check.
+            return;
+        };
+        std::fs::rename(&path, dir.join("old.tak")).unwrap();
+        std::fs::write(&path, [4, 5, 6]).unwrap();
+        let replacement = std::fs::File::options().write(true).open(&path).unwrap();
+        replacement.set_times(std::fs::FileTimes::new().set_modified(before.modified)).unwrap();
+        drop(replacement);
+        let after = NativeEditStamp::capture(&path).unwrap();
+        assert_eq!(after.length, before.length);
+        assert_eq!(after.modified, before.modified);
+        assert_ne!(after.identity, before.identity);
+    }
+
+    #[test]
+    fn prepared_source_rejects_a_marker_change_with_the_same_length_and_modified_time() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tak_core::test_support::TempDir::new("pattern_source_content");
+        let path = dir.join("take.tak");
+        let bytes = tak_core::sample_tak::sample_tak();
+        std::fs::write(&path, &bytes).unwrap();
+        let (input, _) = PreparedInput::read_from_path(&path).unwrap();
+        let mut document = tak_core::edit::EditDocument::unloaded(path.clone());
+        document.install_prepared(document.revision(), input).unwrap();
+        let snapshot = document.snapshot();
+        let sample = snapshot.tracks().flat_map(|track| track.samples.iter())
+            .find_map(|sample| {
+                let mut hits = bytes.windows(16).enumerate().filter(|(_, bytes)| *bytes == sample.0);
+                let (offset, _) = hits.next()?;
+                hits.next().is_none().then_some((offset, sample.0[4]))
+            }).expect("fixture has an identifiable marker sample");
+        let version = FileVersion::capture(&path).unwrap();
+        let (_, _, _, content) = PreparedInput::read_local_edit_with_check(
+            &path, version.path().to_path_buf(), true,
+        ).unwrap();
+        let content = content.expect("native fixture has a complete read plan");
+        let metadata = std::fs::metadata(&path).unwrap();
+        let modified = metadata.modified().unwrap();
+        let stamp = Arc::new(std::sync::Mutex::new(Some((version.path().to_path_buf(), metadata.len(), Some(modified)))));
+        validate_prepared_marker_source(&path, Some(&stamp), None, Some(&version), Some(&content)).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((sample.0 + 4) as u64)).unwrap();
+        file.write_all(&[sample.1 ^ 1]).unwrap();
+        drop(file);
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        check_local_edit_stamp(&path, Some(&stamp)).unwrap();
+        assert_ne!(FileVersion::capture(&path).unwrap(), version);
+        for check in [None, Some(&content)] {
+            assert_eq!(validate_prepared_marker_source(&path, Some(&stamp), None, Some(&version), check),
+                Err(edit_error(EditError::FileChangedOnDisk)));
+        }
+    }
+
+    #[test]
+    fn different_visibility_retires_prepared_data_off_the_ui_thread() {
+        let dir = tak_core::test_support::TempDir::new("pattern_cache");
+        let path = dir.join("take.tak");
+        std::fs::write(&path, tak_core::sample_tak::sample_tak()).unwrap();
+        let (raw, _) = PreparedInput::read_from_path(&path).unwrap();
+        let mut document = tak_core::edit::EditDocument::unloaded(path);
+        document.install_prepared(document.revision(), raw).unwrap();
+        let key = |hides| PatternKey {
+            file: 1, document: document.id(), revision: document.revision(), hides,
+        };
+        let hidden = key(vec![([1; 16], 40, 50)]);
+        let (tx, rx) = mpsc::channel();
+        let mut cache = PatternCache(Some((key(vec![]), PatternState::Building {
+            rx, cancelled: Arc::new(AtomicBool::new(false)),
+        })));
+        cache.poll(&key(vec![]));
+        assert!(matches!(cache.0, Some((_, PatternState::Building { .. }))));
+        let watchdog = crate::work_queue::TestWatchdog::new();
+        let permit = loop {
+            if let Some(permit) = PatternPermit::acquire() { break permit; }
+            watchdog.pause(|| "waiting for the sole preparation slot".into());
+        };
+        let input = PreparedPattern::new(&document.snapshot()).unwrap().unwrap();
+        assert!(tx.send(Some(WarmPattern {
+            raw: None, source: None, verified_view: Default::default(),
+            solve: PreparedSolve { input, _permit: permit }, built: Duration::ZERO,
+        })).is_ok());
+        cache.poll(&key(vec![]));
+        assert!(matches!(cache.0, Some((_, PatternState::Ready(_)))));
+
+        let (release, blocked) = mpsc::channel();
+        struct HoldRetirement(mpsc::Receiver<()>);
+        impl Drop for HoldRetirement {
+            fn drop(&mut self) { let _ = self.0.recv_timeout(Duration::from_secs(5)); }
+        }
+        crate::work_queue::retire(HoldRetirement(blocked));
+        assert!(cache.take(&hidden).is_none());
+        assert!(PatternPermit::acquire().is_none(), "stale buffers must await worker retirement");
+        drop(release);
+        let watchdog = crate::work_queue::TestWatchdog::new();
+        loop {
+            if PatternPermit::acquire().is_some() { break; }
+            watchdog.pause(|| "waiting for stale preparation retirement".into());
+        }
+    }
+
+    #[test]
+    fn a_press_does_not_wait_for_pending_preparation() {
+        let document = tak_core::edit::EditDocument::unloaded(PathBuf::from("take.tak"));
+        let key = || PatternKey {
+            file: 1, document: document.id(), revision: document.revision(), hides: vec![],
+        };
+        let (_tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cache = PatternCache(Some((key(), PatternState::Building {
+            rx, cancelled: cancelled.clone(),
+        })));
+        assert!(cache.take(&key()).is_none());
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+}
+
 struct EditDone {
     patch: Option<EditPatch>,
     view: Option<tak_core::view_data::ViewData>,
     message: String,
+    prepared: Option<(tak_core::edit::EditDocument, PreparedSession)>,
+    reuse_pattern: Option<(PatternKey, PreparedSolve)>,
+    // For a first local edit on Windows, keep writers and replacements out
+    // from the worker's verification until the UI publishes or rejects it.
+    #[cfg(windows)]
+    source_guard: Option<PatternReadGuard>,
 }
 enum MarkerJob {
     Prepare {
@@ -240,26 +591,16 @@ fn edit_reason(message: &str) -> &str {
         "boundary gap has no two-sided anchors" => "빈 구간 앞과 뒤에 점이 있어야 해요.",
         "marker layout is not verified for editing" => "이 마커 기록의 형식은 편집할 수 없어요.",
         "missing spline anchors" => "빈 구간 앞과 뒤에 점이 있어야 해요.",
-        "reference gap: insufficient common references" => "빈 구간에 쓸 수 있는 기준 마커가 부족해요.",
-        "missing left target anchor" => "빈 구간 앞의 점이 없어요.",
-        "missing right target anchor" => "빈 구간 뒤의 점이 없어요.",
-        "coincident references: two-reference line has no direction" => "기준 마커 두 개가 겹쳐 있어요.",
-        "zero or nonfinite direction" => "기준 마커의 방향을 계산할 수 없어요.",
-        "antiparallel references: shortest arc has no unique axis" => "기준 마커 방향이 반대라 회전을 정할 수 없어요.",
-        "twist angle undefined for on-axis target" => "회전축 위에 점이 있어 돌릴 각도를 정할 수 없어요.",
-        "180 degree endpoint twist has ambiguous branch" => "180도 돌아서 회전 방향을 정할 수 없어요.",
-        "rigid fit needs at least three references" => "기준 마커가 세 개 이상 필요해요.",
-        "rigid reference geometry is collinear or degenerate" => "기준 마커가 한 줄에 있거나 겹쳐 있어요.",
+        "no measured marker relation for some frames" => "다른 마커로 위치를 계산할 수 없는 프레임이 있어요.",
         "fewer than three contiguous samples" => "이어진 점이 세 개 이상 있어야 해요.",
         "Selected marker is not in the active document" => "선택한 마커가 이 파일에 없어요.",
         "Select at least one marker" => "마커를 하나 이상 선택해 주세요.",
         "Target is not in the active document" => "바꿀 마커가 이 파일에 없어요.",
         "Fill Selected requires a range" => "채울 프레임 범위를 선택해 주세요.",
-        "Pattern fill requires a last-selected marker" => "채울 마커를 마지막에 골라 주세요.",
+        "Pattern Based requires a valid frame rate" => "파일의 프레임 속도를 확인할 수 없어요.",
+        "Pattern Based could not allocate observations" => "기록이 커서 채우기에 필요한 메모리를 확보할 수 없어요.",
+        "Pattern Fill Everything is disabled" => "Pattern Based에서는 Fill Everything을 쓸 수 없어요.",
         "Max. Gap Size must be positive" => "Max. Gap Size에 1 이상의 정수를 써 주세요.",
-        "Pattern fill requires one target" => "채울 마커를 하나만 골라 주세요.",
-        "Reference is not in the active document" => "기준 마커가 이 파일에 없어요.",
-        "Pattern Based: select reference markers, then the target last" => "기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요.",
         "No marker tracks selected" => "마커 줄을 선택해 주세요.",
         "Smoothing this scope requires a range" => "프레임 범위를 선택해 주세요.",
         "Require finite 0 < cutoff < sampling rate / 2" =>
@@ -303,6 +644,8 @@ fn run_marker_command(
     snapshot: &DocumentSnapshot,
     session: &PreparedSession,
     command: MarkerCommand,
+    timing: Option<&edit_bench::Timing>,
+    prepared_pattern: Option<&PreparedPattern>,
 ) -> Result<(Option<EditPatch>, String), String> {
     match command {
         MarkerCommand::Delete(request) => {
@@ -374,10 +717,18 @@ fn run_marker_command(
             let request =
                 FillRequest::for_scope(snapshot, method, scope, range, max_gap, selection)
                     .map_err(edit_error)?;
+            let mut profile = timing.map(|_| tak_core::edit::fill::pattern::Profile::default());
             let outcome = NumericalFill
-                .fill_detailed(snapshot, &request)
+                .fill_with_preparation(snapshot, &request, prepared_pattern, profile.as_mut(), |begin| {
+                    mark(timing, if begin { Stamp::CalculationEnd } else { Stamp::PatchEnd });
+                })
                 .map_err(edit_error)?;
-            let mut message = if outcome.patch.is_none() {
+            if let Some(timing) = timing {
+                let mut timing = timing.lock().unwrap();
+                timing.fill_result(&outcome.result);
+                timing.pattern_profile = profile;
+            }
+            let mut message = if outcome.patch.is_none() && method == FillMethod::Cubic {
                 format!(
                     "Fill · 채울 수 있는 빈 구간이 없어요. · {} skipped",
                     outcome.result.skipped
@@ -385,7 +736,8 @@ fn run_marker_command(
             } else {
                 outcome.result.message.clone()
             };
-            for skip in &outcome.skipped {
+            let skip_limit = if method == FillMethod::PatternBased { 3 } else { usize::MAX };
+            for skip in outcome.skipped.iter().take(skip_limit) {
                 message.push_str(&format!(
                     " · {} {}–{}: {}",
                     tak_core::tak::uid_hex(&skip.uid),
@@ -394,11 +746,8 @@ fn run_marker_command(
                     edit_reason(&skip.reason)
                 ));
             }
-            if request.method == FillMethod::PatternBased
-                && request.references.len() == 2
-                && outcome.patch.is_some()
-            {
-                message.push_str(" · 2 refs (twist estimated)");
+            if outcome.skipped.len() > skip_limit {
+                message.push_str(&format!(" · 외 {}구간", outcome.skipped.len() - skip_limit));
             }
             Ok((outcome.patch, message))
         }
@@ -427,6 +776,169 @@ fn run_marker_command(
             Ok((outcome.patch, message))
         }
     }
+}
+
+fn check_local_edit_stamp(path: &Path, stamp: Option<&views::SourceStamp>) -> Result<PathBuf, String> {
+    let expected = stamp.and_then(|s| s.lock().ok()?.clone())
+        .ok_or("파일을 처음 연 시각을 확인할 수 없어요.")?;
+    let canonical = tak_core::takm::canonical_target(path).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if expected != (canonical.clone(), meta.len(), meta.modified().ok()) {
+        return Err("파일을 연 뒤 원본이 바뀌었어요. 다시 열어 주세요.".into());
+    }
+    Ok(canonical)
+}
+
+fn validate_prepared_marker_source(
+    path: &Path,
+    stamp: Option<&views::SourceStamp>,
+    native: Option<&NativeEditStamp>,
+    expected: Option<&FileVersion>,
+    content: Option<&NativeContentCheck>,
+) -> Result<(), String> {
+    check_local_edit_stamp(path, stamp)?;
+    if native.is_some_and(|known| NativeEditStamp::capture(path).as_ref() != Some(known))
+        || !content.map_or_else(
+            || expected.is_some_and(|known| FileVersion::capture(path).ok().as_ref() == Some(known)),
+            |content| content.matches(path),
+        )
+        || native.is_some_and(|known| NativeEditStamp::capture(path).as_ref() != Some(known))
+    {
+        return Err(edit_error(EditError::FileChangedOnDisk));
+    }
+    check_local_edit_stamp(path, stamp)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+struct PatternReadGuard {
+    // Release deny-write before waking a queued Comment or Save writer.
+    source: std::fs::File,
+    _writers: Option<std::fs::File>,
+}
+
+#[cfg(windows)]
+fn guard_pattern_source(path: &Path, metadata_only: bool) -> Result<PatternReadGuard, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ};
+    let writers = if tak_core::takm::is_takm_path(path) && !tak_core::takm::in_input(path) {
+        Some(tak_core::takm::lock_path(path).map_err(|e| e.to_string())?)
+    } else { None };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ);
+    if metadata_only {
+        options.access_mode(FILE_READ_ATTRIBUTES);
+    }
+    let source = options.open(path)
+        .map_err(|err| if err.raw_os_error() == Some(32) {
+            "다른 프로그램에서 원본을 쓰고 있어요. 쓰기가 끝난 뒤 다시 눌러 주세요.".to_owned()
+        } else { err.to_string() })?;
+    Ok(PatternReadGuard { source, _writers: writers })
+}
+
+#[cfg(windows)]
+fn open_pattern_source(
+    path: &Path, timing: Option<&edit_bench::Timing>, metadata_only: bool,
+) -> Result<PatternReadGuard, String> {
+    mark(timing, Stamp::SourceOpenStart);
+    let guard = guard_pattern_source(path, metadata_only)?;
+    mark(timing, Stamp::SourceOpenEnd);
+    Ok(guard)
+}
+
+fn calculate_marker_edit(
+    snapshot: &DocumentSnapshot,
+    session: &PreparedSession,
+    data: &ViewData,
+    command: MarkerCommand,
+    timing: Option<&edit_bench::Timing>,
+    prepared: Option<&PreparedPattern>,
+    verified_hides: Option<&[SampleHide]>,
+) -> Result<EditDone, String> {
+    let started = Instant::now();
+    mark(timing, Stamp::CalculationStart);
+    let prepared = prepared.filter(|ready| ready.matches(snapshot));
+    if prepared.is_some() { mark(timing, Stamp::PreparedHit); }
+    let (patch, message) = run_marker_command(snapshot, session, command, timing, prepared)?;
+    trace_timing("edit calculation", started);
+    if patch.is_none() { mark(timing, Stamp::CalculationEnd); }
+    let rebuilding = Instant::now();
+    let view = if let Some(patch) = &patch {
+        mark(timing, Stamp::RebuildStart);
+        let view = match verified_hides {
+            Some(hides) => data.rebuild_verified_marker_patch(patch, hides),
+            None => data.rebuild_marker_patch(patch),
+        }.map_err(edit_error)?;
+        mark(timing, Stamp::RebuildEnd);
+        Some(view)
+    } else {
+        None
+    };
+    trace_timing("edit view rebuild", rebuilding);
+    Ok(EditDone { patch, view, message, prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })
+}
+
+fn read_marker_input(
+    path: &Path,
+    data: &ViewData,
+    remote: Option<crate::ssh::RemoteDocument>,
+    stamp: Option<&views::SourceStamp>,
+    prepare_content: bool,
+) -> Result<Prepared, String> {
+    if let Some(remote) = remote {
+        let (input, _) = remote.streams.prepare(path, remote.file_size)?;
+        let mut shown = data.take.clone();
+        shown.path = path.to_path_buf();
+        if !input.matches_shown_take(&shown) {
+            return Err("화면과 서버의 마커가 달라요. 다시 열어 주세요.".into());
+        }
+        let creation = Arc::new(CreationStreams::from_streams(
+            remote.streams.nodes.to_vec(), remote.streams.channels.to_vec(),
+        ));
+        return Ok(Prepared {
+            input,
+            session: PreparedSession { _original_version: None, current_version: None, creation },
+            content: None,
+        });
+    }
+    let prepared = read_local_marker_input(path, data, stamp, prepare_content)?;
+    validate_initial_marker_source(path, stamp, prepared.session.current_version.as_ref())?;
+    Ok(prepared)
+}
+
+fn read_local_marker_input(
+    path: &Path,
+    data: &ViewData,
+    stamp: Option<&views::SourceStamp>,
+    prepare_content: bool,
+) -> Result<Prepared, String> {
+    let canonical = check_local_edit_stamp(path, stamp)?;
+    let (input, before, creation, content) =
+        PreparedInput::read_local_edit_with_check(path, canonical, prepare_content).map_err(edit_error)?;
+    if !input.matches_shown_take(&data.take) {
+        return Err("화면의 마커와 원본이 달라요. 다시 열어 주세요.".into());
+    }
+    Ok(Prepared {
+        input,
+        content,
+        session: PreparedSession {
+            _original_version: Some(before.clone()),
+            current_version: Some(before),
+            creation: Arc::new(creation),
+        },
+    })
+}
+
+fn validate_initial_marker_source(
+    path: &Path,
+    stamp: Option<&views::SourceStamp>,
+    before: Option<&FileVersion>,
+) -> Result<(), String> {
+    let after = FileVersion::capture(path).map_err(edit_error)?;
+    if before != Some(&after) || check_local_edit_stamp(path, stamp).is_err() {
+        return Err("원본을 읽는 동안 파일이 바뀌었어요. 다시 열어 주세요.".into());
+    }
+    Ok(())
 }
 
 fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
@@ -1369,6 +1881,7 @@ impl TakViewerApp {
         if view.edit_document.is_none() || view.data.is_none() {
             return Some("이 파일은 편집할 수 없어요.");
         }
+        if view.edit_refresh.is_some() { return Some(PATTERN_REFRESH); }
         if (self.no_persist && !(self.remote_write_probe && view.remote.is_some()) && !allow_capture)
             || self.dirty_prompt.is_some()
             || self.hold.is_some()
@@ -1376,7 +1889,6 @@ impl TakViewerApp {
             || view.remote_loading.is_some()
             || view.loading.is_some()
             || view.waiting_shared_path().is_some()
-            || view.edit_refresh.is_some()
             || self.marker_job_running(slot)
             || self.marker_saving(slot)
         {
@@ -1396,11 +1908,189 @@ impl TakViewerApp {
         None
     }
 
+    pub(super) fn advance_pattern_preparation(&mut self, ctx: &egui::Context) {
+        let tools = self.pattern_edit_tools_slot.take();
+        if self.no_persist {
+            return;
+        }
+        if tools == Some(self.active) {
+            self.prepare_pattern(ctx, self.active, &[], false);
+        } else {
+            self.pattern_cache.clear();
+        }
+    }
+
+    pub(super) fn pattern_status(&self) -> Option<&'static str> {
+        (!self.no_persist && self.view().edit_refresh.is_some()).then_some(PATTERN_REFRESH)
+    }
+
+    pub(super) fn suspend_pattern_build(&mut self) {
+        if matches!(self.pattern_cache.0, Some((_, PatternState::Building { .. }))) {
+            self.pattern_cache.clear();
+        }
+    }
+
+    pub(super) fn suspend_pattern_build_if_busy(&mut self) {
+        if matches!(self.pattern_cache.0, Some((_, PatternState::Building { .. }))) && self.pattern_view_busy() {
+            self.suspend_pattern_build();
+        }
+    }
+
+    fn pattern_view_busy(&self) -> bool {
+        self.open_views().iter().any(|&k| {
+            let view = &self.views[k];
+            view.pb.playing || view.loading.is_some() || view.remote_loading.is_some()
+                || view.waiting_shared_path().is_some()
+        })
+    }
+
+    pub(super) fn prepare_pattern(
+        &mut self,
+        ctx: &egui::Context,
+        slot: usize,
+        hides: &[SampleHide],
+        benchmark: bool,
+    ) -> Option<(std::time::Duration, usize, usize, usize)> {
+        let view = &self.views[slot];
+        let session = view.edit_document.as_ref()?;
+        let document = session.lock().ok()?.clone();
+        let key = PatternKey {
+            file: view.file_id, document: document.id(), revision: document.revision(),
+            hides: hides.to_vec(),
+        };
+        self.pattern_cache.poll(&key);
+        if let Some((_, state)) = self.pattern_cache.0.as_ref().filter(|(_, state)| !matches!(state, PatternState::Previous(_))) {
+            return match state {
+                PatternState::Ready(ready) => Some((
+                    ready.built, ready.solve.input.long_cache_bytes(), ready.solve.input.workspace_bytes(),
+                    ready.solve.input.composition_cache_bytes(),
+                )),
+                _ => None,
+            };
+        }
+        let data = view.data.as_ref()?;
+        if self.marker_ui[slot].pattern_painted_file != Some(view.file_id)
+            || self.marker_command_block(slot, benchmark, false).is_some()
+            || self.pattern_view_busy()
+        {
+            return None;
+        }
+        let frames = usize::try_from(data.end_frame.saturating_sub(data.start_frame).saturating_add(1)).ok()?;
+        if data.take.file_size > PREPARE_FILE_LIMIT
+            || !PreparedPattern::fits(frames, data.markers.len())
+            || (!document.snapshot().is_loaded()
+                && (view.remote.is_some() || tak_core::takm::is_takm_path(document.source_path())))
+        {
+            self.pattern_cache.clear();
+            self.pattern_cache.0 = Some((key, PatternState::Unavailable));
+            return None;
+        }
+        if !self.start_pattern_worker(ctx, key, document, data.clone(), view.source_stamp.clone()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        None
+    }
+
+    fn start_pattern_worker(
+        &mut self,
+        ctx: &egui::Context,
+        key: PatternKey,
+        mut document: tak_core::edit::EditDocument,
+        data: Arc<ViewData>,
+        stamp: Option<views::SourceStamp>,
+    ) -> bool {
+        let (permit, previous) = match self.pattern_cache.0.take() {
+            Some((_, PatternState::Previous(PreparedSolve { input, _permit }))) => (_permit, Some(input)),
+            None => {
+                let Some(permit) = PatternPermit::acquire() else { return false };
+                (permit, None)
+            }
+            _ => unreachable!("preparation already in progress"),
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let wake = ctx.clone();
+        let hides = key.hides.clone();
+        let revision = key.revision;
+        let mut trace = self.bench_pattern_trace.take();
+        std::thread::spawn(move || {
+            if let Some(trace) = &mut trace { trace.phase("worker_setup"); }
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                };
+                // Background mode lowers CPU, I/O and memory scheduling priority.
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+            // Let a play/open action in the triggering UI frame cancel the worker before it
+            // allocates or reads the file.
+            if let Some(trace) = &mut trace { trace.phase("cancel_window"); }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let started = Instant::now();
+            let build = || -> Result<Option<WarmPattern>, String> {
+                if stop.load(Ordering::Acquire) { return Ok(None); }
+                let mut source = None;
+                let raw = if document.snapshot().is_loaded() {
+                    None
+                } else {
+                    if let Some(trace) = &mut trace { trace.phase("source_read"); }
+                    let before = NativeEditStamp::capture(document.source_path());
+                    let mut raw = read_marker_input(document.source_path(), &data, None, stamp.as_ref(), true)?;
+                    source = before.filter(|before| {
+                        NativeEditStamp::capture(document.source_path()).as_ref() == Some(before)
+                    });
+                    if let Some(trace) = &mut trace { trace.phase("document_setup"); }
+                    if !hides.is_empty() {
+                        raw.input = raw.input.with_benchmark_sample_hides(&hides).map_err(edit_error)?;
+                    }
+                    document.install_prepared(revision, raw.input.clone()).map_err(edit_error)?;
+                    Some(raw)
+                };
+                if stop.load(Ordering::Acquire) { return Ok(None); }
+                if let Some(trace) = &mut trace { trace.phase("solver_prepare"); }
+                let snapshot = document.snapshot();
+                let input = match previous {
+                    Some(previous) => previous.refresh(&snapshot),
+                    None => PreparedPattern::new(&snapshot),
+                }.map_err(edit_error)?;
+                Ok(input.map(|input| {
+                    WarmPattern {
+                        raw,
+                        source,
+                        verified_view: Arc::downgrade(&data),
+                        solve: PreparedSolve { input, _permit: permit },
+                        built: started.elapsed(),
+                    }
+                }))
+            };
+            let result = build().ok().flatten();
+            if let Some(trace) = &mut trace { trace.phase("worker_reply"); }
+            let _ = tx.send(result);
+            wake.request_repaint();
+            if let Some(trace) = trace { trace.finish(); }
+        });
+        self.pattern_cache.0 = Some((key, PatternState::Building { rx, cancelled }));
+        true
+    }
+
+    pub(super) fn pattern_preparation_started(&self) -> bool {
+        matches!(self.pattern_cache.0, Some((_, PatternState::Building { .. } | PatternState::Ready(_))))
+    }
+
+    fn pattern_preparation_unavailable(&self) -> bool {
+        matches!(self.pattern_cache.0, Some((_, PatternState::Unavailable)))
+    }
+
     fn start_marker_command(&mut self, ctx: &egui::Context, slot: usize, command: MarkerCommand) {
         self.views[slot].sync_shared();
         let now = ctx.input(|i| i.time);
         let is_label = matches!(command, MarkerCommand::Label { .. });
-        let allow_capture = is_label && self.label_shot_in_progress(slot);
+        let benchmark = self.edit_benchmark.as_ref().filter(|_| {
+            matches!(command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
+        });
+        let allow_capture = (is_label && self.label_shot_in_progress(slot)) || benchmark.is_some();
         let legacy_notice = !is_label;
         if let Some(reason) = self.marker_command_block(slot, allow_capture, legacy_notice) {
             self.takm_note = Some((reason.into(), now));
@@ -1417,59 +2107,155 @@ impl TakViewerApp {
         let Ok(doc) = document.lock() else { return };
         let (id, revision, loaded) = (doc.id(), doc.revision(), doc.snapshot().is_loaded());
         let path = doc.source_path().to_path_buf();
+        let worker_doc = doc.clone();
         drop(doc);
+        let key = PatternKey {
+            file: view.file_id, document: id, revision,
+            hides: benchmark.map_or_else(Vec::new, |bench| bench.hides.to_vec()),
+        };
+        let ready = if command.is_pattern_fill() {
+            self.pattern_cache.take(&key)
+        } else {
+            self.pattern_cache.clear();
+            None
+        };
         if loaded {
-            self.start_prepared_command(ctx, slot, id, command);
+            let solve = ready.map(|ready| {
+                drop_later(ready.raw);
+                (key, ready.solve)
+            });
+            self.start_prepared_command(ctx, slot, id, command, solve);
             return;
         }
         let remote = view.remote.as_ref().and_then(|location| self.ssh.documents.get(location)).cloned();
-        if view.remote.is_some() && remote.is_none() {self.takm_note=Some(("서버 편집 자료가 없어요. SSH 목록에서 파일을 다시 열어 주세요.".into(),now));return;}
+        if view.remote.is_some() && remote.is_none() {
+            drop_later(ready);
+            self.takm_note=Some(("서버 편집 자료가 없어요. SSH 목록에서 파일을 다시 열어 주세요.".into(),now));
+            return;
+        }
         let stamp = view.source_stamp.clone();
+        if command.is_pattern_fill() && remote.is_none() {
+            let selection = command.selection().clone();
+            let benchmark = benchmark.cloned();
+            if ready.is_none() {
+                self.takm_note = Some(("Getting markers ready…".into(), now));
+            }
+            let wake = ctx.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let timing = benchmark.as_ref().map(|bench| &bench.timing);
+                let result = (|| {
+                    #[cfg(windows)]
+                    let wsl_stamp = ready.as_ref()
+                        .filter(|ready| is_wsl_share(&path)
+                            && ready.raw.as_ref().is_some_and(|raw| raw.content.is_some()))
+                        .and_then(|ready| ready.source.as_ref())
+                        .filter(|source| source.changed.0 > 0)
+                        .cloned();
+                    #[cfg(not(windows))]
+                    let wsl_stamp: Option<NativeEditStamp> = None;
+                    #[cfg(windows)]
+                    let mut source_guard = if wsl_stamp.is_none() {
+                        Some(open_pattern_source(&path, timing, false)?)
+                    } else {
+                        None
+                    };
+                    let (raw, warmed, verified) = if let Some(WarmPattern {
+                        raw: Some(raw), source, verified_view, solve, ..
+                    }) = ready {
+                        let verified = verified_view.ptr_eq(&Arc::downgrade(&data));
+                        (raw, Some((source, solve)), verified)
+                    } else {
+                        let started = Instant::now();
+                        mark(timing, Stamp::PrepareStart);
+                        let mut raw = read_local_marker_input(&path, &data, stamp.as_ref(), false)?;
+                        trace_timing("prepare read", started);
+                        mark(timing, Stamp::PrepareReadEnd);
+                        if let Some(bench) = benchmark.as_ref().filter(|bench| !bench.hides.is_empty()) {
+                            raw.input = raw.input.with_benchmark_sample_hides(&bench.hides).map_err(edit_error)?;
+                        }
+                        (raw, None, true)
+                    };
+                    let mut document = worker_doc;
+                    document.install_prepared(revision, raw.input).map_err(edit_error)?;
+                    let verified_hides = verified.then(|| benchmark.as_ref().map_or(&[][..], |bench| &bench.hides));
+                    let mut done = std::thread::scope(|scope| {
+                        #[cfg(windows)]
+                        let wsl_open = wsl_stamp.as_ref().map(|expected| {
+                            let path = &path;
+                            let opening = scope.spawn(move || {
+                                let guard = open_pattern_source(path, timing, true)?;
+                                mark(timing, Stamp::PrepareStart);
+                                expected.check_wsl(NativeEditStamp::from_file(&guard.source))?;
+                                mark(timing, Stamp::PrepareReadEnd);
+                                mark(timing, Stamp::PrepareEnd);
+                                Ok::<_, String>(guard)
+                            });
+                            (expected, opening)
+                        });
+                        let validation = wsl_stamp.is_none().then(|| scope.spawn(|| {
+                            let started = Instant::now();
+                            let expected = raw.session.current_version.as_ref();
+                            let checked = if let Some((source, _)) = &warmed {
+                                mark(timing, Stamp::PrepareStart);
+                                let verified = validate_prepared_marker_source(
+                                    &path, stamp.as_ref(), source.as_ref(), expected, raw.content.as_ref(),
+                                );
+                                mark(timing, Stamp::PrepareReadEnd);
+                                verified
+                            } else {
+                                validate_initial_marker_source(&path, stamp.as_ref(), expected)
+                            };
+                            trace_timing("prepare source recheck", started);
+                            mark(timing, Stamp::PrepareEnd);
+                            checked
+                        }));
+                        let calculated = calculate_marker_edit(
+                            &document.snapshot(), &raw.session, &data, command, timing,
+                            warmed.as_ref().map(|(_, solve)| &solve.input),
+                            verified_hides,
+                        );
+                        if let Some(validation) = validation {
+                            validation.join().map_err(|_| "원본 확인이 중단됐어요.".to_owned())??;
+                        }
+                        #[cfg(windows)]
+                        if let Some((source, opening)) = wsl_open {
+                            source_guard = Some(opening.join().map_err(|_| "원본 확인이 중단됐어요.".to_owned())??);
+                            mark(timing, Stamp::SourceRecheckStart);
+                            source.check_wsl(NativeEditStamp::capture_wsl(&path))?;
+                            mark(timing, Stamp::SourceRecheckEnd);
+                        }
+                        calculated
+                    })?;
+                    done.reuse_pattern = warmed.map(|(_, solve)| (key, solve));
+                    #[cfg(windows)]
+                    { done.source_guard = source_guard; }
+                    done.prepared = Some((document, raw.session));
+                    Ok::<_, String>(done)
+                })();
+                let _ = tx.send(result);
+                wake.request_repaint();
+            });
+            self.marker_ui[slot].job = Some(MarkerJob::Edit { document: id, selection, rx });
+            return;
+        }
+        let benchmark = benchmark.cloned();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let prepare = || -> Result<Prepared, String> {
-                if let Some(remote) = remote {
-                    let (input, _) = remote.streams.prepare(&path, remote.file_size)?;
-                    let mut shown=data.take.clone(); shown.path=path.clone();
-                    if !input.matches_shown_take(&shown) { return Err("화면과 서버의 마커가 달라요. 다시 열어 주세요.".into()); }
-                    let creation = Arc::new(CreationStreams::from_streams(remote.streams.nodes.to_vec(), remote.streams.channels.to_vec()));
-                    return Ok(Prepared { input, session:PreparedSession { _original_version:None, current_version:None, creation } });
-                }
-                let expected = stamp
-                    .as_ref()
-                    .and_then(|s| s.lock().ok()?.clone())
-                    .ok_or("파일을 처음 연 시각을 확인할 수 없어요.")?;
-                let canonical_path = tak_core::takm::canonical_target(&path).map_err(|e| e.to_string())?;
-                let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                if expected != (canonical_path, meta.len(), meta.modified().ok()) {
-                    return Err("파일을 연 뒤 원본이 바뀌었어요. 다시 열어 주세요.".into());
-                }
-                let before = FileVersion::capture(&path).map_err(edit_error)?;
-                let (input, _) = PreparedInput::read_from_path(&path).map_err(edit_error)?;
-                if !input.matches_shown_take(&data.take) {
-                    return Err("화면의 마커와 원본이 달라요. 다시 열어 주세요.".into());
-                }
-                let creation =
-                    Arc::new(CreationStreams::read_from_path(&path).map_err(edit_error)?);
-                let after = FileVersion::capture(&path).map_err(edit_error)?;
-                let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                let canonical_path = tak_core::takm::canonical_target(&path).map_err(|e| e.to_string())?;
-                if before != after || expected != (canonical_path, meta.len(), meta.modified().ok()) {
-                    return Err("원본을 읽는 동안 파일이 바뀌었어요. 다시 열어 주세요.".into());
-                }
-                Ok(Prepared {
-                    input,
-                    session: PreparedSession {
-                        _original_version: Some(before.clone()),
-                        current_version: Some(before),
-                        creation,
-                    },
-                })
-            };
-            let result = prepare();
+            let timing = benchmark.as_ref().map(|bench| &bench.timing);
+            mark(timing, Stamp::PrepareStart);
+            let result = read_marker_input(&path, &data, remote, stamp.as_ref(), false);
             trace_timing("prepare", started);
+            mark(timing, Stamp::PrepareReadEnd);
+            let result = result.and_then(|mut prepared| {
+                if let Some(bench) = benchmark.as_ref().filter(|bench| !bench.hides.is_empty()) {
+                    prepared.input = prepared.input.with_benchmark_sample_hides(&bench.hides).map_err(edit_error)?;
+                }
+                Ok(prepared)
+            });
+            mark(timing, Stamp::PrepareEnd);
             let _ = tx.send(result);
             wake.request_repaint();
         });
@@ -1488,8 +2274,10 @@ impl TakViewerApp {
         slot: usize,
         id: DocumentId,
         command: MarkerCommand,
+        prepared_pattern: Option<(PatternKey, PreparedSolve)>,
     ) {
         let Some(session) = self.marker_sessions.get(&id).cloned() else {
+            drop_later(prepared_pattern);
             self.takm_note = Some((
                 "원본 편집 정보를 찾을 수 없어요. 다시 열어 주세요.".into(),
                 ctx.input(|i| i.time),
@@ -1502,34 +2290,28 @@ impl TakViewerApp {
             .as_ref()
             .and_then(|d| d.lock().ok().map(|d| d.snapshot()))
         else {
+            drop_later(prepared_pattern);
             return;
         };
         let Some(data) = view.data.clone() else {
+            drop_later(prepared_pattern);
             return;
         };
         let selection = command.selection().clone();
+        let timing = self.edit_benchmark.as_ref().filter(|_| {
+            matches!(command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
+        }).map(|bench| bench.timing.clone());
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let started = Instant::now();
-            let result =
-                run_marker_command(&snapshot, &session, command).and_then(|(patch, message)| {
-                    trace_timing("edit calculation", started);
-                    let rebuilding = Instant::now();
-                    let new_view = match &patch {
-                        Some(patch) => Some(
-                            data.rebuild_markers(&patch.after_snapshot())
-                            .map_err(edit_error)?,
-                        ),
-                        None => None,
-                    };
-                    trace_timing("edit view rebuild", rebuilding);
-                    Ok(EditDone {
-                        patch,
-                        view: new_view,
-                        message,
-                    })
-                });
+            let result = calculate_marker_edit(
+                &snapshot, &session, &data, command, timing.as_ref(),
+                prepared_pattern.as_ref().map(|(_, ready)| &ready.input),
+                None,
+            ).map(|mut done| {
+                done.reuse_pattern = prepared_pattern;
+                done
+            });
             let _ = tx.send(result);
             wake.request_repaint();
         });
@@ -1575,7 +2357,7 @@ impl TakViewerApp {
                         let same = self.views[slot].edit_document.as_ref().is_some_and(|s| {
                             s.lock()
                                 .ok()
-                                .is_some_and(|d| d.id() == document && d.revision() == revision)
+                                .is_some_and(|d| d.id() == document && d.revision() == revision && !d.snapshot().is_loaded())
                         });
                         if !same || (!self.marker_ui[slot].detached_job_selection
                             && self.views[slot].edit_selection_state() != *command.selection())
@@ -1596,8 +2378,9 @@ impl TakViewerApp {
                             .and_then(|mut d| d.install_prepared(revision, prepared.input).ok())
                             .is_some();
                         if installed {
+                            mark(self.edit_bench_timing(slot), Stamp::PrepareInstalled);
                             self.marker_sessions.insert(document, prepared.session);
-                            self.start_prepared_command(ctx, slot, document, command);
+                            self.start_prepared_command(ctx, slot, document, command, None);
                         }
                     }
                 },
@@ -1618,7 +2401,7 @@ impl TakViewerApp {
                             Some(("마커 편집이 중단됐어요.".into(), ctx.input(|i| i.time)))
                     }
                     Ok(Err(reason)) => self.takm_note = Some((reason, ctx.input(|i| i.time))),
-                    Ok(Ok(done)) => {
+                    Ok(Ok(mut done)) => {
                         let same = self.views[slot]
                             .edit_document
                             .as_ref()
@@ -1632,32 +2415,61 @@ impl TakViewerApp {
                             ));
                             continue;
                         }
+                        if let Some((prepared, session)) = done.prepared.take() {
+                            let mut current = self.views[slot].edit_document.as_ref()
+                                .and_then(|doc| doc.lock().ok());
+                            let matches = current.as_ref().is_some_and(|doc| {
+                                doc.id() == document && doc.revision() == prepared.revision()
+                                    && !doc.snapshot().is_loaded()
+                            });
+                            if !matches {
+                                drop_later(Some((prepared, session, done)));
+                                continue;
+                            }
+                            **current.as_mut().expect("matching document is locked") = prepared;
+                            drop(current);
+                            self.marker_sessions.insert(document, session);
+                        }
                         let retained_selection = self.marker_ui[slot].detached_job_selection
                             .then(|| self.views[slot].edit_selection_state());
                         if let Some(patch) = done.patch {
+                            mark(self.edit_bench_timing(slot), Stamp::CommitStart);
                             match self.commit_marker_edit(slot, Arc::new(patch)) {
                                 Ok(()) => {
+                                    mark(self.edit_bench_timing(slot), Stamp::CommitEnd);
                                     if let Some(selection) = retained_selection {
                                         self.views[slot].edit_selection = Some(selection);
                                     }
                                     if let Some(view) = done.view {
                                         if let Err(error) = self.publish_marker_view(slot, view) {
+                                            drop_later(done.reuse_pattern);
                                             self.takm_note =
                                                 Some((edit_error(error), ctx.input(|i| i.time)));
                                             continue;
                                         }
+                                        mark(self.edit_bench_timing(slot), Stamp::PublishEnd);
                                     }
                                 }
                                 Err(error) => {
                                     drop_later(done.view);
+                                    drop_later(done.reuse_pattern);
                                     self.takm_note =
                                         Some((edit_error(error), ctx.input(|i| i.time)));
                                     continue;
                                 }
                             }
                         }
+                        if let Some((key, prepared)) = done.reuse_pattern {
+                            if slot == self.active && self.views[slot].file_id == key.file {
+                                self.pattern_cache.clear();
+                                self.pattern_cache.0 = Some((key, PatternState::Previous(prepared)));
+                            } else {
+                                drop_later(Some(prepared));
+                            }
+                        }
                         self.marker_ui[slot].detached_job_selection = false;
                         self.takm_note = Some((done.message, ctx.input(|i| i.time)));
+                        mark(self.edit_bench_timing(slot), Stamp::Ready);
                     }
                 },
                 MarkerJob::Refresh {
@@ -1926,9 +2738,10 @@ impl TakViewerApp {
         });
         ui.labeling.blocked_reason = if data.is_preview() {
             Some("전체 마커를 읽은 뒤 편집해 주세요.".to_owned())
+        } else if view.edit_refresh.is_some() {
+            Some(PATTERN_REFRESH.to_owned())
         } else if self.dirty_prompt.is_some()
             || busy
-            || view.edit_refresh.is_some()
             || view.loading.is_some()
             || view.waiting_shared_path().is_some()
         {
@@ -1936,14 +2749,9 @@ impl TakViewerApp {
         } else {
             None
         };
-        ui.tools.selected_tracks = view
-            .ordered_selection()
-            .into_iter()
+        ui.tools.selected_tracks = view.ordered_selection().into_iter()
             .filter_map(|index| data.markers.get(index))
-            .map(|m| TrackChoice {
-                uid: m.uid,
-                name: m.name.clone(),
-            })
+            .map(|marker| TrackChoice { uid: marker.uid, name: marker.name.clone() })
             .collect();
         ui.tools.editable_track_count = data.markers.len();
         ui.tools.range = view
@@ -2029,6 +2837,12 @@ impl TakViewerApp {
         if self.views[slot].data.is_none() {
             ui.label("Open a take to start.");
             return;
+        }
+        if ui.is_visible() && !ui.is_sizing_pass() {
+            self.pattern_edit_tools_slot = Some(slot);
+            if self.pattern_cache.0.is_none() && !self.views[slot].pb.playing && !self.no_persist {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
         self.refresh_marker_ui(slot);
         if let Some(action) = edit_tools::show(ui, &self.marker_ui[slot].tools) {
@@ -2414,7 +3228,7 @@ impl TakViewerApp {
             method,
             scope,
             range: tools.range,
-            max_gap: tools.parsed_max_gap().unwrap(),
+            max_gap: tools.parsed_max_gap().unwrap_or_default(),
             selection: self.views[slot].edit_selection_state(),
         };
         self.start_marker_command(ctx, slot, command);
@@ -2576,6 +3390,24 @@ mod integration_tests {
         app
     }
 
+    #[test]
+    fn marker_refresh_without_undo_blocks_edit_tools_and_labeling_with_a_neutral_message() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        app.no_persist = false;
+        assert!(app.history.undo.is_empty());
+        assert_eq!(app.pattern_status(), None);
+        let revision = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().revision();
+        app.views[0].edit_refresh = Some(revision);
+        app.refresh_marker_ui(0);
+        let wait = Some("마커 화면을 갱신 중이에요. 끝나면 다시 눌러 주세요.");
+        assert_eq!(app.pattern_status(), wait);
+        assert_eq!(app.marker_command_block(0, false, false), wait);
+        assert_eq!(app.marker_ui[0].labeling.blocked_reason.as_deref(), wait);
+        assert_eq!(app.marker_ui[0].tools.fill_reason_for(edit_tools::FillScope::SelectedRange, FillMethod::PatternBased), wait);
+        assert_eq!(app.marker_ui[0].tools.smooth_reason(edit_tools::SmoothScope::SelectedRange), wait);
+    }
+
     fn prepared_app(ctx: &egui::Context) -> TakViewerApp {
         use tak_core::edit::{DocumentInput, RawSample, RawTrack, RecordBytes};
         let app = labeling_app(ctx);
@@ -2593,6 +3425,314 @@ mod integration_tests {
             }).unwrap();
         }
         app
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native_first_pattern_press_holds_the_verified_file_until_publication() {
+        let dir = tak_core::test_support::TempDir::new("verified_pattern_press");
+        let path = dir.join("take.tak");
+        std::fs::write(&path, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.open_in(&ctx, 0, path.clone());
+        wait_for(&ctx, &mut app, |a| a.views[0].data.as_ref().is_some_and(|v| !v.is_preview() && !v.analog_pending)
+            && a.views[0].analog_rx.is_none());
+        let index = app.views[0].data.as_ref().unwrap().markers.iter().position(|m| m.name == "A").unwrap();
+        app.views[0].select(index, false);
+        app.fill_markers(&ctx, 0, edit_tools::FillScope::SelectedTracksAllFrames, FillMethod::PatternBased);
+        let Some(MarkerJob::Edit { document, selection, rx }) = app.marker_ui[0].job.take() else {
+            panic!("first press did not start: {:?}", app.takm_note)
+        };
+        let done = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let write = || std::fs::OpenOptions::new().write(true).open(&path);
+        assert_eq!(write().unwrap_err().raw_os_error(), Some(32));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(done)).ok().unwrap();
+        app.marker_ui[0].job = Some(MarkerJob::Edit { document, selection, rx });
+        app.poll_marker_jobs(&ctx);
+        assert!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot().is_loaded());
+        let writer = write().unwrap();
+        assert!(guard_pattern_source(&path, false).is_err());
+        drop(writer);
+    }
+
+    #[cfg(windows)]
+    fn check_changed_source_after_pattern_preparation(dir: &Path, wsl: bool) {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let path = dir.join("take.tak");
+        assert_eq!(is_wsl_share(&path), wsl);
+        let bytes = tak_core::sample_tak::sample_tak_for_label_walk();
+        std::fs::write(&path, &bytes).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (input, _) = PreparedInput::read_from_path(&path).unwrap();
+        let mut source = tak_core::edit::EditDocument::unloaded(path.clone());
+        source.install_prepared(source.revision(), input).unwrap();
+        let snapshot = source.snapshot();
+        let (offset, byte) = snapshot.tracks().flat_map(|track| track.samples.iter()).find_map(|sample| {
+            let mut hits = bytes.windows(16).enumerate().filter(|(_, bytes)| *bytes == sample.0);
+            let (offset, _) = hits.next()?;
+            hits.next().is_none().then_some((offset + 4, sample.0[4]))
+        }).expect("fixture has an identifiable marker sample");
+
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.open_in(&ctx, 0, path.clone());
+        wait_for(&ctx, &mut app, |a| {
+            a.views[0].data.as_ref().is_some_and(|v| !v.is_preview() && !v.analog_pending)
+                && a.views[0].analog_rx.is_none()
+        });
+        let data = app.views[0].data.clone().unwrap();
+        let index = data.markers.iter().position(|m| m.name == "A").unwrap();
+        app.views[0].select(index, false);
+        app.observe(true);
+        app.marker_ui[0].pattern_painted_file = Some(app.views[0].file_id);
+        let started = Instant::now();
+        while app.prepare_pattern(&ctx, 0, &[], true).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let Some((_, PatternState::Ready(ready))) = &app.pattern_cache.0 else { panic!("fixture did not prepare"); };
+        assert!(ready.raw.as_ref().is_some_and(|raw| raw.content.is_some()));
+        if wsl {
+            assert!(ready.source.as_ref().is_some_and(|stamp| stamp.changed.0 > 0));
+        }
+        let document = app.views[0].edit_document.clone().unwrap();
+        let revision = document.lock().unwrap().revision();
+        let undo = app.history.undo.len();
+
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.seek(SeekFrom::Start(offset as u64)).unwrap();
+        writer.write_all(&[byte ^ 1]).unwrap();
+        drop(writer);
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        app.fill_markers(&ctx, 0, edit_tools::FillScope::SelectedTracksAllFrames, FillMethod::PatternBased);
+        wait_for(&ctx, &mut app, settled);
+        assert_eq!(app.takm_note.as_ref().unwrap().0, edit_error(EditError::FileChangedOnDisk));
+        assert!(Arc::ptr_eq(&data, app.views[0].data.as_ref().unwrap()));
+        assert_eq!(document.lock().unwrap().revision(), revision);
+        assert!(!document.lock().unwrap().snapshot().is_loaded());
+        assert!(!app.views[0].marker_dirty());
+        assert_eq!(app.history.undo.len(), undo);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepared_pattern_refuses_a_changed_windows_local_take() {
+        let dir = tak_core::test_support::TempDir::new("changed_native_pattern");
+        check_changed_source_after_pattern_preparation(&dir, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicit Windows-accessible WSL scratch directory"]
+    fn prepared_pattern_refuses_a_changed_wsl_take() {
+        let directory = PathBuf::from(std::env::var_os("TAK_WSL_PATTERN_TEST_DIR")
+            .expect("set TAK_WSL_PATTERN_TEST_DIR to the approved scratch directory"));
+        let dir = tak_core::test_support::TempDir::new_in(&directory, "changed_wsl_pattern");
+        check_changed_source_after_pattern_preparation(&dir, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_pattern_press_refuses_an_open_writer_cold_and_prepared() {
+        for prepared in [false, true] {
+            let dir = tak_core::test_support::TempDir::new("pattern_refuses_writer");
+            let path = dir.join("take.tak");
+            std::fs::write(&path, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
+            let ctx = egui::Context::default();
+            let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+            app.open_in(&ctx, 0, path.clone());
+            wait_for(&ctx, &mut app, |a| {
+                a.views[0].data.as_ref().is_some_and(|v| !v.is_preview() && !v.analog_pending)
+                    && a.views[0].analog_rx.is_none()
+            });
+            let view = &app.views[0];
+            let data = view.data.clone().unwrap();
+            let index = data.markers.iter().position(|m| m.name == "A").unwrap();
+            app.views[0].select(index, false);
+            app.observe(true);
+            if prepared {
+                app.marker_ui[0].pattern_painted_file = Some(app.views[0].file_id);
+                let started = Instant::now();
+                while app.prepare_pattern(&ctx, 0, &[], true).is_none() {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let ready = matches!(&app.pattern_cache.0, Some((_, PatternState::Ready(_))));
+            assert_eq!(ready, prepared);
+            let document = app.views[0].edit_document.clone().unwrap();
+            let revision = document.lock().unwrap().revision();
+            assert!(!document.lock().unwrap().snapshot().is_loaded());
+            let undo = app.history.undo.len();
+            let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let press = |app: &mut TakViewerApp| {
+                app.fill_markers(&ctx, 0, edit_tools::FillScope::SelectedTracksAllFrames, FillMethod::PatternBased);
+                assert!(matches!(app.marker_ui[0].job, Some(MarkerJob::Edit { .. })));
+                wait_for(&ctx, app, settled);
+            };
+            press(&mut app);
+            assert_eq!(
+                app.takm_note.as_ref().unwrap().0,
+                "다른 프로그램에서 원본을 쓰고 있어요. 쓰기가 끝난 뒤 다시 눌러 주세요."
+            );
+            assert!(Arc::ptr_eq(&data, app.views[0].data.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
+            assert_eq!(document.lock().unwrap().revision(), revision);
+            assert!(!document.lock().unwrap().snapshot().is_loaded());
+            assert!(!app.views[0].marker_dirty());
+            assert_eq!(app.history.undo.len(), undo);
+
+            drop(writer);
+            press(&mut app);
+            assert!(app.views[0].marker_dirty(), "{:?}", app.takm_note);
+            assert_eq!(app.history.undo.len(), undo + 1);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_pattern_takm_check_serializes_comment_writers_and_releases_the_file_first() {
+        let dir = tak_core::test_support::TempDir::new("pattern_archive_writer");
+        let source = dir.join("take.tak");
+        std::fs::write(&source, tak_core::sample_tak::sample_tak()).unwrap();
+        let path = tak_core::takm::convert(&source, None).unwrap().out;
+        let guard = guard_pattern_source(&path, false).unwrap();
+        assert_eq!(std::fs::OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        let (start, started) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            start.send(()).unwrap();
+            let _lock = tak_core::takm::lock_path(&path).unwrap();
+            done.send(std::fs::OpenOptions::new().append(true).open(path).is_ok()).unwrap();
+        });
+        started.recv().unwrap();
+        assert!(result.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(guard);
+        assert!(result.recv_timeout(Duration::from_secs(10)).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the staged R01i review streams"]
+    fn pattern_review_publishes_frozen_coordinates_and_a_current_status() {
+        use crate::soft_render::{self, Textures};
+        use tak_core::edit::PreparedInput;
+
+        #[derive(serde::Deserialize)]
+        struct Oracle {
+            uid: Uid,
+            first: u32,
+            last: u32,
+            xyz: Vec<[f64; 3]>,
+        }
+
+        let dir = PathBuf::from(std::env::var_os("TAK_PATTERN_REVIEW_DIR").unwrap());
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let oracle: Oracle = serde_json::from_slice(&read("oracle.json")).unwrap();
+        let meta = read("meta.bin");
+        let mut baseline = None;
+        for name in ["clean", "case", "slash", "bar", "partial-record"] {
+            for warm in [false, true] {
+                let nodes = read(&format!("{name}.nodes"));
+                let channels = read(&format!("{name}.channels"));
+                let (input, take) = PreparedInput::read_from_streams(
+                    Path::new("pattern-review.takm"), nodes.len() + channels.len(), &nodes, &channels, &meta,
+                    Vec::new(),
+                ).unwrap();
+                let ctx = egui::Context::default();
+                let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+                let (_, rx) = mpsc::channel();
+                app.views[0].show(ViewData::build(take), rx, 10, 1.0, 0.0);
+                app.views[0].fresh = false;
+                let document = app.views[0].edit_document.as_ref().unwrap().clone();
+                let id = {
+                    let mut document = document.lock().unwrap();
+                    let revision = document.revision();
+                    document.install_prepared(revision, input).unwrap();
+                    document.id()
+                };
+                app.install_remote_marker_session(id, Arc::new(CreationStreams::from_streams(nodes, channels)));
+                let index = app.views[0].data.as_ref().unwrap().markers.iter()
+                    .position(|marker| marker.uid == oracle.uid).unwrap();
+                app.views[0].select(index, false);
+                app.views[0].range = Some((i64::from(oracle.first), i64::from(oracle.last)));
+                app.apply_panel_setting(0, &PanelSetting::Interpolation(FillMethod::PatternBased));
+                app.views[0].pb.set_frame(i64::from((oracle.first + oracle.last) / 2), 0.0);
+                app.observe(false);
+                let mut textures = Textures::default();
+                let mut paint = |app: &mut TakViewerApp, label: Option<&str>, time: f64| {
+                    let size = [1600, 960];
+                    let out = ctx.run(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32))),
+                        time: Some(time), focused: true, ..Default::default()
+                    }, |ctx| app.frame(ctx));
+                    textures.set(&out.textures_delta);
+                    if let Some(label) = label {
+                        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+                        let image = soft_render::paint(&primitives, &textures, size, out.pixels_per_point, crate::headless::CLEAR);
+                        let rgba: Vec<_> = image.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
+                        crate::shot::save_png(&dir.join(format!("{name}-{label}.png")), size[0], size[1], &rgba).unwrap();
+                    }
+                    textures.free(&out.textures_delta);
+                };
+                let capture = !warm && name == "partial-record";
+                if capture { paint(&mut app, Some("before"), 0.0); }
+                if warm {
+                    app.marker_ui[0].pattern_painted_file = Some(10);
+                    let started = Instant::now();
+                    while app.prepare_pattern(&ctx, 0, &[], true).is_none() {
+                        assert!(started.elapsed() < Duration::from_secs(10));
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                } else {
+                    app.pattern_cache.clear();
+                }
+                app.tools_action(&ctx, 0, EditToolsAction::Fill(edit_tools::FillScope::SelectedRange));
+                assert!(app.marker_job_running(0), "{name}: {:?}", app.takm_note);
+                if capture {
+                    let started = Instant::now();
+                    while !settled(&app) {
+                        assert!(started.elapsed() < Duration::from_secs(10));
+                        paint(&mut app, None, started.elapsed().as_secs_f64());
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                } else {
+                    wait_for(&ctx, &mut app, settled);
+                }
+                let status = &app.takm_note.as_ref().unwrap().0;
+                assert_eq!(status, "Pattern Based · 마커 1개 · 점 1501개 채움 · 빈 구간 0개 남음 · 긴 구간 보정으로 오차 추정을 표시하지 않은 구간 1개");
+                let snapshot = document.lock().unwrap().snapshot();
+                let samples = &snapshot.track(&oracle.uid).unwrap().samples;
+                let view = app.views[0].data.as_ref().unwrap();
+                let shown = view.take.trajectories.iter().find(|track| track.uid == oracle.uid).unwrap();
+                let mut max_mm: f64 = 0.0;
+                let mut bits = Vec::new();
+                for (index, expected) in oracle.xyz.iter().enumerate() {
+                    let frame = oracle.first + index as u32;
+                    let sample = samples[samples.binary_search_by_key(&frame, |s| s.frame()).unwrap()];
+                    let xyz = sample.xyz();
+                    assert!(xyz.iter().all(|x| x.is_finite()));
+                    assert_eq!(shown.xyz[shown.frames.binary_search(&frame).unwrap()], xyz);
+                    let delta = (0..3).map(|axis| (f64::from(xyz[axis]) - expected[axis]).powi(2)).sum::<f64>();
+                    max_mm = max_mm.max(delta.sqrt() * 1000.0);
+                    bits.push(xyz.map(f32::to_bits));
+                }
+                assert!(samples.windows(2).all(|pair| pair[0].frame() < pair[1].frame()));
+                assert!(max_mm < 0.01, "{name}: {max_mm} mm");
+                assert_eq!(baseline.get_or_insert_with(|| bits.clone()), &bits);
+                println!("{name} prepared={warm} samples={} max_mm={max_mm:.9} {status}", bits.len());
+                if capture {
+                    paint(&mut app, Some("after"), 1.0);
+                }
+            }
+        }
     }
 
     fn dirty_prepared_app(ctx: &egui::Context) -> TakViewerApp {
@@ -2847,7 +3987,7 @@ mod integration_tests {
         app.close_view(0);
         assert!(app.dirty_prompt.is_none());
         app.observe(true);
-        tx.send(Ok(EditDone { patch: Some(patch), view: Some(rebuilt), message: "completed after close".into() })).unwrap_or_else(|_| panic!("edit worker was lost"));
+        tx.send(Ok(EditDone { patch: Some(patch), view: Some(rebuilt), message: "completed after close".into(), prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })).unwrap_or_else(|_| panic!("edit worker was lost"));
         app.poll_overlay_marker_work(&ctx);
         let session = app.views[1].overlay_owner().unwrap().edit_document.as_ref().unwrap().clone();
         assert_eq!(session.lock().unwrap().revision(), after.revision());
@@ -4139,13 +5279,35 @@ mod integration_tests {
 
 
     #[test]
-    fn shift_c_uses_active_view_last_selection_even_with_cubic_selected() {
+    fn shift_c_uses_all_active_view_targets_even_with_cubic_selected() {
+        use tak_core::edit::{DocumentInput, RawSample, RawTrack, RecordBytes};
+
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
         for (slot, names) in [(0, ["A", "B", "C"]), (1, ["X", "Y", "Z"])] {
             let (_tx, rx) = mpsc::channel();
-            app.views[slot].show(views::sample_data(if slot == 0 { "a.tak" } else { "b.tak" }, &names), rx, slot + 1, 1.0, 0.0);
-            app.views[slot].range = Some((2, 4));
+            let mut take = views::sample_take(if slot == 0 { "a.tak" } else { "b.tak" }, &names);
+            take.end_frame = 99;
+            let tracks = take.trajectories.iter_mut().enumerate().map(|(index, track)| {
+                let samples: Vec<_> = (0..100).filter(|frame| {
+                    index == 1 || !((32..=34).contains(frame) || (60..=61).contains(frame))
+                }).map(|frame| RawSample::new(frame, [index as f32 * 0.1, 1.0, frame as f32 * 0.001])).collect();
+                track.frames = samples.iter().map(|sample| sample.frame()).collect();
+                track.xyz = samples.iter().map(|sample| sample.xyz()).collect();
+                RawTrack { uid: track.uid, name: track.name.clone(), label: None, samples: samples.into(),
+                    records: RecordBytes { node: Arc::from([]), translation_header: Arc::from([]), serialization_verified: true } }
+            }).collect();
+            app.views[slot].show(ViewData::build(take), rx, slot + 1, 1.0, 0.0);
+            app.views[slot].range = Some((32, 34));
+            let document = app.views[slot].edit_document.as_ref().unwrap().clone();
+            let mut document = document.lock().unwrap();
+            let revision = document.revision();
+            let input = PreparedInput::new(DocumentInput {
+                streams: Arc::from([]), nodes_prefix: Arc::from([]), channels_prefix: Arc::from([]),
+                tracks, labels: Vec::new(), first_frame: 0, last_frame: 99,
+            }).unwrap().with_pattern_source(100.0, Vec::new());
+            document.install_prepared(revision, input).unwrap();
+            app.install_remote_marker_session(document.id(), Arc::new(CreationStreams::from_streams(Vec::new(), Vec::new())));
         }
         app.views[0].select(0, false);
         app.views[0].select(1, true);
@@ -4153,6 +5315,7 @@ mod integration_tests {
         app.views[1].select(0, true);
         app.views[1].select(1, true);
         app.views[1].select(1, true); // removing the newest returns to index 0
+        dock::set_editor_layout(&mut app.dock, &dock::EditorLayout::Leaf { slots: vec![0, 1], active: 1 });
         app.active = 1;
         app.refresh_marker_ui(1);
         assert_eq!(app.marker_ui[1].tools.interpolation, FillMethod::Cubic);
@@ -4161,9 +5324,7 @@ mod integration_tests {
         let input = egui::RawInput { events: vec![event], ..Default::default() };
         let _ = ctx.run(input, |ctx| app.marker_keys(ctx));
         match &app.marker_ui[1].job {
-            Some(MarkerJob::Prepare { command: MarkerCommand::Fill { method, scope, selection, .. }, .. }) => {
-                assert_eq!(*method, FillMethod::PatternBased);
-                assert_eq!(*scope, CoreFillScope::Selected);
+            Some(MarkerJob::Edit { selection, .. }) => {
                 assert_eq!(*selection, expected);
                 assert_eq!(selection.order.last().copied(), selection.primary);
                 assert_eq!(selection.primary, Some(app.views[1].data.as_ref().unwrap().markers[0].uid));
@@ -4172,6 +5333,18 @@ mod integration_tests {
         }
         assert!(app.marker_ui[0].job.is_none());
         assert_eq!(app.views[0].primary, Some(1));
+        wait_for(&ctx, &mut app, |app| app.marker_ui[1].job.is_none());
+        assert!(app.takm_note.as_ref().unwrap().0.starts_with("Pattern Based"));
+        for uid in expected.selected {
+            let document = app.views[1].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
+            let samples = &document.track(&uid).unwrap().samples;
+            for frame in 32..=34 {
+                assert!(samples.binary_search_by_key(&frame, |sample| sample.frame()).is_ok());
+            }
+            for frame in 60..=61 {
+                assert!(samples.binary_search_by_key(&frame, |sample| sample.frame()).is_err());
+            }
+        }
     }
 
     #[test]

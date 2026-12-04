@@ -3,6 +3,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod interactive;
+pub(crate) use interactive::{prepare_workers, with_workers};
+
 const EXTRA_HELPERS: usize = 7;
 
 /// Separate process-wide budgets: callers always keep working, even when all helpers are busy.
@@ -11,9 +14,13 @@ impl HelperBudget {
     const fn new() -> Self { Self(AtomicUsize::new(0)) }
 
     fn reserve(&self, wanted: usize) -> Helpers<'_> {
+        self.reserve_with_limit(wanted, EXTRA_HELPERS)
+    }
+
+    fn reserve_with_limit(&self, wanted: usize, limit: usize) -> Helpers<'_> {
         let mut used = self.0.load(Ordering::Relaxed);
         loop {
-            let count = wanted.min(EXTRA_HELPERS.saturating_sub(used));
+            let count = wanted.min(limit.saturating_sub(used));
             if count == 0 { return Helpers { budget: self, count: 0 }; }
             match self.0.compare_exchange_weak(used, used + count, Ordering::Acquire, Ordering::Relaxed) {
                 Ok(_) => return Helpers { budget: self, count },
@@ -37,18 +44,26 @@ static IO_HELPERS: HelperBudget = HelperBudget::new();
 pub(crate) fn io_helpers(wanted: usize) -> Helpers<'static> { IO_HELPERS.reserve(wanted) }
 
 /// Threads for CPU work: the machine's cores, at most 8.
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }
 
 /// `items.iter().map(f).collect()`, spread over threads. Items are handed out one at a time,
 /// so a few long trajectories do not leave the other threads idle.
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    par_map_with_budget(items, f, &CPU_HELPERS, threads())
+    par_map_at_most(items, threads(), f)
+}
+
+pub(crate) fn par_map_at_most<T: Sync, R: Send>(
+    items: &[T], width: usize, f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    par_map_with_budget(items, f, &CPU_HELPERS, width)
 }
 
 fn par_map_with_budget<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync, budget: &HelperBudget, width: usize) -> Vec<R> {
-    let helpers = budget.reserve(width.min(items.len()).saturating_sub(1));
+    let pool = interactive::active_pool();
+    let wanted = width.min(items.len()).saturating_sub(1);
+    let helpers = budget.reserve_with_limit(wanted, pool.map_or(EXTRA_HELPERS, |pool| pool.len()));
     if helpers.len() == 0 {
         return items.iter().map(f).collect();
     }
@@ -62,12 +77,16 @@ fn par_map_with_budget<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync
         }
         out
     };
-    let mut parts: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..helpers.len()).map(|_| s.spawn(&work)).collect();
-        let mut parts = vec![work()];
-        parts.extend(workers.into_iter().map(|w| w.join().expect("worker thread panicked")));
-        parts
-    });
+    let mut parts = if let Some(pool) = pool {
+        pool.run(helpers.len(), &work)
+    } else {
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..helpers.len()).map(|_| s.spawn(&work)).collect();
+            let mut parts = vec![work()];
+            parts.extend(workers.into_iter().map(|w| w.join().expect("worker thread panicked")));
+            parts
+        })
+    };
     drop(helpers);
     let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
     for part in parts.iter_mut() {
@@ -82,6 +101,20 @@ fn par_map_with_budget<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync
 mod tests {
     use super::*;
     use std::sync::{Barrier, Mutex};
+
+    #[test]
+    fn nested_reservations_share_the_number_of_started_workers() {
+        for capacity in 0..=EXTRA_HELPERS {
+            let budget = HelperBudget::new();
+            let outer = budget.reserve_with_limit(1, capacity);
+            let inner = budget.reserve_with_limit(EXTRA_HELPERS, capacity);
+            assert_eq!(outer.len() + inner.len(), capacity);
+            assert_eq!(budget.reserve_with_limit(1, capacity).len(), 0);
+            drop(inner);
+            drop(outer);
+            assert_eq!(budget.reserve_with_limit(EXTRA_HELPERS, capacity).len(), capacity);
+        }
+    }
 
     #[test]
     fn same_as_plain_map_in_order() {

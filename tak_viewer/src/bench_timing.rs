@@ -4,7 +4,45 @@
 //! benchmark finishes, so terminal/file I/O is outside the measured frames.
 
 use serde::Serialize;
-use std::{cell::RefCell, time::Instant};
+use std::{cell::RefCell, sync::mpsc, time::Instant};
+
+#[derive(Serialize)]
+pub(crate) struct PatternPhase {
+    name: &'static str,
+    start_ms: f64,
+    end_ms: f64,
+}
+
+pub(crate) struct PatternTrace {
+    opened: Instant,
+    active: Option<(&'static str, f64)>,
+    phases: Vec<PatternPhase>,
+    sender: mpsc::Sender<Vec<PatternPhase>>,
+}
+
+impl PatternTrace {
+    pub(crate) fn new(opened: Instant) -> (Self, mpsc::Receiver<Vec<PatternPhase>>) {
+        let (sender, receiver) = mpsc::channel();
+        (Self { opened, active: None, phases: Vec::with_capacity(7), sender }, receiver)
+    }
+
+    fn end_phase(&mut self, end_ms: f64) {
+        if let Some((name, start_ms)) = self.active.take() {
+            self.phases.push(PatternPhase { name, start_ms, end_ms });
+        }
+    }
+
+    pub(crate) fn phase(&mut self, name: &'static str) {
+        let start_ms = self.opened.elapsed().as_secs_f64() * 1000.0;
+        self.end_phase(start_ms);
+        self.active = Some((name, start_ms));
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.end_phase(self.opened.elapsed().as_secs_f64() * 1000.0);
+        let _ = self.sender.send(self.phases);
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct Detail {

@@ -6,13 +6,13 @@ use tak_core::edit::fill::{FillMethod, DEFAULT_MAX_GAP_FRAMES};
 use tak_core::edit::smooth::{ui_cutoff_to_design_hz, DEFAULT_UI_CUTOFF_HZ};
 use tak_core::tak::{uid_hex, Uid};
 
+const FILL_TARGET_HELP: &str = "Fill Target is used by Pattern Based.";
+
 #[derive(Clone, Debug)]
 pub struct TrackChoice {
     pub uid: Uid,
     pub name: String,
 }
-
-/// Selected tracks are ordered by selection time, with the Pattern target last.
 /// Text inputs remain strings so invalid or incomplete input can be displayed and rejected.
 #[derive(Clone, Debug)]
 pub struct EditToolsState {
@@ -67,13 +67,6 @@ pub enum EditToolsAction {
 }
 
 impl EditToolsState {
-    fn pattern_selection_reason(&self) -> Option<&'static str> {
-        match self.selected_tracks.len() {
-            0 | 1 => Some("기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요."),
-            _ => None,
-        }
-    }
-
     pub fn parsed_max_gap(&self) -> Option<u32> {
         self.max_gap.trim().parse::<u32>().ok().filter(|&v| v > 0)
     }
@@ -108,16 +101,16 @@ impl EditToolsState {
             return (self.editable_track_count == 0)
                 .then_some("편집할 수 있는 마커 줄이 없어요.");
         }
-        if method == FillMethod::PatternBased {
-            if let Some(reason) = self.pattern_selection_reason() {
-                return Some(reason);
-            }
-        }
         if self.selected_tracks.is_empty() {
             return Some("마커 줄을 선택해 주세요.");
         }
         if scope == FillScope::SelectedRange && self.range.is_none() {
             return Some("프레임 범위를 선택해 주세요.");
+        }
+        if method == FillMethod::PatternBased
+            && !self.sample_rate_hz.is_some_and(|rate| rate.is_finite() && rate > 0.0)
+        {
+            return Some("파일의 프레임 속도를 확인할 수 없어요.");
         }
         None
     }
@@ -152,25 +145,6 @@ impl EditToolsState {
         }
         None
     }
-}
-
-fn track_name(track: &TrackChoice, tracks: &[TrackChoice]) -> String {
-    if tracks
-        .iter()
-        .filter(|other| other.name == track.name)
-        .count()
-        > 1
-    {
-        format!("{} · {}", track.name, uid_hex(&track.uid))
-    } else {
-        track.name.clone()
-    }
-}
-
-fn target_text(state: &EditToolsState) -> String {
-    state.selected_tracks.last()
-        .map(|track| track_name(track, &state.selected_tracks))
-        .unwrap_or_else(|| "—".to_owned())
 }
 
 struct ToolButton<'a> {
@@ -272,6 +246,70 @@ fn value_field(ui: &mut Ui, value: &str, width: f32) -> Option<String> {
         .changed().then_some(value)
 }
 
+fn target_text(state: &EditToolsState) -> String {
+    let tracks = &state.selected_tracks;
+    if tracks.is_empty() {
+        return "—".to_owned();
+    }
+    tracks.iter().map(|track| {
+        if tracks.iter().any(|other| other.uid != track.uid && other.name == track.name) {
+            format!("{} · {}", track.name, uid_hex(&track.uid))
+        } else {
+            track.name.clone()
+        }
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn target_label(ui: &mut Ui, state: &EditToolsState, compact: bool) {
+    let target = target_text(state);
+    let (pos, galley, mut response) =
+        egui::Label::new(RichText::new(&target).size(12.0)).truncate().layout_in_ui(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &target));
+    if !ui.is_rect_visible(response.rect) {
+        return;
+    }
+    let elided = galley.elided;
+    let color = ui.visuals().text_color();
+    let underline = if response.has_focus() || response.highlighted() {
+        egui::Stroke::new(1.0, color)
+    } else {
+        egui::Stroke::NONE
+    };
+    if ui.style().interaction.selectable_labels {
+        egui::text_selection::LabelSelectionState::label_text_selection(
+            ui, &response, pos, galley, color, underline,
+        );
+    } else {
+        ui.painter().add(egui::epaint::TextShape::new(pos, galley, color).with_underline(underline));
+    }
+
+    if !elided {
+        response.on_hover_text(target);
+        return;
+    }
+    if !response.hovered() {
+        return;
+    }
+    let screen = ui.ctx().screen_rect();
+    let margin = egui::Frame::popup(ui.style()).inner_margin.sum().x;
+    let right = response.rect.right() + 4.0;
+    let width_on_right = screen.right() - right - margin;
+    let width = if compact && width_on_right >= 100.0 {
+        // Leave the Smooth controls at the left of the compact row.
+        response.rect.min.x = right;
+        response.rect.max.x = right;
+        width_on_right
+    } else {
+        // Make the native tooltip try above the value first.
+        response.rect.max.y = screen.bottom();
+        screen.width() - margin
+    };
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.available_width().min(width));
+        ui.add(egui::Label::new(target).wrap());
+    });
+}
+
 /// Keep a short layout for the wide dock above the graph.
 fn show_compact(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> {
     let mut action = None;
@@ -283,8 +321,11 @@ fn show_compact(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> 
         if let Some(value) = value_field(ui, &state.max_gap, 42.0) {
             action = Some(EditToolsAction::SetMaxGap(value));
         }
-        ui.label("Fill Target");
-        ui.label(target_text(state));
+        ui.label("Fill Target").on_hover_text(FILL_TARGET_HELP);
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(140.0));
+            target_label(ui, state, true);
+        });
         tool_buttons(ui, fill_buttons(state), egui::Vec2::ZERO, &mut action);
     });
     ui.horizontal_wrapped(|ui| {
@@ -336,10 +377,9 @@ fn show_standard(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction>
         });
         ui.horizontal(|ui| {
             settings_label(ui, label_width, "Fill Target");
-            let target = target_text(state);
-            ui.add(egui::Label::new(RichText::new(&target).size(12.0)).truncate()).on_hover_text(target);
+            target_label(ui, state, false);
         });
-        ui.label(RichText::new("Fill Target is used by Pattern Based.").size(11.0).color(theme::TEXT_DIM));
+        ui.label(RichText::new(FILL_TARGET_HELP).size(11.0).color(theme::TEXT_DIM));
     });
 
     ui.add_space(20.0);
@@ -379,14 +419,8 @@ mod tests {
     fn state() -> EditToolsState {
         EditToolsState {
             selected_tracks: vec![
-                TrackChoice {
-                    uid: [1; 16],
-                    name: "LASI".into(),
-                },
-                TrackChoice {
-                    uid: [2; 16],
-                    name: "RASI".into(),
-                },
+                TrackChoice { uid: [1; 16], name: "LASI".into() },
+                TrackChoice { uid: [2; 16], name: "RASI".into() },
             ],
             editable_track_count: 4,
             range: Some((10, 30)),
@@ -501,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_and_smooth_gate_each_scope_and_pattern_target() {
+    fn fill_and_smooth_gate_each_scope() {
         let mut st = state();
         for scope in [
             FillScope::SelectedRange,
@@ -519,7 +553,6 @@ mod tests {
         }
         assert_eq!(st.smooth_reason(SmoothScope::AllTracksSelectedRange), None);
         assert_eq!(st.fill_reason_for(FillScope::SelectedRange, FillMethod::PatternBased), None);
-        assert_eq!(target_text(&st), "RASI");
         assert_eq!(st.interpolation, FillMethod::Cubic);
         st.range = None;
         assert!(st
@@ -543,25 +576,21 @@ mod tests {
             st.fill_reason_for(FillScope::SelectedTracksAllFrames, st.interpolation),
             None
         );
-        st.selected_tracks.pop();
+        st.selected_tracks.truncate(1);
         assert_eq!(st.fill_reason_for(FillScope::SelectedTracksAllFrames, st.interpolation),
-            Some("기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요."));
-        assert_eq!(target_text(&st), "LASI");
+            None);
         st.selected_tracks.clear();
-        assert_eq!(target_text(&st), "—");
         assert_eq!(st.fill_reason_for(FillScope::SelectedRange, st.interpolation),
-            Some("기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요."));
-        st.selected_tracks = vec![
-            TrackChoice { uid: [1; 16], name: "Same".into() },
-            TrackChoice { uid: [2; 16], name: "Same".into() },
-            TrackChoice { uid: [3; 16], name: "Last".into() },
-        ];
+            Some("마커 줄을 선택해 주세요."));
+        st.selected_tracks = state().selected_tracks;
         assert_eq!(st.fill_reason_for(FillScope::SelectedTracksAllFrames, st.interpolation), None);
         st.range = Some((2, 4));
         assert_eq!(st.fill_reason_for(FillScope::SelectedRange, st.interpolation), None);
-        assert_eq!(target_text(&st), "Last");
-        st.selected_tracks.pop();
-        assert!(target_text(&st).contains(&uid_hex(&[2; 16])));
+        st.max_gap.clear();
+        assert_eq!(
+            st.fill_reason_for(FillScope::SelectedRange, st.interpolation),
+            Some("Max. Gap Size에 1 이상의 정수를 써 주세요.")
+        );
         st.blocked_reason = Some("Read-only take".into());
         assert_eq!(
             st.smooth_reason(SmoothScope::AllTracksAllFrames),
@@ -601,27 +630,21 @@ mod tests {
             Some(EditToolsAction::Smooth(SmoothScope::AllTracksAllFrames))
         );
         st.interpolation = FillMethod::PatternBased;
-        st.selected_tracks.push(TrackChoice { uid: [3; 16], name: "Target".into() });
-        assert_eq!(target_text(&st), "Target");
+        st.selected_tracks.truncate(1);
         assert_eq!(click(&ctx, &st, "Fill Selected"),
             Some(EditToolsAction::Fill(FillScope::SelectedRange)));
         assert_eq!(click(&ctx, &st, "Fill All"),
             Some(EditToolsAction::Fill(FillScope::SelectedTracksAllFrames)));
-        st.selected_tracks.pop();
-        st.selected_tracks.pop();
+        st.selected_tracks.clear();
         let (output, _) = draw(&ctx, &st, 440.0, vec![]);
         let labels = texts(&output);
         assert!(!labels.iter().any(|(text, _)| text.contains("Shift+C")));
-        assert!(!labels.iter().any(|(text, _)| text.contains("기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요.")));
         assert_eq!(click(&ctx, &st, "Fill Selected"), None);
         assert_eq!(click(&ctx, &st, "Fill All"), None);
         assert!(!labels
             .iter()
             .any(|(text, _)| text.contains("Pattern Based에서는 Fill Everything을 쓸 수 없어요")));
         assert_eq!(click(&ctx, &st, "Fill Everything"), None);
-        st.max_gap = "0".into();
-        let (output, _) = draw(&ctx, &st, 440.0, vec![]);
-        assert!(!texts(&output).iter().any(|(text, _)| text.contains("기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요.")));
         assert!(!labels
             .iter()
             .any(|(text, _)| text.contains("Preview") || text.contains("Apply")));
@@ -684,6 +707,7 @@ mod tests {
             "Max. Gap Size",
             "Interpolation",
             "Fill Target",
+            FILL_TARGET_HELP,
             "Smooth",
             "Max. Freq (Hz)",
             "75",
@@ -738,19 +762,76 @@ mod tests {
     }
 
     #[test]
-    fn wide_pattern_target_remains_read_only_without_inline_reason() {
+    fn pattern_settings_show_ordered_targets_and_edit_max_gap_in_both_layouts() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut st = state();
         st.interpolation = FillMethod::PatternBased;
-        st.selected_tracks.pop();
-        let (output, _) = draw(&ctx, &st, 1200.0, vec![]);
-        let labels = texts(&output);
-        assert!(!labels.iter().any(|(text, _)| text.contains("기준 마커를 먼저 고르고 채울 마커를 마지막에 골라 주세요.")));
-        let at = labels.iter().find(|(text, _)| text == "LASI").unwrap().1.center();
-        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        draw(&ctx, &st, 1200.0, vec![Event::PointerMoved(at)]);
-        draw(&ctx, &st, 1200.0, vec![button(true)]);
-        assert_eq!(draw(&ctx, &st, 1200.0, vec![button(false)]).1, None);
+        assert_eq!(target_text(&st), "LASI, RASI");
+        st.selected_tracks.push(TrackChoice { uid: [3; 16], name: "LASI".into() });
+        assert_eq!(
+            target_text(&st),
+            format!("LASI · {}, RASI, LASI · {}", uid_hex(&[1; 16]), uid_hex(&[3; 16]))
+        );
+        st.selected_tracks.clear();
+        assert_eq!(target_text(&st), "—");
+        st.selected_tracks = state().selected_tracks;
+        for width in [440.0, 1200.0] {
+            let (output, _) = draw(&ctx, &st, width, vec![]);
+            let labels = texts(&output);
+            assert!(labels.iter().any(|(text, _)| text == "LASI, RASI"));
+            let at = labels.iter().find(|(text, _)| text == "75").unwrap().1.center();
+            let button = |pressed| Event::PointerButton {
+                pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            draw(&ctx, &st, width, vec![Event::PointerMoved(at), button(true)]);
+            draw(&ctx, &st, width, vec![button(false)]);
+            assert!(matches!(
+                draw(&ctx, &st, width, vec![Event::Text("0".into())]).1,
+                Some(EditToolsAction::SetMaxGap(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn clipped_pattern_targets_show_one_full_tooltip_clear_of_the_next_controls() {
+        let many = (1..=39).rev().map(|id| TrackChoice {
+            uid: [id; 16],
+            name: format!("M{id:02}"),
+        }).collect::<Vec<_>>();
+        let duplicates = vec![
+            TrackChoice { uid: [2; 16], name: "Twin".into() },
+            TrackChoice { uid: [1; 16], name: "Twin".into() },
+        ];
+        for width in [440.0, 740.0, 1200.0] {
+            for selection in [&many, &duplicates] {
+                let ctx = egui::Context::default();
+                theme::apply(&ctx);
+                ctx.style_mut(|style| style.interaction.tooltip_delay = 0.0);
+                let mut st = state();
+                st.interpolation = FillMethod::PatternBased;
+                st.selected_tracks.clone_from(selection);
+                let full_text = target_text(&st);
+                let (out, _) = draw(&ctx, &st, width, vec![]);
+                let labels = texts(&out);
+                let (_, elided) = labels.iter().find(|(text, _)| *text == full_text).unwrap();
+                let next_controls = labels.iter()
+                    .filter(|(text, _)| text.starts_with("Smooth") && text != "Smooth")
+                    .map(|(_, rect)| *rect).collect::<Vec<_>>();
+                assert_eq!(next_controls.len(), 3);
+                draw(&ctx, &st, width, vec![Event::PointerMoved(elided.center())]);
+                draw(&ctx, &st, width, vec![]);
+                let (out, _) = draw(&ctx, &st, width, vec![]);
+                let texts_with_hover = texts(&out);
+                assert_eq!(texts_with_hover.iter().filter(|(text, _)| *text == full_text).count(), 2);
+                let tooltips = ctx.memory(|memory| memory.areas().visible_layer_ids()).into_iter()
+                    .filter(|layer| layer.order == egui::Order::Tooltip).collect::<Vec<_>>();
+                assert_eq!(tooltips.len(), 1);
+                let tooltip = egui::AreaState::load(&ctx, tooltips[0].id).unwrap().rect();
+                for control in &next_controls {
+                    assert!(!tooltip.intersects(*control), "{width}: {tooltip:?} covers {control:?}");
+                }
+            }
+        }
     }
 }

@@ -59,6 +59,7 @@ mod editor_batch;
 mod remote_ui;
 #[path = "app_marker_edit.rs"]
 mod marker_edit;
+pub(crate) use marker_edit::edit_bench;
 #[path = "app_label_shot.rs"]
 pub(super) mod label_shot;
 #[path = "app_scene_marker_menu.rs"]
@@ -472,6 +473,9 @@ pub struct TakViewerApp {
     /// Only the newest admitted request. Existing views own their identities independently.
     identity_candidate: std::cell::RefCell<Option<(PathBuf, PathBuf)>>,
     marker_sessions: std::collections::HashMap<tak_core::edit::DocumentId, marker_edit::PreparedSession>,
+    pattern_cache: marker_edit::PatternCache,
+    bench_pattern_trace: Option<crate::bench_timing::PatternTrace>,
+    pattern_edit_tools_slot: Option<usize>,
     marker_click: Option<(usize, tak_core::tak::Uid)>,
     scene_marker_menu: scene_marker_menu::Menu,
     dirty_prompt: Option<marker_edit::DirtyPrompt>,
@@ -544,6 +548,7 @@ pub struct TakViewerApp {
     /// Command line runs (`--screenshot`, `--capture`, `--bench`) never save settings and never
     /// write comment files (they still read them).
     no_persist: bool,
+    edit_benchmark: Option<edit_bench::Active>,
     /// At most two marker publications per visible view. Release after the completed frame.
     painted_markers: Vec<std::sync::Arc<views::FirstPaint>>,
     /// Appends comment events on its own thread (started with the first comment).
@@ -742,6 +747,9 @@ impl TakViewerApp {
             pending_shared_promotions: Vec::new(),
             identity_candidate: Default::default(),
             marker_sessions: Default::default(),
+            pattern_cache: Default::default(),
+            bench_pattern_trace: None,
+            pattern_edit_tools_slot: None,
             marker_click: None,
             scene_marker_menu: scene_marker_menu::Menu::default(),
             dirty_prompt: None,
@@ -796,6 +804,7 @@ impl TakViewerApp {
             capture: capture_plan.map(CaptureRun::new),
             capture_done: None,
             no_persist,
+            edit_benchmark: None,
             painted_markers: Vec::new(),
             comment_writer: None,
             comment_registration: None,
@@ -3262,6 +3271,9 @@ impl TakViewerApp {
                         ctx.request_repaint_after(Duration::from_secs_f64(takm_save::NOTE_S - (now - t) + 0.05));
                     }
                 }
+                if let Some(status) = self.pattern_status() {
+                    ui.label(text(status.to_owned()));
+                }
                 // Why a file could not be laid over a view (plan step 7), for a few seconds.
                 if let Some((note, t)) = &self.overlay_note {
                     if now - t < overlay::NOTE_S {
@@ -3492,6 +3504,10 @@ impl TakViewerApp {
             && rect.intersect(ui.clip_rect()).is_positive()
             && !ui.input(|input| input.viewport().minimized.unwrap_or(false))
         {
+            if own_shown && self.marker_ui[slot].pattern_painted_file != Some(v.file_id) {
+                self.marker_ui[slot].pattern_painted_file = Some(v.file_id);
+                ui.ctx().request_repaint();
+            }
             if let Some(paint) = own_shown.then(|| v.pending_first_paint()).flatten() {
                 self.painted_markers.push(paint);
             }
@@ -4120,6 +4136,9 @@ impl TakViewerApp {
         for path in std::mem::take(&mut self.pending_shared_promotions) { self.promote_shared_waiter(ctx, &path); }
         self.poll_hidden_file_work(ctx);
         self.poll_marker_jobs(ctx);
+        if ctx.output(|output| output.num_completed_passes == 0) {
+            self.advance_pattern_preparation(ctx);
+        }
         self.poll_marker_saves(ctx);
         self.poll_overlay_marker_work(ctx);
         self.poll_hidden_marker_work(ctx);
@@ -4578,6 +4597,7 @@ impl TakViewerApp {
         // Last: what a person changed this frame becomes an undo action (`app_undo.rs`).
         self.graph_in_one_place();
         self.observe_frame(ctx);
+        self.suspend_pattern_build_if_busy();
         let local_progress = self.explorer.progress.has_work();
         if local_progress || self.ssh.progress_visible() {
             let minimized = ctx.input(|input| input.viewport().minimized).unwrap_or(false);
@@ -4682,6 +4702,7 @@ impl TakViewerApp {
     /// the file has force plates, its first plate chosen (plate graph floating too), for the
     /// per-frame time. Returns how many views have a plate chosen.
     pub fn bench_play(&mut self, now: f64) -> usize {
+        self.suspend_pattern_build();
         let mut plates = 0;
         for k in self.open_views() {
             let v = &mut self.views[k];
@@ -4711,6 +4732,17 @@ impl TakViewerApp {
             self.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(),0.16,vec![Pane::Devices]);
         }
         plates
+    }
+
+    pub(crate) fn bench_start_pattern_preparation(
+        &mut self,
+        ctx: &egui::Context,
+        trace: Option<crate::bench_timing::PatternTrace>,
+    ) -> bool {
+        self.bench_pattern_trace = trace;
+        self.prepare_pattern(ctx, self.active, &[], true);
+        self.bench_pattern_trace = None;
+        self.pattern_preparation_started()
     }
 
     /// Open the existing Devices tab/header and trigger the ordinary lazy path while timing.

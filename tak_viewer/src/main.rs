@@ -203,6 +203,9 @@ fn main() -> eframe::Result<()> {
     if args.get(1).is_some_and(|a| a == "--bench-progress") {
         std::process::exit(take_progress::bench(&args[2..]));
     }
+    if args.get(1).is_some_and(|a| a == "--bench-edit") {
+        std::process::exit(app::edit_bench::run(&args[2..]));
+    }
     if args.iter().any(|a| a == "--bench") {
         // `--bench [frames] <file.tak>…`: open speed and frame time, up to 4 files side by side
         // (`headless::bench`, never a window).
@@ -236,6 +239,10 @@ fn main() -> eframe::Result<()> {
         }
         if let Some(i) = args.iter().position(|a| a == "--bench-trace") {
             headless::BENCH_TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+            args.remove(i);
+        }
+        if let Some(i) = args.iter().position(|a| a == "--bench-prepare-pattern") {
+            headless::BENCH_PREPARE_PATTERN.store(true, std::sync::atomic::Ordering::Relaxed);
             args.remove(i);
         }
         let rest: Vec<&String> = args.iter().skip(1).filter(|a| *a != "--bench").collect();
@@ -350,6 +357,7 @@ fn usage() -> String {
         "Headless 3D selection: --select-visible or --select A,B[,C]",
         "Headless 3D camera: --scene-view perspective|front|back|left|right|top|bottom and --scene-follow",
         "Saved progress benchmark: tak_viewer --bench-progress file.tak [file.takm …]",
+        app::edit_bench::USAGE,
         "Headless Progress menu: --progress-menu NAME with --screenshot. Use --ssh-demo progress for fake SSH rows.",
         "Headless Explorer menu: --context-menu [workspace:|editors:|ssh:]ROW[,ROW…] with --headless --screenshot.",
         ssh_progress_probe::USAGE,

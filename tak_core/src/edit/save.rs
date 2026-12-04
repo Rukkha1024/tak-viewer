@@ -45,6 +45,14 @@ impl FileVersion {
     }
     pub fn exists(&self) -> bool { self.digest.is_some() }
     pub fn path(&self) -> &Path { &self.path }
+
+    pub(super) fn from_edit_source(path: PathBuf, source: &super::source::Source) -> Result<Self, EditError> {
+        let digest = Some(match source.archive_digest {
+            Some(seal) => seal,
+            None => source.digest(&path)?,
+        });
+        Ok(Self { path, digest })
+    }
 }
 
 /// A previously captured file that can no longer be read or verified is also a conflict.

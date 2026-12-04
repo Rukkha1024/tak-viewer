@@ -4,7 +4,7 @@
 
 use crate::shared_vec::SharedVec;
 use crate::geom::{v3, Vec3};
-use crate::edit::{DocumentSnapshot, EditError, Revision};
+use crate::edit::{DocumentSnapshot, EditError, EditPatch, Revision};
 use crate::marker_sets;
 use crate::tak::{uid_hex, AnalogChannel, AnalogDevice, DeviceSampling, ForcePlate, MarkerKind, Take, Trajectory, Uid};
 use std::collections::HashMap;
@@ -46,6 +46,8 @@ pub struct MarkerView {
     pub span: Option<(i64, i64)>,
     /// Dense positions over `span` (NaN = no sample), display units (metres).
     dense: SharedVec<[f32; 3]>,
+    bounds: Option<(Vec3, Vec3)>,
+    in_range: usize,
     preview_frames: Option<SharedVec<u32>>,
     pub n_samples: usize,
     pub fill_pct: f32,
@@ -645,8 +647,10 @@ impl ViewData {
         let mut other_parent_groups: HashMap<Uid, usize> = HashMap::new();
 
         // Per-trajectory tables on several threads; groups and colors below in file order.
-        let previous_tracks: HashMap<_, _> = previous.into_iter().flat_map(|data|
-            data.markers.iter().map(|marker| (marker.uid, (&data.take.trajectories[marker.traj].frames, &marker.segments)))
+        let previous_tracks: HashMap<_, _> = previous.filter(|data|
+            !data.is_preview() && data.start_frame == start && data.end_frame == end
+        ).into_iter().flat_map(|data|
+            data.markers.iter().map(|marker| (marker.uid, (&data.take.trajectories[marker.traj], marker)))
         ).collect();
         let preview_frame = pose_frame.or_else(|| preview.as_ref().map(|motion| motion.requested));
         let tracks = if let Some(motion) = preview {
@@ -654,8 +658,19 @@ impl ViewData {
             crate::par::par_map(&inputs, |(t, runs)| track(t, start, end, scale, Some(runs), true))
         } else {
             crate::par::par_map(&take.trajectories, |t| {
-                let runs = previous_tracks.get(&t.uid).filter(|(frames, _)| t.frames.shares_storage(frames)).map(|(_, runs)| *runs);
-                track(t, start, end, scale, runs, false)
+                let old = previous_tracks.get(&t.uid)
+                    .filter(|(old, _)| t.frames.shares_storage(&old.frames));
+                if let Some((_, marker)) = old.filter(|(old, _)| {
+                    t.xyz.shares_storage(&old.xyz) && previous.is_some_and(|view| view.unit_scale == scale)
+                }) {
+                    Track {
+                        span: marker.span, dense: marker.dense.clone(), bounds: marker.bounds,
+                        in_range: marker.in_range, gaps: marker.gaps.clone(), max_gap: marker.max_gap,
+                        segments: marker.segments.clone(),
+                    }
+                } else {
+                    track(t, start, end, scale, old.map(|(_, marker)| &marker.segments), false)
+                }
             })
         };
         let mut markers = Vec::with_capacity(take.trajectories.len());
@@ -719,6 +734,8 @@ impl ViewData {
                 group,
                 span: tr.span,
                 dense: tr.dense,
+                bounds: tr.bounds,
+                in_range: tr.in_range,
                 preview_frames: preview_frame.map(|_| t.frames.clone()),
                 n_samples: if preview_frame.is_some() { tr.in_range } else { t.frames.len() },
                 fill_pct: if pose_frame.is_some() { f32::NAN } else { tr.in_range as f32 / frame_count * 100.0 },
@@ -897,19 +914,40 @@ impl ViewData {
     /// with an owned Take whose analog stage is complete. Publication must check the revision.
     /// The initial fast open does not call this and does not copy an editable document.
     pub fn rebuild_edited(take: Take, snapshot: &DocumentSnapshot) -> Result<ViewData, EditError> {
-        Self::rebuild_edited_with_layout(take, snapshot, None, None)
+        Self::rebuild_edited_with_layout(take, snapshot, None, None, None, None)
     }
 
     /// Run on a worker: retain currently loaded analog stages during marker edit / undo / save.
     pub fn rebuild_markers(&self, snapshot: &DocumentSnapshot) -> Result<ViewData, EditError> {
-        let mut view = Self::rebuild_edited_with_layout(self.take.clone(), snapshot, self.plate_devices.clone(), Some(self))?;
+        self.rebuild_markers_from(snapshot, None, None)
+    }
+
+    pub fn rebuild_marker_patch(&self, patch: &EditPatch) -> Result<ViewData, EditError> {
+        let before = patch.before_snapshot();
+        self.rebuild_markers_from(&patch.after_snapshot(), Some(&before), None)
+    }
+
+    /// The caller verified every shown sample against the patch's input before any benchmark hides.
+    pub fn rebuild_verified_marker_patch(&self, patch: &EditPatch, hides: &[(Uid, u32, u32)]) -> Result<ViewData, EditError> {
+        let before = patch.before_snapshot();
+        self.rebuild_markers_from(&patch.after_snapshot(), Some(&before), Some(hides))
+    }
+
+    fn rebuild_markers_from(&self, snapshot: &DocumentSnapshot, before: Option<&DocumentSnapshot>,
+        verified_hides: Option<&[(Uid, u32, u32)]>,
+    ) -> Result<ViewData, EditError> {
+        let mut view = Self::rebuild_edited_with_layout(
+            self.take.clone(), snapshot, self.plate_devices.clone(), Some(self), before, verified_hides,
+        )?;
         view.analog_pending = self.analog_pending;
         view.emg_pending = self.emg_pending;
         view.analog_generation = self.analog_generation;
         Ok(view)
     }
 
-    fn rebuild_edited_with_layout(mut take: Take, snapshot: &DocumentSnapshot, plate_devices: Option<Vec<usize>>, previous: Option<&Self>) -> Result<ViewData, EditError> {
+    fn rebuild_edited_with_layout(mut take: Take, snapshot: &DocumentSnapshot, plate_devices: Option<Vec<usize>>,
+        previous: Option<&Self>, before: Option<&DocumentSnapshot>, verified_hides: Option<&[(Uid, u32, u32)]>,
+    ) -> Result<ViewData, EditError> {
         let input = snapshot.input().ok_or(EditError::NotLoaded)?;
         let mut existing = HashMap::new();
         for track in std::mem::take(&mut take.trajectories) {
@@ -935,15 +973,26 @@ impl ViewData {
                     Trajectory { uid, name: raw.name.clone(), parent_uid, slot_raw: slot.map(|s| s as u32), slot, kind, asset_uid, frames: Vec::new().into(), xyz: Vec::new().into(), raw16_sha256: String::new(), lenient_membership: false }
                 }
             };
-            // Read XYZ as before and detect presence changes in the same pass. Smoothing and
-            // untouched tracks can keep their frame storage and already built presence runs.
-            let mut same_frames = previous.is_some() && trajectory.frames.len() == raw.samples.len();
-            trajectory.xyz = raw.samples.iter().enumerate().map(|(i, sample)| {
-                same_frames = same_frames && trajectory.frames[i] == sample.frame();
-                sample.xyz()
-            }).collect();
-            if !same_frames {
-                trajectory.frames = raw.samples.iter().map(|s| s.frame()).collect();
+            let known_unchanged = before.is_some_and(|before| {
+                let verified_read = verified_hides.is_some_and(|hides| !hides.iter().any(|hide| hide.0 == uid));
+                (verified_read || previous.is_some_and(|view| view.edit_revision == Some(before.revision())))
+                    && before.track(&uid).is_some_and(|old| Arc::ptr_eq(old, raw))
+            });
+            let same_samples = known_unchanged || (previous.is_some()
+                && trajectory.frames.len() == raw.samples.len()
+                && trajectory.xyz.len() == raw.samples.len()
+                && raw.samples.iter().zip(trajectory.frames.iter().zip(&trajectory.xyz))
+                    .all(|(sample, (&frame, xyz))| sample.frame() == frame
+                        && sample.xyz().map(f32::to_bits) == xyz.map(f32::to_bits)));
+            if !same_samples {
+                let mut same_frames = previous.is_some() && trajectory.frames.len() == raw.samples.len();
+                trajectory.xyz = raw.samples.iter().enumerate().map(|(i, sample)| {
+                    same_frames = same_frames && trajectory.frames[i] == sample.frame();
+                    sample.xyz()
+                }).collect();
+                if !same_frames {
+                    trajectory.frames = raw.samples.iter().map(|s| s.frame()).collect();
+                }
             }
             trajectory.raw16_sha256.clear();
             tracks.push(trajectory);

@@ -25,6 +25,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--bench-value-zoom`, `--bench-time-zoom`, `--bench-pan` | Gesture timing and final extent text, optional `bench-trace-json:` line and settled PNG | Trace 1 | 0 done, 1 failure, 2 arguments |
 | `--bench-load` | Timing text and `bench-load-json:` line | 1 | 0 done, 1 load failure, 2 arguments |
 | `--bench-progress` | One progress timing line per readable file | — | 0 done, 1 read failure, 2 no files |
+| `--bench-edit` | Stdout line prefixed `bench-edit-json:` | 1 | 0 done, 1 failed, 2 arguments |
 | `--ssh-list`, `--ssh-open` | JSON stage lines to stdout. Open can save screenshot and `--ssh-dump` JSON | Unversioned stages. Dump 1 | 0 done, 1 failure, 2 arguments |
 | `--ssh-test-progress` | JSON stage lines to stdout for two test files and an optional saved mark | Unversioned | 0 done, 1 failure, 2 missing or invalid arguments before SSH |
 | `--ssh-workspace` | Restart screenshot PNG and JSON restart line | Unversioned | 0 saved, 1 failure, 2 missing/invalid required arguments |
@@ -177,7 +178,10 @@ Ready means marker data and requested startup controls are applied. Deferred ana
 | `--bench` text | Marker-on-screen and forceplate-ready time, open phase ms, memory, loading/playing frame time average and max, and graph completion after N playing frames. Includes any requested workspace, overlay and EMG measurements | No JSON without trace |
 | GRAPH gesture benchmarks | Gesture, layout, marker and frame counts, changed frames, mean and max ms. Final settle time and value/time extents. `--bench-trace` adds the same trace shape with phase `gesture` | Trace 1 when requested |
 | `--bench-progress` text | File, file bytes, saved progress label, bytes read and elapsed ms | Unversioned |
+| `--bench-edit` | Document dimensions, range, selected UIDs, in-memory hides, rounds and cold/warm summaries. Action timestamps are milliseconds from dispatch. Includes preparation, calculation, patch, worker view rebuild, commit with undo, publish, tessellation and CPU paint. Windows first presses time opening the guarded source. WSL fast checks also time the final path query. Set `TAK_BENCH_FILLED_BYTES` to include `filled_bytes` as hex after timing, with each committed hide's UID, two 32-bit bounds and packed samples. Prepared runs include bilateral cache bytes in `background_preparation.long_cache_bytes`. Missing stages are null. No take or settings writes | Schema 1 |
 
 Bench-load `files[]` fields = `file`, `file_bytes`, `markers_ready_ms`, `forceplates_ready_ms`, nullable `markers_memory` and `forceplates_memory`, `deferred_analog_devices`, `analog_values_loaded`, `full_read_fallback`, nullable `analog_fallback_reason`, and `steps_ms` as `[name,ms]` pairs. Memory objects carry `resident_bytes` and lifetime `peak_resident_bytes`. Failed inputs can be absent from `files`.
 
 Trace frames carry `frame`, `phase`, `since_open_ms`, `ui_passes`, `shapes`, `primitives`, `path_points`, `cached_mesh_vertices`, `output_vertices`, `wall_ms`, `ui_wall_ms`, `tessellation_wall_ms` and thread CPU/off-CPU counterparts for total, UI and tessellation. `details[]` rows carry `name`, nullable `view`, inclusive `wall_ms`, exclusive `self_ms`, `points`, `vertices` and `background`. CPU timing excludes GPU presentation.
+
+With `--bench-prepare-pattern --bench-trace`, an additional `bench-pattern-phases-json:` line records the preparation worker's phases after playback measurement. Each row has `name`, `start_ms` and `end_ms` from the same file-open clock as `since_open_ms`. A measured frame spans from `since_open_ms` to that value plus `wall_ms`. The `cancel_window` phase is the initial wait before file reads or solver work.

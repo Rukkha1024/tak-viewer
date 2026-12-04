@@ -4,9 +4,12 @@
 mod document;
 mod load;
 mod source;
+mod source_check;
 pub mod delete;
 pub mod fill;
 pub mod label;
+#[doc(hidden)]
+pub mod pattern;
 pub mod save;
 pub mod smooth;
 
@@ -15,3 +18,4 @@ pub use document::{
     EditError, EditPatch, EditResult, EditSelection, LabelKey, PreparedInput, RawSample, RawTrack, RecordBytes,
     Revision, StreamRef, TrackChange,
 };
+pub use source_check::NativeContentCheck;

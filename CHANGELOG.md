@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.84.0 — 2026-12-04
+
+- Pattern Based fills every selected marker in one press. One selected marker is enough. Pick references and calculate from the open file alone. Max. Gap Size still limits the fill. Default 75 frames. Raise it for longer gaps.
+- Prepare in the background after opening. Keep the 0.82.1 controls and layout. Fill Target shows all selected names in the existing row. The status line reports what filled and why a press has to wait.
+- Known limits. First press right after opening a long take can take about 0.18 s on a Windows disk or 0.56 s from the WSL folder. Six-marker whole-leg fills at 15–20 s can take about 0.25–0.28 s.
+- Check one-ended fills at range boundaries, where the old button leaves the gaps empty. In the final check, nine out of ten errors were within 141–225 mm across the tested edge groups, with none over 1 m. Train single-toe hides at 12.5 s had higher pooled p90 error than the old button.
+- Route thresholds and blend weights chosen on earlier recordings ship in the executable. Closed files' edit sessions stay in memory. Large takes opened from the WSL repo folder can take over 0.3 s to show markers, as measured on 0.82.1 too.
+
 ## v0.82.1 — 2026-12-01
 
 - Fix Windows Shift + digit shortcuts. Number-row and number-pad digits use the same shortcut in Hotkey capture, Record Keys and Comment commands. Dedicated End keeps its own shortcut.

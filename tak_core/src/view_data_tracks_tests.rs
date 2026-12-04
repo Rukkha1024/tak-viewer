@@ -115,7 +115,6 @@ fn tracks_presence_follows_label_unlabel_fill_delete_undo_and_takm_roundtrip() {
             &FillRequest {
                 method: FillMethod::Cubic,
                 targets: vec![r],
-                references: vec![],
                 range: (0, 299),
                 max_gap: 75,
                 selection: selection.clone(),
@@ -124,6 +123,19 @@ fn tracks_presence_follows_label_unlabel_fill_delete_undo_and_takm_roundtrip() {
         .unwrap()
         .patch
         .unwrap();
+    let reused = view.rebuild_marker_patch(&fill).unwrap();
+    let rebuilt = ViewData::rebuild_edited(view.take.clone(), &fill.after_snapshot()).unwrap();
+    for (a, b) in reused.markers.iter().zip(&rebuilt.markers) {
+        assert_eq!(a.uid, b.uid);
+        assert_eq!(a.span, b.span);
+        assert_eq!(a.segments, b.segments);
+        assert_eq!(a.gaps, b.gaps);
+        assert_eq!(a.bounds, b.bounds);
+        assert!(a.dense.iter().zip(&b.dense).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+        assert_eq!(a.dense.len(), b.dense.len());
+    }
+    let raw_dense = |data: &ViewData| data.markers.iter().find(|marker| marker.uid == raw).unwrap().dense.clone();
+    assert!(raw_dense(&view).shares_storage(&raw_dense(&reused)));
     apply(&mut doc, &mut view, &fill, true);
     assert_eq!(runs(&view, r), &vec![(0, 299)]);
     let delete = delete_samples(

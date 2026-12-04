@@ -1248,14 +1248,25 @@ impl TakViewerApp {
     /// Publish a prepared marker edit as exactly one global history action. Stale/no-op jobs
     /// never call `History::push`; selection is carried inside the same patch.
     pub(super) fn commit_marker_edit(&mut self, slot: usize, patch: Arc<EditPatch>) -> Result<(), EditError> {
+        let result = self.commit_marker_edit_ref(slot, &patch);
+        if result.is_err() {
+            // A rejected worker result can own the last copy of full-length edited tracks.
+            drop_later(Some(patch));
+        }
+        result
+    }
+
+    fn commit_marker_edit_ref(&mut self, slot: usize, patch: &Arc<EditPatch>) -> Result<(), EditError> {
         let explicit_remote_probe=self.remote_write_probe && self.views.get(slot).is_some_and(|view|view.remote.is_some());
-        if self.no_persist && !explicit_remote_probe && !self.label_shot_in_progress(slot) {
+        if self.no_persist && !explicit_remote_probe && !self.label_shot_in_progress(slot)
+            && !self.edit_benchmark_view(slot)
+        {
             return Err(EditError::Other("명령 실행에서는 편집할 수 없어요".into()));
         }
         self.observe(true);
         let file = self.views.get(slot).and_then(View::path).ok_or(EditError::NotLoaded)?.to_path_buf();
-        self.views[slot].apply_marker_patch(&patch, true)?;
-        self.history.push(vec![self.view_undo_part(slot, Part::MarkerEdit { file, patch })]);
+        self.views[slot].apply_marker_patch(patch, true)?;
+        self.history.push(vec![self.view_undo_part(slot, Part::MarkerEdit { file, patch: patch.clone() })]);
         self.observe(false);
         Ok(())
     }
@@ -2847,10 +2858,12 @@ mod marker_edit_tests {
         use tak_core::edit::fill::{FillMethod, FillRequest, FillScope, NumericalFill};
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
-        let mut take = crate::views::sample_take("pattern.tak", &["Target", "Reference"]);
-        for index in [5, 4] {
-            take.trajectories[0].frames.remove(index);
-            take.trajectories[0].xyz.remove(index);
+        let mut take = crate::views::sample_take("pattern.tak", &["Target A", "Target B", "Reference"]);
+        for track in &mut take.trajectories[..2] {
+            for index in [5, 4] {
+                track.frames.remove(index);
+                track.xyz.remove(index);
+            }
         }
         let (_tx, rx) = channel();
         app.views[0].show(ViewData::build(take.clone()), rx, 1, 1.0, 0.0);
@@ -2865,7 +2878,9 @@ mod marker_edit_tests {
         {
             let mut doc = app.views[0].edit_document.as_ref().unwrap().lock().unwrap();
             let revision = doc.revision();
-            doc.install_input(revision, input).unwrap();
+            let prepared = tak_core::edit::PreparedInput::new(input).unwrap()
+                .with_pattern_source(take.frame_rate, Vec::new());
+            doc.install_prepared(revision, prepared).unwrap();
         }
         app.views[0].select(1, false);
         app.views[0].select(0, true);
@@ -2874,13 +2889,16 @@ mod marker_edit_tests {
         let before = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
         let request = FillRequest::for_scope(&before, FillMethod::PatternBased, FillScope::Selected, Some((4, 5)), 75, app.views[0].edit_selection_state()).unwrap();
         let patch = Arc::new(NumericalFill.fill_detailed(&before, &request).unwrap().patch.unwrap());
+        assert_eq!(patch.result.tracks, 2);
         app.commit_marker_edit(0, patch.clone()).unwrap();
         assert_eq!(app.history.kinds(), vec!["MarkerEdit"]);
         assert_eq!(app.views[0].selection(), selection);
         assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot().track(&[1; 16]).unwrap().samples.len(), 10);
+        assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot().track(&[2; 16]).unwrap().samples.len(), 10);
         app.undo_redo(&ctx, false);
         assert_eq!(app.views[0].selection(), selection);
         assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot().track(&[1; 16]).unwrap().samples.len(), 8);
+        assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot().track(&[2; 16]).unwrap().samples.len(), 8);
         app.undo_redo(&ctx, true);
         assert_eq!(app.views[0].selection(), selection);
         assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot().track(&[1; 16]).unwrap().samples.len(), 10);
@@ -2956,6 +2974,31 @@ mod marker_edit_tests {
         assert!(app.dirty_prompt.is_some());
         assert_eq!(app.history.undo.len(), count);
         assert_eq!(app.views[0].path(), Some(Path::new("a.tak")));
+    }
+
+    #[test]
+    fn stale_worker_patch_is_retired_off_the_ui_thread() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct BlockRetirement(mpsc::Receiver<()>);
+        impl Drop for BlockRetirement {
+            fn drop(&mut self) { let _ = self.0.recv_timeout(Duration::from_secs(5)); }
+        }
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        show(&mut app, 0, "a.tak", 1);
+        app.observe(false);
+        let stale = prepare(&app, 0, 2.0);
+        let weak = Arc::downgrade(&stale);
+        app.commit_marker_edit(0, prepare(&app, 0, 3.0)).unwrap();
+        let (release, wait) = mpsc::channel();
+        crate::work_queue::retire(BlockRetirement(wait));
+        assert_eq!(app.commit_marker_edit(0, stale), Err(EditError::StaleRevision));
+        assert_eq!(app.history.kinds(), vec!["MarkerEdit"]);
+        assert!(weak.upgrade().is_some(), "rejected patch must wait on the retirement queue");
+        drop(release);
+        let watchdog = crate::work_queue::TestWatchdog::new();
+        while weak.upgrade().is_some() { watchdog.pause(|| "stale patch retirement".into()); }
     }
 
     #[test]

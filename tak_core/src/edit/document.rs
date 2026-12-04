@@ -71,7 +71,52 @@ pub struct DocumentInput {
     pub last_frame: u32,
 }
 
+#[derive(Debug)]
+pub(super) struct PatternSource {
+    pub(super) fps: f64,
+    pub(super) skeletons: Vec<Uid>,
+    pub(super) conventional_39: Vec<Uid>,
+    pub(super) assets: Vec<PatternAsset>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PatternAsset {
+    pub(super) uid: Uid,
+    pub(super) declaration: Option<String>,
+    pub(super) marker_joints: Vec<(i32, u32)>,
+    pub(super) links: Vec<(u32, u32)>,
+}
+
+impl PatternSource {
+    pub(super) fn from_take(take: &Take) -> Self {
+        let conventional_39 = match take.assets.as_slice() {
+            [asset] if asset.markerset_name.as_deref() == Some(super::pattern::long::DECLARATION) => vec![asset.uid],
+            _ => Vec::new(),
+        };
+        let assets = take.assets.iter().map(|asset| {
+            let mut marker_joints = Vec::new();
+            let mut links = Vec::new();
+            if let Some(model) = asset.labeling_model() {
+                marker_joints.extend(model.constraints.iter().filter(|c| c.primary && c.enabled)
+                    .map(|m| (m.slot, m.joint_id)));
+                links.extend(model.joints.iter().filter(|j| j.id != j.parent && j.parent != 0)
+                    .map(|j| (j.id, j.parent)));
+            }
+            PatternAsset { uid: asset.uid, declaration: asset.markerset_name.clone(), marker_joints, links }
+        }).collect();
+        Self { fps: take.frame_rate, skeletons: take.assets.iter().map(|asset| asset.uid).collect(),
+            conventional_39, assets }
+    }
+
+    fn matches(&self, shown: &Take) -> bool {
+        let other = Self::from_take(shown);
+        self.fps.to_bits() == other.fps.to_bits() && self.skeletons == other.skeletons
+            && self.conventional_39 == other.conventional_39 && self.assets == other.assets
+    }
+}
+
 /// Validated once off-thread, then installed by swapping small owned handles on the UI thread.
+#[derive(Clone)]
 pub struct PreparedInput {
     source_path: Option<PathBuf>,
     input: Arc<DocumentInput>,
@@ -79,6 +124,7 @@ pub struct PreparedInput {
     labels: HashMap<LabelKey, DeclaredLabel>,
     label_tracks: HashMap<LabelKey, Vec<Uid>>,
     order: Arc<[Uid]>,
+    pattern_source: Option<Arc<PatternSource>>,
 }
 impl PreparedInput {
     pub fn new(input: DocumentInput) -> Result<Self, EditError> {
@@ -94,9 +140,53 @@ impl PreparedInput {
         }
         let label_tracks = index_label_tracks(&tracks);
         let order = input.tracks.iter().map(|t| t.uid).collect::<Vec<_>>().into();
-        Ok(Self { source_path: None, input: Arc::new(input), tracks, labels, label_tracks, order })
+        Ok(Self { source_path: None, input: Arc::new(input), tracks, labels, label_tracks, order, pattern_source: None })
     }
     pub(crate) fn for_source(mut self, path: PathBuf) -> Self { self.source_path = Some(path); self }
+
+    /// Bind the coordinates to their native rate and structural Skeleton parents.
+    #[doc(hidden)]
+    pub fn with_pattern_source(mut self, fps: f64, skeletons: Vec<Uid>) -> Self {
+        self.set_pattern_source(fps, skeletons, Vec::new());
+        self
+    }
+
+    pub(super) fn set_pattern_source(&mut self, fps: f64, skeletons: Vec<Uid>, conventional_39: Vec<Uid>) {
+        self.bind_pattern_source(PatternSource { fps, skeletons, conventional_39, assets: Vec::new() });
+    }
+
+    pub(super) fn bind_pattern_source(&mut self, source: PatternSource) {
+        self.pattern_source = Some(Arc::new(source));
+    }
+
+    /// Hide recorded points in a private benchmark input, after comparing it with the source view.
+    /// Each run must be strictly inside the take and have recorded points on both sides.
+    #[doc(hidden)]
+    pub fn with_benchmark_sample_hides(mut self, runs: &[(Uid, u32, u32)]) -> Result<Self, EditError> {
+        let input = Arc::make_mut(&mut self.input);
+        let mut seen = HashSet::new();
+        for &(uid, first, last) in runs {
+            if first <= input.first_frame || last >= input.last_frame || first > last {
+                return Err(EditError::InvalidRange);
+            }
+            if !seen.insert(uid) { return Err(EditError::DuplicateUid); }
+            let track = input.tracks.iter_mut().find(|track| track.uid == uid)
+                .ok_or(EditError::BeforeMismatch)?;
+            let begin = track.samples.partition_point(|sample| sample.frame() < first);
+            let end = track.samples.partition_point(|sample| sample.frame() <= last);
+            if !track.records.serialization_verified
+                || begin == 0 || end == track.samples.len()
+                || end - begin != (last - first) as usize + 1
+                || track.samples[begin - 1].frame() != first - 1
+                || track.samples[end].frame() != last + 1
+            {
+                return Err(EditError::UnsupportedLayout);
+            }
+            track.samples = track.samples[..begin].iter().chain(&track.samples[end..]).copied().collect();
+            self.tracks.insert(uid, Arc::new(track.clone()));
+        }
+        Ok(self)
+    }
 
     /// Run on a worker after analog attachment, before installing records for an already shown
     /// file. Detect changes in displayed marker data; this is not a whole-file identity check.
@@ -104,6 +194,7 @@ impl PreparedInput {
         if self.source_path.as_ref().is_some_and(|p| p != &shown.path)
             || shown.start_frame != self.input.first_frame as i64
             || shown.end_frame != self.input.last_frame as i64
+            || self.pattern_source.as_ref().is_some_and(|source| !source.matches(shown))
             || shown.trajectories.len() != self.tracks.len() { return false; }
         let mut seen = HashSet::new();
         shown.trajectories.iter().all(|track| {
@@ -170,6 +261,7 @@ struct State {
     labels: HashMap<LabelKey, DeclaredLabel>,
     label_tracks: HashMap<LabelKey, Vec<Uid>>,
     order: Arc<[Uid]>,
+    pattern_source: Option<Arc<PatternSource>>,
 }
 /// Cheap immutable input for an operation; shares unchanged records and sample arrays.
 #[derive(Clone, Debug)]
@@ -178,10 +270,23 @@ impl DocumentSnapshot {
     pub fn document_id(&self) -> DocumentId { self.id }
     pub fn revision(&self) -> Revision { self.state.revision }
     pub fn is_loaded(&self) -> bool { self.state.input.is_some() }
+    pub(super) fn same_observations(&self, other: &Self) -> bool {
+        self.revision() == other.revision() && self.shares_pattern_input(other)
+    }
+    pub(super) fn shares_pattern_input(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.state.pattern_source.as_ref().zip(other.state.pattern_source.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            && match (&self.state.input, &other.state.input) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
     pub fn input(&self) -> Option<&DocumentInput> { self.state.input.as_deref() }
     pub fn track(&self, uid: &Uid) -> Option<&Arc<RawTrack>> { self.state.tracks.get(uid) }
     pub fn tracks(&self) -> impl Iterator<Item = &Arc<RawTrack>> { self.state.tracks.values() }
     pub fn track_order(&self) -> &[Uid] { &self.state.order }
+    pub(super) fn pattern_source(&self) -> Option<&PatternSource> { self.state.pattern_source.as_deref() }
     pub fn label(&self, key: &LabelKey) -> Option<&DeclaredLabel> { self.state.labels.get(key) }
     pub fn labels(&self) -> impl Iterator<Item = &DeclaredLabel> { self.state.labels.values() }
     /// More than one UID means the label is ambiguous and an edit must reject it.
@@ -200,7 +305,7 @@ pub struct EditDocument {
 impl EditDocument {
     /// Does not read or copy a file. Install verified records later on a worker.
     pub fn unloaded(source_path: PathBuf) -> Self {
-        let state = Arc::new(State { revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]) });
+        let state = Arc::new(State { revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
         Self { id: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)), source_path, save_path: None, current: state.clone(), saved: state }
     }
     pub fn id(&self) -> DocumentId { self.id }
@@ -221,7 +326,7 @@ impl EditDocument {
         if self.revision() != expected { return Err(EditError::StaleRevision); }
         if self.current.input.is_some() { return Err(EditError::AlreadyLoaded); }
         if prepared.source_path.as_ref().is_some_and(|path| path != &self.source_path) { return Err(EditError::WrongDocument); }
-        let state = Arc::new(State { revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order });
+        let state = Arc::new(State { revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
         self.current = state.clone();
         self.saved = state;
         Ok(())
@@ -342,7 +447,7 @@ impl EditPatch {
         }
         if !changed { return Err(EditError::NoChange); }
         let label_tracks = index_label_tracks(&tracks);
-        let after = Arc::new(State { revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into() });
+        let after = Arc::new(State { revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
         Ok(Self { id: snapshot.id, before: snapshot.state.clone(), after, changes: changes.into(), selection_before, selection_after, affected, result })
     }
     pub fn document_id(&self) -> DocumentId { self.id }

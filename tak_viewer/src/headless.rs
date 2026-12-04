@@ -13,7 +13,7 @@ use eframe::egui::{self, pos2, vec2, Color32, Event, RawInput, Rect, ViewportCom
 
 use crate::app::TakViewerApp;
 use crate::bench_load::ProcessMemory;
-use crate::bench_timing::{BenchTrace, FrameTiming};
+use crate::bench_timing::{BenchTrace, FrameTiming, PatternTrace};
 use crate::capture::CapturePlan;
 use crate::shot::AutoShot;
 use crate::soft_render::{self, Textures};
@@ -24,10 +24,10 @@ pub(crate) mod graph_gesture;
 /// Give up after this long (a stuck load or capture must not hang an agent forever).
 const TIMEOUT: Duration = Duration::from_secs(600);
 /// eframe's default clear color (`App::clear_color`), premultiplied. Panels cover it anyway.
-const CLEAR: Color32 = Color32::from_rgba_premultiplied(8, 8, 8, 180);
+pub(crate) const CLEAR: Color32 = Color32::from_rgba_premultiplied(8, 8, 8, 180);
 
 /// Input for one headless frame: a fixed screen, time since `start`.
-fn frame_input(screen: Rect, start: Instant, events: Vec<Event>) -> RawInput {
+pub(crate) fn frame_input(screen: Rect, start: Instant, events: Vec<Event>) -> RawInput {
     let mut raw = RawInput {
         screen_rect: Some(screen),
         time: Some(start.elapsed().as_secs_f64()),
@@ -116,6 +116,7 @@ pub static BENCH_HOVER: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// `--bench-emg`: access a real deferred non-forceplate device/graph after startup, keeping
 /// frames running until its read, attachment and background graph preparation are complete.
 pub static BENCH_EMG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static BENCH_PREPARE_PATTERN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Native per-phase wall/CPU diagnostics; no syscalls or trace allocations while disabled.
 pub static BENCH_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -190,6 +191,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     // frame's graph work come in the next frames, `graph::spend`).
     let mut complete: Option<usize> = None;
     let mut trace = BenchTrace::new(BENCH_TRACE.load(std::sync::atomic::Ordering::Relaxed), frames);
+    let mut pattern_results = None;
     loop {
         if opened.elapsed() > TIMEOUT {
             eprintln!("bench: stopped after {} s", TIMEOUT.as_secs());
@@ -199,7 +201,6 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
             app.bench_hover(playing.len());
         }
         let emg_was_pending = emg_started.is_some() && app.bench_emg_pending();
-        let since_open_ms = if trace.enabled() { ms(opened) } else { 0.0 };
         let cpu_start = trace.cpu_mark();
         crate::bench_timing::begin_details(trace.enabled());
         let t = Instant::now();
@@ -226,6 +227,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
         let took = ms(t);
         let cpu_end = trace.cpu_mark();
         if trace.enabled() {
+            let since_open_ms = (t - opened).as_secs_f64() * 1000.0;
             let phase = if analog.is_none() { "startup" } else if emg_started.is_some() && emg_ready.is_none() { "emg" } else { "playing" };
             let mut record = FrameTiming::new(loading.len() + playing.len(), phase, since_open_ms, shapes, primitive_count, ui_took, took, [cpu_start, cpu_ui, cpu_end]);
             record.ui_passes = out.platform_output.num_completed_passes;
@@ -280,6 +282,18 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
         loading.push(took);
         if st.loaded && markers.is_some() && !st.analog_pending && !st.overlay_pending {
             analog = Some(ms(opened));
+            if BENCH_PREPARE_PATTERN.load(std::sync::atomic::Ordering::Relaxed) {
+                let pattern_trace = trace.enabled().then(|| {
+                    let (trace, receiver) = PatternTrace::new(opened);
+                    pattern_results = Some(receiver);
+                    trace
+                });
+                if !app.bench_start_pattern_preparation(&ctx, pattern_trace) {
+                    eprintln!("bench: Pattern Based preparation did not start");
+                    return 1;
+                }
+                println!("  Pattern Based worker requested before playback");
+            }
             plate_views = app.bench_play(start.elapsed().as_secs_f64());
             app.apply_graph_probe(&ctx);
             if BENCH_EMG.load(std::sync::atomic::Ordering::Relaxed) {
@@ -365,6 +379,13 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     }
     println!("  total after playing (all views held): {}", ProcessMemory::describe(ProcessMemory::sample()));
     trace.print();
+    if let Some(receiver) = pattern_results {
+        let Ok(phases) = receiver.recv_timeout(TIMEOUT.saturating_sub(opened.elapsed())) else {
+            eprintln!("bench: Pattern Based preparation trace did not finish");
+            return 1;
+        };
+        println!("bench-pattern-phases-json: {}", serde_json::json!({"schema": 1, "phases": phases}));
+    }
     0
 }
 
