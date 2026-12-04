@@ -114,7 +114,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Ctrl+W", "Close this 3D view. If it is the last view, close the tab."),
         ("PageDown / PageUp", "Open the next / previous file in this folder."),
         ("WORKSPACE click / Ctrl+Enter", "Open here / open beside this view. Ctrl+click and Shift+click pick files."),
-        (OVERLAY_INPUT, "Add an overlay to this view. Up to three files with the same frame count and rate. File 2 is white, file 3 is violet. × removes that overlay."),
+        (OVERLAY_INPUT, "Add an overlay to this view. Up to three files with the same frame count and rate. File 2 is white, file 3 is red. × removes that overlay."),
         ("1 / 2 / 3 or file tags", "Hide or show markers from that file."),
         ("Ctrl or Shift + file tag", "Pick 3D views to lay over the first pick. Right-click a picked tag to start. Esc clears picks."),
         ("Click a 3D view / Click × on its tab", "Make it the active view for keys and panels / close that view."),

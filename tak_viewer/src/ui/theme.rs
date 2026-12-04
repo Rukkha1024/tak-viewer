@@ -58,9 +58,9 @@ pub const LABELED_DEFAULT: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xf0);
 pub const SELECT_PRIMARY: Color32 = Color32::from_rgb(0x00, 0xe5, 0xff);
 pub const SELECT_SECONDARY: Color32 = Color32::from_rgb(0xff, 0xe8, 0x2a);
 pub const NAME_TAG_BG: Color32 = Color32::from_rgba_premultiplied(0x10, 0x10, 0x10, 0xc0);
-/// Markers of a file laid over a view (plan step 7): hollow white rings.
+/// File 2's white overlay color.
 pub const OVERLAY_RING: Color32 = Color32::WHITE;
-pub const OVERLAY_COLORS: [Color32; 2] = [OVERLAY_RING, Color32::from_rgb(0xB4, 0x8C, 0xFF)];
+pub const OVERLAY_COLORS: [Color32; 2] = [OVERLAY_RING, Color32::from_rgb(0xFF, 0x3B, 0x3B)];
 /// Sticks of a file laid over a view (plan step 8): thin white lines.
 #[cfg(test)]
 pub const OVERLAY_STICK: Color32 = OVERLAY_COLORS[0];

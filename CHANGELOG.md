@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.85.1 — 2026-12-04
+
+- Show overlay file 3 in red (`#FF3B3B`) in the 3D view, OPEN EDITORS and marker graphs. File 2 stays white.
+- In the graph X row, the file 3 dashes and the red X curve are close in color. Tell them apart by the dash pattern.
+
 ## v0.85.0 — 2026-12-04
 
 - Ctrl/Shift-click 3D file tags, then choose 겹쳐 보기 from a picked tag. The first picked view shows up to three files. Other views stay open. One undo restores the whole overlay change.

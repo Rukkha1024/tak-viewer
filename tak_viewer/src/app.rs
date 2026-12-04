@@ -12014,7 +12014,8 @@ mod tests {
         app.views[0].select(marker, false);
         wait_marker_graph(&ctx, &mut app, 0);
         let both = app.views[0].lanes.drew().clone();
-        assert_eq!(both.dash_colors, vec![theme::OVERLAY_COLORS.to_vec(); 3]);
+        let file_three_red = egui::Color32::from_rgb(0xFF, 0x3B, 0x3B);
+        assert_eq!(both.dash_colors, vec![vec![egui::Color32::WHITE, file_three_red]; 3]);
         let tab = app.layout_tabs.active_id().unwrap();
         app.editor_action(&ctx, crate::ui::open_editors::EditorAction::ToggleShown(tab, 0, 2));
         assert!(!app.views[0].shown[2]);
