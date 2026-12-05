@@ -541,45 +541,57 @@ impl TakViewerApp {
         let saving_documents = self.saving_documents();
         let mut notes = Vec::new();
         let mut arrived = Vec::new();
+        let mut launch_results = Vec::new();
         let mut retired = Vec::new();
         let mut quiet_layout = false;
-        let poll = |v: &mut View, notes: &mut Vec<String>, arrived: &mut Vec<PathBuf>, retired: &mut Vec<views::Overlay>, quiet_layout: &mut bool| {
+        let report_launch = self.launch.is_some();
+        let mut poll = |tab, slot, v: &mut View| {
             v.poll_overlay_file_work_gated(ctx, |document| !document.is_some_and(|id| saving_documents.contains(&id)));
             for index in 0..OVERLAY_LIMIT {
+                let identity = v.overlay_loads[index].as_ref().and_then(|load| load.identity.clone());
                 let Some((path, result, quiet)) = v.poll_overlay_at(index) else { continue };
-                let name = name_of(&path);
-                let overlay = match result {
-                    Ok(d) => d,
+                let result = result.map_err(|e| format!("얹을 수 없어요: {}을(를) 읽지 못했어요 ({e})", name_of(&path)))
+                    .and_then(|overlay| {
+                        let own = v.data.as_ref().expect("overlay poll requires a primary");
+                        if let Some(why) = views::overlay_mismatch(own, &overlay.data) {
+                            drop_later(Some(overlay));
+                            Err(why)
+                        } else {
+                            Ok(overlay)
+                        }
+                    });
+                quiet_layout |= quiet;
+                let status = match result {
+                    Ok(overlay) => {
+                        if let Some(old) = v.overlays[index].replace(overlay) { retired.push(old); }
+                        drop_later(Some(std::mem::take(&mut v.lanes)));
+                        if !quiet { v.shown[index + 1] = true; }
+                        Ok(v.overlay_ms[index])
+                    }
                     Err(e) => {
-                        notes.push(format!("얹을 수 없어요: {name}을(를) 읽지 못했어요 ({e})"));
-                        arrived.push(path);
-                        continue;
+                        notes.push(e.clone());
+                        Err(e)
                     }
                 };
-                let Some(own) = v.data.as_ref() else { drop_later(Some(overlay)); continue };
-                if let Some(why) = views::overlay_mismatch(own, &overlay.data) {
-                    drop_later(Some(overlay));
-                    notes.push(why);
-                    arrived.push(path);
-                    continue;
+                if report_launch && quiet {
+                    if let Some(tab) = tab {
+                        launch_results.push((tab, slot, index, path.clone(), status));
+                    }
                 }
-                if let Some(old) = v.overlays[index].replace(overlay) { retired.push(old); }
-                drop_later(Some(std::mem::take(&mut v.lanes)));
-                arrived.push(path);
-                if quiet {
-                    *quiet_layout = true;
-                } else {
-                    // A new file laid over: its markers shown.
-                    v.shown[index + 1] = true;
-                }
+                arrived.push((path, identity));
             }
         };
-        for v in &mut self.views { poll(v, &mut notes, &mut arrived, &mut retired, &mut quiet_layout); }
-        for (tab, slot) in self.hidden_overlay_locations() {
+        let hidden = self.hidden_overlay_locations();
+        let active = self.layout_tabs.active_id();
+        for (slot, v) in self.views.iter_mut().enumerate() { poll(active, slot, v); }
+        for (tab, slot) in hidden {
             if let Some(runtime) = self.layout_tabs.work_payload_mut(tab).and_then(|tab| tab.layout.as_mut()) {
-                poll(&mut runtime.views[slot], &mut notes, &mut arrived, &mut retired, &mut quiet_layout);
+                poll(Some(tab), slot, &mut runtime.views[slot]);
             }
             self.reindex_hidden_slot(tab, slot);
+        }
+        for (tab, slot, index, path, result) in launch_results {
+            self.record_launch_overlay(tab, slot, index, &path, result);
         }
         self.history.quiet_layout |= quiet_layout;
         for mut old in retired {
@@ -589,7 +601,10 @@ impl TakViewerApp {
             drop_later(Some(old));
         }
         for why in notes { self.overlay_say(ctx, why); }
-        for path in arrived {
+        for (path, identity) in arrived {
+            if let Some(identity) = identity {
+                *self.identity_candidate.borrow_mut() = Some((path.clone(), identity));
+            }
             if self.find_shared_file(&path, usize::MAX).or_else(|| self.find_shared_overlay_file(&path)).is_some() {
                 self.attach_shared_waiters(ctx, &path);
             } else {
@@ -645,8 +660,8 @@ impl TakViewerApp {
             self.overlay_say(ctx, Self::overlay_full(files.get(slots.len() * OVERLAY_LIMIT).map(PathBuf::as_path)));
             return;
         }
-        for (&slot, file) in slots.iter().cycle().zip(files) {
-            self.activate(slot);
+        for ((view, _), file) in window_command::overlay_slots(slots.len()).zip(files) {
+            self.activate(slots[view]);
             self.overlay_on(ctx, workspace::resolve_path(&file.to_string_lossy()));
             if self.error.is_some() { break; }
         }

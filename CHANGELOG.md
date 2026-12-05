@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.87.0 — 2026-12-05
+
+- Open raw, copy and agent files in one 3D view with `--only raw.takm --overlay copy.takm --overlay agent.takm`. Use the same options in each `--tab` or add `overlays` to a tab in `--from` JSON.
+- Show launch overlay results per file in the window list. Wait for both overlay slots with `--list-windows --wait PID`.
+
 ## v0.86.1 — 2026-12-05
 
 - Save action recordings under Downloads in the `motive_tak_viewer` folder. Each recording gets its own folder, even when the file is on another drive or on an SSH server, or the window is empty.

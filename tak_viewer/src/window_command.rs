@@ -1,7 +1,7 @@
 //! Interactive launch arguments and startup view options.
 
 use crate::MAX_OPEN_FILES;
-use crate::views::{View, MAX_VIEWS};
+use crate::views::{View, MAX_VIEWS, OVERLAY_LIMIT};
 use crate::workspace;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tak_core::{tak, takm};
 
-pub const USAGE: &str = "tak_viewer --only [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …]
-tak_viewer --only [공통 옵션] [file …] --tab [--name 이름] [탭 옵션] <file> … [--tab …] (탭마다 최대 4개, 전체에서 서로 다른 파일 최대 30개)
+pub const USAGE: &str = "tak_viewer --only [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …] [--overlay FILE …]
+tak_viewer --only [공통 옵션] [file …] [--overlay FILE …] --tab [--name 이름] [탭 옵션] <file> … [--overlay FILE …] [--tab …] (탭마다 기본 파일 최대 4개, 전체에서 서로 다른 파일 최대 30개)
 tak_viewer --only --from <tabs.json>
+  --overlay FILE: 화면 순서대로 파일을 하나씩 얹어요. 한 번 더 쓰면 각 화면의 3번 파일이 돼요.
 tak_viewer --list-windows [--envelope]
 tak_viewer --list-windows --wait <pid> [--timeout 초]";
 
@@ -67,6 +68,8 @@ pub fn select_markers(view: &mut View, names: Option<&str>) {
 pub struct TabSpec {
     name: Option<String>,
     files: Vec<PathBuf>,
+    #[serde(default)]
+    overlays: Vec<PathBuf>,
     frame: Option<i64>,
     select: Option<String>,
     comments: Option<bool>,
@@ -83,7 +86,13 @@ pub struct StartupFile {
 pub struct StartupTab {
     pub name: String,
     pub files: Vec<StartupFile>,
+    pub overlays: Vec<StartupFile>,
     pub options: StartupView,
+}
+
+/// One overlay per view in each pass, starting at file slot 2.
+pub fn overlay_slots(views: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..OVERLAY_LIMIT).flat_map(move |index| (0..views).map(move |view| (view, index)))
 }
 
 pub enum Command {
@@ -161,6 +170,7 @@ fn parse_tabs(rest: &[String]) -> Result<Vec<TabSpec>, String> {
         let tab = groups.last_mut().unwrap_or(&mut defaults);
         match arg {
             "--name" if named_group && tab.name.is_none() => tab.name = Some(value()?.into()),
+            "--overlay" => tab.overlays.push(value()?.into()),
             "--frame" => {
                 tab.frame = Some(
                     value()?
@@ -195,7 +205,7 @@ fn parse_tabs(rest: &[String]) -> Result<Vec<TabSpec>, String> {
         group.comments = group.comments.or(defaults.comments);
         group.pick_comment = group.pick_comment.or(defaults.pick_comment);
     }
-    if !defaults.files.is_empty() || groups.is_empty() {
+    if !defaults.files.is_empty() || !defaults.overlays.is_empty() || groups.is_empty() {
         groups.insert(0, defaults);
     }
     validate_tabs(groups)
@@ -209,7 +219,7 @@ fn read_tabs(path: &Path) -> Result<Vec<TabSpec>, String> {
     let mut tabs = validate_tabs(serde_json::from_slice(&bytes).map_err(|err| read_error(&err))?)?;
     let folder = path.parent().unwrap_or_else(|| Path::new(""));
     for tab in &mut tabs {
-        for file in &mut tab.files {
+        for file in tab.files.iter_mut().chain(&mut tab.overlays) {
             *file = workspace::resolve_path(&file.to_string_lossy());
             // On Windows a fully qualified drive/UNC path is left intact by join.
             *file = folder.join(&*file);
@@ -239,15 +249,21 @@ fn validate_tabs(mut tabs: Vec<TabSpec>) -> Result<Vec<TabSpec>, String> {
                 return Err(format!("같은 탭 이름을 두 번 쓸 수 없어요. {name}"));
             }
         }
+        if tab.files.is_empty() && !tab.overlays.is_empty() {
+            return Err("파일을 얹으려면 같은 탭에 기본 파일을 먼저 써 주세요.".into());
+        }
         if !(1..=MAX_VIEWS).contains(&tab.files.len()) {
             return Err(format!(
                 "한 탭에는 파일을 1개부터 {MAX_VIEWS}개까지 써 주세요."
             ));
         }
+        if tab.overlays.len() > tab.files.len() * OVERLAY_LIMIT {
+            return Err("한 화면에 파일을 두 개까지만 얹을 수 있어요.".into());
+        }
         if let Some(select) = &tab.select {
             validate_selection(select)?;
         }
-        for file in &tab.files {
+        for file in tab.files.iter().chain(&tab.overlays) {
             let file_text = file.to_string_lossy();
             let path = Path::new(file_text.trim().trim_matches(['"', '\'']).trim());
             if !tak::is_take_path(path) && !takm::is_takm_path(path) {
@@ -279,41 +295,44 @@ pub fn resolve_tabs(tabs: Vec<TabSpec>) -> Result<Vec<StartupTab>, (i32, String)
     let mut distinct = HashSet::new();
     tabs.into_iter()
         .map(|tab| {
-            let files = tab
-                .files
-                .iter()
-                .map(|path| {
-                    let path = workspace::resolve_path(&path.to_string_lossy());
-                    let path = std::path::absolute(&path).map_err(|err| {
-                        (
-                            1,
-                            format!("파일 경로를 확인할 수 없어요. {} ({err})", path.display()),
-                        )
-                    })?;
-                    if !path.is_file() {
-                        return Err((1, format!("파일을 찾을 수 없어요. {}", path.display())));
-                    }
-                    let identity = takm::canonical_target(&path).map_err(|err| {
-                        (
-                            1,
-                            format!("파일 경로를 확인할 수 없어요. {} ({err})", path.display()),
-                        )
-                    })?;
-                    distinct.insert(identity.clone());
-                    if distinct.len() > MAX_OPEN_FILES {
-                        return Err((
-                            2,
-                            format!(
-                                "서로 다른 파일은 전체에서 {MAX_OPEN_FILES}개까지 열 수 있어요."
-                            ),
-                        ));
-                    }
-                    Ok(StartupFile { path, identity })
-                })
-                .collect::<Result<_, _>>()?;
+            let mut resolve = |path: &Path, primary: bool| {
+                let path = workspace::resolve_path(&path.to_string_lossy());
+                let path = std::path::absolute(&path).map_err(|err| {
+                    (1, format!("파일 경로를 확인할 수 없어요. {} ({err})", path.display()))
+                })?;
+                if primary && !path.is_file() {
+                    return Err((1, format!("파일을 찾을 수 없어요. {}", path.display())));
+                }
+                let identity = match takm::canonical_target(&path) {
+                    Ok(identity) => identity,
+                    // Let the background reader report an inaccessible overlay in its slot.
+                    Err(_) if !primary => path.clone(),
+                    Err(err) => return Err((
+                        1,
+                        format!("파일 경로를 확인할 수 없어요. {} ({err})", path.display()),
+                    )),
+                };
+                distinct.insert(identity.clone());
+                if distinct.len() > MAX_OPEN_FILES {
+                    return Err((
+                        2,
+                        format!("서로 다른 파일은 전체에서 {MAX_OPEN_FILES}개까지 열 수 있어요."),
+                    ));
+                }
+                Ok(StartupFile { path, identity })
+            };
+            let files: Vec<_> = tab.files.iter().map(|path| resolve(path, true)).collect::<Result<_, _>>()?;
+            let overlays: Vec<_> = tab.overlays.iter().map(|path| resolve(path, false)).collect::<Result<_, _>>()?;
+            let mut sources: Vec<_> = files.iter().map(|file| HashSet::from([&file.identity])).collect();
+            for ((view, _), overlay) in overlay_slots(files.len()).zip(&overlays) {
+                if !sources[view].insert(&overlay.identity) {
+                    return Err((2, format!("같은 화면에 같은 파일을 두 번 열 수 없어요. {}", overlay.path.display())));
+                }
+            }
             Ok(StartupTab {
                 name: tab.name.expect("validated tab has a name"),
                 files,
+                overlays,
                 options: StartupView {
                     frame: tab.frame,
                     select: tab.select,
@@ -397,6 +416,60 @@ mod tests {
     }
 
     #[test]
+    fn only_parses_overlay_passes_per_tab() {
+        let tabs = only(&[
+            "--only", "--frame", "10", "a.tak", "b.tak", "--overlay", "c.tak",
+            "--overlay", "d.tak", "--overlay", "e.tak", "--tab", "f.tak",
+            "--overlay", "g.tak", "--overlay", "h.tak",
+        ]);
+        let assignments = |tab: &TabSpec| {
+            overlay_slots(tab.files.len()).zip(tab.overlays.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(assignments(&tabs[0]), vec![
+            ((0, 0), "c.tak".into()), ((1, 0), "d.tak".into()), ((0, 1), "e.tak".into()),
+        ]);
+        assert_eq!(assignments(&tabs[1]), vec![((0, 0), "g.tak".into()), ((0, 1), "h.tak".into())]);
+        assert_eq!(tabs[1].frame, Some(10));
+        let single = only(&["--only", "a.tak", "--overlay", "b.tak", "--overlay", "c.tak"]);
+        assert_eq!(assignments(&single[0]), vec![((0, 0), "b.tak".into()), ((0, 1), "c.tak".into())]);
+    }
+
+    #[test]
+    fn only_refuses_overlay_counts_and_missing_primaries() {
+        for (values, reason) in [
+            (vec!["--only", "--overlay", "a.tak"], "기본 파일"),
+            (vec!["--only", "--overlay", "a.tak", "--tab", "b.tak"], "기본 파일"),
+            (vec!["--only", "a.tak", "--tab", "--overlay", "b.tak"], "기본 파일"),
+            (vec!["--only", "a.tak", "--overlay", "b.tak", "--overlay", "c.tak", "--overlay", "d.tak"], "두 개"),
+            (vec!["--only", "a.tak", "--overlay", "--comments"], "값"),
+        ] {
+            assert!(parse(&args(&values)).err().unwrap().contains(reason), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn only_refuses_repeated_overlay_sources_per_view() {
+        let dir = tak_core::test_support::TempDir::new("tak_viewer_overlay_sources");
+        let primary = dir.join("first.takm");
+        std::fs::write(&primary, b"").unwrap();
+        let overlay = dir.join("missing.takm");
+        let resolve = |overlays| resolve_tabs(validate_tabs(vec![TabSpec {
+            files: vec![primary.clone()],
+            overlays,
+            ..Default::default()
+        }]).unwrap());
+        assert_eq!(resolve(vec![overlay.clone()]).unwrap()[0].overlays[0].path, overlay);
+        for overlays in [
+            vec![dir.join(".").join("first.takm")],
+            vec![overlay.clone(), overlay],
+        ] {
+            let (code, why) = resolve(overlays).unwrap_err();
+            assert_eq!(code, 2);
+            assert!(why.contains("같은 파일"));
+        }
+    }
+
+    #[test]
     fn tabs_inherit_defaults_and_reserve_explicit_names() {
         let tabs = only(&[
             "--only",
@@ -472,7 +545,7 @@ mod tests {
         std::fs::write(
             &manifest,
             r#"[
-            {"name":"비교", "files":["한 글.tak"], "frame":-7,"select":"A,B",
+            {"name":"비교", "files":["한 글.tak"], "overlays":["another.takm"], "frame":-7,"select":"A,B",
              "comments":true,"pick_comment":3},
             {"files":["./한 글.tak"]}
         ]"#,
@@ -482,6 +555,8 @@ mod tests {
         let tabs = resolve_tabs(only(&["--only", "--from", name])).unwrap();
         assert_eq!(tabs[0].name, "비교");
         assert_eq!(tabs[0].files[0].path, first);
+        assert_eq!(tabs[0].overlays[0].path, dir.join("another.takm"));
+        assert!(tabs[1].overlays.is_empty());
         assert_eq!(tabs[0].files[0].identity, tabs[1].files[0].identity);
         assert_eq!(tabs[0].options.frame, Some(-7));
         assert_eq!(tabs[0].options.select.as_deref(), Some("A,B"));
@@ -558,6 +633,9 @@ mod tests {
         };
         assert_eq!(resolve_tabs(groups(&files[..MAX_OPEN_FILES])).unwrap().len(), MAX_OPEN_FILES.div_ceil(MAX_VIEWS));
         assert_eq!(resolve_tabs(groups(&files)).unwrap_err().0, 2);
+        let mut capped = groups(&files[..MAX_OPEN_FILES]);
+        capped[0].overlays.push(files[MAX_OPEN_FILES].clone());
+        assert_eq!(resolve_tabs(capped).unwrap_err().0, 2);
         let alias = dir.join(".").join("0.takm");
         let duplicate = [&files[..MAX_OPEN_FILES], &[alias]].concat();
         assert_eq!(resolve_tabs(groups(&duplicate)).unwrap().len(), (MAX_OPEN_FILES + 1).div_ceil(MAX_VIEWS));

@@ -131,14 +131,16 @@ Use `--headless` for automated screenshots and captures. Same app, CPU renderer.
 ### Show named files in a window
 
 ```text
-tak_viewer.exe --only [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …]
-tak_viewer.exe --only [shared options] [files …] --tab [--name NAME] [tab options] <file> … [--tab …]
+tak_viewer.exe --only [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …] [--overlay FILE …]
+tak_viewer.exe --only [shared options] [files …] [--overlay FILE …] --tab [--name NAME] [tab options] <file> … [--overlay FILE …] [--tab …]
 tak_viewer.exe --only --from tabs.json
 tak_viewer.exe --list-windows [--envelope]
 tak_viewer.exe --list-windows --wait PID [--timeout SECONDS]
 ```
 
-One to four TAK/TAKM files per tab, at most thirty distinct canonical files. Place shared options before the first `--tab` and overrides inside each tab. Shared options also apply to files before the first separator. Omit names for unused `tabN` names. Names must be unique. `--no-comments` cancels inherited foregrounding. An explicit frame or selection overrides the Comment jump's frame or selection.
+One to four primary TAK/TAKM files per tab. Max 30 distinct canonical files across primaries and overlays. Place shared options before the first `--tab` and overrides inside each tab. Shared options also apply to files before the first separator. Omit names for unused `tabN` names. Names must be unique. `--no-comments` cancels inherited foregrounding. An explicit frame or selection overrides the Comment jump's frame or selection.
+
+Repeat `--overlay FILE` in view order within each tab. Second pass fills slot 3, same as `--screenshot`. Each view needs a primary, up to two overlays, and distinct sources. One-view comparison: `--only raw.takm --overlay copy.takm --overlay agent.takm`.
 
 For a WSL desktop example, set `VIEWER` to the exe, `RAW` and `EDITED` to two takes, and `TAK_VIEWER_DATA_DIR` to an existing empty absolute directory. Use the directory's Windows spelling, e.g. `$(wslpath -w "$TEMP_DIR")`. Both commands use the same exported value.
 
@@ -159,7 +161,7 @@ Manifest example. Relative paths start at the JSON file's folder.
 
 ```json
 [
-  {"name":"원본","files":["raw.tak"],"frame":600,"select":"LASI,LKNE"},
+  {"name":"비교","files":["raw.tak"],"overlays":["copy.takm","agent.takm"],"frame":600,"select":"LASI,LKNE"},
   {"name":"편집","files":["edited.takm"],"comments":true,"pick_comment":3}
 ]
 ```

@@ -1,7 +1,7 @@
 //! Startup controls and path snapshots for interactive command windows.
 
 use super::*;
-use crate::instances::{LoadState, WindowLoadSnapshot, WindowTab, WindowView};
+use crate::instances::{LoadState, WindowLoadSnapshot, WindowOverlayLoad, WindowTab, WindowView};
 use crate::window_command::{StartupFile, StartupView};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
@@ -10,8 +10,10 @@ pub(super) struct LaunchProgress {
     tabs: Vec<LaunchTab>,
     started: Instant,
     first_tab_draw_ms: Option<f64>,
+    first_primary_frame_finished: bool,
     next_tab: usize,
     start_next: bool,
+    overlays_pending: usize,
 }
 
 struct LaunchTab {
@@ -36,6 +38,10 @@ impl LaunchFile {
     fn markers_finished(&self) -> bool {
         self.markers_received || self.entry.state == Some(LoadState::Failed)
     }
+
+    fn matches_view_path(&self, view: &View, path: &Path) -> bool {
+        path == self.source.path || view.bound_identity(path).as_ref() == Some(&self.source.identity)
+    }
 }
 
 impl TakViewerApp {
@@ -50,14 +56,17 @@ impl TakViewerApp {
             tabs: Vec::with_capacity(tabs.len()),
             started,
             first_tab_draw_ms: None,
+            first_primary_frame_finished: false,
             next_tab: 0,
             start_next: true,
+            overlays_pending: 0,
         };
         for (
             index,
             StartupTab {
                 name,
                 files,
+                overlays,
                 options,
             },
         ) in tabs.into_iter().enumerate()
@@ -70,7 +79,7 @@ impl TakViewerApp {
                 active,
                 ..Default::default()
             };
-            let files = files
+            let mut files: Vec<_> = files
                 .into_iter()
                 .enumerate()
                 .map(|(slot, source)| {
@@ -87,6 +96,28 @@ impl TakViewerApp {
                     }
                 })
                 .collect();
+
+            launch.overlays_pending += overlays.len();
+            for ((slot, index), source) in window_command::overlay_slots(files.len()).zip(overlays) {
+                let view = &mut runtime.views[slot];
+                let file = source.path.to_string_lossy().into_owned();
+                view.wait_overlay_shared(index, source.path, true);
+                view.set_overlay_pending_identity(index, source.identity);
+                view.overlay_loads[index].as_mut().unwrap().launch_deferred = true;
+                let entry = &mut files[slot].entry;
+                if index == 0 {
+                    entry.overlay = Some(file.clone());
+                } else {
+                    entry.overlay_3 = Some(file.clone());
+                }
+                entry.overlay_loads.push(WindowOverlayLoad {
+                    slot: index + 2,
+                    file,
+                    state: LoadState::Loading,
+                    error: None,
+                    markers_ms: None,
+                });
+            }
 
             let id = if index == 0 {
                 dock::set_editor_layout(&mut self.dock, &runtime.layout);
@@ -201,10 +232,7 @@ impl TakViewerApp {
                     file.fail("탭을 닫아서 파일 읽기가 끝나지 않았어요.");
                     continue;
                 };
-                let matches_source = |path: &Path| {
-                    path == file.source.path
-                        || view.bound_identity(path).as_ref() == Some(&file.source.identity)
-                };
+                let matches_source = |path: &Path| file.matches_view_path(view, path);
                 if !view.target().is_some_and(matches_source) {
                     file.fail("파일을 닫았거나 다른 파일로 바꿨어요.");
                     continue;
@@ -264,6 +292,84 @@ impl TakViewerApp {
             launch.start_next = true;
             ctx.request_repaint();
         }
+        // Let the first primary frame leave the app before starting any overlay reader.
+        if launch.overlays_pending != 0 && first.files.iter().all(LaunchFile::markers_finished) {
+            if launch.first_primary_frame_finished {
+                self.advance_launch_overlays(ctx);
+            } else {
+                launch.first_primary_frame_finished = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn advance_launch_overlays(&mut self, ctx: &egui::Context) {
+        let Some(launch) = &mut self.launch else { return };
+        let active = self.layout_tabs.active_id();
+        let mut release = Vec::new();
+        for tab in &mut launch.tabs {
+            let mut views = if active == Some(tab.id) {
+                Some(&mut self.views)
+            } else {
+                self.layout_tabs.work_payload_mut(tab.id)
+                    .and_then(|tab| tab.layout.as_mut()).map(|runtime| &mut runtime.views)
+            };
+            for (slot, file) in tab.files.iter_mut().enumerate() {
+                let host_failed = file.entry.state == Some(LoadState::Failed);
+                for load in &mut file.entry.overlay_loads {
+                    if load.state != LoadState::Loading { continue; }
+                    let index = load.slot - 2;
+                    let Some(view) = views.as_deref_mut().map(|views| &mut views[slot]) else {
+                        load.failed("탭을 닫아서 파일을 얹지 못했어요.");
+                        launch.overlays_pending -= 1;
+                        continue;
+                    };
+                    let Some(pending) = view.overlay_loads[index].as_mut()
+                        .filter(|pending| pending.path == Path::new(&load.file))
+                    else {
+                        load.failed("얹을 파일을 닫았거나 바꿨어요.");
+                        launch.overlays_pending -= 1;
+                        continue;
+                    };
+                    if host_failed {
+                        load.failed("기본 파일을 열지 못해서 이 파일을 얹지 못했어요.");
+                        launch.overlays_pending -= 1;
+                        view.cancel_overlay_load(index);
+                        self.history.quiet_layout = true;
+                    } else if file.markers_received && std::mem::take(&mut pending.launch_deferred) {
+                        pending.started = Instant::now();
+                        release.push(pending.path.clone());
+                    }
+                }
+            }
+        }
+        for path in release {
+            self.promote_overlay_waiter(ctx, &path);
+        }
+    }
+
+    pub(super) fn record_launch_overlay(
+        &mut self,
+        tab: layout_tabs::TabId,
+        slot: usize,
+        index: usize,
+        path: &Path,
+        result: Result<Option<f64>, String>,
+    ) {
+        let Some(launch) = &mut self.launch else { return };
+        let Some(load) = launch.tabs.iter_mut().find(|item| item.id == tab)
+            .and_then(|tab| tab.files.get_mut(slot))
+            .and_then(|file| file.entry.overlay_loads.get_mut(index))
+            .filter(|load| load.state == LoadState::Loading && Path::new(&load.file) == path)
+        else { return };
+        launch.overlays_pending -= 1;
+        match result {
+            Ok(ms) => {
+                load.state = LoadState::Ready;
+                load.markers_ms = ms;
+            }
+            Err(reason) => load.failed(&reason),
+        }
     }
 
     pub(super) fn record_window_failure(
@@ -322,6 +428,8 @@ impl TakViewerApp {
             .tabs()
             .iter()
             .filter_map(|tab| {
+                let launch = self.launch.as_ref()
+                    .and_then(|launch| launch.tabs.iter().find(|item| item.id == tab.id));
                 let views = self
                     .tab_views(tab.id)?
                     .iter()
@@ -335,7 +443,14 @@ impl TakViewerApp {
                         let overlay = view
                             .overlay_path_at(0)
                             .map(|p| p.to_string_lossy().into_owned());
-                        Some(WindowView::new(slot, file, overlay).with_third(view.overlay_path_at(1).map(|p| p.to_string_lossy().into_owned())))
+                        let mut entry = WindowView::new(slot, file, overlay)
+                            .with_third(view.overlay_path_at(1).map(|p| p.to_string_lossy().into_owned()));
+                        if let Some(request) = launch.and_then(|tab| tab.files.get(slot))
+                            .filter(|request| view.path().is_some_and(|path| request.matches_view_path(view, path)))
+                        {
+                            entry.overlay_loads.clone_from(&request.entry.overlay_loads);
+                        }
+                        Some(entry)
                     })
                     .collect();
                 Some(WindowTab {

@@ -11,12 +11,71 @@ fn startup_tab(name: &str, files: &[PathBuf], options: StartupView) -> StartupTa
                 identity: tak_core::takm::canonical_target(path).unwrap(),
             })
             .collect(),
+        overlays: Vec::new(),
         options,
     }
 }
 
 fn launch_state(app: &TakViewerApp, tab: usize, slot: usize) -> Option<LoadState> {
     app.window_loads().tabs[tab].views[slot].state
+}
+
+#[test]
+fn only_launch_overlays_wait_for_primary_and_keep_slots_and_load_results() {
+    let ctx = egui::Context::default();
+    let dir = tak_core::test_support::TempDir::new("tak_viewer_only_overlay");
+    let paths = take_files(&dir, &["raw.tak", "copy.tak", "agent.tak", "bad.tak"]);
+    let mut tab = startup_tab("Compare", &paths[..1], StartupView {
+        frame: Some(4),
+        select: Some("N".into()),
+        comments: true,
+        ..Default::default()
+    });
+    tab.overlays = startup_tab("unused", &paths[1..3], StartupView::default()).files;
+    let mut hidden = startup_tab("Hidden", &paths[..1], StartupView::default());
+    hidden.overlays = startup_tab("unused", &paths[2..], StartupView::default()).files;
+    let mut app = TakViewerApp::build_window(&ctx, None, vec![], None, None, Some(vec![tab, hidden]));
+    let tabs = app.window_loads().tabs;
+    assert_eq!(tabs[0].views[0].overlay.as_deref().map(Path::new), Some(paths[1].as_path()));
+    assert_eq!(tabs[0].views[0].overlay_3.as_deref().map(Path::new), Some(paths[2].as_path()));
+    assert_eq!(tabs[0].views[0].overlay_loads[0].state, LoadState::Loading);
+    assert!((0..2).all(|index| app.views[0].overlay_reading_path_at(index).is_none()));
+
+    app.views[0].held.as_ref().unwrap().send(views::LoadMsg::Markers(Ok((
+        views::sample_data(paths[0].to_str().unwrap(), &["M", "N"]), vec![],
+    )))).unwrap();
+    frame_with(&ctx, &mut app, vec![]);
+    assert!(app.window_loads().first_tab_draw_ms.is_some());
+    assert_eq!(app.views[0].pb.frame, 4);
+    assert_eq!(app.views[0].selected, BTreeSet::from([1]));
+    assert!(dock::has(&app.dock, Pane::Comments));
+    assert!((0..2).all(|index| app.views[0].overlay_reading_path_at(index).is_none()));
+    frame_with(&ctx, &mut app, vec![]);
+    overlay_arrive(&ctx, &mut app, 0);
+    overlay_arrive_at(&ctx, &mut app, 0, 1, overlay_take(&paths[2], 9, 100.0));
+    assert_eq!(app.views[0].overlay_path_at(0), Some(paths[1].as_path()));
+    assert_eq!(app.views[0].overlay_path_at(1), Some(paths[2].as_path()));
+    assert_eq!(app.views[0].overlay_frame_at(1), Some(4));
+    let hidden = app.layout_tabs.tabs()[1].id;
+    app.layout_tabs.tab_mut(hidden).unwrap().layout.as_mut().unwrap().views[0]
+        .overlay_loads[1].as_ref().unwrap().held.as_ref().unwrap()
+        .send(views::LoadMsg::Markers(Err("fixture read failed".into()))).unwrap();
+    frame_with(&ctx, &mut app, vec![]);
+
+    let tabs = app.window_tabs();
+    let entry = &tabs[0].views[0];
+    assert_eq!(entry.overlay.as_deref().map(Path::new), Some(paths[1].as_path()));
+    assert_eq!(entry.overlay_3.as_deref().map(Path::new), Some(paths[2].as_path()));
+    assert!(entry.overlay_loads.iter().all(|load| load.state == LoadState::Ready));
+    let entry = &tabs[1].views[0];
+    assert_eq!(entry.overlay.as_deref().map(Path::new), Some(paths[2].as_path()));
+    assert!(entry.overlay_3.is_none());
+    let failed = &entry.overlay_loads[1];
+    assert_eq!(Path::new(&failed.file), paths[3]);
+    assert_eq!(failed.state, LoadState::Failed);
+    assert!(failed.error.as_deref().unwrap().contains("fixture read failed"));
+    assert_eq!(app.window_loads().tabs[1].views[0].overlay_loads[1], *failed);
+    assert!(app.history.kinds().is_empty());
 }
 
 #[test]

@@ -169,12 +169,13 @@ Conversion stdout carries output path, source and output size, dropped camera by
 |---|---|---|
 | `pid`, `session_id`, `interactive_desktop`, `version`, `only` | Numeric PID. Other fields nullable when unavailable. Desktop flag means an actively connected Windows user session | Same |
 | `tabs` | Nullable. Each tab has `name` and `views[]` in slot order | Same shape. Launch snapshot retains original named files, including failed or closed views |
-| View `slot`, `file`, `overlay` | Zero-based view slot, loaded file path, nullable overlay | Slot, requested file path, nullable overlay |
-| View `overlay_3` | File 3 path, omitted when empty | File 3 path, omitted when empty |
+| View `slot`, `file`, `overlay` | Zero-based view slot, loaded file path, nullable slot 2 path | Slot, requested file path, nullable requested slot 2 path |
+| View `overlay_3` | Loaded slot 3 path, omitted when empty | Requested slot 3 path, omitted when empty |
+| View `overlay_loads` | Omitted without launch overlays. Per-file launch results for a live view | Same results, including failed or closed views. Items have file number `slot` (2 or 3), `file`, `state`, optional `error` and `markers_ms` |
 | View `state`, `error`, `markers_ms` | Omitted | Omitted when unavailable. State = `loading`, `ready`, `failed`. Failed view carries reason. Marker time is ms from that view's open start |
 | `first_tab_draw_ms` | Omitted | Present after the first marker frame. Milliseconds from app build start, excluding OS/GPU presentation |
 
-Ready means marker data and requested startup controls are applied. Deferred analog is outside this wait. Timeout or file failure uses the same object shape.
+Ready means primary marker data and startup controls applied, and requested overlay markers installed. Deferred analog is outside this wait. Timeout or file failure uses the same object shape. A failed primary or overlay makes wait exit 1.
 
 ## Diagnostic outputs
 

@@ -22,6 +22,8 @@ pub struct WindowView {
     pub overlay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_3: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_loads: Vec<WindowOverlayLoad>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<LoadState>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -37,6 +39,7 @@ impl WindowView {
             file,
             overlay,
             overlay_3: None,
+            overlay_loads: Vec::new(),
             state: None,
             error: None,
             markers_ms: None,
@@ -51,6 +54,24 @@ impl WindowView {
     pub fn with_state(mut self, state: LoadState) -> Self {
         self.state = Some(state);
         self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowOverlayLoad {
+    pub slot: usize,
+    pub file: String,
+    pub state: LoadState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markers_ms: Option<f64>,
+}
+
+impl WindowOverlayLoad {
+    pub fn failed(&mut self, reason: &str) {
+        self.state = LoadState::Failed;
+        self.error = Some(reason.into());
     }
 }
 
@@ -368,7 +389,9 @@ pub fn write_wait(
                 .into_iter()
                 .flat_map(|loads| &loads.tabs)
                 .flat_map(|tab| &tab.views)
-                .map(|view| view.state)
+                .flat_map(|view| {
+                    std::iter::once(view.state).chain(view.overlay_loads.iter().map(|load| Some(load.state)))
+                })
         };
         let remaining = timeout.saturating_sub(started.elapsed());
         let result = if states().any(|state| state == Some(LoadState::Failed)) {
@@ -582,6 +605,44 @@ mod tests {
         let list: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(list[0]["tabs"], json!(snapshot.tabs));
         assert!(list[0].get("first_tab_draw_ms").is_none());
+    }
+
+    #[test]
+    fn wait_checks_both_overlay_files_after_the_primary_is_ready() {
+        let dir = temp_dir("overlay_wait");
+        let pid = std::process::id();
+        let live = lock_entry(&dir, pid).unwrap();
+        let path = live.path.with_extension("json");
+        let mut view = WindowView::new(0, "raw.takm".into(), Some("copy.takm".into()))
+            .with_third(Some("agent.takm".into())).with_state(LoadState::Ready);
+        view.overlay_loads = ["copy.takm", "agent.takm"].into_iter().enumerate().map(|(i, file)| {
+            WindowOverlayLoad {
+                slot: i + 2, file: file.into(), state: LoadState::Ready, error: None, markers_ms: Some(15.0),
+            }
+        }).collect();
+        for i in 0..view.overlay_loads.len() {
+            for (status, expected) in [
+                (LoadState::Loading, Wait::Timeout),
+                (LoadState::Failed, Wait::Failed),
+                (LoadState::Ready, Wait::Ready),
+            ] {
+                view.overlay_loads[i].state = status;
+                view.overlay_loads[i].error = (status == LoadState::Failed).then(|| "읽기 실패".into());
+                let tabs = vec![WindowTab { name: "Compare".into(), views: vec![view.clone()] }];
+                let snapshot = Snapshot {
+                    version: crate::version::VERSION.into(), only: true, tabs: tabs.clone(),
+                    loads: Some(WindowLoadSnapshot { tabs, first_tab_draw_ms: Some(41.0) }),
+                };
+                let entry = check_wait(&dir, pid, &path, &snapshot, expected);
+                let view = &entry["tabs"][0]["views"][0];
+                assert_eq!(view["overlay"], "copy.takm");
+                assert_eq!(view["overlay_3"], "agent.takm");
+                assert_eq!(view["overlay_loads"][i]["state"], json!(status));
+                if status == LoadState::Failed {
+                    assert_eq!(view["overlay_loads"][i]["error"], "읽기 실패");
+                }
+            }
+        }
     }
 
     fn check_wait(dir: &Path, pid: u32, path: &Path, snapshot: &Snapshot, expected: Wait) -> Value {

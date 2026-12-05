@@ -437,6 +437,7 @@ pub struct OverlayLoad {
     source: Option<Box<View>>,
     shared: Option<SharedFile>,
     waiting_shared: bool,
+    pub launch_deferred: bool,
     /// Tests: the sending end of a load started with `hold_overlay` (no reading thread).
     #[cfg(test)]
     pub held: Option<std::sync::mpsc::Sender<LoadMsg>>,
@@ -1178,7 +1179,7 @@ impl View {
     }
 
     pub fn overlay_waiting_path_at(&self, index: usize) -> Option<&Path> {
-        self.overlay_loads[index].as_ref().filter(|load| load.waiting_shared).map(|load| load.path.as_path())
+        self.overlay_loads[index].as_ref().filter(|load| load.waiting_shared && !load.launch_deferred).map(|load| load.path.as_path())
     }
 
     pub fn attach_overlay_shared(&mut self, index: usize, shared: SharedFile) {
@@ -1197,6 +1198,7 @@ impl View {
         let (_tx, rx) = channel();
         self.overlay_loads[index] = Some(OverlayLoad {
             path, identity: None, rx, quiet, started: Instant::now(), source: None, shared: None, waiting_shared: true,
+            launch_deferred: false,
             #[cfg(test)] held: None,
         });
     }
@@ -1222,6 +1224,7 @@ impl View {
             quiet,
             started: Instant::now(),
             source: Some(source), shared: None, waiting_shared: false,
+            launch_deferred: false,
             #[cfg(test)]
             held: None,
         });
@@ -1232,7 +1235,7 @@ impl View {
     pub fn hold_overlay(&mut self, index: usize, path: PathBuf, quiet: bool) {
         self.cancel_overlay_load(index);
         let (tx, rx) = channel();
-        self.overlay_loads[index] = Some(OverlayLoad { path, identity: None, rx, quiet, started: Instant::now(), held: Some(tx), source: None, shared: None, waiting_shared: false });
+        self.overlay_loads[index] = Some(OverlayLoad { path, identity: None, rx, quiet, started: Instant::now(), held: Some(tx), source: None, shared: None, waiting_shared: false, launch_deferred: false });
     }
 
     /// The overlay's markers, once they are in and this view shows its own file (not while
