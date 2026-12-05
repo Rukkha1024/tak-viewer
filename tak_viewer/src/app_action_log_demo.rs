@@ -29,8 +29,10 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
     let menu = demo.frame(vec![], None)?;
     let toggle = label(&menu, action_log_writer::LABEL).ok_or("Recording menu item is missing")?;
     demo.click(toggle)?;
-    if !demo.app.action_log.on() {
-        return Err("Recording did not start".into());
+    demo.wait(|app| app.action_log.elapsed().is_some() || !app.action_log.on())?;
+    if demo.app.action_log.elapsed().is_none() {
+        return Err(demo.app.action_log.note.as_ref()
+            .map_or_else(|| "Recording did not start".into(), |(note, _)| note.clone()));
     }
     // Allow the menu fade to finish before checking its open state and painting it.
     std::thread::sleep(Duration::from_millis(200));

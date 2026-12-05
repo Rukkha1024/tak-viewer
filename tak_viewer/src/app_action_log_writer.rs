@@ -3,6 +3,7 @@
 use crate::capture;
 use eframe::egui;
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -17,9 +18,11 @@ const FLUSH: Duration = Duration::from_secs(1);
 const QUEUE_CAPACITY: usize = 1024;
 pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const INCOMPLETE: &str = "행동 기록을 끝까지 저장하지 못했어요.";
+const DOWNLOADS_MISSING: &str = "다운로드 폴더를 찾을 수 없어요.";
 
 #[derive(Default)]
 struct WriteState {
+    ready: AtomicBool,
     dropped: AtomicUsize,
     timed_out: AtomicBool,
 }
@@ -70,11 +73,13 @@ impl Writer {
     pub(super) fn start(
         ctx: &egui::Context,
         first: Option<PathBuf>,
-        local_takes: Vec<PathBuf>,
         snapshot: Value,
     ) -> std::io::Result<Self> {
         Self::spawn(ctx, snapshot, move || {
-            output_dir(first.as_deref(), &local_takes, &capture::local_stamp())
+            let downloads = downloads_root(std::env::consts::OS, known_downloads(), |name| {
+                std::env::var_os(name)
+            });
+            output_dir(downloads, first.as_deref(), &capture::local_stamp())
         })
     }
 
@@ -100,7 +105,7 @@ impl Writer {
         thread::Builder::new()
             .name("tak-action-log".into())
             .spawn(move || {
-                let msg = match output().and_then(|base| write_log(&base, receive, start, &worker_state)) {
+                let msg = match output().and_then(|base| write_log(&base, receive, start, &worker_state, &ctx)) {
                     Ok(path) => ResultMessage::Saved(path),
                     Err(reason) => ResultMessage::Failed(reason),
                 };
@@ -115,8 +120,8 @@ impl Writer {
         })
     }
 
-    pub(super) fn elapsed(&self) -> Duration {
-        self.start.elapsed()
+    pub(super) fn elapsed(&self) -> Option<Duration> {
+        self.state.ready.load(Ordering::Acquire).then(|| self.start.elapsed())
     }
 
     pub(super) fn emit(&self, kind: &'static str, text: impl Into<String>, details: Value) {
@@ -133,7 +138,7 @@ impl Writer {
         if let Some(send) = &self.send {
             if let Err(TrySendError::Full(_)) = send.try_send(Line {
                 time: SystemTime::now(),
-                elapsed_ms: self.elapsed().as_millis(),
+                elapsed_ms: self.start.elapsed().as_millis(),
                 kind,
                 text: text.into(),
                 details,
@@ -178,20 +183,53 @@ impl Drop for Writer {
     }
 }
 
-fn output_dir(first: Option<&Path>, local_takes: &[PathBuf], stamp: &str) -> Result<PathBuf, String> {
-    use tak_core::tak::repo_root;
-    let root = local_takes.iter().map(PathBuf::as_path)
-        .filter(|path| !super::remote_ui::is_remote_key(path) && !crate::workspace::is_remote_root_key(path))
-        .find_map(repo_root)
-        .or_else(|| std::env::current_dir().ok().as_deref().and_then(repo_root))
-        .or_else(|| std::env::current_exe().ok().as_deref().and_then(repo_root))
-        .or_else(|| repo_root(Path::new(env!("CARGO_MANIFEST_DIR"))));
-    let base = match root {
-        Some(root) => root.join("experiments").join("tak_action_logs"),
-        None if cfg!(target_os = "macos") => std::env::temp_dir().join("tak_viewer").join("action_logs"),
-        None => return Err("기록을 저장할 작업 폴더를 찾지 못했어요.".into()),
-    };
-    Ok(base.join(output_name(first, stamp)))
+fn downloads_root(
+    platform: &str,
+    known: Option<PathBuf>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    let absolute = |name| env(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let home_downloads = |name| absolute(name).map(|path| path.join("Downloads"));
+    match platform {
+        "windows" => known.filter(|path| path.is_absolute())
+            .or_else(|| home_downloads("USERPROFILE")),
+        "linux" => absolute("XDG_DOWNLOAD_DIR").or_else(|| home_downloads("HOME")),
+        _ => home_downloads("HOME"),
+    }
+}
+
+#[cfg(windows)]
+fn known_downloads() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+
+    let mut raw = std::ptr::null_mut();
+    // The shell returns an allocated, NUL-terminated path. Free it even on failure.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY as u32, 0, &mut raw);
+        let path = if hr >= 0 && !raw.is_null() {
+            let mut len = 0;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            Some(PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len))))
+        } else {
+            None
+        };
+        CoTaskMemFree(raw.cast());
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn known_downloads() -> Option<PathBuf> {
+    None
+}
+
+fn output_dir(downloads: Option<PathBuf>, first: Option<&Path>, stamp: &str) -> Result<PathBuf, String> {
+    let downloads = downloads.ok_or(DOWNLOADS_MISSING)?;
+    Ok(downloads.join("motive_tak_viewer").join(output_name(first, stamp)))
 }
 
 fn output_name(first: Option<&Path>, stamp: &str) -> String {
@@ -232,7 +270,9 @@ fn checked_destination(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_log(base: &Path, receive: Receiver<Line>, start: Instant, state: &WriteState) -> Result<PathBuf, String> {
+fn write_log(
+    base: &Path, receive: Receiver<Line>, start: Instant, state: &WriteState, ctx: &egui::Context,
+) -> Result<PathBuf, String> {
     checked_destination(base)?;
     let dir = capture::new_dir_with(base, |_, e| io_reason(&e).to_owned(),
         || "같은 이름의 기록 폴더가 너무 많아요.".into())?;
@@ -247,6 +287,8 @@ fn write_log(base: &Path, receive: Receiver<Line>, start: Instant, state: &Write
         .create_new(true)
         .open(&path)
         .map_err(io_error)?;
+    state.ready.store(true, Ordering::Release);
+    ctx.request_repaint();
     let mut out = BufWriter::new(file);
     let mut count = 0;
     let mut next_flush = Instant::now() + FLUSH;
@@ -364,24 +406,87 @@ mod tests {
     }
 
     #[test]
-    fn output_uses_ordered_local_repo_candidates_and_safe_names() {
-        let temp = tak_core::test_support::TempDir::new("action_output");
-        let root = |name: &str| {
-            let dir = temp.join(name);
-            std::fs::create_dir_all(dir.join("apps")).unwrap();
-            std::fs::write(dir.join("AGENTS.md"), "").unwrap();
-            std::fs::write(dir.join("apps/AGENTS.md"), "").unwrap();
-            dir
+    fn downloads_root_uses_injected_platform_folders() {
+        let temp = tak_core::test_support::TempDir::new("action_downloads");
+        let known = temp.join("RedirectedDownloads");
+        let xdg = temp.join("XdgDownloads");
+        let profile = temp.join("Profile");
+        let home = temp.join("Home");
+        let env = |name: &str| match name {
+            "XDG_DOWNLOAD_DIR" => Some(xdg.clone().into_os_string()),
+            "USERPROFILE" => Some(profile.clone().into_os_string()),
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
         };
-        let first = root("active");
-        let second = root("other");
-        let take = first.join("walk.tak.takm");
-        let paths = [temp.join("external.tak"), take.clone(), second.join("second.tak")];
-        let out = output_dir(Some(&take), &paths, "stamp").unwrap();
-        assert_eq!(out, first.join("experiments/tak_action_logs/stamp_walk.tak_log"));
-        assert!(checked_destination(&out).is_ok());
+        assert_eq!(downloads_root("windows", Some(known.clone()), env), Some(known));
+        assert_eq!(downloads_root("windows", None, env), Some(profile.join("Downloads")));
+        assert_eq!(downloads_root("macos", None, env), Some(home.join("Downloads")));
+        assert_eq!(downloads_root("linux", None, env), Some(xdg.clone()));
+        assert_eq!(downloads_root("linux", None, |name| match name {
+            "XDG_DOWNLOAD_DIR" => Some(OsString::from("relative")),
+            _ => env(name),
+        }), Some(home.join("Downloads")));
+        for platform in ["windows", "macos", "linux"] {
+            assert_eq!(downloads_root(platform, None, |_| None), None);
+        }
+    }
+
+    #[test]
+    fn output_keeps_safe_names() {
         assert_eq!(output_name(Some(Path::new("run.TAKM.tak")), "stamp"), "stamp_run.TAKM_log");
         assert_eq!(output_name(Some(Path::new("run?.tak")), "stamp"), "stamp_run_");
+    }
+
+    #[test]
+    fn creates_downloads_log_for_external_take_ssh_take_and_empty_window() {
+        let temp = tak_core::test_support::TempDir::new("action_downloads_recording");
+        let downloads = temp.join("Downloads");
+        let external = temp.join("external").join("walk.tak");
+        let ssh = crate::ssh::RemoteLocation {
+            host: "lab".into(),
+            path: "/recordings/remote_walk.tak".into(),
+        }.memory_key();
+        assert!(!downloads.exists());
+        for (take, name) in [
+            (Some(external), "stamp_walk"),
+            (Some(ssh), "stamp_remote_walk"),
+            (None, "stamp_no_file"),
+        ] {
+            let root = downloads.clone();
+            let mut writer = Writer::spawn(&egui::Context::default(), json!({}), move || {
+                output_dir(Some(root), take.as_deref(), "stamp")
+            }).unwrap();
+            let ResultMessage::Saved(path) = writer.finish(Instant::now() + CLOSE_WAIT) else {
+                panic!("writer failed for {name}");
+            };
+            assert_eq!(path, downloads.join("motive_tak_viewer").join(name).join("actions.jsonl"));
+            assert!(path.is_file());
+            assert!(!path.with_file_name("incomplete").exists());
+        }
+    }
+
+    #[test]
+    fn missing_or_unusable_downloads_do_not_start_recording() {
+        let temp = tak_core::test_support::TempDir::new("action_downloads_blocked");
+        let downloads = temp.join("Downloads");
+        std::fs::write(&downloads, "occupied").unwrap();
+        for root in [None, Some(downloads.clone())] {
+            let missing = root.is_none();
+            let mut writer = Writer::spawn(&egui::Context::default(), json!({}), move || {
+                output_dir(root, None, "stamp")
+            }).unwrap();
+            let ResultMessage::Failed(reason) = writer.finish(Instant::now() + CLOSE_WAIT) else {
+                panic!("writer accepted an unusable root");
+            };
+            if missing {
+                assert_eq!(reason, DOWNLOADS_MISSING);
+            } else {
+                assert_ne!(reason, DOWNLOADS_MISSING);
+                assert_ne!(reason, INCOMPLETE);
+            }
+            assert!(writer.elapsed().is_none());
+        }
+        assert_eq!(std::fs::read_to_string(&downloads).unwrap(), "occupied");
     }
 
     #[test]

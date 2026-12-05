@@ -200,7 +200,7 @@ impl ActionLog {
     }
 
     pub(super) fn elapsed(&self) -> Option<Duration> {
-        self.writer.as_ref().map(Writer::elapsed)
+        self.writer.as_ref().and_then(Writer::elapsed)
     }
 
     fn pending(&self) -> bool {
@@ -397,30 +397,21 @@ impl TakViewerApp {
     }
 
     pub(crate) fn start_action_log(&mut self, ctx: &egui::Context) {
-        self.start_action_log_with(ctx, |first, local_takes, snapshot| Writer::start(ctx, first, local_takes, snapshot));
+        self.start_action_log_with(ctx, |first, snapshot| Writer::start(ctx, first, snapshot));
     }
 
     #[cfg(test)]
     pub(super) fn start_test_action_log(&mut self, ctx: &egui::Context, base: PathBuf) {
-        self.start_action_log_with(ctx, |_, _, snapshot| Ok(Writer::test_start_with_snapshot(base, snapshot)));
+        self.start_action_log_with(ctx, |_, snapshot| Ok(Writer::test_start_with_snapshot(base, snapshot)));
     }
 
     fn start_action_log_with(
         &mut self, ctx: &egui::Context,
-        start: impl FnOnce(Option<PathBuf>, Vec<PathBuf>, Value) -> std::io::Result<Writer>,
+        start: impl FnOnce(Option<PathBuf>, Value) -> std::io::Result<Writer>,
     ) {
         let tab = self.layout_tabs.active_id();
         let mut first = None;
         let mut files = Vec::new();
-        let mut local_takes = Vec::new();
-        let mut local = |path: &Path| {
-            if !remote_ui::is_remote_key(path) && !workspace::is_remote_root_key(path)
-                && !local_takes.iter().any(|p| p == path) {
-                local_takes.push(path.to_path_buf());
-            }
-        };
-        if let Some(file) = self.view().target() { local(file); }
-        if let Some(file) = self.view().path() { local(file); }
         for layout in self.layout_tabs.tabs() {
             let views = layout
                 .layout
@@ -431,13 +422,10 @@ impl TakViewerApp {
                     if first.is_none() {
                         first = Some(file.to_path_buf());
                     }
-                    local(file);
                     files.push(json!({"file": path_text(file), "layout_tab": layout.id, "view": slot + 1}));
                 }
-                if let Some(file) = view.path() { local(file); }
                 for index in 0..views::OVERLAY_LIMIT {
                     if let Some(file) = view.overlay_path_at(index) {
-                        local(file);
                         files.push(json!({"file": path_text(file), "layout_tab": layout.id, "view": slot + 1, "overlay": index + 1}));
                     }
                 }
@@ -451,7 +439,7 @@ impl TakViewerApp {
             "active_view": self.active + 1, "frame": view.path().map(|_| view.pb.frame),
             "selection": selection_json(view, &view.selection()), "camera": camera_json(view.cam),
         });
-        match start(first, local_takes, snapshot) {
+        match start(first, snapshot) {
             Ok(writer) => {
                 self.action_log.writer = Some(writer);
                 self.action_log.note = None;

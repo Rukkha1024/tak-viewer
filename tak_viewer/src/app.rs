@@ -3134,7 +3134,7 @@ impl TakViewerApp {
                 });
                 ui.menu_button("View", |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    let mut recording = self.action_log.on();
+                    let mut recording = self.action_log.elapsed().is_some();
                     if ui.checkbox(&mut recording, action_log_writer::LABEL).changed() {
                         self.toggle_action_log(ctx);
                     }

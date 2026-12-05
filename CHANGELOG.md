@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.86.1 — 2026-12-05
+
+- Save action recordings under Downloads in the `motive_tak_viewer` folder. Each recording gets its own folder, even when the file is on another drive or on an SSH server, or the window is empty.
+- Show the full log path after stopping. If the viewer cannot use Downloads, show the reason and leave recording off.
+
 ## v0.86.0 — 2026-12-05
 
 - Use View → Record my actions to save a text record of what you do. A red timer shows while recording. The status bar gives the log path when recording stops.
