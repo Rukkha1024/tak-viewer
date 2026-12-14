@@ -122,6 +122,8 @@ pub struct Constraint {
 
 #[derive(Clone, Debug)]
 pub struct SkeletonModel {
+    /// Signed primary slots in the asset's stored display order.
+    pub inventory: Vec<i32>,
     pub serialization_version: u32,
     pub template_code: u32,
     pub joints: Vec<Joint>,

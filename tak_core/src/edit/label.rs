@@ -629,9 +629,13 @@ fn merge_assignment_samples(
     (result, displaced)
 }
 
-fn next_unlabeled_name(used_names: &HashSet<String>) -> String {
-    (1u64..)
-        .map(|n| format!("Unlabeled {n}"))
+fn released_name(source: &str, used_names: &HashSet<String>) -> String {
+    let base = format!("FKA-{source}");
+    if !used_names.contains(&base) {
+        return base;
+    }
+    (2u64..)
+        .map(|n| format!("{base} ({n})"))
         .find(|name| !used_names.contains(name))
         .expect("available marker name")
 }
@@ -958,7 +962,7 @@ impl<'a> LabelEditor<'a> {
             first: moved[0].frame(),
             last: moved[moved.len() - 1].frame(),
         };
-        let mut changes = vec![source_change(input, source, retained)];
+        let mut changes = vec![source_change(input, source.clone(), retained)];
         let mut displaced_count = 0;
         let (destination_uid, destination_name) = if let Some(uid) = destinations.first() {
             let destination = input
@@ -976,7 +980,7 @@ impl<'a> LabelEditor<'a> {
                     .map(Arc::as_ref)
                     .or_else(|| common_marker(&destination).then_some(destination.as_ref()))
                     .ok_or_else(|| other("이름 없는 마커 기록을 만들 수 없어요."))?;
-                let name = next_unlabeled_name(&input.tracks().map(|t| t.name.clone()).collect());
+                let name = released_name(&source.name, &input.tracks().map(|t| t.name.clone()).collect());
                 let uid = new_uid(&proof, input, &HashSet::new());
                 let created = new_track(donor, uid, name, None, displaced)?;
                 strict_track(&created)?;
@@ -1120,7 +1124,6 @@ impl<'a> LabelEditor<'a> {
             })?;
         let mut used_names: HashSet<String> = input.tracks().map(|t| t.name.clone()).collect();
         let mut pending = HashSet::new();
-        let mut selection_after = request.selection.clone();
         let mut changes = Vec::with_capacity(work.len() * 2);
         let mut first = u32::MAX;
         let mut last = 0;
@@ -1129,7 +1132,7 @@ impl<'a> LabelEditor<'a> {
             first = first.min(moved[0].frame());
             last = last.max(moved[moved.len() - 1].frame());
             samples += moved.len();
-            let name = next_unlabeled_name(&used_names);
+            let name = released_name(&source.name, &used_names);
             used_names.insert(name.clone());
             let uid = new_uid(&proof, input, &pending);
             pending.insert(uid);
@@ -1137,7 +1140,6 @@ impl<'a> LabelEditor<'a> {
             strict_track(&created)?;
             let mut after = (*source).clone();
             after.samples = retained.into();
-            replace_selection(&mut selection_after, source.uid, uid);
             changes.push(TrackChange {
                 uid: source.uid,
                 before: Some(source.clone()),
@@ -1171,7 +1173,7 @@ impl<'a> LabelEditor<'a> {
             input,
             changes,
             request.selection.clone(),
-            selection_after,
+            request.selection.clone(),
             AffectedFrames { first, last },
             result,
         )?;
@@ -1545,7 +1547,7 @@ mod tests {
         assert_eq!(LabelEditor::new().label(&d.snapshot(), &r).unwrap_err(), EditError::UnverifiedMarkers(1));
     }
     #[test]
-    fn unlabel_multiple_tracks_one_patch_skips_and_undo_redo() {
+    fn motive_unlabel_keeps_source_selection_and_armed_label_through_undo_redo() {
         let (mut d, n, c) = fixture();
         let s = d.snapshot();
         let proof = VerifiedCreation::from_source_streams(&s, &n, &c).unwrap();
@@ -1580,8 +1582,7 @@ mod tests {
             (2, 5, 2, 4)
         );
         assert_eq!(p.selection_before, selection);
-        assert_eq!(p.selection_after.selected.len(), 2);
-        assert_ne!(p.selection_after.primary, Some(uid(2)));
+        assert_eq!(p.selection_after, selection);
         d.apply(&p, true).unwrap();
         let after = d.snapshot();
         let created: Vec<_> = p

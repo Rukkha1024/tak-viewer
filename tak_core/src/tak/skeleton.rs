@@ -316,7 +316,10 @@ fn parse_model(raw: &[u8], header: &Header, trajectories: &[Trajectory]) -> Resu
         return err("SKL primary template count differs from marker-set name");
     }
     Ok(Parsed {
-        model: SkeletonModel { serialization_version: version, template_code, joints, constraints },
+        model: SkeletonModel {
+            inventory: inventory.into_iter().map(|slot| slot as i32).collect(),
+            serialization_version: version, template_code, joints, constraints,
+        },
         parsed_end: r.pos,
         template_slots,
         primary_slots,

@@ -485,6 +485,7 @@ pub struct TakViewerApp {
     marker_click: Option<(usize, tak_core::tak::Uid)>,
     scene_marker_menu: scene_marker_menu::Menu,
     dirty_prompt: Option<marker_edit::DirtyPrompt>,
+    marker_delete: Option<(usize, usize, tak_core::edit::delete::DeleteRequest)>,
     updater: crate::update::Updater,
     overlay_dirty: Option<overlay_dirty::OverlayDirty>,
     overlay_marker_ui: std::collections::HashMap<tak_core::edit::DocumentId, marker_edit::MarkerUi>,
@@ -763,6 +764,7 @@ impl TakViewerApp {
             marker_click: None,
             scene_marker_menu: scene_marker_menu::Menu::default(),
             dirty_prompt: None,
+            marker_delete: None,
             updater: Default::default(),
             overlay_dirty: None,
             overlay_marker_ui: Default::default(),
@@ -2918,14 +2920,19 @@ impl TakViewerApp {
             }
         }
         let v = &mut self.views[slot];
-        // Motive Z / Shift+Z: nearest boundary across all selected trajectories.
+        // Motive live2 §2: replace both flags and seek to the earlier middle frame.
         let shift_z = edit_keys_allowed && exact_key(ctx, Key::Z, false, true, false);
         let z = edit_keys_allowed && pressed(Key::Z);
         let mut no_gap = false;
         if z || shift_z {
-            if let Some(f) = v.next_selected_gap(z) {
-                v.pb.step(f - v.pb.frame, now);
+            if let Some((first, last)) = v.next_selected_gap(z) {
+                v.set_range(first, last);
+                let middle = first + (last - first) / 2;
+                v.pb.step(middle - v.pb.frame, now);
             } else {
+                if !v.selected.is_empty() {
+                    v.range = None;
+                }
                 no_gap = true;
             }
         }
@@ -3610,7 +3617,7 @@ impl TakViewerApp {
         if scene_selection && !editing && self.hold.is_none() {
             v.link_labeling_to_scene(self.settings.labeling_link);
         }
-        if quick && self.settings.scene.names {
+        if quick {
             if let (Some(key), Some(pointer)) = (v.armed_label, ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p))) {
                 if let Some(name) = self.marker_ui[slot].labeling.groups.iter().flat_map(|g| &g.labels).find(|row| row.key == Some(key)).map(|row| &row.name) {
                     ui.painter().text(pointer + egui::vec2(14.0, 16.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.0), theme::ACCENT);
@@ -4663,7 +4670,7 @@ impl TakViewerApp {
             regions.freeze();
         }
         // Current click geometry and higher-priority widgets settle before destructive keys.
-        key_focus::finish_frame(ctx);
+        if self.marker_delete.is_none() { key_focus::finish_frame(ctx); }
         self.comment_type_hotkey(ctx);
         self.graph_fit_keys(ctx);
         self.comment_list_keys(ctx);
@@ -4680,6 +4687,7 @@ impl TakViewerApp {
             self.save_markers(ctx, self.active, false, false);
         }
         self.marker_focus_keys(ctx);
+        self.marker_delete_dialog(ctx);
         self.follow_scene_key(ctx);
         // Last: what a person changed this frame becomes an undo action (`app_undo.rs`).
         self.graph_in_one_place();
@@ -4885,6 +4893,15 @@ impl eframe::App for TakViewerApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.marker_delete.is_some() {
+            if raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. })) {
+                self.marker_delete = None;
+            }
+            raw.events.retain(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_)
+                | egui::Event::PointerGone | egui::Event::Key { pressed: false, .. }));
+            raw.dropped_files.clear();
+            return;
+        }
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
         #[cfg(any(windows, test))]
@@ -7049,6 +7066,30 @@ mod tests {
         assert_eq!((app.views[1].pb.frame, app.views[0].pb.frame), (7, 0));
     }
 
+    // Motive live2 §2, shots 47–49, 53, 58 and 63.
+    #[test]
+    fn live2_gap_keys_replace_range_skip_current_and_clear_at_end() {
+        let ctx = egui::Context::default();
+        let mut app = one_view(&ctx);
+        let view = &mut app.views[0];
+        view.select(0, false);
+        view.pb.set_frame(0, 0.0);
+        view.range = Some((0, 1));
+        std::sync::Arc::make_mut(view.data.as_mut().unwrap()).markers[0].gaps = vec![(1, 2), (4, 7)];
+        app.quiet();
+        let state = |app: &TakViewerApp| (app.views[0].pb.frame, app.views[0].range);
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Z)]);
+        assert_eq!(state(&app), (1, Some((1, 2))));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Z)]);
+        assert_eq!(state(&app), (5, Some((4, 7))));
+        run_frame(&ctx, &mut app, &[(Modifiers::SHIFT, Key::Z)]);
+        assert_eq!(state(&app), (1, Some((1, 2))));
+        undo_key(&ctx, &mut app);
+        assert_eq!(state(&app), (5, Some((4, 7))));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Z)]);
+        assert_eq!(state(&app), (5, None));
+    }
+
     #[test]
     fn edit_range_keys_set_the_range_ends_at_the_current_frame() {
         let ctx = egui::Context::default();
@@ -8618,7 +8659,8 @@ mod tests {
         app.views[0].pb.set_frame(8, 0.0);
         app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::SHIFT, Key::Z)]);
-        assert_eq!(app.views[0].pb.frame, 6);
+        assert_eq!((app.views[0].pb.frame, app.views[0].range), (5, Some((4, 6))));
+        app.views[0].range = None;
         app.views[0].pb.set_frame(8, 0.0);
         app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);

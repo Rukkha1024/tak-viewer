@@ -145,7 +145,7 @@ impl TakViewerApp {
             };
             if let Some(slot) = slot.filter(|slot| self.open_views().contains(slot)
                 && self.views[*slot].picked.is_none()) {
-                self.delete_selected(ctx, slot);
+                self.request_marker_delete(ctx, slot);
             }
         }
         // An editing list consumes Esc first. Else preserve the existing range-first rule.

@@ -667,7 +667,17 @@ pub fn show(
     };
     gizmo(&painter, &view, rect, bottom_at(rect.left(), rect.left() + 70.0));
     let shown = data.markers.iter().filter(|m| m.present(frame)).count();
-    let right = pos2(rect.right(), bottom_at(rect.right() - 110.0, rect.right()));
+    let selected_here = selected.iter()
+        .filter(|&&i| data.markers.get(i).is_some_and(|m| m.present(frame)))
+        .count();
+    let right = pos2(rect.right(), bottom_at(rect.right() - 160.0, rect.right()));
+    // live2 §5. Track identity survives gaps even when the present count is zero.
+    if let Some(marker) = primary.filter(|i| own && selected.contains(i)).and_then(|i| data.markers.get(i)) {
+        painter.text(
+            right + vec2(-10.0, -44.0), Align2::RIGHT_BOTTOM, &marker.name,
+            FontId::proportional(13.0), theme::HUD_TEXT,
+        );
+    }
     painter.text(
         right + vec2(-10.0, -26.0),
         Align2::RIGHT_BOTTOM,
@@ -678,7 +688,7 @@ pub fn show(
     painter.text(
         right + vec2(-10.0, -8.0),
         Align2::RIGHT_BOTTOM,
-        format!("{} Selected", selected.len()),
+        format!("{selected_here} Selected"),
         FontId::proportional(13.0),
         theme::HUD_TEXT,
     );

@@ -59,27 +59,27 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Left drag / Ctrl+drag | Box-select / add box; nearest release marker primary |
 | Right drag / middle drag / wheel | Orbit / pan / zoom |
 | Ctrl+B / Ctrl+J / Ctrl+Alt+B | Toggle left / bottom / right panels |
-| Right-click 3D point | Selected Markers count, Marker Info, Label Marker, Unlabel Marker(s), Remove Marker. Keep existing selection on any selected point |
+| Right-click 3D point | Selected Markers count, Marker Info, Label Marker for free points, Unlabel Marker(s) for named points. Keep existing selection on any selected point |
 | 3D double-click / F / Shift+F | Double-click fits the selected marker. With GRAPH outside key focus, F fits selected and Shift+F fits all in the 3D view under the pointer |
 | Plate click / device `3D` | Toggle chosen plate graph |
 | Space | Play/stop |
 | Reverse | Toggle reverse direction at same speed; Space plays/stops chosen direction |
 | →/←, ↑/↓, Home/End | ±1, ±10, first/last frame |
-| D / Q | QuickLabel↔Select mode / 3D selection tool |
-| QuickLabel plain 3D click | Assign armed label to named or Unlabeled point. Move colliding points to Unlabeled. Same label with points in scope shows `already set` and follows Increment |
+| D / Q | D switches QuickLabel on or off. Q returns to Select Mode |
+| QuickLabel plain 3D click | Assign armed label to clicked point. Colliding points become FKA tracks named after the clicked point. Same label with points in scope shows `already set` and follows Increment |
 | S / A | Next/previous visible label |
-| Unlabel / Shift+D | Remove label over configured scope |
-| Delete / Remove Marker | Remove selected samples in edit range/current frame; focused list may own Delete |
+| Unlabel / Shift+D | Release points as FKA tracks in pick order. Keep the old row, target and mode. 3D counts only points present at this frame |
+| Delete | Confirm removal of selected samples in the inclusive edit range or entire take. Focused lists may own Delete |
 | C / Shift+C | Cubic / Pattern Based fill |
 | X / Shift+X / Ctrl+Alt+X | Smooth selected-range / all-markers-range / all-markers-full-take |
-| Z / Shift+Z | Selected markers' next-gap start / previous-gap end |
+| Z / Shift+Z | Select the whole next or previous gap. Stop at the earlier middle frame. |
 | V / B | Set yellow edit range start / end at this frame |
 | Shift+B / Shift+V | Clear edit range / use the whole file |
 | `[` / `]` | Set green working range start / end at this frame |
 | Shift+[ / Shift+] / `Reset` | Reset working range to full file |
 | G / `View → Follow Selected (G)` | Toggle tracking in focused scene / active view |
 | `View → View Direction` | Perspective / Front / Back / Left / Right / Top / Bottom |
-| L / `View → Marker Names (L)` | Toggle 3D marker names. Off keeps pointer-hover name only |
+| L / `View → Marker Names (L)` | Toggle 3D marker names. Hover names and the QuickLabel target stay visible |
 | Ctrl+O / Ctrl+Shift+O / Ctrl+L | Open file / add folder / open by path |
 | Ctrl+T / Ctrl+Shift+T / Ctrl+W | New tab / reopen closed view or tab / close focused view |
 | Ctrl+Tab / Ctrl+PageDown | Next tab |
@@ -118,7 +118,7 @@ Follow and projection per view. Right drag leaves orthographic mode. `View` trai
 
 Select one or more tracks for Pattern Based. Fill Target lists the selected tracks. Drag a frame range and use Fill Selected or Shift+C. Fill All uses the full take for the selected tracks. Max. Gap Size limits the full gap length in frames and defaults to 75. Longer gaps count among the remaining gaps. Edit rules · Undo table
 
-Labeling honors saved 3D-selection link and increment settings. A/S steps through visible labels. Right-click a named row → `Label Marker` to assign its label to the single selected 3D point. `%` shows the take share with a point.
+Labeling honors saved 3D-selection link and increment settings. A/S steps through visible labels. Right-click a free 3D point → `Label Marker` to choose a name. Right-click a named row to unlabel it. `%` shows the take share with a point.
 
 ## Agent commands
 
@@ -196,7 +196,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --scene-follow | Enable Follow Selected in all screenshot views |
 | --range a-b | Clamp/sort endpoints; malformed warns, never filename |
 | --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Apply QuickLabel in memory at --frame/--range. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
-| --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected point. Read/write no settings or take data |
+| --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
 | --shot-comment-types | With `--headless --screenshot out.png`, open Settings at Comment types. Crop with `--crop-panel Settings`. A take is optional |
 | --shot-marker-order [PREFIX:]NAME[,NAME…] | Headless screenshot with a temporary name order. Default opens Reorder on. Prefix names with menu: for its open menu, off: for Reorder off, or settings: for Settings. Supply a take. |
 | --shot-update menu\|ready\|progress\|restart | Headless screenshot only. Render the Help menu or an example update state. Preview never checks for updates or starts a build. A take is optional |

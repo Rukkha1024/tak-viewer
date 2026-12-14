@@ -537,7 +537,7 @@ fn merged_focused_marker_lists_keep_own_all_delete() {
         assert_eq!(app.views[0].selected, BTreeSet::from([0, 1]));
         tab_input_frame(&ctx, &mut app, vec![delete_focus_event()]);
         assert!(
-            app.marker_job_running(0),
+            app.marker_delete.is_some(),
             "marker list owns its marker Delete, named={named}"
         );
         assert!(app.views[0].comments.list.is_empty());

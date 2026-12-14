@@ -1,5 +1,16 @@
 # 변경 사항
 
+## v0.88.0 — 2026-12-14
+
+- Motive live2 §1, §6. Show every name in file order. Click a name under All to focus its asset. Sort each column by % and reset with Label. Tracks keeps free rows in recorded order.
+- §2–3. Unlabel keeps former names as FKA rows in selection order. QuickLabel puts displaced points under the clicked point’s former name. Z and Shift+Z select the full gap and jump to its midpoint.
+- §5, §7, §9. Keep selected names visible through gaps. Match marker menu choices and name order. Confirm Delete for the yellow range or whole take. Q returns to Select Mode.
+
+## v0.87.1 — 2026-12-14
+
+- Keep the old name selected after Unlabel. Count only points present at the current frame in 3D.
+- Show the next QuickLabel name by the pointer even with Marker Names off. D switches QuickLabel on or off. Q and Shift+D keep the mode.
+
 ## v0.87.0 — 2026-12-05
 
 - Open raw, copy and agent files in one 3D view with `--only raw.takm --overlay copy.takm --overlay agent.takm`. Use the same options in each `--tab` or add `overlays` to a tab in `--from` JSON.

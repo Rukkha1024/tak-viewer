@@ -146,7 +146,7 @@ fn labeling_context_refuses_empty_multiple_and_absent_selection() {
     for selected in [vec![], vec![0, 1], vec![2]] {
         app.views[0].select_many(selected.clone(), selected.last().copied(), false);
         app.refresh_marker_ui(0);
-        let reason = app.marker_ui[0].labeling.label_marker_reason.unwrap();
+        let reason = label_marker_source(&app.views[0]).unwrap_err();
         let before = app.history.undo.len();
         app.labeling_action(&ctx, 0, LabelingAction::LabelMarker(target));
         assert_eq!(app.history.undo.len(), before);
@@ -154,7 +154,7 @@ fn labeling_context_refuses_empty_multiple_and_absent_selection() {
         assert_eq!(app.takm_note.as_ref().unwrap().0, reason);
     }
     app.views[0].select(0, false);
-    assert_eq!(label_marker_source(&app.views[0]), Ok([1; 16]));
+    assert!(label_marker_source(&app.views[0]).is_err(), "named point");
 }
 
 fn snapshot_from_disk(path: &Path) -> DocumentSnapshot {

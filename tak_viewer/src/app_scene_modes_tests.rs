@@ -120,16 +120,17 @@ fn scene_modes_orthographic_click_and_marker_name_hover_match_what_is_drawn() {
     click_at(&ctx, &mut app, at);
     assert_eq!(app.views[0].primary, Some(0));
 
-    let drawn_in_scene = |out: &egui::FullOutput| text_rects(out, "M")
-        .iter().any(|label| rect.contains(label.center()));
+    // live2 §5. The lower-right selection readout is independent of labels at the point.
+    let drawn_at_point = |out: &egui::FullOutput| text_rects(out, "M")
+        .iter().any(|label| label.center().distance(at) < 60.0);
     let at_corner = rect.left_top() + egui::vec2(25.0, 50.0);
     let output = frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at_corner)]);
-    assert!(!drawn_in_scene(&output), "selection alone does not reveal name");
+    assert!(!drawn_at_point(&output), "selection alone does not label the point");
     let output = frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
-    assert!(drawn_in_scene(&output), "hover displays the matching name");
+    assert!(drawn_at_point(&output), "hover displays the matching name");
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::L)]);
     let output = frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at_corner)]);
-    assert!(drawn_in_scene(&output), "L displays a selected name without hover");
+    assert!(drawn_at_point(&output), "L displays a selected name without hover");
 }
 
 #[test]

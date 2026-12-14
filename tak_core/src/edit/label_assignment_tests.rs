@@ -217,7 +217,7 @@ fn check_two_click_swap((dir, mut document, streams): (TempDir, EditDocument, Cr
     let first = editor.label(&original, &request).unwrap().unwrap();
     let displaced = displacements(&first);
     assert_eq!(displaced.label, None);
-    assert_eq!(displaced.name, "Unlabeled 1");
+    assert_eq!(displaced.name, "FKA-B"); // live2 §3
     let middle = |track: &RawTrack| track.records.node.len() - 33;
     let donor = original.track(&A).unwrap();
     assert_eq!(
@@ -367,7 +367,7 @@ fn unlabel_in_a_fully_labeled_file_uses_a_labeled_donor_and_round_trips() {
         .unwrap();
     let created = displacements(&patch).clone();
     assert_eq!(created.label, None);
-    assert_eq!(created.name, "Unlabeled 1");
+    assert_eq!(created.name, "FKA-A"); // live2 §2
     let node = &created.records.node;
     assert!(node[node.len() - 20..].iter().all(|&b| b == 0), "parent 0 and slot 0");
     let moved: Vec<_> = (3..=7).filter_map(|f| sample(&before, A, f)).collect();

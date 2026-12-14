@@ -80,6 +80,9 @@ pub struct LabelingState {
     pub asset_filter: Option<Uid>,
     pub assets: Vec<AssetChoice>,
     pub groups: Vec<LabelGroup>,
+    pub inventory: std::collections::HashMap<LabelKey, usize>,
+    pub coverage_sort: [Option<bool>; 2],
+    pub definition_order: bool,
     pub unlabeled: Vec<UnlabeledRow>,
     pub armed: Option<LabelKey>,
     /// One-shot request from the caller when a label is chosen outside this pane.
@@ -87,7 +90,6 @@ pub struct LabelingState {
     /// Existing trajectories, including extra and unlabeled markers without a LabelKey.
     pub scroll_to_track: Option<Uid>,
     pub selected_labeled_count: usize,
-    pub label_marker_reason: Option<&'static str>,
     /// A caller-provided reason, e.g. a read-only document or a pending edit.
     pub blocked_reason: Option<String>,
 }
@@ -106,12 +108,14 @@ impl Default for LabelingState {
             asset_filter: None,
             assets: Vec::new(),
             groups: Vec::new(),
+            inventory: Default::default(),
+            coverage_sort: [None; 2],
+            definition_order: false,
             unlabeled: Vec::new(),
             armed: None,
             scroll_to: None,
             scroll_to_track: None,
             selected_labeled_count: 0,
-            label_marker_reason: Some("3D에서 점을 하나만 선택해 주세요."),
             blocked_reason: None,
         }
     }
@@ -136,6 +140,7 @@ struct RowDrag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LabelingAction {
+    SortColumn(Option<usize>),
     SetReorder(bool),
     MoveLabel { group: u64, source: usize, boundary: usize },
     UseFileOrder,
@@ -173,6 +178,15 @@ pub enum LabelingAction {
 }
 
 impl LabelingState {
+    pub(crate) fn sort_column(&mut self, column: Option<usize>) {
+        if let Some(col) = column {
+            self.coverage_sort[col] = Some(!self.coverage_sort[col].unwrap_or(false));
+        } else {
+            self.coverage_sort = [None; 2];
+            self.definition_order = true;
+        }
+    }
+
     pub(crate) fn shown_asset(&self) -> Option<Uid> {
         if self.link_to_3d { self.linked_pick.asset } else { self.asset_filter }
     }
@@ -184,7 +198,10 @@ impl LabelingState {
 
     pub(crate) fn track_order(&self, list: MarkerList) -> Vec<Uid> {
         match list {
-            MarkerList::Named => self.groups.iter().flat_map(|group| &group.labels)
+            MarkerList::Named => layout_rows(self, 1, Layout::Full).into_iter().filter_map(|row| match row {
+                ListRow::Labels([Some((g, i)), _]) => Some(&self.groups[g].labels[i]),
+                _ => None,
+            })
                 .filter(|row| row.has_samples).filter_map(|row| row.track_uid).collect(),
             MarkerList::Unlabeled => self.unlabeled.iter().map(|row| row.uid).collect(),
         }
@@ -197,7 +214,7 @@ impl LabelingState {
             .chain(self.unlabeled.iter().filter(|row| row.selected).map(|row| row.uid)).collect();
         let mut visible = std::collections::HashSet::new();
         for row in list_rows(self, 1) {
-            if let ListRow::Labels(group, index, _) = row {
+            if let ListRow::Labels([Some((group, index)), _]) = row {
                 if let Some(uid) = self.groups[group].labels[index].track_uid { visible.insert(uid); }
             }
         }
@@ -240,31 +257,78 @@ fn asset_name(asset: &AssetChoice, assets: &[AssetChoice]) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListRow {
     Group(usize),
-    Labels(usize, usize, Option<usize>),
+    Labels([Option<(usize, usize)>; 2]),
 }
 
 fn list_rows(state: &LabelingState, count: usize) -> Vec<ListRow> {
+    layout_rows(state, count, Layout::Pane)
+}
+
+#[derive(PartialEq)]
+enum Layout { Pane, Reorder, Full }
+
+fn layout_rows(state: &LabelingState, count: usize, layout: Layout) -> Vec<ListRow> {
     let mut rows = Vec::new();
-    let needle = state.filter.trim().to_lowercase();
-    for (gi, group) in state.groups.iter().enumerate() {
-        if state
+    let reorder = layout == Layout::Reorder;
+    let full = layout == Layout::Full;
+    let needle = if full { String::new() } else { state.filter.trim().to_lowercase() };
+    let mut groups: Vec<_> = state.groups.iter().enumerate().collect();
+    groups.sort_by_key(|(_, g)| state.assets.iter().position(|a| Some(a.uid) == g.asset_uid).unwrap_or(usize::MAX));
+    let mut groups = groups.into_iter().peekable();
+    while let Some((gi, group)) = groups.next() {
+        if !full && state
             .shown_asset()
             .is_some_and(|asset| Some(asset) != group.asset_uid)
         {
             continue;
         }
-        let labels: Vec<_> = group.labels.iter().enumerate()
-            .filter(|(_, row)| state.matches_row(row.track_uid, &row.name, &needle))
-            .map(|(index, _)| index).collect();
+        // Merge template and extra display slots without changing the drag/edit scopes.
+        let mut labels = Vec::new();
+        let mut part = Some((gi, group));
+        while let Some((index, scope)) = part {
+            let mut ranks: Vec<_> = scope.labels.iter()
+                .map(|r| r.key.and_then(|k| state.inventory.get(&k).copied()).unwrap_or(usize::MAX)).collect();
+            // A saved drag order permutes the rows within this scope's inventory slots.
+            if reorder || !state.definition_order {
+                ranks.sort_unstable();
+            }
+            labels.extend(ranks.into_iter().enumerate().map(|(i, rank)| (rank, (index, i))));
+            part = groups.next_if(|(_, g)| !reorder && group.asset_uid.is_some() && g.asset_uid == group.asset_uid);
+        }
+        labels.sort_by_key(|entry| entry.0);
+        let labels: Vec<_> = labels.into_iter().map(|(_, cell)| cell).filter(|&(g, i)| {
+            let row = &state.groups[g].labels[i];
+            state.matches_row(row.track_uid, &row.name, &needle)
+        }).collect();
         if !needle.is_empty() && labels.is_empty() {
             continue;
         }
         rows.push(ListRow::Group(gi));
-        if group.collapsed && needle.is_empty() {
+        if !full && group.collapsed && needle.is_empty() {
             continue;
         }
-        for (left, right) in label_row_pairs(labels.len(), count) {
-            rows.push(ListRow::Labels(gi, labels[left], right.map(|i| labels[i])));
+        if reorder {
+            for (left, right) in label_row_pairs(labels.len(), count) {
+                rows.push(ListRow::Labels([Some(labels[left]), right.map(|i| labels[i])]));
+            }
+            continue;
+        }
+        let mut columns = [Vec::new(), Vec::new()];
+        for (g, i) in labels {
+            // live2 §1. Initial R affects display only.
+            let right = count == 2 && state.groups[g].labels[i].name.starts_with('R');
+            columns[usize::from(right)].push((g, i));
+        }
+        for (column, sort) in columns.iter_mut().zip(state.coverage_sort) {
+            if let Some(ascending) = sort {
+                column.sort_by(|&(g, i), &(h, j)| {
+                    let cmp = state.groups[g].labels[i].fill_pct.total_cmp(&state.groups[h].labels[j].fill_pct);
+                    if ascending { cmp } else { cmp.reverse() }
+                });
+            }
+        }
+        for i in 0..columns[0].len().max(columns[1].len()) {
+            rows.push(ListRow::Labels([columns[0].get(i).copied(), columns[1].get(i).copied()]));
         }
     }
     rows
@@ -272,7 +336,8 @@ fn list_rows(state: &LabelingState, count: usize) -> Vec<ListRow> {
 
 pub(crate) fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
     list_rows(state, 1).into_iter().filter_map(|row| match row {
-        ListRow::Labels(group, index, _) => state.groups[group].labels[index].key,
+        ListRow::Labels([Some((group, index)), _]) => state.groups[group].labels[index].key,
+        ListRow::Labels(_) => None,
         ListRow::Group(_) => None,
     }).collect()
 }
@@ -280,7 +345,7 @@ pub(crate) fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
 fn label_scroll_offset(rows: &[ListRow], state: &LabelingState, pitch: f32) -> Option<f32> {
     if state.scroll_to.is_none() && state.scroll_to_track.is_none() { return None; }
     rows.iter().position(|row| match *row {
-        ListRow::Labels(group, left, right) => [Some(left), right].into_iter().flatten().any(|i| {
+        ListRow::Labels(cells) => cells.into_iter().flatten().any(|(group, i)| {
             let row = &state.groups[group].labels[i];
             state.scroll_to.is_some_and(|key| row.key == Some(key))
                 || state.scroll_to_track.is_some_and(|uid| row.track_uid == Some(uid))
@@ -392,14 +457,21 @@ fn paint_row(
     );
 }
 
-fn draw_headers(ui: &Ui, rect: Rect, count: usize, reorder: bool) {
+fn draw_headers(ui: &Ui, rect: Rect, count: usize, reorder: bool, action: &mut Option<LabelingAction>) {
     let p = ui.painter();
     for col in 0..count {
         let r = label_cell(rect, col, count);
+        if !reorder {
+            let resp = ui.interact(r, ui.make_persistent_id(("label_sort", col)), Sense::click());
+            if resp.clicked() {
+                let pct = resp.interact_pointer_pos().is_some_and(|pos| pos.x >= r.right() - 40.0);
+                *action = Some(LabelingAction::SortColumn(pct.then_some(col)));
+            }
+        }
         p.text(
             pos2(r.left() + if reorder { 40.0 } else { 24.0 }, r.center().y),
             Align2::LEFT_CENTER,
-            "Labels",
+            "Label",
             FontId::proportional(12.5),
             theme::ACCENT,
         );
@@ -687,7 +759,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
             let count = if reorder.enabled && pane_width < REORDER_TWO_COL_MIN { 1 } else { label_columns(width) };
             let (header, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-            let rows = list_rows(state, count);
+            let rows = layout_rows(state, count, if reorder.enabled { Layout::Reorder } else { Layout::Pane });
             // Reserve the measured legend and the unlabeled section before filling the list.
             let legend = ui.painter().layout(
                 LEGEND.to_owned(),
@@ -727,15 +799,18 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                 ui.make_persistent_id(("group", group.id)),
                                 Sense::click(),
                             );
-                            group_header(ui, rect, group_title(state, group), group.labels.len(),
+                            let total = if reorder.enabled || group.asset_uid.is_none() { group.labels.len() } else {
+                                state.groups.iter().filter(|g| g.asset_uid == group.asset_uid).map(|g| g.labels.len()).sum()
+                            };
+                            group_header(ui, rect, group_title(state, group), total,
                                 group.collapsed && needle.is_empty());
                             if resp.clicked() {
                                 action = Some(LabelingAction::ToggleGroup(group.id));
                             }
                         }
-                        ListRow::Labels(gi, left, right) => {
-                            for (col, index) in [Some(left), right].into_iter().enumerate() {
-                                let Some(index) = index else { continue };
+                        ListRow::Labels(cells) => {
+                            for (col, cell) in cells.into_iter().enumerate() {
+                                let Some((gi, index)) = cell else { continue };
                                 let row = &state.groups[gi].labels[index];
                                 let draggable = reorder.enabled && state.groups[gi].order_scope.is_some();
                                 let rect = label_cell(rect, col, count);
@@ -778,30 +853,8 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                     });
                                 }
                                 if gesture.is_none() { resp.context_menu(|ui| {
-                                    let label_reason = if row.key.is_none() {
-                                        Some("이 행에 지정할 수 있는 이름이 없어요.")
-                                    } else {
-                                        state.label_marker_reason
-                                    };
-                                    let assign = ui.add_enabled(label_reason.is_none(), egui::Button::new("Label Marker"));
-                                    if let Some(reason) = label_reason {
-                                        assign.on_disabled_hover_text(reason);
-                                    } else if assign.clicked() {
-                                        action = row.key.map(LabelingAction::LabelMarker);
-                                        ui.close_menu();
-                                    }
-                                    let remove_reason = if row.track_uid.is_none() {
-                                        Some("이 라벨에 연결된 마커가 없어요.")
-                                    } else {
-                                        state.blocked_reason.as_deref()
-                                    };
-                                    let remove = ui.add_enabled(remove_reason.is_none(), egui::Button::new("Remove Marker"));
-                                    if let Some(reason) = remove_reason {
-                                        remove.on_disabled_hover_text(reason);
-                                    } else if remove.clicked() {
-                                        action = Some(context_track_action(row, false));
-                                        ui.close_menu();
-                                    }
+                                    ui.add_enabled(false, egui::Button::new("Remove Marker"));
+                                    ui.add_enabled(false, egui::Button::new("Label Marker"));
                                     let why = if row.track_uid.is_none() {
                                         Some("이 라벨에 연결된 마커가 없어요.")
                                     } else if row.selected {
@@ -811,7 +864,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                     } else {
                                         state.blocked_reason.as_deref()
                                     };
-                                    let unlabel = ui.add_enabled(why.is_none(), egui::Button::new("Unlabel  Shift+D"));
+                                    let unlabel = ui.add_enabled(why.is_none(), egui::Button::new("Unlabel Marker(s)"));
                                     if let Some(why) = why {
                                         unlabel.on_disabled_hover_text(why);
                                     } else if unlabel.clicked() {
@@ -841,6 +894,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                 Rect::from_min_max(header.min, pos2(list.inner_rect.right(), header.bottom())),
                 count,
                 reorder.enabled,
+                &mut action,
             );
             ui.add_space(16.0);
             let (rect, _) = ui.allocate_exact_size(legend.size(), Sense::hover());
@@ -1081,6 +1135,32 @@ mod tests {
         draw(ctx, state, 440.0, vec![event(false)]).1
     }
 
+    // live2 §1, shots 12–18.
+    #[test]
+    fn live2_right_initial_and_clickable_coverage() {
+        let mut st = state(5);
+        st.groups[0].labels[1].name = "RBAK".into();
+        st.groups[0].labels[3].name = "RFHD".into();
+        for (row, pct) in st.groups[0].labels.iter_mut().zip([50., 90., 10., 20., 80.]) {
+            row.fill_pct = pct;
+        }
+        let ctx = egui::Context::default();
+        for (header, left) in [("%", [2,0,4]), ("%", [4,0,2]), ("%", [2,0,4]), ("Label", [0,2,4])] {
+            let action = click(&ctx, &st, header, Modifiers::NONE, PointerButton::Primary);
+            let Some(LabelingAction::SortColumn(column)) = action else { panic!("{action:?}") };
+            assert_eq!(column, (header == "%").then_some(0));
+            st.sort_column(column);
+            assert_eq!(list_rows(&st, 2), [
+                ListRow::Group(0),
+                ListRow::Labels([Some((0,left[0])), Some((0,1))]),
+                ListRow::Labels([Some((0,left[1])), Some((0,3))]),
+                ListRow::Labels([Some((0,left[2])), None]),
+            ]);
+        }
+        st.groups[0].labels[0].name = "RASI".into();
+        assert_eq!(list_rows(&st, 2).last(), Some(&ListRow::Labels([None, Some((0,3))])));
+    }
+
     fn save_snapshot(ctx: &egui::Context, output: egui::FullOutput) {
         let Some(dir) = std::env::var_os("TAK_W2_2D_SNAPSHOT_DIR") else {
             return;
@@ -1216,11 +1296,13 @@ mod tests {
     #[test]
     fn column_major_order_filter_and_fold_use_existing_layout_rules() {
         let mut st = state(5);
+        st.groups[0].labels[3].name = "R3".into();
+        st.groups[0].labels[4].name = "R4".into();
         assert_eq!((label_columns(259.9), label_columns(260.0)), (1, 2));
         let layout: Vec<_> = list_rows(&st, 2)
             .iter()
             .filter_map(|row| match *row {
-                ListRow::Labels(_, left, right) => Some((left, right)),
+                ListRow::Labels([Some((_, left)), right]) => Some((left, right.map(|(_, i)| i))),
                 _ => None,
             })
             .collect();
@@ -1241,7 +1323,7 @@ mod tests {
         st.groups[0].collapsed = true;
         assert!(visible_labels(&st).is_empty());
         st.filter = "  KEEP  ".into();
-        assert_eq!(list_rows(&st, 2), [ListRow::Group(0), ListRow::Labels(0, 0, Some(3)), ListRow::Labels(0, 2, None)]);
+        assert_eq!(list_rows(&st, 2), list_rows(&st, 1));
         assert_eq!(visible_labels(&st), [0, 2, 3].map(|i| st.groups[0].labels[i].key.unwrap()));
         st.asset_filter = Some([8; 16]);
         assert!(visible_labels(&st).is_empty());
@@ -1317,6 +1399,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut st = state(5);
+        st.groups[0].labels[3].name = "R03".into();
         st.groups[0].labels[0].name = "A_very_long_marker_name_abcdefghijklmnopqrstuvwxyz".into();
         let (output, _) = draw(&ctx, &st, 440.0, vec![]);
         let labels = texts(&output);
@@ -1328,9 +1411,9 @@ mod tests {
         };
         assert_eq!(find("L02").color, theme::LABEL_ABSENT);
         assert_eq!(find("Unlabeled 99").color, theme::LABEL_ABSENT);
-        assert_eq!(find("L03").color, theme::LABEL_TRACKED);
+        assert_eq!(find("R03").color, theme::LABEL_TRACKED);
         assert!(
-            (find("L03").rect.top()
+            (find("R03").rect.top()
                 - find("A_very_long_marker_name_abcdefghijklmnopqrstuvwxyz")
                     .rect
                     .top())
@@ -1525,19 +1608,20 @@ mod tests {
     fn narrow_and_wide_headless_layouts_paint_the_expected_label_columns() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let st = state(5);
+        let mut st = state(5);
+        st.groups[0].labels[3].name = "R03".into();
         let narrow = draw(&ctx, &st, 260.0, vec![]).0;
         let items = texts(&narrow);
-        assert_eq!(items.iter().filter(|item| item.text == "Labels").count(), 1);
+        assert_eq!(items.iter().filter(|item| item.text == "Label").count(), 1);
         let first = items.iter().find(|item| item.text == "L00").unwrap();
         let last = items.iter().find(|item| item.text == "L04").unwrap();
         assert!((first.rect.left() - last.rect.left()).abs() < 0.5);
         assert!(first.rect.top() < last.rect.top());
         let wide = draw(&ctx, &st, 440.0, vec![]).0;
         let items = texts(&wide);
-        assert_eq!(items.iter().filter(|item| item.text == "Labels").count(), 2);
+        assert_eq!(items.iter().filter(|item| item.text == "Label").count(), 2);
         let left = items.iter().find(|item| item.text == "L00").unwrap();
-        let right = items.iter().find(|item| item.text == "L03").unwrap();
+        let right = items.iter().find(|item| item.text == "R03").unwrap();
         assert!((left.rect.top() - right.rect.top()).abs() < 0.5);
         assert!(right.rect.left() > left.rect.right());
     }
@@ -1566,13 +1650,7 @@ mod tests {
         );
         let out = draw(&ctx, &st, 440.0, vec![]).0;
         let painted = texts(&out);
-        let mut items: Vec<_> = painted
-            .iter()
-            .filter(|item| item.text == "Unlabel  Shift+D")
-            .collect();
-        items.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
-        assert_eq!(items.len(), 2, "toolbar button and row menu");
-        let at = items[1].rect.center();
+        let at = painted.iter().find(|item| item.text == "Unlabel Marker(s)").unwrap().rect.center();
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Primary,
@@ -1588,7 +1666,8 @@ mod tests {
     }
 
     #[test]
-    fn remove_marker_menu_keeps_selected_labeled_and_unlabeled_rows() {
+    // live2 §5
+    fn live2_remove_only_on_free_row() {
         for name in ["L02", "Unlabeled 99"] {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
@@ -1601,7 +1680,7 @@ mod tests {
             let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             draw(&ctx, &st, 440.0, vec![Event::PointerMoved(at)]);
             draw(&ctx, &st, 440.0, vec![button(true)]);
-            assert_eq!(draw(&ctx, &st, 440.0, vec![button(false)]).1, Some(LabelingAction::RemoveMarker));
+            assert_eq!(draw(&ctx, &st, 440.0, vec![button(false)]).1, (name != "L02").then_some(LabelingAction::RemoveMarker));
         }
     }
 
@@ -1682,7 +1761,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {text}")).rect;
             assert!((at(title).center().y - at("39").center().y).abs() < 2.0);
             let header_right = painted.iter().filter(|item| item.text == "%"
-                && (item.rect.center().y - at("Labels").center().y).abs() < 1.0)
+                && (item.rect.center().y - at("Label").center().y).abs() < 1.0)
                 .map(|item| item.rect.right()).fold(0.0, f32::max);
             assert!((at("39").right() - header_right).abs() < 1.0, "{:?} vs {header_right}", at("39"));
             assert!(at("39").left() > at(title).right());

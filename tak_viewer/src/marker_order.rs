@@ -1,7 +1,6 @@
 //! Order of rows in the Labeling pane's "Labeled" list.
 //!
-//! Default = the order the file declares its labels (Skeleton asset constraints, then
-//! LabelGroup labels), which is the order Motive lists them. A person can put names first in
+//! Default = LabelGroup declarations, then Skeleton inventories. A person can put names first in
 //! Labeling → Reorder for a marker set, extras, or a LabelGroup. Remaining names keep
 //! file order. Names only sort rows on screen. Marker kind comes from parent + slot.
 
@@ -46,14 +45,15 @@ pub fn effective_order<'a>(orders: &'a BTreeMap<String, Vec<String>>, legacy: &'
 fn declared_rank(take: &Take) -> HashMap<LabelKey, usize> {
     let skeleton = take.assets.iter().flat_map(|asset| {
         asset.labeling_model().into_iter().flat_map(move |model| {
-            model.constraints.iter().filter(|c| c.primary)
-                .map(move |c| LabelKey { parent: asset.uid, slot: c.slot })
+            model.inventory.iter().copied()
+                .chain(model.constraints.iter().filter(|c| c.primary).map(|c| c.slot))
+                .map(move |slot| LabelKey { parent: asset.uid, slot })
         })
     });
     let groups = take.label_groups.iter()
         .flat_map(|group| group.labels.iter().map(move |(_, slot)| LabelKey { parent: group.uid, slot: *slot as i32 }));
     let mut rank = HashMap::new();
-    for key in skeleton.chain(groups) {
+    for key in groups.chain(skeleton) {
         let next = rank.len();
         rank.entry(key).or_insert(next);
     }
@@ -79,7 +79,7 @@ fn name_ranks(order: &[String]) -> HashMap<String, usize> {
 
 /// Sort each group's rows: names in `custom` first (in that order), then the file order.
 /// Rows the file does not declare keep their place after the declared ones (stable sort).
-pub fn order_label_rows(groups: &mut [LabelGroup], take: &Take, settings: &Settings) {
+pub fn order_label_rows(groups: &mut [LabelGroup], take: &Take, settings: &Settings) -> HashMap<LabelKey, usize> {
     let rank = declared_rank(take);
     for group in groups {
         group.labels.sort_by_key(|row| row.key.and_then(|key| rank.get(&key).copied()).unwrap_or(usize::MAX));
@@ -93,6 +93,7 @@ pub fn order_label_rows(groups: &mut [LabelGroup], take: &Take, settings: &Setti
         group.labels.sort_by_cached_key(|row| custom.get(&name_key(&row.name)).copied().unwrap_or(usize::MAX));
         mark_moved(&mut group.labels);
     }
+    rank
 }
 
 /// Rows outside a longest increasing subsequence must move to make the current order.

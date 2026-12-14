@@ -29,7 +29,8 @@
         let state = pane_state(data, st, &BTreeSet::new(), None, 0);
         list_rows(&state, count).into_iter().map(|row| match row {
             ListRow::Group(gi) => Row::Header(gi),
-            ListRow::Labels(gi, left, right) => Row::Markers(data.groups[gi].members[left], right.map(|i| data.groups[gi].members[i])),
+            ListRow::Labels([Some((gi, left)), right]) => Row::Markers(data.groups[gi].members[left], right.map(|(g,i)| data.groups[g].members[i])),
+            ListRow::Labels(_) => panic!("fixture expects a left cell"),
         }).collect()
     }
     fn data(groups: &[&[&str]]) -> ViewData {
@@ -53,7 +54,7 @@
 
     #[test]
     fn layout_reads_down_first_per_group_in_existing_order_with_odd_single_and_empty_groups() {
-        let mut d = data(&[&["M0", "M1", "M2", "M3", "M4"], &["M5"], &["M6", "M7", "M8", "M9"], &[]]);
+        let mut d = data(&[&["M0", "R1", "M2", "R3", "M4"], &["M5"], &["M6", "M7", "R8", "R9"], &[]]);
         // Existing group order, rather than numeric marker order, is the reading order.
         d.groups[0].members = vec![2, 0, 4, 1, 3];
         let st = LabelsState::default();
@@ -73,7 +74,7 @@
 
     #[test]
     fn collapsed_groups_and_search_keep_the_existing_rules_and_split_only_matches() {
-        let mut d = data(&[&["keep A", "skip", "Keep B", "keep C"], &["other"], &["keep D"]]);
+        let mut d = data(&[&["keep A", "skip", "Keep B", "Rkeep C"], &["other"], &["keep D"]]);
         d.groups[2].kind = GroupKind::Unlabeled;
         let mut st = LabelsState::default();
         st.reset(&d, 7);
@@ -94,7 +95,7 @@
         assert_eq!(label_columns(259.9), 1);
         assert_eq!(label_columns(260.0), 2);
         assert_eq!(label_columns(380.0), 2);
-        let data = data(&[&["M0", "M1", "M2", "M3", "M4", "M5", "M6"]]);
+        let data = data(&[&["M0", "M1", "M2", "M3", "R4", "R5", "R6"]]);
         let mut state = pane_state(&data, &LabelsState::default(), &BTreeSet::new(), None, 0);
         let list = list_rows(&state, 2);
         for (target, expected) in [(4, Some(0.0)), (6, Some(0.0)), (3, Some(29.0))] {
@@ -197,18 +198,18 @@
 
     #[test]
     fn at_380pt_each_row_has_the_column_major_names_and_right_aligned_coverage() {
-        let mut p = PaneTest::new(&[&["M0", "M1", "M2", "M3", "M4"]]);
+        let mut p = PaneTest::new(&[&["M0", "M1", "M2", "R3", "R4"]]);
         for (i, m) in p.data.markers.iter_mut().enumerate() {
             m.fill_pct = if i == 2 { 100.0 } else { 90.0 - i as f32 * 10.0 };
             m.gaps = vec![(2, 3), (5, 6)];
             m.max_gap = 123;
         }
         let painted = texts(&p.idle());
-        assert_eq!(painted.iter().filter(|t| t.text == "Labels").count(), 2);
-        let mut headers: Vec<_> = painted.iter().filter(|t| t.text == "%" && (t.rect.center().y - at(&painted, "Labels").rect.center().y).abs() < 0.5).collect();
+        assert_eq!(painted.iter().filter(|t| t.text == "Label").count(), 2);
+        let mut headers: Vec<_> = painted.iter().filter(|t| t.text == "%" && (t.rect.center().y - at(&painted, "Label").rect.center().y).abs() < 0.5).collect();
         headers.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
         assert_eq!(headers.len(), 2);
-        for (left, right) in [("M0", "M3"), ("M1", "M4")] {
+        for (left, right) in [("M0", "R3"), ("M1", "R4")] {
             assert!((at(&painted, left).rect.center().y - at(&painted, right).rect.center().y).abs() < 0.1);
             assert!((at(&painted, right).rect.left() - at(&painted, left).rect.left() - 174.0).abs() < 0.5);
         }
@@ -223,17 +224,17 @@
 
     #[test]
     fn right_column_click_ctrl_command_and_shift_keep_full_column_order_and_endpoint_target() {
-        let mut p = PaneTest::new(&[&["M0", "M1", "M2", "M3", "M4"]]);
+        let mut p = PaneTest::new(&[&["M0", "M1", "M2", "R3", "R4"]]);
         let painted = texts(&p.idle());
         let mut v = crate::views::View::default();
         let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
         let command = egui::Modifiers { command: true, ..Default::default() };
         let shift = egui::Modifiers { shift: true, ..Default::default() };
         for (name, modifiers, want, selection) in [
-            ("M3", egui::Modifiers::NONE, 3, vec![3]),
+            ("R3", egui::Modifiers::NONE, 3, vec![3]),
             ("M0", ctrl, 0, vec![0, 3]),
-            ("M3", ctrl, 3, vec![0]),
-            ("M4", command, 4, vec![0, 4]),
+            ("R3", ctrl, 3, vec![0]),
+            ("R4", command, 4, vec![0, 4]),
             ("M1", shift, 1, vec![1, 2, 3, 4]),
         ] {
             let action = p.click(at(&painted, name).rect.center(), modifiers).expect("row selection");
@@ -299,35 +300,35 @@
 
     #[test]
     fn narrow_pane_paints_one_column_and_resizing_to_260pt_restores_two() {
-        let mut p = PaneTest::new(&[&["M0", "M1", "M2", "M3", "M4"]]);
+        let mut p = PaneTest::new(&[&["M0", "M1", "M2", "R3", "R4"]]);
         p.width = 259.0;
         let painted = texts(&p.idle());
         assert_eq!(painted.iter().filter(|t| t.text == "%").count(), 2);
-        assert_eq!(painted.iter().filter(|t| t.text == "Labels").count(), 1);
-        for i in 1..5 {
-            let (a, b) = (at(&painted, &format!("M{}", i - 1)), at(&painted, &format!("M{i}")));
+        assert_eq!(painted.iter().filter(|t| t.text == "Label").count(), 1);
+        for pair in ["M0", "M1", "M2", "R3", "R4"].windows(2) {
+            let (a, b) = (at(&painted, pair[0]), at(&painted, pair[1]));
             assert!((a.rect.left() - b.rect.left()).abs() < 0.1);
             assert!(a.rect.top() < b.rect.top());
         }
         p.width = 260.0;
         let painted = texts(&p.idle());
         assert_eq!(painted.iter().filter(|t| t.text == "%").count(), 3);
-        assert!((at(&painted, "M0").rect.top() - at(&painted, "M3").rect.top()).abs() < 0.1);
+        assert!((at(&painted, "M0").rect.top() - at(&painted, "R3").rect.top()).abs() < 0.1);
     }
 
     #[test]
     fn right_column_scroll_target_is_visible_with_nondefault_spacing_and_only_nearby_rows_are_painted() {
-        let names: Vec<String> = (0..200).map(|i| format!("M{i:03}")).collect();
+        let names: Vec<String> = (0..200).map(|i| format!("{}{i:03}", if i < 100 { "M" } else { "R" })).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut p = PaneTest::new(&[&refs]);
         p.height = 130.0;
         p.spacing = 9.0;
         let before = texts(&p.idle());
-        assert!(!before.iter().any(|t| t.text == "M180"));
+        assert!(!before.iter().any(|t| t.text == "R180"));
         p.state.scroll_to = Some(180);
         let out = p.idle();
         let painted = texts(&out);
-        let target = at(&painted, "M180");
+        let target = at(&painted, "R180");
         assert!(target.clip.contains_rect(target.rect));
         assert!((target.rect.top() - at(&painted, "M080").rect.top()).abs() < 0.1);
         // The name has its own cell clip. Use the row background's clip for the viewport.
@@ -337,9 +338,9 @@
         }).expect("the target's background is painted");
         assert!((row_top - viewport_top - 3.0 * ROW_H).abs() < 6.0, "three actual row pitches below the viewport top");
         assert_eq!(p.state.scroll_to, None);
-        assert!(!painted.iter().any(|t| t.text == "M000" || t.text == "M199"));
-        assert!(painted.iter().filter(|t| t.text.starts_with('M')).count() < 40, "virtualized instead of painting all 200 markers");
-        assert!(texts(&p.idle()).iter().any(|t| t.text == "M180"));
+        assert!(!painted.iter().any(|t| t.text == "M000" || t.text == "R199"));
+        assert!(painted.iter().filter(|t| t.text.starts_with(['M', 'R'])).count() < 40, "virtualized instead of painting all 200 markers");
+        assert!(texts(&p.idle()).iter().any(|t| t.text == "R180"));
     }
 
     #[test]

@@ -1340,6 +1340,28 @@ fn icon_button(
 mod tests {
     use super::*;
 
+    // Motive live2 §9. Every installed chord has exactly one viewer owner.
+    #[test]
+    fn live2_installed_marker_hotkeys() {
+        for (key, mods, action) in [
+            (Key::D, 0, "Switch Label Tool"), (Key::D, SHIFT, "Unlabel"),
+            (Key::A, 0, "Previous Label"), (Key::S, 0, "Next Label"),
+            (Key::V, 0, "Set Edit Start"), (Key::B, 0, "Set Edit End"),
+            (Key::B, SHIFT, "Clear Edit Range"), (Key::V, SHIFT, "Select Full Edit Range"),
+            (Key::Z, COMMAND, "Undo"), (Key::Z, COMMAND | ALT, "Undo"),
+            (Key::Y, COMMAND, "Redo"), (Key::L, 0, "Show Marker Names"),
+            (Key::G, 0, "Follow Selected"), (Key::F, 0, "Fit Selection or Range"),
+            (Key::F, SHIFT, "Fit All"), (Key::Q, 0, "Select Tool"),
+            (Key::Z, 0, "Next Gap"), (Key::Z, SHIFT, "Previous Gap"),
+            (Key::C, 0, "Fill Gap"), (Key::C, SHIFT, "Fill Gap with Pattern"),
+            (Key::X, 0, "Smooth Selected Markers"), (Key::X, SHIFT, "Smooth All in Range"),
+            (Key::X, COMMAND | ALT, "Smooth Full Take"),
+        ] {
+            let matches: Vec<_> = CORE.iter().filter(|r| (r.1, r.2) == (key, mods)).map(|r| r.0).collect();
+            assert_eq!(matches, [action], "{key:?} {mods}");
+        }
+    }
+
     const CTRL_ALT: Modifiers = Modifiers {
         ctrl: true,
         alt: true,

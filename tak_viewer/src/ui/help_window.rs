@@ -91,7 +91,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("L / Marker Names (L)", "Show or hide names. Point at a marker to see its name at any time."),
         ("View Direction", "Pick Perspective, Front, Back, Left, Right, Top, or Bottom."),
         ("Distance / Angle", "Show or hide distance between two points or angle between three. Pick the corner point second."),
-        ("Right-click a 3D marker", "See its position in Marker Info. Edit with Label Marker, Unlabel Marker(s), or Remove Marker."),
+        ("Right-click a 3D marker", "See its position in Marker Info. Label a free point or unlabel named points."),
         ("Click a force plate / 3D in Devices", "Open the plate graph. Click again to close it."),
     ]),
     ("Play and Move", &[
@@ -140,11 +140,11 @@ const SECTIONS: &[(&str, Rows)] = &[
     ("Edit Markers", &[
         ("List Ctrl+click / Shift+click / Ctrl+A", "Add or drop a row / pick rows in between / pick all."),
         ("Ctrl+Shift+click in Tracks", "Add the rows in between to your picks."),
-        ("D / Q", "Switch between QuickLabel Mode and Select Mode / go to Select Mode."),
+        ("D / Q", "D turns QuickLabel on or off. Q returns to Select Mode."),
         ("QuickLabel Mode / Label Marker", "Pick a label and apply it to a point in 3D. If the label already has a point on that frame, the old point moves to Unlabeled."),
         ("S / A", "Go to the next / previous label."),
         ("Shift+D", "Remove labels from the markers you picked."),
-        ("Delete", "Delete points or Comments, or close files. It depends on where you last clicked."),
+        ("Delete", "For markers, confirm the yellow range or the whole take. Other panels can delete Comments or close files."),
         ("C / Shift+C", "Fill gaps using Cubic / Pattern Based."),
         ("X / Shift+X / Ctrl+Alt+X", "Smooth your picks in the range / all markers in the range / all markers in the file."),
         ("Ctrl+S", "Save your edits."),

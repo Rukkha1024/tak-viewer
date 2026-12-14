@@ -2,8 +2,9 @@ use super::*;
 use std::collections::BTreeSet;
 use tak_core::view_data::ViewData;
 
+// live2 §5. Only free points take labels.
 #[test]
-fn marker_menu_selection_matrix_uses_membership_and_count() {
+fn live2_marker_menu_selection_matrix_uses_membership_and_count() {
     let mut take = crate::views::sample_take("matrix.tak", &["A", "Unlabeled", "Looks named"]);
     let trajectories = &mut take.trajectories;
     trajectories[0].kind = MarkerKind::Template;
@@ -30,7 +31,7 @@ fn marker_menu_selection_matrix_uses_membership_and_count() {
     for (indices, label, unlabel) in [
         (vec![], false, false),
         (vec![unlabeled], true, false),
-        (vec![named], true, true),
+        (vec![named], false, true),
         (vec![named, unlabeled], false, true),
         (vec![unlabeled, another], false, false),
     ] {

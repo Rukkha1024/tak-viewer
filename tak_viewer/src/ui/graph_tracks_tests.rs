@@ -55,7 +55,8 @@ fn tracks_virtual_rows_and_reveal_work_independently_of_take_size() {
 }
 
 #[test]
-fn tracks_named_order_precedes_unlabeled_and_modifier_clicks_share_selection() {
+fn live2_tracks_interleave_in_stored_order_and_share_selection() {
+    // live2 §6, shots 97 and 110.
     let mut take = sample_data("rows.tak", &["Untitled", "Late", "Early", "Raw"]).take;
     for (index, slot) in [(1, 9), (2, 2)] {
         let marker = &mut take.trajectories[index];
@@ -79,7 +80,7 @@ fn tracks_named_order_precedes_unlabeled_and_modifier_clicks_share_selection() {
         shift: true,
         ..Default::default()
     };
-    assert_eq!(order.indices, [2, 1, 0, 3]);
+    assert_eq!(order.indices, [0, 1, 2, 3]);
     let top = hit(order, 9.0, egui::Modifiers::NONE).unwrap();
     let second = hit(order, 27.0, ctrl).unwrap();
     let last = hit(order, 71.0, shift).unwrap();
@@ -89,11 +90,11 @@ fn tracks_named_order_precedes_unlabeled_and_modifier_clicks_share_selection() {
         "other modifiers own their gestures"
     );
     let selected = state.select(&data, &[], top).unwrap();
-    assert_eq!(selected, [2]);
+    assert_eq!(selected, [0]);
     let selected = state.select(&data, &selected, second).unwrap();
-    assert_eq!(selected, [2, 1]);
+    assert_eq!(selected, [0, 1]);
     let selected = state.select(&data, &selected, last).unwrap();
-    assert_eq!(selected, [1, 0, 3]);
+    assert_eq!(selected, [1, 2, 3]);
     let stale = ViewData::build(data.take.clone());
     assert!(state.select(&stale, &selected, top).is_none());
 }

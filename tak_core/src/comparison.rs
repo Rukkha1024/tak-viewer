@@ -815,6 +815,7 @@ mod tests {
             name: "Subject".into(),
             markerset_name: Some(format!("Template ({slots})")),
             model: Some(SkeletonModel {
+                inventory: vec![],
                 serialization_version: 123,
                 template_code: 2039,
                 joints: vec![Joint {

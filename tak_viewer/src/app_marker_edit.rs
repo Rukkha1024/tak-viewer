@@ -964,11 +964,11 @@ fn label_marker_source(view: &View) -> Result<Uid, &'static str> {
     if view.selected.len() != 1 {
         return Err("3D에서 점을 하나만 선택해 주세요.");
     }
-    view.data.as_ref()
-        .and_then(|data| data.markers.get(*view.selected.first()?))
-        .filter(|marker| (view.shown[0] || !view.has_overlays()) && marker.present(view.pb.frame))
-        .map(|marker| marker.uid)
-        .ok_or("현재 프레임의 3D 화면에서 점을 선택해 주세요.")
+    view.data.as_ref().and_then(|data| {
+        let marker = data.markers.get(*view.selected.first()?)?;
+        let free = marker.kind == MarkerKind::Unlabeled || data.groups[marker.group].kind == GroupKind::Unlabeled;
+        (free && (view.shown[0] || !view.has_overlays()) && marker.present(view.pb.frame)).then_some(marker.uid)
+    }).ok_or("현재 프레임에서 이름 없는 점을 선택해 주세요.")
 }
 
 impl TakViewerApp {
@@ -2568,13 +2568,13 @@ impl TakViewerApp {
         }
         let assets: Vec<_> = data
             .take
-            .assets
+            .label_groups
             .iter()
             .map(|a| AssetChoice {
                 uid: a.uid,
                 name: a.name.clone(),
             })
-            .chain(data.take.label_groups.iter().map(|a| AssetChoice {
+            .chain(data.take.assets.iter().map(|a| AssetChoice {
                 uid: a.uid,
                 name: a.name.clone(),
             }))
@@ -2739,7 +2739,8 @@ impl TakViewerApp {
                 primary: false,
             });
         }
-        marker_order::order_label_rows(&mut groups, &data.take, &self.settings);
+        ui.labeling.inventory = marker_order::order_label_rows(&mut groups, &data.take, &self.settings);
+        unlabeled.sort_by_key(|row| row.name.starts_with("FKA-"));
         ui.labeling.view_slot = slot;
         ui.labeling.increment = self.settings.labeling_increment;
         ui.labeling.link_to_3d = self.settings.labeling_link;
@@ -2750,11 +2751,6 @@ impl TakViewerApp {
         ui.labeling.unlabeled = unlabeled;
         ui.labeling.armed = view.armed_label;
         ui.labeling.selected_labeled_count = selected_labeled_count;
-        ui.labeling.label_marker_reason = label_marker_source(view).err().or_else(|| {
-            (data.is_preview() || busy || self.dirty_prompt.is_some() || self.hold.is_some() || self.comment_edit.is_some()
-                || view.edit_refresh.is_some() || view.loading.is_some() || data.analog_pending)
-                .then_some("지금은 마커를 편집할 수 없어요.")
-        });
         ui.labeling.blocked_reason = if data.is_preview() {
             Some("전체 마커를 읽은 뒤 편집해 주세요.".to_owned())
         } else if view.edit_refresh.is_some() {
@@ -2897,6 +2893,11 @@ impl TakViewerApp {
                 self.log_action("label_reorder", "Changed label order editing",
                     || serde_json::json!({"enabled": enabled, "view": slot + 1}));
                 self.labeling_reorder = *enabled;
+                if *enabled {
+                    let pane = &mut self.marker_ui[slot].labeling;
+                    pane.definition_order = false;
+                    pane.coverage_sort = [None; 2];
+                }
                 return;
             }
             LabelingAction::MoveLabel { group, source, boundary } => {
@@ -3003,7 +3004,19 @@ impl TakViewerApp {
             self.unlabel_selected(ctx, slot);
             return;
         }
+        if let LabelingAction::SelectLabel { key: Some(key), .. } = &action {
+            let pane = &self.marker_ui[slot].labeling;
+            if !pane.link_to_3d && pane.asset_filter.is_none()
+                && pane.assets.iter().any(|a| a.uid == key.parent)
+            {
+                self.change_panel_setting(slot, PanelSetting::Asset(Some(key.parent)));
+            }
+        }
         let setting = match &action {
+            LabelingAction::SortColumn(column) => {
+                self.marker_ui[slot].labeling.sort_column(*column);
+                return;
+            }
             LabelingAction::SetMode(v) => Some(PanelSetting::Mode(*v)),
             LabelingAction::SetBackward(v) if *v || self.marker_ui[slot].labeling.forward => {
                 Some(PanelSetting::Backward(*v))
@@ -3023,7 +3036,7 @@ impl TakViewerApp {
         let ui = &mut self.marker_ui[slot].labeling;
         let view = &mut self.views[slot];
         match action {
-            LabelingAction::SetReorder(_)
+            LabelingAction::SortColumn(_) | LabelingAction::SetReorder(_)
             | LabelingAction::MoveLabel { .. }
             | LabelingAction::UseFileOrder
             | LabelingAction::AddOpenNames
@@ -3132,7 +3145,7 @@ impl TakViewerApp {
             return;
         };
         let request = UnlabelRequest {
-            tracks: selection.selected.iter().copied().collect(),
+            tracks: selection.order.clone(),
             current_frame,
             scope: LabelScope::SelectedOrAll {
                 range: self.marker_ui[slot].tools.range,
@@ -3142,6 +3155,54 @@ impl TakViewerApp {
             selection,
         };
         self.start_marker_command(ctx, slot, MarkerCommand::Unlabel(request));
+    }
+
+    pub(super) fn request_marker_delete(&mut self, ctx: &egui::Context, slot: usize) {
+        let view = &self.views[slot];
+        let selection = view.edit_selection_state();
+        if selection.selected.is_empty() {
+            self.takm_note = Some(("Delete · 마커를 선택해 주세요.".into(), ctx.input(|i| i.time)));
+            return;
+        }
+        let Some(data) = view.data.as_ref() else { return };
+        let (first, last) = view.range.unwrap_or((data.start_frame, data.end_frame));
+        let (Ok(first), Ok(last), Ok(current_frame)) =
+            (u32::try_from(first), u32::try_from(last), u32::try_from(view.pb.frame)) else { return };
+        self.marker_delete = Some((slot, view.file_id, DeleteRequest {
+            selection, range: Some((first, last)), current_frame,
+        }));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn marker_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some((slot, file, _)) = self.marker_delete else { return };
+        if self.dirty_prompt.is_some() || self.views[slot].file_id != file || !self.open_views().contains(&slot) {
+            self.marker_delete = None;
+            return;
+        }
+        let screen = ctx.screen_rect();
+        egui::Area::new("marker delete backdrop".into())
+            .order(egui::Order::Foreground).fixed_pos(screen.min).movable(false)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, egui::Sense::click_and_drag());
+                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(90));
+            });
+        let mut answer = None;
+        egui::Window::new("Delete Confirmation")
+            .order(egui::Order::Foreground).collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("Delete selected markers?");
+                ui.label("(for labeled markers this removes marker data only)");
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() { answer = Some(true); }
+                    if ui.button("No").clicked() { answer = Some(false); }
+                });
+            });
+        if let Some(yes) = answer {
+            let (_, _, request) = self.marker_delete.take().unwrap();
+            if yes { self.start_marker_command(ctx, slot, MarkerCommand::Delete(request)); }
+        }
     }
 
     pub(super) fn delete_selected(&mut self, ctx: &egui::Context, slot: usize) {
@@ -3288,7 +3349,7 @@ impl TakViewerApp {
                 matches!(
                     e,
                     egui::Event::Key {
-                        key: Key::D | Key::Q | Key::S | Key::A | Key::C | Key::X,
+                        key: Key::Q | Key::D | Key::S | Key::A | Key::C | Key::X,
                         pressed: true,
                         ..
                     }
@@ -3299,6 +3360,9 @@ impl TakViewerApp {
         }
         let slot = self.active;
         self.refresh_marker_ui(slot);
+        if exact_key(ctx, Key::Q, false, false, false) {
+            self.labeling_action(ctx, slot, LabelingAction::SetMode(LabelingMode::Select));
+        }
         if exact_key(ctx, Key::D, false, true, false) {
             self.unlabel_selected(ctx, slot);
         }
@@ -3309,9 +3373,6 @@ impl TakViewerApp {
                 LabelingMode::QuickLabel
             };
             self.labeling_action(ctx, slot, LabelingAction::SetMode(mode));
-        }
-        if exact_key(ctx, Key::Q, false, false, false) {
-            self.labeling_action(ctx, slot, LabelingAction::SetMode(LabelingMode::Select));
         }
         if exact_key(ctx, Key::S, false, false, false) {
             self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: true });
@@ -3388,6 +3449,99 @@ mod integration_tests {
 
     pub(super) fn settled(app: &TakViewerApp) -> bool {
         app.marker_ui[0].job.is_none() && app.views[0].edit_refresh.is_none()
+    }
+
+    // live2 §5. Missing free point replaces both named selections.
+    #[test]
+    fn live2_pointer_free_readout() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        app.settings.graph_float = false;
+        app.settings.scene.names = false;
+        let mut take = views::sample_take("gap.tak", &["CLAV", "C7", "Unlabeled 5151"]);
+        let free = &mut take.trajectories[2];
+        free.kind = MarkerKind::Unlabeled;
+        free.frames.remove(1);
+        free.xyz.remove(1);
+        let uid = free.uid;
+        let (_tx, rx) = mpsc::channel();
+        app.views[0].show(ViewData::build(take), rx, 11, 1.0, 0.0);
+        app.views[0].select(0, false);
+        app.views[0].select(1, true);
+        app.views[0].pb.frame = 1;
+        app.labeling_action(&ctx, 0, LabelingAction::SetMode(LabelingMode::Select));
+        app.labeling_action(&ctx, 0, LabelingAction::SelectUnlabeled { uid, additive: false });
+        assert_eq!(app.views[0].selected.len(), 1);
+        for (frame, count) in [(1, "0 Selected"), (2, "1 Selected")] {
+            app.views[0].pb.frame = frame;
+            let text = motive_scene_text(&mut app, &ctx);
+            assert!(text.iter().any(|s| s == count));
+            assert!(text.iter().any(|s| s == "Unlabeled 5151"), "{text:?}");
+        }
+    }
+
+    fn motive_scene_text(app: &mut TakViewerApp, ctx: &egui::Context) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+            events: vec![egui::Event::PointerMoved(egui::pos2(120.0, 100.0))],
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.scene_tab(ui, 0, false, None));
+        });
+        output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn motive_quicklabel_pointer_ignores_marker_names() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        app.settings.scene.names = false;
+        app.views[0].armed_label = Some(LabelKey { parent: [7; 16], slot: 1 });
+        assert!(motive_scene_text(&mut app, &ctx).iter().any(|s| s == "A"));
+        app.views[0].armed_label = None;
+        assert!(!motive_scene_text(&mut app, &ctx).iter().any(|s| s == "A"));
+    }
+
+    #[test]
+    fn motive_hud_counts_only_present_selection() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        let mut take = views::sample_take("gap.tak", &["CLAV"]);
+        take.trajectories[0].frames.remove(1);
+        take.trajectories[0].xyz.remove(1);
+        let (_tx, rx) = mpsc::channel();
+        app.views[0].show(ViewData::build(take), rx, 11, 1.0, 0.0);
+        app.views[0].select(0, false);
+        app.views[0].pb.frame = 1;
+        let text = motive_scene_text(&mut app, &ctx);
+        assert!(text.iter().any(|s| s == "0 Markers"), "{text:?}");
+        assert!(text.iter().any(|s| s == "0 Selected"), "{text:?}");
+        app.views[0].pb.frame = 2;
+        assert!(motive_scene_text(&mut app, &ctx).iter().any(|s| s == "1 Selected"));
+    }
+
+    #[test]
+    // live2 §9
+    fn live2_q_selects_and_shift_d_preserves_mode_d_toggles() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        use LabelingMode::{QuickLabel, Select};
+        for (key, modifiers, expected) in [
+            (Key::Q, Modifiers::NONE, Select),
+            (Key::D, Modifiers::NONE, QuickLabel),
+            (Key::D, Modifiers::SHIFT, QuickLabel),
+            (Key::D, Modifiers::NONE, Select),
+            (Key::D, Modifiers::SHIFT, Select),
+            (Key::D, Modifiers::NONE, QuickLabel),
+        ] {
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let _ = ctx.run(egui::RawInput { events: vec![event], modifiers, ..Default::default() }, |ctx| app.marker_keys(ctx));
+            assert_eq!(app.marker_ui[0].labeling.mode, expected, "{key:?} {modifiers:?}");
+        }
     }
 
     fn labeling_data(path: &str) -> tak_core::view_data::ViewData {
@@ -4647,7 +4801,7 @@ mod integration_tests {
         let mut take = views::sample_take("extra_only.tak", &["Extra"]);
         take.assets.push(tak_core::tak::SkeletonAsset {
             uid: [7; 16], name: "Asset".into(), markerset_name: None,
-            model: Some(tak_core::tak::SkeletonModel { serialization_version: 1, template_code: 1, joints: vec![],
+            model: Some(tak_core::tak::SkeletonModel { inventory: vec![], serialization_version: 1, template_code: 1, joints: vec![],
                 constraints: vec![tak_core::tak::Constraint { joint_id: 0, slot_raw: 1, slot: 1, name: "Primary".into(), local: [0.0; 3], enabled: true, primary: true }] }),
             slot_comparison_model: None,
             sticks: vec![], marker_colors: vec![],
@@ -4675,7 +4829,7 @@ mod integration_tests {
         let label_parent = [20; 16];
         take.assets.push(tak_core::tak::SkeletonAsset {
             uid, name: format!("Asset {id}"), markerset_name: asset.map(str::to_owned),
-            model: Some(tak_core::tak::SkeletonModel { serialization_version: 1, template_code: 1, joints: vec![],
+            model: Some(tak_core::tak::SkeletonModel { inventory: vec![], serialization_version: 1, template_code: 1, joints: vec![],
                 constraints: vec![
                     constraint("A", 1), constraint("B", 2), constraint("C7", 3), constraint("D", 4),
                     constraint("E", 5), constraint("F", 6), constraint("T10", 7),
@@ -4701,6 +4855,44 @@ mod integration_tests {
             track.slot = Some(slot);
         }
         take
+    }
+
+    // live2 §1. Extra slots interleave with template slots, including trackless names.
+    #[test]
+    fn live2_definition_reset_interleaves_scopes() {
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let mut take = order_take("order.tak", None, 11, "Local", "A2", "B2");
+        take.assets[0].model.as_mut().unwrap().inventory = vec![3, -1, 1, 2, -2, 4, 5, 6, 7];
+        app.settings.marker_orders.insert("set:Asset 11".into(), vec!["A".into()]);
+        show_order_take(&mut app, 0, take);
+        let slots = |app: &TakViewerApp| visible_labels(&app.marker_ui[0].labeling)
+            .into_iter().filter(|k| k.parent == [11; 16]).map(|k| k.slot).collect::<Vec<_>>();
+        assert_eq!(slots(&app), [1, -1, 3, 2, -2, 4, 5, 6, 7, -3]);
+        app.labeling_action(&ctx, 0, LabelingAction::SortColumn(None));
+        assert_eq!(slots(&app), [3, -1, 1, 2, -2, 4, 5, 6, 7, -3]);
+        assert_eq!(app.settings.marker_orders.len(), 1);
+    }
+
+    // live2 §1 and §6. Optional local survey fixture stays outside the public workspace.
+
+    // live2 §1, shots 06–07 and 33. FKA names already supplied by fixture.
+    #[test]
+    fn live2_all_click_and_free_order() {
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let mut take = order_take("order.tak", None, 11, "Local", "A2", "B2");
+        let free = views::sample_take("free.tak", &["FKA-Z", "Unlabeled 5009", "FKA-A"]);
+        take.trajectories.extend(free.trajectories);
+        show_order_take(&mut app, 0, take);
+        let pane = &app.marker_ui[0].labeling;
+        assert_eq!(pane.assets[0].name, "Custom");
+        let row = &scope_rows(&app, 0, "set:Asset 11").labels[0];
+        let key = row.key;
+        app.labeling_action(&ctx, 0, LabelingAction::SelectLabel { key, track_uid: row.track_uid, additive: false });
+        let pane = &app.marker_ui[0].labeling;
+        assert_eq!(pane.asset_filter, Some(key.unwrap().parent));
+        assert_eq!(pane.unlabeled.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Unlabeled 5009", "FKA-Z", "FKA-A"]);
     }
 
     fn show_order_take(app: &mut TakViewerApp, slot: usize, take: tak_core::tak::Take) {
@@ -5295,7 +5487,7 @@ mod integration_tests {
 
         let mut normal = app(&ctx);
         press(&ctx, &mut normal, Modifiers::NONE);
-        assert!(matches!(normal.marker_ui[0].job, Some(MarkerJob::Prepare { command: MarkerCommand::Delete(_), .. })));
+        assert!(normal.marker_delete.is_some() && normal.marker_ui[0].job.is_none());
     }
 
 
@@ -5384,15 +5576,15 @@ mod integration_tests {
         view.show(tak_core::view_data::ViewData::build(take), rx, 1, 1.0, 0.0);
         view.select_many(vec![0, 1], Some(0), false);
         view.pb.frame = 2;
-        assert_eq!(view.next_selected_gap(true), Some(3));
+        assert_eq!(view.next_selected_gap(true), Some((3, 4)));
         view.pb.frame = 3;
-        assert_eq!(view.next_selected_gap(true), Some(6));
+        assert_eq!(view.next_selected_gap(true), Some((6, 7)));
         view.pb.frame = 6;
-        assert_eq!(view.next_selected_gap(false), Some(4));
+        assert_eq!(view.next_selected_gap(false), Some((3, 4)));
         view.pb.frame = 8;
-        assert_eq!(view.next_selected_gap(false), Some(7));
+        assert_eq!(view.next_selected_gap(false), Some((6, 7)));
         view.pb.frame = 7;
-        assert_eq!(view.next_selected_gap(false), Some(4));
+        assert_eq!(view.next_selected_gap(false), Some((3, 4)));
     }
 
     #[test]
@@ -5447,8 +5639,8 @@ mod integration_tests {
         frame(&ctx, &mut app, vec![key(Key::A, control), key(Key::Delete, Modifiers::NONE)]);
         let expected = std::collections::BTreeSet::from([[1; 16], [2; 16]]);
         assert_eq!(app.views[0].edit_selection_state().selected, expected);
-        match &app.marker_ui[0].job {
-            Some(MarkerJob::Prepare { command: MarkerCommand::Delete(request), .. }) => {
+        match &app.marker_delete {
+            Some((0, _, request)) => {
                 assert_eq!(request.selection.selected, expected,
                     "Delete must capture the Ctrl+A selection from this same App frame");
             }

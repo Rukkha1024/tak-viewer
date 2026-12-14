@@ -2355,19 +2355,19 @@ impl View {
         }
     }
 
-    /// Find the closest gap boundary across the entire selected marker set.
-    pub fn next_selected_gap(&self, forward: bool) -> Option<i64> {
+    /// Closest complete gap strictly ahead of or behind the playhead.
+    pub fn next_selected_gap(&self, forward: bool) -> Option<(i64, i64)> {
         let data = self.data.as_ref()?;
         let frame = self.pb.frame;
         self.selected.iter().filter_map(|&index| {
             let gaps = &data.markers.get(index)?.gaps;
             if forward {
-                gaps.get(gaps.partition_point(|&(start, _)| start <= frame)).map(|gap| gap.0)
+                gaps.get(gaps.partition_point(|&(start, _)| start <= frame)).copied()
             } else {
                 gaps.partition_point(|&(_, end)| end < frame).checked_sub(1)
-                    .and_then(|at| gaps.get(at)).map(|gap| gap.1)
+                    .and_then(|at| gaps.get(at)).copied()
             }
-        }).reduce(|a, b| if forward { a.min(b) } else { a.max(b) })
+        }).min_by_key(|&(start, end)| if forward { start } else { -end })
     }
 
     /// Fit all selected points visible at the current frame.

@@ -246,7 +246,7 @@ pub struct ViewData {
     marker_order: Arc<OnceLock<MarkerOrder>>,
 }
 
-/// Marker indices in Labeling order, with constant-time row and UID lookup.
+/// Tracks indices in stored trajectory order, with constant-time row and UID lookup.
 pub struct MarkerOrder {
     pub indices: Vec<usize>,
     pub uids: Vec<Uid>,
@@ -256,7 +256,7 @@ pub struct MarkerOrder {
 
 impl MarkerOrder {
     fn build(data: &ViewData) -> Self {
-        let indices: Vec<_> = data.groups.iter().flat_map(|group| group.members.iter().copied())
+        let indices: Vec<_> = (0..data.markers.len())
             .filter(|&index| {
                 let marker = &data.markers[index];
                 marker.kind != MarkerKind::Unlabeled || marker.n_samples != 0
