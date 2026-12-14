@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The selected inclusive edit range, or the complete take when no range is set.
+/// Select an inclusive range or grow a fragment from the current sample.
 #[derive(Clone, Debug)]
 pub enum LabelScope {
     SelectedOrAll { range: Option<(u32, u32)> },
+    FragmentSpike { max_gap: u32, max_spike_mm: u32, display_mm_per_unit: f64 },
 }
 impl Default for LabelScope {
     fn default() -> Self {
@@ -433,7 +434,7 @@ fn json_tokens(text: &str) -> Result<Vec<Token>, EditError> {
     }
     Ok(tokens)
 }
-fn renamed_node(
+pub(super) fn renamed_node(
     donor: &RawTrack,
     name: &str,
     uid: Uid,
@@ -441,6 +442,13 @@ fn renamed_node(
     slot: i32,
 ) -> Result<Arc<[u8]>, EditError> {
     strict_track(donor)?;
+    if donor.name == name && donor.uid == uid {
+        let mut out = donor.records.node.to_vec();
+        let end = out.len() - 68;
+        out[end + 48..end + 64].copy_from_slice(&parent);
+        out[end + 64..].copy_from_slice(&slot.to_le_bytes());
+        return Ok(out.into());
+    }
     if name.trim().is_empty() || name.chars().any(char::is_control) {
         return Err(other("마커 이름을 사용할 수 없어요."));
     }
@@ -560,6 +568,11 @@ fn validate_scope(
         return Err(other("앞이나 뒤 방향을 하나 이상 선택해 주세요."));
     }
     match scope {
+        LabelScope::FragmentSpike { display_mm_per_unit, .. }
+            if !display_mm_per_unit.is_finite() || *display_mm_per_unit <= 0.0 =>
+        {
+            Err(EditError::InvalidRange)
+        }
         LabelScope::SelectedOrAll {
             range: Some((first, last)),
         } if first > last || *first < input.first_frame || *last > input.last_frame => {
@@ -580,6 +593,30 @@ fn select_samples(
     let (mut first, mut last) = match scope {
         LabelScope::SelectedOrAll { range } => {
             range.unwrap_or((input.first_frame, input.last_frame))
+        }
+        LabelScope::FragmentSpike { max_gap, max_spike_mm, display_mm_per_unit } => {
+            let samples = &track.samples;
+            let Ok(anchor) = samples.binary_search_by_key(&current, |s| s.frame()) else {
+                return Ok((Vec::new(), samples.to_vec()));
+            };
+            let connected = |a: RawSample, b: RawSample| {
+                let frames = b.frame() - a.frame();
+                if frames == 0 || frames - 1 > *max_gap {
+                    return false;
+                }
+                let distance_sq: f64 = a.xyz().into_iter().zip(b.xyz())
+                    .map(|(x, y)| (f64::from(x) - f64::from(y)).powi(2))
+                    .sum();
+                distance_sq.sqrt() * display_mm_per_unit <= f64::from(*max_spike_mm) * f64::from(frames)
+            };
+            let (mut lo, mut hi) = (anchor, anchor);
+            while backward && lo > 0 && connected(samples[lo - 1], samples[lo]) {
+                lo -= 1;
+            }
+            while forward && hi + 1 < samples.len() && connected(samples[hi], samples[hi + 1]) {
+                hi += 1;
+            }
+            (samples[lo].frame(), samples[hi].frame())
         }
     };
     if !backward {
@@ -638,6 +675,55 @@ fn released_name(source: &str, used_names: &HashSet<String>) -> String {
         .map(|n| format!("{base} ({n})"))
         .find(|name| !used_names.contains(name))
         .expect("available marker name")
+}
+
+/// Live2 §6. Pick order does not determine which identity survives.
+pub fn merge_tracks(
+    input: &DocumentSnapshot,
+    selection: EditSelection,
+    range: Option<(u32, u32)>,
+    up: bool,
+) -> Result<EditPatch, EditError> {
+    let first = input.input().ok_or(EditError::NotLoaded)?.first_frame;
+    let scope = LabelScope::SelectedOrAll { range };
+    validate_scope(input, first, &scope, true, true)?;
+    let mut tracks = selection.selected.iter().filter_map(|uid| input.track(uid));
+    let pair_error = || other("이름이 있는 줄과 이름이 없는 줄을 하나씩 선택해 주세요.");
+    let a = tracks.next().ok_or_else(pair_error)?;
+    let b = tracks.next().ok_or_else(pair_error)?;
+    if selection.selected.len() != 2 || a.label.is_some() == b.label.is_some() {
+        return Err(pair_error());
+    }
+    let (source, dest) = if a.label.is_some() == up { (b, a) } else { (a, b) };
+    strict_track(source)?;
+    strict_track(dest)?;
+    let (moved, retained) = select_samples(source, input, first, &scope, true, true)?;
+    let (Some(start), Some(end)) = (moved.first(), moved.last()) else {
+        return Err(EditError::NoChange);
+    };
+    let (samples, displaced) = merge_assignment_samples(&dest.samples, &moved);
+    if let Some(hit) = displaced.first() {
+        return Err(EditError::Other(format!("{} 프레임에 두 점이 겹쳐 합칠 수 없어요.", hit.frame())));
+    }
+    let mut after = (**dest).clone();
+    after.samples = samples.into();
+    let changes = vec![
+        source_change(input, source.clone(), retained),
+        TrackChange { uid: dest.uid, before: Some(dest.clone()), after: Some(Arc::new(after)) },
+    ];
+    let selected = EditSelection {
+        selected: [dest.uid].into(),
+        order: vec![dest.uid],
+        primary: Some(dest.uid),
+        armed_label: selection.armed_label,
+    };
+    EditPatch::prepare(input, changes, selection, selected,
+        AffectedFrames { first: start.frame(), last: end.frame() },
+        EditResult {
+            tracks: 2, samples: moved.len(),
+            message: format!("Merge {} · {} points to {}", if up { "Up" } else { "Down" }, moved.len(), dest.name),
+            ..EditResult::default()
+        })
 }
 
 fn source_change(input: &DocumentSnapshot, source: Arc<RawTrack>, retained: Vec<RawSample>) -> TrackChange {
@@ -739,7 +825,7 @@ fn missing_label_donor<'a>(
     let assets = skeleton::read_assets(proof.nodes, &[], &mut warnings);
     let matching_assets: Vec<_> = assets.iter().filter(|a| a.uid == target.parent).collect();
     let groups = creation_groups(
-        proof.nodes,
+        snapshot.definition_prefix().unwrap_or(proof.nodes),
         target.parent,
         matching_assets
             .is_empty()
@@ -1443,6 +1529,23 @@ mod tests {
         d.apply(&patch, true).unwrap();
         assert_eq!(d.snapshot().revision(), patch.after_revision());
     }
+    #[test]
+    fn pane1214_fragment_probe01_gap_spike_and_direction() {
+        // Probe 01 confirms defaults. Equality and distance across a gap are viewer rules.
+        let (doc, _, _) = fixture();
+        let snapshot = doc.snapshot();
+        let mut source = marker(1, "A", None, &[]);
+        source.samples = [(0, 0.), (2, 141.), (3, 211.), (5, 351.), (8, 352.)]
+            .map(|(frame, x)| RawSample::new(frame, [x, 0., 0.])).to_vec().into();
+        let scope = LabelScope::FragmentSpike { max_gap: 1, max_spike_mm: 70, display_mm_per_unit: 1. };
+        let frames = |at, back, fwd| select_samples(&source, &snapshot, at, &scope, back, fwd)
+            .unwrap().0.iter().map(|s| s.frame()).collect::<Vec<_>>();
+        assert_eq!(frames(3, true, true), [2, 3, 5]);
+        assert_eq!(frames(3, false, true), [3, 5]);
+        assert_eq!(frames(3, true, false), [2, 3]);
+        assert!(frames(4, true, true).is_empty());
+    }
+
     #[test]
     fn selected_range_direction_and_last_label_do_not_wrap() {
         let (d, _, _) = fixture();

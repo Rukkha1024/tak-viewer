@@ -226,6 +226,7 @@ fn tab_input_actual_text_fields_keep_focus_and_block_switches() {
         match field {
             "rename" => tab_key_press(&ctx, &mut app, Modifiers::NONE, Key::F2),
             "search" => {
+                app.labeling_reorder = true;
                 let out = tab_input_frame(&ctx, &mut app, vec![]);
                 click_at(&ctx, &mut app, text_rects(&out, "Search")[0].center());
             }
@@ -551,6 +552,7 @@ fn merged_text_search_owns_all_delete_while_tab_switch_stays_blocked() {
     let first = app.layout_tabs.active_id().unwrap();
     app.new_layout_tab();
     app.switch_layout_tab(first);
+    app.labeling_reorder = true;
     let out = frame_with(&ctx, &mut app, vec![]);
     click_at(&ctx, &mut app, text_rects(&out, "Search")[0].center());
     tab_input_frame(

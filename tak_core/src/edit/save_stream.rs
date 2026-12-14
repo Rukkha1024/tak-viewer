@@ -199,6 +199,11 @@ impl Data {
         let (prepared,_)=PreparedInput::read_from_path(path)?;
         let mut doc=crate::edit::EditDocument::unloaded(path.to_path_buf());doc.install_prepared(doc.revision(),prepared)?;
         let reopened=doc.snapshot();
+        if let Some(prefix) = snapshot.definition_prefix() {
+            if reopened.input().ok_or(EditError::NotLoaded)?.nodes_prefix.get(5..) != prefix.get(5..) {
+                return Err(EditError::UnsupportedLayout);
+            }
+        }
         if reopened.tracks().count()!=snapshot.tracks().count(){return Err(EditError::UnsupportedLayout);}
         for t in snapshot.tracks(){let other=reopened.track(&t.uid).ok_or(EditError::UnsupportedLayout)?;
             if t.name!=other.name || t.label!=other.label || t.samples!=other.samples || t.records.node!=other.records.node{return Err(EditError::UnsupportedLayout);}}

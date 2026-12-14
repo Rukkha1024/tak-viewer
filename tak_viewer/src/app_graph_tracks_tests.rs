@@ -1,4 +1,13 @@
 #[test]
+fn edit1214_live2_section6_tracks_toolbar() {
+    let ctx = egui::Context::default();
+    let (_, out) = tracks_setup(&ctx);
+    for title in ["Merge Up", "Merge Down"] {
+        assert_eq!(text_rects(&out, title).len(), 1, "{title}");
+    }
+}
+
+#[test]
 fn tracks_settings_migrate_and_layout_choice_round_trips_through_undo() {
     use graph::tracks::Layout;
     let old: Settings =

@@ -245,6 +245,59 @@ fn sample_tak_frames(first_sample: u32, short: std::ops::Range<u32>) -> Vec<u8> 
     ])
 }
 
+pub(crate) fn definition_text(out: &mut Vec<u8>, s: &str) {
+    out.extend((s.encode_utf16().count() as u16).to_le_bytes());
+    out.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+}
+
+// Independent fixture encoder. Color identifies the original row after a move.
+pub(crate) fn definition_group(rows: &[(&str, u8)]) -> Vec<u8> {
+    let mut b = b"\x0a\x00LabelGroup".to_vec();
+    definition_text(
+        &mut b,
+        r#"{"properties":[{"name":"NodeName","value":"Set"}]}"#,
+    );
+    b.extend([0; 16]);
+    b.push(8);
+    b.extend([90; 16]);
+    b.extend([0; 4]);
+    definition_text(&mut b, "Set");
+    b.extend((rows.len() as u32).to_le_bytes());
+    for (i, (name, _)) in rows.iter().enumerate() {
+        definition_text(&mut b, name);
+        b.extend((i as u32).to_le_bytes());
+    }
+    b.extend([1, 0, 0, 0, 0]);
+    b.extend((rows.len() as u32).to_le_bytes());
+    for (i, (_, color)) in rows.iter().enumerate() {
+        b.extend([90; 16]);
+        b.extend((i as u32).to_le_bytes());
+        b.extend((*color as f32 / 4.).to_le_bytes());
+        b.extend([0; 8]);
+    }
+    b
+}
+
+pub fn sample_tak_for_definitions() -> Vec<u8> {
+    let raw = crate::sample_tak::sample_tak_for_label_assignments();
+    let c = crate::tak::container::Container::parse(&raw).unwrap();
+    let mut streams = Vec::new();
+    for (name, entry) in c.streams().unwrap() {
+        let mut bytes = c.read_stream(entry).unwrap();
+        if name == "Nodes.dat" {
+            bytes[1] += 1;
+            bytes.splice(5..5, definition_group(&[("Empty", 1), ("A", 2), ("B", 3)]));
+        }
+        streams.push((name, bytes));
+    }
+    cfb(
+        &streams
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.clone()))
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// Two structurally labeled points with one gap in A and no preexisting Unlabeled donor.
 pub fn sample_tak_for_label_assignments() -> Vec<u8> {
     sample_label_tracks(&[("A", 1, Some(6)), ("B", 2, Some(4))], None)

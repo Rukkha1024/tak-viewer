@@ -155,6 +155,7 @@ fn delete_focus_settings_help_notice_error_and_warning_windows_block_marker_dele
 fn delete_focus_search_input_and_open_popup_keep_priority_in_click_frame() {
     let ctx = egui::Context::default();
     let mut app = delete_focus_app(&ctx);
+    app.labeling_reorder = true;
     let out = frame_with(&ctx, &mut app, vec![]);
     let at = text_rects(&out, "Search").first().expect("Labeling search input").center();
     let mut events = delete_focus_click(at);

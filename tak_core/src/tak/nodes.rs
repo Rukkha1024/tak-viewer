@@ -284,7 +284,7 @@ pub fn parse_marker_nodes(nodes: &[u8], assets: &HashSet<Uid>) -> Result<Vec<Mar
 
 const LABEL_GROUP_SIGNATURE: &[u8] = b"\x0a\x00LabelGroup";
 
-fn label_group_at(raw: &[u8], pos: usize) -> Result<(LabelGroup, usize)> {
+fn label_group_at(raw: &[u8], pos: usize) -> Result<(LabelGroup, std::ops::Range<usize>)> {
     let malformed = |e: TakError| TakError(format!("Malformed LabelGroup record: {}", e.0));
     let mut r = Reader::new(raw, pos)?;
     let text = r.text().map_err(malformed)?;
@@ -314,6 +314,7 @@ fn label_group_at(raw: &[u8], pos: usize) -> Result<(LabelGroup, usize)> {
     if name != group_name {
         return err("LabelGroup names disagree");
     }
+    let table = r.pos;
     let count = r.u32().map_err(malformed)? as usize;
     if count > (raw.len() - r.pos) / 6 {
         return err("Invalid LabelGroup label count");
@@ -350,17 +351,21 @@ fn label_group_at(raw: &[u8], pos: usize) -> Result<(LabelGroup, usize)> {
     if !member_rgb.iter().zip(&labels).all(|((slot, _), (_, idx))| slot == idx) {
         return err("LabelGroup membership indices differ");
     }
-    Ok((LabelGroup { uid, name, labels, member_rgb }, r.pos))
+    Ok((LabelGroup { uid, name, labels, member_rgb }, table..r.pos))
 }
 
 /// All LabelGroups; any malformed record fails the whole list (as in Python).
 pub fn label_groups(raw: &[u8]) -> Result<Vec<LabelGroup>> {
+    collect_groups(raw, |group, _| group)
+}
+
+pub(crate) fn collect_groups<T>(raw: &[u8], map: impl Fn(LabelGroup, std::ops::Range<usize>) -> T) -> Result<Vec<T>> {
     let mut groups = Vec::new();
     let mut pos = 0;
     while let Some(start) = find(raw, LABEL_GROUP_SIGNATURE, pos) {
-        let (group, end) = label_group_at(raw, start + LABEL_GROUP_SIGNATURE.len())?;
-        groups.push(group);
-        pos = end;
+        let (group, table) = label_group_at(raw, start + LABEL_GROUP_SIGNATURE.len())?;
+        pos = table.end;
+        groups.push(map(group, table));
     }
     Ok(groups)
 }

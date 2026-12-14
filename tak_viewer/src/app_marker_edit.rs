@@ -27,8 +27,13 @@ use tak_core::view_data::{GroupKind, ViewData};
 pub(crate) mod edit_bench;
 use edit_bench::{mark, Stamp};
 
+#[path = "app_markersets.rs"]
+mod markersets;
+use tak_core::edit::DefinitionEdit;
+
 #[derive(Default)]
 pub(super) struct MarkerUi {
+    definitions: markersets::State,
     #[cfg(test)]
     pub(super) pending_work_checks: std::cell::Cell<usize>,
     file_id: usize,
@@ -83,8 +88,10 @@ impl MarkerUi {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PanelSetting {
     Mode(LabelingMode),
-    Backward(bool),
-    Forward(bool),
+    Directions(bool, bool),
+    Fragment(bool),
+    SpikeLimit(u32),
+    GapLimit(u32),
     Asset(Option<Uid>),
     Interpolation(FillMethod),
     MaxGap(String),
@@ -100,6 +107,8 @@ pub(super) struct PreparedSession {
 
 #[derive(Clone)]
 enum MarkerCommand {
+    Definition { key: LabelKey, action: DefinitionEdit, selection: EditSelection },
+    Merge { up: bool, range: Option<(u32, u32)>, selection: EditSelection },
     Label { request: LabelRequest, keep_armed: bool },
     Unlabel(UnlabelRequest),
     Delete(DeleteRequest),
@@ -124,7 +133,8 @@ impl MarkerCommand {
             Self::Label { request, .. } => &request.selection,
             Self::Unlabel(r) => &r.selection,
             Self::Delete(r) => &r.selection,
-            Self::Fill { selection, .. } | Self::Smooth { selection, .. } => selection,
+            Self::Definition { selection, .. } => selection,
+            Self::Merge { selection, .. } | Self::Fill { selection, .. } | Self::Smooth { selection, .. } => selection,
         }
     }
 
@@ -589,7 +599,6 @@ fn edit_reason(message: &str) -> &str {
         "result exceeds float32 range" => "계산한 좌표가 너무 커요.",
         "gap not wholly inside selection" => "빈 구간 전체가 선택 범위에 들어와야 해요.",
         "gap exceeds Max. Gap Size" => "빈 구간이 Max. Gap Size보다 길어요.",
-        "cubic gap exceeds 75 frames" => "Cubic은 75프레임까지만 채울 수 있어요.",
         "boundary gap has no two-sided anchors" => "빈 구간 앞과 뒤에 점이 있어야 해요.",
         "marker layout is not verified for editing" => "이 마커 기록의 형식은 편집할 수 없어요.",
         "missing spline anchors" => "빈 구간 앞과 뒤에 점이 있어야 해요.",
@@ -650,6 +659,16 @@ fn run_marker_command(
     prepared_pattern: Option<&PreparedPattern>,
 ) -> Result<(Option<EditPatch>, String), String> {
     match command {
+        MarkerCommand::Definition { key, action, selection } => {
+            let patch = snapshot.edit_definition(key, action, selection).map_err(edit_error)?;
+            let message = patch.result.message.clone();
+            Ok((Some(patch), message))
+        }
+        MarkerCommand::Merge { up, range, selection } => {
+            let patch = tak_core::edit::label::merge_tracks(snapshot, selection, range, up).map_err(edit_error)?;
+            let message = patch.result.message.clone();
+            Ok((Some(patch), message))
+        }
         MarkerCommand::Delete(request) => {
             let outcome = delete_samples(snapshot, &request).map_err(edit_error)?;
             Ok((outcome.patch, outcome.result.message))
@@ -730,7 +749,7 @@ fn run_marker_command(
                 timing.fill_result(&outcome.result);
                 timing.pattern_profile = profile;
             }
-            let mut message = if outcome.patch.is_none() && method == FillMethod::Cubic {
+            let mut message = if outcome.patch.is_none() && method != FillMethod::PatternBased {
                 format!(
                     "Fill · 채울 수 있는 빈 구간이 없어요. · {} skipped",
                     outcome.result.skipped
@@ -943,6 +962,18 @@ fn validate_initial_marker_source(
     Ok(())
 }
 
+fn label_scope(state: &LabelingState, range: Option<(u32, u32)>, data: &ViewData) -> LabelScope {
+    if state.fragment {
+        LabelScope::FragmentSpike {
+            max_gap: state.gap_limit,
+            max_spike_mm: state.spike_limit,
+            display_mm_per_unit: f64::from(data.unit_scale * crate::ui::scene_measurement::DISPLAY_MM_PER_UNIT as f32),
+        }
+    } else {
+        LabelScope::SelectedOrAll { range }
+    }
+}
+
 fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
     labeling::visible_labels(state)
 }
@@ -1026,8 +1057,10 @@ impl TakViewerApp {
         let ui = &self.marker_ui[slot];
         match value {
             PanelSetting::Mode(_) => PanelSetting::Mode(ui.labeling.mode),
-            PanelSetting::Backward(_) => PanelSetting::Backward(ui.labeling.backward),
-            PanelSetting::Forward(_) => PanelSetting::Forward(ui.labeling.forward),
+            PanelSetting::Directions(..) => PanelSetting::Directions(ui.labeling.backward, ui.labeling.forward),
+            PanelSetting::Fragment(_) => PanelSetting::Fragment(ui.labeling.fragment),
+            PanelSetting::SpikeLimit(_) => PanelSetting::SpikeLimit(ui.labeling.spike_limit),
+            PanelSetting::GapLimit(_) => PanelSetting::GapLimit(ui.labeling.gap_limit),
             PanelSetting::Asset(_) => PanelSetting::Asset(ui.labeling.asset_filter),
             PanelSetting::Interpolation(_) => PanelSetting::Interpolation(ui.tools.interpolation),
             PanelSetting::MaxGap(_) => PanelSetting::MaxGap(ui.tools.max_gap.clone()),
@@ -1044,8 +1077,10 @@ impl TakViewerApp {
         let ui = &mut self.marker_ui[slot];
         match value {
             PanelSetting::Mode(v) => ui.labeling.mode = *v,
-            PanelSetting::Backward(v) => ui.labeling.backward = *v,
-            PanelSetting::Forward(v) => ui.labeling.forward = *v,
+            PanelSetting::Directions(back, fwd) => (ui.labeling.backward, ui.labeling.forward) = (*back, *fwd),
+            PanelSetting::Fragment(v) => ui.labeling.fragment = *v,
+            PanelSetting::SpikeLimit(v) => ui.labeling.spike_limit = *v,
+            PanelSetting::GapLimit(v) => ui.labeling.gap_limit = *v,
             PanelSetting::Asset(v) => ui.labeling.asset_filter = *v,
             PanelSetting::Interpolation(v) => ui.tools.interpolation = *v,
             PanelSetting::MaxGap(v) => ui.tools.max_gap = v.clone(),
@@ -2096,9 +2131,11 @@ impl TakViewerApp {
 
     fn start_marker_command(&mut self, ctx: &egui::Context, slot: usize, command: MarkerCommand) {
         self.log_action("edit_request", match command {
+            MarkerCommand::Merge { up, .. } => if up { "Merge Up" } else { "Merge Down" },
             MarkerCommand::Label { .. } => "Assign label",
             MarkerCommand::Unlabel(_) => "Unlabel",
             MarkerCommand::Delete(_) => "Remove Marker",
+            MarkerCommand::Definition { .. } => "Edit Markerset",
             MarkerCommand::Fill { .. } => "Fill gaps",
             MarkerCommand::Smooth { .. } => "Smooth",
         }, || serde_json::json!({"view": slot + 1, "selection":
@@ -3018,13 +3055,11 @@ impl TakViewerApp {
                 return;
             }
             LabelingAction::SetMode(v) => Some(PanelSetting::Mode(*v)),
-            LabelingAction::SetBackward(v) if *v || self.marker_ui[slot].labeling.forward => {
-                Some(PanelSetting::Backward(*v))
-            }
-            LabelingAction::SetForward(v) if *v || self.marker_ui[slot].labeling.backward => {
-                Some(PanelSetting::Forward(*v))
-            }
-            LabelingAction::SetBackward(_) | LabelingAction::SetForward(_) => return,
+            LabelingAction::SetBackward(v) => Some(PanelSetting::Directions(*v, !*v || self.marker_ui[slot].labeling.forward)),
+            LabelingAction::SetForward(v) => Some(PanelSetting::Directions(!*v || self.marker_ui[slot].labeling.backward, *v)),
+            LabelingAction::SetFragment(v) => Some(PanelSetting::Fragment(*v)),
+            LabelingAction::SetSpikeLimit(v) => Some(PanelSetting::SpikeLimit(*v)),
+            LabelingAction::SetGapLimit(v) => Some(PanelSetting::GapLimit(*v)),
             LabelingAction::SetAssetFilter(_) if self.settings.labeling_link => return,
             LabelingAction::SetAssetFilter(v) => Some(PanelSetting::Asset(*v)),
             _ => None,
@@ -3047,6 +3082,9 @@ impl TakViewerApp {
             | LabelingAction::EditContextTrack { .. }
             | LabelingAction::SetBackward(_)
             | LabelingAction::SetForward(_)
+            | LabelingAction::SetFragment(_)
+            | LabelingAction::SetSpikeLimit(_)
+            | LabelingAction::SetGapLimit(_)
             | LabelingAction::SetAssetFilter(_) => unreachable!(),
             LabelingAction::ToggleGroup(_) | LabelingAction::SetFilter(_) | LabelingAction::SelectTracks { .. } => unreachable!(),
             LabelingAction::StepLabel { forward } => {
@@ -3132,6 +3170,22 @@ impl TakViewerApp {
         }
     }
 
+    pub(super) fn merge_selected_tracks(&mut self, ctx: &egui::Context, slot: usize, up: bool) {
+        let view = &self.views[slot];
+        let range = match view.range {
+            Some((a, b)) => match (u32::try_from(a), u32::try_from(b)) {
+                (Ok(a), Ok(b)) => Some((a, b)),
+                _ => {
+                    self.takm_note = Some((edit_error(EditError::InvalidRange), ctx.input(|i| i.time)));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let selection = view.edit_selection_state();
+        self.start_marker_command(ctx, slot, MarkerCommand::Merge { up, range, selection });
+    }
+
     pub(super) fn unlabel_selected(&mut self, ctx: &egui::Context, slot: usize) {
         self.refresh_marker_ui(slot);
         if let Some(reason) = self.marker_ui[slot].labeling.unlabel_reason() {
@@ -3144,12 +3198,11 @@ impl TakViewerApp {
         let Ok(current_frame) = u32::try_from(view.pb.frame) else {
             return;
         };
+        let Some(data) = view.data.as_ref() else { return };
         let request = UnlabelRequest {
             tracks: selection.order.clone(),
             current_frame,
-            scope: LabelScope::SelectedOrAll {
-                range: self.marker_ui[slot].tools.range,
-            },
+            scope: label_scope(state, self.marker_ui[slot].tools.range, data),
             backward: state.backward,
             forward: state.forward,
             selection,
@@ -3232,11 +3285,12 @@ impl TakViewerApp {
         self.refresh_marker_ui(slot);
         let view = &self.views[slot];
         let ui = &self.marker_ui[slot].labeling;
-        let range = self.marker_ui[slot].tools.range;
-        if let Some(marker) = view.data.as_ref().and_then(|data| data.markers.iter().find(|marker| {
+        let Some(data) = view.data.as_ref() else { return };
+        let range = self.marker_ui[slot].tools.range.filter(|_| !ui.fragment);
+        if let Some(marker) = data.markers.iter().find(|marker| {
             marker.uid == source && marker.parent == Some(target.parent) && marker.slot == Some(target.slot)
                 && marker.present(view.pb.frame)
-        })) {
+        }) {
             let now = ctx.input(|i| i.time);
             if keep_armed {
                 self.takm_note = Some(("Label already set".into(), now));
@@ -3278,7 +3332,7 @@ impl TakViewerApp {
             source,
             target,
             current_frame,
-            scope: LabelScope::SelectedOrAll { range },
+            scope: label_scope(ui, range, data),
             backward: ui.backward,
             forward: ui.forward,
             increment: ui.increment != IncrementMode::Stay && !keep_armed,
@@ -3343,6 +3397,19 @@ impl TakViewerApp {
         if self.hold.is_some() || self.comment_edit.is_some() || ctx.memory(|m| m.any_popup_open())
         {
             return;
+        }
+        // egui-winit sends command+C as Copy even when Shift is held.
+        let model_copy = ctx.input_mut(|input| {
+            let m = input.modifiers;
+            if !(m.command || m.ctrl) || !m.shift || m.alt {
+                return false;
+            }
+            let count = input.events.len();
+            input.events.retain(|e| !matches!(e, egui::Event::Copy));
+            input.events.len() != count
+        });
+        if model_copy || exact_key(ctx, Key::C, true, true, false) {
+            self.takm_note = Some((edit_tools::MODEL_UNAVAILABLE.into(), ctx.input(|i| i.time)));
         }
         if !ctx.input(|i| {
             i.events.iter().any(|e| {
@@ -3522,6 +3589,31 @@ mod integration_tests {
         assert!(text.iter().any(|s| s == "0 Selected"), "{text:?}");
         app.views[0].pb.frame = 2;
         assert!(motive_scene_text(&mut app, &ctx).iter().any(|s| s == "1 Selected"));
+    }
+
+    // Live2 §9. No substitute calculation for the unavailable model.
+    #[test]
+    fn edit1214_model_shortcut_keeps_document_and_plain_copy() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        let modifiers = Modifiers { command: true, ctrl: true, shift: true, ..Modifiers::NONE };
+        for event in [egui::Event::Copy, egui::Event::Key {
+            key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers,
+        }] {
+            app.takm_note = None;
+            let _ = ctx.run(egui::RawInput { modifiers, events: vec![event], ..Default::default() }, |ctx| {
+                app.marker_keys(ctx);
+            });
+            assert_eq!(app.takm_note.as_ref().unwrap().0, edit_tools::MODEL_UNAVAILABLE);
+            assert!(!app.marker_job_running(0));
+        }
+        let _ = ctx.run(egui::RawInput {
+            modifiers: Modifiers { shift: false, ..modifiers },
+            events: vec![egui::Event::Copy], ..Default::default()
+        }, |ctx| {
+            app.marker_keys(ctx);
+            assert!(ctx.input(|i| i.events.contains(&egui::Event::Copy)));
+        });
     }
 
     #[test]
@@ -4720,6 +4812,23 @@ mod integration_tests {
     }
 
     #[test]
+    fn pane1214_last_arrow_probe33() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        for (action, expected) in [
+            (LabelingAction::SetBackward(false), (false, true)),
+            (LabelingAction::SetForward(false), (true, false)),
+            (LabelingAction::SetBackward(false), (false, true)),
+            (LabelingAction::SetForward(false), (true, false)),
+            (LabelingAction::SetForward(true), (true, true)),
+        ] {
+            app.labeling_action(&ctx, 0, action);
+            let state = &app.marker_ui[0].labeling;
+            assert_eq!((state.backward, state.forward), expected);
+        }
+    }
+
+    #[test]
     fn hidden_armed_label_enters_filtered_results_at_each_end_and_increments_to_first() {
         let ctx = egui::Context::default();
         let mut app = labeling_app(&ctx);
@@ -5102,8 +5211,10 @@ mod integration_tests {
         app.observe(false);
         let changes = [
             PanelSetting::Mode(LabelingMode::Select),
-            PanelSetting::Backward(false),
-            PanelSetting::Forward(false),
+            PanelSetting::Directions(false, true),
+            PanelSetting::Fragment(true),
+            PanelSetting::SpikeLimit(45),
+            PanelSetting::GapLimit(8),
             PanelSetting::Asset(Some([3; 16])),
             PanelSetting::Interpolation(FillMethod::PatternBased),
             PanelSetting::MaxGap("70".into()),

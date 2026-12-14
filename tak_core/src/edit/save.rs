@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "save_stream.rs"]
 mod streaming;
+#[cfg(test)]
+#[path = "definition_tests.rs"]
+mod definition_tests;
 #[path = "save_progress.rs"]
 mod progress;
 pub use progress::{save_progress, ProgressSaved};
@@ -216,7 +219,40 @@ fn change_count(bytes: &mut [u8], at: usize, delta: i64) -> Result<(), EditError
     Ok(())
 }
 
-/// Rewrite only existing marker Translation records; insert or remove only validated new nodes.
+// A previous save may already contain an edit now undone. Match all bytes
+// outside the two declaration tables, excluding the independently updated node count.
+fn definition_parents(src: &[u8], dst: &[u8]) -> Result<HashSet<tak::Uid>, EditError> {
+    if src.get(5..) == dst.get(5..) { return Ok(HashSet::new()); }
+    let tables = |b: &[u8]| tak::nodes::collect_groups(b, |g,r| (g.uid,r)).map_err(error);
+    let a = tables(src)?;
+    let b = tables(dst)?;
+    if a.len() != b.len() { return Err(conflict()); }
+    let mut parents = HashSet::new();
+    let (mut i,mut j) = (5,5);
+    for ((uid,x),(other,y)) in a.into_iter().zip(b) {
+        if uid != other || src.get(i..x.start) != dst.get(j..y.start) { return Err(conflict()); }
+        (i,j) = (x.end,y.end);
+        if src[x] != dst[y] { parents.insert(uid); }
+    }
+    if src.get(i..) != dst.get(j..) || parents.is_empty() { return Err(conflict()); }
+    Ok(parents)
+}
+
+// After a save and undo, either side may have the original JSON escaping.
+// Compare both records with only the editable fields replaced by common values.
+fn verify_definition_node(node: &tak::nodes::MarkerNode, raw: &[u8], target: &super::RawTrack) -> Result<(), EditError> {
+    let mut disk = target.clone();
+    disk.name.clone_from(&node.name);
+    disk.label = node.parent.zip(node.slot).and_then(|(parent,slot)| {
+        (parent != [0;16]).then_some(super::LabelKey { parent, slot })
+    });
+    disk.records.node = raw.into();
+    let normalize = |t: &super::RawTrack| super::label::renamed_node(t, "Marker", t.uid, [0;16], 0);
+    if normalize(&disk)? != normalize(target)? { return Err(conflict()); }
+    Ok(())
+}
+
+/// Rewrite verified declarations, linked nodes and marker Translation records.
 pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], channels: &[u8]) -> Result<(Vec<u8>, Vec<u8>), EditError> {
     let input = snapshot.input().ok_or(EditError::NotLoaded)?;
     let assets = tak::nodes::skeleton_asset_set(nodes).map_err(error)?;
@@ -226,22 +262,29 @@ pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], chann
     let original: HashMap<_, _> = input.tracks.iter().map(|t| (t.uid, t)).collect();
     let mut present = HashSet::new();
     let mut removals = Vec::new();
+    let mut replacements = Vec::new();
+    let prefix_end = props[0].start;
+    let prefix = snapshot.definition_prefix().unwrap_or(&input.nodes_prefix);
+    let parents = definition_parents(&nodes[..prefix_end], prefix)?;
     let mut last_end = 0;
     for (node, prop) in parsed.iter().zip(&props) {
         if !present.insert(node.uid) { return Err(EditError::DuplicateUid); }
         let end = prop.end.checked_add(68).ok_or(EditError::UnsupportedLayout)?;
         if end > nodes.len() { return Err(EditError::UnsupportedLayout); }
         last_end = end;
-        if let Some(base) = original.get(&node.uid) {
-            if base.records.serialization_verified && &nodes[prop.start..end] != base.records.node.as_ref() { return Err(conflict()); }
-            if snapshot.track(&node.uid).is_none() { return Err(EditError::UnsupportedLayout); }
-        } else if snapshot.track(&node.uid).is_none() {
+        let Some(t) = snapshot.track(&node.uid) else {
+            if original.contains_key(&node.uid) { return Err(EditError::UnsupportedLayout); }
             // This node was written during this editing session and has since been undone or
             // emptied. The source version is checked before serialization and replacement.
             removals.push((prop.start, end));
-        }
-        if let Some(t) = snapshot.track(&node.uid) {
-            if t.records.serialization_verified && &nodes[prop.start..end] != t.records.node.as_ref() { return Err(conflict()); }
+            continue;
+        };
+        let raw = &nodes[prop.start..end];
+        if t.records.serialization_verified && raw != t.records.node.as_ref() {
+            if !node.parent.is_some_and(|p| parents.contains(&p))
+                && !t.label.is_some_and(|k| parents.contains(&k.parent)) { return Err(conflict()); }
+            verify_definition_node(node, raw, t)?;
+            replacements.push((prop.start,end,t.records.node.as_ref()));
         }
     }
     if original.keys().any(|uid| !present.contains(uid)) { return Err(conflict()); }
@@ -252,10 +295,24 @@ pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], chann
             return Err(EditError::UnsupportedLayout);
         }
     }
-    let mut new_nodes = nodes.to_vec();
+    let mut new_nodes = Vec::with_capacity(nodes.len());
+    let mut cursor = 0;
+    if !parents.is_empty() {
+        new_nodes.extend_from_slice(&nodes[..5]);
+        new_nodes.extend_from_slice(&prefix[5..]);
+        cursor = prefix_end;
+    }
+    replacements.extend(removals.iter().map(|&(a,b)| (a,b,&[][..])));
+    replacements.sort_unstable_by_key(|r| r.0);
+    for (a,b,bytes) in replacements {
+        new_nodes.extend_from_slice(&nodes[cursor..a]);
+        new_nodes.extend_from_slice(bytes);
+        cursor = b;
+    }
+    new_nodes.extend_from_slice(&nodes[cursor..last_end]);
     let appended: Vec<u8> = new_tracks.iter().flat_map(|t| t.records.node.iter().copied()).collect();
-    new_nodes.splice(last_end..last_end, appended);
-    for (start, end) in removals.iter().rev() { new_nodes.drain(*start..*end); }
+    new_nodes.extend(appended);
+    new_nodes.extend_from_slice(&nodes[last_end..]);
     change_count(&mut new_nodes, 1, new_tracks.len() as i64 - removals.len() as i64)?;
 
     let inventory = tak::channels::iter_channel_inventory(channels).map_err(error)?;

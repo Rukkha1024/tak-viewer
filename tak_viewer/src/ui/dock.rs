@@ -28,6 +28,7 @@ pub enum Pane {
     /// Legacy saved marker-list pane; merged into `Labeling` before layout validation.
     Labels,
     Labeling,
+    Markersets,
     EditTools,
     /// Facts about the selected marker (its X/Y/Z graph is `Graph`).
     Selected,
@@ -47,6 +48,7 @@ enum SavedPane {
     Explorer,
     Labels,
     Labeling,
+    Markersets,
     EditTools,
     Selected,
     Graph,
@@ -64,6 +66,7 @@ impl From<SavedPane> for Pane {
             SavedPane::Explorer => Pane::Explorer,
             SavedPane::Labels => Pane::Labels,
             SavedPane::Labeling => Pane::Labeling,
+            SavedPane::Markersets => Pane::Markersets,
             SavedPane::EditTools => Pane::EditTools,
             SavedPane::Selected => Pane::Selected,
             SavedPane::Graph => Pane::Graph,
@@ -84,7 +87,7 @@ pub enum Side {
 
 impl Pane {
     /// Panes other than the 3D views (each at most once, can be closed from the "보기" menu).
-    pub const PANELS: [Pane; 7] = [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Devices, Pane::Comments];
+    pub const PANELS: [Pane; 8] = [Pane::Explorer, Pane::Labeling, Pane::Markersets, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Devices, Pane::Comments];
 
     /// Title on the pane's tab (a 3D view's tab shows its file name instead, `app.rs`).
     pub fn title(self) -> &'static str {
@@ -94,6 +97,7 @@ impl Pane {
             Pane::View(_) => "3D View",
             Pane::Explorer => "EXPLORER",
             Pane::Labels | Pane::Labeling => "Labeling",
+            Pane::Markersets => "Markersets",
             Pane::EditTools => "Edit Tools",
             Pane::Selected => "Marker Info",
             Pane::Graph => "GRAPH",
@@ -107,7 +111,7 @@ impl Pane {
         match self {
             Pane::View(_) | Pane::Empty | Pane::LayoutTabs => None,
             Pane::Explorer => Some(Side::Left),
-            Pane::Labels | Pane::Labeling | Pane::EditTools | Pane::Selected | Pane::Devices | Pane::Comments => Some(Side::Right),
+            Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools | Pane::Selected | Pane::Devices | Pane::Comments => Some(Side::Right),
             Pane::Graph => Some(Side::Bottom),
         }
     }
@@ -116,7 +120,7 @@ impl Pane {
     fn tab_mate(self) -> Option<Pane> {
         match self {
             Pane::Labeling => Some(Pane::EditTools),
-            Pane::EditTools => Some(Pane::Labeling),
+            Pane::Markersets | Pane::EditTools => Some(Pane::Labeling),
             Pane::Selected => Some(Pane::Devices),
             Pane::Devices => Some(Pane::Selected),
             // Not in the first arrangement (v0.17.0): opened, it joins the selected marker.
@@ -1180,11 +1184,9 @@ mod tests {
         v
     }
 
-    /// Panes of the first arrangement with these views: every pane but the graph pane (the
-    /// graph floats over the 3D views) and the COMMENTS pane (v0.17.0: opened from the menu or
-    /// the status bar, so the first arrangement and `LAYOUT_VERSION` stay).
+    /// Graph floats by default. Comments and Markersets open on demand.
     fn all(views: &[u8]) -> Vec<Pane> {
-        views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Graph | Pane::Comments | Pane::Labels)).collect()
+        views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Graph | Pane::Comments | Pane::Markersets | Pane::Labels)).collect()
     }
 
     #[test]

@@ -1,4 +1,7 @@
 use crate::tak::{Take, Uid};
+#[path = "definitions.rs"]
+mod definitions;
+pub use definitions::DefinitionEdit;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -253,8 +256,9 @@ impl fmt::Display for EditError {
 }
 impl std::error::Error for EditError {}
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct State {
+    definition_prefix: Option<Arc<[u8]>>,
     revision: Revision,
     input: Option<Arc<DocumentInput>>,
     tracks: HashMap<Uid, Arc<RawTrack>>,
@@ -305,7 +309,7 @@ pub struct EditDocument {
 impl EditDocument {
     /// Does not read or copy a file. Install verified records later on a worker.
     pub fn unloaded(source_path: PathBuf) -> Self {
-        let state = Arc::new(State { revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
+        let state = Arc::new(State { definition_prefix: None, revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
         Self { id: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)), source_path, save_path: None, current: state.clone(), saved: state }
     }
     pub fn id(&self) -> DocumentId { self.id }
@@ -326,7 +330,7 @@ impl EditDocument {
         if self.revision() != expected { return Err(EditError::StaleRevision); }
         if self.current.input.is_some() { return Err(EditError::AlreadyLoaded); }
         if prepared.source_path.as_ref().is_some_and(|path| path != &self.source_path) { return Err(EditError::WrongDocument); }
-        let state = Arc::new(State { revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
+        let state = Arc::new(State { definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
         self.current = state.clone();
         self.saved = state;
         Ok(())
@@ -447,7 +451,7 @@ impl EditPatch {
         }
         if !changed { return Err(EditError::NoChange); }
         let label_tracks = index_label_tracks(&tracks);
-        let after = Arc::new(State { revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
+        let after = Arc::new(State { definition_prefix: snapshot.state.definition_prefix.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
         Ok(Self { id: snapshot.id, before: snapshot.state.clone(), after, changes: changes.into(), selection_before, selection_after, affected, result })
     }
     pub fn document_id(&self) -> DocumentId { self.id }

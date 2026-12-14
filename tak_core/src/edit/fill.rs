@@ -13,11 +13,12 @@ pub use super::pattern;
 mod document_fill;
 pub use document_fill::PreparedPattern;
 
-pub const DEFAULT_MAX_GAP_FRAMES: u32 = 75;
-const CUBIC_HARD_LIMIT: u32 = 75;
+pub const DEFAULT_MAX_GAP_FRAMES: u32 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillMethod {
+    Constant,
+    Linear,
     Cubic,
     PatternBased,
 }
@@ -234,8 +235,6 @@ impl NumericalFill {
                             Some("gap not wholly inside selection")
                         } else if size > u64::from(request.max_gap) {
                             Some("gap exceeds Max. Gap Size")
-                        } else if size > u64::from(CUBIC_HARD_LIMIT) {
-                            Some("cubic gap exceeds 75 frames")
                         } else if a == doc.first_frame || b == doc.last_frame {
                             Some("boundary gap has no two-sided anchors")
                         } else if !track.records.serialization_verified {
@@ -245,7 +244,7 @@ impl NumericalFill {
                         };
                         let pending = match rejected {
                             Some(reason) => Err(reason),
-                            None => cubic_gap(track, a, b),
+                            None => interpolate_gap(track, a, b, request.method),
                         };
                         match pending {
                             Ok(samples) => {
@@ -284,8 +283,8 @@ impl NumericalFill {
         }
         result.skipped = skipped.len();
         result.message = format!(
-            "Fill · Cubic · {} gaps · {} frames · {} skipped",
-            result.gaps, result.samples, result.skipped
+            "Fill · {:?} · {} gaps · {} frames · {} skipped",
+            request.method, result.gaps, result.samples, result.skipped
         );
         let patch = match affected {
             Some((first, last)) => {
@@ -369,10 +368,23 @@ fn cubic_point(track: &RawTrack, a: u32, b: u32, frame: u32) -> Result<[f64; 3],
         )
     }))
 }
-fn cubic_gap(track: &RawTrack, a: u32, b: u32) -> Result<Vec<RawSample>, &'static str> {
-    (a..=b)
-        .map(|f| packed(f, cubic_point(track, a, b, f)?))
-        .collect()
+fn interpolate_gap(track: &RawTrack, a: u32, b: u32, method: FillMethod) -> Result<Vec<RawSample>, &'static str> {
+    if method == FillMethod::Cubic {
+        return (a..=b).map(|f| packed(f, cubic_point(track, a, b, f)?)).collect();
+    }
+    // Boundary gaps were excluded before dispatch.
+    let anchor = |frame| point(sample_at(track, frame).ok_or("missing spline anchors")?);
+    let left = anchor(a - 1)?;
+    let right = anchor(b + 1)?;
+    (a..=b).map(|frame| {
+        let t = f64::from(frame - a + 1) / f64::from(b - a + 2);
+        let xyz = match method {
+            FillMethod::Constant => left,
+            FillMethod::Linear => std::array::from_fn(|i| left[i] + t * (right[i] - left[i])),
+            FillMethod::Cubic | FillMethod::PatternBased => unreachable!(),
+        };
+        packed(frame, xyz)
+    }).collect()
 }
 
 
@@ -485,7 +497,35 @@ mod tests {
         assert_eq!(pts(&doc.snapshot(), uid(1)), result);
     }
     #[test]
-    fn cubic_75_limit_raised_limit_selection_and_boundary_gaps() {
+    fn edit1214_probe29_constant_and_linear_samples_and_undo() {
+        for (method, expected) in [
+            (FillMethod::Constant, [[0., 2., 4.], [0., 2., 4.]]),
+            (FillMethod::Linear, [[1., 1., 4.], [2., 0., 4.]]),
+        ] {
+            let t = track(1, [0, 3], |f| [f as f32, 2. - f as f32, 4.]);
+            let mut doc = document(vec![t], 0, 3);
+            let before = doc.snapshot();
+            let out = NumericalFill.fill_detailed(&before, &request(method, vec![uid(1)], (1, 2), 2)).unwrap();
+            let patch = out.patch.unwrap();
+            doc.apply(&patch, true).unwrap();
+            let samples = pts(&doc.snapshot(), uid(1));
+            assert_eq!([samples[1].xyz(), samples[2].xyz()], expected);
+            doc.apply(&patch, false).unwrap();
+            assert_eq!(pts(&doc.snapshot(), uid(1)), pts(&before, uid(1)));
+        }
+    }
+    #[test]
+    fn edit1214_probe09_default_accepts_1000_and_skips_1001() {
+        let t = track(1, [0, 1001, 2003], |f| [f as f32, 1., 2.]);
+        let doc = document(vec![t], 0, 2003);
+        let req = request(FillMethod::Cubic, vec![uid(1)], (0, 2003), DEFAULT_MAX_GAP_FRAMES);
+        let out = NumericalFill.fill_detailed(&doc.snapshot(), &req).unwrap();
+        assert_eq!((out.result.samples, out.result.skipped), (1000, 1));
+        assert_eq!((out.skipped[0].first, out.skipped[0].last), (1002, 2002));
+    }
+
+    #[test]
+    fn edit1214_probe09_cubic_honors_raised_limit_selection_and_boundary_gaps() {
         let t = track(1, [1, 77, 154], |f| [f as f32, 0.0, 0.0]);
         let doc = document(vec![t], 0, 155);
         let snap = doc.snapshot();
@@ -497,9 +537,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             (out.result.gaps, out.result.samples, out.result.skipped),
-            (1, 75, 3)
+            (2, 151, 2)
         );
-        assert!(out.skipped.iter().any(|s| s.reason.contains("75")));
         assert_eq!(
             out.skipped
                 .iter()

@@ -3,6 +3,45 @@ mod scene_marker_menu {
     use eframe::egui::{Event, PointerButton, Pos2, Rect, Shape};
     use tak_core::edit::{EditDocument, PreparedInput, RawSample, RawTrack};
 
+    #[test]
+    fn markersets_move_menu_and_delete_each_undo_once() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let (_dir, mut app) = fixture_from(&ctx, tak_core::sample_tak::sample_tak_for_definitions());
+        app.show_pane(Pane::Markersets);
+        for _ in 0..4 { frame_with(&ctx, &mut app, vec![]); }
+        app.quiet();
+        for (item, position) in [
+            ("Move To Bottom", Some(2)), ("Move Up", Some(1)),
+            ("Move To Top", Some(0)), ("Move Down", Some(1)), ("Delete", None),
+        ] {
+            let index = |a: &TakViewerApp| a.views[0].data.as_ref().unwrap().take.label_groups[0]
+                .labels.iter().position(|r| r.0 == "Empty");
+            let before = index(&app);
+            let n = steps(&app, 0).0;
+            let at = menu_item(&frame_with(&ctx, &mut app, vec![]), "Empty").center();
+            frame_with(&ctx, &mut app, vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                frame_with(&ctx, &mut app, vec![Event::PointerButton {
+                    pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+            frame_with(&ctx, &mut app, vec![]);
+            let action = menu_item(&frame_with(&ctx, &mut app, vec![]), item).center();
+            click_at(&ctx, &mut app, action);
+            wait(&ctx, &mut app, |a| !a.marker_job_running(0) && a.views[0].edit_refresh.is_none());
+            assert_eq!(index(&app), position, "{item}: {:?}", app.takm_note);
+            assert_eq!(steps(&app, 0).0, n + 1);
+            undo_key(&ctx, &mut app);
+            wait(&ctx, &mut app, |a| a.views[0].edit_refresh.is_none());
+            assert_eq!(index(&app), before);
+            redo_key(&ctx, &mut app);
+            wait(&ctx, &mut app, |a| a.views[0].edit_refresh.is_none());
+            assert_eq!(index(&app), position);
+        }
+    }
+
+
     fn menu_item(output: &egui::FullOutput, name: &str) -> Rect {
         fn find(shape: &Shape, name: &str) -> Option<Rect> {
             match shape {
@@ -110,6 +149,65 @@ mod scene_marker_menu {
     }
 
     // Motive live2 §5, shots 35, 37 and 39. Test actual nested menus.
+
+    // Live2 §6 shots 107–117. Both toolbar buttons act on the same split.
+    fn check_merge(ctx: &egui::Context, app: &mut TakViewerApp, named: Uid) {
+        let settled = |app: &TakViewerApp| !app.marker_job_running(0) && app.views[0].edit_refresh.is_none();
+        let split = snapshot(app);
+        let free = *split.track_order().last().unwrap();
+        let mut expected = split.track(&named).unwrap().samples.to_vec();
+        expected.extend_from_slice(&split.track(&free).unwrap().samples);
+        expected.sort_by_key(|s| s.frame());
+        app.set_graph_float(false);
+        app.settings.graph_layout = graph::tracks::Layout::Tracks;
+        app.views[0].range = None;
+        for (button, dest, source) in [("Merge Up", named, free), ("Merge Down", free, named)] {
+            for (uid, additive) in [(free, false), (named, true)] {
+                let idx = app.views[0].data.as_ref().unwrap().markers.iter().position(|m| m.uid == uid).unwrap();
+                app.views[0].select(idx, additive);
+            }
+            app.quiet();
+            frame_with(ctx, app, vec![]);
+            let out = frame_with(ctx, app, vec![]);
+            let before = steps(app, 0).0;
+            click_at(ctx, app, menu_item(&out, button).center());
+            wait(ctx, app, settled);
+            assert_eq!(steps(app, 0), (before + 1, 0), "{button} {:?}", app.takm_note);
+            let merged = snapshot(app);
+            assert_eq!(merged.track(&dest).unwrap().samples.as_ref(), expected);
+            assert!(merged.track(&source).is_none_or(|t| t.samples.is_empty()));
+            assert_eq!(app.views[0].edit_selection_state().order, [dest]);
+            undo_key(ctx, app);
+            wait(ctx, app, settled);
+            assert_same_tracks(&snapshot(app), &split);
+            assert_eq!(app.views[0].edit_selection_state().order, [free, named]);
+        }
+    }
+
+    #[test]
+    fn edit1214_live2_section6_merge_and_undo() {
+        let ctx = egui::Context::default();
+        let (_dir, mut app) = fixture(&ctx);
+        app.unlabel_selected(&ctx, 0);
+        wait(&ctx, &mut app, |app| !app.marker_job_running(0));
+        check_merge(&ctx, &mut app, A);
+        // Live2 §6 did not test bounds or collisions. Preserve both records on overlap.
+        let split = snapshot(&app);
+        let free = *split.track_order().last().unwrap();
+        let frame = split.track(&free).unwrap().samples[0].frame();
+        app.views[0].set_range(frame.into(), frame.into());
+        app.merge_selected_tracks(&ctx, 0, true);
+        wait(&ctx, &mut app, |app| !app.marker_job_running(0));
+        let partial = snapshot(&app);
+        assert_eq!(sample(partial.track(&A).unwrap(), frame), sample(split.track(&free).unwrap(), frame));
+        assert_eq!(partial.track(&free).unwrap().samples.len() + 1, split.track(&free).unwrap().samples.len());
+        let mut selection = app.views[0].edit_selection_state();
+        selection.order = vec![B, free];
+        selection.selected = [B, free].into();
+        selection.primary = Some(free);
+        assert!(matches!(tak_core::edit::label::merge_tracks(&split, selection, None, true),
+            Err(tak_core::edit::EditError::Other(msg)) if msg.contains("겹쳐")));
+    }
 
     // Motive live2 §2, shots 45–53 and 63. Only edit a temporary TAKM.
 

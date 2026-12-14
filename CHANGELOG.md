@@ -1,5 +1,15 @@
 # 변경 사항
 
+## v0.89.0 — 2026-12-14
+
+- View → Markersets (live2 §1, §8). Right-click or use the row ellipsis to move, rename or delete a definition. Enter accepts the new name. Undo or redo each change in one step. Save names and order to TAKM, including rows without samples. Keep colors and linked tracks together. Delete releases linked samples. Skeleton definitions stay read-only.
+- Labeling (Motive probes 07, 33, 36 and live2 §9). Restore direction arrows, Increment and Link to 3D Selection. Both arrows start on. Turning off the last enables the other. No arrow shortcuts. A/S step labels. Default to next label.
+- Range (probe 01). Selected/All uses the yellow range or entire take. Fragment/Spike follows enabled directions from the current sample. Initial limits 10 missing frames and 70 display mm/frame. Boundaries inferred.
+- Fill Gaps (probe 29, live2 §9). Offer Constant, Linear, Cubic (default), Pattern Based and disabled Model Based. Ctrl+Shift+C explains the missing model solver.
+- Redo (probe 22, live2 §9). Ctrl+Shift+Z and Ctrl+Y.
+- Max. Gap Size (probe 09) defaults to 1000 per view. No stored value to migrate.
+- Tracks (live2 §6, §9). Merge Up keeps the named track. Merge Down keeps the released track. Use toolbar buttons. One undo per merge. No shortcuts.
+
 ## v0.88.0 — 2026-12-14
 
 - Motive live2 §1, §6. Show every name in file order. Click a name under All to focus its asset. Sort each column by % and reset with Label. Tracks keeps free rows in recorded order.

@@ -146,6 +146,8 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Shift+D", "Remove labels from the markers you picked."),
         ("Delete", "For markers, confirm the yellow range or the whole take. Other panels can delete Comments or close files."),
         ("C / Shift+C", "Fill gaps using Cubic / Pattern Based."),
+        ("Ctrl+Shift+C", "Model Based is unavailable."),
+        ("Merge Up / Merge Down in Tracks", "Keep the named / free track."),
         ("X / Shift+X / Ctrl+Alt+X", "Smooth your picks in the range / all markers in the range / all markers in the file."),
         ("Ctrl+S", "Save your edits."),
     ]),
@@ -160,7 +162,7 @@ const SECTIONS: &[(&str, Rows)] = &[
     ]),
     ("Other Controls", &[
         ("Esc", "Cancel what you are doing first. Then clear your picks or edit range."),
-        ("Ctrl+Z or Ctrl+Alt+Z / Ctrl+Y", "Undo / redo."),
+        ("Ctrl+Z or Ctrl+Alt+Z / Ctrl+Y or Ctrl+Shift+Z", "Undo / redo."),
         ("Ctrl+B / Ctrl+J / Ctrl+Alt+B", "Show or hide the left / bottom / right panels."),
         ("Drag a panel title", "Move a panel, group it with tabs, or pull it into its own window."),
         ("Ctrl+Shift+S", "Save pictures from this angle and from the top, side, and front."),

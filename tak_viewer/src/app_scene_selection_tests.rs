@@ -67,6 +67,7 @@ fn scene_ctrl_a_follows_last_click_and_text_input_keeps_ctrl_a() {
     events.push(ctrl_a());
     frame_with(&ctx, &mut app, events);
     assert_eq!(app.views[0].selection(), before);
+    app.labeling_reorder = true;
     let out = frame_with(&ctx, &mut app, vec![]);
     let search = text_rects(&out, "Search")[0].center();
     click_at(&ctx, &mut app, search);

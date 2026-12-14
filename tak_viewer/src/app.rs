@@ -2997,9 +2997,9 @@ impl TakViewerApp {
         }
     }
 
+    /// Exact modifiers separate global history shortcuts from gap jumps.
     fn undo_keys(&mut self, ctx: &egui::Context) {
-        exact_key(ctx, Key::Z, true, true, false);
-        let redo = ctrl_key(ctx, Key::Y);
+        let redo = exact_key(ctx, Key::Z, true, true, false) | ctrl_key(ctx, Key::Y);
         let undo = ctrl_key(ctx, Key::Z) || exact_key(ctx, Key::Z, true, false, true);
         // Not while a cell of the COMMENTS pane is edited (Enter / Esc first; its line at the
         // top says so).
@@ -3159,6 +3159,7 @@ impl TakViewerApp {
                     for (pane, label) in [
                         (Pane::Explorer, "Explorer"),
                         (Pane::Labeling, "Labeling"),
+                        (Pane::Markersets, "Markersets"),
                         (Pane::EditTools, "Edit Tools"),
                         (Pane::Selected, "Marker Info"),
                         (Pane::Devices, "Devices"),
@@ -3939,6 +3940,10 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 app.comments_tab(ui);
                 return;
             }
+            Pane::Markersets => {
+                app.markersets_tab(ui);
+                return;
+            }
             Pane::Labels | Pane::Labeling => {
                 app.labeling_tab(ui);
                 return;
@@ -3982,7 +3987,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
                     panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names,recording)
                 }
             }
-            Pane::Empty | Pane::LayoutTabs | Pane::View(_) | Pane::Explorer | Pane::Comments | Pane::Labels | Pane::Labeling | Pane::EditTools => None,
+            Pane::Empty | Pane::LayoutTabs | Pane::View(_) | Pane::Explorer | Pane::Comments | Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools => None,
         };
         if let Some(note) = v.devices.note.take() {
             app.history.note = Some((format!("{note} · Ctrl+Z to undo"), ui.input(|i| i.time)));
@@ -8187,10 +8192,9 @@ mod tests {
         assert_eq!(app.views[0].comments.list.list(), &[first.clone()]);
         assert_eq!(note(&app), "Redo · Comment 1 added");
         file_matches_memory(&ctx, &mut app, &dir);
+        // Probe 22. The alternate redo must restore the identical comment.
         undo(&mut app);
         ctrl_shift_z(&mut app);
-        assert!(app.views[0].comments.list.is_empty(), "Ctrl+Shift+Z does not redo");
-        redo(&mut app);
         assert_eq!(app.views[0].comments.list.list(), &[first.clone()]);
         // Delete → Ctrl+Z restores it.
         app.delete_comment(&ctx, 0, 1);
@@ -8636,7 +8640,7 @@ mod tests {
     }
 
     #[test]
-    fn no_undo_while_m_is_held_or_a_text_field_has_the_keys_and_ctrl_shift_z_does_nothing() {
+    fn edit1214_probe22_redo_without_gap_jump_and_block_while_m_or_text() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("undo_off");
         let dir = _dir_guard.to_path_buf();
@@ -8669,12 +8673,13 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
         undo_key(&ctx, &mut app);
         assert_eq!((app.views[0].range, steps(&app, 0)), (Some((8, 8)), (3, 1)));
-        // Ctrl+Shift+Z: no redo, no undo, no gap jump, no note.
+        // Probe 22 and live2 §9. Ctrl+Shift+Z redoes B without a gap jump.
         app.views[0].pb.set_frame(8, 0.0);
         app.quiet();
         app.history.note = None;
         run_frame(&ctx, &mut app, &[(Modifiers { shift: true, ..ctrl() }, Key::Z)]);
-        assert_eq!((app.views[0].range, steps(&app, 0), app.views[0].pb.frame, note(&app)), (Some((8, 8)), (3, 1), 8, String::new()));
+        assert_eq!((steps(&app, 0), app.views[0].pb.frame), ((4, 0), 8));
+        undo_key(&ctx, &mut app);
         // While M is held: Ctrl+Z / Ctrl+Y do nothing.
         key_down(&ctx, &mut app, Key::M);
         assert!(app.hold.is_some());

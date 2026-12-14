@@ -949,6 +949,10 @@ impl ViewData {
         previous: Option<&Self>, before: Option<&DocumentSnapshot>, verified_hides: Option<&[(Uid, u32, u32)]>,
     ) -> Result<ViewData, EditError> {
         let input = snapshot.input().ok_or(EditError::NotLoaded)?;
+        // Empty declarations have no TrackChange. Undo may return to the original prefix.
+        if !take.label_groups.is_empty() || snapshot.definition_prefix().is_some() {
+            take.label_groups = snapshot.definition_groups()?;
+        }
         let mut existing = HashMap::new();
         for track in std::mem::take(&mut take.trajectories) {
             if existing.insert(track.uid, track).is_some() { return Err(EditError::DuplicateUid); }
@@ -973,6 +977,17 @@ impl ViewData {
                     Trajectory { uid, name: raw.name.clone(), parent_uid, slot_raw: slot.map(|s| s as u32), slot, kind, asset_uid, frames: Vec::new().into(), xyz: Vec::new().into(), raw16_sha256: String::new(), lenient_membership: false }
                 }
             };
+            // A definition edit can leave all samples identical, including on undo.
+            let in_group = |parent| take.label_groups.iter().any(|g| g.uid == parent);
+            if trajectory.parent_uid.is_some_and(in_group) || raw.label.is_some_and(|k| in_group(k.parent)) {
+                let (parent, slot, kind) = raw.label.map_or(([0; 16], 0, MarkerKind::Unlabeled),
+                    |key| (key.parent, key.slot, MarkerKind::OtherParent));
+                trajectory.name.clone_from(&raw.name);
+                trajectory.parent_uid = Some(parent);
+                trajectory.slot_raw = Some(slot as u32);
+                trajectory.slot = Some(slot);
+                trajectory.kind = kind;
+            }
             let known_unchanged = before.is_some_and(|before| {
                 let verified_read = verified_hides.is_some_and(|hides| !hides.iter().any(|hide| hide.0 == uid));
                 (verified_read || previous.is_some_and(|view| view.edit_revision == Some(before.revision())))

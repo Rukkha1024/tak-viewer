@@ -77,6 +77,9 @@ pub struct LabelingState {
     pub linked_pick: LinkedLabelPick,
     pub backward: bool,
     pub forward: bool,
+    pub fragment: bool,
+    pub spike_limit: u32,
+    pub gap_limit: u32,
     pub asset_filter: Option<Uid>,
     pub assets: Vec<AssetChoice>,
     pub groups: Vec<LabelGroup>,
@@ -105,6 +108,9 @@ impl Default for LabelingState {
             linked_pick: LinkedLabelPick::default(),
             backward: true,
             forward: true,
+            fragment: false,
+            spike_limit: 70,
+            gap_limit: 10,
             asset_filter: None,
             assets: Vec::new(),
             groups: Vec::new(),
@@ -147,14 +153,13 @@ pub enum LabelingAction {
     AddOpenNames,
     SetFilter(String),
     SetMode(LabelingMode),
-    #[allow(dead_code, reason = "Keep the existing setting action when its control is hidden")]
     SetIncrement(IncrementMode),
-    #[allow(dead_code, reason = "Keep the existing setting action when its control is hidden")]
     SetLinkTo3d(bool),
-    #[allow(dead_code, reason = "Keep the existing setting action when its control is hidden")]
     SetBackward(bool),
-    #[allow(dead_code, reason = "Keep the existing setting action when its control is hidden")]
     SetForward(bool),
+    SetFragment(bool),
+    SetSpikeLimit(u32),
+    SetGapLimit(u32),
     SetAssetFilter(Option<Uid>),
     ToggleGroup(u64),
     StepLabel {
@@ -622,6 +627,55 @@ fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<La
     }
 }
 
+fn labeling_options(ui: &mut Ui, state: &LabelingState, action: &mut Option<LabelingAction>) {
+    ui.horizontal_wrapped(|ui| {
+        for (arrow, on, tip, change) in [
+            ("←", state.backward, "Apply label backwards", LabelingAction::SetBackward(!state.backward)),
+            ("→", state.forward, "Apply label forwards", LabelingAction::SetForward(!state.forward)),
+        ] {
+            if ui.add(egui::Button::new(arrow).selected(on).min_size(vec2(30., 22.))).on_hover_text(tip).clicked() {
+                *action = Some(change);
+            }
+        }
+        ui.menu_button("Increment", |ui| {
+            for (mode, title) in [
+                (IncrementMode::Stay, "Do not increment after labeling"),
+                (IncrementMode::Next, "Go to next label"),
+                (IncrementMode::NextMissing, "Go to next unlabeled marker"),
+            ] {
+                if ui.radio(state.increment == mode, title).clicked() {
+                    *action = Some(LabelingAction::SetIncrement(mode));
+                    ui.close_menu();
+                }
+            }
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Labeling Range").color(theme::TEXT_DIM));
+        if ui.radio(!state.fragment, "Selected/All").clicked() {
+            *action = Some(LabelingAction::SetFragment(false));
+        }
+        if ui.radio(state.fragment, "Fragment/Spike").clicked() {
+            *action = Some(LabelingAction::SetFragment(true));
+        }
+    });
+    ui.add_enabled_ui(state.fragment, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut spike = state.spike_limit;
+            let mut gap = state.gap_limit;
+            ui.label("Max Spike");
+            if ui.add(egui::DragValue::new(&mut spike).suffix(" mm/frame"))
+                .on_hover_text("화면에 표시하는 거리 기준이에요. 파일의 단위는 확인되지 않았어요.").changed() {
+                *action = Some(LabelingAction::SetSpikeLimit(spike));
+            }
+            ui.label("Max Gap");
+            if ui.add(egui::DragValue::new(&mut gap).suffix(" frames")).changed() {
+                *action = Some(LabelingAction::SetGapLimit(gap));
+            }
+        });
+    });
+}
+
 fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut Option<LabelingAction>) {
     let narrow = ui.available_width() < 400.0;
     let mode_size = if narrow { 10.0 } else { 11.0 };
@@ -667,6 +721,9 @@ fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action:
             *action = Some(LabelingAction::SetReorder(!reorder.enabled));
         }
     });
+    if !reorder.enabled {
+        labeling_options(ui, state, action);
+    }
     ui.horizontal(|ui| {
         let total: usize = state.groups.iter().map(|group| group.labels.len()).sum();
         let present = state.groups.iter().flat_map(|group| &group.labels)
@@ -675,24 +732,34 @@ fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action:
         let coverage = format!("{present} / {total} at frame {}", reorder.frame);
         ui.label(RichText::new(coverage).color(theme::TEXT_DIM).size(11.0));
     });
-    ui.horizontal(|ui| {
-        ui.spacing_mut().interact_size.y = 24.0;
+    let row_height = ui.spacing().interact_size.y;
+    ui.spacing_mut().interact_size.y = 24.0;
+    ui.horizontal_wrapped(|ui| {
         let width = ui.available_width();
         let gap = (width * (17.0 / 479.0)).clamp(8.0, 17.0);
         let search_width = (width * (182.0 / 479.0)).clamp(60.0, 182.0);
         ui.label(RichText::new("Selected").size(12.0).color(theme::TEXT_DIM));
         let left = ui.available_width() - search_width - 24.0 - gap - 8.0;
         asset_picker(ui, state, left.clamp(28.0, 96.0), action);
+        if !reorder.enabled {
+            let mut link = state.link_to_3d;
+            if ui.checkbox(&mut link, "Link to 3D Selection").changed() {
+                *action = Some(LabelingAction::SetLinkTo3d(link));
+            }
+            return;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let (slot, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            if reorder.enabled {
-                order_menu(ui, slot, reorder, action);
-            }
+            order_menu(ui, slot, reorder, action);
             ui.add_space(gap);
             search(ui, state, search_width.min(ui.available_width()), action);
         });
     });
+    ui.spacing_mut().interact_size.y = row_height;
+    if !reorder.enabled && !state.filter.is_empty() {
+        search(ui, state, ui.available_width(), action);
+    }
 }
 
 fn group_title<'a>(state: &LabelingState, group: &'a LabelGroup) -> &'a str {
@@ -740,7 +807,7 @@ fn group_header(ui: &Ui, rect: Rect, title: &str, total: usize, collapsed: bool)
 /// Draw the pane and return at most one user action. The caller applies selection and edits.
 pub(crate) fn show(ui: &mut Ui, state: &LabelingState, reorder: Reorder) -> Option<LabelingAction> {
     let pane_width = ui.available_width();
-    // Use the same inset in both modes so the Search field keeps its position.
+    // Use the same inset in both modes.
     let inset = ((pane_width - LABELS_TWO_COL_MIN) * 0.5).clamp(0.0, 16.0);
     egui::Frame::none().inner_margin(egui::Margin::symmetric(inset, 16.0))
         .show(ui, |ui| show_content(ui, state, reorder, pane_width)).inner
@@ -1355,7 +1422,16 @@ mod tests {
     fn search_field_accepts_typing_and_keeps_text_field_undo() {
         let ctx = egui::Context::default();
         let mut st = state(5);
-        assert_eq!(click(&ctx, &st, "Search", Modifiers::NONE, PointerButton::Primary), None);
+        let draw = |ctx: &egui::Context, st: &LabelingState, width, events| {
+            draw_with_reorder(ctx, st, width, events, Reorder { enabled: true, ..Default::default() })
+        };
+        let out = draw(&ctx, &st, 440.0, vec![]).0;
+        let pos = texts(&out).into_iter().find(|t| t.text == "Search").unwrap().rect.center();
+        for pressed in [true, false] {
+            draw(&ctx, &st, 440.0, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            }]);
+        }
         assert!(ctx.wants_keyboard_input());
         assert_eq!(draw(&ctx, &st, 440.0, vec![Event::Text("L00".into())]).1,
             Some(LabelingAction::SetFilter("L00".into())));
@@ -1685,6 +1761,34 @@ mod tests {
     }
 
     #[test]
+    fn pane1214_controls_probe07_and_live2_section9() {
+        let ctx = egui::Context::default();
+        let st = state(5);
+        let press = |name| click(&ctx, &st, name, Modifiers::NONE, PointerButton::Primary);
+        assert_eq!(press("←"), Some(LabelingAction::SetBackward(false)));
+        assert_eq!(press("→"), Some(LabelingAction::SetForward(false)));
+        assert_eq!(press("Link to 3D Selection"), Some(LabelingAction::SetLinkTo3d(true)));
+        assert_eq!(st.increment, IncrementMode::Next);
+        press("Increment");
+        let menu = texts(&draw(&ctx, &st, 440.0, vec![]).0);
+        for name in ["Do not increment after labeling", "Go to next label", "Go to next unlabeled marker"] {
+            assert!(menu.iter().any(|t| t.text == name), "{name}");
+        }
+        assert_eq!(press("Go to next unlabeled marker"), Some(LabelingAction::SetIncrement(IncrementMode::NextMissing)));
+    }
+
+    #[test]
+    fn pane1214_range_probe01() {
+        let ctx = egui::Context::default();
+        let st = state(5);
+        let pane = texts(&draw(&ctx, &st, 440.0, vec![]).0);
+        for name in ["Selected/All", "Fragment/Spike", "Max Spike", "Max Gap"] {
+            assert!(pane.iter().any(|t| t.text == name), "{name}");
+        }
+        assert!(click(&ctx, &st, "Fragment/Spike", Modifiers::NONE, PointerButton::Primary).is_some());
+    }
+
+    #[test]
     fn headless_snapshot_uses_the_existing_cpu_painter() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
@@ -1694,7 +1798,7 @@ mod tests {
             "QuickLabel Mode  D",
             "Select Mode  Q",
             "Unlabel  Shift+D",
-            "Search",
+            "Link to 3D Selection",
             "Unlabeled Markers",
         ] {
             assert!(
@@ -1719,11 +1823,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {text}")).rect;
             let mode = if enabled { "Reorder: On" } else { "Reorder: Off" };
             assert!((at("QuickLabel Mode  D").center().y - at(mode).center().y).abs() < 1.0);
-            assert!((at("Selected").center().y - at("Search").center().y).abs() < 2.0);
-            assert!(at("Search").left() > at("All").right() + 20.0);
-            assert!(at("Search").top() > at("4 / 5 at frame 0").bottom());
+            let control = if enabled { "Search" } else { "Link to 3D Selection" };
+            assert!((at("Selected").center().y - at(control).center().y).abs() < 2.0,
+                "{control} {:?} vs {:?}", at(control), at("Selected"));
+            assert!(at(control).left() > at("All").right());
+            assert!(at(control).top() > at("4 / 5 at frame 0").bottom());
+            assert_eq!(painted.iter().any(|item| item.text == "Search"), enabled);
             assert!(at(mode).right() <= 376.0);
-            for hidden in ["A Prev", "S Next", "Increment", "Back", "Fwd", "Link to 3D Selection",
+            for hidden in ["A Prev", "S Next", "Back", "Fwd",
                 "Pattern target", "selected (", "Undo", "Redo"] {
                 assert!(!painted.iter().any(|item| item.text.contains(hidden)), "unexpected {hidden}");
             }
@@ -1731,11 +1838,10 @@ mod tests {
             let grip_dots = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c)
                 if c.radius == 0.85 && c.center.y >= at("L00").top() - 4.0)).count();
             assert_eq!(grip_dots, if enabled { 30 } else { 0 });
-            (at("Search"), at("L00").left())
+            at("L00").left()
         };
-        let (off_search, off_name) = geometry(false);
-        let (on_search, on_name) = geometry(true);
-        assert_eq!(off_search, on_search);
+        let off_name = geometry(false);
+        let on_name = geometry(true);
         assert!((on_name - off_name - 16.0).abs() < 1.0);
     }
 

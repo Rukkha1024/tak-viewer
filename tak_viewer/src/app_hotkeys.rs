@@ -254,6 +254,7 @@ const CORE: &[(&str, Key, u8, &str)] = &[
     ("Undo", Key::Z, COMMAND, "Viewer"),
     ("Undo", Key::Z, COMMAND | ALT, "Viewer"),
     ("Redo", Key::Y, COMMAND, "Viewer"),
+    ("Redo", Key::Z, COMMAND | SHIFT, "Viewer"),
     ("New Tab", Key::T, COMMAND, "Tabs"),
     ("Reopen Closed", Key::T, COMMAND | SHIFT, "Tabs"),
     ("Close View", Key::W, CTRL, "Tabs"),
@@ -292,6 +293,7 @@ const CORE: &[(&str, Key, u8, &str)] = &[
     ("Unlabel", Key::D, SHIFT, "Markers"),
     ("Fill Gap", Key::C, 0, "Markers"),
     ("Fill Gap with Pattern", Key::C, SHIFT, "Markers"),
+    ("Model Based (unavailable)", Key::C, COMMAND | SHIFT, "Markers"),
     ("Smooth Selected Markers", Key::X, 0, "Markers"),
     ("Smooth All in Range", Key::X, SHIFT, "Markers"),
     ("Smooth Full Take", Key::X, COMMAND | ALT, "Markers"),
@@ -355,7 +357,6 @@ fn conflict<'a>(
     match (stroke.key, stroke.mods) {
         // The held-key check reserves M regardless of modifiers.
         (Key::M, _) => return Some(Conflict::Viewer("Add Comment (Hold or Tap)")),
-        (Key::Z, mods) if mods == (COMMAND | SHIFT) => return Some(Conflict::Viewer("Undo")),
         _ => {}
     }
     // The window backend transforms these presses into clipboard events before egui sees them.
@@ -1350,6 +1351,8 @@ mod tests {
             (Key::B, SHIFT, "Clear Edit Range"), (Key::V, SHIFT, "Select Full Edit Range"),
             (Key::Z, COMMAND, "Undo"), (Key::Z, COMMAND | ALT, "Undo"),
             (Key::Y, COMMAND, "Redo"), (Key::L, 0, "Show Marker Names"),
+            (Key::Z, COMMAND | SHIFT, "Redo"),
+            (Key::C, COMMAND | SHIFT, "Model Based (unavailable)"),
             (Key::G, 0, "Follow Selected"), (Key::F, 0, "Fit Selection or Range"),
             (Key::F, SHIFT, "Fit All"), (Key::Q, 0, "Select Tool"),
             (Key::Z, 0, "Next Gap"), (Key::Z, SHIFT, "Previous Gap"),

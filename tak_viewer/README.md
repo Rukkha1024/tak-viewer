@@ -71,6 +71,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Unlabel / Shift+D | Release points as FKA tracks in pick order. Keep the old row, target and mode. 3D counts only points present at this frame |
 | Delete | Confirm removal of selected samples in the inclusive edit range or entire take. Focused lists may own Delete |
 | C / Shift+C | Cubic / Pattern Based fill |
+| Ctrl+Shift+C | Model Based unavailable. Requires an asset solver |
 | X / Shift+X / Ctrl+Alt+X | Smooth selected-range / all-markers-range / all-markers-full-take |
 | Z / Shift+Z | Select the whole next or previous gap. Stop at the earlier middle frame. |
 | V / B | Set yellow edit range start / end at this frame |
@@ -88,7 +89,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | PageDown / PageUp | Next / previous file from the same folder |
 | Ctrl+Shift+S | Save screen captures |
 | Ctrl+S | Save active edit document |
-| Ctrl+Z or Ctrl+Alt+Z / Ctrl+Y | Undo / redo; Ctrl+Shift+Z disabled |
+| Ctrl+Z or Ctrl+Alt+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo |
 | List Ctrl+click / Shift+click / Ctrl+A | Toggle / range / all; last-clicked list focus |
 | WORKSPACE Enter / Ctrl+Enter / F2 / Delete | Open / open beside / rename TAKM / move TAKM to trash |
 | WORKSPACE Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut TAKM / paste with the app file clipboard |
@@ -102,7 +103,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | GRAPH red gap bar drag | Seek |
 | Tracks row click / Ctrl+click / Shift+click / Ctrl+Shift+click | Select / toggle / select through anchor / add anchor range. Keeps edit range |
 | Tracks row left-drag >4 pt horizontally | Pick edit range. Start right of names. Keeps selected rows and frame |
-| Tracks (historical) | `Merge Keys Up` / `Merge Keys Down` moved the lower row into upper / upper into lower. Two rows, edit range or whole take. No shortcut. [Added](../CHANGELOG.md#L240), [removed](../CHANGELOG.md#L164) |
+| Tracks → Merge Up / Merge Down | Ctrl-click one named and one free row. Keep named / free track. Yellow range or whole take. No shortcut |
 | Tracks frame strip click/drag | Seek |
 | Lower band drag / blank click | Pick / clear range |
 | Green handles / `Working Range` `Start` and `End` numbers | Set playback bounds; Enter/blur commits valid frame, Esc cancels |
@@ -116,7 +117,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 
 Follow and projection per view. Right drag leaves orthographic mode. `View` trail switch draws up to eight selected markers. 3D behavior.
 
-Select one or more tracks for Pattern Based. Fill Target lists the selected tracks. Drag a frame range and use Fill Selected or Shift+C. Fill All uses the full take for the selected tracks. Max. Gap Size limits the full gap length in frames and defaults to 75. Longer gaps count among the remaining gaps. Edit rules · Undo table
+Fill Gaps offers Constant, Linear, Cubic (default) and Pattern Based. Select one or more tracks for Pattern Based. Fill Target lists the selected tracks. Drag a frame range and use Fill Selected or Shift+C. Fill All uses the full take for the selected tracks. Max. Gap Size limits the full gap length in frames and defaults to 1000. Longer gaps count among the remaining gaps. Edit rules · Undo table
 
 Labeling honors saved 3D-selection link and increment settings. A/S steps through visible labels. Right-click a free 3D point → `Label Marker` to choose a name. Right-click a named row to unlabel it. `%` shows the take share with a point.
 

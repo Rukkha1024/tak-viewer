@@ -18,6 +18,44 @@ mod label_assignment {
 
     include!("app_scene_marker_menu_tests.rs");
 
+    #[test]
+    fn markersets_old_layout_and_new_tab_read_back() {
+        assert_eq!(ron::from_str::<Pane>("Labeling").unwrap(), Pane::Labeling);
+        assert_eq!(ron::from_str::<Pane>("Markersets").unwrap(), Pane::Markersets);
+    }
+
+    #[test]
+    fn markersets_actions_refresh_and_undo_once() {
+        use tak_core::edit::DefinitionEdit::*;
+        let ctx = egui::Context::default();
+        let (_dir, mut app) = fixture_from(&ctx, tak_core::sample_tak::sample_tak_for_definitions());
+        let names = |app: &mut TakViewerApp| {
+            app.refresh_marker_ui(0);
+            app.marker_ui[0].labeling.groups.iter().flat_map(|g| &g.labels)
+                .map(|r| r.name.clone()).collect::<Vec<_>>()
+        };
+        for (slot, action, expected) in [
+            (0, Rename("New".into()), vec!["New","A","B"]),
+            (1, Rename("Left".into()), vec!["New","Left","B"]),
+            (1, MoveTo(0), vec!["Left","New","B"]),
+            (0, MoveTo(2), vec!["New","B","Left"]),
+            (2, Delete, vec!["New","B"]),
+        ] {
+            let prev = names(&mut app);
+            let n = steps(&app,0).0;
+            app.change_definition(&ctx,0,key(slot),action);
+            wait(&ctx,&mut app,|a| !a.marker_job_running(0) && a.views[0].edit_refresh.is_none());
+            assert_eq!(names(&mut app),expected);
+            assert_eq!(steps(&app,0).0,n+1);
+            undo_key(&ctx,&mut app);
+            wait(&ctx,&mut app,|a| a.views[0].edit_refresh.is_none());
+            assert_eq!(names(&mut app),prev);
+            redo_key(&ctx,&mut app);
+            wait(&ctx,&mut app,|a| a.views[0].edit_refresh.is_none());
+            assert_eq!(names(&mut app),expected);
+        }
+    }
+
     fn fixture(ctx: &egui::Context) -> (TempDir, TakViewerApp) {
         fixture_from(ctx, tak_core::sample_tak::sample_tak_for_label_assignments())
     }
@@ -102,6 +140,35 @@ mod label_assignment {
         assert_eq!(app.views[0].edit_selection_state(), after);
         assert_eq!(snapshot(&app).track(&uid), edited.track(&uid));
         assert_eq!(steps(&app, 0), (undo_count + 1, 0));
+    }
+
+    #[test]
+    fn pane1214_probe01_fragment_overrides_yellow_for_label_and_unlabel() {
+        for release in [false, true] {
+            let ctx = egui::Context::default();
+            let (_dir, mut app) = fixture(&ctx);
+            let state = &mut app.marker_ui[0].labeling;
+            assert_eq!((state.fragment, state.spike_limit, state.gap_limit), (false, 70, 10));
+            state.fragment = true;
+            state.gap_limit = 0;
+            let before = steps(&app, 0).0;
+            if release {
+                app.unlabel_selected(&ctx, 0);
+            } else {
+                let b = marker_on_screen(&app, 1);
+                click_at(&ctx, &mut app, b);
+            }
+            wait(&ctx, &mut app, |app| !app.marker_job_running(0));
+            assert_eq!(steps(&app, 0).0, before + 1, "{:?}", app.takm_note);
+            // A lacks frame 6, B lacks frame 4. Anchor 5, yellow 3..7.
+            let source = if release { A } else { B };
+            let edited = snapshot(&app);
+            let kept: Vec<_> = edited.track(&source).unwrap().samples.iter().map(|s| s.frame()).collect();
+            assert_eq!(kept, if release { (7..=12).collect::<Vec<_>>() } else { (0..4).collect() });
+            undo_key(&ctx, &mut app);
+            wait(&ctx, &mut app, |app| app.views[0].edit_refresh.is_none());
+            assert_eq!(snapshot(&app).track(&source).unwrap().samples.len(), 12);
+        }
     }
 
     #[test]

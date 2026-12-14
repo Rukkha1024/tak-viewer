@@ -14,7 +14,7 @@ pub mod save;
 pub mod smooth;
 
 pub use document::{
-    AffectedFrames, DeclaredLabel, DocumentId, DocumentInput, DocumentSnapshot, EditDocument,
+    AffectedFrames, DeclaredLabel, DefinitionEdit, DocumentId, DocumentInput, DocumentSnapshot, EditDocument,
     EditError, EditPatch, EditResult, EditSelection, LabelKey, PreparedInput, RawSample, RawTrack, RecordBytes,
     Revision, StreamRef, TrackChange,
 };

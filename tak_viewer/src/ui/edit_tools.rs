@@ -156,11 +156,12 @@ struct ToolButton<'a> {
 
 fn fill_buttons(state: &EditToolsState) -> [ToolButton<'_>; 3] {
     let key = match state.interpolation {
-        FillMethod::Cubic => "C",
-        FillMethod::PatternBased => "Shift+C",
+        FillMethod::Cubic => Some("C"),
+        FillMethod::PatternBased => Some("Shift+C"),
+        FillMethod::Constant | FillMethod::Linear => None,
     };
     [
-        ("Fill Selected", Some(key), FillScope::SelectedRange),
+        ("Fill Selected", key, FillScope::SelectedRange),
         ("Fill All", None, FillScope::SelectedTracksAllFrames),
         ("Fill Everything", None, FillScope::Everything),
     ].map(|(name, shortcut, scope)| ToolButton {
@@ -217,9 +218,13 @@ fn tool_row(ui: &mut Ui, buttons: [ToolButton<'_>; 3], action: &mut Option<EditT
     }
 }
 
+pub(crate) const MODEL_UNAVAILABLE: &str = "Model Based · 마커 모델로 위치를 계산하는 기능이 없어요.";
+
 fn interpolation_picker(ui: &mut Ui, state: &EditToolsState, width: f32, action: &mut Option<EditToolsAction>) {
     egui::ComboBox::from_id_salt("fill_interpolation")
         .selected_text(match state.interpolation {
+            FillMethod::Constant => "Constant",
+            FillMethod::Linear => "Linear",
             FillMethod::Cubic => "Cubic",
             FillMethod::PatternBased => "Pattern Based",
         })
@@ -227,6 +232,8 @@ fn interpolation_picker(ui: &mut Ui, state: &EditToolsState, width: f32, action:
         .truncate()
         .show_ui(ui, |ui| {
             for (method, name) in [
+                (FillMethod::Constant, "Constant"),
+                (FillMethod::Linear, "Linear"),
                 (FillMethod::Cubic, "Cubic"),
                 (FillMethod::PatternBased, "Pattern Based"),
             ] {
@@ -234,6 +241,8 @@ fn interpolation_picker(ui: &mut Ui, state: &EditToolsState, width: f32, action:
                     *action = Some(EditToolsAction::SetInterpolation(method));
                 }
             }
+            ui.add_enabled(false, egui::SelectableLabel::new(false, "Model Based"))
+                .on_disabled_hover_text(format!("Ctrl+Shift+C · {MODEL_UNAVAILABLE}"));
         });
 }
 
@@ -516,9 +525,24 @@ mod tests {
     }
 
     #[test]
-    fn defaults_and_literal_cutoff_mapping_remain_explicit() {
+    fn edit1214_probe29_interpolation_order() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let st = state();
+        assert_eq!(st.interpolation, FillMethod::Cubic);
+        click(&ctx, &st, "Cubic");
+        let (out, _) = draw(&ctx, &st, 440.0, vec![]);
+        let choices = ["Constant", "Linear", "Cubic", "Pattern Based", "Model Based"];
+        let labels = texts(&out);
+        let menu: Vec<_> = labels.iter().map(|(s, _)| s.as_str()).filter(|s| choices.contains(s)).collect();
+        assert!(menu.ends_with(&choices), "{menu:?}");
+        assert_eq!(click(&ctx, &st, "Model Based"), None);
+    }
+
+    #[test]
+    fn edit1214_probe09_defaults_and_literal_cutoff_mapping_remain_explicit() {
         let mut st = state();
-        assert_eq!(st.parsed_max_gap(), Some(75));
+        assert_eq!(st.parsed_max_gap(), Some(1000));
         assert_eq!(st.parsed_ui_cutoff(), Some(6.0));
         assert_eq!(ui_cutoff_to_design_hz(6.0), 6.0);
         st.max_frequency = "5".into();
@@ -710,7 +734,7 @@ mod tests {
             FILL_TARGET_HELP,
             "Smooth",
             "Max. Freq (Hz)",
-            "75",
+            "1000",
             "6",
         ] {
             assert!(
@@ -780,7 +804,7 @@ mod tests {
             let (output, _) = draw(&ctx, &st, width, vec![]);
             let labels = texts(&output);
             assert!(labels.iter().any(|(text, _)| text == "LASI, RASI"));
-            let at = labels.iter().find(|(text, _)| text == "75").unwrap().1.center();
+            let at = labels.iter().find(|(text, _)| text == "1000").unwrap().1.center();
             let button = |pressed| Event::PointerButton {
                 pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
             };

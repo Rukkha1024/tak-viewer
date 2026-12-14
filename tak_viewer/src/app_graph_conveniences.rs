@@ -52,12 +52,27 @@ impl TakViewerApp {
         let input_enabled = self.hold.is_none() && self.comment_edit.is_none();
         let mut fit = false;
         let mut toggle_lock = false;
+        let mut merge = None;
         let can_lock = view.primary.is_some_and(|m| m < data.markers.len());
         let over_3d = tracks::selector(ui, &mut self.settings.graph_layout, |ui, layout| {
             ui.add_enabled_ui(input_enabled, |ui| {
                 if layout != Layout::Tracks {
                     toggle_lock = conveniences::lock_button(ui, view.graph_view.lock.is_some(), can_lock);
                     conveniences::auto_button(ui, view.graph_view.zoom(layout == Layout::Combined));
+                } else {
+                    let can_merge = view.selected.len() == 2 && view.selected.iter()
+                        .filter_map(|&i| data.markers.get(i))
+                        .filter(|m| m.kind == tak_core::tak::MarkerKind::Unlabeled)
+                        .count() == 1;
+                    // Right-to-left toolbar. Motive live2 §6 shows Up left of Down.
+                    for (title, up) in [("Merge Down", false), ("Merge Up", true)] {
+                        if ui.add_enabled(can_merge, egui::Button::new(title).small())
+                            .on_disabled_hover_text("이름이 있는 줄과 이름이 없는 줄을 하나씩 선택해 주세요.")
+                            .on_hover_text(if up { "Keep the named track" } else { "Keep the free track" })
+                            .clicked() {
+                            merge = Some(up);
+                        }
+                    }
                 }
                 fit = conveniences::fit_button(ui, view.range.is_some());
             });
@@ -70,6 +85,9 @@ impl TakViewerApp {
         }
         let layout = self.settings.graph_layout;
         if layout == Layout::Tracks {
+            if let Some(up) = merge {
+                self.merge_selected_tracks(ui.ctx(), slot, up);
+            }
             return self.graph_tracks_tab(ui);
         }
         if toggle_lock {
