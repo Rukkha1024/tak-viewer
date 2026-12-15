@@ -108,7 +108,7 @@ pub(super) struct PreparedSession {
 #[derive(Clone)]
 enum MarkerCommand {
     Definition { key: LabelKey, action: DefinitionEdit, selection: EditSelection },
-    Merge { up: bool, range: Option<(u32, u32)>, selection: EditSelection },
+    Merge { up: bool, upper: Uid, range: Option<(u32, u32)>, selection: EditSelection },
     Label { request: LabelRequest, keep_armed: bool },
     Unlabel(UnlabelRequest),
     Delete(DeleteRequest),
@@ -664,8 +664,9 @@ fn run_marker_command(
             let message = patch.result.message.clone();
             Ok((Some(patch), message))
         }
-        MarkerCommand::Merge { up, range, selection } => {
-            let patch = tak_core::edit::label::merge_tracks(snapshot, selection, range, up).map_err(edit_error)?;
+        MarkerCommand::Merge { up, upper, range, selection } => {
+            let editor = LabelEditor::with_creation_streams(&session.creation);
+            let patch = tak_core::edit::label::merge_tracks(&editor, snapshot, selection, upper, range, up).map_err(edit_error)?;
             let message = patch.result.message.clone();
             Ok((Some(patch), message))
         }
@@ -980,7 +981,11 @@ fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
 
 fn increment_order(state: &LabelingState, target: LabelKey, moving_at_frame: Option<Uid>) -> Vec<LabelKey> {
     if state.increment == IncrementMode::Stay { return Vec::new(); }
-    let mut order = visible_labels(state);
+    let mut order = if state.increment == IncrementMode::Next {
+        labeling::ordered_labels(state, state.pane_columns)
+    } else {
+        visible_labels(state)
+    };
     if !order.contains(&target) { order.insert(0, target); }
     if state.increment == IncrementMode::NextMissing {
         let present: HashSet<_> = state.groups.iter().flat_map(|group| &group.labels)
@@ -2875,6 +2880,9 @@ impl TakViewerApp {
             if target.is_some() {
                 self.marker_ui[slot].labeling.scroll_to_track = target;
             }
+            if !reorder.enabled && !ui.is_sizing_pass() {
+                self.marker_ui[slot].labeling.pane_columns = crate::ui::panels::label_columns(ui.available_width());
+            }
             labeling::show(ui, &self.marker_ui[slot].labeling, reorder)
         };
         self.marker_ui[slot].labeling.scroll_to = None;
@@ -3087,6 +3095,7 @@ impl TakViewerApp {
             | LabelingAction::SetGapLimit(_)
             | LabelingAction::SetAssetFilter(_) => unreachable!(),
             LabelingAction::ToggleGroup(_) | LabelingAction::SetFilter(_) | LabelingAction::SelectTracks { .. } => unreachable!(),
+            LabelingAction::FrameSelected => view.focus_selected(),
             LabelingAction::StepLabel { forward } => {
                 view.labels.list_selection[MarkerList::Named.index()].end_range();
                 let keys = visible_labels(ui);
@@ -3183,7 +3192,10 @@ impl TakViewerApp {
             None => None,
         };
         let selection = view.edit_selection_state();
-        self.start_marker_command(ctx, slot, MarkerCommand::Merge { up, range, selection });
+        // Tracks filters out empty free rows but preserves marker index order.
+        let Some(upper) = view.selected.first().and_then(|&i| view.data.as_ref()?.markers.get(i))
+            .map(|m| m.uid) else { return };
+        self.start_marker_command(ctx, slot, MarkerCommand::Merge { up, upper, range, selection });
     }
 
     pub(super) fn unlabel_selected(&mut self, ctx: &egui::Context, slot: usize) {

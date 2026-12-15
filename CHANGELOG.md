@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.90.0 — 2026-12-15
+
+- Tracks → Merge Up keeps the upper name. Merge Down keeps the lower name. Pick either row first. Fill empty frames from the other row. At overlaps keep the surviving row’s XYZ (inferred) and move the other points to FKA. Yellow limits the edit. Undo once.
+- QuickLabel → Go To Next Label follows the visible column down in either time direction. After RUArm_3 at frame 8, arm RPSI in two columns. One-column LASI and left-to-right column transitions inferred.
+- QuickLabel name collision keeps the clicked row in the readout. Double-click a named or free row to center its current point in 3D.
+
 ## v0.89.0 — 2026-12-14
 
 - View → Markersets (live2 §1, §8). Right-click or use the row ellipsis to move, rename or delete a definition. Enter accepts the new name. Undo or redo each change in one step. Save names and order to TAKM, including rows without samples. Keep colors and linked tracks together. Delete releases linked samples. Skeleton definitions stay read-only.

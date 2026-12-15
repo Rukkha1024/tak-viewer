@@ -73,6 +73,7 @@ pub struct LabelingState {
     pub filter: String,
     pub mode: LabelingMode,
     pub(crate) increment: IncrementMode,
+    pub(crate) pane_columns: usize,
     pub link_to_3d: bool,
     pub linked_pick: LinkedLabelPick,
     pub backward: bool,
@@ -116,6 +117,7 @@ impl Default for LabelingState {
             groups: Vec::new(),
             inventory: Default::default(),
             coverage_sort: [None; 2],
+            pane_columns: 1,
             definition_order: false,
             unlabeled: Vec::new(),
             armed: None,
@@ -146,6 +148,7 @@ struct RowDrag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LabelingAction {
+    FrameSelected,
     SortColumn(Option<usize>),
     SetReorder(bool),
     MoveLabel { group: u64, source: usize, boundary: usize },
@@ -265,12 +268,13 @@ enum ListRow {
     Labels([Option<(usize, usize)>; 2]),
 }
 
+#[cfg(test)]
 fn list_rows(state: &LabelingState, count: usize) -> Vec<ListRow> {
     layout_rows(state, count, Layout::Pane)
 }
 
 #[derive(PartialEq)]
-enum Layout { Pane, Reorder, Full }
+enum Layout { Pane, Reorder, Full, Increment }
 
 fn layout_rows(state: &LabelingState, count: usize, layout: Layout) -> Vec<ListRow> {
     let mut rows = Vec::new();
@@ -332,6 +336,11 @@ fn layout_rows(state: &LabelingState, count: usize, layout: Layout) -> Vec<ListR
                 });
             }
         }
+        if layout == Layout::Increment {
+            // Live3 §9. Finish each displayed column before crossing to the next.
+            rows.extend(columns.into_iter().flatten().map(|cell| ListRow::Labels([Some(cell), None])));
+            continue;
+        }
         for i in 0..columns[0].len().max(columns[1].len()) {
             rows.push(ListRow::Labels([columns[0].get(i).copied(), columns[1].get(i).copied()]));
         }
@@ -340,7 +349,11 @@ fn layout_rows(state: &LabelingState, count: usize, layout: Layout) -> Vec<ListR
 }
 
 pub(crate) fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
-    list_rows(state, 1).into_iter().filter_map(|row| match row {
+    ordered_labels(state, 1)
+}
+
+pub(crate) fn ordered_labels(state: &LabelingState, columns: usize) -> Vec<LabelKey> {
+    layout_rows(state, columns, Layout::Increment).into_iter().filter_map(|row| match row {
         ListRow::Labels([Some((group, index)), _]) => state.groups[group].labels[index].key,
         ListRow::Labels(_) => None,
         ListRow::Group(_) => None,
@@ -915,6 +928,8 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                 if resp.clicked() {
                                     action = Some(if let Some(gesture) = gesture {
                                         LabelingAction::SelectTracks { list: MarkerList::Named, uid: row.track_uid, gesture }
+                                    } else if resp.double_clicked() && row.primary && row.track_uid.is_some() {
+                                        LabelingAction::FrameSelected
                                     } else {
                                         LabelingAction::SelectLabel { key: row.key, track_uid: row.track_uid, additive: false }
                                     });
@@ -1022,6 +1037,8 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                         if resp.clicked() || (resp.secondary_clicked() && !row.selected) {
                             action = Some(if let Some(gesture) = gesture {
                                 LabelingAction::SelectTracks { list: MarkerList::Unlabeled, uid: Some(row.uid), gesture }
+                            } else if resp.double_clicked() && row.primary {
+                                LabelingAction::FrameSelected
                             } else {
                                 LabelingAction::SelectUnlabeled { uid: row.uid, additive: false }
                             });
@@ -1217,6 +1234,8 @@ mod tests {
             let Some(LabelingAction::SortColumn(column)) = action else { panic!("{action:?}") };
             assert_eq!(column, (header == "%").then_some(0));
             st.sort_column(column);
+            let order = [left[0], left[1], left[2], 1, 3];
+            assert_eq!(ordered_labels(&st, 2), order.map(|i: usize| st.groups[0].labels[i].key.unwrap()));
             assert_eq!(list_rows(&st, 2), [
                 ListRow::Group(0),
                 ListRow::Labels([Some((0,left[0])), Some((0,1))]),

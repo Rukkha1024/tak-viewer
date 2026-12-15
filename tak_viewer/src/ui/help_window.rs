@@ -147,7 +147,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Delete", "For markers, confirm the yellow range or the whole take. Other panels can delete Comments or close files."),
         ("C / Shift+C", "Fill gaps using Cubic / Pattern Based."),
         ("Ctrl+Shift+C", "Model Based is unavailable."),
-        ("Merge Up / Merge Down in Tracks", "Keep the named / free track."),
+        ("Merge Up / Merge Down in Tracks", "Keep the upper / lower name. With one free row, Up keeps the name."),
         ("X / Shift+X / Ctrl+Alt+X", "Smooth your picks in the range / all markers in the range / all markers in the file."),
         ("Ctrl+S", "Save your edits."),
     ]),

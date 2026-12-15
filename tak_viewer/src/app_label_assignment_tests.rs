@@ -110,7 +110,7 @@ mod label_assignment {
         let displaced = edited.tracks().find(|track| track.label.is_none()).unwrap();
         let uid = displaced.uid;
         assert_eq!(displaced.samples.len(), 3);
-        assert_eq!(app.views[0].primary, Some(0));
+        assert_eq!(app.views[0].primary, Some(1), "collision keeps clicked B in the readout");
         assert!(app
             .takm_note
             .as_ref()

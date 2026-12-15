@@ -205,8 +205,89 @@ mod scene_marker_menu {
         selection.order = vec![B, free];
         selection.selected = [B, free].into();
         selection.primary = Some(free);
-        assert!(matches!(tak_core::edit::label::merge_tracks(&split, selection, None, true),
+        let editor = tak_core::edit::label::LabelEditor::new();
+        assert!(matches!(tak_core::edit::label::merge_tracks(&editor, &split, selection, B, None, true),
             Err(tak_core::edit::EditError::Other(msg)) if msg.contains("겹쳐")));
+    }
+
+    #[test]
+    fn live3_named_merge() {
+        check_named_merge(tak_core::sample_tak::sample_tak_for_label_assignments(), false);
+    }
+
+
+    fn check_named_merge(bytes: Vec<u8>, survey: bool) {
+        let ctx = egui::Context::default();
+        let (dir, mut app) = fixture_from(&ctx, bytes);
+        let markers = &app.views[0].data.as_ref().unwrap().markers;
+        let index = |uid, name| markers.iter().position(|m|
+            if survey { m.name == name } else { m.uid == uid }).unwrap();
+        let (top, bottom) = (index(A, "CLAV"), index(B, "STRN"));
+        assert!(top < bottom);
+        let (upper, lower) = (markers[top].uid, markers[bottom].uid);
+        let original = read_saved(dir.join("labels.takm"));
+        if survey {
+            assert_eq!(original.track(&upper).unwrap().samples.len(), 1937);
+            assert_eq!(original.track(&lower).unwrap().samples.len(), 1959);
+        }
+        app.set_graph_float(false);
+        app.settings.graph_layout = graph::tracks::Layout::Tracks;
+        app.views[0].armed_label = None;
+        let settled = |app: &TakViewerApp| !app.marker_job_running(0) && app.views[0].edit_refresh.is_none();
+        for (first, second, bounded) in [(top, bottom, false), (bottom, top, false), (top, bottom, true)] {
+            for (button, keep, release) in [("Merge Up", upper, lower), ("Merge Down", lower, upper)] {
+                let view = &mut app.views[0];
+                view.range = None;
+                if bounded {
+                    if survey { view.set_range(0, 1); } else { view.set_range(3, 7); }
+                }
+                view.pb.set_frame(if survey { 0 } else { 5 }, 0.0);
+                view.select(first, false);
+                view.select(second, true);
+                let picks = view.edit_selection_state();
+                app.quiet();
+                frame_with(&ctx, &mut app, vec![]);
+                let out = frame_with(&ctx, &mut app, vec![]);
+                let before = steps(&app, 0).0;
+                click_at(&ctx, &mut app, menu_item(&out, button).center());
+                wait(&ctx, &mut app, settled);
+                assert_eq!(steps(&app, 0), (before + 1, 0), "{button} {:?}", app.takm_note);
+                let merged = snapshot(&app);
+                let src = original.track(&release).unwrap();
+                let dest = original.track(&keep).unwrap();
+                let mut expected = dest.samples.to_vec();
+                let mut outside = Vec::new();
+                let mut overlaps = Vec::new();
+                for &s in src.samples.iter() {
+                    let inside = if survey { s.frame() <= 1 } else { (3..=7).contains(&s.frame()) };
+                    if bounded && !inside { outside.push(s); }
+                    // Live3 §6 inferred XYZ policy. Keep destination bytes on collision.
+                    else if sample(dest, s.frame()).is_some() { overlaps.push(s); }
+                    else { expected.push(s); }
+                }
+                expected.sort_by_key(|s| s.frame());
+                assert!(!overlaps.is_empty());
+                if survey && bounded { assert_eq!(overlaps.len(), 1); }
+                let free = merged.tracks().find(|t| t.name == format!("FKA-{}", src.name)).unwrap();
+                assert!(free.label.is_none());
+                assert_eq!(free.samples.as_ref(), overlaps);
+                assert_eq!(merged.track(&release).unwrap().samples.as_ref(), outside);
+                assert_eq!(merged.track(&keep).unwrap().samples.as_ref(), expected);
+                assert_eq!(app.views[0].edit_selection_state().order, [keep]);
+                undo_key(&ctx, &mut app);
+                wait(&ctx, &mut app, settled);
+                assert_same_tracks(&snapshot(&app), &original);
+                assert_eq!(app.views[0].edit_selection_state().order, picks.order);
+                assert_eq!(app.views[0].edit_selection_state().primary, picks.primary);
+                if bounded && keep == lower {
+                    redo_key(&ctx, &mut app);
+                    wait(&ctx, &mut app, settled);
+                    assert_same_tracks(&snapshot(&app), &merged);
+                    let saved = save_and_read(&ctx, &mut app, dir.join("labels.takm"));
+                    assert_same_tracks(&saved, &merged);
+                }
+            }
+        }
     }
 
     // Motive live2 §2, shots 45–53 and 63. Only edit a temporary TAKM.
@@ -241,6 +322,53 @@ mod scene_marker_menu {
         let saved = save_and_read(&ctx, &mut app, dir.join("labels.takm"));
         assert_eq!(names(&saved), names(&second));
         assert_same_tracks(&saved, &second);
+    }
+
+    fn label_pane(ctx: &egui::Context, app: &mut TakViewerApp, width: f32, events: Vec<Event>) -> egui::FullOutput {
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 900.0))),
+            events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.labeling_tab(ui));
+        })
+    }
+
+
+    #[test]
+    fn select_stage_free_center() {
+        let ctx = egui::Context::default();
+        let (_dir, mut app) = fixture(&ctx);
+        app.label_sample(&ctx, 0, B);
+        wait(&ctx, &mut app, |a| !a.marker_job_running(0) && a.views[0].edit_refresh.is_none());
+        check_center(&ctx, &mut app, "FKA-B");
+    }
+
+
+    #[test]
+    fn select_stage_named_center() {
+        let ctx = egui::Context::default();
+        let (_dir, mut app) = fixture(&ctx);
+        check_center(&ctx, &mut app, "B");
+    }
+
+    fn check_center(ctx: &egui::Context, app: &mut TakViewerApp, name: &str) {
+        let at = menu_item(&label_pane(ctx, app, 440., vec![]), name).center();
+        label_pane(ctx, app, 440., vec![Event::PointerMoved(at)]);
+        app.views[0].cam.pivot.x = 42.;
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                label_pane(ctx, app, 440., vec![Event::PointerButton {
+                    pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+        let view = &app.views[0];
+        let marker = &view.data.as_ref().unwrap().markers[view.primary.unwrap()];
+        assert_eq!(marker.name, name);
+        let point = marker.position(view.pb.frame).unwrap();
+        assert!((view.cam.pivot.x - point.x).abs() < 1e-5);
+        assert!((view.cam.pivot.y - point.y).abs() < 1e-5);
+        assert!((view.cam.pivot.z - point.z).abs() < 1e-5);
     }
 
     // Motive live2 §3. Click B with A armed. Preserve displaced A bytes under FKA-B.

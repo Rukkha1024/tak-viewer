@@ -677,10 +677,12 @@ fn released_name(source: &str, used_names: &HashSet<String>) -> String {
         .expect("available marker name")
 }
 
-/// Live2 §6. Pick order does not determine which identity survives.
+/// Tracks uses visible row order, independent of pick order (Live3 §6).
 pub fn merge_tracks(
+    editor: &LabelEditor<'_>,
     input: &DocumentSnapshot,
     selection: EditSelection,
+    upper: Uid,
     range: Option<(u32, u32)>,
     up: bool,
 ) -> Result<EditPatch, EditError> {
@@ -688,29 +690,38 @@ pub fn merge_tracks(
     let scope = LabelScope::SelectedOrAll { range };
     validate_scope(input, first, &scope, true, true)?;
     let mut tracks = selection.selected.iter().filter_map(|uid| input.track(uid));
-    let pair_error = || other("이름이 있는 줄과 이름이 없는 줄을 하나씩 선택해 주세요.");
+    let pair_error = || other("두 줄을 선택해 주세요. 한 줄 이상은 이름이 있어야 해요.");
     let a = tracks.next().ok_or_else(pair_error)?;
     let b = tracks.next().ok_or_else(pair_error)?;
-    if selection.selected.len() != 2 || a.label.is_some() == b.label.is_some() {
+    if selection.selected.len() != 2 || (a.label.is_none() && b.label.is_none())
+        || !selection.selected.contains(&upper) {
         return Err(pair_error());
     }
-    let (source, dest) = if a.label.is_some() == up { (b, a) } else { (a, b) };
+    let named_pair = a.label.is_some() && b.label.is_some();
+    let a_above = if named_pair { a.uid == upper } else { a.label.is_some() };
+    let (source, dest) = if a_above == up { (b, a) } else { (a, b) };
     strict_track(source)?;
     strict_track(dest)?;
     let (moved, retained) = select_samples(source, input, first, &scope, true, true)?;
     let (Some(start), Some(end)) = (moved.first(), moved.last()) else {
         return Err(EditError::NoChange);
     };
-    let (samples, displaced) = merge_assignment_samples(&dest.samples, &moved);
-    if let Some(hit) = displaced.first() {
-        return Err(EditError::Other(format!("{} 프레임에 두 점이 겹쳐 합칠 수 없어요.", hit.frame())));
-    }
+    // Second argument wins ties. Keep destination XYZ on overlap (inferred).
+    let (samples, displaced) = merge_assignment_samples(&moved, &dest.samples);
     let mut after = (**dest).clone();
     after.samples = samples.into();
-    let changes = vec![
+    let mut changes = vec![
         source_change(input, source.clone(), retained),
         TrackChange { uid: dest.uid, before: Some(dest.clone()), after: Some(Arc::new(after)) },
     ];
+    let released = displaced.len();
+    if let Some(hit) = displaced.first() {
+        if !named_pair {
+            return Err(EditError::Other(format!("{} 프레임에 두 점이 겹쳐 합칠 수 없어요.", hit.frame())));
+        }
+        changes.push(editor.release_overlap(input, source, dest, displaced)?);
+    }
+    let count = changes.len();
     let selected = EditSelection {
         selected: [dest.uid].into(),
         order: vec![dest.uid],
@@ -720,8 +731,9 @@ pub fn merge_tracks(
     EditPatch::prepare(input, changes, selection, selected,
         AffectedFrames { first: start.frame(), last: end.frame() },
         EditResult {
-            tracks: 2, samples: moved.len(),
-            message: format!("Merge {} · {} points to {}", if up { "Up" } else { "Down" }, moved.len(), dest.name),
+            tracks: count, samples: moved.len(),
+            message: format!("Merge {} · {} points to {} · {} released",
+                if up { "Up" } else { "Down" }, moved.len() - released, dest.name, released),
             ..EditResult::default()
         })
 }
@@ -974,6 +986,26 @@ impl<'a> LabelEditor<'a> {
         proof.check_document(input, additional)?;
         Ok(proof)
     }
+    fn release_overlap(
+        &self,
+        input: &DocumentSnapshot,
+        source: &RawTrack,
+        destination: &RawTrack,
+        displaced: Vec<RawSample>,
+    ) -> Result<TrackChange, EditError> {
+        let proof = self.proof(input, 1)?;
+        let donor = input.track_order().iter().filter_map(|id| input.track(id))
+            .find(|track| track.label.is_none() && strict_track(track).is_ok())
+            .map(Arc::as_ref)
+            .or_else(|| common_marker(destination).then_some(destination))
+            .ok_or_else(|| other("이름 없는 마커 기록을 만들 수 없어요."))?;
+        let name = released_name(&source.name, &input.tracks().map(|t| t.name.clone()).collect());
+        let uid = new_uid(&proof, input, &HashSet::new());
+        let created = new_track(donor, uid, name, None, displaced)?;
+        strict_track(&created)?;
+        Ok(TrackChange { uid, before: None, after: Some(Arc::new(created)) })
+    }
+
     pub fn label_with_outcome(
         &self,
         input: &DocumentSnapshot,
@@ -1050,6 +1082,7 @@ impl<'a> LabelEditor<'a> {
         };
         let mut changes = vec![source_change(input, source.clone(), retained)];
         let mut displaced_count = 0;
+        let mut collision_here = false;
         let (destination_uid, destination_name) = if let Some(uid) = destinations.first() {
             let destination = input
                 .track(uid)
@@ -1059,18 +1092,9 @@ impl<'a> LabelEditor<'a> {
             let (samples, displaced) = merge_assignment_samples(&destination.samples, &moved);
             after.samples = samples.into();
             displaced_count = displaced.len();
+            collision_here = displaced.binary_search_by_key(&request.current_frame, |s| s.frame()).is_ok();
             if !displaced.is_empty() {
-                let proof = self.proof(input, 1)?;
-                let donor = input.track_order().iter().filter_map(|id| input.track(id))
-                    .find(|track| track.label.is_none() && strict_track(track).is_ok())
-                    .map(Arc::as_ref)
-                    .or_else(|| common_marker(&destination).then_some(destination.as_ref()))
-                    .ok_or_else(|| other("이름 없는 마커 기록을 만들 수 없어요."))?;
-                let name = released_name(&source.name, &input.tracks().map(|t| t.name.clone()).collect());
-                let uid = new_uid(&proof, input, &HashSet::new());
-                let created = new_track(donor, uid, name, None, displaced)?;
-                strict_track(&created)?;
-                changes.push(TrackChange { uid, before: None, after: Some(Arc::new(created)) });
+                changes.push(self.release_overlap(input, &source, &destination, displaced)?);
             }
             changes.push(TrackChange {
                 uid: *uid,
@@ -1098,7 +1122,14 @@ impl<'a> LabelEditor<'a> {
             (uid, name)
         };
         let mut selection_after = request.selection.clone();
-        replace_selection(&mut selection_after, request.source, destination_uid);
+        if collision_here && source.label.is_some() {
+            // The scene counts present picks, but keeps the clicked name through its gap.
+            selection_after.selected = [request.source].into();
+            selection_after.order = vec![request.source];
+            selection_after.primary = Some(request.source);
+        } else {
+            replace_selection(&mut selection_after, request.source, destination_uid);
+        }
         selection_after.armed_label = Some(match increment {
             IncrementResult::Next(key) => key,
             _ => request.target,

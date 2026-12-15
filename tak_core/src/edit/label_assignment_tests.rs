@@ -233,8 +233,10 @@ fn check_two_click_swap((dir, mut document, streams): (TempDir, EditDocument, Cr
         .message
         .contains("4 frames relabeled · 3 to Unlabeled"));
     assert_eq!(first.selection_before, request.selection);
-    assert_eq!(first.selection_after.order, vec![A]);
-    assert_eq!(first.selection_after.primary, Some(A));
+    // L156 / S35. Keep clicked B in the readout through its new gap.
+    assert_eq!(first.selection_after.selected, [B].into());
+    assert_eq!(first.selection_after.order, vec![B]);
+    assert_eq!(first.selection_after.primary, Some(B));
     assert_eq!(first.selection_after.armed_label, Some(KEY_B));
 
     document.apply(&first, true).unwrap();

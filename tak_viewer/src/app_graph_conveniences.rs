@@ -60,15 +60,20 @@ impl TakViewerApp {
                     toggle_lock = conveniences::lock_button(ui, view.graph_view.lock.is_some(), can_lock);
                     conveniences::auto_button(ui, view.graph_view.zoom(layout == Layout::Combined));
                 } else {
-                    let can_merge = view.selected.len() == 2 && view.selected.iter()
+                    let free_rows = view.selected.iter().take(2)
                         .filter_map(|&i| data.markers.get(i))
-                        .filter(|m| m.kind == tak_core::tak::MarkerKind::Unlabeled)
-                        .count() == 1;
+                        .filter(|m| m.kind == tak_core::tak::MarkerKind::Unlabeled).count();
+                    let can_merge = view.selected.len() == 2 && free_rows < 2;
                     // Right-to-left toolbar. Motive live2 §6 shows Up left of Down.
                     for (title, up) in [("Merge Down", false), ("Merge Up", true)] {
                         if ui.add_enabled(can_merge, egui::Button::new(title).small())
-                            .on_disabled_hover_text("이름이 있는 줄과 이름이 없는 줄을 하나씩 선택해 주세요.")
-                            .on_hover_text(if up { "Keep the named track" } else { "Keep the free track" })
+                            .on_disabled_hover_text("두 줄을 선택해 주세요. 한 줄 이상은 이름이 있어야 해요.")
+                            .on_hover_text(match (free_rows, up) {
+                                (1, true) => "Keep the named track",
+                                (1, false) => "Keep the free track",
+                                (_, true) => "Keep the upper track",
+                                (_, false) => "Keep the lower track",
+                            })
                             .clicked() {
                             merge = Some(up);
                         }
