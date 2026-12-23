@@ -1,3 +1,15 @@
+//! Pane layout, arranged like VS Code: Explorer on the left (primary side bar), the 3D views in
+//! the middle (editor), Labeling / Edit Tools and below them the selected marker on the right
+//! (secondary side bar). GRAPH is a tab beside Explorer (`dock_graph.rs`); while it is not in
+//! front, the selected marker's graph floats over its 3D view (`graph_float.rs`). Nothing is
+//! below the views at first. That is only the first arrangement: each pane has a title that
+//! can be dragged with the mouse to any side, stacked with other panes as tabs, or pulled out
+//! into a floating window (`egui_dock`). The layout is saved with the settings.
+//! Toggles (`Side`): everything docked left of / below / right of the 3D views is hidden as a
+//! whole and comes back where it was, split as it was (`dock_sides.rs`, `Hidden`).
+//! 3D views: up to `MAX_VIEWS` (`views.rs`), always in the main window. A new view splits the
+//! biggest view: 1 → 2 side by side → 3 → 2×2 (VS Code "open to the side").
+//! Drawing of each pane is in `app.rs` (`Tabs`); this file only knows the layout and tab look.
 
 use super::theme;
 use crate::views::MAX_VIEWS;
@@ -11,7 +23,11 @@ use std::collections::HashMap;
 /// 2 = v0.10.0: the graph floats over the 3D views, so no pane below them; devices is a tab
 /// next to the selected marker.
 /// 3 = v0.32.0: Labeling / Edit Tools tabs; v0.32.5 also merges any legacy Labels in place.
-pub const LAYOUT_VERSION: u32 = 3;
+/// 4 = v0.95.0: taller Labeling for new docks only. Keep all saved fractions.
+/// 5: GRAPH beside Explorer in new docks only. Saved docks stay as they are; a GRAPH pane no
+/// longer turns the floating graph off for good.
+/// 6: Devices is part of GRAPH (`merge_devices`); no other panel of a saved dock moves.
+pub const LAYOUT_VERSION: u32 = 6;
 /// Height of the tab row (file tabs of the 3D views, pane titles).
 pub const TAB_H: f32 = 30.0;
 
@@ -33,6 +49,7 @@ pub enum Pane {
     /// Facts about the selected marker (its X/Y/Z graph is `Graph`).
     Selected,
     Graph,
+    /// Legacy saved devices pane; merged into `Graph` when settings are read.
     Devices,
     /// The Comments of the active view's file (v0.17.0, `ui/comment_list.rs`).
     Comments,
@@ -87,7 +104,7 @@ pub enum Side {
 
 impl Pane {
     /// Panes other than the 3D views (each at most once, can be closed from the "보기" menu).
-    pub const PANELS: [Pane; 8] = [Pane::Explorer, Pane::Labeling, Pane::Markersets, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Devices, Pane::Comments];
+    pub const PANELS: [Pane; 7] = [Pane::Explorer, Pane::Labeling, Pane::Markersets, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments];
 
     /// Title on the pane's tab (a 3D view's tab shows its file name instead, `app.rs`).
     pub fn title(self) -> &'static str {
@@ -110,9 +127,8 @@ impl Pane {
     pub fn home(self) -> Option<Side> {
         match self {
             Pane::View(_) | Pane::Empty | Pane::LayoutTabs => None,
-            Pane::Explorer => Some(Side::Left),
+            Pane::Explorer | Pane::Graph => Some(Side::Left),
             Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools | Pane::Selected | Pane::Devices | Pane::Comments => Some(Side::Right),
-            Pane::Graph => Some(Side::Bottom),
         }
     }
 
@@ -121,7 +137,7 @@ impl Pane {
         match self {
             Pane::Labeling => Some(Pane::EditTools),
             Pane::Markersets | Pane::EditTools => Some(Pane::Labeling),
-            Pane::Selected => Some(Pane::Devices),
+            Pane::Selected => Some(Pane::Comments),
             Pane::Devices => Some(Pane::Selected),
             // Not in the first arrangement (v0.17.0): opened, it joins the selected marker.
             Pane::Comments => Some(Pane::Selected),
@@ -147,16 +163,16 @@ pub fn default_layout() -> DockState<Pane> {
 }
 
 /// The first arrangement with these 3D views (first one where the single view sits): Explorer
-/// left, views in the middle down to the bottom (the graph floats over them), Labeling / Edit
-/// Tools on the right with selected marker / devices below them. Split fractions are the share of
+/// and GRAPH as tabs on the left, views in the middle down to the bottom, Labeling / Edit
+/// Tools on the right with the selected marker below them. Split fractions are the share of
 /// the left / upper part.
 pub fn default_layout_for(slots: &[u8]) -> DockState<Pane> {
     let first = slots.first().copied().unwrap_or(0);
     let mut d = DockState::new(vec![if slots.is_empty() { Pane::Empty } else { Pane::View(first) }]);
     let s = d.main_surface_mut();
-    let [scene, _explorer] = s.split_left(NodeIndex::root(), 0.19, vec![Pane::Explorer]);
+    let [scene, _explorer] = s.split_left(NodeIndex::root(), START_LEFT, vec![Pane::Explorer, Pane::Graph]);
     let [scene, right] = s.split_right(scene, 0.70, vec![Pane::Labeling, Pane::EditTools]);
-    s.split_below(right, 0.67, vec![Pane::Selected, Pane::Devices]);
+    s.split_below(right, 0.87, vec![Pane::Selected]);
     s.set_focused_node(scene);
     d.translations = translations();
     for &k in &slots[1.min(slots.len())..] {
@@ -530,10 +546,16 @@ pub fn hide(dock: &mut DockState<Pane>, pane: Pane) {
 /// Bring a pane back: shown as the active tab if it is open; otherwise it goes to its first
 /// place (`Pane::home`): Explorer on the left edge; selected marker / devices as a tab next to
 /// the other one when that is in the main window; else right-side panes below another
-/// right-side pane (or on the right edge); the graph pane below the 3D views.
+/// right-side pane (or on the right edge); GRAPH beside Explorer (`show_graph`).
 pub fn show(dock: &mut DockState<Pane>, pane: Pane) {
+    if pane == Pane::Graph {
+        return show_graph(dock, None, NOMINAL_AREA);
+    }
     if let Some(loc) = dock.find_tab(&pane) {
         dock.set_active_tab(loc);
+        return;
+    }
+    if pane == Pane::Explorer && explorer_beside_graph(dock) {
         return;
     }
     let s = dock.main_surface_mut();
@@ -551,16 +573,6 @@ pub fn show(dock: &mut DockState<Pane>, pane: Pane) {
         }
         (Some(Side::Right), None) => {
             s.split_right(NodeIndex::root(), 0.75, vec![pane]);
-        }
-        (Some(Side::Bottom), Some(node)) => {
-            if let Node::Leaf { tabs, active, .. } = &mut s[node] {
-                tabs.push(pane);
-                *active = TabIndex(tabs.len() - 1);
-            }
-        }
-        (Some(Side::Bottom), None) => {
-            let top = views_root(s);
-            s.split_below(top, 0.72, vec![pane]);
         }
         _ => {
             s.split_left(NodeIndex::root(), 0.19, vec![pane]);
@@ -585,7 +597,22 @@ pub struct StashLeaf {
 pub struct Stash {
     pub share: f32,
     pub leaves: Vec<StashLeaf>,
+    /// How those places were split among themselves. Older settings have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement: Option<Place>,
 }
+
+#[path = "dock_sides.rs"]
+mod sides;
+pub use sides::{toggle_side, Place};
+use sides::arranged;
+#[path = "dock_graph.rs"]
+mod graph_home;
+pub use graph_home::{graph_in_front, graph_place, put_graph_behind, show_graph, widen_first_look, GraphPlace};
+use graph_home::{explorer_beside_graph, START_LEFT};
+#[path = "dock_devices.rs"]
+mod devices;
+pub use devices::merge_devices;
 
 /// Panes hidden by the toggles, per side. Saved with the settings.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -594,6 +621,10 @@ pub struct Hidden {
     pub left: Option<Stash>,
     pub bottom: Option<Stash>,
     pub right: Option<Stash>,
+    /// All panels, shown and hidden, as they were when the first side was hidden. A side goes
+    /// back into it while the panels on screen still fit. Older settings have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Place>,
 }
 
 /// Merge the former marker-list pane before validating a saved layout. Prefer an existing
@@ -654,7 +685,7 @@ pub fn migrate_labeling(dock: &mut DockState<Pane>, hidden: &mut Hidden) {
 }
 
 impl Hidden {
-    fn slot(&mut self, side: Side) -> &mut Option<Stash> {
+    pub(crate) fn slot(&mut self, side: Side) -> &mut Option<Stash> {
         match side {
             Side::Left => &mut self.left,
             Side::Bottom => &mut self.bottom,
@@ -662,7 +693,7 @@ impl Hidden {
         }
     }
 
-    fn panes(&self) -> impl Iterator<Item = Pane> + '_ {
+    pub(crate) fn panes(&self) -> impl Iterator<Item = Pane> + '_ {
         [&self.left, &self.bottom, &self.right].into_iter().flatten().flat_map(|s| s.leaves.iter()).flat_map(|l| l.tabs.iter().copied())
     }
 
@@ -696,6 +727,7 @@ impl Hidden {
                 *slot = None;
             }
         }
+        if self.panes().next().is_none() { self.whole = None; }
     }
 
     /// Settings as read: no 3D views, nothing that is on screen, nothing twice.
@@ -754,8 +786,10 @@ fn hide_side(dock: &mut DockState<Pane>, area: Rect, side: Side) -> Option<Stash
         Side::Bottom => around.height() / (views.height() + around.height()).max(1.0),
         _ => around.width() / area.width().max(1.0),
     };
+    let gone: Vec<Pane> = leaves.iter().flat_map(|(n, _)| s[*n].tabs().unwrap_or_default().iter().copied()).collect();
     let stash = Stash {
         share,
+        arrangement: arranged(s, NodeIndex::root(), &leaf_rects(s, area), &gone).map(|(place, _)| place),
         leaves: leaves
             .iter()
             .map(|(n, r)| StashLeaf {
@@ -776,76 +810,24 @@ fn hide_side(dock: &mut DockState<Pane>, area: Rect, side: Side) -> Option<Stash
     Some(stash)
 }
 
-/// Put hidden panes back on their side: a column on the left / right edge of the window, or
-/// a row below the 3D views, with the proportions they had.
-fn show_side(dock: &mut DockState<Pane>, stash: &Stash, side: Side) {
-    let leaves: Vec<&StashLeaf> = stash.leaves.iter().filter(|l| !l.tabs.is_empty()).collect();
-    let Some(first) = leaves.first() else { return };
-    let share = stash.share.clamp(0.05, 0.7);
-    let s = dock.main_surface_mut();
-    let [_, mut node] = match side {
-        Side::Left => s.split_left(NodeIndex::root(), share, first.tabs.clone()),
-        Side::Right => s.split_right(NodeIndex::root(), 1.0 - share, first.tabs.clone()),
-        Side::Bottom => {
-            let top = views_root(s);
-            s.split_below(top, 1.0 - share, first.tabs.clone())
-        }
-    };
-    let set_active = |s: &mut Tree<Pane>, node: NodeIndex, k: usize| {
-        if let Node::Leaf { tabs, active, .. } = &mut s[node] {
-            *active = TabIndex(k.min(tabs.len().saturating_sub(1)));
-        }
-    };
-    set_active(s, node, first.active);
-    let mut rest: f32 = leaves.iter().map(|l| l.size.max(1.0)).sum();
-    for pair in leaves.windows(2) {
-        let kept = pair[0].size.max(1.0);
-        let fraction = (kept / rest).clamp(0.05, 0.95);
-        rest -= kept;
-        let [_, new] = match side {
-            Side::Bottom => s.split_right(node, fraction, pair[1].tabs.clone()),
-            _ => s.split_below(node, fraction, pair[1].tabs.clone()),
-        };
-        node = new;
-        set_active(s, node, pair[1].active);
-    }
-}
-
 /// The panes that belong to this side in the first arrangement and are neither on screen nor
-/// hidden by another toggle.
+/// hidden by another toggle. GRAPH comes only when the bottom is asked for (Ctrl+J), where there
+/// is nothing else; showing the left side does not open it uninvited.
 fn home_stash(dock: &DockState<Pane>, hidden: &Hidden, side: Side) -> Option<Stash> {
-    let free: Vec<Pane> = Pane::PANELS.iter().copied().filter(|p| p.home() == Some(side) && !has(dock, *p) && !hidden.panes().any(|h| h == *p)).collect();
+    let free: Vec<Pane> = Pane::PANELS.iter().copied().filter(|p| if *p == Pane::Graph { side == Side::Bottom } else { p.home() == Some(side) }).filter(|p| !has(dock, *p) && !hidden.panes().any(|h| h == *p)).collect();
     if free.is_empty() {
         return None;
     }
     let leaf = |tabs: Vec<Pane>, size: f32| StashLeaf { tabs, active: 0, size };
     Some(match side {
-        Side::Left => Stash { share: 0.19, leaves: vec![leaf(free, 1.0)] },
-        Side::Bottom => Stash { share: 0.28, leaves: vec![leaf(free, 1.0)] },
+        Side::Left => Stash { share: 0.19, leaves: vec![leaf(free, 1.0)], arrangement: None },
+        Side::Bottom => Stash { share: 0.28, leaves: vec![leaf(free, 1.0)], arrangement: None },
         Side::Right => {
-            // Editing tabs on top; selected marker / devices share one place below them.
+            // Editing tabs on top; the others share one place below them.
             let (labels, rest): (Vec<Pane>, Vec<Pane>) = free.into_iter().partition(|p| matches!(p, Pane::Labeling | Pane::EditTools));
-            Stash { share: 0.25, leaves: [(labels, 0.6), (rest, 0.4)].into_iter().filter(|(tabs, _)| !tabs.is_empty()).map(|(tabs, size)| leaf(tabs, size)).collect() }
+            Stash { share: 0.25, leaves: [(labels, 0.6), (rest, 0.4)].into_iter().filter(|(tabs, _)| !tabs.is_empty()).map(|(tabs, size)| leaf(tabs, size)).collect(), arrangement: None }
         }
     })
-}
-
-/// Toggle one side: panes docked there are hidden as a whole; when there are none, the ones
-/// hidden before come back where they were (or, the first time, the side's own panes).
-/// Floating windows and panes stacked on a 3D view are left alone.
-pub fn toggle_side(dock: &mut DockState<Pane>, hidden: &mut Hidden, area: Rect, side: Side) {
-    if let Some(mut stash) = hide_side(dock, area, side) {
-        if let Some(older) = hidden.slot(side).take() {
-            stash.leaves.extend(older.leaves);
-        }
-        *hidden.slot(side) = Some(stash);
-        return;
-    }
-    let before = hidden.slot(side).take();
-    let stash = before.or_else(|| home_stash(dock, hidden, side));
-    if let Some(stash) = stash {
-        show_side(dock, &stash, side);
-    }
 }
 
 // ───────────────────────────── Tab look ─────────────────────────────
@@ -1117,6 +1099,14 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s
 }
 
+/// GRAPH in its place of older versions: below the 3D views (layout tests).
+#[cfg(test)]
+pub(crate) fn graph_below(dock: &mut DockState<Pane>) {
+    hide(dock, Pane::Graph);
+    let top = views_root(dock.main_surface());
+    dock.main_surface_mut().split_below(top, 0.72, vec![Pane::Graph]);
+}
+
 /// Where the 3D views are, as rectangles inside `area` (layout tests).
 #[cfg(test)]
 pub(crate) fn view_rects(dock: &DockState<Pane>, area: Rect) -> Vec<(u8, Rect)> {
@@ -1147,7 +1137,7 @@ mod tests {
         set_editor_layout(&mut another, &layout);
         assert_eq!(editor_layout(&another), layout);
         assert_eq!(views(&another), vec![0, 1, 2]);
-        for pane in [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Devices, Pane::Graph] {
+        for pane in [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph] {
             assert!(has(&another, pane), "panel {pane:?} must remain");
         }
         set_editor_layout(&mut another, &EditorLayout::Empty);
@@ -1184,9 +1174,9 @@ mod tests {
         v
     }
 
-    /// Graph floats by default. Comments and Markersets open on demand.
+    /// Comments and Markersets open on demand.
     fn all(views: &[u8]) -> Vec<Pane> {
-        views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Graph | Pane::Comments | Pane::Markersets | Pane::Labels)).collect()
+        views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Comments | Pane::Markersets | Pane::Labels)).collect()
     }
 
     #[test]
@@ -1196,8 +1186,8 @@ mod tests {
         show(&mut d, Pane::Comments);
         let s = d.main_surface();
         let (node, _) = s.find_tab(&Pane::Selected).unwrap();
-        assert_eq!(s[node].tabs(), Some([Pane::Selected, Pane::Devices, Pane::Comments].as_slice()), "a tab of the selected marker's place, in front");
-        assert!(matches!(&s[node], Node::Leaf { active, .. } if active.0 == 2), "shown in front");
+        assert_eq!(s[node].tabs(), Some([Pane::Selected, Pane::Comments].as_slice()), "a tab of the selected marker's place, in front");
+        assert!(matches!(&s[node], Node::Leaf { active, .. } if active.0 == 1), "shown in front");
         let text = ron::to_string(&d).unwrap();
         let back: DockState<Pane> = ron::from_str(&text).unwrap();
         assert!(has(&back, Pane::Comments) && tabs(&back) == tabs(&d));
@@ -1270,10 +1260,10 @@ mod tests {
     }
 
     #[test]
-    fn default_layout_has_every_pane_but_the_graph_once_and_3d_in_main_window() {
+    fn default_layout_has_every_pane_once_and_3d_in_main_window() {
         let mut d = default_layout();
         assert_eq!(tabs(&d), all(&[0]));
-        assert!(!has(&d, Pane::Graph), "the graph floats over the 3D views");
+        assert!(has(&d, Pane::Graph) && !graph_in_front(&d), "GRAPH waits behind Explorer");
         assert!(d.find_main_surface_tab(&Pane::View(0)).is_some());
         assert_eq!(d.find_active_focused().map(|(_, t)| *t), Some(Pane::View(0)));
     }
@@ -1285,16 +1275,17 @@ mod tests {
         let (explorer, labels, selected) = (rect_of(&d, Pane::Explorer), rect_of(&d, Pane::Labeling), rect_of(&d, Pane::Selected));
         assert!(explorer.right() <= view.left() + 0.5 && explorer.height() == NOMINAL_AREA.height(), "Explorer: left, full height");
         assert!(labels.left() >= view.right() - 0.5 && selected.top() >= labels.bottom() - 0.5, "Labels right, selected marker below it");
+        assert_eq!(explorer, rect_of(&d, Pane::Graph), "GRAPH is a tab beside Explorer");
         assert_eq!(labels, rect_of(&d, Pane::EditTools), "the two editing tabs share a place");
-        assert_eq!(selected, rect_of(&d, Pane::Devices), "selected marker and devices are tabs of one place");
+        assert!(!has(&d, Pane::Devices) && !Pane::PANELS.contains(&Pane::Devices), "Devices is part of GRAPH");
         let s = d.main_surface();
         let (node, _) = s.find_tab(&Pane::Selected).unwrap();
         assert!(matches!(&s[node], Node::Leaf { active, .. } if active.0 == 0), "the selected marker is the shown tab");
         assert_eq!(view.height(), NOMINAL_AREA.height(), "nothing below the 3D view: it is as high as the window");
         assert!(side_open(&d, NOMINAL_AREA, Side::Left) && side_open(&d, NOMINAL_AREA, Side::Right) && !side_open(&d, NOMINAL_AREA, Side::Bottom));
-        // The graph pane, when the user sends the graph back to it: below the views only.
+        // GRAPH below the views, as older versions had it.
         let mut d = d;
-        show(&mut d, Pane::Graph);
+        graph_below(&mut d);
         let (view, graph) = (rect_of(&d, Pane::View(0)), rect_of(&d, Pane::Graph));
         assert!(graph.top() >= view.bottom() - 0.5 && graph.left() == view.left() && graph.right() == view.right(), "panel below the views only");
         assert!(side_open(&d, NOMINAL_AREA, Side::Bottom));
@@ -1326,16 +1317,16 @@ mod tests {
         }
         assert_eq!(tabs(&d), vec![Pane::View(0)]);
         show(&mut d, Pane::Labeling);
-        show(&mut d, Pane::Devices);
+        show(&mut d, Pane::Comments);
         show(&mut d, Pane::Explorer);
         show(&mut d, Pane::Explorer);
-        assert_eq!(tabs(&d), vec![Pane::View(0), Pane::Explorer, Pane::Labeling, Pane::Devices]);
-        assert!(rect_of(&d, Pane::Devices).top() >= rect_of(&d, Pane::Labeling).bottom() - 0.5, "devices comes back on the right, below Labeling");
+        assert_eq!(tabs(&d), vec![Pane::View(0), Pane::Explorer, Pane::Labeling, Pane::Comments]);
+        assert!(rect_of(&d, Pane::Comments).top() >= rect_of(&d, Pane::Labeling).bottom() - 0.5, "comments comes back on the right, below Labeling");
         show(&mut d, Pane::Graph);
         let view = rect_of(&d, Pane::View(0));
-        assert!(rect_of(&d, Pane::Graph).top() >= view.bottom() - 0.5, "the graph pane comes back below the views");
+        assert!(rect_of(&d, Pane::Graph) == rect_of(&d, Pane::Explorer) && (rect_of(&d, Pane::Graph).right() - view.left()).abs() < 0.5, "GRAPH comes back beside Explorer");
         show(&mut d, Pane::Selected);
-        assert_eq!(rect_of(&d, Pane::Selected), rect_of(&d, Pane::Devices), "next to devices, as a tab");
+        assert_eq!(rect_of(&d, Pane::Selected), rect_of(&d, Pane::Comments), "next to comments, as a tab");
         assert!(rect_of(&d, Pane::Selected).top() >= rect_of(&d, Pane::Labeling).bottom() - 0.5);
     }
 
@@ -1377,7 +1368,7 @@ mod tests {
         two_by_two(default_layout(), NOMINAL_AREA);
         two_by_two(default_layout(), wide);
         let mut with_panel = default_layout();
-        show(&mut with_panel, Pane::Graph);
+        graph_below(&mut with_panel);
         two_by_two(with_panel.clone(), NOMINAL_AREA);
         two_by_two(with_panel, wide);
         two_by_two(scene_only(0), wide);
@@ -1421,11 +1412,11 @@ mod tests {
     #[test]
     fn toggles_hide_a_whole_side_and_bring_it_back_where_it_was() {
         let mut d = default_layout();
-        show(&mut d, Pane::Graph);
+        graph_below(&mut d);
         add_view(&mut d, 1, NOMINAL_AREA);
         let before: Vec<(Pane, Rect)> = tabs(&d).into_iter().map(|p| (p, rect_of(&d, p))).collect();
         let mut hidden = Hidden::default();
-        for (side, gone) in [(Side::Left, vec![Pane::Explorer]), (Side::Bottom, vec![Pane::Graph]), (Side::Right, vec![Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Devices])] {
+        for (side, gone) in [(Side::Left, vec![Pane::Explorer]), (Side::Bottom, vec![Pane::Graph]), (Side::Right, vec![Pane::Labeling, Pane::EditTools, Pane::Selected])] {
             toggle_side(&mut d, &mut hidden, NOMINAL_AREA, side);
             assert!(!side_open(&d, NOMINAL_AREA, side));
             assert!(gone.iter().all(|p| !has(&d, *p)), "{side:?} panes are off the screen");
@@ -1446,17 +1437,18 @@ mod tests {
         }
         let s = d.main_surface();
         let (node, _) = s.find_tab(&Pane::Selected).unwrap();
-        assert_eq!(s[node].tabs(), Some([Pane::Selected, Pane::Devices].as_slice()), "tab order kept");
+        assert_eq!(s[node].tabs(), Some([Pane::Selected].as_slice()), "tab order kept");
     }
 
     #[test]
     fn toggle_follows_dragged_panes_and_keeps_the_shown_tab() {
-        // Labeling dragged to the left under Explorer; devices is the shown tab of its place.
+        // Labeling dragged to the left under Explorer; comments is the shown tab of its place.
         let mut d = default_layout();
         hide(&mut d, Pane::Labeling);
         let (node, _) = d.main_surface().find_tab(&Pane::Explorer).unwrap();
         d.main_surface_mut().split_below(node, 0.5, vec![Pane::Labeling]);
-        let loc = d.find_tab(&Pane::Devices).unwrap();
+        show(&mut d, Pane::Comments);
+        let loc = d.find_tab(&Pane::Comments).unwrap();
         d.set_active_tab(loc);
         let mut hidden = Hidden::default();
         toggle_side(&mut d, &mut hidden, NOMINAL_AREA, Side::Left);
@@ -1466,11 +1458,11 @@ mod tests {
         assert!(rect_of(&d, Pane::Labeling).top() >= rect_of(&d, Pane::Explorer).bottom() - 0.5);
         assert!(rect_of(&d, Pane::Labeling).right() <= rect_of(&d, Pane::View(0)).left() + 0.5);
         toggle_side(&mut d, &mut hidden, NOMINAL_AREA, Side::Right);
-        assert!(!has(&d, Pane::Devices) && !has(&d, Pane::Selected));
+        assert!(!has(&d, Pane::Comments) && !has(&d, Pane::Selected));
         toggle_side(&mut d, &mut hidden, NOMINAL_AREA, Side::Right);
         let s = d.main_surface();
-        let (node, _) = s.find_tab(&Pane::Devices).unwrap();
-        assert!(matches!(&s[node], Node::Leaf { active, .. } if active.0 == 1), "devices is still the shown tab");
+        let (node, _) = s.find_tab(&Pane::Comments).unwrap();
+        assert!(matches!(&s[node], Node::Leaf { active, .. } if active.0 == 1), "comments is still the shown tab");
     }
 
     #[test]
@@ -1494,8 +1486,8 @@ mod tests {
         // A pane shown from the menu is no longer hidden; a hidden pane is never doubled.
         hidden.forget(Pane::Graph);
         assert_eq!(hidden, Hidden::default());
-        let mut twice = Hidden { left: Some(Stash { share: 0.2, leaves: vec![StashLeaf { tabs: vec![Pane::Labeling, Pane::Explorer, Pane::View(1)], active: 2, size: 1.0 }] }), ..Hidden::default() };
-        twice.bottom = Some(Stash { share: 0.2, leaves: vec![StashLeaf { tabs: vec![Pane::Explorer], active: 0, size: 1.0 }] });
+        let mut twice = Hidden { left: Some(Stash { share: 0.2, leaves: vec![StashLeaf { tabs: vec![Pane::Labeling, Pane::Explorer, Pane::View(1)], active: 2, size: 1.0 }], arrangement: None }), ..Hidden::default() };
+        twice.bottom = Some(Stash { share: 0.2, leaves: vec![StashLeaf { tabs: vec![Pane::Explorer], active: 0, size: 1.0 }], arrangement: None });
         twice.clean(&d);
         assert_eq!(twice.panes().collect::<Vec<_>>(), vec![Pane::Explorer], "on screen (Labels), 3D view and the second copy are dropped");
         assert!(twice.bottom.is_none());
@@ -1519,13 +1511,13 @@ mod tests {
     fn layout_survives_save_and_load() {
         let mut d = default_layout();
         add_view(&mut d, 2, NOMINAL_AREA);
-        hide(&mut d, Pane::Devices);
-        d.add_window(vec![Pane::Devices]);
+        hide(&mut d, Pane::Selected);
+        d.add_window(vec![Pane::Selected]);
         let mut st = MemStorage::default();
         eframe::set_value(&mut st, "layout", &d);
         let back: DockState<Pane> = eframe::get_value(&st, "layout").expect("layout reads back");
         assert_eq!(tabs(&back), all(&[0, 2]));
-        assert!(back.find_main_surface_tab(&Pane::Devices).is_none(), "floating window kept");
+        assert!(back.find_main_surface_tab(&Pane::Selected).is_none(), "floating window kept");
         let mut st2 = MemStorage::default();
         eframe::set_value(&mut st2, "layout", &sanitize(back));
         assert_eq!(st2.0["layout"], st.0["layout"]);
@@ -1581,7 +1573,7 @@ mod tests {
         let place = ron::to_string(d.get_window_state(retained).unwrap()).unwrap();
         d.add_window(vec![Pane::Labeling]);
         let mut hidden = Hidden {
-            left: Some(Stash { share: 0.2, leaves: vec![StashLeaf { tabs: vec![Pane::Labels, Pane::Labeling, Pane::Comments], active: 2, size: 400.0 }] }),
+            left: Some(Stash { share: 0.2, leaves: vec![StashLeaf { tabs: vec![Pane::Labels, Pane::Labeling, Pane::Comments], active: 2, size: 400.0 }], arrangement: None }),
             ..Hidden::default()
         };
         merge_label_panels(&mut d, &mut hidden);
@@ -1599,7 +1591,7 @@ mod tests {
     #[test]
     fn hidden_labeling_wins_over_a_visible_legacy_panel_and_keeps_active_tabs() {
         let mut d = DockState::new(vec![Pane::View(3), Pane::Labels, Pane::Devices]);
-        let stash = Stash { share: 0.34, leaves: vec![StashLeaf { tabs: vec![Pane::Labels, Pane::Selected, Pane::Labeling, Pane::Comments], active: 1, size: 360.0 }] };
+        let stash = Stash { share: 0.34, leaves: vec![StashLeaf { tabs: vec![Pane::Labels, Pane::Selected, Pane::Labeling, Pane::Comments], active: 1, size: 360.0 }], arrangement: None };
         let mut hidden = Hidden { left: Some(stash), ..Hidden::default() };
         merge_label_panels(&mut d, &mut hidden);
         hidden.clean(&d);
@@ -1618,7 +1610,7 @@ mod tests {
     #[test]
     fn legacy_hidden_label_panel_keeps_its_side_and_version_two_adds_tools_once() {
         let mut d = scene_only(2);
-        let stash = Stash { share: 0.29, leaves: vec![StashLeaf { tabs: vec![Pane::Labels, Pane::Devices], active: 1, size: 480.0 }] };
+        let stash = Stash { share: 0.29, leaves: vec![StashLeaf { tabs: vec![Pane::Labels, Pane::Devices], active: 1, size: 480.0 }], arrangement: None };
         let mut hidden = Hidden { right: Some(stash), ..Hidden::default() };
         hidden = ron::from_str(&ron::to_string(&hidden).unwrap()).unwrap();
         migrate_labeling(&mut d, &mut hidden);

@@ -249,6 +249,8 @@ pub struct Edit {
     pub slot: usize,
     pub file_id: usize,
     pub id: u64,
+    /// The number last shown for it, for a message after the Comment or its file is gone.
+    pub number: usize,
     pub field: Field,
     pub base: Comment,
     /// What is typed in the boxes (Frames: start, end; Text: text).
@@ -273,8 +275,8 @@ pub struct Edit {
 }
 
 impl Edit {
-    pub fn new(slot: usize, file_id: usize, c: &Comment, field: Field, before: crate::views::Selection) -> Edit {
-        Edit { slot, file_id, id: c.id, field, base: c.clone(), start: c.start.to_string(), end: c.end.to_string(), text: c.text.clone(), choice: c.comment_type.clone(), list: Rect::NOTHING, anchor: Rect::NOTHING, before, fresh: true, frame_before: None }
+    pub fn new(slot: usize, file_id: usize, c: &Comment, number: usize, field: Field, before: crate::views::Selection) -> Edit {
+        Edit { slot, file_id, id: c.id, number, field, base: c.clone(), start: c.start.to_string(), end: c.end.to_string(), text: c.text.clone(), choice: c.comment_type.clone(), list: Rect::NOTHING, anchor: Rect::NOTHING, before, fresh: true, frame_before: None }
     }
 }
 
@@ -639,18 +641,18 @@ pub const LINE_FONT: f32 = 12.0;
 pub const GOTO_WORDS: &str = "Double-click # to jump";
 
 /// The line at the top (always one, so the rows do not jump): the edit going on, or why
-/// nothing can be changed here, or what a click and a double click do.
-pub fn top_line(edit: Option<(u64, Field)>, picked: Option<u64>, write: &Result<(), String>) -> (String, Color32) {
+/// nothing can be changed here, or what a click and a double click do. Takes shown numbers, not IDs.
+pub fn top_line(edit: Option<(usize, Field)>, picked: Option<usize>, write: &Result<(), String>) -> (String, Color32) {
     match (edit, write, picked) {
         // The frame boxes can be dragged (v0.17.3): said here, since the pane has no hover text.
-        (Some((id, Field::Frames)), _, _) => (format!("Frames #{id} · Drag ↑ +1 (Shift +10) · Enter save · Esc cancel"), theme::ACCENT),
+        (Some((number, Field::Frames)), _, _) => (format!("Frames #{number} · Drag ↑ +1 (Shift +10) · Enter save · Esc cancel"), theme::ACCENT),
         // The type list is open (type-combo): short, so Comment 2000 fits ~380 pt.
-        (Some((id, Field::Type)), _, _) => (format!("Comment {id} type · ↑ ↓ Enter · Esc close"), theme::ACCENT),
-        (Some((id, field)), _, _) => (format!("Edit Comment {id} {} · Enter save · Esc cancel", field.words()), theme::ACCENT),
+        (Some((number, Field::Type)), _, _) => (format!("Comment {number} type · ↑ ↓ Enter · Esc close"), theme::ACCENT),
+        (Some((number, field)), _, _) => (format!("Edit Comment {number} {} · Enter save · Esc cancel", field.words()), theme::ACCENT),
         // A double click on `#` goes to the comment (v0.27.3): said in every line without an
         // edit, since only `#` does it and there is no hover text.
         (None, Err(why), _) => (format!("고칠 수 없어요: {why} · {GOTO_WORDS}"), theme::WARN),
-        (None, Ok(()), Some(id)) => (format!("Comment {id} · {GOTO_WORDS} · Double-click to edit"), theme::TEXT_DIM),
+        (None, Ok(()), Some(number)) => (format!("Comment {number} · {GOTO_WORDS} · Double-click to edit"), theme::TEXT_DIM),
         (None, Ok(()), None) => (format!("Pick a row · {GOTO_WORDS} · Double-click to edit"), theme::TEXT_DIM),
     }
 }
@@ -684,7 +686,7 @@ fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<E
     let mut edit = edit.as_mut().filter(|e| e.file_id == input.file_id);
     // The line at the top (a long reason wraps; never a hover text).
     if !remote {
-    let (line, color) = top_line(edit.as_ref().map(|e| (e.id, e.field)), input.picked, &input.write);
+    let (line, color) = top_line(edit.as_ref().map(|e| (input.list.number(e.id), e.field)), input.picked.map(|id| input.list.number(id)), &input.write);
     ui.horizontal(|ui| {
         ui.set_min_height(ROW_H);
         ui.add_space(6.0);
@@ -792,7 +794,7 @@ fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<E
                 ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, theme::COMMENT);
             }
             let text_color = if picked { theme::TAB_TEXT_ACTIVE } else { theme::TEXT };
-            cell_text(ui, col.id, &c.id.to_string(), text_color);
+            cell_text(ui, col.id, &input.list.number_at(i).to_string(), text_color);
             let editing = edit.as_deref_mut().filter(|e| e.id == c.id);
             let field = editing.as_ref().map(|e| e.field);
             // Markers: the comment's, or during its marker edit the selection now, in a box.

@@ -1,4 +1,5 @@
 use super::*;
+use super::super::theme;
 use std::sync::Arc;
 
 #[test]
@@ -18,6 +19,11 @@ fn value_zoom_centers_and_clamps_each_axis_and_reset_restores_auto() {
     zoom = ValueZoom::default();
     assert_eq!(zoom.bounds(1, (10.0, 30.0)), (10.0, 30.0));
     assert!(zoom.is_auto());
+    // Six plate lanes, each on its own; past them nothing breaks.
+    zoom.drag(5, -30.0);
+    zoom.drag(6, -30.0);
+    assert_ne!(zoom.bounds(5, (10.0, 30.0)), (10.0, 30.0));
+    for lane in [0, 4, 6] { assert_eq!(zoom.bounds(lane, (10.0, 30.0)), (10.0, 30.0)); }
 }
 
 #[test]

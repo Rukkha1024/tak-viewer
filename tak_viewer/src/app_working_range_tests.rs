@@ -298,7 +298,7 @@ fn tracks_can_seek_and_set_edit_range_outside_the_working_range() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
     app.set_graph_float(false);
-    app.settings.graph_layout = graph::tracks::Layout::Tracks;
+    set_graph(&mut app, graph::tracks::Layout::Tracks);
     app.views[0].data.as_ref().unwrap().prepare_marker_order();
     app.views[0].pb.set_working_range(2, 5, 0.0);
     app.views[0].pb.set_frame(3, 0.0);

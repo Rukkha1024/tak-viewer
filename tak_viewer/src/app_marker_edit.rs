@@ -14,7 +14,8 @@ use tak_core::edit::fill::{FillMethod, FillRequest, FillScope as CoreFillScope, 
 use tak_core::edit::label::{
     next_label_in_order, CreationStreams, LabelEditor, LabelRequest, LabelScope, UnlabelRequest,
 };
-use tak_core::edit::save::{self, FileVersion, SaveOutcome, SaveRequest, TakmSave};
+use tak_core::edit::rescue::{Rescue, SourceState};
+use tak_core::edit::save::{self, FileVersion, Records, SaveOutcome, SaveRequest, TakmSave};
 use tak_core::edit::smooth::{NumericalSmooth, SmoothRequest, SmoothScope as CoreSmoothScope};
 use tak_core::edit::{
     DocumentId, DocumentSnapshot, EditError, EditPatch, EditSelection, LabelKey, NativeContentCheck, PreparedInput,
@@ -39,7 +40,7 @@ pub(super) struct MarkerUi {
     file_id: usize,
     pub(super) pattern_painted_file: Option<usize>,
     pub(super) labeling: LabelingState,
-    tools: EditToolsState,
+    pub(super) tools: EditToolsState,
     job: Option<MarkerJob>,
     save: Option<SaveJob>,
     save_started: Option<Instant>,
@@ -87,7 +88,6 @@ impl MarkerUi {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PanelSetting {
-    Mode(LabelingMode),
     Directions(bool, bool),
     Fragment(bool),
     SpikeLimit(u32),
@@ -103,6 +103,8 @@ pub(super) struct PreparedSession {
     _original_version: Option<FileVersion>,
     pub(super) current_version: Option<FileVersion>,
     creation: Arc<CreationStreams>,
+    /// Everything a full Save As needs when the source is gone or rewritten.
+    pub(super) rescue: Option<Arc<Rescue>>,
 }
 
 #[derive(Clone)]
@@ -259,7 +261,7 @@ impl NativeEditStamp {
         match actual.as_ref() {
             Some(actual) if actual == self => Ok(()),
             Some(actual) if actual.length != self.length || actual.modified != self.modified => {
-                Err("파일을 연 뒤 원본이 바뀌었어요. 다시 열어 주세요.".into())
+                Err(SOURCE_CHANGED.into())
             }
             _ => Err(edit_error(EditError::FileChangedOnDisk)),
         }
@@ -487,6 +489,7 @@ struct EditDone {
     patch: Option<EditPatch>,
     view: Option<tak_core::view_data::ViewData>,
     message: String,
+    detail: String,
     prepared: Option<(tak_core::edit::EditDocument, PreparedSession)>,
     reuse_pattern: Option<(PatternKey, PreparedSolve)>,
     // For a first local edit on Windows, keep writers and replacements out
@@ -571,6 +574,9 @@ struct Saved {
     source_stamp: (PathBuf, u64, Option<SystemTime>),
     /// Prepared on the save worker against the rewritten stream table; no EMG samples read.
     deferred_emg: Result<Option<tak_core::tak::fast_read::AnalogJob>, String>,
+    rescue: Option<Arc<Rescue>>,
+    /// The file on disk had a newer Progress, which the saved file took over.
+    progress: Option<crate::take_progress::State>,
 }
 enum SaveFailure {
     ChoosePath,
@@ -621,9 +627,12 @@ fn edit_reason(message: &str) -> &str {
     }
 }
 
+/// Also true before any edit, when only opening again helps.
+pub(super) const SOURCE_CHANGED: &str = "파일을 연 뒤 원본이 바뀌었거나 옮겨졌어요. File → Save As…로 새 이름에 저장하면 편집한 내용을 모두 남길 수 있어요. 편집한 것이 없으면 다시 열어 주세요.";
+
 fn edit_error(error: EditError) -> String {
     match error {
-        EditError::FileChangedOnDisk => "파일이 바뀌었어요. 다시 열어 주세요.".into(),
+        EditError::FileChangedOnDisk => SOURCE_CHANGED.into(),
         EditError::UnverifiedMarkers(count) => format!("마커 기록 {count}개를 확인할 수 없어 바꿀 수 없어요."),
         EditError::Other(message) => edit_reason(&message).to_owned(),
         EditError::NotLoaded => "파일을 먼저 열어 주세요.".into(),
@@ -651,28 +660,39 @@ pub(super) fn trace_timing(label: &str, start: Instant) {
     }
 }
 
+/// Frame runs an edit left out: short text for the status line and every line for its hover.
+fn left_out<'a>(snapshot: &DocumentSnapshot, skips: impl Iterator<Item = (&'a tak_core::tak::Uid, u32, u32, &'a str)>) -> (String, String) {
+    let parts: Vec<_> = skips.map(|(uid, first, last, reason)| tak_core::edit::LeftOut {
+        name: snapshot.track(uid).map_or("", |t| t.name.as_str()),
+        frames: Some((first, last)),
+        reason: edit_reason(reason),
+    }).collect();
+    tak_core::edit::left_out_text(&parts, "구간")
+}
+
+/// The patch, its status line, and the hover text (what was left out, line by line).
 fn run_marker_command(
     snapshot: &DocumentSnapshot,
     session: &PreparedSession,
     command: MarkerCommand,
     timing: Option<&edit_bench::Timing>,
     prepared_pattern: Option<&PreparedPattern>,
-) -> Result<(Option<EditPatch>, String), String> {
+) -> Result<(Option<EditPatch>, String, String), String> {
     match command {
         MarkerCommand::Definition { key, action, selection } => {
             let patch = snapshot.edit_definition(key, action, selection).map_err(edit_error)?;
             let message = patch.result.message.clone();
-            Ok((Some(patch), message))
+            Ok((Some(patch), message, String::new()))
         }
         MarkerCommand::Merge { up, upper, range, selection } => {
             let editor = LabelEditor::with_creation_streams(&session.creation);
             let patch = tak_core::edit::label::merge_tracks(&editor, snapshot, selection, upper, range, up).map_err(edit_error)?;
             let message = patch.result.message.clone();
-            Ok((Some(patch), message))
+            Ok((Some(patch), message, String::new()))
         }
         MarkerCommand::Delete(request) => {
             let outcome = delete_samples(snapshot, &request).map_err(edit_error)?;
-            Ok((outcome.patch, outcome.result.message))
+            Ok((outcome.patch, outcome.result.message, String::new()))
         }
         MarkerCommand::Label { request, keep_armed } => {
             let mut outcome = LabelEditor::with_creation_streams(&session.creation)
@@ -698,36 +718,17 @@ fn run_marker_command(
                         "선택한 범위에 바꿀 점이 없어요.".into()
                     }
                 });
-            Ok((outcome.patch, message))
+            Ok((outcome.patch, message, String::new()))
         }
         MarkerCommand::Unlabel(request) => {
             let proof = session.creation.verify(snapshot).map_err(edit_error)?;
             let outcome = LabelEditor::with_creation(&proof)
                 .unlabel_with_outcome(snapshot, &request)
                 .map_err(edit_error)?;
-            let message = outcome
-                .patch
-                .as_ref()
-                .map(|p| p.result.message.clone())
-                .unwrap_or_else(|| {
-                    let reasons = outcome
-                        .skipped
-                        .iter()
-                        .map(|s| {
-                            format!(
-                                "{}: {}",
-                                tak_core::tak::uid_hex(&s.uid),
-                                s.reason.message_ko()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    format!(
-                        "Unlabel · 0 tracks · {} skipped · {reasons}",
-                        outcome.skipped.len()
-                    )
-                });
-            Ok((outcome.patch, message))
+            let (short, full) = tak_core::edit::label::skipped_tracks_text(snapshot, &outcome.skipped);
+            let message = outcome.patch.as_ref().map(|p| p.result.message.clone())
+                .unwrap_or_else(|| format!("Unlabel · 0 tracks · {} skipped{short}", outcome.skipped.len()));
+            Ok((outcome.patch, message, full))
         }
         MarkerCommand::Fill {
             method,
@@ -758,20 +759,9 @@ fn run_marker_command(
             } else {
                 outcome.result.message.clone()
             };
-            let skip_limit = if method == FillMethod::PatternBased { 3 } else { usize::MAX };
-            for skip in outcome.skipped.iter().take(skip_limit) {
-                message.push_str(&format!(
-                    " · {} {}–{}: {}",
-                    tak_core::tak::uid_hex(&skip.uid),
-                    skip.first,
-                    skip.last,
-                    edit_reason(&skip.reason)
-                ));
-            }
-            if outcome.skipped.len() > skip_limit {
-                message.push_str(&format!(" · 외 {}구간", outcome.skipped.len() - skip_limit));
-            }
-            Ok((outcome.patch, message))
+            let (short, full) = left_out(snapshot, outcome.skipped.iter().map(|s| (&s.uid, s.first, s.last, s.reason.as_str())));
+            message.push_str(&short);
+            Ok((outcome.patch, message, full))
         }
         MarkerCommand::Smooth {
             scope,
@@ -786,16 +776,9 @@ fn run_marker_command(
                 .smooth_detailed(snapshot, &request)
                 .map_err(edit_error)?;
             let mut message = outcome.result.message.clone();
-            for skip in &outcome.skipped {
-                message.push_str(&format!(
-                    " · {} {}–{}: {}",
-                    tak_core::tak::uid_hex(&skip.uid),
-                    skip.first,
-                    skip.last,
-                    edit_reason(&skip.reason)
-                ));
-            }
-            Ok((outcome.patch, message))
+            let (short, full) = left_out(snapshot, outcome.skipped.iter().map(|s| (&s.uid, s.first, s.last, s.reason.as_str())));
+            message.push_str(&short);
+            Ok((outcome.patch, message, full))
         }
     }
 }
@@ -806,7 +789,7 @@ fn check_local_edit_stamp(path: &Path, stamp: Option<&views::SourceStamp>) -> Re
     let canonical = tak_core::takm::canonical_target(path).map_err(|e| e.to_string())?;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if expected != (canonical.clone(), meta.len(), meta.modified().ok()) {
-        return Err("파일을 연 뒤 원본이 바뀌었어요. 다시 열어 주세요.".into());
+        return Err(SOURCE_CHANGED.into());
     }
     Ok(canonical)
 }
@@ -881,7 +864,7 @@ fn calculate_marker_edit(
     mark(timing, Stamp::CalculationStart);
     let prepared = prepared.filter(|ready| ready.matches(snapshot));
     if prepared.is_some() { mark(timing, Stamp::PreparedHit); }
-    let (patch, message) = run_marker_command(snapshot, session, command, timing, prepared)?;
+    let (patch, message, detail) = run_marker_command(snapshot, session, command, timing, prepared)?;
     trace_timing("edit calculation", started);
     if patch.is_none() { mark(timing, Stamp::CalculationEnd); }
     let rebuilding = Instant::now();
@@ -897,7 +880,7 @@ fn calculate_marker_edit(
         None
     };
     trace_timing("edit view rebuild", rebuilding);
-    Ok(EditDone { patch, view, message, prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })
+    Ok(EditDone { patch, view, message, detail, prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })
 }
 
 fn read_marker_input(
@@ -919,7 +902,7 @@ fn read_marker_input(
         ));
         return Ok(Prepared {
             input,
-            session: PreparedSession { _original_version: None, current_version: None, creation },
+            session: PreparedSession { _original_version: None, current_version: None, creation, rescue: None },
             content: None,
         });
     }
@@ -935,7 +918,7 @@ fn read_local_marker_input(
     prepare_content: bool,
 ) -> Result<Prepared, String> {
     let canonical = check_local_edit_stamp(path, stamp)?;
-    let (input, before, creation, content) =
+    let (input, before, rescue, content) =
         PreparedInput::read_local_edit_with_check(path, canonical, prepare_content).map_err(edit_error)?;
     if !input.matches_shown_take(&data.take) {
         return Err("화면의 마커와 원본이 달라요. 다시 열어 주세요.".into());
@@ -946,7 +929,8 @@ fn read_local_marker_input(
         session: PreparedSession {
             _original_version: Some(before.clone()),
             current_version: Some(before),
-            creation: Arc::new(creation),
+            creation: rescue.creation().clone(),
+            rescue: Some(Arc::new(rescue)),
         },
     })
 }
@@ -982,7 +966,7 @@ fn visible_labels(state: &LabelingState) -> Vec<LabelKey> {
 fn increment_order(state: &LabelingState, target: LabelKey, moving_at_frame: Option<Uid>) -> Vec<LabelKey> {
     if state.increment == IncrementMode::Stay { return Vec::new(); }
     let mut order = if state.increment == IncrementMode::Next {
-        labeling::ordered_labels(state, state.pane_columns)
+        labeling::ordered_labels(state, state.pane_columns.get())
     } else {
         visible_labels(state)
     };
@@ -1009,7 +993,7 @@ fn label_marker_source(view: &View) -> Result<Uid, &'static str> {
 
 impl TakViewerApp {
     pub(super) fn install_remote_marker_session(&mut self,id:DocumentId,creation:Arc<CreationStreams>){
-        self.marker_sessions.entry(id).or_insert(PreparedSession{_original_version:None,current_version:None,creation});
+        self.marker_sessions.entry(id).or_insert(PreparedSession{_original_version:None,current_version:None,creation,rescue:None});
     }
     pub(super) fn select_pattern_for_capture(&mut self, slot: usize) {
         self.refresh_marker_ui(slot);
@@ -1061,7 +1045,6 @@ impl TakViewerApp {
     fn panel_setting(&self, slot: usize, value: &PanelSetting) -> PanelSetting {
         let ui = &self.marker_ui[slot];
         match value {
-            PanelSetting::Mode(_) => PanelSetting::Mode(ui.labeling.mode),
             PanelSetting::Directions(..) => PanelSetting::Directions(ui.labeling.backward, ui.labeling.forward),
             PanelSetting::Fragment(_) => PanelSetting::Fragment(ui.labeling.fragment),
             PanelSetting::SpikeLimit(_) => PanelSetting::SpikeLimit(ui.labeling.spike_limit),
@@ -1081,7 +1064,6 @@ impl TakViewerApp {
         }
         let ui = &mut self.marker_ui[slot];
         match value {
-            PanelSetting::Mode(v) => ui.labeling.mode = *v,
             PanelSetting::Directions(back, fwd) => (ui.labeling.backward, ui.labeling.forward) = (*back, *fwd),
             PanelSetting::Fragment(v) => ui.labeling.fragment = *v,
             PanelSetting::SpikeLimit(v) => ui.labeling.spike_limit = *v,
@@ -1090,6 +1072,19 @@ impl TakViewerApp {
             PanelSetting::Interpolation(v) => ui.tools.interpolation = *v,
             PanelSetting::MaxGap(v) => ui.tools.max_gap = v.clone(),
             PanelSetting::MaxFrequency(v) => ui.tools.max_frequency = v.clone(),
+        }
+    }
+
+    /// One switch for the whole window, so its undo belongs to no view or file.
+    fn set_labeling_mode(&mut self, after: LabelingMode) {
+        let before = self.labeling_mode;
+        if before == after {
+            return;
+        }
+        self.observe(true);
+        self.labeling_mode = after;
+        if !self.no_persist {
+            self.push_history(vec![undo::Part::LabelingMode { before, after }]);
         }
     }
 
@@ -1133,7 +1128,10 @@ impl TakViewerApp {
                 slot,
                 transition,
                 saving: self.marker_saving(slot),
-                retrying_comments: false,
+                // Only Comment writes are on their way: go on by itself once they are done.
+                retrying_comments: self.views[slot].comments.pending > 0 && self.views[slot].comments.failed.is_none()
+                    && self.views[slot].remote.is_none() && !self.views[slot].marker_dirty()
+                    && !self.marker_saving(slot) && !self.marker_job_running(slot),
                 started: self.views[slot].comments.pending_since.into_iter()
                     .chain(self.marker_saving(slot).then_some(self.marker_ui[slot].save_started).flatten())
                     .min().unwrap_or_else(Instant::now),
@@ -1154,7 +1152,7 @@ impl TakViewerApp {
             self.takm_note = Some(("진행 상태를 저장 중이에요. 저장이 끝난 뒤 닫아 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        if self.dirty_prompt.is_some() { return; }
+        if self.dirty_prompt.is_some() || !self.leave_comment_edit(ctx) || !self.finish_strip_note(ctx) { return; }
         for slot in self.open_views() {
             if self.guard_primary_dirty(slot, PendingTransition::Exit) { return; }
             if self.guard_overlay_exit(slot) { return; }
@@ -1309,6 +1307,12 @@ impl TakViewerApp {
         let computing =
             self.marker_job_running(slot) || self.views[slot].edit_refresh.is_some();
         let pending_comments = self.views[slot].comments.pending > 0 && self.views[slot].remote.is_none();
+        let esc = std::mem::take(&mut self.escape.cancel_dirty);
+        // Usually done within a frame or two; do not flash a question the user need not answer.
+        if !esc && prompt.retrying_comments && !saving && pending_comments && prompt.started.elapsed() < Duration::from_millis(300) {
+            ctx.request_repaint_after(Duration::from_millis(15));
+            return;
+        }
         let stalled = (saving || pending_comments) && prompt.started.elapsed() >= Duration::from_secs(10);
         if saving || pending_comments { ctx.request_repaint_after(Duration::from_millis(250)); }
         let name = self.views[slot]
@@ -1352,6 +1356,7 @@ impl TakViewerApp {
                     }
                 });
             });
+        if esc { choice = 3; }
         match choice {
             1 if self.comments_unsaved(slot) => self.retry_comments_and_transition(ctx, slot),
             1 if self.views[slot].marker_dirty() => self.save_markers(ctx, slot, false, true),
@@ -1532,6 +1537,18 @@ impl TakViewerApp {
         }
     }
 
+    /// After an edit: read once what only the source holds (device samples, a TAK's hashes), so
+    /// that a source changed later cannot trap the edits. Nothing is read before the first edit.
+    fn keep_rest_of_source(&self, document: DocumentId) {
+        #[cfg(test)]
+        if self.keep_source_paused { return; }
+        if self.no_persist { return; }
+        let Some(rescue) = self.marker_sessions.get(&document).and_then(|s| s.rescue.clone()) else { return };
+        if rescue.start_fill() {
+            let _ = std::thread::Builder::new().name("keep-source".into()).spawn(move || { let _ = rescue.fill(); });
+        }
+    }
+
     fn choose_marker_save_path(&self, slot: usize) -> Option<PathBuf> {
         let path = self.views[slot].path()?;
         let name = path
@@ -1552,11 +1569,23 @@ impl TakViewerApp {
         save_as: bool,
         close_after: bool,
     ) {
+        self.save_markers_to(ctx, slot, save_as.then_some(Self::choose_marker_save_path), close_after);
+    }
+
+    /// `choose` asks for the new name (Save As), only once a save can start.
+    pub(super) fn save_markers_to(
+        &mut self,
+        ctx: &egui::Context,
+        slot: usize,
+        choose: Option<impl FnOnce(&Self, usize) -> Option<PathBuf>>,
+        close_after: bool,
+    ) {
+        let save_as = choose.is_some();
         self.log_action("save", if save_as { "Save As" } else { "Save" },
             || serde_json::json!({"view": slot + 1, "close_after": close_after}));
         if !self.overlay_owner_scope {
             if let Some((host, index)) = self.overlay_prompt().filter(|(host, _)| *host == slot) {
-                self.with_overlay_owner_at(ctx, host, index, |app| app.save_markers(ctx, slot, save_as, close_after));
+                self.with_overlay_owner_at(ctx, host, index, |app| app.save_markers_to(ctx, slot, choose, close_after));
                 return;
             }
         }
@@ -1579,9 +1608,10 @@ impl TakViewerApp {
             ));
             return;
         }
-        if view.comments.failed.is_some() {
+        // Save As takes the waiting Comments along (`Records`).
+        if view.comments.failed.is_some() && !save_as {
             self.takm_note = Some((
-                "Comment 저장에 실패해 마커 저장을 중단했어요.".into(),
+                "Comment 저장에 실패해 마커 저장을 중단했어요. File → Save As…로 새 이름에 저장하면 모두 남아요.".into(),
                 ctx.input(|i| i.time),
             ));
             return;
@@ -1597,8 +1627,8 @@ impl TakViewerApp {
             self.takm_note = Some(("저장할 마커 편집이 없어요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        let destination = if save_as {
-            let Some(path) = self.choose_marker_save_path(slot) else {
+        let destination = if let Some(choose) = choose {
+            let Some(path) = choose(self, slot) else {
                 return;
             };
             Some(path)
@@ -1644,6 +1674,13 @@ impl TakViewerApp {
                             prompt.saving = false;
                         }
                         continue;
+                    }
+                    if intent.destination.is_some() {
+                        // Save As takes the failed Comments along, so they do not block it.
+                        let tag = self.views[slot].file_id;
+                        for (_, path, _) in self.comment_failed.iter().filter(|(id, _, _)| *id == tag) {
+                            if let Some(writer) = &self.comment_writer { writer.retry(path.clone()); }
+                        }
                     }
                     let Some(barrier) = self
                         .comment_writer
@@ -1693,6 +1730,10 @@ impl TakViewerApp {
                         })
                         .collect();
                     let destination = intent.destination;
+                    let comments: Vec<Comment> = view.comments.list.list().to_vec();
+                    let unwritten: Vec<Event> = self.comment_failed.iter()
+                        .filter(|(tag, _, _)| *tag == view.file_id).map(|(_, _, event)| event.clone()).collect();
+                    let stamp = view.source_stamp.as_ref().and_then(|s| s.lock().ok()?.clone()).map(|(_, len, time)| (len, time));
                     let close_after = intent.close_after;
                     let (tx, rx) = mpsc::channel();
                     let wake = ctx.clone();
@@ -1707,6 +1748,20 @@ impl TakViewerApp {
                                 .map_err(SaveFailure::Other)?;
                             if worker_cancelled.load(std::sync::atomic::Ordering::Acquire) {
                                 return Err(SaveFailure::Other("저장을 취소했어요.".into()));
+                            }
+                            let mut source = source;
+                            let mut expected_source = session.current_version.clone().expect("local version");
+                            let rescue = session.rescue.as_ref().filter(|rescue| *rescue.version() == expected_source);
+                            // No reader of the old file while it is replaced.
+                            let _quiet = rescue.map(|rescue| rescue.pause_fill());
+                            let (mut memory, mut newer) = (None, false);
+                            if let Some(rescue) = rescue.filter(|_| destination.is_some()) {
+                                match rescue.source_state(stamp).map_err(|e| SaveFailure::Other(edit_error(e)))? {
+                                    SourceState::Same => {}
+                                    SourceState::Moved(path, version) => { source = path; expected_source = version; }
+                                    SourceState::NewerProperties(version) => { expected_source = version; newer = true; }
+                                    SourceState::Gone | SourceState::Changed => memory = Some(rescue),
+                                }
                             }
                             let new_default =
                                 destination.is_none() && tak_core::tak::is_take_path(&source);
@@ -1752,9 +1807,9 @@ impl TakViewerApp {
                                     snapshot: snapshot.clone(),
                                     source,
                                     destination,
-                                    expected_source: session.current_version.clone().expect("local version"),
+                                    expected_source,
                                     expected_destination,
-                                }, &worker_cancelled)
+                                }, &memory.map_or(Records::File(&unwritten), |rescue| Records::Memory(rescue, &comments)), &worker_cancelled)
                                 .map_err(|e| SaveFailure::Other(edit_error(e)))?;
                             updated.take.path = outcome.destination.clone();
                             let meta = std::fs::metadata(&outcome.destination)
@@ -1767,7 +1822,13 @@ impl TakViewerApp {
                                     .map_err(|error| format!("저장은 끝났지만 EMG 읽기를 준비하지 못했어요. 파일을 다시 열어 주세요: {error}"))
                                     .and_then(|job| job.map(Some).ok_or_else(|| "저장은 끝났지만 EMG 위치를 찾지 못했어요. 파일을 다시 열어 주세요.".into()))
                             } else { Ok(None) };
+                            let progress = newer.then(|| std::fs::File::open(&outcome.destination).ok()
+                                .and_then(|file| tak_core::tak::progress::read(&file, meta.len(), || true).ok())
+                                .map(|(value, _)| crate::take_progress::State(value))).flatten();
+                            let rescue = Rescue::read(&outcome.destination, &outcome.version).ok().map(Arc::new);
                             Ok(Saved {
+                                rescue,
+                                progress,
                                 outcome,
                                 snapshot,
                                 view: updated,
@@ -1872,6 +1933,7 @@ impl TakViewerApp {
                         }
                         if let Some(session) = self.marker_sessions.get_mut(&document) {
                             session.current_version = Some(saved.outcome.version.clone());
+                            session.rescue = saved.rescue;
                         }
                         self.views[slot].edit_refresh = Some(saved.snapshot.revision());
                         if let Err(error) = self.publish_marker_view(slot, saved.view) {
@@ -1889,6 +1951,13 @@ impl TakViewerApp {
                         } else {
                             self.views[slot].source_stamp = Some(Arc::new(std::sync::Mutex::new(Some(saved.source_stamp))));
                         }
+                        if let Some(progress) = saved.progress {
+                            self.views[slot].set_take_progress(progress, saved.outcome.fixed_len);
+                        }
+                        // Comments that could not be written before are in this file now.
+                        let tag = self.views[slot].file_id;
+                        self.comment_failed.retain(|(id, _, _)| *id != tag);
+                        self.views[slot].comments.failed = None;
                         self.views[slot].comments.take_load(saved.comments);
                         self.views[slot].comments.blocks = Default::default();
                         self.views[slot].comments.spans = Default::default();
@@ -2498,6 +2567,7 @@ impl TakViewerApp {
                             match self.commit_marker_edit(slot, Arc::new(patch)) {
                                 Ok(()) => {
                                     mark(self.edit_bench_timing(slot), Stamp::CommitEnd);
+                                    self.keep_rest_of_source(document);
                                     if let Some(selection) = retained_selection {
                                         self.views[slot].edit_selection = Some(selection);
                                     }
@@ -2529,6 +2599,7 @@ impl TakViewerApp {
                             }
                         }
                         self.marker_ui[slot].detached_job_selection = false;
+                        self.note_detail = (!done.detail.is_empty()).then(|| (done.message.clone(), done.detail));
                         self.takm_note = Some((done.message, ctx.input(|i| i.time)));
                         mark(self.edit_bench_timing(slot), Stamp::Ready);
                     }
@@ -2782,8 +2853,17 @@ impl TakViewerApp {
             });
         }
         ui.labeling.inventory = marker_order::order_label_rows(&mut groups, &data.take, &self.settings);
+        // A legacy list for unrelated labels must not suppress the paired default.
+        let saved = self.settings.marker_order_for(marker_order::CONVENTIONAL);
+        ui.labeling.saved_columns = self.settings.marker_orders.contains_key(marker_order::SIDES[0])
+            .then(|| marker_order::SIDES.map(|k| self.settings.marker_orders.get(k).cloned().unwrap_or_default()));
+        ui.labeling.conventional_custom = !saved.is_empty() && groups.iter().any(|group| {
+            group.order_scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(marker_order::CONVENTIONAL))
+                && group.labels.iter().any(|row| saved.iter().any(|name| name.eq_ignore_ascii_case(&row.name)))
+        });
         unlabeled.sort_by_key(|row| row.name.starts_with("FKA-"));
         ui.labeling.view_slot = slot;
+        ui.labeling.mode = self.labeling_mode;
         ui.labeling.increment = self.settings.labeling_increment;
         ui.labeling.link_to_3d = self.settings.labeling_link;
         ui.labeling.linked_pick = view.labels.linked_pick;
@@ -2868,11 +2948,14 @@ impl TakViewerApp {
             preview_menu: self.auto.as_ref().and_then(|shot| shot.output.marker_order.as_ref())
                 .is_some_and(|order| order.pane == crate::shot_output::MarkerOrderPane::Menu),
             can_reset: self.labeling_reorder && self.labeling_order_scopes(slot)
-                .any(|scope| !self.settings.marker_order_for(scope).is_empty()),
+                .any(|scope| !self.settings.marker_order_for(scope).is_empty()
+                    || scope.eq_ignore_ascii_case(marker_order::CONVENTIONAL)
+                        && self.settings.marker_orders.contains_key(marker_order::SIDES[0])),
             can_add: self.labeling_reorder && !self.open_marker_names().is_empty(),
         };
         let action = if empty {
-            labeling::show(ui, &LabelingState::default(), reorder)
+            let state = LabelingState { mode: self.labeling_mode, ..Default::default() };
+            labeling::show_with_split(ui, &state, reorder, &mut self.settings.label_split)
         } else {
             let target = self.views[slot].labels.scroll_to.take().and_then(|index| {
                 self.views[slot].data.as_ref()?.markers.get(index).map(|m| m.uid)
@@ -2881,9 +2964,8 @@ impl TakViewerApp {
                 self.marker_ui[slot].labeling.scroll_to_track = target;
             }
             if !reorder.enabled && !ui.is_sizing_pass() {
-                self.marker_ui[slot].labeling.pane_columns = crate::ui::panels::label_columns(ui.available_width());
             }
-            labeling::show(ui, &self.marker_ui[slot].labeling, reorder)
+            labeling::show_with_split(ui, &self.marker_ui[slot].labeling, reorder, &mut self.settings.label_split)
         };
         self.marker_ui[slot].labeling.scroll_to = None;
         self.marker_ui[slot].labeling.scroll_to_track = None;
@@ -2929,7 +3011,11 @@ impl TakViewerApp {
         view.selected = selected.iter().copied().collect();
         view.selection_order = selected;
         view.primary = view.selection_order.last().copied();
-        view.labels.scroll_to = view.primary;
+        view.labels.scroll_to = if list == MarkerList::Unlabeled && uid.is_some() {
+            None
+        } else {
+            view.primary
+        };
     }
 
     pub(super) fn labeling_action(&mut self, ctx: &egui::Context, slot: usize, action: LabelingAction) {
@@ -2942,6 +3028,15 @@ impl TakViewerApp {
                     let pane = &mut self.marker_ui[slot].labeling;
                     pane.definition_order = false;
                     pane.coverage_sort = [None; 2];
+                }
+                return;
+            }
+            LabelingAction::MoveColumn { parent, name, side, before } => {
+                let pane = &self.marker_ui[slot].labeling;
+                if let Some(columns) = pane.move_column(*parent, name, *side, before.as_deref()) {
+                    let mut orders = self.settings.marker_orders.clone();
+                    orders.extend(marker_order::SIDES.map(String::from).into_iter().zip(columns));
+                    self.set_marker_orders(orders, false);
                 }
                 return;
             }
@@ -2958,6 +3053,9 @@ impl TakViewerApp {
             LabelingAction::UseFileOrder => {
                 let mut orders = self.settings.marker_orders.clone();
                 for scope in self.labeling_order_scopes(slot) {
+                    if scope.eq_ignore_ascii_case(marker_order::CONVENTIONAL) {
+                        for key in marker_order::SIDES { orders.remove(key); }
+                    }
                     let saved = marker_order::saved_scope(&orders, scope);
                     if self.settings.marker_order.is_empty() {
                         if let Some(key) = saved.cloned() {
@@ -2982,6 +3080,10 @@ impl TakViewerApp {
                     }
                 }
                 self.set_marker_orders(orders, false);
+                return;
+            }
+            LabelingAction::SetMode(mode) => {
+                self.set_labeling_mode(*mode);
                 return;
             }
             LabelingAction::SetIncrement(mode) => {
@@ -3049,20 +3151,15 @@ impl TakViewerApp {
             self.unlabel_selected(ctx, slot);
             return;
         }
-        if let LabelingAction::SelectLabel { key: Some(key), .. } = &action {
-            let pane = &self.marker_ui[slot].labeling;
-            if !pane.link_to_3d && pane.asset_filter.is_none()
-                && pane.assets.iter().any(|a| a.uid == key.parent)
-            {
-                self.change_panel_setting(slot, PanelSetting::Asset(Some(key.parent)));
-            }
-        }
         let setting = match &action {
             LabelingAction::SortColumn(column) => {
                 self.marker_ui[slot].labeling.sort_column(*column);
                 return;
             }
-            LabelingAction::SetMode(v) => Some(PanelSetting::Mode(*v)),
+            LabelingAction::SortUnlabeled => {
+                self.marker_ui[slot].labeling.cycle_unlabeled_sort();
+                return;
+            }
             LabelingAction::SetBackward(v) => Some(PanelSetting::Directions(*v, !*v || self.marker_ui[slot].labeling.forward)),
             LabelingAction::SetForward(v) => Some(PanelSetting::Directions(!*v || self.marker_ui[slot].labeling.backward, *v)),
             LabelingAction::SetFragment(v) => Some(PanelSetting::Fragment(*v)),
@@ -3079,8 +3176,9 @@ impl TakViewerApp {
         let ui = &mut self.marker_ui[slot].labeling;
         let view = &mut self.views[slot];
         match action {
-            LabelingAction::SortColumn(_) | LabelingAction::SetReorder(_)
+            LabelingAction::SortColumn(_) | LabelingAction::SortUnlabeled | LabelingAction::SetReorder(_)
             | LabelingAction::MoveLabel { .. }
+            | LabelingAction::MoveColumn { .. }
             | LabelingAction::UseFileOrder
             | LabelingAction::AddOpenNames
             | LabelingAction::SetMode(_)
@@ -3098,7 +3196,7 @@ impl TakViewerApp {
             LabelingAction::FrameSelected => view.focus_selected(),
             LabelingAction::StepLabel { forward } => {
                 view.labels.list_selection[MarkerList::Named.index()].end_range();
-                let keys = visible_labels(ui);
+                let keys: Vec<_> = ui.displayed_order(false).into_iter().filter_map(|row| row.key).collect();
                 let next = match view.armed_label.and_then(|key| keys.iter().position(|k| *k == key)) {
                     Some(i) => {
                         if forward {
@@ -3152,6 +3250,7 @@ impl TakViewerApp {
                     .and_then(|data| data.markers.iter().position(|m| m.uid == uid))
                 {
                     view.select(index, additive);
+                    view.labels.scroll_to = None;
                     let order = ui.track_order(MarkerList::Unlabeled);
                     view.labels.list_selection[MarkerList::Unlabeled.index()].apply(&order, &[uid], Some(uid), SelectionGesture::Plain);
                 }
@@ -3233,41 +3332,8 @@ impl TakViewerApp {
         let (first, last) = view.range.unwrap_or((data.start_frame, data.end_frame));
         let (Ok(first), Ok(last), Ok(current_frame)) =
             (u32::try_from(first), u32::try_from(last), u32::try_from(view.pb.frame)) else { return };
-        self.marker_delete = Some((slot, view.file_id, DeleteRequest {
-            selection, range: Some((first, last)), current_frame,
-        }));
-        ctx.request_repaint();
-    }
-
-    pub(super) fn marker_delete_dialog(&mut self, ctx: &egui::Context) {
-        let Some((slot, file, _)) = self.marker_delete else { return };
-        if self.dirty_prompt.is_some() || self.views[slot].file_id != file || !self.open_views().contains(&slot) {
-            self.marker_delete = None;
-            return;
-        }
-        let screen = ctx.screen_rect();
-        egui::Area::new("marker delete backdrop".into())
-            .order(egui::Order::Foreground).fixed_pos(screen.min).movable(false)
-            .show(ctx, |ui| {
-                ui.allocate_rect(screen, egui::Sense::click_and_drag());
-                ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(90));
-            });
-        let mut answer = None;
-        egui::Window::new("Delete Confirmation")
-            .order(egui::Order::Foreground).collapsible(false).resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label("Delete selected markers?");
-                ui.label("(for labeled markers this removes marker data only)");
-                ui.horizontal(|ui| {
-                    if ui.button("Yes").clicked() { answer = Some(true); }
-                    if ui.button("No").clicked() { answer = Some(false); }
-                });
-            });
-        if let Some(yes) = answer {
-            let (_, _, request) = self.marker_delete.take().unwrap();
-            if yes { self.start_marker_command(ctx, slot, MarkerCommand::Delete(request)); }
-        }
+        let request = DeleteRequest { selection, range: Some((first, last)), current_frame };
+        self.start_marker_command(ctx, slot, MarkerCommand::Delete(request));
     }
 
     pub(super) fn delete_selected(&mut self, ctx: &egui::Context, slot: usize) {
@@ -3294,6 +3360,10 @@ impl TakViewerApp {
     }
 
     pub(super) fn assign_point_label(&mut self, ctx: &egui::Context, slot: usize, source: Uid, target: LabelKey, keep_armed: bool) {
+        if self.labeling_reorder {
+            self.takm_note = Some((labeling::LABEL_REORDER.into(), ctx.input(|i| i.time)));
+            return;
+        }
         self.refresh_marker_ui(slot);
         let view = &self.views[slot];
         let ui = &self.marker_ui[slot].labeling;
@@ -3439,19 +3509,13 @@ impl TakViewerApp {
         }
         let slot = self.active;
         self.refresh_marker_ui(slot);
-        if exact_key(ctx, Key::Q, false, false, false) {
-            self.labeling_action(ctx, slot, LabelingAction::SetMode(LabelingMode::Select));
-        }
-        if exact_key(ctx, Key::D, false, true, false) {
-            self.unlabel_selected(ctx, slot);
-        }
-        if exact_key(ctx, Key::D, false, false, false) {
-            let mode = if self.marker_ui[slot].labeling.mode == LabelingMode::QuickLabel {
-                LabelingMode::Select
-            } else {
-                LabelingMode::QuickLabel
-            };
+        // Motive live row MOT-Q2: D toggles like Q.
+        if exact_key(ctx, Key::Q, false, false, false) || exact_key(ctx, Key::D, false, false, false) {
+            let mode = self.labeling_mode.toggled();
             self.labeling_action(ctx, slot, LabelingAction::SetMode(mode));
+        }
+        if exact_key(ctx, Key::D, false, true, false) && !self.edit_key_refused(ctx, "Unlabel") {
+            self.unlabel_selected(ctx, slot);
         }
         if exact_key(ctx, Key::S, false, false, false) {
             self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: true });
@@ -3459,7 +3523,7 @@ impl TakViewerApp {
         if exact_key(ctx, Key::A, false, false, false) {
             self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: false });
         }
-        if exact_key(ctx, Key::C, false, true, false) {
+        if exact_key(ctx, Key::C, false, true, false) && !self.edit_key_refused(ctx, "Fill") {
             self.fill_markers(
                 ctx,
                 slot,
@@ -3467,7 +3531,7 @@ impl TakViewerApp {
                 FillMethod::PatternBased,
             );
         }
-        if exact_key(ctx, Key::C, false, false, false) {
+        if exact_key(ctx, Key::C, false, false, false) && !self.edit_key_refused(ctx, "Fill") {
             self.fill_markers(
                 ctx,
                 slot,
@@ -3475,13 +3539,13 @@ impl TakViewerApp {
                 FillMethod::Cubic,
             );
         }
-        if exact_key(ctx, Key::X, true, false, true) {
+        if exact_key(ctx, Key::X, true, false, true) && !self.edit_key_refused(ctx, "Smooth") {
             self.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksAllFrames);
         }
-        if exact_key(ctx, Key::X, false, true, false) {
+        if exact_key(ctx, Key::X, false, true, false) && !self.edit_key_refused(ctx, "Smooth") {
             self.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksSelectedRange);
         }
-        if exact_key(ctx, Key::X, false, false, false) {
+        if exact_key(ctx, Key::X, false, false, false) && !self.edit_key_refused(ctx, "Smooth") {
             self.smooth_markers(ctx, slot, edit_tools::SmoothScope::SelectedRange);
         }
     }
@@ -3528,6 +3592,27 @@ mod integration_tests {
 
     pub(super) fn settled(app: &TakViewerApp) -> bool {
         app.marker_ui[0].job.is_none() && app.views[0].edit_refresh.is_none()
+    }
+
+    #[test]
+    fn free_list_clicks_keep_scroll() {
+        let ctx = egui::Context::default();
+        let mut app = labeling_app(&ctx);
+        let mut take = views::sample_take("free.tak", &["A", "B", "C"]);
+        for tr in &mut take.trajectories { tr.kind = MarkerKind::Unlabeled; }
+        let (_tx, rx) = mpsc::channel();
+        app.views[0].show(ViewData::build(take), rx, 11, 1.0, 0.0);
+        app.refresh_marker_ui(0);
+        let list = MarkerList::Unlabeled;
+        let ids = app.marker_ui[0].labeling.track_order(list);
+        for (i, gesture) in [(0, SelectionGesture::Plain), (1, SelectionGesture::Toggle),
+            (2, SelectionGesture::Range { additive: false })] {
+            let action = if i == 0 { LabelingAction::SelectUnlabeled { uid: ids[i], additive: false } }
+                else { LabelingAction::SelectTracks { list, uid: Some(ids[i]), gesture } };
+            app.labeling_action(&ctx, 0, action);
+            assert_eq!(app.views[0].primary, Some(i));
+            assert_eq!(app.views[0].labels.scroll_to, None);
+        }
     }
 
     // live2 §5. Missing free point replaces both named selections.
@@ -3579,6 +3664,7 @@ mod integration_tests {
         let ctx = egui::Context::default();
         let mut app = labeling_app(&ctx);
         app.settings.scene.names = false;
+        app.labeling_mode = LabelingMode::QuickLabel;
         app.views[0].armed_label = Some(LabelKey { parent: [7; 16], slot: 1 });
         assert!(motive_scene_text(&mut app, &ctx).iter().any(|s| s == "A"));
         app.views[0].armed_label = None;
@@ -3630,21 +3716,23 @@ mod integration_tests {
 
     #[test]
     // live2 §9
-    fn live2_q_selects_and_shift_d_preserves_mode_d_toggles() {
+    fn q_and_d_toggle_and_shift_d_preserves_mode() {
         let ctx = egui::Context::default();
         let mut app = labeling_app(&ctx);
         use LabelingMode::{QuickLabel, Select};
         for (key, modifiers, expected) in [
-            (Key::Q, Modifiers::NONE, Select),
+            (Key::D, Modifiers::SHIFT, Select),
             (Key::D, Modifiers::NONE, QuickLabel),
             (Key::D, Modifiers::SHIFT, QuickLabel),
             (Key::D, Modifiers::NONE, Select),
+            (Key::Q, Modifiers::NONE, QuickLabel),
+            (Key::Q, Modifiers::NONE, Select),
             (Key::D, Modifiers::SHIFT, Select),
             (Key::D, Modifiers::NONE, QuickLabel),
         ] {
             let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
             let _ = ctx.run(egui::RawInput { events: vec![event], modifiers, ..Default::default() }, |ctx| app.marker_keys(ctx));
-            assert_eq!(app.marker_ui[0].labeling.mode, expected, "{key:?} {modifiers:?}");
+            assert_eq!(app.labeling_mode, expected, "{key:?} {modifiers:?}");
         }
     }
 
@@ -3986,7 +4074,8 @@ mod integration_tests {
                     wait_for(&ctx, &mut app, settled);
                 }
                 let status = &app.takm_note.as_ref().unwrap().0;
-                assert_eq!(status, "Pattern Based · 마커 1개 · 점 1501개 채움 · 빈 구간 0개 남음 · 긴 구간 보정으로 오차 추정을 표시하지 않은 구간 1개");
+                let marker = &app.views[0].data.as_ref().unwrap().markers[app.views[0].primary.unwrap()].name;
+                assert_eq!(status, &format!("Pattern Based · {marker} · 점 1501개 채움 · 빈 구간 0개 남음 · 긴 구간 보정으로 오차 추정을 표시하지 않은 구간 1개"));
                 let snapshot = document.lock().unwrap().snapshot();
                 let samples = &snapshot.track(&oracle.uid).unwrap().samples;
                 let view = app.views[0].data.as_ref().unwrap();
@@ -4266,7 +4355,7 @@ mod integration_tests {
         app.close_view(0);
         assert!(app.dirty_prompt.is_none());
         app.observe(true);
-        tx.send(Ok(EditDone { patch: Some(patch), view: Some(rebuilt), message: "completed after close".into(), prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })).unwrap_or_else(|_| panic!("edit worker was lost"));
+        tx.send(Ok(EditDone { patch: Some(patch), view: Some(rebuilt), message: "completed after close".into(), detail: String::new(), prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })).unwrap_or_else(|_| panic!("edit worker was lost"));
         app.poll_overlay_marker_work(&ctx);
         let session = app.views[1].overlay_owner().unwrap().edit_document.as_ref().unwrap().clone();
         assert_eq!(session.lock().unwrap().revision(), after.revision());
@@ -4472,7 +4561,7 @@ mod integration_tests {
         let destination = std::env::temp_dir().join(format!("hidden_save_result_{}_{}.takm", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let mut saved_view = app.views[0].data.as_ref().unwrap().rebuild_markers(&snapshot).unwrap();
         saved_view.take.path = destination.clone();
-        tx.send(SaveMessage::Done(Ok(Saved {
+        tx.send(SaveMessage::Done(Ok(Saved { rescue: None, progress: None,
             outcome: SaveOutcome { destination: destination.clone(), written_revision: snapshot.revision(), fixed_len: 0,
                 version: FileVersion::capture(&destination).unwrap() },
             snapshot, view: saved_view,
@@ -4584,7 +4673,7 @@ mod integration_tests {
         assert!(nonplate.iter().any(|&device| expected.analog[device].channels.iter().any(|channel| !channel.values.is_empty())));
         app.switch_layout_tab_internal(source_tab);
         assert!(deferred_empty(&app.views[0]));
-        app.views[0].devices.request_emg = true;
+        app.views[0].graph.request_emg = true;
         app.views[0].request_emg(&ctx);
         wait_for(&ctx, &mut app, |app| app.views[0].data.as_ref().is_some_and(|data| !data.emg_pending)
             || app.views[0].emg_failure.is_some());
@@ -4646,7 +4735,7 @@ mod integration_tests {
     fn transferring_marker_workers_keeps_receiver_settings_and_rebinds_poll_identity() {
         let mut source = MarkerUi::default();
         let mut target = MarkerUi::default();
-        target.labeling.mode = LabelingMode::Select;
+        target.labeling.fragment = true;
         target.tools.max_gap = "17".into();
         let document = tak_core::edit::EditDocument::unloaded("move.tak".into());
         let (_tx, rx) = mpsc::channel();
@@ -4655,7 +4744,7 @@ mod integration_tests {
         assert!(!source.has_pending_work());
         assert!(target.has_marker_job());
         assert_eq!(target.file_id, 81);
-        assert_eq!(target.labeling.mode, LabelingMode::Select);
+        assert!(target.labeling.fragment);
         assert_eq!(target.tools.max_gap, "17");
         assert!(target.detached_job_selection);
     }
@@ -4995,11 +5084,72 @@ mod integration_tests {
         assert_eq!(app.settings.marker_orders.len(), 1);
     }
 
+    #[test]
+    fn conventional_columns_migrate_move_and_reset() {
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.settings = ron::from_str(r#"(marker_orders: {"set:Conventional Full Body (39)": ["T10","RBAK","CLAV","C7"]})"#).unwrap();
+        app.settings.migrate();
+        let [left, right] = marker_order::SIDES;
+        assert_eq!(app.settings.marker_orders[left], ["T10","RBAK","C7"]);
+        assert_eq!(app.settings.marker_orders[right], ["CLAV"]);
+        let mut take = order_take("order.takm", Some("Conventional Full Body (39)"), 11, "Local", "RExtra", "B2");
+        take.assets[0].model.as_mut().unwrap().inventory = vec![1,2,3,4,5,6,7,-1,-2];
+        show_order_take(&mut app, 0, take);
+        let parent = [11;16];
+        let drag = |app: &mut TakViewerApp, name: &str, side, before: Option<&str>| {
+            app.labeling_action(&ctx, 0, LabelingAction::MoveColumn {
+                parent, name: name.into(), side, before: before.map(str::to_owned),
+            });
+            app.refresh_marker_ui(0);
+        };
+        drag(&mut app, "C7", 1, Some("RExtra"));
+        assert_eq!(app.settings.marker_orders[right], ["CLAV","C7","RExtra"]);
+        assert!(app.settings.marker_orders[left].contains(&"RBAK".to_owned()));
+        drag(&mut app, "RExtra", 0, None);
+        assert_eq!(app.settings.marker_orders[left].last().unwrap(), "RExtra");
+        drag(&mut app, "Local", 0, Some("T10"));
+        let mut copy: Settings = ron::from_str(&ron::to_string(&app.settings).unwrap()).unwrap();
+        copy.migrate();
+        assert_eq!(copy.marker_orders, app.settings.marker_orders);
+        let pane = &mut app.marker_ui[0].labeling;
+        pane.filter = "nonsense".into();
+        pane.coverage_sort = [Some(true), None];
+        let slots = pane.conventional_slots(parent).unwrap();
+        let inventory = [1,2,3,4,5,6,7,-1,-2];
+        assert_eq!(markersets::display_slots(pane, parent, &inventory).as_ref(), &[-1,7,1,2,4,5,6,-2,3]);
+        assert_eq!(markersets::display_slots(pane, [99;16], &inventory).as_ref(), &inventory);
+        assert_eq!(slots[0], -1);
+        assert_eq!(slots.last(), Some(&3));
+        crate::app::scene_marker_menu::check_columns(pane, app.views[0].data.as_ref().unwrap(), &slots);
+        app.labeling_action(&ctx, 0, LabelingAction::UseFileOrder);
+        assert!(!app.settings.marker_orders.contains_key(left));
+        assert!(!app.settings.marker_orders.contains_key(right));
+    }
+
+    #[test]
+    fn use_file_order_restores_conventional_layout() {
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let take = order_take("order.takm", Some("Conventional Full Body (39)"), 11, "Local", "A2", "B2");
+        app.settings.marker_orders.insert("set:Conventional Full Body (39)".into(), vec!["T10".into()]);
+        show_order_take(&mut app, 0, take);
+        let slots = |app: &TakViewerApp| visible_labels(&app.marker_ui[0].labeling)
+            .into_iter().filter(|k| k.parent == [11; 16]).map(|k| k.slot).collect::<Vec<_>>();
+        assert_eq!(slots(&app)[0], 7);
+        app.labeling_action(&ctx, 0, LabelingAction::UseFileOrder);
+        app.refresh_marker_ui(0);
+        assert_eq!(&slots(&app)[..2], &[3, 7]);
+        app.settings.marker_order = vec!["LG-B".into()];
+        app.refresh_marker_ui(0);
+        assert_eq!(&slots(&app)[..2], &[3, 7]);
+    }
+
     // live2 §1 and §6. Optional local survey fixture stays outside the public workspace.
 
     // live2 §1, shots 06–07 and 33. FKA names already supplied by fixture.
     #[test]
-    fn live2_all_click_and_free_order() {
+    fn unlinked_list_click_keeps_all_and_free_order() {
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
         let mut take = order_take("order.tak", None, 11, "Local", "A2", "B2");
@@ -5012,7 +5162,8 @@ mod integration_tests {
         let key = row.key;
         app.labeling_action(&ctx, 0, LabelingAction::SelectLabel { key, track_uid: row.track_uid, additive: false });
         let pane = &app.marker_ui[0].labeling;
-        assert_eq!(pane.asset_filter, Some(key.unwrap().parent));
+        assert_eq!(pane.shown_asset(), None);
+        assert!(visible_labels(pane).iter().any(|k| k.parent != key.unwrap().parent));
         assert_eq!(pane.unlabeled.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Unlabeled 5009", "FKA-Z", "FKA-A"]);
     }
 
@@ -5188,7 +5339,7 @@ mod integration_tests {
         let mut app = labeling_app(&ctx);
         app.views[0].labels.filter = "A".into();
         app.views[0].labels.collapsed.insert(0);
-        app.marker_ui[0].labeling.mode = LabelingMode::Select;
+        app.labeling_mode = LabelingMode::QuickLabel;
         app.refresh_marker_ui(0);
         assert_eq!(app.marker_ui[0].labeling.filter, "A");
         assert!(app.marker_ui[0].labeling.groups[0].collapsed);
@@ -5207,7 +5358,7 @@ mod integration_tests {
         assert!(app.views[0].labels.filter.is_empty());
         assert!(!app.views[0].labels.collapsed.contains(&0));
         assert!(app.marker_ui[0].labeling.filter.is_empty());
-        assert_eq!(app.marker_ui[0].labeling.mode, LabelingMode::QuickLabel);
+        assert_eq!(app.marker_ui[0].labeling.mode, LabelingMode::QuickLabel, "the window keeps the last choice");
         assert!(app.views[0].labels.collapsed.contains(&2), "unlabeled retains its default fold");
     }
 
@@ -5222,7 +5373,6 @@ mod integration_tests {
         app.refresh_marker_ui(0);
         app.observe(false);
         let changes = [
-            PanelSetting::Mode(LabelingMode::Select),
             PanelSetting::Directions(false, true),
             PanelSetting::Fragment(true),
             PanelSetting::SpikeLimit(45),
@@ -5352,7 +5502,7 @@ mod integration_tests {
         let destination = std::env::temp_dir().join(format!("editor_batch_saved_{}.takm", std::process::id()));
         let mut saved_view = labeling_data(destination.to_str().unwrap());
         saved_view.edit_revision = Some(snapshot.revision());
-        let saved = Saved {
+        let saved = Saved { rescue: None, progress: None,
             outcome: SaveOutcome { destination: destination.clone(), written_revision: snapshot.revision(), fixed_len: 0, version: FileVersion::capture(&destination).unwrap() },
             snapshot,
             view: saved_view,
@@ -5603,14 +5753,14 @@ mod integration_tests {
 
         let mut editing = app(&ctx);
         let comment = Comment { id: 4, markers: vec![], start: 0, end: 1, comment_type: String::new(), type_meaning: None, text: "draft".into() };
-        editing.comment_edit = Some(comment_list::Edit::new(0, 10, &comment, Field::Markers, editing.views[0].selection()));
+        editing.comment_edit = Some(comment_list::Edit::new(0, 10, &comment, 1, Field::Markers, editing.views[0].selection()));
         press(&ctx, &mut editing, Modifiers::NONE);
         assert!(editing.marker_ui[0].job.is_none());
         assert!(editing.comment_edit.is_some());
 
         let mut normal = app(&ctx);
         press(&ctx, &mut normal, Modifiers::NONE);
-        assert!(normal.marker_delete.is_some() && normal.marker_ui[0].job.is_none());
+        assert!(normal.marker_job_running(0));
     }
 
 
@@ -5762,8 +5912,8 @@ mod integration_tests {
         frame(&ctx, &mut app, vec![key(Key::A, control), key(Key::Delete, Modifiers::NONE)]);
         let expected = std::collections::BTreeSet::from([[1; 16], [2; 16]]);
         assert_eq!(app.views[0].edit_selection_state().selected, expected);
-        match &app.marker_delete {
-            Some((0, _, request)) => {
+        match &app.marker_ui[0].job {
+            Some(MarkerJob::Prepare { command: MarkerCommand::Delete(request), .. }) => {
                 assert_eq!(request.selection.selected, expected,
                     "Delete must capture the Ctrl+A selection from this same App frame");
             }

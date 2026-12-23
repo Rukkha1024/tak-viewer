@@ -1,36 +1,45 @@
-# Devices grid
+# GRAPH cells
 
-Standalone arrangement contract; numeric processing → [device-filter.md](device-filter.md). Approved Figma `ihdCliNxdtoMucIjjcjR3w`, page `111:184`, frame `378:882`, card `378:885`. Synchronization is paused for this approved frame. Keep it read-only.
+Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Numeric processing → [device-filter.md](device-filter.md). Approved Figma `ihdCliNxdtoMucIjjcjR3w`, page `111:184`: cells `시안 3 보강`. Keep read-only. The older grid frame `378:882` no longer exists. Current samples: page `269:700`, section `394:462`.
 
-## Placement
+## Cells
 
-- Devices offers square grids 1×1 through4×4, foldable device/channel list and saved presets. Place cells by dragging a device/channel name or a cell chip. Graph click and drag seek. Painted six-dot grips, grab cursor and pointer ghost identify drag sources. Empty cells get accent dashes; every receiving cell gets15% accent fill. Occupied target previews `Replace: <name>`. Cell-chip drop swaps occupied cells or moves into empty cells. Dim × stays visible at chip end, brighter on hover.
-- Drop whole plate → Fx/Fy/Fz; plate channel → selected lane only; other analog channel → single signal. Whole analog device replaces target, then fills later empty cells in channel order, preserving other occupied cells.
-- Resize keeps reading-order cells within new cap, discards overflow. Plate-row 3D toggles floating plate; scene plate click still works. Plate-cell hover shows current Fz and max |Fz| from prepared data.
-- Start on the graph to click/drag and seek; wheel zooms; middle drag pans; double-click restores full range. Empty cell says Drop here; unresolved saved identity says Not in this file.
-- Arrangement belongs to each open view/file; file replacement resets it. Grid size/place/replace/swap/move/clear/Fill grid/preset load and manual list fold use app undo/redo, per view. One gesture = one action; status confirms cell change with Ctrl+Z hint. Automatic initialization/folding adds no action. Only changed cells rebuild; unchanged graph state survives resize/place/preset load.
-- Analog-row `Fill grid` replaces arrangement with first16 channels in order; smallest square covering count, cap4×4 (8→3×3,16/20→4×4). One undo action.
-- List folds below 620 pt and unfolds above unless manually toggled in this view. Toolbar stays one line; narrow width sends items to ⋯. Save popover floats over grid with name, Save/Cancel, Enter/Esc; grid geometry unchanged.
+- Cell kinds: `Selected` (follows selection), one named marker, `Combined`, `Tracks`, one force plate, one device channel. Marker and plate cells hold any lines of X/Y/Z or Fx…Mz, at least one.
+- List (▶, 190 pt, closed at first): Markers (`Selected`, each selected or shown marker, `Combined`, `Tracks`), Force plates, EMG. EMG = every device without plate structure, never by name. One such device → its channels directly; several → one row each.
+- Click a name → one cell with all lines. Click a letter → one cell with that line. Click a channel → one cell. Click a lit one → its cell closes, same as ×. Each click = one undo step. A whole cell lights the name, a one-line cell lights its letter, never both.
+- `Selected` row differs: letters show or hide lines of the one `Selected` cell. Last line off closes it. Point at a lit row → its cell gets an outline.
+- Shape not chosen: one column, up to four rows. Fifth cell opens a second column, filled top to bottom (4×2, 4×3, 4×4). Closing moves later cells up.
+- Shape chosen (squares, saved layout, `Fill grid`): fill empty cells from top left; × leaves an empty cell. Full → one more row to four, then one more column. 16 = most; status says so.
+- Smaller shape keeps filled cells in reading order and drops the rest.
+- Drag a name onto a cell (title `EMG` = every channel of the one device): replaces it, `Replace: <name>` preview. Drag a cell name: swap or move. Dropping a device fills its target, then later empty cells.
+- `Fill grid`: all cells become the first 16 channels in order, smallest square (8→3×3, 16→4×4).
+- Plate ▶ shows Mx/My/Mz rows. `Lanes` on a hovered plate cell name picks any of Fx…Mz for that cell only. Floating plate graph keeps its own lines. `3D` in the plate row toggles it.
+- Hover text: channel number on channel names, max |Fz| on plate names.
+- Across files the marker name decides, also for layouts saved in the same run. UID only within the same open file, for unlabeled markers and doubled names. Cell of something the file lacks says `Not in this file`, of a name on several markers `Several markers have this name`; both stay.
+- Every action above, list open/close and enlarge: undo/redo per view. Unchanged cells keep curves and value zoom when they move. File replacement decides the arrangement again without an undo step.
+- Small cell: enlarge icon and filter badge have room before the name is cut. Badge without room → funnel mark, `Lanes` without room → arrow, values without room → `···` with the values on hover, `Merge` menu in a narrow `Tracks` cell.
+- Toolbar stays one line; items without room move into `···` from the right.
+- Esc closes one thing per press: shape menu, list inside the filter box, filter box, enlarged cell. Yellow range stays.
 
-## Saved layouts and defaults
+## Shape menu, saved layouts, defaults
 
-- + Save layout opens floating name field; Enter/Save commits, Esc/Cancel cancels. Same name updates preset; Saved layouts loads or deletes via ×.
-- app.ron stores name, rows/cols, device key + channel index or lane set. Old name-based channel cells still resolve by original file channel name; loading/saving upgrades resolvable legacy cells to index. Absent identities retained. No filter chains, file addresses or samples. Missing devices/channels retain saved identifiers for later files. Legacy Settings defaults to empty presets/names and keeps other preferences. Saving/updating/deleting preset = undoable App action (agent 정함).
-- Agent choice: on first display use newest preset fully resolvable in current file; empty preset valid. Otherwise fill plates first, then analog channels, maximum16; ≤4 cells→2×2, ≤9→3×3, otherwise4×4.
-- Each device chain affects every assigned cell and its floating plate graph; grid placement does not create separate processing state.
+- Menu: 4×4 squares, `Channels`, `Combined`, `Tracks`, `Force plates`, `EMG`, saved layouts with ×, `+ Save layout` with name field and `Save` inside the menu. Same name updates. Entries without a device in this file are disabled.
+- app.ron `graph_layouts` stores name, rows/cols, chosen, and per cell: marker group/name/UID with lines, device key + channel index, or plate key + lines. Old `device_layouts` show in the menu until the first change in the new list; earlier versions keep reading their own field. Old name-based channel cells resolve by original file channel name. Absent identities retained. No filter chains, file addresses or samples. Saving/updating/deleting preset = undoable App action.
+- `graph_start` = last arrangement chosen by the user; follows marker renames before the next file opens, and undo of a change brings the earlier one back. Next file opens with it when every cell resolves there, else with `Selected`. Not a choice: automatic opening. Old app-wide `Combined`/`Tracks` setting becomes this first arrangement.
+- Each device chain affects every assigned cell and its floating plate graph; cell placement does not create separate processing state.
 
 ## Channel names
 
 - Settings → `Channel names`, device selector from open files plus retained saved entries, `Ch | Name` table, Reset. Note: `Applies to every file recorded with this device · file values unchanged`.
 - Key = recorded device NodeName + zero-based channel index (agent 정함). Reader joins NodeName to channel headers by structural UID, on existing reader workers; no serial exposed. Native identity survives device-order changes across files and SSH reads. Missing/unproven NodeName falls back to old generated title and requires stable device order. Never infer identity/physiology from names. Duplicate titles do not resolve. Legacy generated device titles still resolve by their original ordinal; loading upgrades resolvable cells to native name/index.
-- Display = trimmed user name, otherwise original file channel name; dim `ch N` suffix on rows/chips, display name watermark. Saved cells match channel index; renames never rewrite files/preset identities.
+- Display = trimmed user name, otherwise original file channel name; `ch N` in hover text of rows and cell names. Saved cells match channel index; renames never rewrite files/preset identities.
 - Enter/blur commits one rename App action; Esc cancels draft. Reset clears device names in one App action. Store only names in existing app.ron; no new output.
 
 ## Lazy access and performance
 
-Expanding list uses metadata/fs only. Visible cells demand shared deferred analog samples; hidden panes/tabs start no reading/filter/graph work. Large curve preparation/disposal remains background work; drawing cost never grows with file length. Name/suffix/clear share one chip clip; truncate title within reserved suffix/clear space to avoid extra rendering batches.
+List uses metadata/fs only. Visible cells demand shared deferred analog samples; list, hidden panes/tabs and cells behind an enlarged one start no reading/filter/graph work. Large curve preparation/disposal remains background work; drawing cost never grows with file length. Name/suffix/clear share one chip clip; truncate title within reserved suffix/clear space to avoid extra rendering batches.
 
-Idle frames compare arrangement without copying it and reconcile graphs only after arrangement changes. Worker-built curve meshes publish at most one lane per application frame across all views and sizing passes, within the shared 4 ms publication window. Keep the previous curve until its replacement is ready; screenshots wait for pending mesh publication. Never reduce sample or line precision. Trace output records Devices substeps and mesh installation for performance diagnosis.
+Idle frames compare arrangement without copying it and reconcile graphs only after arrangement changes. Worker-built curve meshes publish at most one lane per application frame across all views and sizing passes, within the shared 4 ms publication window. Keep the previous picture only for the same curves (new time or value scale); another filter result starts blank. Screenshots wait for pending mesh publication. Never reduce sample or line precision. Trace output records GRAPH cell substeps and mesh installation for performance diagnosis.
 
 Use painter clip rectangles for visibility. Disable egui's extra coarse tessellation culling: it rescans every cached mesh vertex each frame, while the renderer still clips to the same rectangles. Measure the full app and compare rendered pixels before accepting this choice (agent 정함).
 

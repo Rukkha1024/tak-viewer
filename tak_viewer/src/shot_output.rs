@@ -13,7 +13,7 @@ pub const USAGE: &str =
   --size WxH          창 크기 (포인트, 400x300 ~ 8000x8000, 기본 1600x960)
   --crop x,y,w,h      창 왼쪽 위 기준 자르기 (포인트)
   --crop-panel NAME   보이는 영역 자르기. 영역 이름:
-    EXPLORER, Labeling, Edit Tools, Selected Marker (선택 마커), Devices, COMMENTS, GRAPH,
+    EXPLORER, Labeling, Edit Tools, Selected Marker (선택 마커), COMMENTS, GRAPH (= Devices),
     Layout Tabs, Settings, footer, timeline, timeline N, 3D view N (N = 1~4)
   --scale N           자른 그림을 정수 배로 확대
   --crop-only         전체 PNG 생략. 자른 그림은 OUT.crop.png
@@ -23,6 +23,7 @@ pub const USAGE: &str =
   --comments   --pick-comment ID   --edit-comment ID[:markers|frames|comment|type]   --type-strip ID
   --edit-tools   --edit-pattern   --edit-split   --edit-bottom   --menu-capture
   --shot-update menu|ready|progress|restart (headless screenshot only)
+  --settings-file COPY.ron (headless screenshot only, read-only)
 종료 코드: 0 완료, 1 실패, 2 인자 오류.";
 
 const PANELS: &[&str] = &[
@@ -30,7 +31,6 @@ const PANELS: &[&str] = &[
     "Labeling",
     "Edit Tools",
     "Selected Marker",
-    "Devices",
     "COMMENTS",
     "GRAPH",
     "Layout Tabs",
@@ -70,6 +70,8 @@ pub(crate) struct MarkerOrderPreview {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    settings_path: Option<std::path::PathBuf>,
+    pub(crate) settings: Option<Box<crate::app::Settings>>,
     pub size: Option<[f32; 2]>,
     pub(crate) overlay_picks: bool,
     pub(crate) marker_order: Option<MarkerOrderPreview>,
@@ -84,6 +86,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             size: None,
+            settings_path: None,
+            settings: None,
             overlay_picks: false,
             marker_order: None,
             update_preview: None,
@@ -113,6 +117,10 @@ fn panel_name(value: &str) -> Option<&'static str> {
     let value = value.trim();
     if value == "선택 마커" {
         return Some("Selected Marker");
+    }
+    // Force plates and EMG are cells of GRAPH now; older commands keep working.
+    if value.eq_ignore_ascii_case("Devices") {
+        return Some("GRAPH");
     }
     PANELS
         .iter()
@@ -167,6 +175,16 @@ pub fn parse(args: &[String]) -> Result<(Options, Vec<String>), String> {
                     .ok()
                     .filter(|&n| n > 0)
                     .ok_or("--scale에는 1 이상의 정수를 써 주세요.")?;
+            }
+            "--settings-file" => {
+                if options.settings_path.is_some() { return Err("설정 파일은 하나만 지정해 주세요.".into()); }
+                let path = workspace::resolve_path(&value(arg, &mut input)?);
+                let bytes = std::fs::read(&path).map_err(|e| format!("설정 파일을 읽을 수 없어요. {e}"))?;
+                let storage: BTreeMap<String, String> = ron::de::from_bytes(&bytes)
+                    .map_err(|e| format!("설정 파일 형식을 확인해 주세요. {e}"))?;
+                let app = storage.get(eframe::APP_KEY).ok_or("앱 설정이 없어요.")?;
+                options.settings = Some(ron::from_str(app).map_err(|e| format!("앱 설정을 읽을 수 없어요. {e}"))?);
+                options.settings_path = Some(path);
             }
             "--shot-marker-order" => {
                 let v = value(arg, &mut input)?;
@@ -352,6 +370,11 @@ pub fn write(
         .chain(sidecar.as_deref())
     {
         check(path, capture::check_output_path(path))?;
+        if let Some(input) = &options.settings_path {
+            if path.exists() && same_file::is_same_file(input, path).unwrap_or(true) {
+                return Err("그림을 설정 파일에 덮어쓸 수 없어요.".into());
+            }
+        }
     }
     let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
     if !options.crop_only {
@@ -447,6 +470,7 @@ mod tests {
             assert_eq!(panel_name(&panel.to_ascii_lowercase()), Some(*panel));
         }
         assert_eq!(panel_name("선택 마커"), Some("Selected Marker"));
+        assert_eq!(panel_name("devices"), Some("GRAPH"));
         for (flag, value) in [
             ("--crop-panel", "Not a panel"),
             ("--crop-panel", "3D view 5"),

@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "tak_core"
-version = "0.90.0"
+version = "0.101.1"
 dependencies = [
  "flate2",
  "memchr",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "tak_viewer"
-version = "0.90.0"
+version = "0.101.1"
 dependencies = [
  "ab_glyph",
  "eframe",
@@ -2993,11 +2993,13 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "ron",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
  "tak_core",
  "trash",
+ "ttf-parser",
  "windows-sys 0.52.0",
  "winit",
 ]

@@ -686,6 +686,10 @@ impl Updater {
         });
     }
 
+    pub(crate) fn is_open(&self) -> bool { self.open && !self.restarting }
+
+    pub(crate) fn close(&mut self) { self.open = false; }
+
     pub(crate) fn restarting(&self) -> bool {
         self.restarting
     }

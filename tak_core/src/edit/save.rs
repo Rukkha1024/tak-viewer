@@ -48,6 +48,7 @@ impl FileVersion {
     }
     pub fn exists(&self) -> bool { self.digest.is_some() }
     pub fn path(&self) -> &Path { &self.path }
+    pub(super) fn same_content(&self, other: &Self) -> bool { self.digest.is_some() && self.digest == other.digest }
 
     pub(super) fn from_edit_source(path: PathBuf, source: &super::source::Source) -> Result<Self, EditError> {
         let digest = Some(match source.archive_digest {
@@ -121,14 +122,22 @@ pub trait SaveOperation {
 pub struct TakmSave;
 impl SaveOperation for TakmSave {
     fn save(&self, request: SaveRequest) -> Result<SaveOutcome, EditError> {
-        save_inner(request, |_| Ok(()))
+        save_inner(request, &Records::File(&[]), |_| Ok(()))
     }
+}
+
+/// Where the records that marker edits do not hold come from.
+pub enum Records<'a> {
+    /// The source file, plus Comments that could not be written to it.
+    File(&'a [comments::Event]),
+    /// Memory only: the source is gone or holds something else. With the Comments as shown.
+    Memory(&'a super::rescue::Rescue, &'a [comments::Comment]),
 }
 
 impl TakmSave {
     /// Abort before replacement when a viewer discards a pending save.
-    pub fn save_cancellable(&self, request: SaveRequest, cancelled: &std::sync::atomic::AtomicBool) -> Result<SaveOutcome, EditError> {
-        save_inner(request, |_| {
+    pub fn save_cancellable(&self, request: SaveRequest, records: &Records<'_>, cancelled: &std::sync::atomic::AtomicBool) -> Result<SaveOutcome, EditError> {
+        save_inner(request, records, |_| {
             if cancelled.load(Ordering::Acquire) { Err(error("Save cancelled")) } else { Ok(()) }
         })
     }
@@ -429,13 +438,16 @@ fn backup_destination(source: &Path, path: PathBuf) -> Result<Temp, EditError> {
         }
     }
 }
-fn save_inner(request: SaveRequest, mut inject: impl FnMut(&str) -> Result<(), EditError>) -> Result<SaveOutcome, EditError> {
+fn save_inner(request: SaveRequest, records: &Records<'_>, mut inject: impl FnMut(&str) -> Result<(), EditError>) -> Result<SaveOutcome, EditError> {
     if !request.snapshot.is_loaded() { return Err(EditError::NotLoaded); }
     if request.source.to_string_lossy().contains("://") || request.destination.to_string_lossy().contains("://") { return Err(error("원격 파일은 저장할 수 없어요")); }
     if !takm::is_takm_path(&request.destination) || takm::in_input(&request.destination) { return Err(error("input/ 밖의 TAKM으로 저장해야 해요")); }
     let source_path = takm::canonical_target(&request.source).map_err(error)?;
     let destination = takm::canonical_target(&request.destination).map_err(error)?;
     if !takm::is_takm_path(&destination) || takm::in_input(&destination) { return Err(error("안전하지 않은 저장 경로예요")); }
+    let rescue = match records { Records::Memory(rescue, list) => Some((*rescue, *list)), Records::File(_) => None };
+    // The name now belongs to another recording or version. Never replace that.
+    if rescue.is_some() && source_path == destination && destination.exists() { return Err(conflict()); }
     if source_path == destination && tak::is_take_path(&source_path) { return Err(error("원본 TAK를 덮어쓸 수 없어요")); }
     // Wait before taking path locks: registered writer threads may need those locks in order
     // to finish events queued before this save. No UI thread may call this function.
@@ -455,15 +467,21 @@ fn save_inner(request: SaveRequest, mut inject: impl FnMut(&str) -> Result<(), E
     paths.sort(); paths.dedup();
     let _locks: Vec<_> = paths.iter().map(|p| takm::lock_path(p).map_err(error)).collect::<Result<_, _>>()?;
     inject("after_locks")?;
-    check_version(&source_path, &request.expected_source)?;
+    let check_source = || if rescue.is_some() { Ok(()) } else { check_version(&source_path, &request.expected_source) };
+    let guard_source = || if rescue.is_some() { Ok(None) } else { guard_digest(&source_path) };
+    check_source()?;
     check_version(&destination, &request.expected_destination)?;
     let dest_before = guard_digest(&destination)?;
-    let source_before = guard_digest(&source_path)?;
-    let save_v2 = source_path != destination || {
+    let source_before = guard_source()?;
+    let save_v2 = rescue.is_some() || source_path != destination || {
         let input = File::open(&source_path).map_err(error)?;
         takm::v2::is_archive(&input, input.metadata().map_err(error)?.len()).map_err(error)?
     };
-    let mut data = streaming::Data::read(&source_path, &request.snapshot)?;
+    let mut data = match rescue {
+        Some((rescue, list)) => streaming::Data::from_memory(rescue, list, &request.snapshot)?,
+        None => streaming::Data::read(&source_path, &request.snapshot)?,
+    };
+    if let Records::File(events) = records { data.add_comments(events); }
     inject("before_write")?;
     let name = destination.file_name().unwrap_or_default().to_string_lossy();
     let (seq, tmp_path, mut file) = loop {
@@ -485,8 +503,8 @@ fn save_inner(request: SaveRequest, mut inject: impl FnMut(&str) -> Result<(), E
     // replace a file that this process still has open ("액세스가 거부되었습니다", os error 5).
     drop(data);
     inject("after_validate")?;
-    if guard_digest(&source_path)? != source_before || guard_digest(&destination)? != dest_before { return Err(conflict()); }
-    check_version(&source_path, &request.expected_source)?;
+    if guard_source()? != source_before || guard_digest(&destination)? != dest_before { return Err(conflict()); }
+    check_source()?;
     check_version(&destination, &request.expected_destination)?;
     let temp_version = FileVersion::capture(&tmp.0)?;
     let version = FileVersion { path: destination.clone(), digest: temp_version.digest };
@@ -819,7 +837,7 @@ mod tests {
         let prior = std::fs::read(&out).unwrap();
         for stage in ["before_write", "during_write", "after_write", "after_validate", "after_replace"] {
             let req = f.request(&out, &out);
-            assert!(save_inner(req, |here| if here == stage { Err(error("injected")) } else { Ok(()) }).is_err());
+            assert!(save_inner(req, &Records::File(&[]), |here| if here == stage { Err(error("injected")) } else { Ok(()) }).is_err());
             assert_eq!(std::fs::read(&out).unwrap(), prior, "{stage}");
             assert!(!std::fs::read_dir(&f.dir).unwrap().any(|x| x.unwrap().file_name().to_string_lossy().contains(".tmp.takm")));
         }
@@ -872,7 +890,7 @@ mod tests {
         let req = SaveRequest { snapshot: f.doc.snapshot(), source: out.clone(), destination: out.clone(),
             expected_source: first.version.clone(), expected_destination: first.version };
         let mut open_at_replace = None;
-        save_inner(req, |stage| {
+        save_inner(req, &Records::File(&[]), |stage| {
             if stage == "before_replace" { open_at_replace = Some(open_in_this_process(&out)); }
             Ok(())
         }).unwrap();
@@ -891,7 +909,7 @@ mod tests {
         f.edit(1.0);
         let out = f.dir.join("new.takm");
         for stage in ["before_write", "during_write", "after_write", "after_validate", "after_replace"] {
-            assert!(save_inner(f.request(&f.tak, &out), |here| if here == stage { Err(error("injected")) } else { Ok(()) }).is_err());
+            assert!(save_inner(f.request(&f.tak, &out), &Records::File(&[]), |here| if here == stage { Err(error("injected")) } else { Ok(()) }).is_err());
             assert!(!out.exists(), "{stage}");
             assert!(!std::fs::read_dir(&f.dir).unwrap().any(|x| x.unwrap().file_name().to_string_lossy().contains(".tmp.takm")));
         }
@@ -916,7 +934,7 @@ mod tests {
         let req = f.request(&out, &out);
         let mut expected = std::fs::read(&out).unwrap();
         expected.extend_from_slice(b"external cut fragment");
-        let result = save_inner(req, |stage| {
+        let result = save_inner(req, &Records::File(&[]), |stage| {
             if stage == "after_validate" { OpenOptions::new().append(true).open(&out).unwrap().write_all(b"external cut fragment").unwrap(); }
             Ok(())
         });
@@ -946,7 +964,7 @@ mod tests {
         let req = f.request(&out, &out);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let save = std::thread::spawn(move || save_inner(req, |stage| {
+        let save = std::thread::spawn(move || save_inner(req, &Records::File(&[]), |stage| {
             if stage == "after_write" { started_tx.send(()).unwrap(); release_rx.recv().unwrap(); }
             Ok(())
         }));
@@ -976,7 +994,7 @@ mod tests {
         let worker_cancelled = cancelled.clone();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let _ = tx.send(TakmSave.save_cancellable(request, &worker_cancelled));
+            let _ = tx.send(TakmSave.save_cancellable(request, &Records::File(&[]), &worker_cancelled));
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         cancelled.store(true, Ordering::Release);

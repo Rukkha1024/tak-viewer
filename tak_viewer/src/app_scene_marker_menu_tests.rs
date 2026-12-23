@@ -42,7 +42,7 @@ mod scene_marker_menu {
     }
 
 
-    fn menu_item(output: &egui::FullOutput, name: &str) -> Rect {
+    pub(super) fn menu_item(output: &egui::FullOutput, name: &str) -> Rect {
         fn find(shape: &Shape, name: &str) -> Option<Rect> {
             match shape {
                 Shape::Text(text) if text.galley.text() == name => {
@@ -60,7 +60,7 @@ mod scene_marker_menu {
             .unwrap_or_else(|| panic!("missing menu item {name}"))
     }
 
-    fn open(ctx: &egui::Context, app: &mut TakViewerApp, at: Pos2) -> egui::FullOutput {
+    pub(super) fn open(ctx: &egui::Context, app: &mut TakViewerApp, at: Pos2) -> egui::FullOutput {
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Secondary,
@@ -74,7 +74,7 @@ mod scene_marker_menu {
         frame_with(ctx, app, vec![])
     }
 
-    fn hover(ctx: &egui::Context, app: &mut TakViewerApp, at: Pos2) -> egui::FullOutput {
+    pub(super) fn hover(ctx: &egui::Context, app: &mut TakViewerApp, at: Pos2) -> egui::FullOutput {
         frame_with(ctx, app, vec![Event::PointerMoved(at)]);
         frame_with(ctx, app, vec![])
     }
@@ -116,36 +116,60 @@ mod scene_marker_menu {
         read_saved(path)
     }
 
-    // live2 §7. Confirm range and entire take separately.
     #[test]
-    fn live2_delete_confirmation_and_undo() {
-        for range in [Some((3, 7)), None] {
-            let ctx = egui::Context::default();
-            let (_dir, mut app) = fixture(&ctx);
-            app.views[0].range = range;
-            app.views[0].select(0, false);
-            app.quiet();
-            for choice in ["No", "Yes"] {
-                run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Delete)]);
-                assert!(!app.marker_job_running(0));
-                assert!(app.marker_delete.is_some(), "{choice}: {:?}", key_focus::target(&ctx));
-                frame_with(&ctx, &mut app, vec![]);
-                let output = frame_with(&ctx, &mut app, vec![]);
-                menu_item(&output, "Delete selected markers?");
-                menu_item(&output, "(for labeled markers this removes marker data only)");
-                click_at(&ctx, &mut app, menu_item(&output, choice).center());
-                if choice == "No" { assert!(!app.marker_job_running(0) && !app.views[0].marker_dirty()); }
-            }
-            wait(&ctx, &mut app, |app| !app.marker_job_running(0));
-            let edited = snapshot(&app);
-            let a = edited.track(&A).unwrap();
-            assert_eq!(a.label, Some(KEY_A));
-            assert!(sample(a, 3).is_none() && sample(a, 7).is_none());
-            assert_eq!(sample(a, 8).is_some(), range.is_some());
-            undo_key(&ctx, &mut app);
-            wait(&ctx, &mut app, |app| app.views[0].edit_refresh.is_none());
-            assert!(sample(snapshot(&app).track(&A).unwrap(), 3).is_some());
+    fn free_row_remove_marker_immediate_and_undo() {
+        let ctx = egui::Context::default();
+        let (dir, mut app) = fixture_from(&ctx, tak_core::sample_tak::sample_tak_for_label_walk());
+        let before = read_saved(dir.join("labels.takm"));
+        app.views[0].range = None;
+        app.views[0].select(6, false);
+        app.quiet();
+        app.labeling_action(&ctx, 0, crate::ui::labeling::LabelingAction::RemoveMarker);
+        assert!(app.marker_job_running(0));
+        wait(&ctx, &mut app, |app| !app.marker_job_running(0));
+        let edited = snapshot(&app);
+        let track = edited.track(&[7; 16]).unwrap();
+        assert_eq!(track.samples.len(), 12);
+        assert!(sample(track, 5).is_none());
+        undo_key(&ctx, &mut app);
+        wait(&ctx, &mut app, |app| app.views[0].edit_refresh.is_none());
+        assert_same_tracks(&snapshot(&app), &before);
+    }
+
+    #[test]
+    fn ranged_delete_immediate_and_undo() {
+        check_immediate_delete(Some((3, 7)));
+    }
+
+    #[test]
+    fn whole_take_delete_immediate_and_undo() {
+        check_immediate_delete(None);
+    }
+
+    fn check_immediate_delete(range: Option<(i64, i64)>) {
+        let ctx = egui::Context::default();
+        let (dir, mut app) = fixture(&ctx);
+        app.views[0].range = range;
+        app.views[0].select(0, false);
+        app.views[0].select(1, true);
+        app.quiet();
+        let before = read_saved(dir.join("labels.takm"));
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Delete)]);
+        assert!(app.marker_job_running(0), "Delete should start without confirmation");
+        wait(&ctx, &mut app, |app| !app.marker_job_running(0));
+        let edited = snapshot(&app);
+        for uid in [A, B] {
+            let original = before.track(&uid).unwrap();
+            let track = edited.track(&uid).unwrap();
+            assert_eq!(track.label, original.label);
+            let kept = original.samples.iter().filter(|s| {
+                range.is_some_and(|(first, last)| !(first..=last).contains(&i64::from(s.frame())))
+            });
+            assert!(track.samples.iter().eq(kept));
         }
+        undo_key(&ctx, &mut app);
+        wait(&ctx, &mut app, |app| app.views[0].edit_refresh.is_none());
+        assert_same_tracks(&snapshot(&app), &before);
     }
 
     // Motive live2 §5, shots 35, 37 and 39. Test actual nested menus.
@@ -159,7 +183,7 @@ mod scene_marker_menu {
         expected.extend_from_slice(&split.track(&free).unwrap().samples);
         expected.sort_by_key(|s| s.frame());
         app.set_graph_float(false);
-        app.settings.graph_layout = graph::tracks::Layout::Tracks;
+        set_graph(app, graph::tracks::Layout::Tracks);
         app.views[0].range = None;
         for (button, dest, source) in [("Merge Up", named, free), ("Merge Down", free, named)] {
             for (uid, additive) in [(free, false), (named, true)] {
@@ -231,7 +255,7 @@ mod scene_marker_menu {
             assert_eq!(original.track(&lower).unwrap().samples.len(), 1959);
         }
         app.set_graph_float(false);
-        app.settings.graph_layout = graph::tracks::Layout::Tracks;
+        set_graph(&mut app, graph::tracks::Layout::Tracks);
         app.views[0].armed_label = None;
         let settled = |app: &TakViewerApp| !app.marker_job_running(0) && app.views[0].edit_refresh.is_none();
         for (first, second, bounded) in [(top, bottom, false), (bottom, top, false), (top, bottom, true)] {
@@ -324,7 +348,7 @@ mod scene_marker_menu {
         assert_same_tracks(&saved, &second);
     }
 
-    fn label_pane(ctx: &egui::Context, app: &mut TakViewerApp, width: f32, events: Vec<Event>) -> egui::FullOutput {
+    pub(super) fn label_pane(ctx: &egui::Context, app: &mut TakViewerApp, width: f32, events: Vec<Event>) -> egui::FullOutput {
         ctx.run(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 900.0))),
             events, ..Default::default()

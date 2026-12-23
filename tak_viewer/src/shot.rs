@@ -254,7 +254,7 @@ pub fn parse(args: &[String]) -> (Option<AutoShot>, Vec<String>) {
             "--pick-comment" if i + 1 < args.len() => {
                 pick_comment = args[i + 1].trim().parse().ok();
                 if pick_comment.is_none() {
-                    eprintln!("--pick-comment: '{}' is not a comment number", args[i + 1]);
+                    eprintln!("--pick-comment: '{}' is not a comment ID", args[i + 1]);
                 }
                 i += 2;
             }
@@ -269,7 +269,7 @@ pub fn parse(args: &[String]) -> (Option<AutoShot>, Vec<String>) {
             "--type-strip" if i + 1 < args.len() => {
                 type_strip = args[i + 1].trim().parse().ok();
                 if type_strip.is_none() {
-                    eprintln!("--type-strip: '{}' is not a comment number", args[i + 1]);
+                    eprintln!("--type-strip: '{}' is not a comment ID", args[i + 1]);
                 }
                 i += 2;
             }

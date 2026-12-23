@@ -409,11 +409,11 @@ fn button(ui: &mut Ui, painter: &egui::Painter, rect: Rect, id: Id, tip: &str, i
     resp.clicked()
 }
 
-/// Window outline with its bottom strip filled: the GRAPH pane below the 3D views.
+/// Window outline with its left strip filled: the GRAPH panel beside EXPLORER.
 fn panel_icon(p: &egui::Painter, r: Rect, color: Color32) {
     let w = Rect::from_center_size(r.center(), vec2(10.0, 8.0));
     p.rect_stroke(w, 1.0, Stroke::new(1.0_f32, color));
-    p.rect_filled(Rect::from_min_max(pos2(w.left() + 1.0, w.bottom() - 3.0), w.max - vec2(1.0, 1.0)), 0.0, color);
+    p.rect_filled(Rect::from_min_max(w.min + vec2(1.0, 1.0), pos2(w.left() + 4.0, w.bottom() - 1.0)), 0.0, color);
 }
 
 /// ▼ (fold) on the open graph, ▲ (unfold) on the folded tag.
@@ -440,7 +440,7 @@ fn lanes_icon(p: &egui::Painter, r: Rect, color: Color32) {
 /// The plate graph's list of lanes under its "줄" button: header "보일 줄", a check box per lane
 /// the plate offers in its lane color, forces and moments apart. Returns the lanes to show when
 /// one was checked or unchecked; the last one shown cannot be unchecked.
-fn lanes_list(ui: &mut Ui, shown: LaneSet, offer: LaneSet) -> Option<LaneSet> {
+pub(super) fn lanes_list(ui: &mut Ui, shown: LaneSet, offer: LaneSet) -> Option<LaneSet> {
     ui.set_min_width(96.0);
     ui.label(RichText::new("Graph Lanes").small().color(theme::TEXT_DIM));
     let mut out = None;
@@ -592,7 +592,7 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
         let fold = |ui: &mut Ui, r: Rect| button(ui, &painter, r, id.with("fold"), fold_tip, |p, r, color| fold_icon(p, r, color, open));
         let folded = match kind {
             Kind::Marker => {
-                out.to_panel = button(ui, &painter, rects[0], id.with("panel"), "Put Graph Below 3D", panel_icon);
+                out.to_panel = button(ui, &painter, rects[0], id.with("panel"), "Open in the Graph Panel", panel_icon);
                 fold(ui, rects[1])
             }
             Kind::Plate { shown, offer } => {
@@ -614,7 +614,7 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
                     }
                 }
                 let folded = fold(ui, rects[1]);
-                out.close = button(ui, &painter, rects[2], id.with("close"), "Close this graph. It stays in Devices.", close_icon);
+                out.close = button(ui, &painter, rects[2], id.with("close"), "Close this graph. 3D in the GRAPH list opens it again.", close_icon);
                 folded
             }
         };

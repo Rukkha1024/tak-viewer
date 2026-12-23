@@ -9,6 +9,13 @@ pub(super) struct State {
     rename: Option<(LabelKey, String, bool)>,
 }
 
+pub(super) fn display_slots<'a>(state: &LabelingState, parent: Uid, inventory: &'a [i32]) -> std::borrow::Cow<'a, [i32]> {
+    let Some(slots) = state.conventional_slots(parent) else { return inventory.into() };
+    let mut ordered = inventory.to_vec();
+    ordered.sort_by_key(|slot| slots.iter().position(|s| s == slot).unwrap_or(usize::MAX));
+    ordered.into()
+}
+
 fn choices(i: usize, n: usize, writable: bool) -> [(&'static str, bool); 6] {
     [
         ("Move To Top", writable && i > 0),
@@ -189,7 +196,7 @@ impl TakViewerApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if let Some(asset) = take.assets.iter().find(|a| a.uid == parent) {
                     if let Some(model) = asset.labeling_model() {
-                        for &slot in &model.inventory {
+                        for &slot in display_slots(&panel.labeling, parent, &model.inventory).iter() {
                             if let Some(c) = model.constraints.iter().find(|c| c.primary && c.slot == slot) {
                                 count += 1;
                                 ui.push_id((parent, slot), |ui| {

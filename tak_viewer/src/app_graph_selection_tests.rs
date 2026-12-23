@@ -21,7 +21,7 @@ fn graph_selection_setup(ctx: &egui::Context, detached: bool) -> TakViewerApp {
 }
 
 fn graph_selection_point(app: &TakViewerApp, frame: f64) -> egui::Pos2 {
-    let d = app.views[0].lanes.drew();
+    let d = marker_curves(app, 0).drew();
     let (lo, hi) = d.ranges[1];
     d.point(1, frame, (lo + hi) / 2.0).unwrap()
 }
@@ -55,6 +55,56 @@ fn graph_selection_capture(ctx: &egui::Context, app: &mut TakViewerApp, env: &st
 }
 
 #[test]
+fn graph_ruler_flag_drag_is_one_range_action_in_each_layout() {
+    use graph::tracks::Layout;
+    for layout in [Layout::Channels, Layout::Combined, Layout::Tracks] {
+        let ctx = egui::Context::default();
+        let mut app = graph_selection_setup(&ctx, false);
+        set_graph(&mut app, layout);
+        app.views[0].range = Some((2, 6));
+        app.quiet();
+        // Pending curves use a temporary ruler above the plot. Locate the final ruler.
+        if layout == Layout::Tracks {
+            app.views[0].data.as_ref().unwrap().prepare_marker_order();
+        } else {
+            wait_marker_graph(&ctx, &mut app, 0);
+        }
+        frame_with(&ctx, &mut app, vec![]);
+        let out = frame_with(&ctx, &mut app, vec![]);
+        let shade = graph_selection_fill_rects(&out, theme::RANGE.gamma_multiply(0.25))
+            .into_iter().max_by(|a,b| a.bottom().total_cmp(&b.bottom())).expect("yellow ruler");
+        let from = shade.left_center();
+        assert!(app.history.kinds().is_empty(), "unexpected history before {layout:?} drag");
+        drag(&ctx, &mut app, from, shade.center());
+        assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((4, 6)), 5), "{layout:?}");
+        assert_eq!(app.history.kinds(), vec!["Range"]);
+        undo_key(&ctx, &mut app);
+        assert_eq!(app.views[0].range, Some((2, 6)));
+        redo_key(&ctx, &mut app);
+        assert_eq!(app.views[0].range, Some((4, 6)));
+    }
+}
+
+#[test]
+fn graph_hint_names_flags_and_both_zoom_axes() {
+    let ctx = egui::Context::default();
+    let mut app = graph_selection_setup(&ctx, false);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert!(text_rects(&out, "V/B flags · Right drag ↔ time ↕ values").is_empty(), "no line of its own");
+    // It is the hover text of the frame strip.
+    let strip = graph_selection_fill_rects(&out, theme::NAV_BG).into_iter()
+        .find(|r| (r.height() - graph::NAV_H).abs() < 0.01 && place_of(&app, Pane::Graph).contains(r.center())).expect("frame strip");
+    frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(strip.center())]);
+    let mut out = frame_with(&ctx, &mut app, vec![]);
+    for step in 1..10 {
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 960.0))), focused: true, time: Some(10.0 + step as f64), ..Default::default() };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        out = ctx.run(raw, |ctx| app.frame(ctx));
+    }
+    assert_eq!(text_rects(&out, "V/B flags · Right drag ↔ time ↕ values").len(), 1);
+}
+
+#[test]
 fn graph_selection_docked_drag_is_live_shared_with_band_and_one_undo_action() {
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
@@ -74,7 +124,7 @@ fn graph_selection_docked_drag_is_live_shared_with_band_and_one_undo_action() {
     frame_with(&ctx, &mut app, vec![graph_selection_primary(to, false)]);
     assert_eq!(app.history.kinds(), vec!["Range"], "release records just the range, no frame or marker movement");
     assert_eq!(app.views[0].ordered_selection(), selected, "multi-marker selection remains intact");
-    assert_eq!(app.views[0].lanes.drew().solid, 6, "both selected markers remain in all three lanes");
+    assert_eq!(marker_curves(&app, 0).drew().solid, 6, "both selected markers remain in all three lanes");
     graph_selection_capture(&ctx, &mut app, "TAK_GRAPH_SELECTION_CAPTURE");
     undo_key(&ctx, &mut app);
     assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((1, 3)), 5));
@@ -186,8 +236,8 @@ fn graph_selection_floating_plot_scrubs_live_while_topology_is_held() {
     click_at(&ctx, &mut app, to_panel);
     assert!(!app.settings.graph_float && dock::has(&app.dock, Pane::Graph));
     assert_eq!((app.views[0].pb.frame, app.views[0].primary), (4, Some(0)));
-    assert!(app.views[0].lanes.marker_topology_pending());
     release.send(()).unwrap();
+    wait_marker_graph(&ctx, &mut app, 0);
 }
 
 #[test]
@@ -198,7 +248,7 @@ fn graph_selection_panel_input_works_while_topology_is_held() {
             let ctx = egui::Context::default();
             let mut app = one_view(&ctx);
             app.set_graph_float(false);
-            app.settings.graph_layout = layout;
+            set_graph(&mut app, layout);
             if detached {
                 dock::hide(&mut app.dock, Pane::Graph);
                 let window = app.dock.add_window(vec![Pane::Graph]);
@@ -208,16 +258,16 @@ fn graph_selection_panel_input_works_while_topology_is_held() {
             }
             // Register the panel before the selection that opens the plot.
             frame_with(&ctx, &mut app, vec![]);
-            let release = app.views[0].lanes.hold_marker_topology();
+            let release = app.views[0].graph.hold_marker_topology();
             app.views[0].select(0, false);
             let out = frame_with(&ctx, &mut app, vec![]);
-            assert!(app.views[0].lanes.marker_topology_pending());
+            assert!(marker_curves(&app, 0).marker_topology_pending());
             let nav = graph_selection_fill_rects(&out, theme::NAV_BG).into_iter()
-                .find(|rect| (rect.height() - graph::NAV_H).abs() < 0.01)
-                .expect("the pending GRAPH navigation strip is painted");
-            let footer = text_rects(&out, "· Drag = range · Right-drag = value zoom · Wheel = time zoom")[0];
+                .filter(|rect| (rect.height() - graph::NAV_H).abs() < 0.01).max_by(|a, b| a.width().total_cmp(&b.width()))
+                .expect("the GRAPH frame strip is painted");
+            let chip = text_rects(&out, if layout == Layout::Combined { "Combined · M" } else { "Selected · M" })[0];
             let x = |frame| tracks_frame_x(nav, 0, 9, frame);
-            let point = |frame| egui::pos2(x(frame), footer.bottom() + 12.0);
+            let point = |frame| egui::pos2(x(frame), chip.bottom() + 12.0);
             let click = point(9);
 
             frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(click), graph_selection_primary(click, true)]);
@@ -225,15 +275,39 @@ fn graph_selection_panel_input_works_while_topology_is_held() {
             assert_eq!((app.views[0].pb.frame, app.views[0].primary), (9, Some(0)), "{layout:?}, detached={detached}");
             drag(&ctx, &mut app, egui::pos2(x(3), nav.center().y), egui::pos2(x(5), nav.center().y));
             assert_eq!((app.views[0].pb.frame, app.views[0].range), (5, None));
-            click_at(&ctx, &mut app, footer.center());
-            assert_eq!(app.views[0].pb.frame, 5, "the visible footer keeps its click");
+            click_at(&ctx, &mut app, chip.center());
+            assert_eq!(app.views[0].pb.frame, 5, "the cell's name keeps its click");
             drag(&ctx, &mut app, point(2), point(7));
             assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((2, 7)), 5));
-            assert!(app.views[0].lanes.marker_topology_pending());
+            assert!(marker_curves(&app, 0).marker_topology_pending());
             release.send(()).unwrap();
             wait_marker_graph(&ctx, &mut app, 0);
             click_at(&ctx, &mut app, click);
             assert_eq!((app.views[0].pb.frame, app.views[0].primary), (9, Some(0)));
         }
+    }
+}
+
+#[test]
+fn adjust_the_flag_under_the_graph_then_delete() {
+    for (name, how) in [("flag dragged", 0), ("ruler clicked", 1), ("curve clicked", 2), ("range dragged in plot", 3)] {
+        let ctx = egui::Context::default();
+        let mut app = graph_selection_setup(&ctx, false);
+        app.views[0].range = Some((2, 6));
+        frame_with(&ctx, &mut app, vec![]);
+        let out = frame_with(&ctx, &mut app, vec![]);
+        let shade = graph_selection_fill_rects(&out, theme::RANGE.gamma_multiply(0.25)).into_iter().max_by(|a,b| a.bottom().total_cmp(&b.bottom())).expect("yellow ruler");
+        let y = graph_selection_point(&app, 5.0);
+        match how {
+            0 => drag(&ctx, &mut app, shade.left_center(), shade.center()),
+            1 => { click_at(&ctx, &mut app, shade.center()); }
+            2 => { click_at(&ctx, &mut app, y); }
+            _ => { let (a, b) = (graph_selection_point(&app, 7.0), graph_selection_point(&app, 3.0)); drag(&ctx, &mut app, a, b); }
+        }
+        let range = app.views[0].range;
+        app.takm_note = None;
+        frame_with(&ctx, &mut app, vec![key_event(Key::Delete, true, Modifiers::NONE)]);
+        let ran = app.marker_job_running(0) || app.takm_note.as_ref().is_some_and(|(n, _)| !n.contains("지우지 않았어요"));
+        assert!(ran && range.is_some(), "{name}: focus {:?}, range {range:?}, note {:?}", key_focus::target(&ctx), app.takm_note);
     }
 }

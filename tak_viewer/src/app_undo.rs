@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tak_core::edit::{DocumentId, EditError, EditPatch, EditSelection, LabelKey, Revision};
 use tak_core::playback::PlaybackControls;
 use super::marker_edit::PanelSetting;
+use crate::ui::labeling::LabelingMode;
 use crate::ui::panels::{fold_indices, fold_keys, FoldKey};
 use serde_json::{json, Value};
 use super::action_log::path_text;
@@ -34,8 +35,7 @@ struct FileBase {
     plate: Option<usize>,
     speed: f64,
     folds: HashSet<FoldKey>,
-    channels: HashMap<usize, usize>,
-    grid: crate::ui::device_grid::Arrangement,
+    cells: crate::ui::graph_cells::Arrangement,
 }
 
 impl FileBase {
@@ -58,8 +58,7 @@ impl FileBase {
             plate: v.plate,
             speed: v.pb.speed,
             folds: v.data.as_ref().map(|data| fold_keys(data, &v.labels.collapsed)).unwrap_or_default(),
-            channels: v.devices.channel.clone(),
-            grid: v.devices.arrangement(),
+            cells: v.graph.arrangement(),
         })
     }
 }
@@ -72,6 +71,8 @@ pub(super) struct LayoutSnap {
     dock: DockState<Pane>,
     shape: u64,
     hidden: dock::Hidden,
+    /// Where GRAPH opens again in this arrangement.
+    graph_place: Option<dock::GraphPlace>,
     /// File shown or being read in each view slot.
     files: [Option<PathBuf>; MAX_VIEWS],
     /// The particular closed view, so a reused same-file slot cannot consume an old item.
@@ -316,13 +317,12 @@ fn layout_playback_controls(v: &View) -> PlaybackControls {
 pub(super) struct Options {
     scene: SceneOptions,
     graph_float: bool,
-    graph_layout: crate::ui::graph::tracks::Layout,
+    graph_layouts: Option<Vec<crate::graph_cells::Layout>>,
     opacity: u8,
     graph_boxes: Vec<GraphBox>,
     plate_boxes: Vec<GraphBox>,
     plate_channels: Vec<LaneSet>,
-    device_layouts: Vec<crate::device_grid::Layout>,
-    channel_names: crate::device_grid::ChannelNames,
+    channel_names: crate::graph_cells::ChannelNames,
     labeling_increment: crate::label_increment::IncrementMode,
     labeling_link: bool,
     marker_order: Vec<String>,
@@ -334,12 +334,11 @@ impl Options {
         Options {
             scene: s.scene.clone(),
             graph_float: s.graph_float,
-            graph_layout: s.graph_layout,
+            graph_layouts: s.graph_layouts.clone(),
             opacity: s.graph_opacity,
             graph_boxes: s.graph_boxes.clone(),
             plate_boxes: s.plate_boxes.clone(),
             plate_channels: s.plate_channels.clone(),
-            device_layouts: s.device_layouts.clone(),
             channel_names: s.channel_names.clone(),
             labeling_increment: s.labeling_increment,
             labeling_link: s.labeling_link,
@@ -351,12 +350,11 @@ impl Options {
     fn same(&self, s: &Settings) -> bool {
         self.scene == s.scene
             && self.graph_float == s.graph_float
-            && self.graph_layout == s.graph_layout
+            && self.graph_layouts == s.graph_layouts
             && self.opacity == s.graph_opacity
             && self.graph_boxes == s.graph_boxes
             && self.plate_boxes == s.plate_boxes
             && self.plate_channels == s.plate_channels
-            && self.device_layouts == s.device_layouts
             && self.channel_names == s.channel_names
             && self.labeling_increment == s.labeling_increment
             && self.labeling_link == s.labeling_link
@@ -370,7 +368,7 @@ impl Options {
             "Marker order".into()
         } else if self.channel_names != to.channel_names {
             "Channel names".into()
-        } else if self.device_layouts != to.device_layouts {
+        } else if self.graph_layouts != to.graph_layouts {
             "Saved layouts".into()
         } else if self.labeling_increment != to.labeling_increment || self.labeling_link != to.labeling_link {
             "Labeling".into()
@@ -422,6 +420,8 @@ pub(super) enum Part {
     Camera { file: PathBuf, before: Camera, after: Camera },
     Selection { file: PathBuf, before: Selection, after: Selection },
     PanelSetting { file: PathBuf, before: PanelSetting, after: PanelSetting },
+    /// QuickLabel on or off, for the whole window.
+    LabelingMode { before: LabelingMode, after: LabelingMode },
     Range { file: PathBuf, before: Range, after: Range },
     PlaybackControls { file: PathBuf, before: PlaybackControls, after: PlaybackControls },
     Plate { file: PathBuf, before: Option<usize>, after: Option<usize> },
@@ -432,8 +432,9 @@ pub(super) enum Part {
     },
     Speed { file: PathBuf, before: f64, after: f64 },
     Folds { file: PathBuf, before: HashSet<FoldKey>, after: HashSet<FoldKey> },
-    Channels { file: PathBuf, before: HashMap<usize, usize>, after: HashMap<usize, usize> },
-    DeviceGrid { file: PathBuf, before: crate::ui::device_grid::Arrangement, after: crate::ui::device_grid::Arrangement },
+    /// Cells of the GRAPH pane, its list and the enlarged cell.
+    /// `start`: what was remembered for the next file before; `None` when the cells stayed.
+    GraphCells { file: PathBuf, before: crate::ui::graph_cells::Arrangement, after: crate::ui::graph_cells::Arrangement, start: Option<Box<graph_conveniences::Remembered>> },
     /// A comment added or deleted; `cleared` = the picked range adding it cleared.
     Comment { file: PathBuf, change: Change, cleared: Range },
     /// One entire marker command, including selection / armed label, in global order.
@@ -495,7 +496,7 @@ impl Part {
                 let summary = |s: &Selection| {
                     let comments: BTreeSet<_> = s.comments.ids().chain(s.comment).collect();
                     if !comments.is_empty() {
-                        let ids = comments.iter().take(4).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                        let ids = comments.iter().take(4).filter_map(|&id| view.map(|v| format!("#{}", v.comments.list.number(id)))).collect::<Vec<_>>().join(", ");
                         return format!("Comments {ids} ({})", comments.len());
                     }
                     let markers = s.order.iter().take(4).filter_map(|&i| {
@@ -507,6 +508,7 @@ impl Part {
                     values(selection(before), selection(after)))
             }
             Part::PanelSetting { before, after, .. } => pair("tool_setting", "Changed marker tool settings", values(json!(format!("{before:?}")), json!(format!("{after:?}")))),
+            Part::LabelingMode { before, after } => pair("tool_setting", "Changed marker tool settings", values(json!(format!("Mode({before:?})")), json!(format!("Mode({after:?})")))),
             Part::Range { before, after, .. } => pair("range", "Changed frame range", values(json!(before), json!(after))),
             Part::PlaybackControls { before, after, .. } => pair("playback_controls", "Changed working range or direction",
                 values(json!({"range": before.bounds(), "reverse": before.reverse()}),
@@ -518,9 +520,10 @@ impl Part {
                 "folded": after.difference(before).map(|key| format!("{key:?}")).collect::<Vec<_>>(),
                 "opened": before.difference(after).map(|key| format!("{key:?}")).collect::<Vec<_>>(),
             })),
-            Part::Channels { before, after, .. } => pair("device_channel", "Changed device channels", values(json!(before), json!(after))),
-            Part::DeviceGrid { before, after, .. } => pair("device_grid", "Changed device grid", values(
-                json!({"layout": before.layout, "folded": before.folded}), json!({"layout": after.layout, "folded": after.folded}))),
+            Part::GraphCells { before, after, .. } => {
+                let cells = |a: &crate::ui::graph_cells::Arrangement| json!({"layout": a.layout, "list_open": a.list_open, "enlarged": a.enlarged});
+                pair("graph_cells", "Changed graph cells", values(cells(before), cells(after)))
+            }
             Part::Comment { change, cleared, .. } => {
                 let (kind, text, data) = match change {
                     Change::Added(c) => ("comment_add", "Added Comment", json!({"after": comment_json(c), "cleared_range": cleared})),
@@ -595,9 +598,9 @@ impl Part {
                         new.insert(stringify!($field).into(), json!(after.$field));
                     } };
                 }
-                changed!(scene); changed!(graph_float); changed!(graph_layout); changed!(opacity);
+                changed!(scene); changed!(graph_float); changed!(graph_layouts); changed!(opacity);
                 changed!(graph_boxes); changed!(plate_boxes); changed!(plate_channels);
-                changed!(device_layouts); changed!(channel_names); changed!(labeling_increment);
+                changed!(channel_names); changed!(labeling_increment);
                 changed!(labeling_link); changed!(marker_order); changed!(marker_orders);
                 let mut layout_changes = Vec::new();
                 if before.graph_float != after.graph_float {
@@ -672,7 +675,7 @@ impl Part {
             | Part::GraphLock { file, .. }
             | Part::Speed { file, .. }
             | Part::Folds { file, .. }
-            | Part::DeviceGrid { file, .. } | Part::Channels { file, .. }
+            | Part::GraphCells { file, .. }
             | Part::Comment { file, .. }
             | Part::MarkerEdit { file, .. } => Some(file),
             _ => None,
@@ -688,6 +691,9 @@ impl Part {
             }
             (Part::TabSwitch { before, after: mid }, Part::TabSwitch { before: mid2, after }) if mid == mid2 => {
                 Some(Part::TabSwitch { before: *before, after: *after })
+            }
+            (Part::LabelingMode { before, after: mid }, Part::LabelingMode { before: mid2, after }) if mid == mid2 => {
+                Some(Part::LabelingMode { before: *before, after: *after })
             }
             (Part::Frame { file, before, .. }, Part::Frame { file: f, after, .. }) if file == f => {
                 Some(Part::Frame { file: file.clone(), before: *before, after: *after })
@@ -717,6 +723,7 @@ impl Part {
             Part::Frame { before, after, .. } => before == after,
             Part::Camera { before, after, .. } => before == after,
             Part::PanelSetting { before, after, .. } => before == after,
+            Part::LabelingMode { before, after } => before == after,
             Part::TabSwitch { before, after } => before == after,
             Part::TabRename { before, after, .. } => before == after,
             Part::TabMove { before, after, .. } => before == after,
@@ -863,14 +870,14 @@ impl History {
             Part::Camera { .. } => "Camera",
             Part::Selection { .. } => "Selection",
             Part::PanelSetting { .. } => "PanelSetting",
+            Part::LabelingMode { .. } => "LabelingMode",
             Part::Range { .. } => "Range",
             Part::PlaybackControls { .. } => "PlaybackControls",
             Part::Plate { .. } => "Plate",
             Part::GraphLock { .. } => "GraphLock",
             Part::Speed { .. } => "Speed",
             Part::Folds { .. } => "Folds",
-            Part::Channels { .. } => "Channels",
-            Part::DeviceGrid { .. } => "DeviceGrid",
+            Part::GraphCells { .. } => "GraphCells",
             Part::Comment { .. } => "Comment",
             Part::MarkerEdit { .. } => "MarkerEdit",
             Part::Progress(_) => "Progress",
@@ -1021,7 +1028,7 @@ impl TakViewerApp {
                 match part.inner_mut() {
                     Part::Frame { file, .. } | Part::Camera { file, .. } | Part::Selection { file, .. } | Part::PanelSetting { file, .. }
                     | Part::Range { file, .. } | Part::Plate { file, .. } | Part::GraphLock { file, .. } | Part::Speed { file, .. }
-                    | Part::Folds { file, .. } | Part::DeviceGrid { file, .. } | Part::Channels { file, .. } | Part::Comment { file, .. } => {
+                    | Part::Folds { file, .. } | Part::GraphCells { file, .. } | Part::Comment { file, .. } => {
                         if file == old { *file = new.to_path_buf(); }
                     }
                     Part::MarkerEdit { file, patch } => {
@@ -1054,6 +1061,7 @@ impl TakViewerApp {
             dock: self.dock.clone(),
             shape: dock::shape(&self.dock),
             hidden: self.hidden.clone(),
+            graph_place: self.settings.graph_place.clone(),
             files: std::array::from_fn(|k| self.views[k].target().map(Path::to_path_buf)),
             file_ids: std::array::from_fn(|k| self.views[k].file_id),
             spots: std::array::from_fn(|k| layout_spot(&self.views[k])),
@@ -1303,6 +1311,7 @@ impl TakViewerApp {
             target.dock = self.dock.clone();
             dock::set_editor_layout(&mut target.dock, &editor);
             target.hidden = self.hidden.clone();
+            target.graph_place = self.settings.graph_place.clone();
             self.restoring_layout = true;
             self.restore_layout(ctx, current, &target);
             self.restoring_layout = false;
@@ -1504,15 +1513,15 @@ impl TakViewerApp {
                 let before = std::mem::replace(&mut b.folds, folds.clone());
                 parts.push(Part::Folds { file: b.file.clone(), before, after: folds });
             }
-            if v.devices.layout != b.grid.layout || v.devices.folded != b.grid.folded {
-                let grid = v.devices.arrangement();
-                let initialized = b.grid.layout.is_some();
-                let before = std::mem::replace(&mut b.grid, grid.clone());
-                if initialized { parts.push(Part::DeviceGrid { file: b.file.clone(), before, after: grid }); }
-            }
-            if v.devices.channel != b.channels {
-                let before = std::mem::replace(&mut b.channels, v.devices.channel.clone());
-                parts.push(Part::Channels { file: b.file.clone(), before, after: v.devices.channel.clone() });
+            if !v.graph.is(&b.cells) {
+                let after = v.graph.arrangement();
+                let before = std::mem::replace(&mut b.cells, after.clone());
+                // The first arrangement of a file is no action, and not the user's choice.
+                if before.layout.is_some() {
+                    let start = (record && before.layout != after.layout)
+                        .then(|| Box::new(graph_conveniences::remember(&mut self.settings, &mut self.graph_source, v)));
+                    parts.push(Part::GraphCells { file: b.file.clone(), before, after, start });
+                }
             }
             if record {
                 file_parts.extend(parts.into_iter().map(|part| Part::View {
@@ -2222,6 +2231,10 @@ impl TakViewerApp {
                 self.restoring_layout = false;
                 return words;
             }
+            Part::LabelingMode { before, after } => {
+                self.labeling_mode = pick(redo, *before, *after);
+                return "Panel setting".into();
+            }
             Part::EditorSelection { before, after } => {
                 self.editor_selection = if redo { after.clone() } else { before.clone() };
                 return format!("{} open files selected", self.editor_selection.selected.len());
@@ -2247,10 +2260,9 @@ impl TakViewerApp {
                 if from.marker_orders != to.marker_orders { s.marker_orders = to.marker_orders.clone(); }
                 if from.labeling_increment != to.labeling_increment { s.labeling_increment = to.labeling_increment; }
                 if from.labeling_link != to.labeling_link { s.labeling_link = to.labeling_link; }
-                if from.device_layouts != to.device_layouts { s.device_layouts = to.device_layouts.clone(); }
                 if from.scene != to.scene { s.scene = to.scene.clone(); }
                 if from.graph_float != to.graph_float { s.graph_float = to.graph_float; }
-                if from.graph_layout != to.graph_layout { s.graph_layout = to.graph_layout; }
+                if from.graph_layouts != to.graph_layouts { s.graph_layouts = to.graph_layouts.clone(); }
                 if from.opacity != to.opacity { s.graph_opacity = to.opacity; }
                 if from.graph_boxes != to.graph_boxes { s.graph_boxes = to.graph_boxes.clone(); }
                 if from.plate_boxes != to.plate_boxes { s.plate_boxes = to.plate_boxes.clone(); }
@@ -2337,13 +2349,14 @@ impl TakViewerApp {
                 view.labels.collapsed = view.data.as_ref().map(|data| fold_indices(data, folds)).unwrap_or_default();
                 "Labeling".into()
             }
-            Part::DeviceGrid { before, after, .. } => {
-                self.views[k].devices.restore(if redo { after } else { before });
-                "Device grid".into()
-            }
-            Part::Channels { before, after, .. } => {
-                self.views[k].devices.channel = if redo { after } else { before }.clone();
-                "Device channel".into()
+            Part::GraphCells { before, after, start, .. } => {
+                self.views[k].graph.restore(if redo { after } else { before });
+                if let Some(start) = start {
+                    if redo { graph_conveniences::remember(&mut self.settings, &mut self.graph_source, &self.views[k]); }
+                    else { (self.settings.graph_start, self.graph_source) = (**start).clone(); }
+                    self.refresh_graph_start();
+                }
+                "Graph cells".into()
             }
             Part::Comment { change, cleared, .. } => {
                 if let Change::DeletedMany(items) = change {
@@ -2362,7 +2375,7 @@ impl TakViewerApp {
                     EventKind::Edit => "edited",
                     EventKind::Delete => "removed",
                 };
-                format!("Comment {} {word}", c.id)
+                format!("Comment {} {word}", self.views[k].comments.list.number(c.id))
             }
             Part::MarkerEdit { patch, .. } => {
                 let started = Instant::now();
@@ -2383,7 +2396,7 @@ impl TakViewerApp {
                     Err(_) => "Marker edit failed".into(),
                 }
             }
-            Part::Progress(_) | Part::Files(_) | Part::CommentTypes(_) | Part::EditorBatch { .. } | Part::EditorSelection { .. }
+            Part::LabelingMode { .. } | Part::Progress(_) | Part::Files(_) | Part::CommentTypes(_) | Part::EditorBatch { .. } | Part::EditorSelection { .. }
             | Part::WorkspaceSelection { .. } | Part::FileClipboard { .. } | Part::FolderScope { .. }
             | Part::Layout { .. } | Part::ViewTransfer(_) | Part::TakmSwitch { .. } | Part::Options { .. } | Part::Folders { .. } | Part::Sort { .. }
             | Part::TabSwitch { .. } | Part::TabRename { .. } | Part::TabMove { .. }
@@ -2478,6 +2491,7 @@ impl TakViewerApp {
         self.dock = snap.dock.clone();
         dock::place_windows(&mut self.dock);
         self.hidden = snap.hidden.clone();
+        self.settings.graph_place = snap.graph_place.clone();
         let open = self.open_views();
         for k in 0..MAX_VIEWS {
             let want = snap.files[k].as_ref().filter(|_| open.contains(&k));

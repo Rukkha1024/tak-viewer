@@ -9,7 +9,7 @@
 //! Layout of the views (which slots are on screen, where) is in `ui/dock.rs`.
 
 use crate::camera::{Camera, Preset};
-use crate::ui::panels::{self, BlockCache, DevicesState, HeatCache, LabelsState, LaneCache, PlateCache};
+use crate::ui::panels::{self, BlockCache, HeatCache, LabelsState, LaneCache, PlateCache};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -532,12 +532,13 @@ pub struct View {
     /// The comment file of the file being opened, still coming (read after the markers).
     pub comments_rx: Option<Receiver<CommentsLoad>>,
     pub labels: LabelsState,
-    pub devices: DevicesState,
     pub filters: crate::device_filter::SharedFilters,
     /// Lanes of the selected marker's graph and of the chosen plate's graph.
     pub lanes: LaneCache,
     pub(crate) tracks: crate::ui::graph::tracks::State,
     pub(crate) graph_view: crate::ui::graph::conveniences::State,
+    /// Cells of the GRAPH pane.
+    pub(crate) graph: crate::ui::graph_cells::State,
     pub plate_lanes: PlateCache,
     /// Red marks of this view's timeline (playback bar).
     pub heat: HeatCache,
@@ -641,7 +642,7 @@ impl Default for View {
             labels: LabelsState::default(),
             tracks: Default::default(),
             graph_view: Default::default(),
-            devices: DevicesState::default(),
+            graph: Default::default(),
             filters: Arc::default(),
             lanes: LaneCache::default(),
             plate_lanes: PlateCache::default(),
@@ -1132,7 +1133,7 @@ impl View {
 
     /// Markers, the comment file, force plates or the overlay's markers still coming.
     pub fn busy(&self) -> bool {
-        self.remote_loading.is_some() || self.loading.is_some() || self.waiting_shared.is_some() || self.analog_rx.is_some() || self.emg_rx.is_some() || self.analog_merge.is_some() || !self.analog_queue.is_empty() || self.comments_rx.is_some() || self.overlay_loading() || self.devices.graphs_pending()
+        self.remote_loading.is_some() || self.loading.is_some() || self.waiting_shared.is_some() || self.analog_rx.is_some() || self.emg_rx.is_some() || self.analog_merge.is_some() || !self.analog_queue.is_empty() || self.comments_rx.is_some() || self.overlay_loading()
             || self.overlays.iter().flatten().any(|overlay| overlay.owner.busy())
     }
 
@@ -1675,7 +1676,7 @@ impl View {
         drop_later(self.analog_rx.take());
         self.analog_rx = data.analog_pending.then_some((file_id, rx));
         if !data.analog_pending { self.analog_ms = self.markers_ms; }
-        self.devices.reset_graphs();
+        self.graph.reset();
         drop_later(Some(std::mem::replace(&mut self.filters, Arc::default())));
         drop_later(Some(std::mem::take(&mut self.plate_lanes)));
         self.labels.reset(&data, file_id);
@@ -1800,7 +1801,7 @@ impl View {
     pub fn request_emg(&mut self, ctx: &egui::Context) {
         self.sync_shared();
         if self.remote.is_some() || self.loading.is_some() { return; }
-        if self.devices.request_emg && self.data.as_ref().is_some_and(|data| data.emg_pending) {
+        if self.graph.request_emg && self.data.as_ref().is_some_and(|data| data.emg_pending) {
             if let Some(shared) = &self.shared_file {
                 if let Ok(mut state) = shared.0.lock() {
                     if !state.emg_demand {
@@ -1822,17 +1823,17 @@ impl View {
             }
         }
         if !self.data.as_ref().is_some_and(|d| d.emg_pending) {
-            self.devices.request_emg = false;
+            self.graph.request_emg = false;
             return;
         }
-        let requested = self.devices.request_emg || self.shared_file.as_ref()
+        let requested = self.graph.request_emg || self.shared_file.as_ref()
             .is_some_and(|shared| shared.0.lock().ok().is_some_and(|state| state.emg_demand));
         if !requested || self.emg_requested { return; }
         let Some(job) = self.lazy_job.take() else { return };
         if let Some(shared) = &self.shared_file {
             if let Ok(mut state) = shared.0.lock() { state.emg_demand = false; }
         }
-        self.devices.request_emg = false;
+        self.graph.request_emg = false;
         self.emg_requested = true;
         let target = self.data.as_ref().unwrap().analog_target();
         let indices = job.device_indices().to_vec();
@@ -2350,7 +2351,7 @@ impl View {
     /// `Comment deselected`.
     pub fn picked_words(&self) -> String {
         match self.picked {
-            Some(id) => format!("Comment {id} selected"),
+            Some(id) => format!("Comment {} selected", self.comments.list.number(id)),
             None => "Comment deselected".into(),
         }
     }
@@ -2832,7 +2833,7 @@ mod tests {
         let (_tx, rx) = channel();
         let owner = host.overlay_owner_mut().unwrap();
         owner.lazy_job_rx = Some(rx);
-        owner.devices.request_emg = true;
+        owner.graph.request_emg = true;
         let shared = owner.shared_file().unwrap();
         host.poll_overlay_file_work(&ctx);
         assert!(!shared.0.lock().unwrap().emg_demand);
@@ -2851,14 +2852,14 @@ mod tests {
         view.lazy_job_rx = Some(lazy_rx);
         view.analog_rx = Some((view.file_id, analog_rx));
         view.emg_rx = Some((view.file_id, emg_rx));
-        view.devices.request_emg = true;
+        view.graph.request_emg = true;
         view.emg_requested = true;
         view.emg_failure = Some("old read error".into());
         let cancel = view.load_cancel.clone();
         view.clear_deferred_emg_reader();
         assert!(view.lazy_job.is_none() && view.lazy_job_rx.is_none());
         assert!(view.analog_rx.is_some() && view.emg_rx.is_some());
-        assert!(view.devices.request_emg && view.emg_requested);
+        assert!(view.graph.request_emg && view.emg_requested);
         assert_eq!(view.emg_failure.as_deref(), Some("old read error"));
         assert!(Arc::ptr_eq(&data, view.data.as_ref().unwrap()));
         assert!(Arc::ptr_eq(&cancel, &view.load_cancel));
@@ -3363,10 +3364,10 @@ mod tests {
         drop_later(view.clear());
         load(&mut view, 2);
         assert!(view.lazy_job.is_some() && !view.emg_requested);
-        view.devices.request_emg = true;
+        view.graph.request_emg = true;
         view.request_emg(&ctx);
         assert!(view.emg_requested && view.emg_rx.is_some() && view.lazy_job.is_none());
-        for _ in 0..20 { view.devices.request_emg = true; view.request_emg(&ctx); }
+        for _ in 0..20 { view.graph.request_emg = true; view.request_emg(&ctx); }
         let deadline = Instant::now() + Duration::from_secs(10);
         while view.analog_work_pending() {
             view.poll_analog();
@@ -3375,11 +3376,11 @@ mod tests {
         assert!(!view.data.as_ref().unwrap().emg_pending);
         assert!(view.data.as_ref().unwrap().take.analog[nonplate].channels.iter().any(|c| !c.values.is_empty()));
         assert_eq!(view.load_steps.iter().filter(|(name, _)| *name == "emg").count(), 1);
-        for _ in 0..10 { view.devices.request_emg = true; view.request_emg(&ctx); view.poll_analog(); }
+        for _ in 0..10 { view.graph.request_emg = true; view.request_emg(&ctx); view.poll_analog(); }
         assert_eq!(view.load_steps.iter().filter(|(name, _)| *name == "emg").count(), 1);
         // Closing during a fresh request cannot let its late result change the next file.
         drop_later(view.clear()); load(&mut view, 3);
-        view.devices.request_emg = true; view.request_emg(&ctx);
+        view.graph.request_emg = true; view.request_emg(&ctx);
         assert!(view.emg_rx.is_some());
         drop_later(view.clear()); load(&mut view, 4);
         assert!(view.data.as_ref().unwrap().emg_pending && !view.emg_requested && view.lazy_job.is_some());

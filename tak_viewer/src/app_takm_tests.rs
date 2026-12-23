@@ -411,7 +411,7 @@ fn deferred_emg_owner_survives_conversion_undo_redo_in_an_unchanged_original_ove
     app.undo_redo(&ctx, true);
     assert_eq!(app.views[0].path(), Some(output));
     let owner = app.views[1].overlay_owner_mut().unwrap();
-    owner.devices.request_emg = true;
+    owner.graph.request_emg = true;
     owner.request_emg(&ctx);
     assert!(owner.emg_requested);
     let watchdog = crate::work_queue::TestWatchdog::new();

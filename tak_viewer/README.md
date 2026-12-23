@@ -61,15 +61,15 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Ctrl+B / Ctrl+J / Ctrl+Alt+B | Toggle left / bottom / right panels |
 | Right-click 3D point | Selected Markers count, Marker Info, Label Marker for free points, Unlabel Marker(s) for named points. Keep existing selection on any selected point |
 | 3D double-click / F / Shift+F | Double-click fits the selected marker. With GRAPH outside key focus, F fits selected and Shift+F fits all in the 3D view under the pointer |
-| Plate click / device `3D` | Toggle chosen plate graph |
+| Plate click / plate `3D` in the GRAPH list | Toggle chosen plate graph |
 | Space | Play/stop |
 | Reverse | Toggle reverse direction at same speed; Space plays/stops chosen direction |
 | →/←, ↑/↓, Home/End | ±1, ±10, first/last frame |
-| D / Q | D switches QuickLabel on or off. Q returns to Select Mode |
-| QuickLabel plain 3D click | Assign armed label to clicked point. Colliding points become FKA tracks named after the clicked point. Same label with points in scope shows `already set` and follows Increment |
-| S / A | Next/previous visible label |
+| Q / D | Switch QuickLabel on or off. Off at app start. The choice stays for every file, view and tab until the app closes |
+| QuickLabel plain 3D click | With QuickLabel off, select only. With it on, assign armed label to clicked point. Colliding points become FKA tracks named after the clicked point. Same label with points in scope shows `already set` and follows Increment |
+| S / A | Next/previous visible label, down the left column, then the right |
 | Unlabel / Shift+D | Release points as FKA tracks in pick order. Keep the old row, target and mode. 3D counts only points present at this frame |
-| Delete | Confirm removal of selected samples in the inclusive edit range or entire take. Focused lists may own Delete |
+| Delete | Remove selected samples at once in the inclusive edit range or entire take. Ctrl+Z restores them. Focused lists may own Delete |
 | C / Shift+C | Cubic / Pattern Based fill |
 | Ctrl+Shift+C | Model Based unavailable. Requires an asset solver |
 | X / Shift+X / Ctrl+Alt+X | Smooth selected-range / all-markers-range / all-markers-full-take |
@@ -90,7 +90,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Ctrl+Shift+S | Save screen captures |
 | Ctrl+S | Save active edit document |
 | Ctrl+Z or Ctrl+Alt+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo |
-| List Ctrl+click / Shift+click / Ctrl+A | Toggle / range / all; last-clicked list focus |
+| List Ctrl+click / Shift+click / Ctrl+A | Toggle / range as displayed, down the left column then the right / all; last-clicked list focus |
 | WORKSPACE Enter / Ctrl+Enter / F2 / Delete | Open / open beside / rename TAKM / move TAKM to trash |
 | WORKSPACE Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut TAKM / paste with the app file clipboard |
 | WORKSPACE Shift+Alt+C / Shift+Alt+R / Shift+Alt+F | Copy path / show in File Explorer / find in focused folder |
@@ -99,7 +99,11 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | GRAPH curve click / drag>4 pt | Seek / inclusive edit range, current frame unchanged |
 | GRAPH curve right-drag up/down | Zoom value scale of pressed lane in/out. `Auto Extents` resets it |
 | F / Shift+F after click in GRAPH | Fit yellow range / whole take and reset value zoom. No range = F does nothing |
-| `Zoom Fit` / `Lock Selection` | Fit yellow range / pin or release markers shown in Channels or Combined |
+| `Zoom Fit` / `Lock Selection` | Fit yellow range / pin or release markers of `Selected` and `Combined` cells |
+| GRAPH ▶ / name, letter or checkbox in the list | Open the list / add a graph. Click a lit one or × to close it |
+| GRAPH shape button | Rows × columns, ready and saved layouts |
+| Drag a GRAPH name onto a cell / drag a cell name | Replace / swap or move |
+| Enlarge icon beside a cell name / Esc | One cell fills GRAPH / return |
 | GRAPH red gap bar drag | Seek |
 | Tracks row click / Ctrl+click / Shift+click / Ctrl+Shift+click | Select / toggle / select through anchor / add anchor range. Keeps edit range |
 | Tracks row left-drag >4 pt horizontally | Pick edit range. Start right of names. Keeps selected rows and frame |
@@ -107,8 +111,9 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Tracks frame strip click/drag | Seek |
 | Lower band drag / blank click | Pick / clear range |
 | Green handles / `Working Range` `Start` and `End` numbers | Set playback bounds; Enter/blur commits valid frame, Esc cancels |
-| Esc | Cancel higher-priority operation; then range/selection rules |
+| Esc | Close the top menu or window, or leave a text field. Else cancel the running operation, then range/selection rules |
 | Enter in Comment edit | Save draft |
+| Enter right after a new Comment | Write its text over the 3D. Enter saves, Esc leaves it empty |
 | M hold / tap, Comment button | Held interval / picked range or current frame |
 | T | Cycle representative Comment type |
 | Timeline Comment click / right-click | Jump/select / delete single |
@@ -196,14 +201,15 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --scene-view perspective\|front\|back\|left\|right\|top\|bottom | Set direction in all screenshot views |
 | --scene-follow | Enable Follow Selected in all screenshot views |
 | --range a-b | Clamp/sort endpoints; malformed warns, never filename |
-| --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Apply QuickLabel in memory at --frame/--range. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
+| --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Turn QuickLabel on and apply it in memory at --frame/--range. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
 | --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
 | --shot-comment-types | With `--headless --screenshot out.png`, open Settings at Comment types. Crop with `--crop-panel Settings`. A take is optional |
 | --shot-marker-order [PREFIX:]NAME[,NAME…] | Headless screenshot with a temporary name order. Default opens Reorder on. Prefix names with menu: for its open menu, off: for Reorder off, or settings: for Settings. Supply a take. |
+| --settings-file COPY.ron | Headless screenshot only. Read an eframe app.ron copy, apply startup migrations in memory, leave the copy unchanged. Omit for fresh settings |
 | --shot-update menu\|ready\|progress\|restart | Headless screenshot only. Render the Help menu or an example update state. Preview never checks for updates or starts a build. A take is optional |
 | --shot-help | Use with `--headless --screenshot out.png`, without a take. Open `Controls`. Default 1600×960 px at 100%. Optional `--shot-help-size 1920x1080@1.5` sets pixel size and scale. Add `--shot-help-bottom` to capture the last rows |
 | --comments | Bring COMMENTS forward |
-| --pick-comment ID | Jump/select; explicit --frame wins |
+| --pick-comment ID | Jump/select; explicit --frame wins. ID from `--list-comments`, not the number on screen. Same for the next two rows |
 | --edit-comment ID[:markers\|frames\|comment\|type] | Show draft only; also jumps unlike actual field double-click |
 | --type-strip ID | Show post-create strip only |
 | --edit-tools / --edit-pattern | Foreground tools / Pattern selection |
@@ -214,14 +220,17 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --shot-overlay-picks | With `--headless --screenshot` and 2–4 local files, show ordered view picks and their right-click menu |
 | --hover NAME | Force marker hover, Y lane at cursor+12 pt; absent marker warns; screenshot only, not capture |
 | --graph-zoom A-B | Set graph time bounds with a graph layout |
-| --graph-layout channels\|tracks\|combined | Dock GRAPH. Also works with `--bench` |
+| --graph-layout channels\|tracks\|combined | Dock GRAPH with that one cell. Also works with `--bench` |
+| --graph-cells ROWSxCOLS:CELL,… | Dock GRAPH with these cells: `sel[:xyz]`, `marker:NAME[:xyz]`, `combined`, `tracks`, `plate:0`, `plate:0:2` (Fz), `ch:3:0`, `empty`, `missing`. Also works with `--bench` |
+| --graph-list open / --graph-enlarge N | Open the GRAPH list / enlarge cell N (from 0) of `--graph-cells` |
+| --graph-open shape\|save\|filter | Screenshot with the shape menu, its name field or the filter box open |
 | --graph-fit-range / --graph-y-zoom N / --graph-lock NAME[,NAME…] | With `--graph-layout`, fit the yellow range, set value magnification for all plotted lanes, or pin named markers while `--select` sets scene selection. Lock and value zoom need Channels or Combined |
 | --working-range A-B | Set green playback bounds in every view. Combine with --range for yellow edit selection |
 | --reverse-playing | Set reverse and show playback active at its start position from --frame; pin clock for screenshot |
 | --menu-capture | Exercise menu capture and screenshot completion dialog |
 | --drop-preview x,y incoming… | Headless screenshot only. Put last. Preview a drop at egui window points without opening incoming files |
 
-Use one crop selector. Native window pixels follow display scale. Crop points map to full-image pixels. Clip to the image and round minimum edges down and maximum edges up. Names ignore case: EXPLORER, Labeling, Edit Tools, Selected Marker (`선택 마커` is also accepted, window tab `Marker Info`), Devices, COMMENTS, GRAPH, Layout Tabs, footer, timeline, timeline N, 3D view N. N is view slot 1–4. Plain timeline uses the active view. `--comments`, `--edit-tools`, `--labeling-link` and `--graph-layout channels` can bring panels forward.
+Use one crop selector. Native window pixels follow display scale. Crop points map to full-image pixels. Clip to the image and round minimum edges down and maximum edges up. Names ignore case: EXPLORER, Labeling, Edit Tools, Selected Marker (`선택 마커` is also accepted, window tab `Marker Info`), COMMENTS, GRAPH (`Devices` means GRAPH), Layout Tabs, footer, timeline, timeline N, 3D view N. N is view slot 1–4. Plain timeline uses the active view. `--comments`, `--edit-tools`, `--labeling-link` and `--graph-layout channels` can bring panels forward.
 
 If text clips in the panel, increase `--size` to give it more room before scaling.
 
@@ -330,13 +339,15 @@ Existing TAKM outside repo input for adds. WSL and Windows paths work. Runs with
 ]
 ```
 
-Frames inclusive, in the viewer's numbering. Omit `type` for None. Text may be empty. Without a positional file, supply a JSON object mapping each TAKM path to its row array. Relative paths start at the working directory. Validate every file and row before appending to any file.
+Frames inclusive, in the viewer's numbering. Omit `type` for None. Text may be empty. Rows take no number or ID: adds always make new Comments. No command edits or deletes one. Without a positional file, supply a JSON object mapping each TAKM path to its row array. Relative paths start at the working directory. Validate every file and row before appending to any file.
 
 Read the ordered choices and meanings with `--list-comment-types --json`. The list lives in `%APPDATA%\tak_viewer\data\comment_types.json` on Windows, or beside `app.ron` in `TAK_VIEWER_DATA_DIR`. For an existing Comment use its saved `type_meaning` from `--list-comments`. Null means no saved meaning. A blank string means a saved empty meaning.
 
 Adds accept current choices, all four first-run names and eight retired names: `Jitter`, `Jump`, `Visual check`, `Agree`, `No problem`, `Keep this only`, `Needs visual check`, `Marker swap`. Add stores the matching name. List returns the stored type, including retired and unknown values. `--by` filters by writer.
 
 `--dry-run` validates and plans without reserving IDs or writing. `--allow-unknown-markers` skips exact labeled-name validation. `--allow-duplicates` appends matching rows again. Without it, live matches and in-batch repeats are skipped after comparing marker lists without regard to order. Type names match without regard to case. Text stays one line, with tabs replaced by spaces.
+
+Each listed row has `number` (what windows show: "Comment 3") and `id` (stored). Find the row by `number`, then pass its `id` to `--pick-comment` or `--edit-comment`. List again after a deletion: later numbers move up, IDs stay.
 
 Directory lists sort by path. `--recursive` descends without following directory links. `--by` filters by last writer, including in single-file lists. `--json FILE` writes the receipt to a file. `--envelope` gives versioned batch output and selects the batch shape for a single listed file. [Comment receipts](../docs/cli-outputs.md#comments)
 
@@ -356,17 +367,17 @@ tak_viewer.exe --bench-value-zoom FRAMES file.tak [--graph-layout channels|combi
 - `--bench-load` retains 1–30 file models concurrently without views. Memory samples overlap across the whole process.
 - `--bench-progress` reads only saved Progress. All benchmark commands leave settings untouched. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
 - `--bench-edit` runs Fill All, or Fill Selected with an inclusive `--range`, on a private local document. For Pattern Based, `--set-markers N|all` selects structural set tracks. `--inject FRAMES` hides recorded interior runs in memory. With `--markers`, `--inject-at FRAME` starts every injected gap at the same frame and requires both recorded anchors on each track. Set `--max-gap FRAMES` explicitly for timing comparisons with longer gaps. `--prepared` waits for preparation before timing the first press. `--repeat N` counts the first run and defaults to 6. The viewer undoes each round. Pattern Based fills the selected tracks in one action. `--successive` dispatches one target per action. `--support-reference` records a suitable reference for a legacy one-target probe. The receipt reports publication and first CPU paint separately. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
-- `--bench-value-zoom`, `--bench-time-zoom` and `--bench-pan` send right-drag, wheel or middle-drag at 60 Hz to a paused GRAPH. Use 4–10,000 frames and a local TAK. Choose Channels (default) or Combined, and 1–8 markers. Use `--bench-detached` for the detached graph. `--bench-screenshot` saves the settled graph after release. Compare UI and tessellation time and check the trace for curve builds and stale extents. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
+- `--bench-value-zoom`, `--bench-time-zoom` and `--bench-pan` send right-drag, wheel or middle-drag at 60 Hz to a paused GRAPH. `--bench-paging` presses the right arrow over a ten-frame extent, so the graph turns a page about every ninth frame. `--bench-window FRAMES` sets another extent (2–100,000) and `--bench-play SPEED` plays at 0.1–8 times instead. `--bench-overlay FILE` lays a second or third file over it, `--bench-size WxH` sets the window (a detached graph grows with it). `MEMORY` = most memory of the prepared curve pictures and of the process. `PRESENT` lines say how much of the time each lane showed its curve. Use 4–10,000 frames and a local TAK or TAKM. Choose Channels (default) or Combined, and 1–8 markers. Use `--bench-detached` for the detached graph. `--bench-screenshot` saves the settled graph after release. Compare UI and tessellation time and check the trace for curve builds and stale extents. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
 
 ### Device filter and grid hooks
 
 | Option | Check |
 |---|---|
 | `--device-chain "1=bp:20:450:4,rect,lp:6:4"` | Zero-based device index or title. Repeat for multiple devices |
-| `--device-open 1` | Expand device. Screenshot hook places pane right, full-height, 36% width |
+| `--device-open 1` | Open the GRAPH list and the filter box of this device. Screenshot hook places GRAPH right, full-height, 36% width |
 | `--device-bypass` | Keep configured chain and show raw |
 | `--dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json` | Export a channel. Device = zero-based index or title. Channel = zero-based index |
-| `--device-grid 3x3` | Widen Devices and fold other helper panels. Grid sizes 1×1–4×4 |
+| `--device-grid 3x3` | Widen GRAPH and fold other helper panels. Force plates, then other channels. Grid sizes 1×1–4×4. For a chosen arrangement in the real place use `--graph-cells` |
 | `--device-cells "plate:0,plate:1,ch:3:0,empty,missing"` | Explicit cells. `plate:0:2` means plate 0 Fz only |
 | `--device-list folded` | Fold list |
 | `--device-fill 3` | Fill up to the first 16 channels of device 3 in the smallest square |

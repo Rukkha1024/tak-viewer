@@ -286,8 +286,8 @@ const CORE: &[(&str, Key, u8, &str)] = &[
     ("Follow Selected", Key::G, 0, "3D"),
     ("Show Marker Names", Key::L, 0, "3D"),
     ("Fit Selection or Range", Key::F, 0, "3D or Graph"),
-    ("Switch Label Tool", Key::D, 0, "Markers"),
-    ("Select Tool", Key::Q, 0, "Markers"),
+    ("Toggle QuickLabel", Key::D, 0, "Markers"),
+    ("Toggle QuickLabel", Key::Q, 0, "Markers"),
     ("Next Label", Key::S, 0, "Markers"),
     ("Previous Label", Key::A, 0, "Markers"),
     ("Unlabel", Key::D, SHIFT, "Markers"),
@@ -411,7 +411,8 @@ impl TakViewerApp {
                 key_focus::target(ctx),
                 key_focus::Target::Scene(_)
                     | key_focus::Target::Markers(_)
-                    | key_focus::Target::Graph(_)
+                    | key_focus::Target::Graph(..)
+                    | key_focus::Target::GraphCell(..)
                     | key_focus::Target::NamedMarkers(_)
                     | key_focus::Target::UnlabeledMarkers(_)
                     | key_focus::Target::Comments
@@ -436,7 +437,9 @@ impl TakViewerApp {
             });
             commands
         });
+        let refused = !commands.is_empty() && self.edit_key_refused(ctx, "Comment");
         for row in commands {
+            if refused { break; }
             self.make_typed_comment(ctx, self.active, &row.name, Some(row.meaning));
         }
     }
@@ -493,7 +496,6 @@ impl Window {
         self.last_row_click = None;
     }
 
-    #[cfg(any(windows, test))]
     pub(super) fn records_keys(&self) -> bool {
         self.open && (self.draft.is_some() || self.record_keys)
     }
@@ -1345,7 +1347,7 @@ mod tests {
     #[test]
     fn live2_installed_marker_hotkeys() {
         for (key, mods, action) in [
-            (Key::D, 0, "Switch Label Tool"), (Key::D, SHIFT, "Unlabel"),
+            (Key::D, 0, "Toggle QuickLabel"), (Key::D, SHIFT, "Unlabel"),
             (Key::A, 0, "Previous Label"), (Key::S, 0, "Next Label"),
             (Key::V, 0, "Set Edit Start"), (Key::B, 0, "Set Edit End"),
             (Key::B, SHIFT, "Clear Edit Range"), (Key::V, SHIFT, "Select Full Edit Range"),
@@ -1354,7 +1356,7 @@ mod tests {
             (Key::Z, COMMAND | SHIFT, "Redo"),
             (Key::C, COMMAND | SHIFT, "Model Based (unavailable)"),
             (Key::G, 0, "Follow Selected"), (Key::F, 0, "Fit Selection or Range"),
-            (Key::F, SHIFT, "Fit All"), (Key::Q, 0, "Select Tool"),
+            (Key::F, SHIFT, "Fit All"), (Key::Q, 0, "Toggle QuickLabel"),
             (Key::Z, 0, "Next Gap"), (Key::Z, SHIFT, "Previous Gap"),
             (Key::C, 0, "Fill Gap"), (Key::C, SHIFT, "Fill Gap with Pattern"),
             (Key::X, 0, "Smooth Selected Markers"), (Key::X, SHIFT, "Smooth All in Range"),

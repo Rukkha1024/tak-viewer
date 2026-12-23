@@ -1,7 +1,7 @@
 //! Label sample moves. Operations prepare one atomic patch on a worker thread.
 use super::{
     AffectedFrames, DocumentId, DocumentSnapshot, EditError, EditPatch, EditResult, EditSelection,
-    LabelKey, RawSample, RawTrack, RecordBytes, TrackChange,
+    left_out_text, LabelKey, LeftOut, RawSample, RawTrack, RecordBytes, TrackChange,
 };
 use crate::tak::{channels, nodes, skeleton, Uid};
 use sha2::{Digest, Sha256};
@@ -135,6 +135,9 @@ impl CreationStreams {
     /// Retain server-verified marker streams without calling local filesystem APIs.
     pub fn from_streams(nodes: Vec<u8>, channels: Vec<u8>) -> Self { Self { nodes, channels } }
 
+    pub(super) fn nodes(&self) -> &[u8] { &self.nodes }
+    pub(super) fn channels(&self) -> &[u8] { &self.channels }
+
     pub fn read_from_path(path: &Path) -> Result<Self, EditError> {
         let mut source = super::source::Source::read(path)?;
         let ni = source.streams.iter().position(|s|s.name=="Nodes.dat").ok_or(EditError::UnsupportedLayout)?;
@@ -149,6 +152,16 @@ impl CreationStreams {
     ) -> Result<VerifiedCreation<'a>, EditError> {
         VerifiedCreation::from_source_streams(snapshot, &self.nodes, &self.channels)
     }
+}
+
+/// Short and full text for tracks an edit left out.
+pub fn skipped_tracks_text(input: &DocumentSnapshot, skipped: &[SkippedTrack]) -> (String, String) {
+    let parts: Vec<_> = skipped.iter().map(|skip| LeftOut {
+        name: input.track(&skip.uid).map_or("", |t| t.name.as_str()),
+        frames: None,
+        reason: skip.reason.message_ko(),
+    }).collect();
+    left_out_text(&parts, "개")
 }
 
 fn other(message: &str) -> EditError {
@@ -1268,17 +1281,16 @@ impl<'a> LabelEditor<'a> {
                 after: Some(Arc::new(created)),
             });
         }
-        let mut message = format!(
-            "Unlabel · {} tracks · {samples} samples · {} skipped",
-            pending.len(),
-            skipped.len()
+        // Each released marker is a changed row and a new free row.
+        let released = match changes.first().and_then(|c| c.before.as_ref()) {
+            Some(track) if pending.len() == 1 => track.name.clone(),
+            _ => format!("{} tracks", pending.len()),
+        };
+        let message = format!(
+            "Unlabel · {released} · {samples} samples · {} skipped{}",
+            skipped.len(),
+            skipped_tracks_text(input, &skipped).0
         );
-        for skip in &skipped {
-            let name = input
-                .track(&skip.uid)
-                .map_or_else(|| crate::tak::uid_hex(&skip.uid), |t| t.name.clone());
-            message.push_str(&format!(" · {name}: {}", skip.reason.message_ko()));
-        }
         let result = EditResult {
             tracks: pending.len(),
             samples,

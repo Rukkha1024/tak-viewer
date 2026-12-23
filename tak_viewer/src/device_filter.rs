@@ -578,15 +578,6 @@ fn number(ui: &mut Ui, value: &mut f64, suffix: &str, invalid: bool) {
         ui.label(suffix.trim());
     }
 }
-pub fn badge(ui: &mut Ui, text: &str) {
-    egui::Frame::none()
-        .fill(Color32::from_rgb(9, 71, 113))
-        .rounding(2.0)
-        .inner_margin(egui::Margin::symmetric(4.0, 1.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).color(Color32::WHITE));
-        });
-}
 /// Agent-only chain syntax, same freely ordered steps as the UI. `:c` selects causal mode.
 pub fn parse_chain(text: &str) -> Result<Vec<Step>, String> {
     if text.is_empty() || text == "raw" {
@@ -707,7 +698,7 @@ pub fn apply_probe(view: &mut crate::views::View, ctx: &egui::Context, only: boo
             device.settings.enabled = !probe.bypass;
             open = Some(di);
             if data.devices[di].plate.is_none() {
-                view.devices.request_emg = true;
+                view.graph.request_emg = true;
             }
         } else {
             eprintln!("Unknown device: {want}");
@@ -717,10 +708,9 @@ pub fn apply_probe(view: &mut crate::views::View, ctx: &egui::Context, only: boo
         open = find_device(data, want);
     }
     if let Some(di) = open {
-        view.devices.open_device = Some(di);
-        view.devices.only_device = only;
+        if only { view.graph.open_device(data, di); }
         if data.devices[di].plate.is_none() {
-            view.devices.request_emg = true;
+            view.graph.request_emg = true;
         }
     }
     view.request_emg(ctx);

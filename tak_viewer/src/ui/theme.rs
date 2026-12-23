@@ -132,7 +132,22 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
 }
 
-/// Load an installed Hangul font when present; keep egui defaults as fallback.
+fn bold_face(path: &str, regular: &FontData) -> Option<FontData> {
+    #[cfg(target_os = "macos")]
+    if path.ends_with("AppleSDGothicNeo.ttc") {
+        let bytes = regular.font.as_ref();
+        let index = (0..ttf_parser::fonts_in_collection(bytes)?).find(|&i| {
+            ttf_parser::Face::parse(bytes, i).is_ok_and(|face| face.weight().to_number() == 700)
+        })?;
+        return Some(FontData { index, ..regular.clone() });
+    }
+    let _ = regular;
+    let bold = path.replace("malgun.ttf", "malgunbd.ttf").replace("-Regular.ttc", "-Bold.ttc");
+    if bold == path { return None; }
+    std::fs::read(bold).ok().map(FontData::from_owned)
+}
+
+/// Use the matching bold face for pane titles only. Reuse bytes across atlas resets.
 pub fn install_fonts(ctx: &egui::Context) {
     let candidates = [
         #[cfg(target_os = "macos")]
@@ -144,9 +159,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     ];
+    static FACES: std::sync::OnceLock<Option<(Vec<u8>, Option<FontData>)>> = std::sync::OnceLock::new();
     let mut fonts = FontDefinitions::default();
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+    let faces = FACES.get_or_init(|| {
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(path) else { continue };
             #[cfg(target_os = "macos")]
             {
                 use ab_glyph::Font;
@@ -156,14 +173,37 @@ pub fn install_fonts(ctx: &egui::Context) {
                     continue;
                 }
             }
-            fonts.font_data.insert("korean".to_owned(), FontData::from_owned(bytes));
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().insert(0, "korean".to_owned());
-            }
-            break;
+            let regular = FontData::from_owned(bytes);
+            let bold = bold_face(path, &regular);
+            return Some((regular.font.into_owned(), bold));
+        }
+        None
+    });
+    if let Some((regular, _)) = faces {
+        fonts.font_data.insert("korean".into(), FontData::from_static(regular));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().insert(0, "korean".into());
         }
     }
+    let mut titles = fonts.families[&FontFamily::Proportional].clone();
+    if let Some((_, Some(bold))) = faces {
+        let mut face = FontData::from_static(bold.font.as_ref());
+        face.index = bold.index;
+        fonts.font_data.insert("bold".into(), face);
+        titles.insert(0, "bold".into());
+    }
+    fonts.families.insert(FontFamily::Name("Pane Bold".into()), titles);
     ctx.set_fonts(fonts);
+}
+
+/// Headless capture resets the atlas to stock fonts for one pass.
+pub fn title_family(ctx: &egui::Context) -> FontFamily {
+    let family = FontFamily::Name("Pane Bold".into());
+    ctx.fonts(|fonts| if fonts.families().contains(&family) {
+        family
+    } else {
+        FontFamily::Proportional
+    })
 }
 
 pub fn apply(ctx: &egui::Context) {

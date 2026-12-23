@@ -1,7 +1,7 @@
 //! Panes (Labels, selected marker, its X/Y/Z graph, devices) and the playback bar of a 3D view,
 //! styled after Motive 3 (Labels pane, Graph View pane, Edit-mode control deck).
 
-use super::graph::{self, Lane, Look};
+use super::graph::{self, Lane};
 use super::graph_float::{LaneSet, PLATE_LANES};
 use super::theme;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Id, Rect, RichText, Sense, Stroke, Ui};
@@ -273,6 +273,8 @@ pub struct LaneCache {
     /// `--hover` / `--bench-hover` (agent only, v0.29.0): the graph is drawn as if the pointer
     /// were on this graphed marker's curve (its place in `graphed`), `graph::Drawn::set_hover_force`.
     pub hover_at: Option<usize>,
+    /// Which of X, Y, Z the worker builds. None = all. Combined always has all.
+    axes: Option<[bool; 3]>,
     key: Option<(usize, Vec<usize>)>,
     lanes: Vec<Lane>,
     /// Frames where a graphed marker has no value (the frame bar's red marks): the one marker's
@@ -315,6 +317,7 @@ struct MarkerJobKey {
     source: usize,
     revision: Option<tak_core::edit::Revision>,
     combined: bool,
+    axes: [bool; 3],
     markers: Vec<usize>,
     overlays: [Option<(PathBuf, usize)>; 2],
 }
@@ -355,6 +358,27 @@ fn marker_cost(data: &ViewData, mi: usize) -> usize {
 }
 
 impl LaneCache {
+    /// Show only some of X, Y, Z (at least one). The next `prepare_arc` builds just those lanes.
+    pub fn set_axes(&mut self, axes: [bool; 3]) {
+        self.axes = Some(axes).filter(|axes| axes.contains(&true));
+    }
+
+    /// The curves here are also those of `key` in `data`: only the file's edit differs, and each
+    /// marker has the very same sample storage (held by `async_source`, so it cannot have been
+    /// changed in place), name and group as before.
+    fn same_curves(&self, key: &MarkerJobKey, data: &ViewData) -> bool {
+        let (Some(had), Some(old)) = (&self.async_key, &self.async_source) else { return false };
+        MarkerJobKey { source: had.source, revision: had.revision, ..key.clone() } == *had
+            && (old.start_frame, old.end_frame, old.unit_scale) == (data.start_frame, data.end_frame, data.unit_scale)
+            && key.markers.iter().all(|&mi| {
+                let (a, b) = (&old.markers[mi], &data.markers[mi]);
+                let (from, to) = (&old.take.trajectories[a.traj], &data.take.trajectories[b.traj]);
+                from.frames.shares_storage(&to.frames) && from.xyz.shares_storage(&to.xyz)
+                    && (&a.uid, &a.name, a.kind, &a.segments, &a.gaps) == (&b.uid, &b.name, b.kind, &b.segments, &b.gaps)
+                    && old.groups[a.group].title == data.groups[b.group].title
+            })
+    }
+
     /// Marker topology is built from shared, immutable file data on a worker. This path is
     /// called only for a visible marker graph; `get` below then returns the published cache
     /// without walking the file's samples. A key change discards old curves and invalidates
@@ -377,10 +401,16 @@ impl LaneCache {
             source: data.take.trajectories.first().map_or(std::sync::Arc::as_ptr(data) as usize, |t|t.xyz.as_ptr() as usize),
             revision: data.edit_revision,
             combined,
+            axes: self.axes.filter(|_| !combined).unwrap_or([true; 3]),
             markers: markers.to_vec(),
             overlays: over.map(|source| source.map(|(path, source)| (path.to_path_buf(), std::sync::Arc::as_ptr(source) as usize))),
         };
         self.async_mode = true;
+        if self.built > 0 && self.async_job.is_none() && self.same_curves(&key, data) {
+            // Another marker was edited. This file's data stands in for the one before.
+            self.async_key = Some(key.clone());
+            crate::views::drop_later(self.async_source.replace(data.clone()));
+        }
         if self.async_key.as_ref() != Some(&key) || (self.async_job.is_none() && self.built == 0) {
             if let Some(job) = self.async_job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -421,7 +451,7 @@ impl LaneCache {
                     if is_cancelled() {
                         return;
                     }
-                    let built = marker_lanes(&data, mi);
+                    let built = marker_lanes(&data, mi, key.axes);
                     if index == 0 {
                         lanes = built;
                     } else {
@@ -430,7 +460,7 @@ impl LaneCache {
                     for (slot, other) in overlays.iter().enumerate().filter_map(|(i, o)| Some((i, o.as_deref()?))) {
                         let shift = (data.start_frame - other.start_frame) as f64;
                         let mut dashed = same_name(&data, mi, other)
-                            .map_or_else(Vec::new, |found| marker_lanes(other, found));
+                            .map_or_else(Vec::new, |found| marker_lanes(other, found, key.axes));
                         for point in dashed
                             .iter_mut()
                             .flat_map(|lane| std::sync::Arc::make_mut(&mut lane.runs).iter_mut())
@@ -547,10 +577,29 @@ impl LaneCache {
     pub fn preparing(&self) -> bool { self.pending_arc() }
 
     #[cfg(test)]
+    pub(crate) fn probe(&mut self) -> &mut graph::Drawn { &mut self.drawn }
+
+    /// Tests: curves are on screen, and whether they are the ones of this marker in this data.
+    #[cfg(test)]
+    pub(crate) fn painted(&self, data: &ViewData, marker: usize) -> Option<bool> {
+        let runs = |lanes: &[Lane]| lanes.iter().map(|l| l.runs.clone()).collect::<Vec<_>>();
+        (self.drawn.drew.solid > 0).then(|| runs(&self.lanes) == runs(&marker_lanes(data, marker, [true; 3])))
+    }
+
+    pub(crate) fn rest(&mut self) { self.drawn.rest(); }
+
+    pub(crate) fn presence(&mut self) -> &mut Vec<graph::Presence> { &mut self.drawn.presence }
+
+    #[cfg(test)]
     pub(crate) fn hold_marker_topology(&mut self) -> std::sync::mpsc::Sender<()> {
         let (release, gate) = std::sync::mpsc::channel();
-        assert!(self.topology_gate.replace(gate).is_none());
+        self.gate_marker_topology(gate);
         release
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_marker_topology(&mut self, gate: std::sync::mpsc::Receiver<()>) {
+        assert!(self.topology_gate.replace(gate).is_none());
     }
 
     #[cfg(test)]
@@ -592,7 +641,7 @@ impl LaneCache {
         // Frames counted as the first file's (`View::overlay_frame`).
         let dashed = |o: &ViewData, mi: usize| {
             let shift = (data.start_frame - o.start_frame) as f64;
-            let mut lanes = same_name(data, mi, o).map_or_else(Vec::new, |k| marker_lanes(o, k));
+            let mut lanes = same_name(data, mi, o).map_or_else(Vec::new, |k| marker_lanes(o, k, [true; 3]));
             for p in lanes.iter_mut().flat_map(|l| std::sync::Arc::make_mut(&mut l.runs).iter_mut()).flatten() {
                 p[0] += shift;
             }
@@ -659,7 +708,7 @@ impl LaneCache {
             return (&self.lanes, &self.gaps, &mut self.drawn);
         }
         let several = markers.len() > 1;
-        let lanes_of = |k: usize| marker_lanes(data, markers[k]);
+        let lanes_of = |k: usize| marker_lanes(data, markers[k], [true; 3]);
         if !self.is_for(file_id, markers) {
             graph::spend(marker_cost(data, markers[0]), true);
             self.lanes = lanes_of(0);
@@ -940,14 +989,14 @@ fn runs_and_gaps(per_frame: &[f32], start: i64, end: i64) -> (Vec<Vec<[f64; 2]>>
     (runs, gaps)
 }
 
-fn marker_lanes(data: &ViewData, mi: usize) -> Vec<Lane> {
+fn marker_lanes(data: &ViewData, mi: usize, axes: [bool; 3]) -> Vec<Lane> {
     let mut span=crate::bench_timing::span("marker.topology");span.counts(||(data.markers[mi].n_samples*3,0));
     let m = &data.markers[mi];
     let t = &data.take.trajectories[m.traj];
     // Motive Graph View shows millimetres; file units assumed metres (unverified).
     let to_mm = data.unit_scale as f64 * 1000.0;
     let mut lanes = Vec::new();
-    for (axis, (letter, color)) in [("X", theme::AXIS_X), ("Y", theme::AXIS_Y), ("Z", theme::AXIS_Z)].into_iter().enumerate() {
+    for (axis, (letter, color)) in [("X", theme::AXIS_X), ("Y", theme::AXIS_Y), ("Z", theme::AXIS_Z)].into_iter().enumerate().filter(|&(axis, _)| axes[axis]) {
         let mut runs = Vec::new();
         let mut k = 0usize;
         for &(s, e) in &m.segments {
@@ -1027,81 +1076,6 @@ pub(super) fn over_3d_button(ui: &mut Ui) -> bool {
     ui.add(egui::Button::new(RichText::new("Float Graph").small()).small()).on_hover_text("Move Graph over 3D.").clicked()
 }
 
-/// X / Y / Z graph of the selected marker in the GRAPH pane (the graph is here instead of
-/// floating over the 3D views). The three lanes share the height the pane has, so a low
-/// panel shows all of them. `spans`: the Comment bands of the graphed markers (step 6),
-/// worked out by the caller from `SpanCache`. v0.27.0: `markers` = the graphed markers
-/// (`graphed`, empty = none selected) of `total` selected; with several, the row under the graph
-/// names them, `LASI · LKNE · RKNE` (v0.29.0: no colour lines, the curves are all in the lanes'
-/// colours; the mouse over a curve shows its marker's name, `graph::show`), and
-/// "선택 N개 중 8개" when some are left out.
-#[allow(clippy::too_many_arguments)]
-pub fn graph_pane(ui: &mut Ui, data: &ViewData, frame: i64, markers: &[usize], total: usize, file_id: usize, cache: &mut LaneCache, spans: &[graph::Span], selection: &mut Option<(i64, i64)>, combined: bool, zoom: Option<&mut graph::conveniences::ValueZoom>) -> Option<Action> {
-    let Some(mi) = markers.first().copied().filter(|m| *m < data.markers.len()) else {
-        ui.add_space(4.0);
-        let mut over = false;
-        ui.horizontal(|ui| {
-            over = over_3d_button(ui);
-            ui.label(RichText::new("Pick a marker in 3D or Labeling to see its graph.").color(theme::TEXT_DIM));
-        });
-        return over.then_some(Action::GraphOver3d);
-    };
-    let m = &data.markers[mi];
-    let (lanes, gaps, drawn) = cache.get(data, file_id, markers);
-    const HINT_H: f32 = 22.0;
-    let pending = lanes.is_empty();
-    let lane_count = if pending { if combined { 1 } else { 3 } } else { lanes.len() };
-    let lane_h = ((ui.available_height() - graph::NAV_H - HINT_H) / lane_count as f32).clamp(34.0, if combined { 420.0 } else { 140.0 });
-    let mut look = Look::pane();
-    if pending {
-        look.pending_plot_height = lane_h * lane_count as f32;
-    }
-    let goto = graph::show_select(ui, graph::tracks::graph_id(file_id), lanes, data.start_frame, data.end_frame, frame, gaps, lane_h, &look, Some(drawn), spans, selection, zoom);
-    let mut over = false;
-    let keys = graph_keys(data, markers, frame);
-    let draw_footer = |ui: &mut Ui| {
-        over = over_3d_button(ui);
-        if combined {
-            graph::conveniences::axis_legend(ui);
-        }
-        let color = if m.present(frame) { theme::LABEL_TRACKED } else { theme::LABEL_UNTRACKED };
-        if keys.is_empty() {
-            ui.label(RichText::new(&m.name).small().strong().color(color));
-        }
-        // v0.27.0: the graphed markers' names; v0.29.0: plain, `LASI · LKNE · RKNE`.
-        for (i, k) in keys.iter().enumerate() {
-            if i > 0 {
-                ui.label(RichText::new(NAME_SEP).small().color(theme::TEXT_DIM));
-            }
-            ui.label(RichText::new(k.name).small().strong().color(k.name_color));
-        }
-        if total > markers.len() {
-            ui.label(RichText::new(left_out_text(markers.len(), total)).small().color(theme::TEXT));
-        }
-        ui.label(RichText::new("· Drag = range · Right-drag = value zoom · Wheel = time zoom").small().color(theme::TEXT_DIM));
-    };
-    let footer = if pending {
-        // The footer still paints next to the empty strip, inside the reserved hit area.
-        // Its background owns input behind the buttons until the plot pushes it down.
-        let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
-        ui.scope_builder(egui::UiBuilder::new()
-            .max_rect(Rect::from_min_size(ui.next_widget_position(), size))
-            .layout(egui::Layout::left_to_right(egui::Align::Center))
-            .sense(Sense::click_and_drag()), draw_footer)
-    } else {
-        ui.horizontal(draw_footer)
-    };
-    crate::app::key_focus::region(ui, footer.response.rect, crate::app::key_focus::Target::Blocked);
-    if over {
-        return Some(Action::GraphOver3d);
-    }
-    goto.map(Action::GotoFrame)
-}
-
-// ───────────────────────────── Devices ─────────────────────────────
-
-pub use super::device_grid::{State as DevicesState, show as devices_pane};
-
 // ─────────────────────────── Playback bar (one under each 3D view) ───────────────────────────
 
 /// Height of the seek zone of a timeline (top part): ticks, played part, red marks, the
@@ -1117,7 +1091,7 @@ pub const TIMELINE_H: f32 = SEEK_H + BAND_H;
 /// right edge (both zones, so a range lines up with the ticks).
 const TIMELINE_PAD: f32 = 6.0;
 /// Hover text of the band strip.
-const BAND_TIP: &str = "Drag to pick a range. Click or press Esc to clear.\n[ / ] sets the start / end to this frame.\nTap M to add a Comment for the range and picked markers.\nHold M during play to mark those frames.\nRight-click a Comment to delete it. Ctrl+Z / Ctrl+Y undo / redo.";
+const BAND_TIP: &str = "Drag to pick a range. Click or press Esc to clear.\nV / B sets the yellow start / end to this frame. [ / ] sets the green range.\nTap M to add a Comment for the range and picked markers.\nHold M during play to mark those frames.\nRight-click a Comment to delete it. Ctrl+Z / Ctrl+Y undo / redo.";
 /// A comment block is at least this wide (a one-frame comment stays visible and clickable).
 pub const BLOCK_MIN_W: f32 = 4.0;
 /// Text on a comment block (dark on orange).
@@ -1161,8 +1135,8 @@ impl HeatCache {
     }
 }
 
-/// One comment's block in the band strip: its x span and its texts (long: `<id> <first marker>`
-/// and ` +N` for more markers; short: the id).
+/// One comment's block in the band strip: its x span and its texts (long: `<number> <first marker>`
+/// and ` +N` for more markers; short: the number). The number is the shown one, not the ID.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub id: u64,
@@ -1269,17 +1243,19 @@ fn blocks(list: &Comments, first: i64, last: i64, left: f32, width: f32) -> Vec<
 fn blocks_flat(list: &Comments, first: i64, last: i64, left: f32, width: f32) -> Vec<Block> {
     list.list()
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(index, c)| {
+            let short = list.number_at(index).to_string();
             let (x0, x1) = block_span(c.start, c.end, first, last, left, width);
             let more = match c.markers.len() {
                 0 | 1 => String::new(),
                 n => format!(" +{}", n - 1),
             };
             let label = match c.markers.first() {
-                Some(m) => format!("{} {m}{more}", c.id),
-                None => c.id.to_string(),
+                Some(m) => format!("{short} {m}{more}"),
+                None => short.clone(),
             };
-            Block { id: c.id, x0, x1, label, short: c.id.to_string(), row: 0, rows: 1 }
+            Block { id: c.id, x0, x1, label, short, row: 0, rows: 1 }
         })
         .collect()
 }
@@ -1363,6 +1339,33 @@ pub fn type_strip_rect(buttons: &[Rect]) -> Rect {
     buttons.iter().copied().fold(Rect::NOTHING, Rect::union).expand(STRIP_PAD)
 }
 
+const NOTE_HINT: &str = "Enter = write";
+
+/// The row over the type buttons: a short hint, or the text field.
+pub fn strip_note_rect(ctx: &egui::Context, deck: Rect, buttons: &[Rect], writing: bool) -> Rect {
+    let right = deck.right() - 6.0 - STRIP_PAD;
+    let available = (right - deck.left() - 6.0 - STRIP_PAD).max(1.0);
+    let hint = ctx.fonts(|f| f.layout_no_wrap(NOTE_HINT.to_owned(), FontId::proportional(STRIP_FONT), egui::Color32::WHITE).size().x) + 14.0;
+    let width = if writing { 360.0 } else { hint }.min(available);
+    let bottom = buttons.first().map_or(deck.top() - 4.0 - STRIP_PAD, |b| b.top() - STRIP_GAP);
+    Rect::from_min_max(pos2(right - width, bottom - STRIP_BUTTON_H), pos2(right, bottom))
+}
+
+/// Draw that row. `typing`: the text and whether it keeps the keyboard. True = hint clicked.
+pub fn strip_note(ui: &mut Ui, rect: Rect, comment: (usize, u64), typing: Option<(&mut String, bool)>) -> bool {
+    let Some((text, keep)) = typing else {
+        let hint = egui::Button::new(RichText::new(NOTE_HINT).size(STRIP_FONT).color(theme::TEXT_DIM))
+            .frame(false).wrap_mode(egui::TextWrapMode::Truncate).min_size(rect.size());
+        return ui.put(rect, hint).clicked();
+    };
+    let id = egui::Id::new(("strip_note", comment));
+    if keep { ui.memory_mut(|m| if !m.has_focus(id) { m.request_focus(id) }); }
+    let field = egui::TextEdit::singleline(text).id(id).font(FontId::proportional(STRIP_FONT))
+        .margin(vec2(4.0, 1.0)).vertical_align(egui::Align::Center).hint_text("Enter = save, Esc = no text");
+    ui.put(rect, field);
+    false
+}
+
 pub fn type_button(kind: &str, selected: bool) -> egui::Button<'_> {
     let color = if selected { theme::TAB_TEXT_ACTIVE } else { theme::TEXT };
     egui::Button::new(RichText::new(kind).size(STRIP_FONT).color(color))
@@ -1371,8 +1374,7 @@ pub fn type_button(kind: &str, selected: bool) -> egui::Button<'_> {
 }
 
 /// Draw the strip and return the clicked type.
-pub fn type_strip<'a>(ui: &mut Ui, buttons: &[Rect], now: &str, types: &'a tak_core::comment_types::TypeList) -> Option<&'a str> {
-    let whole = type_strip_rect(buttons);
+pub fn type_strip<'a>(ui: &mut Ui, whole: Rect, buttons: &[Rect], now: &str, types: &'a tak_core::comment_types::TypeList) -> Option<&'a str> {
     ui.painter().rect_filled(whole, 4.0, theme::PANEL_BG);
     ui.painter().rect_stroke(whole, 4.0, Stroke::new(1.0_f32, theme::COMMENT));
     let mut picked = None;
@@ -1559,7 +1561,7 @@ fn timeline(
         bp.rect_filled(r, 1.0, theme::COMMENT);
         // A thin dark edge, so neighbouring comments read apart.
         bp.rect_stroke(r, 1.0, Stroke::new(1.0_f32, theme::COMMENT_EDGE));
-        // `<id> <first marker> +N` when it fits, else the id, else no text. A block sharing the
+        // `<number> <first marker> +N` when it fits, else the number, else no text. A block sharing the
         // band's height (step 6) is too low for the text: none.
         let fit = |s: &str| Some(bp.layout_no_wrap(s.to_owned(), font.clone(), theme::COMMENT_TEXT)).filter(|g| g.size().x + 4.0 <= r.width());
         if let Some(g) = fit(&b.label).or_else(|| fit(&b.short)).filter(|_| b.rows <= 1) {
@@ -1590,13 +1592,14 @@ fn timeline(
     // Blocks take plain clicks and right clicks (added after the band, so they are on top for
     // clicks); a drag still goes to the band below them, which only they do not sense.
     let mut action = None;
-    for b in blocks {
+    for (index, b) in blocks.iter().enumerate() {
         let r = block_rect(b);
         let block_resp = ui.interact(r, ui.id().with(("comment_block", slot, b.id)), Sense::click());
         let block_resp = block_resp.on_hover_ui(|ui| {
-            if let Some(c) = comments.list.get(b.id) {
+            // Blocks are in list order: twins with one old ID each show their own row.
+            if let Some(c) = comments.list.list().get(index) {
                 let frames = if c.start == c.end { format!("Frame {}", c.start) } else { format!("Frames {}–{}", c.start, c.end) };
-                ui.label(RichText::new(format!("Comment {} · {}", c.id, frames)).strong());
+                ui.label(RichText::new(format!("Comment {} · {}", comments.list.number_at(index), frames)).strong());
                 // Its type (step 5); the band label stays the number (user decision).
                 if !c.comment_type.is_empty() {
                     ui.label(format!("Type: {}", c.comment_type));
@@ -2305,6 +2308,29 @@ mod deck_tests {
             assert_eq!((a.letter.as_str(), a.color, a.runs.as_ref()), (b.letter.as_str(), b.color, b.runs.as_ref()));
         }
         assert!(actual.pending_arc(), "pixel-column thinning remains on its worker until the graph is drawn");
+    }
+
+    #[test]
+    fn the_worker_builds_only_the_axes_asked_for_and_combined_keeps_all() {
+        let data = std::sync::Arc::new(labeled_data(&["A", "B"]));
+        let ctx = egui::Context::default();
+        let mut cache = LaneCache::default();
+        let mut build = |axes, combined| {
+            cache.set_axes(axes);
+            let watchdog = crate::work_queue::TestWatchdog::new();
+            loop {
+                cache.prepare_arc(&data, 7, &[0, 1], [Some((Path::new("b.tak"), &data)), None], [true; 3], &ctx, combined);
+                if cache.built() == (2, 2) { break; }
+                watchdog.pause(|| cache.marker_graph_state());
+            }
+            let pair = cache.pair_now().unwrap().lanes.len();
+            let (lanes, _, drawn) = cache.get(&data, 7, &[0, 1]);
+            (lanes.iter().map(|lane| lane.letter.as_str()).collect::<String>(), pair, drawn.more_len())
+        };
+        assert_eq!(build([false, true, false], false), ("Y".into(), 1, 1));
+        assert_eq!(build([true, false, true], false), ("XZ".into(), 2, 1));
+        assert_eq!(build([false; 3], false), ("XYZ".into(), 3, 1), "never an empty graph");
+        assert_eq!(build([false, true, false], true).2, 5, "six curves in one lane");
     }
 
     #[test]

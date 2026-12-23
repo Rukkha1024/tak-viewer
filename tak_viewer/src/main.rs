@@ -27,7 +27,6 @@ mod bench_timing;
 mod camera;
 mod device_filter;
 mod desktop_drop;
-mod device_grid;
 mod file_ops;
 mod comment_selection;
 mod comment_types;
@@ -35,6 +34,7 @@ mod capture;
 mod check_command;
 #[cfg(test)]
 mod cli_docs_tests;
+mod graph_cells;
 mod headless;
 mod help_shot;
 mod instances;
@@ -131,7 +131,11 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str)==Some("--dump-device-signal") {
         let result=device_filter::dump(&args[2..]);if let Err(error)=&result{eprintln!("{error}");}std::process::exit(if result.is_ok(){0}else{1});
     }
-    if let Err(error)=device_grid::take_probe(&mut args){eprintln!("{error}");std::process::exit(2);}
+    if let Err(error)=graph_cells::take_probe(&mut args){eprintln!("{error}");std::process::exit(2);}
+    match graph_cells::take_graph_probe(&mut args) {
+        Ok(probe) => if let Some(probe) = probe { let _ = graph_cells::GRAPH_PROBE.set(probe); },
+        Err(error) => cli_exit(2, &error),
+    }
     if let Err(error)=device_filter::take_probe(&mut args){eprintln!("{error}");std::process::exit(2);}
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
         println!("{}", version::VERSION);
@@ -292,6 +296,11 @@ fn main() -> eframe::Result<()> {
     {
         cli_exit(2, "--shot-marker-order는 --headless --screenshot과 함께 써 주세요.");
     }
+    if args.iter().any(|a| a == "--settings-file")
+        && (!headless || !args.iter().any(|a| a == "--screenshot") || args.iter().any(|a| a == "--capture"))
+    {
+        cli_exit(2, "--settings-file은 --headless --screenshot과 함께 써 주세요.");
+    }
     if args.iter().any(|a| a == "--shot-update")
         && (!headless || !args.iter().any(|a| a == "--screenshot")
             || args.iter().any(|a| a == "--capture"))
@@ -380,9 +389,10 @@ fn usage() -> String {
         ssh_progress_probe::USAGE,
         "Workspace benchmark: tak_viewer --bench 600 file.tak --bench-workspace folder",
         "GRAPH screenshot or benchmark: --graph-layout channels|tracks|combined and --graph-zoom A-B",
-        "Graph gestures:\n  tak_viewer --bench-value-zoom FRAMES FILE\n  tak_viewer --bench-time-zoom FRAMES FILE\n  tak_viewer --bench-pan FRAMES FILE",
+        "Graph gestures:\n  tak_viewer --bench-value-zoom FRAMES FILE\n  tak_viewer --bench-time-zoom FRAMES FILE\n  tak_viewer --bench-pan FRAMES FILE\n  tak_viewer --bench-paging FRAMES FILE [--bench-window FRAMES] [--bench-play SPEED] [--bench-overlay FILE] [--bench-size WxH]",
         "Graph gesture options: choose Channels or Combined, then use --bench-select N, --bench-detached, --bench-trace, --bench-screenshot out.png",
         "Headless playback: --working-range A-B and --reverse-playing",
+        "GRAPH cells, screenshot or benchmark: --graph-cells ROWSxCOLS:CELL,… --graph-list open --graph-enlarge N --graph-open shape|save|filter\n  Cells: sel[:xyz] marker:NAME[:xyz] combined tracks plate:N[:LANE] ch:DEVICE:CHANNEL empty missing",
         "GRAPH screenshot: --graph-fit-range, --graph-y-zoom N and --graph-lock NAME[,NAME…] with --graph-layout",
         "Headless drop preview: --drop-preview x,y <incoming files …> last, with --screenshot",
         BENCH_USAGE,

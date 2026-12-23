@@ -42,7 +42,6 @@ fn empty_ui_all_panes_render_as_active_tabs_and_detached_windows() {
             Pane::EditTools,
             Pane::Selected,
             Pane::Graph,
-            Pane::Devices,
             Pane::Comments,
         ] {
             let ctx = egui::Context::default();
@@ -59,7 +58,7 @@ fn empty_ui_all_panes_render_as_active_tabs_and_detached_windows() {
                 app.show_pane(pane);
             }
             let out = empty_ui_output(&ctx, &mut app);
-            let hint = if matches!(pane, Pane::Labeling | Pane::EditTools | Pane::Devices) {
+            let hint = if matches!(pane, Pane::Labeling | Pane::EditTools) {
                 "Open a file from the Explorer."
             } else {
                 "Open a take to start."
@@ -144,11 +143,11 @@ fn empty_ui_file_shortcuts_and_panel_toggles_leave_the_editor_empty() {
 fn empty_ui_reopening_a_file_preserves_shared_panels_and_restores_live_content() {
     let ctx = egui::Context::default();
     let mut app = empty_ui_after_close(&ctx);
-    app.show_pane(Pane::Graph);
+    dock::graph_below(&mut app.dock);
     app.show_pane(Pane::Comments);
-    // Move the existing device pane, rather than create a duplicate of a hidden pane.
-    dock::hide(&mut app.dock, Pane::Devices);
-    let window = app.dock.add_window(vec![Pane::Devices]);
+    // Move an existing pane, rather than create a duplicate of a hidden pane.
+    dock::hide(&mut app.dock, Pane::Selected);
+    let window = app.dock.add_window(vec![Pane::Selected]);
     app.dock
         .get_window_state_mut(window)
         .unwrap()
@@ -169,13 +168,13 @@ fn empty_ui_reopening_a_file_preserves_shared_panels_and_restores_live_content()
     assert_eq!(app.settings.graph_opacity, 37);
     assert!(dock::has(&app.dock, Pane::Graph));
     assert!(app.hidden.right.as_ref().is_some_and(|stash| stash.leaves.iter().any(|leaf| leaf.tabs.contains(&Pane::Comments))));
-    assert_eq!(app.dock.find_tab(&Pane::Devices).unwrap().0, window);
+    assert_eq!(app.dock.find_tab(&Pane::Selected).unwrap().0, window);
     assert_eq!(ron::to_string(app.dock.get_window_state(window).unwrap()).unwrap(), window_state,
-        "the detached device pane retains its position and size");
+        "the detached pane retains its position and size");
     assert_eq!(
         app.dock
             .iter_all_tabs()
-            .filter(|(_, p)| **p == Pane::Devices)
+            .filter(|(_, p)| **p == Pane::Selected)
             .count(),
         1
     );
@@ -190,12 +189,18 @@ fn empty_ui_reopening_a_file_preserves_shared_panels_and_restores_live_content()
     let out = empty_ui_output(&ctx, &mut app);
     assert!(text_rects(&out, crate::ui::empty::EDITOR_HINT).is_empty());
     assert!(app.views[0].scene_rect.is_positive());
+    theme::install_fonts(&ctx);
     // Reveal the preserved shared sides to verify the panes now use the reopened file.
     app.toggle_side(Side::Left);
     app.toggle_side(Side::Right);
     app.show_pane(Pane::Labeling);
     let out = empty_ui_output(&ctx, &mut app);
-    assert_eq!(text_rects(&out, "QuickLabel Mode  D").len(), 1);
+    assert_eq!(text_rects(&out, "QuickLabel  Q").len(), 1);
+    for title in ["Labeling", "Edit Tools", "Labeled", "EXPLORER"] {
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == title && t.galley.job.sections[0].format.font_id.family
+                == egui::FontFamily::Name("Pane Bold".into()))), "{title}");
+    }
     app.views[0].select(0, false);
     app.show_pane(Pane::Selected);
     let out = empty_ui_output(&ctx, &mut app);
@@ -217,7 +222,7 @@ fn empty_ui_layout_reset_menu_keeps_the_editor_empty() {
     click_at(&ctx, &mut app, reset);
     let out = empty_ui_output(&ctx, &mut app);
     assert!(app.open_views().is_empty());
-    assert!(!dock::has(&app.dock, Pane::Graph));
+    assert!(dock::has(&app.dock, Pane::Graph) && !dock::graph_in_front(&app.dock));
     assert_eq!(text_rects(&out, crate::ui::empty::EDITOR_HINT).len(), 1);
 }
 

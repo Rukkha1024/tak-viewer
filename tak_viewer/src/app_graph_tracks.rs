@@ -1,50 +1,38 @@
-use super::{graph::tracks, Action, TakViewerApp, View};
+use super::{graph::tracks, TakViewerApp, View};
 use eframe::egui;
 
 impl TakViewerApp {
-    pub(super) fn graph_tracks_tab(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let view = &mut self.views[self.active];
-        let data = view.data.as_ref()?;
-        if data.is_preview() {
-            ui.label(view.preview_graph_status());
-            return None;
+    /// A click on a Tracks row.
+    pub(super) fn graph_row_click(&mut self, slot: usize, click: tracks::Click) {
+        let view = &mut self.views[slot];
+        let Some(data) = &view.data else { return };
+        let current = view.ordered_selection();
+        if let Some(selection) = view.tracks.select(data, &current, click) {
+            select_rows(view, selection);
         }
-        let input_enabled = self.hold.is_none() && self.comment_edit.is_none();
-        let interaction = ui
-            .add_enabled_ui(input_enabled, |ui| {
-                tracks::show(
-                    ui,
-                    &mut view.tracks,
-                    data,
-                    view.file_id,
-                    view.pb.frame,
-                    &view.selected,
-                    view.primary,
-                    &mut view.range,
-                    &view.comments.list,
-                    view.picked,
-                )
-            })
-            .inner;
-        if let Some(click) = interaction.click {
-            let current = view.ordered_selection();
-            if let Some(selection) = view.tracks.select(data, &current, click) {
-                select_rows(view, selection);
-            }
-        }
-        interaction.seek.map(Action::GotoFrame)
     }
 
+    /// `--graph-layout`, `--graph-cells` and the options that go with them.
     pub(crate) fn apply_graph_probe(&mut self, ctx: &egui::Context) {
-        let Some(probe) = tracks::PROBE.get() else {
+        let cells = crate::graph_cells::GRAPH_PROBE.get();
+        let probe = tracks::PROBE.get();
+        if probe.is_none() && cells.is_none() {
             return;
-        };
-        self.settings.graph_layout = probe.layout;
-        self.set_graph_float(false);
-        if let (Some(zoom), Some(data)) = (probe.zoom, &self.view().data) {
-            tracks::set_zoom(ctx, self.view().file_id, zoom, data);
         }
-        self.apply_graph_convenience_probe(ctx, probe);
+        self.set_graph_float(false);
+        let view = self.view_mut();
+        if let Some(probe) = probe {
+            view.graph.layout = Some(crate::graph_cells::Layout::of(probe.layout));
+            if let (Some(zoom), Some(data)) = (probe.zoom, &view.data) {
+                tracks::set_zoom(ctx, view.file_id, zoom, data);
+            }
+        }
+        if let (Some(cells), Some(data)) = (cells, view.data.clone()) {
+            view.graph.apply_probe(cells, &data);
+        }
+        if let Some(probe) = probe {
+            self.apply_graph_convenience_probe(ctx, probe);
+        }
     }
 }
 

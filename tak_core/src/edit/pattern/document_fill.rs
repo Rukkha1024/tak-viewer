@@ -1,7 +1,7 @@
 //! Map editable trajectories to the immutable Pattern Based packet and publish one patch.
 use super::pattern::{self, composition, Gap, Kind, Observed, Packet};
 use super::{
-    packed, AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, FillOutcome,
+    changed_text, packed, AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, FillOutcome,
     FillRequest, FillSkip, RawSample, TrackChange,
 };
 use std::sync::{Arc, Mutex};
@@ -320,7 +320,7 @@ pub(super) fn fill(
         local = vec![Vec::new(); tracks.len()];
         &mut local
     };
-    let mut max_estimate: Option<f64> = None;
+    let mut max_estimate: Option<(f64, usize, u32, u32)> = None;
     let mut unmeasured = 0;
     let mut refined_gaps = 0;
     let mut affected: Option<AffectedFrames> = None;
@@ -432,7 +432,9 @@ pub(super) fn fill(
                 if placed_long {
                     refined_gaps += 1;
                 } else if let Some(error) = prediction.error {
-                    max_estimate = Some(max_estimate.map_or(error, |known| known.max(error)));
+                    if max_estimate.is_none_or(|known| error > known.0) {
+                        max_estimate = Some((error, gap.track, *write.start(), *write.end()));
+                    }
                 } else {
                     unmeasured += 1;
                 }
@@ -465,14 +467,15 @@ pub(super) fn fill(
         result.tracks = changes.len();
         result.skipped = skipped.len();
         result.message = format!(
-            "Pattern Based · 마커 {}개 · 점 {}개 채움 · 빈 구간 {}개 남음",
-            result.tracks, result.samples, result.skipped
+            "Pattern Based · {} · 점 {}개 채움 · 빈 구간 {}개 남음",
+            if changes.len() == 1 { changed_text(&changes) } else { format!("마커 {}개", changes.len()) },
+            result.samples, result.skipped
         );
-        if let Some(error) = max_estimate {
+        if let Some((error, track, first, last)) = max_estimate {
             let label = if refined_gaps == 0 { "가장 큰 오차 추정" } else { "기본 채우기 오차 추정 최대" };
             result
                 .message
-                .push_str(&format!(" · {label} {:.1} mm", error * 1000.0));
+                .push_str(&format!(" · {label} {} {first}–{last} {:.1} mm", input.track(&tracks[track]).map_or("", |t| t.name.as_str()), error * 1000.0));
         }
         if unmeasured > 0 {
             result

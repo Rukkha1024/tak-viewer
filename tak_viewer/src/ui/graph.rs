@@ -112,7 +112,153 @@ impl ViewRange {
     }
 }
 
+impl ViewRange {
+    fn has(self, frame: i64) -> bool {
+        (self.lo..=self.hi).contains(&(frame as f64))
+    }
+
+    /// After a zoom from `before`: shift just enough to keep a frame that was in view.
+    fn hold(&mut self, before: Self, frame: i64) {
+        if !before.has(frame) { return; }
+        let (span, frame) = (self.hi - self.lo, frame as f64);
+        if frame - 0.5 < self.lo {
+            self.lo = frame - 0.5;
+        } else if frame + 0.5 > self.hi {
+            self.lo = frame + 0.5 - span;
+        } else {
+            return;
+        }
+        self.hi = self.lo + span;
+    }
+
+    /// Whole frames in view.
+    fn frames(self) -> (i64, i64) {
+        (self.lo.ceil() as i64, self.hi.floor() as i64)
+    }
+}
+
+/// A frame that left the extent comes back this far inside, on the side it came from.
+const PAGE_INSET: f64 = 0.1;
+
+/// Keep the current frame in the shared extent. Only a change of `frame` moves the extent, by a
+/// page, so playback rebuilds the curves once per page. Panning or fitting may leave the frame.
+pub(crate) fn follow(ctx: &egui::Context, extent: Id, (first, last): (i64, i64), frame: i64) {
+    let seen = extent.with("followed_frame");
+    let before: Option<i64> = ctx.data(|d| d.get_temp(seen));
+    if before == Some(frame) { return; }
+    ctx.data_mut(|d| d.insert_temp(seen, frame));
+    if before.is_none() { return; }
+    let full = ViewRange::full(first, last);
+    let Some(vr) = ctx.data(|d| d.get_temp::<ViewRange>(extent)).filter(|vr| vr.hi > vr.lo && !vr.has(frame)) else { return };
+    let span = vr.hi - vr.lo;
+    let inset = if frame as f64 > vr.hi { PAGE_INSET } else { 1.0 - PAGE_INSET };
+    let lo = (frame as f64 - inset * span).min(full.hi - span).max(full.lo);
+    ctx.data_mut(|d| d.insert_temp(extent, ViewRange { lo, hi: lo + span }));
+}
+
 pub const NAV_H: f32 = 18.0;
+
+/// Right-aligned texts in a row; how far left they reach. None = no room.
+pub(crate) fn row_values(painter: &egui::Painter, row: Rect, parts: &Parts) -> Option<f32> {
+    let texts = value_galleys(painter, parts);
+    let width = values_width(&texts);
+    if texts.is_empty() || width > row.width() { return None; }
+    let left = row.right() - width;
+    let mut x = left;
+    for (text, color) in texts {
+        let next = x + text.size().x + VALUE_GAP;
+        painter.galley(pos2(x, row.center().y - text.size().y / 2.0), text, color);
+        x = next;
+    }
+    Some(left)
+}
+
+/// GRAPH pane: axis letter and smallest / largest value left of the plot, when the pane is wide
+/// enough. Narrower panes give the whole width to the curves.
+const GUTTER_W: f32 = 64.0;
+const GUTTER_MIN_PANE_W: f32 = 250.0;
+/// Lanes lower than this show no smallest / largest value, lower than the second no unit there.
+const GUTTER_VALUES_H: f32 = 28.0;
+const GUTTER_UNIT_H: f32 = 44.0;
+/// Red bar at the bottom of a pane's plot where a marker has no sample.
+const GAP_BAR_H: f32 = 5.0;
+
+/// Where one graph is: gutter, plot and the frame strip under it.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    rect: Rect,
+    /// `rect`, or the full future plot while the curves are being prepared.
+    hit: Rect,
+    plot: Rect,
+    nav: Rect,
+    gutter: f32,
+    lane_h: f32,
+    lanes: usize,
+    /// Edit flags without their frame number.
+    small_flags: bool,
+}
+
+/// A GRAPH column narrower than this has edit flags without numbers.
+const NUMBER_FLAGS_MIN_W: f32 = 280.0;
+
+/// Gutter of a GRAPH column.
+pub(crate) fn gutter(column_w: f32) -> f32 {
+    if column_w >= GUTTER_MIN_PANE_W { GUTTER_W } else { 0.0 }
+}
+
+impl Place {
+    /// Plot of one GRAPH cell. Its column has the frame strip (`strip`).
+    pub(crate) fn cell(rect: Rect, gutter: f32, lanes: usize) -> Self {
+        let plot = Rect::from_min_max(rect.min + vec2(gutter, 0.0), rect.max);
+        let nav = Rect::from_min_max(plot.left_bottom(), plot.right_bottom());
+        Self { rect, hit: rect, plot, nav, gutter, lane_h: rect.height() / lanes.max(1) as f32, lanes, small_flags: false }
+    }
+
+    /// The frame strip under a GRAPH column `column_w` wide.
+    pub(crate) fn strip(rect: Rect, gutter: f32, column_w: f32) -> Self {
+        let nav = Rect::from_min_max(rect.min + vec2(gutter, 0.0), rect.max);
+        let plot = Rect::from_min_max(nav.left_top(), nav.right_top());
+        Self { rect, hit: rect, plot, nav, gutter, lane_h: 0.0, lanes: 0, small_flags: column_w < NUMBER_FLAGS_MIN_W }
+    }
+
+    fn is_strip(&self) -> bool {
+        self.lanes == 0 && !self.plot.is_positive() && self.nav.is_positive()
+    }
+
+    pub(crate) fn plot(&self) -> Rect { self.plot }
+    pub(crate) fn gutter(&self) -> f32 { self.gutter }
+
+    fn new(rect: Rect, lanes: usize, lane_h: f32, gutter: f32, pending_plot_height: f32) -> Self {
+        let plot = Rect::from_min_max(rect.min + vec2(gutter, 0.0), pos2(rect.right(), rect.bottom() - NAV_H));
+        // Register the full hit area in the same pass that displays the pending graph.
+        let hit = if lanes == 0 {
+            Rect::from_min_max(rect.min, rect.max + vec2(0.0, pending_plot_height))
+        } else { rect };
+        Self { rect, hit, plot, nav: Rect::from_min_max(plot.left_bottom(), rect.max), gutter, lane_h, lanes, small_flags: false }
+    }
+
+    fn lane(&self, li: usize) -> Rect {
+        Rect::from_min_size(pos2(self.plot.left(), self.plot.top() + li as f32 * self.lane_h), vec2(self.plot.width(), self.lane_h))
+    }
+}
+
+/// Decimals for values of a lane that spans `lo..hi`.
+fn decimals((lo, hi): (f64, f64)) -> usize {
+    if hi - lo < 1.0 { 2 } else { 1 }
+}
+
+fn value_text(value: f64, decimals: usize, unit: &str) -> String {
+    let gap = if unit.is_empty() { "" } else { " " };
+    format!("{value:.decimals$}{gap}{unit}")
+}
+
+/// The recorded sample at `frame`, not a thinned point. None in a gap.
+fn sample_at(runs: &[Vec<[f64; 2]>], frame: i64) -> Option<f64> {
+    let frame = frame as f64;
+    let run = runs.get(runs.partition_point(|run| run.last().is_none_or(|p| p[0] < frame)))?;
+    let point = run.get(run.partition_point(|p| p[0] < frame))?;
+    (point[0] == frame && point[1].is_finite()).then_some(point[1])
+}
 
 /// How a graph is painted: solid in a pane, or see-through when it floats over a 3D view
 /// (`graph_float.rs`).
@@ -251,21 +397,9 @@ struct Thinned {
     lanes: Vec<DrawnLane>,
 }
 
-/// Source descriptors travel with a background result so colors, curve counts and samples
-/// are published together. Pending settings never recolor the previous complete graph.
-#[derive(Clone, Default)]
-struct BackgroundSources {
-    pair: Option<Pair>,
-    more: Vec<Vec<Lane>>,
-    more_pairs: Vec<Vec<Lane>>,
-    third: Vec<Vec<Lane>>,
-}
-
 /// One worker prepares every curve of a device graph together, so faint raw extrema and
 /// processed overlays never enter the ordinary marker path's UI thinning loop.
 struct BackgroundPrepared {
-    primary: Vec<Lane>,
-    sources: BackgroundSources,
     lanes: Vec<DrawnLane>,
     pair_lanes: Vec<DrawnLane>,
     more_lanes: Vec<Thinned>,
@@ -278,7 +412,15 @@ struct BackgroundPrepared {
 /// Shapes are rebuilt only when their inputs (`ShapesKey`) change.
 struct LaneShapes {
     key: ShapesKey,
+    /// Frames these curves cover: more than `key.x` in a GRAPH pane (`Flow`).
+    reach: Reach,
     shapes: std::sync::Arc<Vec<Shape>>,
+    /// Not all that was asked for fitted in the memory budget: enough while this many frames are
+    /// left ahead. Else unlimited.
+    spare: f64,
+    held: Held,
+    /// Left and right end of each shape, when some lie outside the view (`tile`). Else empty.
+    ends: std::sync::Arc<Vec<(f32, f32)>>,
     stream: Option<ShapeStream>,
     /// A complete compact single-marker lane may become a mesh after this application frame.
     promote_after: Option<u64>,
@@ -290,7 +432,8 @@ impl LaneShapes {
     /// Promote only cached screen points; no trajectory samples or hover shapes are revisited.
     fn promote(&mut self) {
         let _span=crate::bench_timing::span("graph.mesh_promote");
-        let mut tess = egui::epaint::Tessellator::new(self.key.pixels_per_point, self.key.options, [1, 1], vec![]);
+        let options = egui::epaint::TessellationOptions { coarse_tessellation_culling: self.key.options.coarse_tessellation_culling && self.reach == self.key.x, ..self.key.options };
+        let mut tess = egui::epaint::Tessellator::new(self.key.pixels_per_point, options, [1, 1], vec![]);
         tess.set_clip_rect(self.key.clip);
         let mut mesh = egui::Mesh::default();
         let mut promoted = Vec::with_capacity(self.shapes.len());
@@ -309,6 +452,112 @@ impl LaneShapes {
     }
 }
 
+impl LaneShapes {
+    /// Cut meshes that go far beyond the view into pieces, so a frame pays only for what it shows.
+    /// The triangles stay the same: pieces share no triangle and leave no seam.
+    /// `most`: about how many pieces.
+    fn tile(&mut self, most: f32) {
+        let lane = self.key.lane;
+        let ends = |shape: &Shape| { let r = shape.visual_bounding_rect(); (r.left(), r.right()) };
+        let (left, right) = self.shapes.iter().map(&ends).fold((lane.left(), lane.right()), |(a, b), (l, r)| (a.min(l), b.max(r)));
+        if right - left < lane.width() * 1.5 { return; }
+        let width = lane.width().max((right - left) / most);
+        let mut tiles = Vec::new();
+        for shape in std::sync::Arc::unwrap_or_clone(std::mem::take(&mut self.shapes)) {
+            let Shape::Mesh(mesh) = shape else { tiles.push(shape); continue };
+            let mut pieces: std::collections::BTreeMap<i32, (egui::Mesh, std::collections::HashMap<u32, u32>)> = Default::default();
+            for triangle in mesh.indices.chunks_exact(3) {
+                let x = triangle.iter().map(|&i| mesh.vertices[i as usize].pos.x).fold(f32::INFINITY, f32::min);
+                let (piece, known) = pieces.entry(((x - lane.left()) / width).floor() as i32).or_default();
+                for &i in triangle {
+                    let at = *known.entry(i).or_insert_with(|| {
+                        piece.vertices.push(mesh.vertices[i as usize]);
+                        piece.vertices.len() as u32 - 1
+                    });
+                    piece.indices.push(at);
+                }
+            }
+            tiles.extend(pieces.into_values().map(|(piece, _)| Shape::mesh(piece)));
+        }
+        self.ends = std::sync::Arc::new(tiles.iter().map(ends).collect());
+        self.shapes = std::sync::Arc::new(tiles);
+    }
+}
+
+/// Memory for the prepared pictures of all lanes on screen, every view and laid-over file, bytes.
+/// Past it less is made ahead of the view; the view itself is always whole.
+const PICTURE_MEMORY: usize = 256_000_000;
+/// The shapes and the two frame copies of one picture (`stream`). A picture too large for that
+/// inside its share has no copies ready: its pieces are one view wide and the one or two on screen
+/// are copied when painted.
+const PICTURE_COPIES: usize = 3;
+/// Bytes of a line's mesh per point: four vertices and six triangles.
+const POINT_BYTES: f64 = 152.0;
+
+static PICTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PICTURES_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Most bytes all prepared pictures had at one time, with their frame copies (benches).
+pub(crate) fn picture_memory_peak() -> usize { PICTURES_PEAK.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Bytes counted while a picture lives.
+#[derive(Default)]
+struct Held(usize);
+impl Held {
+    fn new(bytes: usize) -> Self {
+        let all = PICTURES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+        PICTURES_PEAK.fetch_max(all, std::sync::atomic::Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) { PICTURES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed); }
+}
+
+fn shape_bytes(shapes: &[Shape]) -> usize {
+    shapes.iter().map(|shape| match shape {
+        Shape::Mesh(mesh) => mesh.vertices.len() * std::mem::size_of::<egui::epaint::Vertex>() + mesh.indices.len() * 4,
+        Shape::Path(path) => path.points.len() * 8,
+        _ => 0,
+    }).sum()
+}
+
+/// How much of `reach` fits in `bytes` for a picture of these curves (dashed or not):
+/// the view `x` whole, then ahead of it, then behind. Paused (`speed` 0): both sides alike.
+fn affordable(curves: &[(&DrawnLane, bool)], map: &Map, x: Reach, reach: Reach, speed: f64, bytes: f64) -> Reach {
+    const PARTS: usize = 128;
+    let part = (reach.1 - reach.0) / PARTS as f64;
+    if part <= 0.0 { return reach; }
+    let at = |frame: f64| (((frame - reach.0) / part).max(0.0) as usize).min(PARTS - 1);
+    let mut cost = [0.0; PARTS];
+    for &(curve, dashed) in curves {
+        for run in curve.runs.iter() {
+            for (i, p) in run.iter().enumerate() {
+                // A dash and its gap are 10 pt of the line, with two ends of its own.
+                let dashes = if dashed && i > 0 {
+                    let from = pos2(map.x(run[i - 1][0]), map.y(run[i - 1][1]));
+                    f64::from(from.distance(pos2(map.x(p[0]), map.y(p[1]))) / (DASH + DASH_GAP)) * 2.0
+                } else { 0.0 };
+                cost[at(p[0])] += (1.0 + dashes) * POINT_BYTES;
+            }
+        }
+    }
+    if cost.iter().sum::<f64>() <= bytes { return reach; }
+    let view = (at(x.0), at(x.1));
+    let (mut first, mut last) = view;
+    let mut left = bytes - cost[first..=last].iter().sum::<f64>();
+    let (mut back, mut fore) = (true, true);
+    while back || fore {
+        let forward = fore && (!back || speed > 0.0 || speed == 0.0 && last - view.1 <= view.0 - first);
+        let next = if forward { last + 1 } else { first.wrapping_sub(1) };
+        let fits = next < PARTS && cost[next] <= left;
+        if fits { left -= cost[next]; if forward { last = next } else { first = next } }
+        else if forward { fore = false } else { back = false }
+    }
+    let edge = |i: usize| reach.0 + part * i as f64;
+    (if first == 0 { reach.0 } else { edge(first).min(x.0) }, if last == PARTS - 1 { reach.1 } else { edge(last + 1).max(x.1) })
+}
+
 /// Epaint owns mesh buffers. Prepare two exact frame copies ahead, then move them
 /// into the painter; cloning the cached mesh on the UI would copy megabytes per frame.
 struct ShapeStream {
@@ -321,37 +570,58 @@ impl LaneShapes {
         for _ in 0..2 { let _ = tx.send(self.shapes.as_ref().clone()); }
         self.stream = Some(ShapeStream { tx, rx });
     }
-    fn paint(&mut self, painter: &egui::Painter, value_transform: Option<(f32, f32, f32)>) {
+    fn paint(&mut self, painter: &egui::Painter, remap: Option<Remap>) {
         let transform = |mut shape| {
-            if let Some((pivot, scale, offset)) = value_transform {
-                let shift = |p: &mut Pos2| p.y = (p.y - pivot) * scale + pivot + offset;
+            if let Some(remap) = remap {
                 match &mut shape {
-                    Shape::Mesh(mesh) => mesh.vertices.iter_mut().for_each(|v| shift(&mut v.pos)),
-                    Shape::Path(path) => path.points.iter_mut().for_each(shift),
-                    Shape::Circle(dot) => shift(&mut dot.center),
+                    Shape::Mesh(mesh) => mesh.vertices.iter_mut().for_each(|v| remap.apply(&mut v.pos)),
+                    Shape::Path(path) => path.points.iter_mut().for_each(|p| remap.apply(p)),
+                    Shape::Circle(dot) => remap.apply(&mut dot.center),
                     _ => {}
                 }
             }
             shape
         };
+        let lane = self.key.lane;
+        let ends = self.ends.clone();
+        let on_screen = |at: usize| ends.get(at).is_none_or(|&(left, right)| {
+            let x = |x: f32| remap.map_or(x, |r| r.to.x + (x - r.origin.x) * r.scale.x);
+            x(right) >= lane.left() - 2.0 && x(left) <= lane.right() + 2.0
+        });
         if let Some(stream) = &self.stream {
             if let Ok(shapes) = stream.rx.try_recv() {
                 let source = self.shapes.clone();
                 let tx = stream.tx.clone();
                 crate::work_queue::geometry(move || { let _ = tx.send(source.as_ref().clone()); });
-                painter.extend(shapes.into_iter().map(transform));
+                painter.extend(shapes.into_iter().enumerate().filter(|(at, _)| on_screen(*at)).map(|(_, shape)| transform(shape)));
                 return;
             }
         }
         // Complete identical geometry remains visible if a background copy is late.
         let _timing = crate::bench_timing::enabled().then(|| crate::bench_timing::span("graph.stream_fallback_copy"));
-        painter.extend(self.shapes.iter().cloned().map(transform));
+        painter.extend(self.shapes.iter().enumerate().filter(|(at, _)| on_screen(*at)).map(|(_, shape)| transform(shape.clone())));
+    }
+}
+
+/// Moves a prepared picture to the axes shown now: `origin` goes to `to`, then scaled around it.
+#[derive(Clone, Copy)]
+struct Remap {
+    origin: Pos2,
+    to: Pos2,
+    scale: Vec2,
+}
+
+impl Remap {
+    fn apply(&self, p: &mut Pos2) {
+        *p = self.to + (*p - self.origin) * self.scale;
     }
 }
 
 /// What a lane's painted curves depend on (`LaneShapes`).
 #[derive(Clone, PartialEq)]
 struct ShapesKey {
+    /// `Drawn::background_generation`: the curves themselves. A picture of other ones is never shown.
+    data: u64,
     /// `Drawn::version`: the thinned points.
     version: u64,
     lane: Rect,
@@ -372,14 +642,37 @@ impl ShapesKey {
         Self { y: other.y, ..self.clone() } == *other && self.y.2 == other.y.2
     }
 
-    /// Convert the cached Y mapping to the live one. Approximate stroke joins and dash
-    /// lengths only until the exact mesh for the new value extent is installed.
-    fn value_transform(&self, target: &Self) -> (f32, f32, f32) {
-        let (lo, hi, keep) = self.y;
-        let (target_lo, target_hi, _) = target.y;
-        let span = target_hi - target_lo;
-        let offset = ((target_lo - lo) / span) as f32 * (self.lane.height() - 6.0 - keep);
-        (self.lane.bottom() - 3.0, ((hi - lo) / span) as f32, offset)
+    /// Same curves and painter; only the axes or the thinned points differ. Such a picture can
+    /// stand in, moved by `remap`, until the exact one is ready.
+    fn same_except_axes(&self, other: &Self) -> bool {
+        Self { version: other.version, x: other.x, y: other.y, ..self.clone() } == *other
+    }
+
+    /// Same picture, slid along the time axis.
+    fn same_scale(&self, other: &Self) -> bool {
+        let (a, b) = (self.x.1 - self.x.0, other.x.1 - other.x.0);
+        (a - b).abs() <= a.abs() * 1e-9 && self.y == other.y && self.same_except_axes(other)
+    }
+
+    /// Put this picture under `target`'s frames and values, so a curve is never at a wrong time.
+    /// Stroke widths, joins and dash lengths are approximate until the exact mesh is installed.
+    fn remap(&self, target: &Self) -> Option<Remap> {
+        if (self.lane, self.x, self.y) == (target.lane, target.x, target.y) { return None; }
+        let map = |key: &Self| {
+            let (ylo, yhi, keep) = key.y;
+            Map { left: key.lane.left(), width: key.lane.width(), lo: key.x.0, hi: key.x.1,
+                bottom: key.lane.bottom(), span: key.lane.height() - 6.0 - keep, ylo, yhi }
+        };
+        let (from, to) = (map(self), map(target));
+        let scale = vec2(
+            ((from.hi - from.lo) / (to.hi - to.lo)) as f32 * (to.width / from.width),
+            ((from.yhi - from.ylo) / (to.yhi - to.ylo)) as f32 * (to.span / from.span),
+        );
+        Some(Remap {
+            origin: pos2(from.left, from.bottom - 3.0),
+            to: pos2(to.x(from.lo), to.y(from.ylo)),
+            scale,
+        }).filter(|r| r.scale.is_finite() && r.to.is_finite())
     }
 }
 
@@ -422,6 +715,10 @@ struct LaneDecorationKey {
     values: bool,
     tag_w: f32,
     watermark: Color32,
+    /// Width of the gutter left of the lane (0 = letter and values lie on the plot) and the
+    /// color of its letter.
+    gutter: f32,
+    color: Color32,
 }
 
 struct LaneDecoration {
@@ -435,6 +732,8 @@ struct LaneDecoration {
 struct NavDecorationKey {
     geometry: DecorationGeometry,
     bg: Color32,
+    /// Shift the last frame number left instead of cutting it at the edge.
+    whole_labels: bool,
 }
 
 struct NavDecoration {
@@ -467,10 +766,22 @@ fn decoration_text(shapes: &mut Vec<Shape>, painter: &egui::Painter, pos: Pos2, 
 fn lane_decoration(painter: &egui::Painter, key: &LaneDecorationKey, lane: &Lane) -> Vec<Shape> {
     let mut shapes = Vec::new();
     let lr = key.geometry.rect;
-    if key.index > 0 { shapes.push(Shape::line_segment([lr.left_top(), lr.right_top()], Stroke::new(1.0_f32, theme::GRAPH_SEP))); }
-    let letter_x = if key.index == 0 && key.tag_w > 0.0 && key.lane_h < 48.0 { key.tag_w + 12.0 } else { 18.0 };
-    decoration_text(&mut shapes, painter, lr.left_center() + vec2(letter_x, 0.0), Align2::LEFT_CENTER,
-        &lane.letter, FontId::proportional((key.lane_h * 0.72).min(72.0)), key.watermark);
+    if key.index > 0 { shapes.push(Shape::line_segment([lr.left_top() - vec2(key.gutter, 0.0), lr.right_top()], Stroke::new(1.0_f32, theme::GRAPH_SEP))); }
+    if key.gutter > 0.0 {
+        // A channel name can be longer than the gutter.
+        let mut job = egui::text::LayoutJob::simple(lane.letter.clone(), FontId::proportional(13.0), key.color, key.gutter - 8.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        if !galley.is_empty() {
+            let at = Align2::LEFT_CENTER.anchor_size(lr.left_center() + vec2(4.0 - key.gutter, 0.0), galley.size()).min;
+            shapes.push(Shape::galley(at, galley, key.color));
+        }
+    } else {
+        let letter_x = if key.index == 0 && key.tag_w > 0.0 && key.lane_h < 48.0 { key.tag_w + 12.0 } else { 18.0 };
+        decoration_text(&mut shapes, painter, lr.left_center() + vec2(letter_x, 0.0), Align2::LEFT_CENTER,
+            &lane.letter, FontId::proportional((key.lane_h * 0.72).min(72.0)), key.watermark);
+    }
     // Keep compact segments, rather than expanded triangles: tint must precede egui's
     // antialiasing exactly as in the uncached painter, including disabled panels.
     for tk in key.geometry.ticks() {
@@ -478,7 +789,19 @@ fn lane_decoration(painter: &egui::Painter, key: &LaneDecorationKey, lane: &Lane
         shapes.extend(Shape::dashed_line(&[pos2(x, lr.top()), pos2(x, lr.bottom())], Stroke::new(1.0_f32, theme::GRAPH_GRID), 2.0, 3.0));
     }
     let (lo, hi) = (f64::from_bits(key.range.0), f64::from_bits(key.range.1));
-    if lo.is_finite() && key.values {
+    if lo.is_finite() && key.values && key.gutter > 0.0 {
+        if key.lane_h >= GUTTER_VALUES_H {
+            let font = FontId::proportional(10.0);
+            let digits = decimals((lo, hi));
+            let mut unit = if key.lane_h >= GUTTER_UNIT_H { lane.unit } else { "" };
+            let width = |unit: &str| [lo, hi].map(|v| painter.layout_no_wrap(value_text(v, digits, unit), font.clone(), theme::TEXT_DIM).size().x)
+                .into_iter().fold(0.0, f32::max);
+            if width(unit) > key.gutter - 8.0 { unit = ""; }
+            for (at, anchor, value) in [(lr.left_top() + vec2(-6.0, 2.0), Align2::RIGHT_TOP, hi), (lr.left_bottom() + vec2(-6.0, -2.0), Align2::RIGHT_BOTTOM, lo)] {
+                decoration_text(&mut shapes, painter, at, anchor, value_text(value, digits, unit), font.clone(), theme::TEXT_DIM);
+            }
+        }
+    } else if lo.is_finite() && key.values {
         let font = FontId::proportional(11.0);
         let top = if key.index == 0 && key.tag_w > 0.0 { vec2(key.tag_w + 6.0, 6.0) } else { vec2(4.0, 2.0) };
         decoration_text(&mut shapes, painter, lr.left_top() + top, Align2::LEFT_TOP, format!("{hi:.2} {}", lane.unit), font.clone(), theme::TEXT_DIM);
@@ -514,8 +837,10 @@ impl Decorations {
         for tk in key.geometry.ticks() {
             let x = key.geometry.x(tk);
             ticks.push(Shape::line_segment([pos2(x, nav.top()), pos2(x, nav.top() + 4.0)], Stroke::new(1.0_f32, theme::TEXT_DIM)));
-            decoration_text(&mut ticks, painter, pos2(x, nav.center().y + 1.0), Align2::CENTER_CENTER,
-                format!("{tk:.0}"), FontId::monospace(10.0), theme::TEXT);
+            let galley = painter.layout_no_wrap(format!("{tk:.0}"), FontId::monospace(10.0), theme::TEXT);
+            let mut at = Align2::CENTER_CENTER.anchor_size(pos2(x, nav.center().y + 1.0), galley.size()).min;
+            if key.whole_labels { at.x = at.x.min(nav.right() - 2.0 - galley.size().x); }
+            ticks.push(Shape::galley(at, galley, theme::TEXT));
         }
         self.nav = Some(NavDecoration { key, background, ticks });
         #[cfg(test)] { self.builds += 1; }
@@ -548,7 +873,7 @@ fn build_hover(key: ShapesKey, curve: Curve, data: &DrawnLane, color: Color32, m
         curve_shapes(&mut tess, none, one, |f| map.x(f), |v| map.y(v), HOVER_W, HOVER_DOT_R, false)
     };
     HoverShapes { curve, lane: LaneShapes {
-        key, shapes: std::sync::Arc::new(shapes), stream: None, promote_after: None,
+        reach: key.x, spare: f64::INFINITY, held: Default::default(), ends: Default::default(), key, shapes: std::sync::Arc::new(shapes), stream: None, promote_after: None,
         #[cfg(test)] drew: _drew,
     } }
 }
@@ -689,11 +1014,30 @@ struct Work {
     mesh_promoted: bool,
     active: bool,
     started: Option<std::time::Instant>,
+    /// The lane whose finished mesh goes on screen in this frame, and the one that waits longest
+    /// for the next (`claim_geometry_publication`).
+    turn: Option<LaneId>,
+    next: Option<(f64, LaneId)>,
+    /// Lanes drawn in this pass, and in the last pass of the frame before.
+    lanes: usize,
+    lanes_before: usize,
+}
+
+/// One lane of one `Drawn`.
+type LaneId = (u64, usize);
+
+/// Tells the graphs on screen apart.
+struct DrawnId(u64);
+impl Default for DrawnId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 thread_local! {
     static WORK: std::cell::Cell<Work> =
-        const { std::cell::Cell::new(Work { frame: u64::MAX, left: None, kept: None, some_done: false, put_off: false, put_off_before: false, mesh_promoted: false, active: false, started: None }) };
+        const { std::cell::Cell::new(Work { frame: u64::MAX, left: None, kept: None, some_done: false, put_off: false, put_off_before: false, mesh_promoted: false, active: false, started: None, turn: None, next: None, lanes: 0, lanes_before: 0 }) };
 }
 
 /// Start of a pass of the app's frame `frame` (the input time's bits: the same for the passes of
@@ -705,8 +1049,9 @@ pub fn start_frame(frame: u64, budget: Option<usize>) -> bool {
         let mut work = w.get();
         if work.frame == frame {
             work.left = work.kept;
+            work.lanes = 0;
         } else {
-            work = Work { frame, left: budget, kept: budget, some_done: false, put_off: false, put_off_before: work.put_off, mesh_promoted: false, active: true, started: Some(std::time::Instant::now()) };
+            work = Work { frame, left: budget, kept: budget, some_done: false, put_off: false, put_off_before: work.put_off, mesh_promoted: false, active: true, started: Some(std::time::Instant::now()), turn: work.next.map(|(_, lane)| lane), next: None, lanes: 0, lanes_before: work.lanes };
         }
         work.active = true;
         w.set(work);
@@ -723,14 +1068,41 @@ pub fn end_frame() {
     });
 }
 
-/// One optional mesh optimization across every view and every pass of an application frame.
-/// The complete compact curve is already visible while its promotion waits.
-/// Real wall-time budget shared by all views and sizing passes. Work itself is on workers.
-fn claim_geometry_publication() -> bool {
+/// A lane without a curve goes before one that waited this much longer, seconds.
+const BLANK_FIRST: f64 = 1.0;
+
+/// May `lane` put its finished mesh on screen in this frame? One lane per application frame, over
+/// all views and passes. The turn goes to the lane that waited longest `since` (seconds), one that
+/// shows no curve (`blank`) first: in drawing order the last cells would never get one while
+/// playback turns pages. The lane was chosen in the frame before, from those refused then; with
+/// none waiting the first to ask gets it, within the first 4 ms of the frame. Putting a mesh on
+/// screen only swaps pointers, all work is on workers.
+fn claim_geometry_publication(lane: LaneId, since: f64, blank: bool) -> bool {
     WORK.with(|cell| {
-        let work = cell.get();
-        !work.active || (!work.mesh_promoted && work.started.is_none_or(|start| start.elapsed().as_secs_f64() < 0.004))
+        let mut work = cell.get();
+        if !work.active { return true; }
+        let free = match work.turn {
+            Some(turn) => turn == lane,
+            None => work.started.is_none_or(|start| start.elapsed().as_secs_f64() < 0.004),
+        };
+        if !work.mesh_promoted && free { return true; }
+        let score = if blank { since - BLANK_FIRST } else { since };
+        if work.next.is_none_or(|(best, _)| score < best) { work.next = Some((score, lane)); }
+        cell.set(work);
+        false
     })
+}
+
+/// Bytes one picture of one lane may have (`PICTURE_MEMORY`).
+fn picture_share() -> f64 {
+    let lanes = WORK.with(|cell| { let work = cell.get(); work.lanes.max(work.lanes_before) }).max(1);
+    // Two pictures of a lane at most: the one on screen and the next, waiting for its turn.
+    (PICTURE_MEMORY / 2 / lanes) as f64
+}
+
+/// Time of this application frame, seconds.
+fn frame_time() -> f64 {
+    WORK.with(|cell| f64::from_bits(cell.get().frame)).max(0.0)
 }
 
 fn mark_geometry_published() {
@@ -788,12 +1160,20 @@ fn thin_cost(lanes: &[Lane], vr: &ViewRange) -> usize {
 /// 3D view). Use a new `Drawn` when the lanes change.
 #[derive(Default)]
 pub struct Drawn {
+    id: DrawnId,
+    /// Frames the lanes below cover, and what the running job will.
+    reach: Reach,
+    pending_reach: Reach,
+    /// Per lane, smallest and largest value in view, for this view and `version`.
+    bounds: Option<((u64, u64), u64, Vec<(f64, f64)>)>,
+    /// Per lane, since when its picture is not the one to show.
+    waiting: Vec<Option<f64>>,
+    /// Per lane, how often it was painted and what it showed (`Presence`).
+    pub(crate) presence: Vec<Presence>,
     /// Device graphs share source runs and thin them on a worker, including zoom/resize.
     background: bool,
     background_rx: Option<(ThinKey, u64, std::sync::mpsc::Receiver<BackgroundPrepared>)>,
     background_generation: u64,
-    background_primary: Vec<Lane>,
-    background_sources: Option<BackgroundSources>,
     /// Frame range in view and the number of columns of the lanes below.
     key: Option<ThinKey>,
     lanes: Vec<DrawnLane>,
@@ -825,6 +1205,8 @@ pub struct Drawn {
     /// Per lane, its curves as painted (`LaneShapes`).
     shapes: Vec<Option<LaneShapes>>,
     mesh_rx: Vec<Option<(ShapesKey, std::sync::mpsc::Receiver<LaneShapes>)>>,
+    /// Finished, waiting for its turn on screen.
+    mesh_ready: Vec<Option<LaneShapes>>,
     decorations: Decorations,
     #[cfg(test)]
     force_immediate_mesh: bool,
@@ -838,6 +1220,13 @@ pub struct Drawn {
     hover_force: Option<usize>,
     /// The curve hovered in the last `show` (a repaint is asked for only when it changes).
     hovered: Option<Curve>,
+    /// Place of the marker whose value a pane writes at the current frame (`names` order), and
+    /// whether its three axes are three curves of the one lane.
+    value_marker: usize,
+    axes_in_one_lane: bool,
+    /// A device cell: which curve set (0 = the lanes given to `paint`, k = `more[k - 1]`) is the
+    /// signal itself. The others are its raw curve and envelopes: no hover, no value.
+    signal: Option<usize>,
     /// Per lane, the hovered curve drawn thick (`HoverShapes`).
     hover_shapes: Vec<Option<HoverShapes>>,
     hover_jobs: Vec<Option<HoverJob>>,
@@ -881,9 +1270,13 @@ pub struct Drew {
     pub hovered: Option<Curve>,
     pub hover_lanes: usize,
     pub hover_made: usize,
+    /// Its name, and the rectangle of the whole text; `hover_value` = the rest of it.
     pub hover_text: Option<(String, Rect)>,
+    pub hover_value: String,
     /// Per lane, where its frames and values are on screen (tests put the pointer on a curve).
     maps: Vec<Option<Map>>,
+    /// Pane: per lane, the texts at its top right.
+    pub values: Vec<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -919,52 +1312,62 @@ impl Drawn {
         true
     }
 
-    pub fn background() -> Self { Self { background: true, ..Self::default() } }
-
-    /// Replace a device graph's sources without dropping its last complete picture. The
-    /// caller passes the new primary lanes to `show`; replacement supplies pair/extra lanes.
-    /// The worker publishes their samples and descriptor colors together when ready.
-    pub fn retarget_background(&mut self, mut replacement: Drawn) {
-        if !replacement.background {
-            crate::views::drop_later(Some(std::mem::replace(self, replacement)));
-            return;
+    /// Not on screen in this frame. Its pictures count in the memory budget; the ones larger than a
+    /// lane's share go, and so does what is on its way.
+    pub fn rest(&mut self) {
+        let kept = self.shapes.iter().flatten().count();
+        if kept == 0 && self.mesh_rx.is_empty() && self.mesh_ready.is_empty() { return; }
+        WORK.with(|cell| { let mut work = cell.get(); work.lanes += kept; cell.set(work); });
+        let share = picture_share();
+        for picture in &mut self.shapes {
+            if picture.as_ref().is_some_and(|p| p.held.0 as f64 > share) { crate::views::drop_later(picture.take()); }
         }
-        // A raw forceplate cache can opt into workers at its first processed result.
-        // Ordinary marker caches never change mode unless this method is called explicitly.
-        self.background = true;
-        let sources = BackgroundSources {
-            pair: replacement.pair.take(),
-            more: std::mem::take(&mut replacement.more),
-            more_pairs: std::mem::take(&mut replacement.more_pairs),
-            third: std::mem::take(&mut replacement.third),
-        };
-        crate::views::drop_later(self.background_sources.replace(sources));
-        self.invalidate_background_source();
-        crate::views::drop_later(Some(replacement));
+        if self.mesh_ready.iter().any(Option::is_some) { crate::views::drop_later(Some(std::mem::take(&mut self.mesh_ready))); }
+        if self.mesh_rx.iter().any(Option::is_some) { crate::views::drop_later(Some(std::mem::take(&mut self.mesh_rx))); }
+        self.waiting.clear();
     }
 
-    fn prepare_background(&mut self, lanes: &[Lane], vr: ViewRange, cols: usize, key: ThinKey, ctx: &egui::Context) {
+    /// Tests: bytes of its pictures.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize { self.shapes.iter().chain(&self.mesh_ready).flatten().map(|p| p.held.0).sum() }
+
+    pub fn background() -> Self { Self { background: true, ..Self::default() } }
+
+    #[cfg(test)]
+    pub(crate) fn probe_pictures(&self) -> usize { self.shapes.iter().flatten().count() }
+    /// Probe: finished pictures come from the worker, as in the app.
+    #[cfg(test)]
+    pub(crate) fn probe_worker(&mut self) { self.force_worker_mesh = true; }
+
+    /// Other curves in the same place: a new filter result, another line. Nothing made from the old
+    /// ones stays on screen, so a curve never stands under the name of another filter. Fixed parts
+    /// (grid, letters) are the same as before.
+    pub fn retarget_background(&mut self, mut new: Drawn) {
+        new.decorations = std::mem::take(&mut self.decorations);
+        new.presence = std::mem::take(&mut self.presence);
+        #[cfg(test)] { new.force_worker_mesh = self.force_worker_mesh; }
+        crate::views::drop_later(Some(std::mem::replace(self, new)));
+    }
+
+    fn prepare_background(&mut self, lanes: &[Lane], key: ThinKey, wide: Wide, ctx: &egui::Context) {
         if let Some((pending_key, pending_generation, rx)) = &self.background_rx {
             match rx.try_recv() {
                 Ok(prepared) => {
                     let (prepared_key, prepared_generation) = (*pending_key, *pending_generation);
                     self.background_rx = None;
-                    if prepared_key == key && prepared_generation == self.background_generation {
+                    // A result for an extent that moved on is still these curves, and newer than what
+                    // is on screen: a long pan fills in as it goes. The next job follows below.
+                    if prepared_generation == self.background_generation {
                         let retired = (
                             std::mem::replace(&mut self.lanes, prepared.lanes),
                             std::mem::replace(&mut self.pair_lanes, prepared.pair_lanes),
                             std::mem::replace(&mut self.more_lanes, prepared.more_lanes),
                             std::mem::replace(&mut self.more_pair_lanes, prepared.more_pair_lanes),
                             std::mem::replace(&mut self.third_lanes, prepared.third_lanes),
-                            std::mem::replace(&mut self.background_primary, prepared.primary),
-                            std::mem::replace(&mut self.pair, prepared.sources.pair),
-                            std::mem::replace(&mut self.more, prepared.sources.more),
-                            std::mem::replace(&mut self.more_pairs, prepared.sources.more_pairs),
-                            std::mem::replace(&mut self.third, prepared.sources.third),
-                            self.background_sources.take(),
                         );
                         crate::views::drop_later(Some(retired));
-                        self.key = Some(key);
+                        self.key = Some(prepared_key);
+                        self.reach = self.pending_reach;
                         self.version += 1;
                     } else { crate::views::drop_later(Some(prepared)); }
                 }
@@ -972,13 +1375,15 @@ impl Drawn {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.key != Some(key) && self.background_rx.is_none() {
+        // While playing, curves for the same scale serve until less than a page of them is left.
+        let serves = wide.playing && self.key.is_some_and(|had| same_columns(had, key)) && wide.enough(self.reach, f64::INFINITY);
+        if self.key != Some(key) && !serves && self.background_rx.is_none() {
+            let (vr, cols) = (wide.range, wide.cols);
+            self.pending_reach = (vr.lo, vr.hi);
             // Lane copies share Arc-backed samples. The UI visits curve descriptors only;
             // all sample scanning, including extrema and overlays, happens on this worker.
             let source = lanes.to_vec();
-            let sources = self.background_sources.clone().unwrap_or_else(|| BackgroundSources {
-                pair: self.pair.clone(), more: self.more.clone(), more_pairs: self.more_pairs.clone(), third: self.third.clone(),
-            });
+            let sources = (self.pair.clone(), self.more.clone(), self.more_pairs.clone(), self.third.clone());
             let wake = ctx.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             self.background_rx = Some((key, self.background_generation, rx));
@@ -988,12 +1393,10 @@ impl Drawn {
                 }).collect();
                 let result = BackgroundPrepared {
                     lanes: source.iter().map(|lane| thin(lane, &vr, cols)).collect(),
-                    pair_lanes: sources.pair.as_ref().map_or_else(Vec::new, |pair| pair.lanes.iter().map(|lane| thin(lane, &vr, cols)).collect()),
-                    more_lanes: all(&sources.more),
-                    more_pair_lanes: all(&sources.more_pairs),
-                    third_lanes: all(&sources.third),
-                    primary: source,
-                    sources,
+                    pair_lanes: sources.0.as_ref().map_or_else(Vec::new, |pair| pair.lanes.iter().map(|lane| thin(lane, &vr, cols)).collect()),
+                    more_lanes: all(&sources.1),
+                    more_pair_lanes: all(&sources.2),
+                    third_lanes: all(&sources.3),
                 };
                 let _ = tx.send(result);
                 wake.request_repaint();
@@ -1001,17 +1404,29 @@ impl Drawn {
         }
     }
 
+    /// The curves given to this graph changed: whatever was made from the ones before goes, also
+    /// what a worker still makes.
     fn invalidate_background_source(&mut self) {
+        self.background_generation = self.background_generation.wrapping_add(1);
+        self.hovered = None;
+        self.bounds = None;
+        for list in [&mut self.shapes, &mut self.mesh_ready] {
+            if !list.is_empty() { crate::views::drop_later(Some(std::mem::take(list))); }
+        }
+        if !self.mesh_rx.is_empty() { crate::views::drop_later(Some(std::mem::take(&mut self.mesh_rx))); }
+        if !self.hover_shapes.is_empty() { crate::views::drop_later(Some((std::mem::take(&mut self.hover_shapes), std::mem::take(&mut self.hover_jobs)))); }
+        self.waiting.clear();
         if self.background {
-            self.background_generation = self.background_generation.wrapping_add(1);
             self.key = None;
+            self.lanes.clear();
+            self.pair_lanes.clear();
         }
     }
 
     pub fn enable_background(&mut self) { self.background = true; self.key = None; }
 
     pub fn background_pending(&self) -> bool {
-        self.background && (self.background_rx.is_some() || self.key.is_none() || self.mesh_rx.iter().any(Option::is_some))
+        self.background && (self.background_rx.is_some() || self.key.is_none() || self.mesh_rx.iter().any(Option::is_some) || self.mesh_ready.iter().any(Option::is_some))
     }
 
     /// The second file laid over the view (None = none); what was worked out is done again.
@@ -1081,6 +1496,22 @@ impl Drawn {
     /// names has no hover.
     pub fn set_names(&mut self, names: Vec<String>) {
         self.names = names;
+    }
+
+    /// Name of a device cell's one signal.
+    pub fn set_signal_name(&mut self, name: &str) {
+        if self.names.len() != 1 || self.names[0] != name { self.names = vec![name.to_owned()]; }
+    }
+
+    /// Which curve set is that signal (`Drawn::signal`).
+    pub fn set_signal(&mut self, curve: usize) {
+        self.signal = Some(curve);
+    }
+
+    /// The marker (its place in `names`' markers) whose value a pane shows at the current frame.
+    pub fn set_value_marker(&mut self, marker: usize, axes_in_one_lane: bool) {
+        self.value_marker = marker;
+        self.axes_in_one_lane = axes_in_one_lane;
     }
 
     /// `--hover` / `--bench-hover` (agent only): draw the graph as if the pointer were on marker
@@ -1254,6 +1685,26 @@ fn thin(lane: &Lane, vr: &ViewRange, cols: usize) -> DrawnLane {
 
 /// The points of a run (frames in increasing order) that `thin` looks at: frames in view and one
 /// frame on each side. Found by halving, so a zoomed-in graph does not go through the whole file.
+impl DrawnLane {
+    /// Its points in `reach`, and the next one on both sides so the line goes on to the edge.
+    fn between(&self, reach: Reach) -> DrawnLane {
+        let runs: Vec<Vec<[f64; 2]>> = self.runs.iter().filter_map(|run| {
+            let (a, b) = (run.partition_point(|p| p[0] < reach.0), run.partition_point(|p| p[0] <= reach.1));
+            let (a, b) = if a == b { (a, b) } else { (a.saturating_sub(1), (b + 1).min(run.len())) };
+            (a < b).then(|| run[a..b].to_vec())
+        }).collect();
+        DrawnLane { lo: self.lo, hi: self.hi, runs: runs.into() }
+    }
+
+    /// Smallest and largest value between the ends of `vr`: every column kept both of its own.
+    fn bounds_in(&self, vr: &ViewRange) -> (f64, f64) {
+        self.runs.iter().flat_map(|run| {
+            let (a, b) = (run.partition_point(|p| p[0] < vr.lo), run.partition_point(|p| p[0] <= vr.hi));
+            &run[a..b.max(a)]
+        }).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])))
+    }
+}
+
 fn in_view<'a>(run: &'a [[f64; 2]], vr: &ViewRange) -> &'a [[f64; 2]] {
     let a = run.partition_point(|p| p[0] < vr.lo - 1.0);
     let b = run.partition_point(|p| p[0] <= vr.hi + 1.0);
@@ -1372,12 +1823,13 @@ pub fn show(
     cache: Option<&mut Drawn>,
     spans: &[Span],
 ) -> Option<i64> {
-    show_inner(ui, id, lanes, first, last, frame, gaps, lane_h, look, cache, spans, None, None)
+    show_one(ui, id, lanes, (first, last), frame, gaps, lane_h, look, cache, spans, None, None)
 }
 
 /// GRAPH panel, including its detached window: a click moves the frame; a primary drag
 /// starting in the plot beyond 4 pt selects an inclusive edit range. The bottom navigation
 /// strip still scrubs. The caller owns the same range as the playback band.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn show_select(
     ui: &mut Ui,
@@ -1394,7 +1846,92 @@ pub fn show_select(
     range: &mut Option<(i64, i64)>,
     value_zoom: Option<&mut conveniences::ValueZoom>,
 ) -> Option<i64> {
-    show_inner(ui, id, lanes, first, last, frame, gaps, lane_h, look, cache, spans, Some(range), value_zoom)
+    show_one(ui, id, lanes, (first, last), frame, gaps, lane_h, look, cache, spans, Some(range), value_zoom)
+}
+
+#[derive(Clone, Copy, Default)]
+struct FlagDrag {
+    end: bool,
+    offset: f32,
+}
+
+// Keep labels independently reachable even for a one-frame range at either edge.
+fn flags(nav: Rect, small: bool, vr: ViewRange, (a, b): (i64, i64)) -> [(f32, Rect); 2] {
+    let start = vr.x(nav, a as f64);
+    let end = vr.x(nav, b as f64);
+    let text_w = if small { 0.0 } else { 7.0 * a.to_string().len().max(b.to_string().len()) as f32 };
+    let width = (8.0 + text_w).min((nav.width() / 2.0 - 0.01).max(0.0));
+    let split = ((start + end) * 0.5).clamp(nav.left() + width, nav.right() - width);
+    let height = if small { 10.0 } else { nav.height() - 3.0 };
+    let label = |left| Rect::from_min_size(pos2(left, nav.top() + 3.0), vec2(width, height));
+    [(start, label((start - width / 2.0).clamp(nav.left(), (split - width).max(nav.left())))),
+     (end, label((end - width / 2.0).clamp(split, (nav.right() - width).max(split))))]
+}
+
+fn paint_flags(painter: &egui::Painter, nav: Rect, small: bool, vr: ViewRange, range: Option<(i64, i64)>) {
+    let Some((a, b)) = range.filter(|_| nav.width() >= 2.0) else { return };
+    let painter = painter.with_clip_rect(nav);
+    let ends = flags(nav, small, vr, (a, b));
+    let shade = Rect::from_min_max(pos2(ends[0].0, nav.top()), pos2(ends[1].0, nav.bottom())).intersect(nav);
+    if shade.is_positive() {
+        painter.rect_filled(shade, 0.0, theme::RANGE.gamma_multiply(0.25));
+    }
+    for ((x, rect), frame) in ends.into_iter().zip([a, b]) {
+        if !(nav.left()..=nav.right()).contains(&x) { continue; }
+        let tip = pos2(x, nav.top());
+        painter.add(Shape::convex_polygon(vec![tip, rect.right_top(), rect.left_top()], theme::RANGE, Stroke::NONE));
+        painter.rect_filled(rect.shrink2(vec2(0.5, 0.0)), 2.0, theme::RANGE);
+        if small { continue; }
+        painter.text(rect.center(), Align2::CENTER_CENTER, frame.to_string(), FontId::monospace(11.0), Color32::BLACK);
+    }
+}
+
+fn drag_flag(ui: &Ui, resp: &egui::Response, nav: Rect, small: bool, vr: ViewRange, full: ViewRange, range: &mut Option<(i64, i64)>) -> bool {
+    let id = resp.id.with("edit_flag");
+    let mut drag = ui.data_mut(|d| d.remove_temp::<FlagDrag>(id));
+    let Some((a, b)) = *range else { return false };
+    if !ui.is_enabled() || nav.width() < 2.0 || !nav.is_positive() { return false; }
+    let (pressed, down, released, origin, pointer) = ui.input(|i| {
+        let p = &i.pointer;
+        (p.primary_pressed(), p.primary_down(), p.primary_released(), p.press_origin(), p.interact_pos())
+    });
+    if pressed { drag = None; }
+    if let Some(p) = origin.or(pointer).filter(|p| nav.contains(*p)) {
+        let ends = flags(nav, small, vr, (a, b));
+        let hit = ends.iter().enumerate()
+            .filter(|(_, (x, rect))| (nav.left()..=nav.right()).contains(x)
+                && (rect.contains(p) || (*x - p.x).abs() <= 4.0))
+            .min_by_key(|(_, (x, rect))| {
+                let distance = (x - p.x).abs();
+                (distance > 4.0, distance as i32, !rect.contains(p))
+            });
+        if let Some((index, (x, _))) = hit {
+            if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+            if pressed && resp.is_pointer_button_down_on() {
+                drag = Some(FlagDrag { end: index == 1, offset: p.x - x });
+            }
+        }
+    }
+    let Some(drag) = drag.filter(|_| down || released) else { return false };
+    if let Some(p) = pointer {
+        let f = vr.at(nav, p.x - drag.offset).round().clamp(full.lo.ceil(), full.hi.floor()) as i64;
+        *range = Some(if drag.end { (a, f.max(a)) } else { (f.min(b), b) });
+    }
+    if down { ui.data_mut(|d| d.insert_temp(id, drag)); }
+    true
+}
+
+// Choose once, so a small wobble never zooms the other axis.
+fn time_drag(ui: &Ui, id: Id, origin: Pos2, resp: &egui::Response) -> bool {
+    let key = id.with("zoom_time");
+    let delta = resp.interact_pointer_pos().unwrap_or(origin) - origin;
+    let started = resp.drag_started();
+    ui.data_mut(|d| {
+        if started {
+            d.insert_temp(key, delta.x.abs() > delta.y.abs());
+        }
+        d.get_temp(key).unwrap_or(delta.x.abs() > delta.y.abs())
+    })
 }
 
 const RANGE_DRAG_THRESHOLD: f32 = 4.0;
@@ -1469,13 +2006,14 @@ fn select_drag(ui: &mut Ui, resp: &egui::Response, id: Id, plot: Rect, axis: Ran
     (range_press, selecting)
 }
 
+/// One graph with its own extent. `range`: Some = a GRAPH pane (selects, keeps the frame in view,
+/// shows values), None = a floating graph or a device cell (scrubs).
 #[allow(clippy::too_many_arguments)]
-fn show_inner(
+fn show_one(
     ui: &mut Ui,
     id: Id,
     lanes: &[Lane],
-    first: i64,
-    last: i64,
+    (first, last): (i64, i64),
     frame: i64,
     gaps: &[(i64, i64)],
     lane_h: f32,
@@ -1485,21 +2023,52 @@ fn show_inner(
     mut range: Option<&mut Option<(i64, i64)>>,
     mut value_zoom: Option<&mut conveniences::ValueZoom>,
 ) -> Option<i64> {
+    let pane = range.is_some();
+    let width = ui.available_width();
+    let gutter = if pane && width >= GUTTER_MIN_PANE_W { GUTTER_W } else { 0.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, lanes.len() as f32 * lane_h + NAV_H), Sense::hover());
+    let place = Place::new(rect, lanes.len(), lane_h, gutter, look.pending_plot_height);
+    let input = input(ui, id, id, &place, look.keep_out, (first, last), pane.then_some(frame), range.as_deref_mut(), value_zoom.as_deref_mut());
+    if pane { follow(ui.ctx(), id, (first, last), frame); }
+    paint(ui, &place, &input, cache, &Picture {
+        flow: None,
+        extent: id, take: (first, last), frame, lanes, gaps, look, spans,
+        range: range.map(|range| *range), zoom: value_zoom.as_deref(), value_outside: false,
+    });
+    input.goto
+}
+
+/// What the pointer did in one graph (`input`), for its `paint` in the same pass.
+pub(crate) struct Input {
+    /// Frame to jump to.
+    pub goto: Option<i64>,
+    pub resp: egui::Response,
+    value_drag_lane: Option<usize>,
+}
+
+/// Mouse on one graph: updates the extent, the yellow range and the value zoom, paints nothing.
+/// `extent`: key of the time extent, may be shared. `cell`: key of this graph's own drags.
+/// `hold`: the current frame, when zooming must not push it out and scrubbing ends at the edges.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn input(
+    ui: &mut Ui,
+    extent: Id,
+    cell: Id,
+    place: &Place,
+    keep_out: Rect,
+    (first, last): (i64, i64),
+    hold: Option<i64>,
+    range: Option<&mut Option<(i64, i64)>>,
+    value_zoom: Option<&mut conveniences::ValueZoom>,
+) -> Input {
     let full = ViewRange::full(first, last);
-    let mut vr = ViewRange::load(ui, id, full);
-    let height = lanes.len() as f32 * lane_h + NAV_H;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    // Register the full hit area in the same pass that displays the pending graph.
-    let hit_rect = if lanes.is_empty() {
-        Rect::from_min_max(rect.min, rect.max + vec2(0.0, look.pending_plot_height))
-    } else { rect };
-    let [main, below] = around(hit_rect, look.keep_out);
-    let mut resp = ui.interact(main, id.with("plot"), Sense::click_and_drag());
+    let mut vr = ViewRange::load(ui, extent, full);
+    let Place { rect, hit, plot, nav, lane_h, lanes, .. } = *place;
+    let [main, below] = around(Rect::from_min_max(pos2(plot.left(), hit.top()), hit.max), keep_out);
+    let mut resp = ui.interact(main, cell.with("plot"), Sense::click_and_drag());
     if below.is_positive() {
-        resp = resp.union(ui.interact(below, id.with("plot_below"), Sense::click_and_drag()));
+        resp = resp.union(ui.interact(below, cell.with("plot_below"), Sense::click_and_drag()));
     }
-    let plot = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - NAV_H));
-    let x_of = |f: f64, vr: &ViewRange| vr.x(plot, f);
     let f_of = |x: f32, vr: &ViewRange| vr.at(plot, x);
 
     // Option reserves the press for panning, including its release frame.
@@ -1512,38 +2081,182 @@ fn show_inner(
     let panning = resp.dragged_by(egui::PointerButton::Middle)
         || (navigation.is_some() && resp.dragged_by(egui::PointerButton::Primary));
     let pan = if panning { resp.drag_delta().x } else { 0.0 };
-    vr.navigate(full, plot, zoom, pan);
+    let zoom_time = |vr: &mut ViewRange, x: f32, scroll: f32| {
+        let before = *vr;
+        vr.navigate(full, plot, Some((x, scroll)), 0.0);
+        if let Some(frame) = hold { vr.hold(before, frame); }
+    };
+    if let Some((x, scroll)) = zoom { zoom_time(&mut vr, x, scroll); }
+    vr.navigate(full, plot, None, pan);
     let mut value_drag_lane = None;
-    if let Some(zoom) = value_zoom.as_deref_mut().filter(|_|
-        ui.is_enabled() && resp.dragged_by(egui::PointerButton::Secondary)
-            && ui.input(|i| i.modifiers.is_none()) && !crate::app::key_focus::keys_blocked(ui.ctx())) {
+    let zoom_drag = ui.is_enabled() && resp.dragged_by(egui::PointerButton::Secondary)
+        && ui.input(|i| i.modifiers.is_none()) && !crate::app::key_focus::keys_blocked(ui.ctx());
+    if zoom_drag && place.is_strip() {
+        if let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|p| nav.contains(*p)) {
+            if time_drag(ui, cell, origin, &resp) { zoom_time(&mut vr, origin.x, resp.drag_delta().x * 6.0); }
+        }
+    } else if let Some(zoom) = value_zoom.filter(|_| zoom_drag) {
         if let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p)) {
             let lane = ((origin.y - plot.top()) / lane_h) as usize;
-            if lane < lanes.len() {
-                zoom.drag(lane, resp.drag_delta().y);
-                value_drag_lane = Some(lane);
+            if lane < lanes {
+                if time_drag(ui, cell, origin, &resp) {
+                    zoom_time(&mut vr, origin.x, resp.drag_delta().x * 6.0);
+                } else {
+                    zoom.drag(lane, resp.drag_delta().y);
+                    value_drag_lane = Some(lane);
+                }
             }
         }
     }
-    let (range_press, selecting) = range.as_deref_mut().map_or((false, false), |range| {
+    let (range_press, selecting) = range.map_or((false, false), |range| {
         if navigation.is_some() {
-            ui.data_mut(|data| data.remove::<RangeDrag>(id.with("range_drag")));
+            ui.data_mut(|data| data.remove::<RangeDrag>(cell.with("range_drag")));
             return (false, false);
         }
+        if drag_flag(ui, &resp, nav, place.small_flags, vr, full, range) { return (true, true); }
         // The empty panel still paints its navigation strip at the top. That strip scrubs.
-        let input_plot = if lanes.is_empty() {
-            Rect::from_min_max(rect.left_bottom(), hit_rect.right_bottom() - vec2(0.0, NAV_H))
+        let input_plot = if lanes == 0 && nav.is_positive() {
+            Rect::from_min_max(pos2(plot.left(), rect.bottom()), hit.right_bottom() - vec2(0.0, NAV_H))
         } else { plot };
-        select_drag(ui, &resp, id, input_plot, RangeDragAxis::Any, |x| f_of(x, &vr).round().clamp(first as f64, last as f64) as i64, first, last, range)
+        select_drag(ui, &resp, cell, input_plot, RangeDragAxis::Any, |x| f_of(x, &vr).round().clamp(first as f64, last as f64) as i64, first, last, range)
     });
     if navigation.is_none() && !selecting && resp.double_clicked() {
         vr = full;
     } else if navigation.is_none() && !selecting && (resp.clicked_by(egui::PointerButton::Primary) || (!range_press && resp.dragged_by(egui::PointerButton::Primary))) {
         if let Some(p) = resp.interact_pointer_pos() {
-            goto = Some(f_of(p.x, &vr).round().clamp(first as f64, last as f64) as i64);
+            goto = Some(scrub(f_of(p.x, &vr), vr, (first, last), hold.is_some()));
         }
     }
-    ui.data_mut(|d| d.insert_temp(id, vr));
+    ui.data_mut(|d| d.insert_temp(extent, vr));
+    Input { goto, resp, value_drag_lane }
+}
+
+/// Frame under a scrubbing pointer. `inside`: stop at the edge of the extent. Beyond it the page
+/// would turn on every frame the button is held, and run to the end of the take.
+fn scrub(at: f64, vr: ViewRange, (first, last): (i64, i64), inside: bool) -> i64 {
+    let frame = at.round().clamp(first as f64, last as f64) as i64;
+    let (a, b) = vr.frames();
+    if inside && a <= b { frame.clamp(a, b) } else { frame }
+}
+
+/// What `paint` draws in a `Place`.
+pub(crate) struct Picture<'a> {
+    pub extent: Id,
+    /// First and last frame of the take.
+    pub take: (i64, i64),
+    pub frame: i64,
+    pub lanes: &'a [Lane],
+    pub gaps: &'a [(i64, i64)],
+    pub look: &'a Look,
+    pub spans: &'a [Span],
+    /// Some = a GRAPH pane, with its yellow range: flags, values at the current frame, gap bar in
+    /// the plot. None = a floating graph or device cell: `Look::selection`, gaps in the strip.
+    pub range: Option<Option<(i64, i64)>>,
+    pub zoom: Option<&'a conveniences::ValueZoom>,
+    /// One lane: `paint` returns its value at the current frame instead of writing it, for the
+    /// row above the plot.
+    pub value_outside: bool,
+    /// Some = a GRAPH pane whose curves are prepared beyond the view.
+    pub flow: Option<Flow>,
+}
+
+/// How the current frame moves, for preparing curves before a page of them is needed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Flow {
+    /// Frames per second at the chosen speed, at least those of real time.
+    pub rate: f64,
+    /// Frames per second of playback now, negative backwards, 0 = paused.
+    pub speed: f64,
+}
+
+/// First and last frame of prepared curves.
+type Reach = (f64, f64);
+
+/// What to thin for a view: the view itself, or in a pane more on both sides.
+#[derive(Clone, Copy)]
+struct Wide {
+    range: ViewRange,
+    cols: usize,
+    /// Frames per second now, negative backwards.
+    speed: f64,
+    playing: bool,
+    /// The view inside the take, the ends of the take, and how many frames prepared curves must
+    /// hold ahead of the view while playing, else new ones are made.
+    view: Reach,
+    ends: Reach,
+    soon: f64,
+}
+impl Wide {
+    fn exactly(vr: ViewRange, cols: usize) -> Self {
+        Self { range: vr, cols, speed: 0.0, playing: false, view: (vr.lo, vr.hi), ends: (vr.lo, vr.hi), soon: 0.0 }
+    }
+    /// Two seconds on both sides: arrow keys and a pan stay inside, and playback starts with them.
+    /// While playing, a page and 4 s ahead, made again when less than a page and 2.5 s of it is
+    /// left. A lane's picture then lasts while 48 lanes (16 cells of X, Y, Z) have their turns, one
+    /// per frame of the app, twice over: once until it is shown, once until the next replaces it.
+    fn new(vr: ViewRange, cols: usize, flow: Flow, take: (i64, i64)) -> Self {
+        let width = vr.hi - vr.lo;
+        let column = width / cols as f64;
+        let rest = 2.0 * flow.rate.max(1.0);
+        let ahead = width + 4.0 * flow.speed.abs();
+        let (back, fore) = if flow.speed > 0.0 { (rest, ahead.max(rest)) } else if flow.speed < 0.0 { (ahead.max(rest), rest) } else { (rest, rest) };
+        // Whole columns, so the ones in view are the same as without the rest.
+        let (first, last) = (take.0 as f64 - 1.0, take.1 as f64 + 1.0);
+        let columns = |frames: f64| (frames.max(0.0) / column).ceil();
+        let (left, right) = (columns(back.min(vr.lo - first)), columns(fore.min(last - vr.hi)));
+        let soon = 0.9 * width + 2.5 * flow.speed.abs();
+        Self {
+            range: ViewRange { lo: vr.lo - left * column, hi: vr.hi + right * column },
+            cols: cols + left as usize + right as usize,
+            speed: flow.speed,
+            playing: flow.speed != 0.0,
+            view: (vr.lo.max(first), vr.hi.min(last)),
+            ends: (first, last),
+            soon,
+        }
+    }
+    /// `spare`: less than `soon` will do (`LaneShapes::spare`).
+    fn enough(&self, reach: Reach, spare: f64) -> bool {
+        let soon = self.soon.min(spare);
+        let lo = if self.speed < 0.0 { (self.view.0 - soon).max(self.ends.0) } else { self.view.0 };
+        let hi = if self.speed > 0.0 { (self.view.1 + soon).min(self.ends.1) } else { self.view.1 };
+        reach.0 <= lo && reach.1 >= hi
+    }
+}
+
+/// The same frames per column.
+fn same_columns(a: ThinKey, b: ThinKey) -> bool {
+    let per = |(lo, hi, cols): ThinKey| (f64::from_bits(hi) - f64::from_bits(lo)) / cols as f64;
+    (per(a) - per(b)).abs() <= per(a).abs() * 1e-9
+}
+
+/// How often a lane was painted with the exact picture, with an older one moved into place that
+/// still covers the view, with one that covers a part, and with nothing in view.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Presence {
+    pub exact: u32,
+    pub moved: u32,
+    pub part: u32,
+    pub none: u32,
+}
+
+/// Share of the view (inside the take) that `reach` covers.
+fn covered(reach: Reach, vr: &ViewRange, take: (i64, i64)) -> f64 {
+    let (lo, hi) = (vr.lo.max(take.0 as f64), vr.hi.min(take.1 as f64));
+    if hi <= lo { return 1.0; }
+    ((reach.1.min(hi) - reach.0.max(lo)) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+/// Texts with their colors, left to right.
+pub(crate) type Parts = Vec<(String, Color32)>;
+
+/// Paint one graph with the extent as `input` and `follow` left it.
+pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, cache: Option<&mut Drawn>, picture: &Picture) -> Parts {
+    let &Picture { extent, take: (first, last), frame, lanes, gaps, look, spans, range, zoom: value_zoom, value_outside, flow } = picture;
+    let vr = ViewRange::load(ui, extent, ViewRange::full(first, last));
+    let &Place { rect, plot, nav, gutter, lane_h, .. } = place;
+    let &Input { ref resp, value_drag_lane, .. } = input;
+    let x_of = |f: f64, vr: &ViewRange| vr.x(plot, f);
 
     // egui can measure a newly opened graph in a pass whose paint output is discarded.
     // Keep its allocation, interaction state and legend's key boundary, but do not build
@@ -1556,31 +2269,27 @@ fn show_inner(
             let rect = legend_rect(Rect::from_min_size(plot.min, vec2(plot.width(), lane_h)), 3);
             crate::app::key_focus::region(ui, rect, crate::app::key_focus::Target::Blocked);
         }
-        return goto;
+        return Parts::new();
     }
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, look.bg);
     paint_spans(&painter, plot, vr.lo, vr.hi, spans);
-    paint_selection(&painter, plot, vr.lo, vr.hi, range.as_deref().copied().unwrap_or(look.selection));
+    paint_selection(&painter, plot, vr.lo, vr.hi, range.unwrap_or(look.selection));
 
     let cols = (plot.width() / COLUMN_W).round().max(25.0) as usize;
     let key = (vr.lo.to_bits(), vr.hi.to_bits(), cols);
     let mut fresh = Drawn::default();
     let drawn = cache.unwrap_or(&mut fresh);
     drawn.decorations.begin(ui);
+    WORK.with(|cell| { let mut work = cell.get(); work.lanes += lanes.len(); cell.set(work); });
+    let wide = flow.map_or(Wide::exactly(vr, cols), |flow| Wide::new(vr, cols, flow, (first, last)));
+    if !drawn.background { drawn.reach = (vr.lo, vr.hi); }
     if drawn.background {
-        drawn.prepare_background(lanes, vr, cols, key, ui.ctx());
+        drawn.prepare_background(lanes, key, wide, ui.ctx());
     } else if !drawn.prepare_primary(lanes, vr, cols, key) {
         ui.ctx().request_repaint();
     }
-    // A retargeted background graph still paints its complete old descriptor colors until
-    // the matching source generation arrives. These shallow lane copies never scan samples.
-    let retained_primary;
-    let lanes = if drawn.background && !drawn.background_primary.is_empty() {
-        retained_primary = drawn.background_primary.clone();
-        retained_primary.as_slice()
-    } else { lanes };
     // v0.27.0: the other markers of a graph of several, and their dashed lanes, as far as the
     // frame's work allows (`spend`), each marker with its dashed lanes; the others in the next
     // frames (drawn as thinned before, or not yet).
@@ -1624,18 +2333,26 @@ fn show_inner(
 
     // Each lane's place, its value range and where its frames and values are on screen (`Map`),
     // worked out before painting: the hover (v0.29.0) needs them first.
-    let lane_rect = |li: usize| Rect::from_min_size(pos2(plot.left(), plot.top() + li as f32 * lane_h), vec2(plot.width(), lane_h));
+    let lane_rect = |li: usize| place.lane(li);
+    let view = (vr.lo.to_bits(), vr.hi.to_bits());
+    if !drawn.bounds.as_ref().is_some_and(|(at, version, all)| (*at, *version, all.len()) == (view, drawn.version, drawn.lanes.len())) {
+        let all = (0..drawn.lanes.len()).map(|li| lane_range(drawn, li, &vr)).collect();
+        drawn.bounds = Some((view, drawn.version, all));
+    }
+    let bounds = &drawn.bounds.as_ref().unwrap().2;
     let ranges: Vec<(f64, f64)> = (0..lanes.len().min(drawn.lanes.len())).map(|li| {
-        let bounds = lane_range(drawn, li);
-        value_zoom.as_ref().map_or(bounds, |zoom| zoom.bounds(li, bounds))
+        let bounds = bounds[li];
+        value_zoom.map_or(bounds, |zoom| zoom.bounds(li, bounds))
     }).collect();
     let maps: Vec<Option<Map>> = ranges
         .iter()
         .enumerate()
         .map(|(li, &(lo, hi))| {
             let lr = lane_rect(li);
-            let pad = ((hi - lo) * 0.08).max(1e-6);
             let keep = if li == 0 && with_legend { LEGEND_H.min(lr.height() * 0.3) } else { 0.0 };
+            // Playing through a gap: the curve behind it is prepared on the scale of what comes.
+            let (lo, hi) = if !lo.is_finite() && wide.playing && drawn.background { (drawn.lanes[li].lo, drawn.lanes[li].hi) } else { (lo, hi) };
+            let pad = ((hi - lo) * 0.08).max(1e-6);
             lo.is_finite().then_some(Map { left: plot.left(), width: plot.width(), lo: vr.lo, hi: vr.hi, bottom: lr.bottom(), span: lr.height() - 6.0 - keep, ylo: lo - pad, yhi: hi + pad })
         })
         .collect();
@@ -1686,13 +2403,20 @@ fn show_inner(
             second.chain(third)
         };
         let (lo, hi) = ranges[li];
+        // The signal's color, not that of the faint raw curve under it.
+        let letter_color = drawn.signal.and_then(|k| curve_color(drawn, lanes, k, li)).unwrap_or(lane.color);
         drawn.decorations.paint_lane(&painter, LaneDecorationKey {
             geometry: decoration_geometry(lr), index: li, lane_h,
-            range: (lo.to_bits(), hi.to_bits()), values: look.values, tag_w: look.tag_w, watermark: look.watermark,
+            range: (lo.to_bits(), hi.to_bits()), values: look.values && (range.is_none() || gutter > 0.0),
+            tag_w: look.tag_w, watermark: look.watermark, gutter, color: letter_color,
         }, lane);
         #[cfg(test)]
         drew.ranges.push((lo, hi));
         let Some(map) = maps[li] else {
+            // Nothing in view and none coming: a picture still on its way is not waited for.
+            crate::views::drop_later(drawn.mesh_rx.get_mut(li).and_then(Option::take));
+            crate::views::drop_later(drawn.mesh_ready.get_mut(li).and_then(Option::take));
+            if let Some(waiting) = drawn.waiting.get_mut(li) { *waiting = None; }
             #[cfg(test)]
             drew.add(&Drew::default());
             continue;
@@ -1706,6 +2430,7 @@ fn show_inner(
         let immediate_mesh = !untinted;
         #[cfg(test)] let immediate_mesh = immediate_mesh || drawn.force_immediate_mesh;
         let shapes_key = ShapesKey {
+            data: drawn.background_generation,
             version: drawn.version,
             lane: lr,
             x: (vr.lo, vr.hi),
@@ -1729,43 +2454,82 @@ fn show_inner(
         let worker_mesh = untinted && !cfg!(test);
         #[cfg(test)] let worker_mesh = worker_mesh || (untinted && drawn.force_worker_mesh);
         if drawn.mesh_rx.len() <= li { drawn.mesh_rx.resize_with(li + 1, || None); }
+        if drawn.mesh_ready.len() <= li { drawn.mesh_ready.resize_with(li + 1, || None); }
         if worker_mesh {
-            if drawn.mesh_rx[li].as_ref().is_some_and(|(key, _)| *key != mesh_key) {
+            // The picture on screen will do: exact, or while playing only slid along the time axis
+            // with enough of it left ahead.
+            let serves = |m: &LaneShapes| m.key == mesh_key || (wide.playing && m.key.same_scale(&mesh_key) && wide.enough(m.reach, m.spare));
+            let cover = |reach| covered(reach, &vr, (first, last));
+            let had = drawn.shapes[li].as_ref().filter(|m| m.key == mesh_key || m.key.same_except_axes(&mesh_key)).map_or(0.0, |m| cover(m.reach));
+            let done = drawn.shapes[li].as_ref().is_some_and(serves);
+            drawn.waiting.resize(drawn.waiting.len().max(li + 1), None);
+            if done { drawn.waiting[li] = None; } else { drawn.waiting[li].get_or_insert_with(frame_time); }
+            // A picture on its way for other axes only is newer than the one on screen: keep it, so
+            // a long pan or zoom fills in as it goes. The exact one is asked for after it.
+            if drawn.mesh_rx[li].as_ref().is_some_and(|(key, _)| *key != mesh_key && (done || !key.same_except_axes(&mesh_key))) {
                 let _span = crate::bench_timing::span("graph.discard_worker_mesh");
                 crate::views::drop_later(drawn.mesh_rx[li].take());
             }
-            if claim_geometry_publication() {
-                if let Some((_, rx)) = &drawn.mesh_rx[li] {
-                    if let Ok(ready) = rx.try_recv() {
-                        mark_geometry_published();
-                        let _timing = crate::bench_timing::span("graph.install_worker_mesh");
-                        crate::views::drop_later(drawn.shapes[li].replace(ready));
-                        drawn.mesh_rx[li] = None;
-                    }
+            if let Some((_, rx)) = &drawn.mesh_rx[li] {
+                match rx.try_recv() {
+                    Ok(ready) => { drawn.mesh_ready[li] = Some(ready); drawn.mesh_rx[li] = None; }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => drawn.mesh_rx[li] = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
-            if drawn.shapes[li].as_ref().map(|m| &m.key) != Some(&mesh_key) && drawn.mesh_rx[li].is_none() {
+            // Finished, but not newer than what is shown, or for other curves.
+            if drawn.mesh_ready[li].as_ref().is_some_and(|m| m.key != mesh_key && (done || !m.key.same_except_axes(&mesh_key) || cover(m.reach) < had)) {
+                crate::views::drop_later(drawn.mesh_ready[li].take());
+            }
+            if drawn.mesh_ready[li].is_some() && claim_geometry_publication((drawn.id.0, li), drawn.waiting[li].unwrap_or_default(), had < 0.5) {
+                mark_geometry_published();
+                let _timing = crate::bench_timing::span("graph.install_worker_mesh");
+                crate::views::drop_later(std::mem::replace(&mut drawn.shapes[li], drawn.mesh_ready[li].take()));
+                // Its turn is over, also when the view has moved on since: the wait starts again.
+                drawn.waiting[li] = None;
+            }
+            // Newer curves are on their way and this picture still covers the view: one job, not two.
+            let soon = drawn.background_rx.is_some() && had >= 1.0;
+            if !drawn.shapes[li].as_ref().is_some_and(serves) && drawn.mesh_rx[li].is_none() && drawn.mesh_ready[li].is_none() && !soon {
                 let _span = crate::bench_timing::span("graph.queue_worker_mesh");
                 let dashed: Vec<_> = dashed_curves().map(|(lane, color)| (lane.clone(), color)).collect();
                 let solid: Vec<_> = std::iter::once((thinned.clone(),lane.color))
                     .chain(drawn.more_lanes.iter().zip(&drawn.more).filter_map(|(p,m)| Some((p.lanes.get(li)?.clone(),m.get(li)?.color))))
                     .filter(|_|show_first).collect();
                 let key = mesh_key.clone();
+                let reach = drawn.reach;
+                let (speed, share, key_x) = (wide.speed, picture_share(), key.x);
                 let map = Map { ylo: key.y.0, yhi: key.y.1, ..map };
                 let (tx,rx) = std::sync::mpsc::channel();
                 let wake = ui.ctx().clone();
                 drawn.mesh_rx[li] = Some((key.clone(),rx));
                 crate::work_queue::geometry(move || {
-                    let mut tess = egui::epaint::Tessellator::new(key.pixels_per_point,key.options,[1,1],vec![]);
+                    // Curves beyond the view are wanted here.
+                    let options = egui::epaint::TessellationOptions { coarse_tessellation_culling: key.options.coarse_tessellation_culling && reach == key.x, ..key.options };
+                    let mut tess = egui::epaint::Tessellator::new(key.pixels_per_point,options,[1,1],vec![]);
                     tess.set_clip_rect(key.clip);
+                    let (mut reach, mut spare, mut dashed, mut solid) = (reach, f64::INFINITY, dashed, solid);
+                    if reach != key.x {
+                        let curves: Vec<_> = dashed.iter().map(|(d, _)| (d, true)).chain(solid.iter().map(|(d, _)| (d, false))).collect();
+                        let fits = affordable(&curves, &map, key.x, reach, speed, share);
+                        if fits != reach {
+                            for (curve, _) in dashed.iter_mut().chain(&mut solid) { *curve = curve.between(fits); }
+                            spare = 0.7 * if speed < 0.0 { key.x.0 - fits.0 } else { fits.1 - key.x.1 };
+                            reach = fits;
+                        }
+                    }
                     let (shapes,_drew) = curve_shapes(&mut tess, dashed.iter().map(|(d,c)|(d,*c)),solid.iter().map(|(d,c)|(d,*c)), |f|map.x(f), |v|map.y(v),LINE_W,DOT_R,true);
-                    let mut ready = LaneShapes {key,shapes:std::sync::Arc::new(shapes),stream:None,promote_after:None, #[cfg(test)] drew:_drew};
+                    let mut ready = LaneShapes {key,reach,spare,held:Default::default(),shapes:std::sync::Arc::new(shapes),ends:Default::default(),stream:None,promote_after:None, #[cfg(test)] drew:_drew};
                     ready.promote();
-                    ready.stream();
+                    let bytes = shape_bytes(&ready.shapes);
+                    let copies = reach == key_x || (bytes * PICTURE_COPIES) as f64 <= share;
+                    ready.tile(if copies { 8.0 } else { f32::INFINITY });
+                    ready.held = Held::new(if copies { bytes * PICTURE_COPIES } else { bytes });
+                    if copies { ready.stream(); }
                     let _ = tx.send(ready); wake.request_repaint();
                 });
             }
-            if drawn.mesh_rx[li].is_some() {
+            if drawn.mesh_rx[li].is_some() || drawn.mesh_ready[li].is_some() {
                 mark_geometry_pending();
                 ui.ctx().request_repaint();
             }
@@ -1787,7 +2551,11 @@ fn show_inner(
                 .then(|| WORK.with(|work| work.get().frame));
             drawn.shapes[li] = Some(LaneShapes {
                 key: mesh_key,
+                reach: drawn.reach,
+                spare: f64::INFINITY,
+                held: Default::default(),
                 shapes: std::sync::Arc::new(shapes),
+                ends: Default::default(),
                 stream: None,
                 promote_after,
                 #[cfg(test)]
@@ -1804,16 +2572,25 @@ fn show_inner(
                 else { ui.ctx().request_repaint(); }
             }
         }
-        if let Some(m) = &mut drawn.shapes[li] {
-            let value_transform = (value_zoom.is_some() && m.key.y != shapes_key.y && m.key.same_except_value(&shapes_key))
-                .then(|| m.key.value_transform(&shapes_key));
-            let _preview = value_transform.map(|_| crate::bench_timing::span("graph.preview_value_zoom"));
-            if m.key.y != shapes_key.y && value_transform.is_none() {
-                let _span = crate::bench_timing::span("graph.curve_extent_pending");
+        // A gap has no curve to miss.
+        if ranges[li].0.is_finite() {
+            if drawn.presence.len() <= li { drawn.presence.resize(li + 1, Presence::default()); }
+            let seen = &mut drawn.presence[li];
+            match drawn.shapes[li].as_ref().filter(|m| m.key.same_except_axes(&shapes_key)).map(|m| (m.key == shapes_key, covered(m.reach, &vr, (first, last)))) {
+                Some((true, _)) => seen.exact += 1,
+                Some((_, share)) if share >= 0.99 => seen.moved += 1,
+                Some((_, share)) if share > 0.0 => seen.part += 1,
+                _ => seen.none += 1,
             }
+        }
+        if let Some(m) = &mut drawn.shapes[li] {
+            let remap = m.key.remap(&shapes_key);
+            let _preview = remap.map(|_| crate::bench_timing::span(if m.key.same_except_value(&shapes_key) {
+                "graph.preview_value_zoom"
+            } else { "graph.curve_extent_pending" }));
             let mut span=crate::bench_timing::span("graph.publish_shapes");
             span.counts(||(m.shapes.iter().map(|s|if let Shape::Path(p)=s{p.points.len()}else{0}).sum(),m.shapes.iter().map(|s|if let Shape::Mesh(m)=s{m.vertices.len()}else{0}).sum()));
-            m.paint(&lane_painter, value_transform);
+            m.paint(&lane_painter, remap);
             #[cfg(test)]
             drew.add(&m.drew);
         }
@@ -1869,21 +2646,40 @@ fn show_inner(
         }
     }
 
-    // Frame bar with gap marks and tick labels.
-    let nav = Rect::from_min_max(pos2(rect.left(), rect.bottom() - NAV_H), rect.max);
-    drawn.decorations.prepare_nav(&painter, NavDecorationKey { geometry: decoration_geometry(nav), bg: look.nav_bg });
-    painter.add(drawn.decorations.nav.as_ref().unwrap().background.clone());
+    // Frame bar with gap marks and tick labels. A pane marks gaps in the plot instead:
+    // there the flags do not cover them.
+    if nav.is_positive() {
+        paint_nav_ground(&painter, place, &mut drawn.decorations, decoration_geometry(nav), look.nav_bg);
+    }
+    let gap_y = if range.is_none() { (nav.top() + 2.0)..=(nav.bottom() - 2.0) }
+        else { (plot.bottom() - GAP_BAR_H).max(plot.top())..=plot.bottom() };
     nav_gap_spans(gaps, vr, plot, |left, right| {
-        let r = Rect::from_min_max(
-            pos2(left, nav.top() + 2.0),
-            pos2(right, nav.bottom() - 2.0),
-        );
-        painter.rect_filled(r, 0.0, theme::NAV_GAP);
+        painter.rect_filled(Rect::from_x_y_ranges(left..=right, gap_y.clone()), 0.0, theme::NAV_GAP);
     });
-    painter.extend(drawn.decorations.nav.as_ref().unwrap().ticks.iter().cloned());
+    if nav.is_positive() {
+        paint_nav_ticks(&painter, place, &drawn.decorations, vr, range.flatten());
+    }
     let cx = x_of(frame as f64, &vr);
     if cx >= plot.left() && cx <= plot.right() {
         painter.line_segment([pos2(cx, rect.top()), pos2(cx, nav.top())], Stroke::new(1.0_f32, theme::GRAPH_CURSOR));
+    }
+    let mut outside = Parts::new();
+    if range.is_some() {
+        for (li, lane) in lanes.iter().enumerate() {
+            let digits = ranges.get(li).map_or(1, |&range| decimals(range));
+            let top = if li == 0 && with_legend { LEGEND_H } else { 0.0 };
+            let row = Rect::from_min_max(lane_rect(li).min + vec2(0.0, top), lane_rect(li).max);
+            let parts = values_at(drawn, lanes, li, frame, digits, lane.unit, show_first);
+            if value_outside && lanes.len() == 1 {
+                #[cfg(test)]
+                drew.values.push(parts.iter().map(|(text, _)| text.clone()).collect());
+                outside = parts;
+                continue;
+            }
+            let _parts = paint_values(&painter.with_clip_rect(row), row, look.bg, &parts);
+            #[cfg(test)]
+            drew.values.push(_parts);
+        }
     }
     // Plan step 9: which line is which file, over everything (only with the dashed curves).
     if with_legend && !lanes.is_empty() {
@@ -1893,13 +2689,20 @@ fn show_inner(
     // v0.29.0: the hovered marker's name next to the pointer, plain small text (no box: the
     // user's edit of mockup ①), `· 2` for the laid-over file's curve; inside the lanes.
     if let (Some(c), Some(p)) = (hovered, pointer) {
-        if let Some(name) = drawn.names.get(c.marker) {
-            let text = if c.file_slot > 0 { format!("{name} · {}", c.file_slot + 1) } else { name.clone() };
-            let galley = painter.layout_no_wrap(text, FontId::proportional(HOVER_FONT), theme::HUD_TEXT);
+        if let Some(name) = drawn.names.get(if drawn.signal.is_some() { 0 } else { c.marker }) {
+            let name = if c.file_slot > 0 { format!("{name} · {}", c.file_slot + 1) } else { name.clone() };
+            // Value and frame of the sample under the pointer.
+            let value = (0..lanes.len()).find(|&li| lane_rect(li).contains(p)).and_then(|li| {
+                let (_, curve) = curves_in(drawn, li, shown).into_iter().find(|(x, _)| *x == c)?;
+                let [frame, value] = hover_sample(curve, p, &maps[li]?)?;
+                Some(format!("  {} · {frame:.0}", value_text(value, decimals(ranges[li]), lanes[li].unit)))
+            }).unwrap_or_default();
+            let galley = painter.layout_no_wrap(format!("{name}{value}"), FontId::proportional(HOVER_FONT), theme::HUD_TEXT);
             let at = hover_text_at(p, galley.size(), plot);
             #[cfg(test)]
             {
-                drew.hover_text = Some((galley.text().to_owned(), Rect::from_min_size(at, galley.size())));
+                drew.hover_text = Some((name, Rect::from_min_size(at, galley.size())));
+                drew.hover_value = value;
             }
             painter.galley(at, galley, theme::HUD_TEXT);
         }
@@ -1911,19 +2714,137 @@ fn show_inner(
         drawn.drew = drew;
         drawn.complete_pass = (!lanes.is_empty() && drawn.key == Some(key)
             && !drawn.pending() && drawn.background_rx.is_none()
-            && drawn.mesh_rx.iter().all(Option::is_none))
+            && drawn.mesh_rx.iter().all(Option::is_none) && drawn.mesh_ready.iter().all(Option::is_none))
             .then(|| ui.ctx().cumulative_pass_nr());
     }
-    goto
+    outside
+}
+
+fn paint_nav_ground(painter: &egui::Painter, place: &Place, decorations: &mut Decorations, geometry: DecorationGeometry, bg: Color32) {
+    let Place { rect, nav, gutter, .. } = *place;
+    decorations.prepare_nav(painter, NavDecorationKey { geometry, bg, whole_labels: gutter > 0.0 || place.is_strip() });
+    painter.add(decorations.nav.as_ref().unwrap().background.clone());
+    if gutter > 0.0 {
+        painter.rect_filled(Rect::from_min_max(pos2(rect.left(), nav.top()), nav.left_bottom()), 0.0, bg);
+    }
+}
+
+fn paint_nav_ticks(painter: &egui::Painter, place: &Place, decorations: &Decorations, vr: ViewRange, range: Option<(i64, i64)>) {
+    let Place { nav, small_flags, .. } = *place;
+    // No half-covered frame number beside a flag.
+    let flagged = range.filter(|_| nav.width() >= 2.0).map(|range| flags(nav, small_flags, vr, range));
+    let covered = |shape: &Shape| matches!(shape, Shape::Text(_)) && flagged.iter().flatten().any(|&(x, flag)|
+        (nav.left()..=nav.right()).contains(&x) && shape.visual_bounding_rect().intersects(flag));
+    painter.extend(decorations.nav.as_ref().unwrap().ticks.iter().filter(|shape| !covered(shape)).cloned());
+    paint_flags(painter, nav, small_flags, vr, range);
+}
+
+/// The frame strip under one GRAPH column: its texts, made again only when they change.
+#[derive(Default)]
+pub(crate) struct Strip(Decorations);
+
+impl Strip {
+    pub(crate) fn paint(&mut self, ui: &Ui, place: &Place, extent: Id, (first, last): (i64, i64), range: Option<(i64, i64)>) {
+        if ui.is_sizing_pass() || !ui.is_visible() || ui.ctx().will_discard() || !place.nav.is_positive() { return; }
+        let vr = ViewRange::load(ui, extent, ViewRange::full(first, last));
+        let painter = ui.painter_at(place.rect);
+        self.0.begin(ui);
+        let geometry = DecorationGeometry {
+            rect: place.nav, clip: painter.clip_rect(), plot_x: (place.nav.left(), place.nav.width()),
+            frames: (vr.lo.to_bits(), vr.hi.to_bits()), pixels_per_point: ui.ctx().pixels_per_point(),
+            options: ui.ctx().tessellation_options(|o| *o),
+        };
+        paint_nav_ground(&painter, place, &mut self.0, geometry, theme::NAV_BG);
+        paint_nav_ticks(&painter, place, &self.0, vr, range);
+    }
+}
+
+/// Texts of lane `li` at the current frame, left to right: the picked marker's recorded value, `—`
+/// in a gap. Its name goes first when there are several markers. Combined: three values, each
+/// with its axis letter and in its color.
+fn values_at(drawn: &Drawn, lanes: &[Lane], li: usize, frame: i64, digits: usize, unit: &str, own_shown: bool) -> Vec<(String, Color32)> {
+    let lane = |curve: usize| if curve == 0 { lanes.get(li) } else { drawn.more.get(curve - 1)?.get(li) };
+    let value = |curve: usize, unit: &str| Some(match sample_at(&lane(curve)?.runs, frame) {
+        Some(value) => value_text(value, digits, unit),
+        None => "—".to_owned(),
+    });
+    let per_marker = if drawn.axes_in_one_lane { 3 } else { 1 };
+    let first = drawn.signal.unwrap_or(drawn.value_marker * per_marker);
+    let mut parts = Vec::new();
+    if drawn.axes_in_one_lane {
+        // The letters also tell which color is which axis, so they stay for a hidden file.
+        for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+            let Some(color) = lane(first + k).map(|lane| lane.color) else { continue };
+            let value = value(first + k, "").filter(|_| own_shown).unwrap_or_default();
+            parts.push((format!("{axis} {value}").trim_end().to_owned(), color));
+        }
+        if own_shown { parts.push((unit.to_owned(), theme::TEXT)); }
+    } else if own_shown {
+        parts.extend(value(first, unit).map(|text| (text, theme::TEXT)));
+    }
+    if own_shown && !parts.is_empty() && drawn.names.len() > per_marker {
+        if let Some(name) = drawn.names.get(first) { parts.insert(0, (name.clone(), theme::TEXT_DIM)); }
+    }
+    parts
+}
+
+const VALUE_GAP: f32 = 7.0;
+
+fn value_galleys(painter: &egui::Painter, parts: &[(String, Color32)]) -> Vec<(std::sync::Arc<egui::Galley>, Color32)> {
+    parts.iter().filter(|(text, _)| !text.is_empty())
+        .map(|(text, color)| (painter.layout_no_wrap(text.clone(), FontId::proportional(HOVER_FONT), *color), *color)).collect()
+}
+
+fn values_width(texts: &[(std::sync::Arc<egui::Galley>, Color32)]) -> f32 {
+    texts.iter().map(|(text, _)| text.size().x + VALUE_GAP).sum::<f32>() - VALUE_GAP
+}
+
+/// Right-aligned at the top of `row`, on a dim patch so a curve does not run through the digits.
+fn paint_values(painter: &egui::Painter, row: Rect, bg: Color32, parts: &[(String, Color32)]) -> Vec<String> {
+    let texts = value_galleys(painter, parts);
+    let width = values_width(&texts);
+    if texts.is_empty() || width + 12.0 > row.width() { return Vec::new(); }
+    let mut at = pos2(row.right() - 6.0 - width, row.top() + 2.0);
+    let height = texts.iter().map(|(text, _)| text.size().y).fold(0.0, f32::max);
+    painter.rect_filled(Rect::from_min_size(at, vec2(width, height)).expand2(vec2(3.0, 0.0)), 2.0, bg.gamma_multiply(0.75));
+    let mut shown = Vec::new();
+    for (text, color) in texts {
+        let next = at.x + text.size().x + VALUE_GAP;
+        shown.push(text.text().to_owned());
+        painter.galley(at, text, color);
+        at.x = next;
+    }
+    shown
+}
+
+/// The sample a pointer on the curve means: of those in its pixel column the one nearest in
+/// height (a spike, not its neighbor), else the nearest in time. Thinning keeps recorded samples
+/// unchanged, so this is a recorded value.
+fn hover_sample(d: &DrawnLane, p: Pos2, map: &Map) -> Option<[f64; 2]> {
+    let (fa, fb) = (map.frame(p.x - HOVER_HALF_W), map.frame(p.x + HOVER_HALF_W));
+    let runs = &d.runs[d.runs.partition_point(|run| run.last().is_some_and(|q| q[0] < fa))..];
+    let runs = || runs.iter().take_while(|run| run.first().is_some_and(|q| q[0] <= fb));
+    let height = |q: &[f64; 2]| (map.y(q[1]) - p.y).abs();
+    let at = map.frame(p.x);
+    let time = |q: &[f64; 2]| (q[0] - at).abs();
+    let inside = runs().flat_map(|run| &run[run.partition_point(|q| q[0] < fa)..run.partition_point(|q| q[0] <= fb)])
+        .min_by(|a, b| height(a).total_cmp(&height(b)).then(time(a).total_cmp(&time(b))));
+    inside.or_else(|| {
+        runs().flat_map(|run| {
+            let next = run.partition_point(|q| q[0] < fa);
+            &run[next.saturating_sub(1)..(next + 1).min(run.len())]
+        }).min_by(|a, b| time(a).total_cmp(&time(b)))
+    }).copied()
 }
 
 /// Value range of lane `li` (before its padding): one over every curve drawn in it, both files
 /// (plan step 9) and every marker of a graph of several (v0.27.0), shown or not.
-fn lane_range(drawn: &Drawn, li: usize) -> (f64, f64) {
-    let thinned = &drawn.lanes[li];
-    let (lo, hi) = drawn.pair_lanes.get(li).map_or((thinned.lo, thinned.hi), |d| (thinned.lo.min(d.lo), thinned.hi.max(d.hi)));
+fn lane_range(drawn: &Drawn, li: usize, vr: &ViewRange) -> (f64, f64) {
+    let own = drawn.lanes.get(li).into_iter().chain(drawn.pair_lanes.get(li));
     let others = drawn.more_lanes.iter().chain(&drawn.more_pair_lanes).chain(&drawn.third_lanes).filter_map(|m| m.lanes.get(li));
-    others.fold((lo, hi), |(lo, hi), d| (lo.min(d.lo), hi.max(d.hi)))
+    let wide = drawn.reach.0 < vr.lo || drawn.reach.1 > vr.hi;
+    own.chain(others).map(|d| if drawn.background && wide { d.bounds_in(vr) } else { (d.lo, d.hi) })
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
 }
 
 /// The curves drawn in lane `li` (v0.29.0 hover), in graph order, each marker's own curve
@@ -1931,7 +2852,8 @@ fn lane_range(drawn: &Drawn, li: usize) -> (f64, f64) {
 /// not thinned yet (put off to a later frame) has none.
 fn curves_in(d: &Drawn, li: usize, shown: [bool; 3]) -> Vec<(Curve, &DrawnLane)> {
     let mut out = Vec::new();
-    for k in 0..d.names.len() {
+    let sets = d.signal.map_or(0..d.names.len(), |k| k..k + 1);
+    for k in sets {
         let (own, over) = if k == 0 {
             (d.lanes.get(li), d.pair_lanes.get(li))
         } else {
@@ -1995,6 +2917,7 @@ mod tests {
     use eframe::egui::Color32;
 
     include!("graph_selection_tests.rs");
+    include!("graph_pane_tests.rs");
 
     struct DecorationGraph {
         ctx: eframe::egui::Context,
@@ -2157,28 +3080,108 @@ mod tests {
         let frame=0x123456;
         super::start_frame(frame,Some(100));
         super::WORK.with(|w| {let mut state=w.get();state.started=Some(std::time::Instant::now()-std::time::Duration::from_millis(5));w.set(state);});
-        assert!(!super::claim_geometry_publication());
+        assert!(!super::claim_geometry_publication((0, 0), 0.0, false));
         super::start_frame(frame,Some(100));
-        assert!(!super::claim_geometry_publication(),"a second layout pass cannot reset the wall budget");
+        assert!(!super::claim_geometry_publication((0, 0), 0.0, false),"a second layout pass cannot reset the wall budget");
         super::start_frame(frame+1,Some(100));
-        assert!(super::claim_geometry_publication());super::end_frame();
+        assert!(super::claim_geometry_publication((0, 0), 0.0, false));super::end_frame();
+    }
+
+    /// 48 lanes that always want a new picture, asked in drawing order as `paint` does.
+    #[test]
+    fn every_lane_gets_its_turn_and_one_without_a_curve_goes_first() {
+        let mut since = vec![0.0; 48];
+        let mut turns = vec![0; 48];
+        for frame in 0..490u64 {
+            let now = frame as f64;
+            super::start_frame(now.to_bits(), Some(100));
+            let mut published = 0;
+            for li in 0..48 {
+                if super::claim_geometry_publication((7, li), since[li], false) {
+                    super::mark_geometry_published();
+                    since[li] = now;
+                    turns[li] += 1;
+                    published += 1;
+                }
+            }
+            assert!(published <= 1, "one per frame");
+            super::end_frame();
+        }
+        assert!(turns.iter().all(|&n| n >= 9), "{turns:?}");
+        // The newest wait, but nothing on screen: next.
+        let ask = |frame: f64| {
+            super::start_frame(frame.to_bits(), Some(100));
+            let got: Vec<_> = (0..3).filter(|&li| {
+                let ok = super::claim_geometry_publication((8, li), 600.0 + li as f64 * 0.1, li == 2);
+                if ok { super::mark_geometry_published(); }
+                ok
+            }).collect();
+            super::end_frame();
+            got
+        };
+        ask(700.0);
+        assert_eq!(ask(701.0), [2]);
+    }
+
+    /// Curves prepared beyond the view look the same in it and cost no more to paint.
+    #[test]
+    fn pieces_of_a_long_curve_keep_every_triangle_and_paint_only_the_ones_in_view() {
+        use eframe::egui::{self, pos2, Shape, Stroke};
+        let lane = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0));
+        let options = egui::epaint::TessellationOptions { coarse_tessellation_culling: false, ..Default::default() };
+        let mut tess = egui::epaint::Tessellator::new(1.0, options, [1, 1], vec![]);
+        let mut mesh = egui::Mesh::default();
+        tess.tessellate_shape(Shape::line((0..800).map(|x| pos2(x as f32 - 200.0, 25.0 + (x % 7) as f32)).collect(), Stroke::new(1.5_f32, Color32::RED)), &mut mesh);
+        let key = super::ShapesKey { data: 0, version: 0, lane, x: (0.0, 10.0), y: (0.0, 1.0, 0.0), shown: [true; 3], clip: lane, pixels_per_point: 1.0, options, untinted: true };
+        let triangles = |shapes: &[Shape]| {
+            let mut all: Vec<_> = shapes.iter().flat_map(|s| match s { Shape::Mesh(m) => m.indices.chunks(3).map(|t| {
+                t.iter().map(|&i| { let v = m.vertices[i as usize]; (v.pos.x.to_bits(), v.pos.y.to_bits(), v.color.to_array()) }).collect::<Vec<_>>()
+            }).collect::<Vec<_>>(), _ => vec![] }).collect();
+            all.sort();
+            all
+        };
+        let whole = vec![Shape::mesh(mesh)];
+        let mut cut = super::LaneShapes { key, reach: (-20.0, 60.0), spare: f64::INFINITY, held: Default::default(), shapes: std::sync::Arc::new(whole.clone()), ends: Default::default(), stream: None, promote_after: None, drew: Default::default() };
+        cut.tile(8.0);
+        assert!(cut.shapes.len() > 4, "{}", cut.shapes.len());
+        assert_eq!(triangles(&cut.shapes), triangles(&whole));
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| cut.paint(&ctx.debug_painter(), None));
+        assert!(out.shapes.len() <= 3, "{} of {} pieces", out.shapes.len(), cut.shapes.len());
+    }
+
+    #[test]
+    fn wide_curves_last_until_every_lane_had_a_turn() {
+        let vr = super::ViewRange { lo: 999.5, hi: 1009.5 };
+        let flow = super::Flow { rate: 100.0, speed: 100.0 };
+        let wide = super::Wide::new(vr, 200, flow, (0, 5000));
+        assert!((wide.range.hi - wide.range.lo) / wide.cols as f64 - 10.0 / 200.0 < 1e-12, "the same columns");
+        // 1.5 s from new curves to the next ones.
+        let mut now = 0.0;
+        while { let at = super::ViewRange { lo: vr.lo + now, hi: vr.hi + now }; super::Wide::new(at, 200, flow, (0, 5000)).enough((wide.range.lo, wide.range.hi), f64::INFINITY) } { now += 1.0; }
+        assert!((140.0..200.0).contains(&now), "{now}");
+        // Backwards the other way; at the ends of the take nothing more is asked for.
+        let back = super::Wide::new(vr, 200, super::Flow { rate: 100.0, speed: -100.0 }, (0, 5000));
+        assert!(vr.lo - back.range.lo > back.range.hi - vr.hi);
+        let end = super::Wide::new(super::ViewRange { lo: 4990.5, hi: 5000.5 }, 200, flow, (0, 5000));
+        assert!(end.enough((4900.0, 5001.0), f64::INFINITY));
     }
 
     #[test]
     fn worker_publication_is_shared_across_views_and_layout_passes() {
         let frame = 0x654321;
         super::start_frame(frame, Some(100));
-        assert!(super::claim_geometry_publication());
+        assert!(super::claim_geometry_publication((0, 0), 0.0, false));
         // A pending receiver does not consume the slot until a mesh actually arrives.
-        assert!(super::claim_geometry_publication());
+        assert!(super::claim_geometry_publication((0, 0), 0.0, false));
         super::mark_geometry_published();
-        assert!(!super::claim_geometry_publication());
+        assert!(!super::claim_geometry_publication((0, 0), 0.0, false));
         super::end_frame();
-        assert!(super::claim_geometry_publication(), "standalone graph render is unlimited");
+        assert!(super::claim_geometry_publication((0, 0), 0.0, false), "standalone graph render is unlimited");
         super::start_frame(frame, Some(100));
-        assert!(!super::claim_geometry_publication(), "another sizing pass shares the slot");
+        assert!(!super::claim_geometry_publication((0, 0), 0.0, false), "another sizing pass shares the slot");
         super::start_frame(frame + 1, Some(100));
-        assert!(super::claim_geometry_publication(), "next frame gets a new slot");
+        assert!(super::claim_geometry_publication((0, 0), 0.0, false), "next frame gets a new slot");
         super::end_frame();
     }
 
@@ -2965,14 +3968,14 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         drawn.background_rx = Some((key, drawn.background_generation, rx));
         drawn.push_more(lanes.clone()); // Invalidates an in-flight result of the same range.
-        assert!(tx.send(BackgroundPrepared { primary: Vec::new(), sources: Default::default(),
+        assert!(tx.send(BackgroundPrepared {
             lanes: Vec::new(), pair_lanes: Vec::new(),
             more_lanes: Vec::new(), more_pair_lanes: Vec::new(), third_lanes: Vec::new() }).is_ok());
-        drawn.prepare_background(&lanes, range, 200, key, &ctx);
+        drawn.prepare_background(&lanes, key, super::Wide::exactly(range, 200), &ctx);
         assert!(drawn.key.is_none(), "a matching range must not accept an obsolete source generation");
         let watchdog = crate::work_queue::TestWatchdog::new();
         loop {
-            drawn.prepare_background(&lanes, range, 200, key, &ctx);
+            drawn.prepare_background(&lanes, key, super::Wide::exactly(range, 200), &ctx);
             if drawn.key == Some(key) { break; }
             watchdog.pause(|| format!("thinning did not install {:?}. {}", key, drawn.background_state()));
         }
@@ -2981,11 +3984,11 @@ mod tests {
         let previous = drawn.lanes[0].runs.clone();
         let zoom = ViewRange { lo: 1000.0, hi: 2000.0 };
         let zoom_key = (zoom.lo.to_bits(), zoom.hi.to_bits(), 300);
-        drawn.prepare_background(&lanes, zoom, 300, zoom_key, &ctx);
+        drawn.prepare_background(&lanes, zoom_key, super::Wide::exactly(zoom, 300), &ctx);
         assert_eq!(drawn.lanes[0].runs, previous, "keep the previous curve until the zoom worker finishes");
         let watchdog = crate::work_queue::TestWatchdog::new();
         loop {
-            drawn.prepare_background(&lanes, zoom, 300, zoom_key, &ctx);
+            drawn.prepare_background(&lanes, zoom_key, super::Wide::exactly(zoom, 300), &ctx);
             if drawn.key == Some(zoom_key) { break; }
             watchdog.pause(|| format!("thinning did not install {:?}. {}", zoom_key, drawn.background_state()));
         }
@@ -2996,79 +3999,76 @@ mod tests {
         assert_eq!(drawn.more_lanes[0].key, Some(zoom_key));
     }
 
+    /// The old curves go in the same call: nothing of them is painted under the new filter's name.
     #[test]
-    fn background_retarget_keeps_complete_old_curves_and_colors_until_atomic_replacement() {
+    fn retargeted_curves_leave_nothing_of_the_old_ones() {
         use super::{Drawn, Look, show};
         use eframe::egui;
         let lane = |color, offset| Lane { letter: "A".into(), color, unit: "",
             runs: vec![(0..4000).map(|i| [i as f64, offset + (i as f64 * 0.01).sin()]).collect()].into() };
         let old = vec![lane(Color32::RED, 0.0)];
-        let new = vec![lane(Color32::LIGHT_BLUE.gamma_multiply(0.22), 5.0)];
+        let new = vec![lane(Color32::LIGHT_BLUE, 5.0)];
         let ctx = egui::Context::default();
-        let range = ViewRange { lo: 0.0, hi: 3999.0 };
-        let key = (range.lo.to_bits(), range.hi.to_bits(), 200);
-        let mut drawn = Drawn::background();
-        drawn.push_more(vec![lane(Color32::GREEN, 1.0)]);
-        drawn.push_more(vec![lane(Color32::YELLOW, 2.0)]);
-        let watchdog = crate::work_queue::TestWatchdog::new();
-        loop {
-            drawn.prepare_background(&old, range, 200, key, &ctx);
-            if drawn.key == Some(key) { break; }
-            watchdog.pause(|| format!("thinning did not install {:?}. {}", key, drawn.background_state()));
+        let draw = |drawn: &mut Drawn, lanes: &[Lane]| {
+            ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0))), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(ui, egui::Id::new("retarget"), lanes, 0, 3999, 100, &[], 110.0, &Look::pane(), Some(&mut *drawn), &[]);
+                });
+            })
+        };
+        let settle = |drawn: &mut Drawn, lanes: &[Lane]| {
+            let watchdog = crate::work_queue::TestWatchdog::new();
+            while { draw(drawn, lanes); drawn.key.is_none() || drawn.background_pending() } { watchdog.pause(|| drawn.background_state()); }
+        };
+        for worker in [false, true] {
+            let mut drawn = Drawn::background();
+            drawn.force_worker_mesh = worker;
+            drawn.push_more(vec![lane(Color32::GREEN, 1.0)]);
+            settle(&mut drawn, &old);
+            draw(&mut drawn, &old);
+            assert_eq!(drawn.drew.colors[0], [Color32::RED, Color32::GREEN]);
+            let mut replacement = Drawn::background();
+            replacement.push_more(vec![lane(Color32::WHITE, 6.0)]);
+            drawn.retarget_background(replacement);
+            let out = draw(&mut drawn, &new);
+            let old_colors = [Color32::RED, Color32::GREEN];
+            assert!(!out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Mesh(m) => m.vertices.iter().any(|v| old_colors.contains(&v.color)),
+                egui::Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if old_colors.contains(&c)),
+                _ => false,
+            }), "worker {worker}");
+            settle(&mut drawn, &new);
+            draw(&mut drawn, &new);
+            assert_eq!(drawn.drew.colors[0], [Color32::LIGHT_BLUE, Color32::WHITE], "worker {worker}");
         }
-        assert_eq!(drawn.key, Some(key));
-        let previous = drawn.lanes[0].runs.clone();
-        let previous_extras: Vec<_> = drawn.more_lanes.iter().map(|extra| extra.lanes[0].runs.clone()).collect();
-        let mut replacement = Drawn::background();
-        replacement.push_more(vec![lane(Color32::WHITE, 6.0)]);
-        drawn.retarget_background(replacement);
-        assert_eq!(drawn.lanes[0].runs, previous);
-        assert_eq!(drawn.more.len(), 2, "pending descriptor count must not hide old extras");
-        assert_eq!(drawn.more_lanes.iter().map(|extra| extra.lanes[0].runs.clone()).collect::<Vec<_>>(), previous_extras);
-        // Hold the next result so rendering with the new primary input deterministically
-        // exercises the pending state, including descriptor colors of all old curves.
-        let (hold, rx) = std::sync::mpsc::channel();
-        drawn.background_rx = Some((key, drawn.background_generation, rx));
-        let _ = ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0))),
-            ..Default::default()
-        }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, egui::Id::new("retarget_continuity"), &new, 0, 3999, 100,
-                    &[], 110.0, &Look::pane(), Some(&mut drawn), &[]);
-            });
-        });
-        assert_eq!(drawn.drew.colors[0], vec![Color32::RED, Color32::GREEN, Color32::YELLOW],
-            "new faint-primary input must not recolor or hide the previous complete graph");
-        drop(hold);
-        let watchdog = crate::work_queue::TestWatchdog::new();
-        loop {
-            drawn.prepare_background(&new, range, 200, key, &ctx);
-            if drawn.key == Some(key) { break; }
-            watchdog.pause(|| format!("thinning did not install {:?}. {}", key, drawn.background_state()));
-        }
-        assert_eq!(drawn.key, Some(key));
-        assert!(drawn.background_sources.is_none());
-        assert_eq!(drawn.background_primary[0].color, new[0].color);
-        assert_eq!(drawn.more.len(), 1);
-        assert_eq!(drawn.more[0][0].color, Color32::WHITE);
-        assert_eq!(drawn.more_lanes.len(), 1);
-        assert_eq!(drawn.lanes[0].runs, thin(&new[0], &range, 200).runs);
-        assert_eq!(drawn.more_lanes[0].lanes[0].runs, thin(&drawn.more[0][0], &range, 200).runs);
     }
 
+    /// One budget over all lanes: a picture that would not fit is made shorter ahead of the view.
     #[test]
-    fn background_retarget_can_preserve_a_previously_synchronous_raw_plate_cache() {
-        let source = Lane { letter: "Fz".into(), color: Color32::BLUE, unit: "",
-            runs: vec![vec![[0.0, 1.0], [1.0, 2.0]]].into() };
-        let mut drawn = super::Drawn::default();
-        let vr = ViewRange { lo: 0.0, hi: 1.0 };
-        assert!(drawn.prepare_primary(&[source], vr, 200, (0.0f64.to_bits(), 1.0f64.to_bits(), 200)));
-        let previous = drawn.lanes[0].runs.clone();
-        drawn.retarget_background(super::Drawn::background());
-        assert!(drawn.background);
-        assert_eq!(drawn.lanes[0].runs, previous);
-        assert!(drawn.background_pending());
+    fn dashed_curves_at_high_speed_stay_in_the_picture_budget() {
+        let last = 20_000;
+        let points = |f: fn(f64) -> f64| vec![(9000..15_000).map(|i| [i as f64, f(i as f64 * 0.7)]).collect::<Vec<_>>()];
+        let (red, green) = (super::DrawnLane { lo: -1.0, hi: 1.0, runs: points(f64::sin).into() }, super::DrawnLane { lo: -1.0, hi: 1.0, runs: points(f64::cos).into() });
+        let map = super::Map { left: 0.0, width: 400.0, lo: 10_000.0, hi: 10_010.0, bottom: 300.0, span: 290.0, ylo: -1.0, yhi: 1.0 };
+        let (view, reach) = ((10_000.0, 10_010.0), (9000.0, 14_000.0));
+        assert!(reach.1 < last as f64);
+        let share = 2_000_000.0;
+        let curves = [(&red, false), (&green, true)];
+        for speed in [0.0, 800.0, -800.0] {
+            let fits = super::affordable(&curves, &map, view, reach, speed, share);
+            assert!(fits.0 <= view.0 && fits.1 >= view.1 && fits != reach, "{fits:?}");
+            let (back, fore) = (view.0 - fits.0, fits.1 - view.1);
+            match speed { 0.0 => assert!((back - fore).abs() < 160.0), s if s > 0.0 => assert!(fore > back), _ => assert!(back > fore) }
+            let (r, g) = (red.between(fits), green.between(fits));
+            let mut tess = eframe::egui::epaint::Tessellator::new(1.0, Default::default(), [1, 1], vec![]);
+            let (shapes, _) = super::curve_shapes(&mut tess, std::iter::once((&g, Color32::GREEN)), std::iter::once((&r, Color32::RED)), |f| map.x(f), |v| map.y(v), super::LINE_W, super::DOT_R, true);
+            let bytes = super::shape_bytes(&shapes);
+            assert!((bytes as f64) < share * 1.1 && bytes as f64 > share * 0.4, "{bytes} bytes for {share}");
+        }
+        assert_eq!(super::affordable(&curves, &map, view, reach, 800.0, 1e12), reach);
+        // The view itself is never cut.
+        let least = super::affordable(&curves, &map, view, reach, 800.0, 1.0);
+        assert!(least.0 <= view.0 && least.1 >= view.1 && least.1 - least.0 < 100.0, "{least:?}");
     }
 
     #[test]
@@ -3289,18 +4289,18 @@ mod tests {
         let rest: Vec<_> = shapes
             .iter()
             .filter(|c| !matches!(&c.shape, Shape::Path(p) if p.stroke.width == super::HOVER_W))
-            .filter(|c| !matches!(&c.shape, Shape::Text(t) if t.galley.job.text == "LKNE"))
+            .filter(|c| !matches!(&c.shape, Shape::Text(t) if t.galley.job.text == "LKNE  50.0 mm · 2000"))
             .cloned()
             .collect();
         assert_eq!(rest, base, "the other curves, the texts and the background as they were");
         assert_eq!(d.remade, 0, "the lanes' own shapes were not made again");
-        // The name: plain text (no rectangle behind it: nothing but the text was added) at the
+        // The name, the value and the frame: plain text (no rectangle behind it: nothing but the text was added) at the
         // pointer + (14, 16), 11 pt, light.
         assert_eq!(texts(&shapes).len(), texts(&base).len() + 1);
         let (text, r) = d.hover_text.clone().unwrap();
         assert_eq!(text, "LKNE");
         assert!((r.min - (p + HOVER_TEXT_AT)).length() < 1e-3, "{r:?} {p:?}");
-        let galley = shapes.iter().find_map(|c| if let Shape::Text(t) = &c.shape { (t.galley.job.text == "LKNE").then(|| t.clone()) } else { None }).unwrap();
+        let galley = shapes.iter().find_map(|c| if let Shape::Text(t) = &c.shape { (t.galley.job.text == "LKNE  50.0 mm · 2000").then(|| t.clone()) } else { None }).unwrap();
         assert_eq!(galley.galley.job.sections[0].format.font_id.size, super::HOVER_FONT);
         assert_eq!(galley.galley.job.sections[0].format.color, theme::HUD_TEXT);
         // The mouse off every curve: back to the very same picture.

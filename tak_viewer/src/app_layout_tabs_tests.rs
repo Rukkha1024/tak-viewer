@@ -397,7 +397,7 @@ fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reade
                 let restored = if target_overlay { app.views[0].overlay_owner_mut().unwrap() } else { &mut app.views[0] };
                 assert_eq!(restored.document_id(), Some(document));
                 assert!(restored.owns_shared_file_work(), "tab={tab}, target_overlay={target_overlay}, source_overlay={source_overlay}");
-                restored.devices.request_emg = true;
+                restored.graph.request_emg = true;
                 restored.request_emg(&ctx);
                 close_wait_until(&ctx, &mut app, |app| {
                     let view = if target_overlay { app.views[0].overlay_owner().unwrap() } else { &app.views[0] };

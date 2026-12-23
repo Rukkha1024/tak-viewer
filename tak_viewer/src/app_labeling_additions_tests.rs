@@ -95,6 +95,50 @@ fn pick_in_scene(app: &mut TakViewerApp, index: usize) {
 }
 
 #[test]
+fn labeling_file_and_new_tab_start_on_all_with_link_off() {
+    let ctx = egui::Context::default();
+    let mut app = labeling_view(&ctx);
+    assert!(!app.settings.labeling_link);
+    assert_eq!(app.marker_ui[0].labeling.shown_asset(), None);
+    app.labeling_action(&ctx, 0, LabelingAction::SetAssetFilter(Some([7; 16])));
+    assert_eq!(app.marker_ui[0].labeling.shown_asset(), Some([7; 16]));
+    let data = app.views[0].data.clone().unwrap();
+    let (_, rx) = mpsc::channel();
+    app.views[0].show_shared(data, rx, 11, 1.0, 0.0);
+    app.refresh_marker_ui(0);
+    assert_eq!(app.marker_ui[0].labeling.shown_asset(), None);
+    app.labeling_action(&ctx, 0, LabelingAction::SetAssetFilter(Some([7; 16])));
+    app.new_layout_tab();
+    assert_eq!(app.marker_ui[0].labeling.shown_asset(), None);
+}
+
+#[test]
+fn quicklabel_keeps_chosen_set_after_scene_and_list_picks() {
+    let ctx = egui::Context::default();
+    let mut app = labeling_view(&ctx);
+    let [full, half, empty, other] = visible_labels(&app.marker_ui[0].labeling).try_into().unwrap();
+    pick_in_scene(&mut app, 3);
+    assert_eq!(app.marker_ui[0].labeling.shown_asset(), None);
+    app.labeling_action(&ctx, 0, LabelingAction::SelectLabel {
+        key: Some(full), track_uid: Some([1; 16]), additive: false,
+    });
+    app.refresh_marker_ui(0);
+    assert_eq!(increment_order(&app.marker_ui[0].labeling, full, None), [full, half, empty, other]);
+    app.labeling_action(&ctx, 0, LabelingAction::SetAssetFilter(Some(full.parent)));
+    pick_in_scene(&mut app, 3);
+    let pane = &app.marker_ui[0].labeling;
+    assert_eq!(pane.shown_asset(), Some(full.parent));
+    assert_eq!(increment_order(pane, full, None), [full, half, empty]);
+    app.labeling_action(&ctx, 0, LabelingAction::SelectLabel {
+        key: Some(full), track_uid: Some([1; 16]), additive: false,
+    });
+    app.label_sample(&ctx, 0, [1; 16]);
+    assert_eq!(app.views[0].armed_label, Some(half));
+    app.label_sample(&ctx, 0, [2; 16]);
+    assert_eq!(app.views[0].armed_label, Some(empty));
+}
+
+#[test]
 fn labeling_link_follows_3d_pick_and_undo_restores_the_fold_and_filter() {
     let ctx = egui::Context::default();
     let mut app = labeling_view(&ctx);

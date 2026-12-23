@@ -19,24 +19,23 @@ fn tracks_settings_migrate_and_layout_choice_round_trips_through_undo() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
     app.set_graph_float(false);
+    for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
     app.quiet();
-    app.settings.graph_layout = Layout::Tracks;
-    let text = ron::to_string(&app.settings).unwrap();
-    assert_eq!(
-        ron::from_str::<Settings>(&text).unwrap().graph_layout,
-        Layout::Tracks
-    );
+    set_graph(&mut app, Layout::Tracks);
     app.observe(true);
+    let text = ron::to_string(&app.settings).unwrap();
+    let tracks = crate::graph_cells::Layout::of(Layout::Tracks);
+    assert_eq!(ron::from_str::<Settings>(&text).unwrap().graph_start(), tracks);
     undo_key(&ctx, &mut app);
-    assert_eq!(app.settings.graph_layout, Layout::Channels);
+    assert_eq!(app.views[0].graph.layout, Some(crate::graph_cells::Layout::channels()));
     redo_key(&ctx, &mut app);
-    assert_eq!(app.settings.graph_layout, Layout::Tracks);
+    assert_eq!(app.views[0].graph.layout, Some(tracks));
 }
 
 fn tracks_setup(ctx: &egui::Context) -> (TakViewerApp, egui::FullOutput) {
     let mut app = one_view(ctx);
     app.set_graph_float(false);
-    app.settings.graph_layout = graph::tracks::Layout::Tracks;
+    set_graph(&mut app, graph::tracks::Layout::Tracks);
     // Prepare synchronously for this input test. The product prepares the same index lazily.
     app.views[0].data.as_ref().unwrap().prepare_marker_order();
     app.views[0].pb.set_frame(5, 0.0);
@@ -84,6 +83,7 @@ fn tracks_row_click_keeps_range_and_frame_and_uses_selection_history() {
         .expect("unselected Tracks row");
     click_at(&ctx, &mut app, bar.center());
     assert_eq!(app.views[0].ordered_selection(), [1]);
+    assert_eq!(app.marker_ui[0].labeling.shown_asset(), None);
     assert_eq!(app.views[0].pb.frame, 5);
     assert_eq!(app.views[0].range, Some((1, 3)));
     undo_key(&ctx, &mut app);
@@ -124,7 +124,7 @@ fn tracks_row_drag_is_live_preserves_selection_and_shares_one_range() {
     redo_key(&ctx, &mut app);
     assert_eq!((app.view().range, app.view().pb.frame), (Some((2, 7)), 5));
 
-    app.settings.graph_layout = graph::tracks::Layout::Channels;
+    set_graph(&mut app, graph::tracks::Layout::Channels);
     wait_marker_graph(&ctx, &mut app, 0);
     let out = frame_with(&ctx, &mut app, vec![]);
     let yellow = graph_selection_fill_rects(&out, theme::RANGE.gamma_multiply(0.12));
@@ -132,7 +132,7 @@ fn tracks_row_drag_is_live_preserves_selection_and_shares_one_range() {
     assert_eq!(app.view().range, Some((2, 7)));
     let (from, to) = (graph_selection_point(&app, 4.0), graph_selection_point(&app, 8.0));
     drag(&ctx, &mut app, from, to);
-    app.settings.graph_layout = graph::tracks::Layout::Tracks;
+    set_graph(&mut app, graph::tracks::Layout::Tracks);
     let out = frame_with(&ctx, &mut app, vec![]);
     assert_eq!(graph_selection_fill_rects(&out, theme::RANGE.gamma_multiply(0.12)).len(), 2);
     assert_eq!((app.view().range, app.view().pb.frame), (Some((4, 8)), 5));
@@ -158,7 +158,7 @@ fn tracks_tick_strip_seeks_and_lower_band_changes_only_the_edit_range() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
     app.set_graph_float(false);
-    app.settings.graph_layout = graph::tracks::Layout::Tracks;
+    set_graph(&mut app, graph::tracks::Layout::Tracks);
     app.views[0].data.as_ref().unwrap().prepare_marker_order();
     app.views[0].pb.set_frame(5, 0.0);
     app.quiet();
@@ -198,7 +198,7 @@ fn tracks_row_click_moves_ctrl_a_focus_out_of_the_3d_view() {
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
     app.set_graph_float(false);
-    app.settings.graph_layout = graph::tracks::Layout::Tracks;
+    set_graph(&mut app, graph::tracks::Layout::Tracks);
     app.views[0].data.as_ref().unwrap().prepare_marker_order();
     frame_with(&ctx, &mut app, vec![]);
     let point = marker_on_screen(&app, 0);
@@ -209,7 +209,7 @@ fn tracks_row_click_moves_ctrl_a_focus_out_of_the_3d_view() {
     let green = egui::Color32::from_rgb(0x48, 0xb4, 0x67);
     let row = graph_selection_fill_rects(&out, green)[0].center();
     click_at(&ctx, &mut app, row);
-    assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0));
+    assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0, 0));
     assert_eq!(app.views[0].ordered_selection(), [1]);
     frame_with(&ctx, &mut app, vec![key_event(Key::A, true, ctrl())]);
     assert_eq!(app.views[0].ordered_selection(), [1]);

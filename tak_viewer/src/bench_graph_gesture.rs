@@ -3,10 +3,11 @@
 use super::{frame_input, ms, BenchTrace, FrameTiming, TakViewerApp, Textures, CLEAR};
 use crate::bench_timing;
 use crate::ui::graph::tracks::{self, Layout};
-use eframe::egui::{self, pos2, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
+use eframe::egui::{self, pos2, vec2, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Default window.
 const SIZE: [usize; 2] = [1600, 960];
 const FRAME: Duration = Duration::from_nanos(16_666_667);
 
@@ -15,6 +16,8 @@ pub(crate) enum Gesture {
     Value,
     Wheel,
     Pan,
+    /// The right arrow at 60 Hz, or playback, over a short extent: the graph turns its pages.
+    Page,
 }
 
 impl Gesture {
@@ -23,6 +26,7 @@ impl Gesture {
             "--bench-value-zoom" => Some(Self::Value),
             "--bench-time-zoom" => Some(Self::Wheel),
             "--bench-pan" => Some(Self::Pan),
+            "--bench-paging" => Some(Self::Page),
             _ => None,
         }
     }
@@ -30,7 +34,7 @@ impl Gesture {
     fn button(self) -> Option<PointerButton> {
         match self {
             Self::Value => Some(PointerButton::Secondary),
-            Self::Wheel => None,
+            Self::Wheel | Self::Page => None,
             Self::Pan => Some(PointerButton::Middle),
         }
     }
@@ -43,7 +47,12 @@ struct Options {
     markers: usize,
     detached: bool,
     trace: bool,
+    /// Paging: frames in view, and playback at this speed instead of the arrow key.
+    window: u32,
+    play: Option<f64>,
     screenshot: Option<PathBuf>,
+    size: [usize; 2],
+    overlay: Vec<PathBuf>,
 }
 
 impl Options {
@@ -61,7 +70,11 @@ impl Options {
             markers: 1,
             detached: false,
             trace: false,
+            window: 10,
+            play: None,
             screenshot: None,
+            size: SIZE,
+            overlay: vec![],
         };
         while let Some(arg) = args.next() {
             match arg {
@@ -80,7 +93,19 @@ impl Options {
                         .filter(|n| (1..=8).contains(n))?
                 }
                 "--bench-detached" => opt.detached = true,
+                "--bench-size" => {
+                    let (w, h) = args.next()?.split_once('x')?;
+                    opt.size = [w.parse().ok()?, h.parse().ok()?];
+                    if opt.size.iter().any(|n| !(400..=8000).contains(n)) { return None; }
+                }
+                "--bench-overlay" => {
+                    let path = crate::workspace::resolve_path(args.next()?);
+                    if !path.is_file() || opt.overlay.len() == 2 { return None; }
+                    opt.overlay.push(path);
+                }
                 "--bench-trace" => opt.trace = true,
+                "--bench-play" => opt.play = Some(args.next()?.parse().ok().filter(|s| (0.1..=8.0).contains(s))?),
+                "--bench-window" => opt.window = args.next()?.parse().ok().filter(|n| (2..=100_000).contains(n))?,
                 "--bench-screenshot" => {
                     let path = crate::workspace::resolve_path(args.next()?);
                     if !path
@@ -95,7 +120,8 @@ impl Options {
                 _ => return None,
             }
         }
-        if !opt.file.is_file() || !tak_core::tak::is_take_path(&opt.file) {
+        let take = tak_core::tak::is_take_path(&opt.file) || tak_core::takm::is_takm_path(&opt.file);
+        if !opt.file.is_file() || !take {
             return None;
         }
         Some(opt)
@@ -104,7 +130,7 @@ impl Options {
 
 pub(crate) fn run(gesture: Gesture, args: &[String]) -> i32 {
     let Some(opt) = Options::parse(args) else {
-        eprintln!("GRAPH 검사에는 프레임 수(4~10000), 로컬 TAK 파일, Channels 또는 Combined 배치를 써요. 그림 경로는 .png여야 해요.");
+        eprintln!("GRAPH 검사에는 프레임 수(4~10000), 로컬 TAK 또는 TAKM 파일, Channels 또는 Combined 배치를 써요. 그림 경로는 .png여야 해요.");
         return 2;
     };
     match measure(gesture, opt) {
@@ -114,6 +140,21 @@ pub(crate) fn run(gesture: Gesture, args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Most memory this process had, bytes; 0 where it is not asked for.
+fn process_peak() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage only writes the struct it is given.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 { return 0; }
+        // SAFETY: filled above, and all zero bytes are a valid rusage.
+        let kept = unsafe { usage.assume_init() }.ru_maxrss as u64;
+        if cfg!(target_os = "macos") { kept } else { kept * 1024 }
+    }
+    #[cfg(not(unix))]
+    0
 }
 
 fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
@@ -130,16 +171,17 @@ fn capture(
     out: egui::FullOutput,
     ctx: &egui::Context,
     textures: &Textures,
+    size: [usize; 2],
 ) -> std::io::Result<()> {
     let ppp = out.pixels_per_point;
     let primitives = ctx.tessellate(out.shapes, ppp);
-    let image = crate::soft_render::paint(&primitives, textures, SIZE, ppp, CLEAR);
+    let image = crate::soft_render::paint(&primitives, textures, size, ppp, CLEAR);
     let rgba: Vec<_> = image
         .pixels
         .iter()
         .flat_map(|pixel| pixel.to_array())
         .collect();
-    crate::shot::save_png(path, SIZE[0], SIZE[1], &rgba)
+    crate::shot::save_png(path, size[0], size[1], &rgba)
 }
 
 fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
@@ -147,7 +189,7 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.set_command_run();
     let start = Instant::now();
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(SIZE[0] as f32, SIZE[1] as f32));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(opt.size[0] as f32, opt.size[1] as f32));
     let mut textures = Textures::default();
     let draw = |app: &mut TakViewerApp, events| {
         ctx.run(frame_input(screen, start, events), |ctx| {
@@ -165,7 +207,7 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
             textures.set(&out.textures_delta);
         }
         if let Some(path) = shot {
-            return capture(path, out, &ctx, textures).map_err(|e| e.to_string());
+            return capture(path, out, &ctx, textures, opt.size).map_err(|e| e.to_string());
         }
         let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
         textures.free(&out.textures_delta);
@@ -174,13 +216,14 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
     };
 
     app.bench_open(&ctx, std::slice::from_ref(&opt.file));
+    if !opt.overlay.is_empty() { app.overlay_args(&ctx, &opt.overlay); }
     loop {
         settle(&mut app, &mut textures, vec![], None)?;
         let state = app.bench_state();
         if let Some(error) = state.error {
             return Err(error);
         }
-        if state.loaded && !state.analog_pending {
+        if state.loaded && !state.analog_pending && !state.overlay_pending {
             break;
         }
         if start.elapsed() > super::TIMEOUT {
@@ -192,10 +235,15 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
             &ctx,
             opt.layout,
             opt.detached,
+            opt.size,
             opt.markers,
             matches!(gesture, Gesture::Pan),
         )
         .ok_or("고를 수 있는 마커가 부족해요.")?;
+    if matches!(gesture, Gesture::Page) {
+        let first = app.bench_first_frame().ok_or("파일을 읽지 못했어요.")?;
+        tracks::set_extent(&ctx, file_id, first as f64 - 0.5, first as f64 + f64::from(opt.window) - 0.5);
+    }
     let plot_id = tracks::graph_id(file_id).with("plot");
     let origin = loop {
         settle(&mut app, &mut textures, vec![], None)?;
@@ -222,12 +270,14 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
         settle(&mut app, &mut textures, vec![button(origin, b, true)], None)?;
     }
 
+    if let (Some(speed), Gesture::Page) = (opt.play, gesture) { app.bench_run(speed, start.elapsed().as_secs_f64()); }
+    app.bench_presence();
     let mut trace = BenchTrace::new(opt.trace, opt.frames);
     let mut sum: f64 = 0.0;
     let mut max: f64 = 0.0;
     let mut changed = 0;
     let mut pos = origin;
-    let mut before_zoom = app.bench_graph_zoom(opt.layout);
+    let mut before_zoom = app.bench_graph_zoom();
     let mut before_extent = tracks::zoom_extent(&ctx, file_id);
     let begin = Instant::now();
     for step in 0..opt.frames {
@@ -251,6 +301,10 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
                 pos.x += if up { 7.0 } else { -7.0 };
                 vec![Event::PointerMoved(pos)]
             }
+            Gesture::Page if opt.play.is_some() => vec![],
+            Gesture::Page => [true, false].map(|pressed| Event::Key {
+                key: Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+            }).to_vec(),
         };
         let due = begin + FRAME * step as u32;
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -289,7 +343,7 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
             textures.set(&out.textures_delta);
             textures.free(&out.textures_delta);
         }
-        let zoom = app.bench_graph_zoom(opt.layout);
+        let zoom = app.bench_graph_zoom();
         let extent = tracks::zoom_extent(&ctx, file_id);
         changed += usize::from(match gesture {
             Gesture::Value => before_zoom != zoom,
@@ -300,6 +354,16 @@ fn measure(gesture: Gesture, opt: Options) -> Result<(), String> {
     }
     println!("GRAPH {gesture:?} {:?} {} markers={} frames={} changed={changed} avg_ms={:.3} max_ms={max:.3}",
         opt.layout, if opt.detached { "detached" } else { "docked" }, opt.markers, opt.frames, sum / opt.frames as f64);
+    println!("MEMORY pictures_peak_mb={:.1} process_peak_mb={:.1}", crate::ui::graph::picture_memory_peak() as f64 / 1e6, process_peak() as f64 / 1e6);
+    app.bench_pause();
+    // Per lane, how much of the time its curve was there: all of the view, a part, nothing.
+    for (at, lanes) in app.bench_presence() {
+        for (lane, p) in lanes.iter().enumerate() {
+            let share = |n: u32| 100.0 * f64::from(n) / f64::from((p.exact + p.moved + p.part + p.none).max(1));
+            println!("PRESENT cell={} lane={} whole={:.1}% (exact={:.1}%) part={:.1}% none={:.1}%",
+                at + 1, lane + 1, share(p.exact + p.moved), share(p.exact), share(p.part), share(p.none));
+        }
+    }
     trace.print();
     if changed == 0 {
         return Err("그래프 범위가 한 번도 바뀌지 않았어요.".into());

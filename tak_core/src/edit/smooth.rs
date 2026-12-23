@@ -1,7 +1,7 @@
 //! Atomic, run-context Butterworth smoothing for an editable marker document.
 use super::{
     AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, EditSelection, RawSample,
-    TrackChange,
+    TrackChange, changed_text,
 };
 use crate::tak::Uid;
 use std::collections::HashSet;
@@ -296,8 +296,8 @@ impl NumericalSmooth {
         }
         result.skipped = skipped.len();
         result.message = format!(
-            "Smooth · {} tracks · {} samples · {} skipped",
-            result.tracks, result.samples, result.skipped
+            "Smooth · {} · {} samples · {} skipped",
+            changed_text(&changes), result.samples, result.skipped
         );
         let patch = match affected {
             Some((first, last)) => Some(EditPatch::prepare(
@@ -395,6 +395,8 @@ mod tests {
             (out.result.tracks, out.result.samples, out.result.skipped),
             (1, 2, 1)
         );
+        let name = &before.track(&uid(1)).unwrap().name;
+        assert_eq!(out.result.message, format!("Smooth · {name} · 2 samples · 1 skipped"));
         let patch = out.patch.unwrap();
         doc.apply(&patch, true).unwrap();
         let after = doc.snapshot();

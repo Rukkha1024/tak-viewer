@@ -648,11 +648,11 @@ impl TakViewerApp {
         for slot in 0..self.views.len() {
             self.views[slot].sync_shared();
             let Some(location) = self.views[slot].remote.clone() else { continue; };
-            if !self.views[slot].devices.request_emg { continue; }
-            self.views[slot].devices.request_emg = false;
+            if !self.views[slot].graph.request_emg { continue; }
+            self.views[slot].graph.request_emg = false;
             if self.views[slot].emg_requested || !self.views[slot].data.as_ref().is_some_and(|data| data.emg_pending) { continue; }
             if self.ssh_reads.values().any(|read| read.location == location) {
-                self.views[slot].devices.request_emg = true;
+                self.views[slot].graph.request_emg = true;
                 continue;
             }
             let target = self.views[slot].data.as_ref().unwrap().analog_target();
@@ -1835,14 +1835,14 @@ mod tests {
         app.observe(true);
         app.undo_redo(&ctx, false);
         assert!(app.views[0].data.as_ref().unwrap().emg_pending);
-        app.views[0].devices.request_emg = true;
+        app.views[0].graph.request_emg = true;
         app.poll_remote_emg(&ctx);
         assert!(app.views[0].emg_requested);
         assert!(app.views[0].emg_failure.as_ref().unwrap().contains("연결"));
         assert!(app.ssh_reads.is_empty());
         assert_eq!(tak_core::remote::verification_data(&app.views[0].data.as_ref().unwrap().take), before);
         app.ssh_note = None;
-        app.views[0].devices.request_emg = true;
+        app.views[0].graph.request_emg = true;
         app.poll_remote_emg(&ctx);
         assert!(app.ssh_note.is_none(), "repeated access must not retry a failed request");
     }
@@ -2175,7 +2175,7 @@ impl TakViewerApp {
     pub fn ssh_probe_save(&mut self,ctx:&egui::Context){self.save_remote(ctx,self.active,false);}
     pub fn ssh_probe_edit_result(&self)->serde_json::Value{
         let view=self.view();
-        serde_json::json!({"remote_path":view.remote.as_ref().map(|r|&r.path),"comments":view.comments.list.list().iter().map(|c|serde_json::json!({"id":c.id,"text":c.text,"start":c.start,"end":c.end})).collect::<Vec<_>>(),
+        serde_json::json!({"remote_path":view.remote.as_ref().map(|r|&r.path),"comments":view.comments.list.list().iter().enumerate().map(|(i,c)|serde_json::json!({"number":view.comments.list.number_at(i),"id":c.id,"text":c.text,"start":c.start,"end":c.end})).collect::<Vec<_>>(),
             "dirty":view.marker_dirty(),"pending_comments":view.comments.pending,"failed":view.comments.failed,"status":self.takm_note.as_ref().map(|n|&n.0)})
     }
     pub fn ssh_probe_edit_busy(&self)->bool{self.marker_job_running(self.active)||self.marker_saving(self.active)||self.views[self.active].edit_refresh.is_some()}

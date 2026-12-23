@@ -1,7 +1,7 @@
 //! Atomic gap filling for one editable document. Run on a worker thread.
 use super::{
     AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, EditSelection, RawSample,
-    RawTrack, TrackChange,
+    RawTrack, TrackChange, changed_text,
 };
 use crate::tak::Uid;
 use std::collections::HashSet;
@@ -283,8 +283,9 @@ impl NumericalFill {
         }
         result.skipped = skipped.len();
         result.message = format!(
-            "Fill · {:?} · {} gaps · {} frames · {} skipped",
-            request.method, result.gaps, result.samples, result.skipped
+            "Fill · {:?} · {}{} gaps · {} frames · {} skipped",
+            request.method, if changes.len() == 1 { format!("{} · ", changed_text(&changes)) } else { String::new() },
+            result.gaps, result.samples, result.skipped
         );
         let patch = match affected {
             Some((first, last)) => {
@@ -730,6 +731,11 @@ mod tests {
         assert_eq!(repeated.skipped, first.skipped);
         assert_eq!(repeated.patch.unwrap().changes, first.patch.as_ref().unwrap().changes);
         assert_eq!((first.result.tracks, first.result.samples, first.result.skipped), (2, 6, 2));
+        // The largest estimate says whose gap it is, by name and written frames.
+        let name = |id| before.track(&uid(id)).unwrap().name.clone();
+        let worst = first.result.message.split("가장 큰 오차 추정 ").nth(1).unwrap();
+        assert!(worst.ends_with(" mm") && [format!("{} 1–3 ", name(1)), format!("{} 76–78 ", name(2))]
+            .iter().any(|place| worst.starts_with(place)), "{}", first.result.message);
         let patch = first.patch.unwrap();
         assert_eq!(patch.selection_before, patch.selection_after);
         let after = patch.after_snapshot();

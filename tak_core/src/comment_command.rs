@@ -74,6 +74,8 @@ impl Row {
 
 #[derive(Debug, Serialize)]
 pub struct Added {
+    /// What windows show; `null` until written.
+    number: Option<usize>,
     id: Option<u64>,
     #[serde(flatten)]
     content: Row,
@@ -82,6 +84,7 @@ pub struct Added {
 #[derive(Debug, Serialize)]
 pub struct Skipped {
     row: usize,
+    number: Option<usize>,
     id: Option<u64>,
     #[serde(flatten)]
     content: Row,
@@ -101,6 +104,8 @@ pub struct AddResult {
 
 #[derive(Debug, Serialize)]
 pub struct Listed {
+    /// What windows show (`Comments::number_at`), counted before any filter.
+    number: usize,
     id: u64,
     #[serde(flatten)]
     content: Row,
@@ -332,9 +337,9 @@ impl<'a> PreparedAdd<'a> {
         let rows = std::mem::take(&mut self.rows);
         let mut seen = HashMap::new();
         if !options.allow_duplicates {
-            for c in current.list() {
+            for (index, c) in current.list().iter().enumerate() {
                 seen.entry(Row::from_comment(c).duplicate_key(self.types))
-                    .or_insert(Some(c.id));
+                    .or_insert(Some((current.number_at(index), c.id)));
             }
         }
         for (index, content) in rows.into_iter().enumerate() {
@@ -343,7 +348,8 @@ impl<'a> PreparedAdd<'a> {
                     std::collections::hash_map::Entry::Occupied(previous) => {
                         result.skipped_existing.push(Skipped {
                             row: index + 1,
-                            id: *previous.get(),
+                            number: previous.get().map(|(number, _)| number),
+                            id: previous.get().map(|(_, id)| id),
                             content,
                         });
                         continue;
@@ -353,7 +359,7 @@ impl<'a> PreparedAdd<'a> {
                     }
                 }
             }
-            result.added.push(Added { id: None, content });
+            result.added.push(Added { number: None, id: None, content });
         }
         Ok(result)
     }
@@ -396,13 +402,14 @@ impl<'a> PreparedAdd<'a> {
         let saved = takm::read_comments(&self.actual)
             .map_err(|e| format!("저장한 Comment를 다시 읽지 못했어요. ({e})"))?
             .comments();
-        for added in &result.added {
+        for added in &mut result.added {
             let id = added.id.expect("reserved ID");
             if saved.id_is_ambiguous(id)
                 || saved.get(id) != Some(&added.content.clone().into_comment(id, self.types))
             {
                 return Err(format!("저장한 Comment {id}의 내용이 요청과 달라요."));
             }
+            added.number = Some(saved.number(id));
         }
         let after = takm::verify_fixed_seal(&self.actual)
             .map_err(|e| format!("저장 뒤 .takm 고정 부분을 확인하지 못했어요. ({e})"))?;
@@ -465,12 +472,14 @@ fn list_by(
         .list()
         .iter()
         .zip(sources)
-        .filter_map(|(c, source)| {
+        .enumerate()
+        .filter_map(|(index, (c, source))| {
             let writer = comments::writer_of(source);
             if by.is_some_and(|by| by != writer) {
                 return None;
             }
             Some(Listed {
+                number: live.number_at(index),
                 id: c.id,
                 content: Row::from_comment(c),
                 type_meaning: c.type_meaning.clone(),

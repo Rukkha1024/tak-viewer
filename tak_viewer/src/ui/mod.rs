@@ -16,7 +16,7 @@
 pub mod channel_names;
 pub mod comment_list;
 pub mod dock;
-pub mod device_grid;
+pub mod graph_cells;
 pub mod explorer;
 pub(crate) mod explorer_menu;
 pub mod edit_tools;

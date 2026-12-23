@@ -318,6 +318,21 @@ pub fn sample_tak_for_label_walk() -> Vec<u8> {
     )
 }
 
+/// Left and right leg names, side by side in file order, each with its own fill percentage.
+pub fn sample_tak_for_legs() -> Vec<u8> {
+    sample_label_tracks(
+        &[
+            ("LKNE", 1, Some(3)),
+            ("RKNE", 2, None),
+            ("LTIB", 3, None),
+            ("RTIB", 4, Some(4)),
+            ("LANK", 5, Some(5)),
+            ("RANK", 6, None),
+        ],
+        Some(("Unlabeled 001", 7)),
+    )
+}
+
 fn sample_label_tracks(labels: &[(&str, u8, Option<u32>)], unlabeled: Option<(&str, u8)>) -> Vec<u8> {
     let count = (labels.len() + usize::from(unlabeled.is_some())) as u32;
     let mut nodes = vec![2];

@@ -12,6 +12,52 @@ use tak_core::tak::{SkeletonAsset, Take, Uid};
 use tak_core::view_data::{GroupKind, ViewData};
 
 pub const EXTRA: &str = "extra";
+pub const CONVENTIONAL: &str = "set:Conventional Full Body (39)";
+// Keep the v0.96 map type. Older viewers ignore scopes they never request.
+pub const SIDES: [&str; 2] = [
+    "left:set:Conventional Full Body (39)", "right:set:Conventional Full Body (39)",
+];
+
+pub fn side(name: &str) -> usize {
+    usize::from(match name {
+        "RBAK" => false,
+        "CLAV" | "STRN" => true,
+        _ => name.starts_with('R'),
+    })
+}
+
+pub fn migrate_columns(settings: &mut Settings) {
+    let orders = &mut settings.marker_orders;
+    if orders.contains_key(SIDES[0]) { return; }
+    let Some(key) = saved_scope(orders, CONVENTIONAL).cloned() else { return };
+    if orders[&key].is_empty() { return; }
+    let mut columns = [Vec::new(), Vec::new()];
+    for name in orders.remove(&key).unwrap() {
+        columns[side(&name)].push(name);
+    }
+    orders.extend(SIDES.map(String::from).into_iter().zip(columns));
+}
+
+/// November (26f56e3) walked primary constraints within each scope.
+/// Without a take, only recognize complete known sequences, never subsequences.
+pub fn remove_old_defaults(settings: &mut Settings) {
+    const TEMPLATE: &str = "LASI RASI LPSI RPSI CLAV T10 STRN RBAK C7 LFHD RFHD LBHD RBHD LSHO LELB LUPA LFRM LFIN LWRB LWRA RSHO RELB RUPA RFRM RFIN RWRB RWRA LKNE LTHI LANK LTIB LTOE LHEE RKNE RTHI RANK RTIB RTOE RHEE";
+    const SIX: &str = "LUArm_3 RUArm_3 LShin_3 LFoot_3 RShin_3 RFoot_3";
+    const EIGHT: &str = "LUArm_3 RUArm_3 LShin_3 LFoot_3 LFoot_4 RShin_3 RFoot_3 RFoot_4";
+    let matches = |names: &[String], expected: &str| {
+        names.iter().map(String::as_str).eq(expected.split_ascii_whitespace())
+    };
+    let extras = |names: &[String]| matches(names, SIX) || matches(names, EIGHT);
+    let legacy = &mut settings.marker_order;
+    if extras(legacy) || (legacy.len() >= 39 && matches(&legacy[..39], TEMPLATE)
+        && (legacy.len() == 39 || extras(&legacy[39..]))) {
+        legacy.clear();
+    }
+    settings.marker_orders.retain(|key, names| {
+        !(key.eq_ignore_ascii_case(CONVENTIONAL) && matches(names, TEMPLATE)
+            || key.eq_ignore_ascii_case(EXTRA) && extras(names))
+    });
+}
 
 fn set_scope(asset: &SkeletonAsset) -> String {
     format!("set:{}", asset.markerset_name.as_deref().filter(|name| !name.is_empty()).unwrap_or(&asset.name))
@@ -167,6 +213,9 @@ pub fn summary(groups: &[LabelGroup], settings: &Settings) -> Vec<String> {
     }
     scopes.into_iter().map(|(scope, moved)| {
         let name = scope.split_once(':').map_or("Extra", |(_, name)| name);
+        if scope.eq_ignore_ascii_case(CONVENTIONAL) && settings.marker_orders.contains_key(SIDES[0]) {
+            return format!("{name}: custom columns");
+        }
         if settings.marker_order_for(scope).is_empty() {
             format!("{name}: file order")
         } else {

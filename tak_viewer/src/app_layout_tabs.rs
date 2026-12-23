@@ -780,7 +780,7 @@ impl TakViewerApp {
         self.focused_tab = self.dock.find_active_focused().map(|(_, p)| *p);
         self.explorer.reveal = self.views[self.active].target().map(Path::to_path_buf);
         self.hold = None;
-        self.type_strip = None;
+        self.drop_strip_note();
         self.comment_edit = None;
     }
 

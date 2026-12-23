@@ -1,5 +1,5 @@
 //! Settings-only names. Draft text stays outside Settings until Enter/blur.
-use crate::device_grid::ChannelNames;
+use crate::graph_cells::ChannelNames;
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeMap;
 

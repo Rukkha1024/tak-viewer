@@ -17,6 +17,10 @@ mod label_assignment {
     }
 
     include!("app_scene_marker_menu_tests.rs");
+    include!("app_quicklabel_mode_tests.rs");
+    include!("app_panel_undo_tests.rs");
+    include!("app_ux_fixes_tests.rs");
+    include!("app_daily_ux_tests.rs");
 
     #[test]
     fn markersets_old_layout_and_new_tab_read_back() {
@@ -56,11 +60,18 @@ mod label_assignment {
         }
     }
 
+    fn fixture_from(ctx: &egui::Context, bytes: Vec<u8>) -> (TempDir, TakViewerApp) {
+        let (dir, mut app) = fixture_as_opened(ctx, bytes);
+        app.labeling_mode = LabelingMode::QuickLabel;
+        (dir, app)
+    }
+
     fn fixture(ctx: &egui::Context) -> (TempDir, TakViewerApp) {
         fixture_from(ctx, tak_core::sample_tak::sample_tak_for_label_assignments())
     }
 
-    fn fixture_from(ctx: &egui::Context, bytes: Vec<u8>) -> (TempDir, TakViewerApp) {
+    /// The state a user gets after opening the file, before touching QuickLabel.
+    fn fixture_as_opened(ctx: &egui::Context, bytes: Vec<u8>) -> (TempDir, TakViewerApp) {
         let dir = TempDir::new("tak_viewer_label_assign");
         let path = dir.join("labels.takm");
         tak_core::takm::write(
@@ -338,7 +349,7 @@ mod label_assignment {
         ] {
             let ctx = egui::Context::default();
             let (_dir, mut app) = fixture(&ctx);
-            app.marker_ui[0].labeling.mode = mode;
+            app.labeling_mode = mode;
             let point = marker_on_screen(&app, 1);
             click_with(&ctx, &mut app, point, modifiers);
             assert_eq!(app.views[0].armed_label, Some(KEY_A));

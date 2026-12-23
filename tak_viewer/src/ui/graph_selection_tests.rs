@@ -11,7 +11,7 @@ impl HoverGraph {
         let mut goto = None;
         let out = self.ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                goto = super::show_select(ui, egui::Id::new("g"), &self.lanes, 0, 3999, 2000, &[], 100.0, &super::Look::pane(), Some(&mut self.drawn), &[], range, None);
+                goto = super::show_select(ui, egui::Id::new("g"), &self.lanes, 0, 3999, 2000, &[], 100.0, &super::Look::pane(), Some(&mut self.drawn), &[], range, Some(&mut super::conveniences::ValueZoom::default()));
             });
             if let Some(cover) = cover {
                 egui::Area::new(egui::Id::new("graph_cover")).order(egui::Order::Foreground).fixed_pos(cover.min).show(ctx, |ui| {
@@ -26,6 +26,40 @@ impl HoverGraph {
 fn graph_selection_button(pos: eframe::egui::Pos2, pressed: bool) -> eframe::egui::Event {
     use eframe::egui::{Event, Modifiers, PointerButton};
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+#[test]
+fn graph_flags_move_one_bound_without_scrubbing() {
+    use eframe::egui::{pos2, Event};
+    let mut g = HoverGraph::new(true, false);
+    let mut range = Some((696, 832));
+    g.frame_select(vec![], &mut range);
+    let m = g.drawn.drew.maps[2].unwrap();
+    let at = |f| pos2(m.x(f), m.bottom + super::NAV_H / 2.0);
+    for (from, to, expected) in [(696., 750., (750, 832)), (832., 600., (750, 750))] {
+        g.frame_select(vec![Event::PointerMoved(at(from)), graph_selection_button(at(from), true)], &mut range);
+        assert_eq!(g.frame_select(vec![Event::PointerMoved(at(to))], &mut range).1, None);
+        assert_eq!(g.frame_select(vec![graph_selection_button(at(to), false)], &mut range).1, None);
+        assert_eq!(range, Some(expected));
+    }
+}
+
+#[test]
+fn graph_horizontal_right_drag_anchors_time_and_keeps_values() {
+    use eframe::egui::{vec2, Event, Modifiers, PointerButton};
+    let mut g = HoverGraph::new(true, false);
+    let mut range = None;
+    g.frame_select(vec![], &mut range);
+    let before = g.drawn.drew.ranges.clone();
+    let p = g.at(1, 1000., 50.);
+    g.frame_select(vec![Event::PointerMoved(p), Event::PointerButton {
+        pos: p, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE,
+    }], &mut range);
+    g.frame_select(vec![Event::PointerMoved(p + vec2(90., 8.))], &mut range);
+    let m = g.drawn.drew.maps[1].unwrap();
+    assert!(m.frame(p.x + 100.) < 1500.);
+    assert!((m.frame(p.x) - 1000.).abs() < 0.01);
+    assert_eq!(before, g.drawn.drew.ranges);
 }
 
 #[test]

@@ -570,7 +570,8 @@ impl TabStrip {
                         for tab in model.tabs() {
                             let active = model.active_id() == Some(tab.id);
                             let editing = rename.as_ref().is_some_and(|rename| rename.id == tab.id);
-                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            let mut font = egui::TextStyle::Button.resolve(ui.style());
+                            font.family = crate::ui::theme::title_family(ui.ctx());
                             let text_width = ui.fonts(|fonts| {
                                 fonts
                                     .layout_no_wrap(tab.name.clone(), font.clone(), Color32::WHITE)
@@ -1224,6 +1225,17 @@ mod tests {
             ctx.memory(|memory| memory.focused()),
             strip.rename.as_ref().unwrap().input_id
         );
+    }
+
+    #[test]
+    fn layout_name_uses_the_bold_pane_face() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let model: TabModel<()> = TabModel::new(());
+        let (_, out) = draw(&ctx, &mut TabStrip::default(), &model, vec![]);
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if t.galley.text() == "tab1" && t.galley.job.sections[0].format.font_id.family
+                == egui::FontFamily::Name("Pane Bold".into()))));
     }
 
     #[test]

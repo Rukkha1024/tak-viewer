@@ -203,6 +203,17 @@ impl Comments {
         self.list.iter().find(|c| c.id == id)
     }
 
+    /// The number a person reads for the row at `index` of `list`: 1, 2, 3 in ID order.
+    pub fn number_at(&self, index: usize) -> usize {
+        index + 1
+    }
+
+    /// The number a person reads for Comment `id`. For one just deleted, the number it had.
+    /// IDs stay internal. Rows sharing an old ID each have their own `number_at`; this gives the first.
+    pub fn number(&self, id: u64) -> usize {
+        self.number_at(self.list.partition_point(|c| c.id < id))
+    }
+
     /// Replace only this id after a concurrent edit, preserving other rows and cache revision.
     pub fn reload_one(&mut self, id: u64, latest: Option<Comment>) {
         self.list.retain(|comment| comment.id != id);

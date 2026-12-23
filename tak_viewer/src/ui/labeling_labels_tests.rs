@@ -219,7 +219,7 @@
             assert!((at(&painted, value).rect.right() - headers[col].rect.right()).abs() < 0.5, "{value} right-aligned to its header");
         }
         assert!(!painted.iter().any(|t| ["빈구간", "최대", "123", "2", "0%"].contains(&t.text.as_str())), "old header/cell numbers are gone");
-        assert!(painted.iter().any(|t| t.text.eq(LEGEND)), "the legend explains presence and coverage");
+        assert!(!painted.iter().any(|t| t.text.contains("Red = missing")));
     }
 
     #[test]
@@ -303,7 +303,8 @@
         let mut p = PaneTest::new(&[&["M0", "M1", "M2", "R3", "R4"]]);
         p.width = 259.0;
         let painted = texts(&p.idle());
-        assert_eq!(painted.iter().filter(|t| t.text == "%").count(), 2);
+        // Only the named header folds. Both Unlabeled % controls stay available.
+        assert_eq!(painted.iter().filter(|t| t.text == "%").count(), 3);
         assert_eq!(painted.iter().filter(|t| t.text == "Label").count(), 1);
         for pair in ["M0", "M1", "M2", "R3", "R4"].windows(2) {
             let (a, b) = (at(&painted, pair[0]), at(&painted, pair[1]));
@@ -312,7 +313,7 @@
         }
         p.width = 260.0;
         let painted = texts(&p.idle());
-        assert_eq!(painted.iter().filter(|t| t.text == "%").count(), 3);
+        assert_eq!(painted.iter().filter(|t| t.text == "%").count(), 4);
         assert!((at(&painted, "M0").rect.top() - at(&painted, "R3").rect.top()).abs() < 0.1);
     }
 
@@ -344,15 +345,15 @@
     }
 
     #[test]
-    fn legend_keeps_space_below_a_list_that_fills_the_remaining_pane() {
+    fn unlabeled_header_stays_inside_a_full_pane() {
         let names: Vec<String> = (0..200).map(|i| format!("M{i:03}")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut p = PaneTest::new(&[&refs]);
         p.height = f32::INFINITY;
         let painted = texts(&p.idle());
-        let legend = painted.iter().find(|t| t.text.eq(LEGEND)).expect("the legend is painted");
-        assert!(legend.clip.contains_rect(legend.rect), "the docked pane must not clip its legend below the scroll area");
-        assert!(legend.rect.bottom() <= 692.5, "inside the 700 pt screen's panel margin");
+        let header = painted.iter().find(|t| t.text.starts_with("Unlabeled")).unwrap();
+        assert!(header.clip.contains_rect(header.rect));
+        assert!(header.rect.bottom() <= 692.5 - 4. * ROW_H);
     }
 
     #[test]

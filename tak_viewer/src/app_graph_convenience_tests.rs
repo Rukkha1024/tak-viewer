@@ -8,11 +8,11 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
     for (layout, detached) in [(Layout::Channels, false), (Layout::Combined, true), (Layout::Tracks, false)] {
         let ctx = egui::Context::default();
         let mut app = graph_selection_setup(&ctx, detached);
-        app.settings.graph_layout = layout;
+        set_graph(&mut app, layout);
         let id = app.views[0].file_id;
         let shot = frame_with(&ctx, &mut app, vec![]);
         if layout == Layout::Combined {
-            assert!(text_rects(&shot, "Combined").len() >= 1);
+            assert_eq!(text_rects(&shot, "Combined · M · N").len(), 1);
         }
         let (surface, node, _) = app.dock.find_tab(&Pane::Graph).unwrap();
         let plot = app.dock[surface][node].rect().unwrap().center();
@@ -25,7 +25,7 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
         click.push(key_event(Key::F, true, Modifiers::NONE));
         click.push(key_event(Key::F, false, Modifiers::NONE));
         frame_with(&ctx, &mut app, click);
-        assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0));
+        assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0, 0));
         assert_eq!(zoom_extent(&ctx, id), Some((2.5, 5.5)));
 
         let scene = app.views[0].scene_rect.left_center() + egui::vec2(20.0, 0.0);
@@ -38,7 +38,7 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
         graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::NONE);
         assert_eq!(zoom_extent(&ctx, id), Some((2.5, 5.5)), "no edit range");
 
-        app.views[0].graph_view.zoom(false).magnify(4.0);
+        app.views[0].graph.zoom_mut(0).unwrap().magnify(4.0);
         let frame = app.views[0].pb.frame;
         frame_with(&ctx, &mut app, vec![key_event(Key::M, true, Modifiers::NONE),
             key_event(Key::F, true, Modifiers::SHIFT), key_event(Key::F, false, Modifiers::SHIFT)]);
@@ -49,7 +49,7 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
         assert_eq!(zoom_extent(&ctx, id), full);
         assert_eq!(app.views[0].cam, camera, "leaving the graph with the pointer keeps its focus");
         assert_eq!(app.views[0].pb.frame, frame);
-        assert!(app.views[0].graph_view.zoom(false).is_auto());
+        assert!(!app.views[0].graph.zoomed());
     }
 }
 
@@ -76,7 +76,7 @@ fn graph_lock_button_captures_selection_and_undo_and_redo_restore_it() {
         let data = app.views[0].data.as_ref().unwrap();
         (data.markers[0].name.clone(), data.markers[1].name.clone())
     };
-    let shown = |out: &egui::FullOutput, name| text_rects(out, name).iter().any(|r| graph.contains(r.center()));
+    let shown = |out: &egui::FullOutput, name: &str| text_rects(out, &format!("Selected · {name}")).iter().any(|r| graph.contains(r.center()));
     assert!(shown(&out, &first) && !shown(&out, &second));
     graph_convenience_tap(&ctx, &mut app, Key::Z, ctrl());
     let out = frame_with(&ctx, &mut app, vec![]);
@@ -89,61 +89,63 @@ fn graph_lock_button_captures_selection_and_undo_and_redo_restore_it() {
     assert!(app.views[0].graph_view.lock.is_none(), "second click follows the scene again");
     graph_convenience_tap(&ctx, &mut app, Key::Z, ctrl());
     assert!(app.views[0].graph_view.lock.is_some());
-    app.views[0].graph_view.zoom(false).magnify(8.0);
+    app.views[0].graph.zoom_mut(0).unwrap().magnify(8.0);
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("new-graph-file.tak", &["A", "B"]), rx, 100, 1.0, 0.0);
     assert!(app.views[0].graph_view.lock.is_none());
-    assert!(app.views[0].graph_view.zoom(false).is_auto());
+    assert!(!app.views[0].graph.zoomed());
 }
 
 #[test]
 fn combined_layout_reads_and_writes_through_settings_and_history() {
+    use crate::graph_cells::Layout as Cells;
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
-    app.settings.graph_layout = graph::tracks::Layout::Combined;
+    let combined = Cells::of(graph::tracks::Layout::Combined);
+    set_graph(&mut app, graph::tracks::Layout::Combined);
     frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(ron::from_str::<Settings>(&ron::to_string(&app.settings).unwrap()).unwrap().graph_layout,
-        graph::tracks::Layout::Combined);
+    let saved = ron::from_str::<Settings>(&ron::to_string(&app.settings).unwrap()).unwrap();
+    assert_eq!(saved.graph_start(), combined, "the next file opens with it");
     graph_convenience_tap(&ctx, &mut app, Key::Z, ctrl());
-    assert_eq!(app.settings.graph_layout, graph::tracks::Layout::Channels);
+    assert_eq!((app.views[0].graph.layout.clone(), app.settings.graph_start()), (Some(Cells::channels()), Cells::channels()));
     graph_convenience_tap(&ctx, &mut app, Key::Y, ctrl());
-    assert_eq!(app.settings.graph_layout, graph::tracks::Layout::Combined);
+    assert_eq!((app.views[0].graph.layout.clone(), app.settings.graph_start()), (Some(combined.clone()), combined));
 }
 
 #[test]
 fn graph_value_drag_changes_only_the_pressed_lane_and_toolbar_resets_it() {
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
-    let before = app.views[0].lanes.drew().ranges.clone();
+    let before = marker_curves(&app, 0).drew().ranges.clone();
     let at = graph_selection_point(&app, 5.0);
     let down = |pos, pressed| egui::Event::PointerButton {
         pos, pressed, button: egui::PointerButton::Secondary, modifiers: Modifiers::NONE,
     };
     frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at), down(at, true)]);
-    let source_builds = app.views[0].lanes.builds;
+    let source_builds = marker_curves(&app, 0).builds;
     let mut above = at;
     let mut last_range = before[1];
     for dy in [22.0, 13.0, -5.0] {
         above.y -= dy;
         frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(above)]);
-        let drew = app.views[0].lanes.drew();
+        let drew = marker_curves(&app, 0).drew();
         assert_ne!(drew.ranges[1], last_range, "every move changes the live value extent");
         assert_eq!(drew.remade, 0, "drag reuses the prepared curve shapes");
-        assert_eq!(app.views[0].lanes.builds, source_builds);
+        assert_eq!(marker_curves(&app, 0).builds, source_builds);
         last_range = drew.ranges[1];
     }
     let out = frame_with(&ctx, &mut app, vec![down(above, false)]);
-    assert_eq!(app.views[0].lanes.drew().remade, 1, "release prepares exact shapes once for the dragged lane");
-    let after = &app.views[0].lanes.drew().ranges;
+    assert_eq!(marker_curves(&app, 0).drew().remade, 1, "release prepares exact shapes once for the dragged lane");
+    let after = &marker_curves(&app, 0).drew().ranges;
     assert_eq!(after[0], before[0]);
     assert_eq!(after[2], before[2]);
     assert_ne!(after[1], before[1]);
     assert_eq!(app.views[0].range, None);
     let extent = text_rects(&out, "Auto Extents")[0].center();
     click_at(&ctx, &mut app, extent);
-    assert_eq!(app.views[0].lanes.drew().ranges, before);
-    assert!(app.views[0].graph_view.zoom(false).is_auto());
-    assert_eq!(app.views[0].lanes.builds, source_builds, "reset reuses the source curves");
+    assert_eq!(marker_curves(&app, 0).drew().ranges, before);
+    assert!(!app.views[0].graph.zoomed());
+    assert_eq!(marker_curves(&app, 0).builds, source_builds, "reset reuses the source curves");
 
     app.views[0].set_range(4, 4);
     let out = frame_with(&ctx, &mut app, vec![]);
@@ -160,7 +162,7 @@ fn graph_tracks_wheel_scrolls_rows_without_changing_time_extent() {
     let refs: Vec<_> = names.iter().map(String::as_str).collect();
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("scroll.tak", &refs), rx, 10, 1.0, 0.0);
-    app.settings.graph_layout = graph::tracks::Layout::Tracks;
+    set_graph(&mut app, graph::tracks::Layout::Tracks);
     app.set_graph_float(false);
     let file_id = app.views[0].file_id;
     let plot = graph::tracks::graph_id(file_id).with("tracks_body");
@@ -232,7 +234,7 @@ fn tracks_toolbar_shows_zoom_fit_in_both_graph_positions() {
     for detached in [false, true] {
         let ctx = egui::Context::default();
         let mut app = graph_selection_setup(&ctx, detached);
-        app.settings.graph_layout = graph::tracks::Layout::Tracks;
+        set_graph(&mut app, graph::tracks::Layout::Tracks);
         app.views[0].set_range(3, 5);
         let out = frame_with(&ctx, &mut app, vec![]);
         assert_eq!(text_rects(&out, "Zoom Fit").len(), 1, "detached {detached}");

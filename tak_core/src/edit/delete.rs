@@ -1,5 +1,5 @@
 //! Delete selected trajectory samples without changing their raw bytes outside the scope.
-use super::{AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, EditSelection, TrackChange};
+use super::{changed_text, AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, EditSelection, TrackChange};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,7 @@ pub fn delete_samples(snapshot: &DocumentSnapshot, request: &DeleteRequest) -> R
         changes.push(TrackChange { uid: *uid, before: Some(before.clone()), after: Some(Arc::new(after)) });
     }
     let tracks = changes.len();
-    let mut message = format!("Delete · {tracks} tracks · {samples} samples");
+    let mut message = format!("Delete · {} · {samples} samples", changed_text(&changes));
     if request.range.is_none() { message.push_str(&format!(" · frame {}", request.current_frame)); }
     if skipped > 0 { message.push_str(&format!(" · {skipped} skipped")); }
     if tracks == 0 {

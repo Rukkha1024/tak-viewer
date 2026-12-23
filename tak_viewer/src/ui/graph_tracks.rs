@@ -1,8 +1,5 @@
 //! Tracks shows sample presence using the display model's prepared marker runs.
-use super::{
-    paint_selection, paint_spans, select_drag, theme, DecorationGeometry, Decorations,
-    NavDecorationKey, RangeDragAxis, ViewRange, NAV_H,
-};
+use super::{paint_selection, paint_spans, select_drag, theme, RangeDragAxis, ViewRange};
 use crate::ui::panels::{self, ListSelectionState, SelectionGesture, SpanCache};
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Id, Rect, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
@@ -25,38 +22,6 @@ pub enum Layout {
     Combined,
 }
 
-impl Layout {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Channels => "Channels",
-            Self::Tracks => "Tracks",
-            Self::Combined => "Combined",
-        }
-    }
-}
-
-pub(crate) fn selector(ui: &mut Ui, layout: &mut Layout, controls: impl FnOnce(&mut Ui, Layout)) -> bool {
-    let mut over_3d = false;
-    let row = ui.horizontal(|ui| {
-        if *layout == Layout::Tracks {
-            over_3d = panels::over_3d_button(ui);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt("graph_layout")
-                .width(95.0)
-                .selected_text(layout.name())
-                .show_ui(ui, |ui| {
-                    for choice in [Layout::Channels, Layout::Tracks, Layout::Combined] {
-                        ui.selectable_value(layout, choice, choice.name());
-                    }
-                });
-            controls(ui, *layout);
-        });
-    });
-    crate::app::key_focus::region(ui, row.response.rect, crate::app::key_focus::Target::Blocked);
-    over_3d
-}
-
 pub(crate) fn graph_id(file_id: usize) -> Id {
     Id::new(("sel_graph", file_id))
 }
@@ -77,7 +42,6 @@ pub(crate) struct State {
     last_primary: Option<Uid>,
     offset: f32,
     spans: SpanCache,
-    decorations: Decorations,
     #[cfg(test)]
     order_gate: Option<std::sync::mpsc::Receiver<()>>,
     #[cfg(test)]
@@ -167,10 +131,36 @@ pub(crate) struct Click {
     gesture: SelectionGesture,
 }
 
-#[derive(Default)]
+/// Rows of a Tracks cell (`rows`) and the range band under them (`band`). The column's frame
+/// strip lies between them or below. `gutter`: width of the name column, also of the other
+/// cells in the column.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub rows: Rect,
+    pub band: Rect,
+    pub gutter: f32,
+}
+
+/// Name column of the Tracks rows in a GRAPH column.
+pub(crate) fn name_width(column_w: f32) -> f32 {
+    let body = column_w - scroll_width();
+    (body * 0.25).clamp(84.0, 148.0).min(body * 0.52)
+}
+
+/// Kept free right of the plots in a column with Tracks rows.
+pub(crate) fn scroll_width() -> f32 {
+    egui::style::ScrollStyle::solid().allocated_width()
+}
+
 pub(crate) struct Interaction {
     pub click: Option<Click>,
-    pub seek: Option<i64>,
+    rows: egui::Response,
+    body: Rect,
+    plot: Rect,
+    band: Rect,
+    /// Screen y of the first row, and how far the rows are scrolled.
+    top: f32,
+    offset: f32,
 }
 
 fn gesture(m: egui::Modifiers) -> Option<SelectionGesture> {
@@ -252,22 +242,20 @@ fn pixel_runs(runs: &[(i64, i64)], vr: ViewRange, columns: u32) -> Vec<Range<u32
     result
 }
 
+/// Mouse on the rows and the band: scroll, selection, yellow range, time extent. Paints nothing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn show(
+pub(crate) fn input(
     ui: &mut Ui,
+    place: Place,
     state: &mut State,
     data: &Arc<ViewData>,
     file_id: usize,
     frame: i64,
-    selected: &BTreeSet<usize>,
     primary: Option<usize>,
     range: &mut Option<(i64, i64)>,
-    comments: &Comments,
-    picked: Option<u64>,
-) -> Interaction {
+) -> Option<Interaction> {
     if ui.is_sizing_pass() || !ui.is_visible() || ui.ctx().will_discard() {
-        ui.allocate_space(ui.available_size());
-        return Interaction::default();
+        return None;
     }
 
     state.prepare(data, file_id, ui);
@@ -278,9 +266,7 @@ pub(crate) fn show(
     let id = graph_id(file_id);
     let full = ViewRange::full(first, last);
     let mut vr = ViewRange::load(ui, id, full);
-    let height =
-        (ui.available_height() - NAV_H - panels::BAND_H - 2.0 * ui.spacing().item_spacing.y)
-            .max(ROW_H);
+    let height = place.rows.height().max(ROW_H);
     let primary_uid = primary.and_then(|m| data.markers.get(m)).map(|m| m.uid);
     let offset = match (primary, order) {
         (Some(m), Some(order)) if state.last_primary != primary_uid => {
@@ -305,7 +291,7 @@ pub(crate) fn show(
         scroll = scroll.vertical_scroll_offset(offset);
     }
     let out = ui
-        .scope(|ui| {
+        .allocate_new_ui(egui::UiBuilder::new().id_salt("tracks_cell").max_rect(place.rows), |ui| {
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             scroll.show_viewport(ui, |ui, viewport| {
                 ui.set_min_size(vec2(viewport.width(), height.max(count as f32 * ROW_H)));
@@ -330,40 +316,37 @@ pub(crate) fn show(
             committed_offset: state.offset,
         });
     }
-    let name_width = (body.width() * 0.25)
-        .clamp(84.0, 148.0)
-        .min(body.width() * 0.52);
-    let plot = Rect::from_min_max(body.min + vec2(name_width, 0.0), body.max);
-    let (_, strips) = ui.allocate_space(vec2(ui.available_width(), NAV_H + panels::BAND_H));
-    let nav = Rect::from_min_max(
-        pos2(plot.left(), strips.top()),
-        pos2(plot.right(), strips.top() + NAV_H),
-    );
-    let band = Rect::from_min_max(nav.left_bottom(), pos2(nav.right(), strips.bottom()));
-    let ticks = ui.interact(nav, id.with("tracks_ticks"), Sense::click_and_drag());
+    let plot = Rect::from_min_max(body.min + vec2(place.gutter, 0.0), body.max);
+    let band = Rect::from_x_y_ranges(plot.x_range(), place.band.y_range());
     let range_strip = ui.interact(band, id.with("tracks_range"), Sense::click_and_drag());
-    let zoom = ticks
-        .hover_pos()
-        .or_else(|| range_strip.hover_pos())
-        .and_then(|p| {
-            let dy = ui.input(|i| i.raw_scroll_delta.y);
-            (dy != 0.0).then_some((p.x, dy))
-        });
-    let pan = [&rows, &ticks, &range_strip]
+    let zoom = range_strip.hover_pos().and_then(|p| {
+        let dy = ui.input(|i| i.raw_scroll_delta.y);
+        (dy != 0.0).then_some((p.x, dy))
+    });
+    let pan = [&rows, &range_strip]
         .iter()
         .find(|r| r.dragged_by(egui::PointerButton::Middle))
         .map_or(0.0, |r| r.drag_delta().x);
-    vr.navigate(full, plot, zoom, pan);
-    let reset = ticks.double_clicked();
-    if reset {
-        vr = full;
+    let zoom_time = |vr: &mut ViewRange, x: f32, scroll: f32| {
+        let before = *vr;
+        vr.navigate(full, plot, Some((x, scroll)), 0.0);
+        vr.hold(before, frame);
+    };
+    if let Some((x, scroll)) = zoom { zoom_time(&mut vr, x, scroll); }
+    vr.navigate(full, plot, None, pan);
+    for response in [&rows, &range_strip] {
+        if response.dragged_by(egui::PointerButton::Secondary) && ui.is_enabled()
+            && ui.input(|i| i.modifiers.is_none()) && !crate::app::key_focus::keys_blocked(ui.ctx()) {
+            if let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p) || band.contains(*p)) {
+                if super::time_drag(ui, id.with("tracks"), origin, response) {
+                    zoom_time(&mut vr, origin.x, response.drag_delta().x * 6.0);
+                }
+            }
+        }
     }
     ui.data_mut(|d| d.insert_temp(id, vr));
     let frame_at = |x| vr.at(plot, x).round().clamp(first as f64, last as f64) as i64;
-    let mut action = Interaction::default();
-    if !reset && (ticks.clicked() || ticks.dragged_by(egui::PointerButton::Primary)) {
-        action.seek = ticks.interact_pointer_pos().map(|p| frame_at(p.x));
-    }
+    let mut click = None;
     let (_, selecting) = select_drag(
         ui,
         &range_strip,
@@ -394,35 +377,40 @@ pub(crate) fn show(
         rows.interact_pointer_pos()
             .filter(|_| !selecting_rows && rows.clicked_by(egui::PointerButton::Primary)),
     ) {
-        action.click = hit(order, p.y - top, ui.input(|i| i.modifiers));
+        click = hit(order, p.y - top, ui.input(|i| i.modifiers));
     }
+    Some(Interaction { click, rows, body, plot, band, top, offset })
+}
+
+/// Paint the rows and the band with the extent as every cell's input and `follow` left it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint(
+    ui: &mut Ui,
+    state: &mut State,
+    done: Interaction,
+    data: &ViewData,
+    file_id: usize,
+    frame: i64,
+    selected: &BTreeSet<usize>,
+    range: Option<(i64, i64)>,
+    comments: &Comments,
+    picked: Option<u64>,
+) {
+    let Interaction { rows, body, plot, band, top, offset, .. } = done;
+    let order = state.order.as_ref().and_then(|order| order.get());
+    let count = order.map_or(0, |order| order.indices.len());
+    let (first, last) = (data.start_frame, data.end_frame);
+    let vr = ViewRange::load(ui, graph_id(file_id), ViewRange::full(first, last));
+    let frame_at = |x| vr.at(plot, x).round().clamp(first as f64, last as f64) as i64;
 
     let painter = ui.painter_at(body);
     painter.rect_filled(body, 0.0, theme::GRAPH_BG);
-    let strip_painter = ui.painter_at(strips);
-    strip_painter.rect_filled(strips, 0.0, theme::NAV_BG);
+    let strip = Rect::from_min_max(pos2(body.left(), band.top()), band.max);
+    let strip_painter = ui.painter_at(strip);
+    strip_painter.rect_filled(strip, 0.0, theme::NAV_BG);
     strip_painter.rect_filled(band, 0.0, theme::BAND_BG);
     if plot.is_positive() {
-        state.decorations.begin(ui);
-        let geometry = DecorationGeometry {
-            rect: nav,
-            clip: strip_painter.clip_rect(),
-            plot_x: (plot.left(), plot.width()),
-            frames: (vr.lo.to_bits(), vr.hi.to_bits()),
-            pixels_per_point: ui.ctx().pixels_per_point(),
-            options: ui.ctx().tessellation_options(Clone::clone),
-        };
-        state.decorations.prepare_nav(
-            &strip_painter,
-            NavDecorationKey {
-                geometry,
-                bg: theme::NAV_BG,
-            },
-        );
-        let nav_shapes = state.decorations.nav.as_ref().unwrap();
-        strip_painter.add(nav_shapes.background.clone());
-        strip_painter.extend(nav_shapes.ticks.iter().cloned());
-        paint_selection(&strip_painter, band, vr.lo, vr.hi, *range);
+        paint_selection(&strip_painter, band, vr.lo, vr.hi, range);
     }
 
     if let Some(order) = order {
@@ -502,7 +490,7 @@ pub(crate) fn show(
             theme::TEXT_DIM,
         );
     }
-    paint_selection(&painter, plot, vr.lo, vr.hi, *range);
+    paint_selection(&painter, plot, vr.lo, vr.hi, range);
     let cursor = vr.x(plot, frame as f64);
     if cursor >= plot.left() && cursor <= plot.right() {
         painter.vline(
@@ -511,7 +499,6 @@ pub(crate) fn show(
             Stroke::new(1.0_f32, theme::GRAPH_CURSOR),
         );
     }
-    action
 }
 
 pub(crate) struct Probe {
@@ -525,9 +512,14 @@ pub(crate) struct Probe {
 pub(crate) static PROBE: OnceLock<Probe> = OnceLock::new();
 
 pub(crate) fn parse_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
+    // `--graph-cells` puts GRAPH in place itself; the other options then need no layout name.
+    let cells = crate::graph_cells::GRAPH_PROBE.get().is_some_and(crate::graph_cells::GraphProbe::has_cells);
+    if cells && !args.iter().any(|a| a == "--graph-layout") {
+        args.extend(["--graph-layout".to_owned(), "channels".to_owned()]);
+    }
     let Some(index) = args.iter().position(|a| a == "--graph-layout") else {
         return if args.iter().any(|a| matches!(a.as_str(), "--graph-zoom" | "--graph-fit-range" | "--graph-y-zoom" | "--graph-lock")) {
-            Err("그래프 확인 옵션은 --graph-layout과 함께 써요.")
+            Err("그래프 확인 옵션은 --graph-layout이나 --graph-cells와 함께 써요.")
         } else {
             Ok(())
         };
@@ -580,6 +572,11 @@ pub(crate) fn parse_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
 pub(crate) fn set_zoom(ctx: &egui::Context, file_id: usize, (a, b): (i64, i64), data: &ViewData) {
     let (a, b) = panels::ordered_range(a, b, data.start_frame, data.end_frame);
     ctx.data_mut(|d| d.insert_temp(graph_id(file_id), ViewRange::full(a, b)));
+}
+
+/// `--bench-paging`: show exactly these frames.
+pub(crate) fn set_extent(ctx: &egui::Context, file_id: usize, lo: f64, hi: f64) {
+    ctx.data_mut(|d| d.insert_temp(graph_id(file_id), ViewRange { lo, hi }));
 }
 
 pub(crate) fn zoom_extent(ctx: &egui::Context, file_id: usize) -> Option<(f64, f64)> {

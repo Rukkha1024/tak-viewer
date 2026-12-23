@@ -19,6 +19,9 @@ use crate::ui::theme;
 use crate::views::{self, Change, Spot, View, MAX_VIEWS};
 use crate::window_command::{self, StartupTab};
 
+#[path = "app_escape.rs"]
+mod escape;
+pub(crate) use escape::other_popup_open;
 #[path = "app_key_focus.rs"]
 pub(crate) mod key_focus;
 #[path = "app_graph_conveniences.rs"]
@@ -79,6 +82,8 @@ pub(crate) mod tab_shot;
 mod tab_wheel_tests;
 #[path = "app_layout_tabs.rs"]
 mod layout_controller;
+#[path = "app_comment_note.rs"]
+mod comment_note;
 #[path = "app_hidden_work.rs"]
 mod hidden_work;
 #[path = "app_desktop_drop.rs"]
@@ -202,6 +207,8 @@ pub struct Settings {
     pub layout: Option<DockState<Pane>>,
     /// `dock::LAYOUT_VERSION` the layout was saved with (0 = before v0.7.0).
     pub layout_version: u32,
+    /// Named share of the two marker lists, shared by layout tabs.
+    pub label_split: f32,
     /// Panes hidden by the side toggles (they come back where they were).
     pub hidden: dock::Hidden,
     /// Files in the 3D views at the last save: (view slot, path). Opened again at start.
@@ -214,9 +221,12 @@ pub struct Settings {
     /// Where each file was being viewed, newest first (at most `views::MAX_SPOTS`).
     pub file_memory: Vec<Spot>,
     pub speed: f64,
-    /// The selected marker's graph floats over its 3D view (`graph_float.rs`); false = it is
-    /// in the GRAPH pane (or nowhere, when that pane is closed).
+    /// The selected marker's graph floats over its 3D view (`graph_float.rs`) while GRAPH is not
+    /// in front; false = it is in the GRAPH pane only (or nowhere, when that pane is closed).
     pub graph_float: bool,
+    /// Where GRAPH was closed; it opens there again. Not in settings before layout version 5.
+    #[serde(with = "crate::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
+    pub graph_place: Option<dock::GraphPlace>,
     /// How dark the floating graph's background is, in percent: 0 = lines only, 100 = nothing
     /// shows through (menu "보기 → 설정…").
     pub graph_opacity: u8,
@@ -228,10 +238,21 @@ pub struct Settings {
     /// Lanes (Fx … Mz) each view's force plate graph shows, by view slot (its "줄" list). Not
     /// in settings saved before v0.12.0 (then Fx · Fy · Fz).
     pub plate_channels: Vec<LaneSet>,
-    pub device_layouts: Vec<crate::device_grid::Layout>,
-    pub channel_names: crate::device_grid::ChannelNames,
+    /// Layouts of the Devices grid of v0.100.0 and older, which still read this: only their three device cell
+    /// kinds may be in it, or they lose every setting.
+    pub device_layouts: Vec<crate::graph_cells::Layout>,
+    /// Saved graph layouts; `None` = still `device_layouts`. Use `graph_layouts()` and
+    /// `graph_layouts_mut()`.
+    #[serde(with = "crate::graph_cells::layouts_text", skip_serializing_if = "Option::is_none")]
+    graph_layouts: Option<Vec<crate::graph_cells::Layout>>,
+    /// The graph arrangement last in use; `None` = still `graph_layout`. Use `graph_start()`.
+    #[serde(with = "crate::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
+    pub graph_start: Option<crate::graph_cells::Layout>,
+    pub channel_names: crate::graph_cells::ChannelNames,
     pub(crate) labeling_increment: crate::label_increment::IncrementMode,
     pub(crate) labeling_link: bool,
+    /// Before the graph cells: the one GRAPH layout. Read when `graph_start` is absent, and
+    /// saved as it is for older versions.
     pub graph_layout: graph::tracks::Layout,
     /// Legacy app-wide fallback. New edits go into marker_orders.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -257,6 +278,7 @@ impl Default for Settings {
             recent_workspaces: vec![],
             layout: None,
             layout_version: 0,
+            label_split: crate::ui::labeling::DEFAULT_SPLIT,
             hidden: dock::Hidden::default(),
             views: vec![],
             active_view: 0,
@@ -265,11 +287,14 @@ impl Default for Settings {
             file_memory: vec![],
             speed: 1.0,
             graph_float: true,
+            graph_place: None,
             graph_opacity: graph_float::DEFAULT_OPACITY,
             graph_boxes: vec![GraphBox::default(); MAX_VIEWS],
             plate_boxes: vec![GraphBox::default(); MAX_VIEWS],
             plate_channels: vec![LaneSet::default(); MAX_VIEWS],
             device_layouts: Vec::new(),
+            graph_layouts: None,
+            graph_start: None,
             channel_names: Default::default(),
             labeling_increment: Default::default(),
             labeling_link: false,
@@ -284,14 +309,17 @@ impl Default for Settings {
 impl Settings {
     /// The pane layout and hidden sides to start with. Older valid layouts migrate in place:
     /// rename the marker list, merge its duplicates, and add Edit Tools before version 3.
-    /// While the GRAPH pane is open the graph does not float.
+    /// Before version 5 an open GRAPH pane meant that the graph does not float.
     pub fn take_layout(&mut self) -> (DockState<Pane>, dock::Hidden) {
         let old = self.layout_version < 2;
         let needs_labeling = self.layout_version < 3;
+        let one_place = self.layout_version < 5;
+        let mut had_graph = false;
         self.layout_version = dock::LAYOUT_VERSION;
         let mut hidden = std::mem::take(&mut self.hidden);
         let saved = self.layout.take().map(|mut d| {
             dock::merge_label_panels(&mut d, &mut hidden);
+            had_graph = dock::has(&d, Pane::Graph);
             dock::sanitize(d)
         });
         let mut dock = match saved {
@@ -303,7 +331,8 @@ impl Settings {
         };
         dock::merge_label_panels(&mut dock, &mut hidden);
         hidden.clean(&dock);
-        if dock::has(&dock, Pane::Graph) {
+        dock::merge_devices(&mut dock, &mut hidden, &mut self.graph_place);
+        if one_place && had_graph {
             self.graph_float = false;
         } else if old {
             self.graph_float = true;
@@ -324,10 +353,32 @@ impl Settings {
         self.plate_boxes.resize(MAX_VIEWS, GraphBox::default());
         self.plate_channels.resize(MAX_VIEWS, LaneSet::default());
         self.graph_opacity = self.graph_opacity.min(100);
+        crate::marker_order::remove_old_defaults(self);
         crate::marker_order::clean(&mut self.marker_order);
         for names in self.marker_orders.values_mut() {
             crate::marker_order::clean(names);
         }
+        crate::marker_order::migrate_columns(self);
+    }
+
+    /// Saved graph layouts. Until the first change they are the Devices ones, so what an
+    /// older version saves there is never missed.
+    pub(crate) fn graph_layouts(&self) -> Vec<crate::graph_cells::Layout> {
+        self.graph_layouts.clone().unwrap_or_else(|| {
+            let chosen = |l: &crate::graph_cells::Layout| crate::graph_cells::Layout { chosen: true, ..l.clone() };
+            self.device_layouts.iter().map(chosen).collect()
+        })
+    }
+
+    /// Only for saving, replacing or deleting one: from here on `device_layouts` stays as it is.
+    pub(crate) fn graph_layouts_mut(&mut self) -> &mut Vec<crate::graph_cells::Layout> {
+        let now = self.graph_layouts();
+        self.graph_layouts.get_or_insert(now)
+    }
+
+    /// The arrangement for `graph_cells::Layout::first`.
+    pub(crate) fn graph_start(&self) -> crate::graph_cells::Layout {
+        self.graph_start.clone().unwrap_or_else(|| crate::graph_cells::Layout::of(self.graph_layout))
     }
 
     pub(crate) fn marker_order_for(&self, scope: &str) -> &[String] {
@@ -337,6 +388,8 @@ impl Settings {
 
 /// Height of the status bar at the bottom of the window.
 const STATUS_H: f32 = 22.0;
+/// Kept free for the version text at its right end.
+const VERSION_ROOM: f32 = 130.0;
 /// The status bar says "saved" this long after a comment was written (seconds).
 const SAVED_NOTE_S: f64 = 3.0;
 /// The note after a delete, undo or redo stays this long in the status bar (seconds).
@@ -357,13 +410,18 @@ struct Hold {
 /// bar. A click on one gives the
 /// comment that type; the next action elsewhere (a key other than `T`, a press outside it, the
 /// wheel) closes it and still does what it always did. Mouse moves and playback leave it.
+/// Enter opens a text field in it (`app_comment_note.rs`).
 #[derive(Clone, Debug, PartialEq)]
 struct TypeStrip {
     slot: usize,
     file_id: usize,
     id: u64,
+    /// The number last shown for it, for a message after the Comment or its file is gone.
+    number: usize,
     /// Where it was drawn last (presses inside it do not close it).
     rect: egui::Rect,
+    /// The Comment's text while it is typed here.
+    note: Option<comment_note::StripNote>,
     /// Its buttons as drawn last (tests click them).
     #[cfg(test)]
     buttons: Vec<egui::Rect>,
@@ -485,7 +543,6 @@ pub struct TakViewerApp {
     marker_click: Option<(usize, tak_core::tak::Uid)>,
     scene_marker_menu: scene_marker_menu::Menu,
     dirty_prompt: Option<marker_edit::DirtyPrompt>,
-    marker_delete: Option<(usize, usize, tak_core::edit::delete::DeleteRequest)>,
     updater: crate::update::Updater,
     overlay_dirty: Option<overlay_dirty::OverlayDirty>,
     overlay_marker_ui: std::collections::HashMap<tak_core::edit::DocumentId, marker_edit::MarkerUi>,
@@ -517,6 +574,13 @@ pub struct TakViewerApp {
     show_settings: bool,
     hotkey_window: hotkeys::Window,
     labeling_reorder: bool,
+    /// Tests: the opened file changes before `keep_rest_of_source` could read it.
+    #[cfg(test)]
+    keep_source_paused: bool,
+    /// Who gets this frame's Esc (`app_escape.rs`).
+    escape: escape::Escape,
+    /// QuickLabel on or off for every view, tab and file of this window. Never saved.
+    labeling_mode: crate::ui::labeling::LabelingMode,
     comment_types: comment_types_ui::State,
     /// A view's floating graph asked for the GRAPH pane this frame (applied after drawing).
     graph_to_panel: bool,
@@ -575,6 +639,13 @@ pub struct TakViewerApp {
     hold: Option<Hold>,
     /// Ctrl+Z / Ctrl+Y for every action, one history for the whole app (`app_undo.rs`, v0.16.0).
     history: History,
+    /// Which open file `Settings::graph_start` was made in, to follow its marker names.
+    graph_source: Option<graph_conveniences::GraphSource>,
+    /// The view whose cells GRAPH drew last.
+    graph_drawn: Option<usize>,
+    clicked_cell: Option<key_focus::ClickedCell>,
+    /// Per view, the cell clicked last, also after clicks elsewhere (`strip_cell`).
+    last_cell: [Option<key_focus::ClickedCell>; MAX_VIEWS],
     action_log: action_log::ActionLog,
     /// COMMENTS pane (v0.17.0): how it is sorted (one for the app, this session only; an undo
     /// action), its row order (made again only on change), the cell being edited (a double
@@ -584,6 +655,8 @@ pub struct TakViewerApp {
     comment_sort: comment_list::Sort,
     comment_order: comment_list::Order,
     comment_edit: Option<comment_list::Edit>,
+    /// Where the COMMENTS pane was last drawn. A press elsewhere leaves the cell being edited.
+    comment_area: Option<(egui::Rect, egui::LayerId)>,
     comment_scroll: Option<(usize, u64)>,
     comment_out: comment_list::ListOut,
     /// The last single click on a COMMENTS row (v0.27.3): (view slot, file id, comment id, the
@@ -622,6 +695,8 @@ pub struct TakViewerApp {
     /// Its result, or why it or a Comment on a TAK cannot be done (plain Korean) and when:
     /// shown in the status bar for a few seconds.
     takm_note: Option<(String, f64)>,
+    /// The note it belongs to and what that edit left out, line by line, for the hover.
+    note_detail: Option<(String, String)>,
     /// Tests: the next conversion thread waits until this is sent to (or dropped).
     #[cfg(test)]
     takm_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -729,21 +804,29 @@ impl TakViewerApp {
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
         initial: Vec<PathBuf>,
-        auto: Option<AutoShot>,
+        mut auto: Option<AutoShot>,
         capture_plan: Option<CapturePlan>,
         startup: Option<Vec<StartupTab>>,
     ) -> Self {
         let launch_started = startup.as_ref().map(|_| Instant::now());
         theme::install_fonts(ctx);
         theme::apply(ctx);
-        // Screenshot / capture runs use default settings so the picture is reproducible.
+        // Only an explicit headless screenshot copy can override fresh settings.
         let no_persist = auto.is_some() || capture_plan.is_some();
         let mut settings: Settings = if no_persist {
-            Settings::default()
+            auto.as_mut().and_then(|shot| shot.output.settings.take()).map(|s| *s).unwrap_or_default()
         } else {
             storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default()
         };
         settings.migrate();
+        if no_persist {
+            // A settings copy supplies preferences, never additional input files.
+            settings.layout_tabs = None;
+            settings.views.clear();
+            settings.workspace_open.clear();
+            settings.workspace_roots.clear();
+            settings.workspace_names.clear();
+        }
         let (dock, hidden) = settings.take_layout();
         let settings_python = settings.ssh_python.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         let settings_ssh = settings.ssh_platforms.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
@@ -764,7 +847,6 @@ impl TakViewerApp {
             marker_click: None,
             scene_marker_menu: scene_marker_menu::Menu::default(),
             dirty_prompt: None,
-            marker_delete: None,
             updater: Default::default(),
             overlay_dirty: None,
             overlay_marker_ui: Default::default(),
@@ -788,6 +870,10 @@ impl TakViewerApp {
             show_settings: auto.as_ref().is_some_and(|shot| shot.comment_types),
             hotkey_window: Default::default(),
             labeling_reorder: false,
+            #[cfg(test)]
+            keep_source_paused: false,
+            escape: Default::default(),
+            labeling_mode: Default::default(),
             comment_types: Default::default(),
             graph_to_panel: false,
             auto,
@@ -831,10 +917,15 @@ impl TakViewerApp {
             deck_action: None,
             hold: None,
             history: History::default(),
+            graph_source: None,
+            graph_drawn: None,
+            clicked_cell: None,
+            last_cell: Default::default(),
             action_log: Default::default(),
             comment_sort: comment_list::Sort::default(),
             comment_order: comment_list::Order::default(),
             comment_edit: None,
+            comment_area: None,
             comment_scroll: None,
             comment_out: comment_list::ListOut::default(),
             row_select: None,
@@ -856,6 +947,7 @@ impl TakViewerApp {
             remote_convert: None,
             progress_batch: None,
             takm_note: None,
+            note_detail: None,
             #[cfg(test)]
             takm_gate: None,
             #[cfg(test)]
@@ -1012,9 +1104,17 @@ impl TakViewerApp {
     }
 
     /// Show a pane (menu "보기", a folder was added): at its first place unless it is open.
+    /// GRAPH opens where it was closed or hidden, the first time beside EXPLORER.
     fn show_pane(&mut self, pane: Pane) {
+        let unopened = self.settings.graph_place == Some(dock::GraphPlace::BesideExplorer);
+        let place = if pane == Pane::Graph { self.hidden.graph_place().filter(|_| !unopened).or_else(|| self.settings.graph_place.clone()) } else { None };
         self.hidden.forget(pane);
-        dock::show(&mut self.dock, pane);
+        if pane == Pane::Graph {
+            dock::show_graph(&mut self.dock, place.as_ref(), self.dock_area);
+            if unopened { self.settings.graph_place = None; }
+        } else {
+            dock::show(&mut self.dock, pane);
+        }
         self.activate(self.active);
     }
 
@@ -1029,19 +1129,35 @@ impl TakViewerApp {
 
     /// Close a pane (menu "보기").
     fn hide_pane(&mut self, pane: Pane) {
+        if pane == Pane::Graph {
+            let place = dock::graph_place(&self.dock, self.dock_area).or_else(|| self.hidden.graph_place());
+            self.graph_closed_at(place);
+        }
         self.hidden.forget(pane);
         dock::hide(&mut self.dock, pane);
     }
 
-    /// Where the selected marker's graph is: floating over the 3D views (the GRAPH pane
-    /// closes) or back in the GRAPH pane below them.
+    /// Remember where GRAPH was closed. A tab nobody opened yet has no place of its own.
+    fn graph_closed_at(&mut self, place: Option<dock::GraphPlace>) {
+        if place.is_some() && self.settings.graph_place != Some(dock::GraphPlace::BesideExplorer) {
+            self.settings.graph_place = place;
+        }
+    }
+
+    /// Where the selected marker's graph is: floating over the 3D views (GRAPH goes behind the
+    /// other tabs of its place, or closes when it is alone there) or in GRAPH, brought to the front.
     fn set_graph_float(&mut self, float: bool) {
         self.settings.graph_float = float;
-        if float {
-            self.hide_pane(Pane::Graph);
-        } else {
+        if !float {
             self.show_pane(Pane::Graph);
+        } else if dock::has(&self.dock, Pane::Graph) && !dock::put_graph_behind(&mut self.dock) {
+            self.hide_pane(Pane::Graph);
         }
+    }
+
+    /// The graph is in one place: it floats only while GRAPH is not in front.
+    fn graph_floats(&self) -> bool {
+        self.settings.graph_float && !dock::graph_in_front(&self.dock)
     }
 
     /// Side toggle (menu bar buttons, Ctrl+B / Ctrl+J / Ctrl+Alt+B): hide everything docked on
@@ -1172,6 +1288,8 @@ impl TakViewerApp {
             self.discard_identity_candidate();
             return;
         }
+        if self.comment_edit.as_ref().is_some_and(|e| e.slot == slot) && !self.leave_comment_edit(ctx) { return; }
+        if self.type_strip.as_ref().is_some_and(|s| s.slot == slot) && !self.finish_strip_note(ctx) { return; }
         if !self.allow_open_file(&path, Some(slot)) { return; }
         if self.save_destination_reserved(&path) || self.progress_writing(&path) {
             self.discard_identity_candidate();
@@ -1386,6 +1504,7 @@ impl TakViewerApp {
 
     /// Markers, comment files or force plates arrived in any view; comment writes finished.
     fn poll_loads(&mut self, ctx: &egui::Context) {
+        self.refresh_graph_start();
         for slot in self.open_views() {
             let _span=crate::bench_timing::span_view("view.load",Some(slot));
             if let Some((path, result)) = self.views[slot].poll_local_open(ctx, self.settings.speed, &mut self.next_file_id) {
@@ -1469,7 +1588,7 @@ impl TakViewerApp {
         let waiting = open.iter().any(|&k| self.views[k].busy()) || (self.view().data.is_none() && !settings_only) || self.graph_put_off;
         let processing_wait=auto.stage>0 && open.iter().any(|&k|{
             let v=&self.views[k]; v.analog_work_pending() || (v.emg_requested && v.data.as_ref().is_some_and(|d|d.emg_pending))
-                || v.lanes.preparing() || v.filters.lock().unwrap().devices.values().any(|device|device.pending()) || v.devices.graphs_pending()
+                || v.lanes.preparing() || v.graph.preparing() || v.filters.lock().unwrap().devices.values().any(|device|device.pending())
         });
         if waiting || processing_wait || self.workspace.is_loading() || self.explorer.progress.has_work() {
             ctx.request_repaint();
@@ -1479,15 +1598,13 @@ impl TakViewerApp {
         match auto.stage {
             0 => {
                 let mut show_devices=false;
-                for &k in &open { if let Some(data) = &self.views[k].data { crate::device_grid::apply_names(data,&mut self.settings.channel_names); } show_devices |= crate::device_filter::apply_probe(&mut self.views[k],ctx,true);show_devices |= crate::device_grid::apply_probe(&mut self.views[k]);}
+                for &k in &open { if let Some(data) = &self.views[k].data { crate::graph_cells::apply_names(data,&mut self.settings.channel_names); } show_devices |= crate::device_filter::apply_probe(&mut self.views[k],ctx,true);show_devices |= crate::graph_cells::apply_probe(&mut self.views[k]);}
+                // `--graph-cells` shows the devices itself.
+                show_devices &= crate::graph_cells::GRAPH_PROBE.get().is_none();
                 if show_devices{
-                    // Agent picture: expand the existing draggable Devices pane so each
-                    // complete filter sentence and graph can be inspected in one image.
-                    for pane in [Pane::Labeling,Pane::EditTools,Pane::Selected,Pane::Devices]{dock::hide(&mut self.dock,pane);}
-                    if crate::device_grid::PROBE.get().is_some_and(|p|p.size.is_some()) {
-                        for pane in [Pane::Explorer,Pane::Graph]{dock::hide(&mut self.dock,pane);}
-                        self.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(),0.16,vec![Pane::Devices]);
-                    } else {self.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(),0.64,vec![Pane::Devices]);}
+                    // Agent picture: a wide GRAPH, so each complete filter sentence and graph
+                    // can be inspected in one image.
+                    self.graph_for_devices();
                 }
                 // `--frame` / `--select` / `--plate` / `--range` apply to every view (several
                 // files compared side by side).
@@ -1532,7 +1649,8 @@ impl TakViewerApp {
                     if let (Some(want), Some(d), Some(p)) = (&auto.hover, v.data.as_ref(), v.primary) {
                         let (graphed, _) = panels::graphed(d, &v.selected, p);
                         v.lanes.hover_at = graphed.iter().position(|&m| d.markers[m].name == *want);
-                        if v.lanes.hover_at.is_none() {
+                        v.graph.hover = d.markers.iter().position(|m| m.name == *want);
+                        if v.lanes.hover_at.is_none() && v.graph.hover.is_none() {
                             eprintln!("--hover: '{want}' is not among the graphed markers");
                         }
                     }
@@ -1563,7 +1681,7 @@ impl TakViewerApp {
                     if pane == MarkerOrderPane::Settings {
                         self.show_settings = true;
                     } else {
-                        for pane in [Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Devices, Pane::Graph, Pane::Comments] {
+                        for pane in [Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments] {
                             dock::hide(&mut self.dock, pane);
                         }
                         self.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(), 0.67, vec![Pane::Labeling, Pane::EditTools]);
@@ -1577,7 +1695,6 @@ impl TakViewerApp {
                 if auto.edit_pattern { self.select_pattern_for_capture(self.active); }
                 if auto.edit_layout != 0 {
                     dock::hide(&mut self.dock, Pane::Selected);
-                    dock::hide(&mut self.dock, Pane::Devices);
                     if let Some(loc) = self.dock.find_tab(&Pane::EditTools) {
                         self.dock.remove_tab(loc);
                     }
@@ -1600,7 +1717,7 @@ impl TakViewerApp {
                 if let Some((id, field)) = auto.edit_comment {
                     let v = &self.views[self.active];
                     if let Some(c) = v.comments.list.get(id) {
-                        self.comment_edit = Some(comment_list::Edit::new(self.active, v.file_id, c, field, v.selection()));
+                        self.comment_edit = Some(comment_list::Edit::new(self.active, v.file_id, c, v.comments.list.number(id), field, v.selection()));
                     }
                 }
                 // `--type-strip` (agent pictures, step 5): the strip of that comment shown as
@@ -1609,7 +1726,8 @@ impl TakViewerApp {
                     let slot = self.active;
                     let file_id = self.views[slot].file_id;
                     if self.views[slot].comments.list.get(id).is_some() {
-                        self.type_strip = Some(TypeStrip { slot, file_id, id, rect: egui::Rect::NOTHING, #[cfg(test)] buttons: Vec::new(), shot: true });
+                        let number = self.views[slot].comments.list.number(id);
+                        self.type_strip = Some(TypeStrip { slot, file_id, id, number, rect: egui::Rect::NOTHING, note: None, #[cfg(test)] buttons: Vec::new(), shot: true });
                     }
                 }
                 if auto.menu_capture {
@@ -1845,6 +1963,8 @@ impl TakViewerApp {
                 s.scene.trail_all = true;
             }
             if run.plan.full_ui {
+                // GRAPH waiting behind Explorer does not take its place in the picture.
+                if !dock::graph_in_front(&self.dock) { dock::hide(&mut self.dock, Pane::Graph); }
                 dock::hide(&mut self.dock, Pane::Explorer);
             } else {
                 self.dock = dock::scene_only(slot as u8);
@@ -1973,9 +2093,9 @@ impl TakViewerApp {
         }
         if let Some(e) = &self.comment_edit {
             if e.field == Field::Type {
-                return Err(format!("Comment {}의 유형 목록이 열려 있어요. 고르거나 Esc로 닫은 뒤에 새로 만들 수 있어요.", e.id));
+                return Err(format!("Comment {}의 유형 목록이 열려 있어요. 고르거나 Esc로 닫은 뒤에 새로 만들 수 있어요.", e.number));
             }
-            return Err(format!("Comment {}을 고치는 중이에요. Enter = 저장, Esc = 취소 뒤에 새로 만들 수 있어요.", e.id));
+            return Err(format!("Comment {}을 고치는 중이에요. Enter = 저장, Esc = 취소 뒤에 새로 만들 수 있어요.", e.number));
         }
         let v = &self.views[slot];
         let frames = match v.range {
@@ -2153,7 +2273,7 @@ impl TakViewerApp {
         self.comment_scroll = Some((self.views[slot].file_id, c.id));
         // The type strip for it (step 5; only here, where it was written).
         let file_id = self.views[slot].file_id;
-        self.type_strip = Some(TypeStrip { slot, file_id, id: c.id, rect: egui::Rect::NOTHING, #[cfg(test)] buttons: Vec::new(), shot: false });
+        self.type_strip = Some(TypeStrip { slot, file_id, id: c.id, number: self.views[slot].comments.list.number(c.id), rect: egui::Rect::NOTHING, note: None, #[cfg(test)] buttons: Vec::new(), shot: false });
         self.push_comment(slot, Change::Added(c), cleared);
     }
 
@@ -2170,7 +2290,7 @@ impl TakViewerApp {
             return false;
         }
         let shown = if t.is_empty() { "no type" } else { t };
-        self.history.note = Some((format!("Comment {id} · {shown}"), ctx.input(|i| i.time)));
+        self.history.note = Some((format!("Comment {} · {shown}", self.views[slot].comments.list.number(id)), ctx.input(|i| i.time)));
         true
     }
 
@@ -2202,6 +2322,10 @@ impl TakViewerApp {
     /// pressed outside it, the wheel. Nothing is used up: that key or click still does what it
     /// always did.
     fn type_strip_input(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &mut self.type_strip {
+            let v = &self.views[s.slot];
+            if v.file_id == s.file_id && v.comments.list.get(s.id).is_some() { s.number = v.comments.list.number(s.id); }
+        }
         let Some(s) = &self.type_strip else { return };
         let v = &self.views[s.slot];
         let gone = v.file_id != s.file_id || v.data.is_none() || v.comments.list.get(s.id).is_none() || self.capture.is_some();
@@ -2216,7 +2340,11 @@ impl TakViewerApp {
                 _ => false,
             })
         });
-        if gone || unwritable || elsewhere {
+        if gone {
+            self.drop_strip_note();
+        } else if unwritable && !self.strip_writing() {
+            self.type_strip = None;
+        } else if !self.strip_note_input(ctx) && elsewhere {
             self.type_strip = None;
         }
     }
@@ -2251,7 +2379,7 @@ impl TakViewerApp {
         let v = &self.views[slot];
         let Some(c) = v.comments.list.get(id) else { return };
         // What changed so far is recorded first (the first click of the double click).
-        let e = comment_list::Edit::new(slot, v.file_id, c, field, v.selection());
+        let e = comment_list::Edit::new(slot, v.file_id, c, v.comments.list.number(id), field, v.selection());
         self.observe(true);
         self.views[slot].comment_selection.single(id);
         self.views[slot].picked = Some(id);
@@ -2315,6 +2443,60 @@ impl TakViewerApp {
         v.pb.set_frame(frame, now);
     }
 
+    /// Whether the draft holds something the Comment did not have when the edit began.
+    fn comment_edit_touched(&self, e: &comment_list::Edit) -> bool {
+        match e.field {
+            Field::Text => e.text != e.base.text,
+            Field::Frames => (&e.start, &e.end) != (&e.base.start.to_string(), &e.base.end.to_string()),
+            Field::Markers => self.views[e.slot].file_id == e.file_id && self.views[e.slot].selection() != e.before,
+            Field::Type => false,
+        }
+    }
+
+    /// The cell being edited is left (another row or panel, file, tab, closing): stored like
+    /// Enter. False when it could not be written: it stays open and a Notice says so.
+    /// An open type list only closes.
+    pub(super) fn leave_comment_edit(&mut self, ctx: &egui::Context) -> bool {
+        match &self.comment_edit {
+            None => return true,
+            Some(e) if e.field == Field::Type => self.cancel_comment_edit(),
+            Some(_) => self.save_comment_edit(ctx),
+        }
+        self.comment_edit.is_none()
+    }
+
+    /// The cell cannot stay open. Typed text that nothing took is shown, not dropped.
+    fn drop_comment_edit(&mut self) {
+        if let Some(e) = self.comment_edit.as_ref().filter(|e| e.field == Field::Text && self.comment_edit_touched(e)) {
+            self.notice = Some(format!("Comment {}에 쓰던 글을 저장하지 못했어요. 필요하면 복사해 두세요.\n{}", e.number, e.text));
+        }
+        self.cancel_comment_edit();
+    }
+
+    fn keep_comment_edit(&mut self, e: comment_list::Edit, reason: String) {
+        self.views[e.slot].comment_marker_draft = e.field == Field::Markers;
+        self.notice = Some(reason);
+        self.comment_edit = Some(comment_list::Edit { fresh: true, ..e });
+    }
+
+    /// A press that leaves the cell: outside the COMMENTS pane. Markers are picked in the other
+    /// panels, so a Markers edit goes on there and ends only outside them (files, tabs, menus).
+    fn press_leaves_comment_edit(&self, ctx: &egui::Context, e: &comment_list::Edit) -> bool {
+        let presses: Vec<_> = ctx.input(|i| i.events.iter().filter_map(|event| match event {
+            egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+            _ => None,
+        }).collect());
+        presses.into_iter().any(|pos| {
+            let own = self.comment_area.is_some_and(|(rect, layer)| rect.contains(pos) && ctx.layer_id_at(pos).is_none_or(|l| l == layer));
+            let picking = e.field == Field::Markers && self.dock.iter_all_nodes().any(|(_, node)| match node {
+                egui_dock::Node::Leaf { viewport, tabs, active, .. } => viewport.contains(pos)
+                    && matches!(tabs.get(active.0), Some(Pane::View(_) | Pane::Graph | Pane::Labeling | Pane::Selected)),
+                _ => false,
+            });
+            !own && !picking
+        })
+    }
+
     /// Enter: the cell being edited is saved (one `edit` line, one undo action). Markers = the
     /// selection now (Labels order, names this file does not have stay; empty = a comment
     /// without markers), Frames = the typed boxes (`typed_frames`), Comment = the note
@@ -2329,11 +2511,21 @@ impl TakViewerApp {
         self.comment_edit = None;
         self.views[e.slot].comment_marker_draft = false;
         let v = &self.views[e.slot];
-        let Some(c) = v.comments.list.get(e.id).cloned().filter(|_| v.file_id == e.file_id) else { return };
+        let Some(c) = v.comments.list.get(e.id).cloned().filter(|_| v.file_id == e.file_id) else {
+            self.comment_edit = Some(e);
+            self.drop_comment_edit();
+            return;
+        };
         if c != e.base {
-            let message = format!("Comment {} changed in another window · reloaded", e.id);
-            self.history.note = Some((message.clone(), ctx.input(|i| i.time)));
-            self.notice = Some(message);
+            let number = v.comments.list.number(e.id);
+            if self.comment_edit_touched(&e) {
+                let message = format!("Comment {} changed in another window. Yours is not saved yet. Enter saves yours. Esc drops it.", number);
+                self.keep_comment_edit(comment_list::Edit { base: c, ..e }, message);
+            } else {
+                let message = format!("Comment {} changed in another window · reloaded", number);
+                self.history.note = Some((message.clone(), ctx.input(|i| i.time)));
+                self.notice = Some(message);
+            }
             return;
         }
         // A type picked in the list (type-combo): the same path as the strip and `T` (one
@@ -2345,18 +2537,29 @@ impl TakViewerApp {
         }
         let after = match e.field {
             Field::Markers => match v.markers_for(&c) {
-                Some(markers) => Comment { markers, ..c },
-                None => c,
+                Some(markers) => Comment { markers, ..c.clone() },
+                None => c.clone(),
             },
             Field::Frames => {
                 let (start, end) = comment_list::typed_frames(&e.start, &e.end, &c, v.pb.first, v.pb.last);
-                Comment { start, end, ..c }
+                Comment { start, end, ..c.clone() }
             }
-            Field::Text => Comment { text: comments::clean_text(&e.text), ..c },
+            Field::Text if e.text == c.text => c.clone(),
+            Field::Text => Comment { text: comments::clean_text(&e.text), ..c.clone() },
             Field::Type => unreachable!("handled above"),
         };
-        if !self.edit_comment(ctx, e.slot, after) && e.field == Field::Markers {
-            self.views[e.slot].set_selection(e.before);
+        if self.views[e.slot].comments.list.get(e.id) == Some(&after) {
+            if e.field == Field::Markers { self.views[e.slot].set_selection(e.before); }
+        } else {
+            let slot = e.slot;
+            let refused = self.comment_writable(slot).err();
+            let notice = self.notice.take();
+            if !self.edit_comment(ctx, slot, after) {
+                let reason = refused.or(self.notice.take()).unwrap_or_else(|| "지금은 저장할 수 없어요.".into());
+                self.keep_comment_edit(e, format!("Comment를 저장하지 못했어요. 쓰던 내용은 칸에 그대로 있어요.\n{reason}"));
+            } else if self.notice.is_none() {
+                self.notice = notice;
+            }
         }
     }
 
@@ -2367,7 +2570,14 @@ impl TakViewerApp {
         let Some(e) = &self.comment_edit else { return };
         let v = &self.views[e.slot];
         if v.file_id != e.file_id || v.data.is_none() || v.comments.list.get(e.id).is_none() {
-            self.cancel_comment_edit();
+            self.drop_comment_edit();
+            return;
+        }
+        let number = v.comments.list.number(e.id);
+        if let Some(e) = &mut self.comment_edit { e.number = number; }
+        let Some(e) = &self.comment_edit else { return };
+        if e.field != Field::Type && self.press_leaves_comment_edit(ctx, e) {
+            self.leave_comment_edit(ctx);
             return;
         }
         // The type list (type-combo): a mouse button pressed outside the list and its box, or
@@ -2418,7 +2628,7 @@ impl TakViewerApp {
 
     /// Only actual text editors own typing shortcuts; focused buttons/menus do not.
     fn typing(&self, ctx: &egui::Context) -> bool {
-        self.layout_strip.is_renaming() || key_focus::text_input_focused(ctx)
+        self.layout_strip.is_renaming() || self.strip_writing() || key_focus::text_input_focused(ctx)
             || crate::ui::working_range::owns_escape(ctx, self.active, self.view().file_id)
     }
 
@@ -2465,7 +2675,9 @@ impl TakViewerApp {
         });
         for (pressed, repeat) in keys {
             match (pressed, repeat) {
-                (true, false) if self.hold.is_none() && !lost && self.capture.is_none() => self.start_hold(ctx),
+                (true, false) if self.hold.is_none() && !lost && self.capture.is_none() => {
+                    if !self.edit_key_refused(ctx, "Comment") { self.start_hold(ctx); }
+                }
                 (true, _) => {}
                 (false, _) => self.end_hold(ctx, false),
             }
@@ -2514,6 +2726,7 @@ impl TakViewerApp {
         self.ensure_comment_writer(ctx);
         let tag = self.views[slot].file_id;
         if let Some(reason) = self.comment_registration_error.clone() {
+            if event.kind == EventKind::Edit { self.notice = Some(comment_write_failed(&reason)); }
             self.views[slot].comments.failed = Some(reason);
             self.comment_failed.push((tag, path, event));
         } else if self.comment_registration.is_some() {
@@ -2634,7 +2847,11 @@ impl TakViewerApp {
                         v.comment_selection.remove(conflict.id, &ids);
                         v.picked = v.comment_selection.representative;
                     }
-                    let message = d.result.as_ref().err().filter(|reason| reason.contains("저장된 Comment를 다시 읽지 못")).cloned().unwrap_or_else(|| format!("Comment {} changed in another window · reloaded", conflict.id));
+                    let mut message = d.result.as_ref().err().filter(|reason| reason.contains("저장된 Comment를 다시 읽지 못")).cloned().unwrap_or_else(|| format!("Comment {} changed in another window · reloaded", v.comments.list.number(conflict.id)));
+                    let was = d.event.expected.as_ref().map_or("", |c| c.text.as_str());
+                    if d.event.kind == EventKind::Edit && d.event.text != was && conflict.latest.as_ref().is_none_or(|c| c.text != d.event.text) {
+                        message += &format!("\nNot saved: {}", d.event.text);
+                    }
                     self.history.note = Some((message.clone(), now));
                     self.notice = Some(message);
                     v.publish_shared_file();
@@ -2649,7 +2866,10 @@ impl TakViewerApp {
                 }
                 match d.result {
                     Ok(()) => v.comments.saved_at = Some(now),
-                    Err(ref e) => v.comments.failed = Some(e.clone()),
+                    Err(ref e) => {
+                        v.comments.failed = Some(e.clone());
+                        if d.event.kind == EventKind::Edit { self.notice = Some(comment_write_failed(e)); }
+                    }
                 }
                 v.publish_shared_file();
             }
@@ -2689,6 +2909,7 @@ impl TakViewerApp {
     /// edit, the edited view's (v0.17.1). What a click asks is kept in `comment_out` and done
     /// after drawing (`after_comments_tab`).
     fn comments_tab(&mut self, ui: &mut egui::Ui) {
+        self.comment_area = Some((ui.clip_rect(), ui.layer_id()));
         let slot = self.comment_edit.as_ref().map_or(self.active, |e| e.slot);
         let write = self.comment_writable(slot).map(|_| ());
         if self.views[slot].remote.as_ref().is_some_and(|r| !r.path.to_ascii_lowercase().ends_with(".takm")) {
@@ -2770,8 +2991,8 @@ impl TakViewerApp {
 
     fn after_comments_tab(&mut self, now: f64, ctx: &egui::Context) {
         let out = std::mem::take(&mut self.comment_out);
-        if !out.drawn {
-            self.cancel_comment_edit();
+        if !out.drawn && !self.leave_comment_edit(ctx) {
+            self.drop_comment_edit();
         }
         if let Some(frame) = out.scrub {
             self.scrub_comment_frame(frame, now);
@@ -2779,17 +3000,17 @@ impl TakViewerApp {
         let slot = out.slot;
         let editing = self.comment_edit.as_ref().map(|e| e.id);
         match out.action {
-            Some(ListAction::Select(id) | ListAction::Goto(id)) if editing == Some(id) => {}
+            Some(ListAction::Select(id) | ListAction::Goto(id) | ListAction::Edit(id, _)) if editing == Some(id) => {}
+            // Another row leaves the cell first. One that could not be stored stays open instead.
+            Some(ListAction::MultiSelect { .. } | ListAction::Select(_) | ListAction::Goto(_) | ListAction::Edit(..))
+                if !self.leave_comment_edit(ctx) => {}
             Some(ListAction::MultiSelect { id, ctrl, shift }) => {
-                self.cancel_comment_edit();
                 self.comment_gesture(slot, id, ctrl, shift);
             }
             Some(ListAction::Select(id)) => {
-                self.cancel_comment_edit();
                 self.select_row(slot, id);
             }
             Some(ListAction::Goto(id)) => {
-                self.cancel_comment_edit();
                 let file_id = self.views[slot].file_id;
                 if let Some((s, f, i, number)) = self.row_select.take() {
                     if (s, f, i) == (slot, file_id, id) {
@@ -2800,7 +3021,7 @@ impl TakViewerApp {
             }
             Some(ListAction::Delete(id)) => self.delete_comment(ctx, slot, id),
             Some(ListAction::Sort(key)) => self.set_comment_sort(self.comment_sort.clicked(key)),
-            Some(ListAction::Edit(id, field)) if editing != Some(id) => {
+            Some(ListAction::Edit(id, field)) => {
                 if slot == self.active {
                     self.start_comment_edit(id, field);
                 }
@@ -2814,7 +3035,7 @@ impl TakViewerApp {
                 if open && double {
                     return; // (the last thing here)
                 }
-                self.cancel_comment_edit();
+                if !self.leave_comment_edit(ctx) { return; }
                 self.select_row(slot, id);
                 if !open && slot == self.active {
                     self.start_comment_edit(id, Field::Type);
@@ -2828,7 +3049,7 @@ impl TakViewerApp {
             }
             // A click on an item of the type list (it is in the edit already): saved at once.
             Some(ListAction::SaveEdit) => self.save_comment_edit(ctx),
-            Some(ListAction::Edit(..)) | None => {}
+            None => {}
         }
     }
 
@@ -2840,15 +3061,6 @@ impl TakViewerApp {
         let file_id = self.views[slot].file_id;
         self.views[slot].select_comment(id);
         self.row_select = Some((slot, file_id, id, self.history.pushed + 1));
-    }
-
-    /// The graph is in one place: while its pane is open (menu, Ctrl+J, a dragged pane) it does
-    /// not float. Run at the start and again at the end of a frame, so a layout change and this
-    /// follow-up are one undo action.
-    fn graph_in_one_place(&mut self) {
-        if self.settings.graph_float && dock::has(&self.dock, Pane::Graph) {
-            self.settings.graph_float = false;
-        }
     }
 
     /// Motive Shift+F: zoom to fit all (applied when the 3D view size is known).
@@ -3048,7 +3260,7 @@ impl TakViewerApp {
                     }
                     if ui
                         .button(format!("Open Beside… (Max {MAX_VIEWS})"))
-                        .on_hover_text("Ctrl+click in Explorer to open beside.")
+                        .on_hover_text("Ctrl+Enter in Explorer opens beside. Ctrl+click only picks files.")
                         .clicked()
                     {
                         ui.close_menu();
@@ -3162,22 +3374,24 @@ impl TakViewerApp {
                         (Pane::Markersets, "Markersets"),
                         (Pane::EditTools, "Edit Tools"),
                         (Pane::Selected, "Marker Info"),
-                        (Pane::Devices, "Devices"),
                         (Pane::Comments, "Comments"),
-                        (Pane::Graph, "Graph (Below 3D)"),
+                        (Pane::Graph, "Graph"),
                     ] {
-                        let mut on = dock::has(&self.dock, pane);
+                        // Graph behind another tab: a click shows it, like the graph's own button.
+                        let mut on = if pane == Pane::Graph { dock::graph_in_front(&self.dock) } else { dock::has(&self.dock, pane) };
                         if ui.checkbox(&mut on, label).changed() {
                             self.log_menu("View", label);
-                            if on {
+                            if on && pane == Pane::Graph {
+                                self.set_graph_float(false);
+                            } else if on {
                                 self.show_pane(pane);
                             } else {
                                 self.hide_pane(pane);
                             }
                         }
                     }
-                    let mut float = self.settings.graph_float;
-                    if ui.checkbox(&mut float, "Float Graph").on_hover_text("Turn off to put Graph below 3D.").changed() {
+                    let mut float = self.graph_floats();
+                    if ui.checkbox(&mut float, "Float Graph").on_hover_text("Turn off to use the Graph panel.").changed() {
                         self.log_menu("View", "Float Graph");
                         self.set_graph_float(float);
                     }
@@ -3188,6 +3402,7 @@ impl TakViewerApp {
                         self.dock = dock::default_layout_for(&open);
                         self.hidden = dock::Hidden::default();
                         self.settings.graph_float = true;
+                        self.settings.graph_place = None;
                         self.activate(self.active);
                     }
                     ui.separator();
@@ -3323,7 +3538,15 @@ impl TakViewerApp {
                     ui.label(text(w).strong());
                 } else if let Some((note, t)) = &self.takm_note {
                     if now - t < takm_save::NOTE_S {
-                        ui.label(text(note.clone()).strong());
+                        // Ends before the version text. egui shows a cut line in full on hover.
+                        let room = (ui.available_width() - VERSION_ROOM).max(80.0);
+                        let line = ui.scope(|ui| {
+                            ui.set_max_width(room);
+                            ui.add(egui::Label::new(text(note.clone()).strong()).truncate())
+                        }).inner;
+                        if let Some((_, detail)) = self.note_detail.as_ref().filter(|(of, _)| of == note) {
+                            line.on_hover_text(detail);
+                        }
                         ctx.request_repaint_after(Duration::from_secs_f64(takm_save::NOTE_S - (now - t) + 0.05));
                     }
                 }
@@ -3505,8 +3728,13 @@ impl TakViewerApp {
         let draft = self.frames_draft(slot);
         // The type strip of a comment just made in this view (not in pictures of a capture).
         let file_now = self.views[slot].file_id;
-        let strip = self.type_strip.as_ref().filter(|s| s.slot == slot && s.file_id == file_now && !capturing && !self.comment_types.types.rows().is_empty()).map(|s| (s.id, panels::type_strip_rects(ui.ctx(), deck_rect, &self.comment_types.types)));
+        let strip = self.type_strip.as_ref().filter(|s| s.slot == slot && s.file_id == file_now && !capturing).map(|s| {
+            let buttons = panels::type_strip_rects(ui.ctx(), deck_rect, &self.comment_types.types);
+            let note = panels::strip_note_rect(ui.ctx(), deck_rect, &buttons, s.note.is_some());
+            (s.id, buttons, note)
+        });
         let quick_available = self.quick_label_available(ui.ctx(), slot);
+        let float = self.graph_floats() && !capturing;
         let v = &mut self.views[slot];
         if v.fit_pending {
             if let Some((lo, hi)) = v.data.as_ref().and_then(|d| d.bounds) {
@@ -3524,7 +3752,6 @@ impl TakViewerApp {
         let gbox = &self.settings.graph_boxes[slot];
         let pbox = &self.settings.plate_boxes[slot];
         let pset = &self.settings.plate_channels[slot];
-        let float = self.settings.graph_float && !capturing;
         let graph_marker = v.data.as_ref().and_then(|d| v.primary.filter(|m| float && *m < d.markers.len()));
         // No plate graph (and no note) while the forces are still loading. Its lanes: those
         // chosen for this view slot that the plate's device has.
@@ -3535,7 +3762,7 @@ impl TakViewerApp {
         });
         v.graph_rect = graph_marker.filter(|_| !gbox.collapsed).map(|_| graph_float::open_rect(Kind::Marker, gbox, rect));
         v.plate_rect = graph_plate.filter(|_| !pbox.collapsed).map(|(_, kind)| graph_float::open_rect(kind, pbox, rect));
-        let strip_rect = strip.as_ref().map(|(_, b)| panels::type_strip_rect(b));
+        let strip_rect = strip.as_ref().map(|(_, b, note)| panels::type_strip_rect(b).union(panels::type_strip_rect(&[*note])));
         let covers: Vec<egui::Rect> = v.graph_rect.into_iter().chain(v.plate_rect).chain(strip_rect).collect();
         // Plan step 7: whose markers are drawn (the laid-over file at the same place from the
         // first frame, `View::overlay_frame`).
@@ -3578,7 +3805,7 @@ impl TakViewerApp {
                 }
             }
         }
-        let quick = quick_available && self.marker_ui[slot].labeling.mode == crate::ui::labeling::LabelingMode::QuickLabel && v.armed_label.is_some();
+        let quick = quick_available && !self.labeling_reorder && self.labeling_mode == crate::ui::labeling::LabelingMode::QuickLabel && v.armed_label.is_some();
         if let Some(response) = out.marker_menu {
             self.draw_scene_marker_menu(slot, &response, out.context_clicked);
         }
@@ -3750,14 +3977,18 @@ impl TakViewerApp {
         }
         // The type strip, over the 3D above the bar (after the graphs: on top for the mouse;
         // nothing moves for it).
-        if let (Some((id, buttons)), Some(r)) = (strip, strip_rect) {
+        if let (Some((id, buttons, note)), Some(r)) = (strip, strip_rect) {
             key_focus::region(ui, r, key_focus::Target::Blocked);
             let type_now = v.comments.list.get(id).map(|c| c.comment_type.clone()).unwrap_or_default();
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("type_strip", slot)).max_rect(r));
-            if let Some(t) = panels::type_strip(&mut child, &buttons, &type_now, &self.comment_types.types) {
+            if let Some(t) = panels::type_strip(&mut child, r, &buttons, &type_now, &self.comment_types.types) {
                 self.strip_pick = Some(t.to_owned());
             }
             if let Some(s) = self.type_strip.as_mut() {
+                let typing = s.note.as_mut().map(|note| (&mut note.text, !note.store));
+                if panels::strip_note(&mut child, note, (file_now, id), typing) && !s.shot {
+                    s.note = Some(Default::default());
+                }
                 s.rect = r;
                 #[cfg(test)]
                 { s.buttons = buttons; }
@@ -3797,6 +4028,7 @@ impl TakViewerApp {
 
 /// Draws each pane inside its dock tab (the layout itself is in `ui/dock.rs`).
 struct Tabs<'a> {
+    title_family: egui::FontFamily,
     app: &'a mut TakViewerApp,
     ssh_actions: Vec<crate::ssh::SshAction>,
     action: Option<Action>,
@@ -3829,7 +4061,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
 
     /// A 3D view's tab shows its file name ("…" while reading).
     fn title(&mut self, tab: &mut Pane) -> egui::WidgetText {
-        let Pane::View(k) = *tab else { return RichText::new(tab.title()).size(11.5).into() };
+        let Pane::View(k) = *tab else { return RichText::new(tab.title()).family(self.title_family.clone()).size(11.5).into() };
         self.view_title(usize::from(k)).unwrap_or_else(|| tab.title().to_owned()).into()
     }
 
@@ -3853,7 +4085,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
         if app.dirty_prompt.is_some() { ui.disable(); }
         let key_target = match *tab {
             Pane::View(slot) => key_focus::Target::Markers(usize::from(slot)),
-            Pane::Graph => key_focus::Target::Graph(app.active),
+            Pane::Graph => key_focus::Target::GraphTools(app.active),
             Pane::Comments => key_focus::Target::Comments,
             _ => key_focus::Target::Blocked,
         };
@@ -3937,7 +4169,15 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 return;
             }
             Pane::Comments => {
-                app.comments_tab(ui);
+                // Leave enough room for the toolbar and list inside a short dock.
+                if ui.available_height() < 200. {
+                    egui::ScrollArea::vertical().id_salt("compact_comments").show(ui, |ui| {
+                        ui.set_height(200.);
+                        app.comments_tab(ui);
+                    });
+                } else {
+                    app.comments_tab(ui);
+                }
                 return;
             }
             Pane::Markersets => {
@@ -3970,28 +4210,20 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 panels::selected_pane(ui, d, frame, &v.selected, v.primary, v.measurement(app.settings.scene.measurements))
             }
             Pane::Graph => {
-                if let Some(action) = app.graph_tab(ui) {
+                // `--device-pane-size`: only this much of the pane.
+                let action = if let Some(size) = crate::graph_cells::PROBE.get().and_then(|p| p.pane) {
+                    let rect = egui::Rect::from_min_size(ui.cursor().min, size.into());
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| app.graph_tab(ui)).inner
+                } else {
+                    app.graph_tab(ui)
+                };
+                if let Some(action) = action {
                     self.action = Some(action);
                 }
                 return;
             }
-            Pane::Devices => {
-                ui.add_space(4.0);
-                let recording = app.action_log.on();
-                if let Some(size) = crate::device_grid::PROBE.get().and_then(|p|p.pane) {
-                    let rect=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(size[0],size[1]));
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect),|ui| {
-                        panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names,recording)
-                    }).inner
-                } else {
-                    panels::devices_pane(ui,d,frame,&mut v.devices,v.file_id,v.plate,v.emg_failure.as_deref(),&v.filters,&mut app.settings.device_layouts,&app.settings.channel_names,recording)
-                }
-            }
-            Pane::Empty | Pane::LayoutTabs | Pane::View(_) | Pane::Explorer | Pane::Comments | Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools => None,
+            Pane::Empty | Pane::LayoutTabs | Pane::View(_) | Pane::Explorer | Pane::Comments | Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools | Pane::Devices => None,
         };
-        if let Some(note) = v.devices.note.take() {
-            app.history.note = Some((format!("{note} · Ctrl+Z to undo"), ui.input(|i| i.time)));
-        }
         if action.is_some() {
             self.action = action;
         }
@@ -4081,6 +4313,10 @@ impl Drop for GraphFrame {
     }
 }
 
+fn comment_write_failed(reason: &str) -> String {
+    format!("Comment를 파일에 저장하지 못했어요. 쓴 내용은 화면에 남아 있어요.\n파일을 닫을 때 Save를 누르면 다시 저장해요.\n이유: {reason}")
+}
+
 impl TakViewerApp {
     /// One UI frame. Called by the window backend (`eframe::App::update`) and by `--headless`.
     pub fn frame(&mut self, ctx: &egui::Context) {
@@ -4106,6 +4342,7 @@ impl TakViewerApp {
         } else {
             self.painted_markers.clear();
         }
+        self.route_escape(ctx);
         self.poll_comment_types(ctx);
         // Clip rectangles still constrain every painter. Avoid rescanning all vertices of
         // already-built graph meshes in egui's additional coarse tessellation culling.
@@ -4272,9 +4509,12 @@ impl TakViewerApp {
         }
         self.close_hold_on_wrap(ctx);
         self.settings.speed = self.view().pb.speed;
+        // Keys above may have changed the cells or the names in them.
+        self.settle_cell_focus(ctx, false);
+        self.refresh_graph_start();
         self.dirty_dialog(ctx);
-        self.graph_in_one_place();
 
+        self.give_escape(ctx);
         self.menu_bar(ctx);
         self.status_bar(ctx);
 
@@ -4284,7 +4524,9 @@ impl TakViewerApp {
         dock::size_layout_strip(&mut self.dock);
 
         // Panes (Explorer, 3D views, Labels, graph, devices): tabs that can be dragged anywhere.
-        // The dock is taken out while drawing so the tabs can use the rest of the app.
+        // A copy is drawn so the tabs can use the rest of the app. `self.dock` keeps the real
+        // panels meanwhile: a click in a panel records undo steps right away, and those compare
+        // and store the layout. It takes the drawn copy (tab moves, sizes) afterwards.
         let open = self.open_views();
         // Only views drawn this frame have a place on screen (a view behind another tab has none).
         for v in &mut self.views {
@@ -4307,10 +4549,10 @@ impl TakViewerApp {
         let strip_drop = dock::layout_strip_rect(&self.dock).filter(|strip| ctx.input(|i| i.pointer.any_released()
             && i.pointer.interact_pos().is_some_and(|p| strip.contains(p))));
         let dock_before = strip_drop.and(self.dock_drag).map(|pane| (pane, self.dock.clone()));
-        let mut dock_state = std::mem::replace(&mut self.dock, dock::scene_only(0));
+        let mut dock_state = self.dock.clone();
         let style = dock::style(&ctx.style());
         let dock_enabled = self.dirty_prompt.is_none();
-        let mut tabs = Tabs { app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), order, ed_action: None };
+        let mut tabs = Tabs { title_family: theme::title_family(ctx), app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), order, ed_action: None };
         let area = egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -4329,8 +4571,28 @@ impl TakViewerApp {
         let (pressed_view, closed_view) = (tabs.pressed_view, tabs.closed_view);
         let ed_action = tabs.ed_action.take();
         let ssh_actions = std::mem::take(&mut tabs.ssh_actions);
+        // GRAPH left the screen, or shows another view, with a menu open: nothing would close it,
+        // and an open menu keeps every key.
+        let graph_drawn = (0..MAX_VIEWS).find(|&k| !self.views[k].graph.hidden(ctx));
+        if std::mem::replace(&mut self.graph_drawn, graph_drawn).is_some_and(|was| Some(was) != graph_drawn) {
+            ctx.memory_mut(|memory| memory.close_popup());
+        }
+        for view in &mut self.views {
+            if view.graph.hidden(ctx) { view.graph.rest(&[]); }
+        }
+        // GRAPH closed by its × (or its window's): it opens there again.
+        if !dock::has(&dock_state, Pane::Graph) {
+            self.graph_closed_at(dock::graph_place(&self.dock, area));
+        }
+        let graph_was_front = dock::graph_in_front(&self.dock);
         self.dock = dock_state;
         self.dock_area = area;
+        // Its tab clicked: room for it, and the floating graph goes or comes.
+        if dock::graph_in_front(&self.dock) != graph_was_front {
+            dock::widen_first_look(&mut self.dock, self.settings.graph_place.as_ref(), area);
+            if !graph_was_front && self.settings.graph_place == Some(dock::GraphPlace::BesideExplorer) { self.settings.graph_place = None; }
+            ctx.request_repaint();
+        }
         let mut view_to_new_tab = None;
         if let Some((pane, before)) = dock_before {
             self.dock = before;
@@ -4382,11 +4644,16 @@ impl TakViewerApp {
         self.after_comments_tab(now, ctx);
         // A type clicked on the strip: that type for its comment, and the strip closes.
         if let Some(t) = self.strip_pick.take() {
-            if let Some(s) = self.type_strip.take().filter(|s| !s.shot) {
+            // Kept open while its text is being typed.
+            let strip = if self.strip_writing() { self.type_strip.clone() } else { self.type_strip.take() };
+            if let Some(s) = strip.filter(|s| !s.shot) {
                 if self.views[s.slot].file_id == s.file_id {
                     self.set_comment_type(ctx, s.slot, s.id, &t);
                 }
             }
+        }
+        if self.type_strip.as_ref().and_then(|s| s.note.as_ref()).is_some_and(|n| n.store) {
+            self.finish_strip_note(ctx);
         }
         let deck_action = self.deck_action.take().filter(|_| self.dirty_prompt.is_none());
         match deck_action {
@@ -4675,7 +4942,9 @@ impl TakViewerApp {
             regions.freeze();
         }
         // Current click geometry and higher-priority widgets settle before destructive keys.
-        if self.marker_delete.is_none() { key_focus::finish_frame(ctx); }
+        self.end_escape(ctx);
+        key_focus::finish_frame(ctx);
+        self.settle_cell_focus(ctx, true);
         self.comment_type_hotkey(ctx);
         self.graph_fit_keys(ctx);
         self.comment_list_keys(ctx);
@@ -4692,10 +4961,8 @@ impl TakViewerApp {
             self.save_markers(ctx, self.active, false, false);
         }
         self.marker_focus_keys(ctx);
-        self.marker_delete_dialog(ctx);
         self.follow_scene_key(ctx);
         // Last: what a person changed this frame becomes an undo action (`app_undo.rs`).
-        self.graph_in_one_place();
         self.log_frame_end(ctx);
         self.observe_frame(ctx);
         self.suspend_pattern_build_if_busy();
@@ -4808,8 +5075,8 @@ impl TakViewerApp {
         for k in self.open_views() {
             let v = &mut self.views[k];
             crate::device_filter::apply_probe(v,&egui::Context::default(),false);
-            crate::device_grid::apply_probe(v);
-            if let Some(data) = &v.data { crate::device_grid::apply_names(data,&mut self.settings.channel_names); }
+            crate::graph_cells::apply_probe(v);
+            if let Some(data) = &v.data { crate::graph_cells::apply_names(data,&mut self.settings.channel_names); }
             if v.data.as_ref().is_some_and(|d| !d.markers.is_empty()) {
                 v.select(0, false);
             }
@@ -4828,9 +5095,8 @@ impl TakViewerApp {
             pb.set_frame(pb.first, now);
             pb.play(now);
         }
-        if crate::device_grid::PROBE.get().is_some_and(|p|p.size.is_some()) {
-            for pane in [Pane::Explorer,Pane::Graph,Pane::Labeling,Pane::EditTools,Pane::Selected,Pane::Devices] {dock::hide(&mut self.dock,pane);}
-            self.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(),0.16,vec![Pane::Devices]);
+        if crate::graph_cells::PROBE.get().is_some_and(|p| p.size.is_some()) {
+            self.graph_for_devices();
         }
         plates
     }
@@ -4846,19 +5112,30 @@ impl TakViewerApp {
         self.pattern_preparation_started()
     }
 
-    /// Open the existing Devices tab/header and trigger the ordinary lazy path while timing.
+    /// `--device-*` options: GRAPH alone beside the 3D. With `--device-grid` it takes most of the
+    /// window, so benchmarks of the earlier Devices pane stay comparable.
+    fn graph_for_devices(&mut self) {
+        let grid = crate::graph_cells::PROBE.get().is_some_and(|p| p.size.is_some());
+        self.settings.graph_float = false;
+        for pane in [Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph] { dock::hide(&mut self.dock, pane); }
+        if grid { dock::hide(&mut self.dock, Pane::Explorer); }
+        self.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(), if grid { 0.16 } else { 0.64 }, vec![Pane::Graph]);
+    }
+
+    /// Show force plates and EMG in GRAPH and trigger the ordinary lazy path while timing.
     pub fn bench_emg(&mut self, ctx: &egui::Context) -> usize {
-        dock::show(&mut self.dock, Pane::Devices);
+        if !dock::has(&self.dock, Pane::Graph) || crate::graph_cells::PROBE.get().is_none_or(|p| p.size.is_none()) {
+            self.set_graph_float(false);
+        }
         let mut count = 0;
         for slot in self.open_views() {
             let view = &mut self.views[slot];
-            crate::device_filter::apply_probe(view,ctx,false);
-            view.devices.open_device = view.data.as_ref().and_then(|d| d.devices.iter().position(|device| device.plate.is_none()));
-            if view.devices.open_device.is_some() {
-                view.devices.request_emg = true;
-                view.request_emg(ctx);
-                count += 1;
-            }
+            crate::device_filter::apply_probe(view, ctx, false);
+            let Some(data) = view.data.clone().filter(|d| d.devices.iter().any(|device| device.plate.is_none())) else { continue };
+            view.graph.layout = Some(crate::graph_cells::Layout::default_for(&data));
+            view.graph.request_emg = true;
+            view.request_emg(ctx);
+            count += 1;
         }
         count
     }
@@ -4867,13 +5144,14 @@ impl TakViewerApp {
         self.open_views().into_iter().any(|slot| {
             let view = &self.views[slot];
             (view.emg_requested && view.data.as_ref().is_some_and(|d| d.emg_pending))
-                || view.analog_work_pending() || view.lanes.preparing() || view.devices.graphs_pending()
+                || view.analog_work_pending() || view.lanes.preparing() || view.graph.preparing()
                 || view.filters.lock().unwrap().devices.values().any(|device|device.pending())
         })
     }
 
-    pub fn bench_grid_cells(&self) -> (usize, usize) {
-        self.views[self.active].devices.ready_cells()
+    /// Graph cells prepared, and those of them with a completed filter result.
+    pub fn bench_graph_cells(&self) -> (usize, usize) {
+        self.views[self.active].graph.ready_cells()
     }
 
     /// `--bench-hover` (v0.29.0): before playing frame `i`, every view's marker graph hovered as if
@@ -4888,6 +5166,7 @@ impl TakViewerApp {
             };
             let at = (i / 2) % (n + 1);
             v.lanes.hover_at = (at < n).then_some(at);
+            v.graph.hover = v.data.as_ref().zip(v.primary).and_then(|(d, p)| panels::graphed(d, &v.selected, p).0.get(at).copied());
         }
     }
 }
@@ -4898,15 +5177,6 @@ impl eframe::App for TakViewerApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if self.marker_delete.is_some() {
-            if raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. })) {
-                self.marker_delete = None;
-            }
-            raw.events.retain(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_)
-                | egui::Event::PointerGone | egui::Event::Key { pressed: false, .. }));
-            raw.dropped_files.clear();
-            return;
-        }
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
         #[cfg(any(windows, test))]
@@ -4990,6 +5260,7 @@ impl eframe::App for TakViewerApp {
 impl TakViewerApp {
     /// Copy saved folders, their open state and the pane layout into the settings.
     fn sync_settings(&mut self) {
+        self.refresh_graph_start();
         let s = |p: &PathBuf| p.to_string_lossy().into_owned();
         self.settings.workspace_roots = self.workspace.roots().iter().map(s).collect();
         self.settings.workspace_open = self.explorer.open_roots(&self.workspace).iter().filter(|p| !workspace::is_remote_root_key(p)).map(s).collect();
@@ -5025,9 +5296,12 @@ mod tests {
     include!("app_key_focus_tests.rs");
     include!("app_scene_modes_tests.rs");
     include!("app_merge_tests.rs");
+    include!("app_graph_home_tests.rs");
     include!("app_graph_selection_tests.rs");
     include!("app_scene_selection_tests.rs");
     include!("app_graph_tracks_tests.rs");
+    include!("app_graph_cells_tests.rs");
+    include!("app_graph_settings_tests.rs");
     include!("app_graph_convenience_tests.rs");
     include!("app_empty_ui_tests.rs");
     include!("app_close_tests.rs");
@@ -5085,6 +5359,54 @@ mod tests {
         }
         assert_eq!(st.writes, 3);
         assert!(st.kv.contains_key(eframe::APP_KEY));
+    }
+
+    #[test]
+    fn november_orders_migrate_on_load_and_save() {
+        let names = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let set = "LASI RASI LPSI RPSI CLAV T10 STRN RBAK C7 LFHD RFHD LBHD RBHD LSHO LELB LUPA LFRM LFIN LWRB LWRA RSHO RELB RUPA RFRM RFIN RWRB RWRA LKNE LTHI LANK LTIB LTOE LHEE RKNE RTHI RANK RTIB RTOE RHEE";
+        let extra = "LUArm_3 RUArm_3 LShin_3 LFoot_3 LFoot_4 RShin_3 RFoot_3 RFoot_4";
+        let mut s = Settings { marker_order: names(&format!("{set} {extra}")), ..Default::default() };
+        let scope = "set:Conventional Full Body (39)";
+        s.marker_orders.insert(scope.into(), names(set));
+        s.marker_orders.insert("extra".into(), names("LUArm_3 RUArm_3 LShin_3 LFoot_3 RShin_3 RFoot_3"));
+        s.marker_orders.insert("labels:Addtional_mark...".into(), names(set));
+        let mut storage = FileLike::default();
+        eframe::set_value(&mut storage, eframe::APP_KEY, &s);
+        let mut app = TakViewerApp::build(&egui::Context::default(), Some(&storage), vec![], None, None);
+        app.save(&mut storage);
+        let saved: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+        assert!(saved.marker_order.is_empty());
+        assert_eq!(saved.marker_orders.len(), 1);
+        assert_eq!(saved.marker_orders["labels:Addtional_mark..."], names(set));
+        s.marker_order.swap(0, 1);
+        for order in s.marker_orders.values_mut() { order.swap(0, 1); }
+        let before = s.clone();
+        s.migrate();
+        for (i, key) in crate::marker_order::SIDES.iter().enumerate() {
+            assert_eq!(s.marker_orders[*key], before.marker_orders[scope].iter()
+                .filter(|n| crate::marker_order::side(n) == i).cloned().collect::<Vec<_>>());
+        }
+        assert_eq!(s.marker_orders["extra"], before.marker_orders["extra"]);
+        assert_eq!(s.marker_order, before.marker_order);
+    }
+
+    #[test]
+    fn screenshot_reads_settings_copy_without_saving() {
+        let scratch = tak_core::test_support::TempDir::new("viewer-copy");
+        let path = scratch.join("app.ron");
+        let input = ron::to_string(&BTreeMap::from([(eframe::APP_KEY, r#"(speed:0.75,views:[(0,"ignored.takm")])"#)])).unwrap();
+        std::fs::write(&path, &input).unwrap();
+        let args = ["--screenshot", "out.png", "--settings-file", path.to_str().unwrap()].map(String::from);
+        let (auto, _) = crate::shot::parse_command(&args).unwrap();
+        let mut app = TakViewerApp::build(&egui::Context::default(), None, vec![], auto, None);
+        let mut st = FileLike::default();
+        app.save(&mut st);
+        assert!(st.kv.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        assert!(app.views.iter().all(|view| view.target().is_none()));
+        assert!(app.settings.workspace_roots.is_empty());
+        assert_eq!(app.settings.speed, 0.75);
     }
 
     #[test]
@@ -5213,6 +5535,25 @@ mod tests {
     }
 
     #[test]
+    fn marker_list_split_survives_settings_and_old_docks_keep_their_fraction() {
+        let mut legacy: Settings = ron::from_str("(layout_version:3,)").unwrap();
+        assert_eq!(legacy.label_split, crate::ui::labeling::DEFAULT_SPLIT);
+        legacy.label_split = 0.39;
+        let restored: Settings = ron::from_str(&ron::to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(restored.label_split, 0.39);
+        assert!(dock::default_layout().main_surface().iter().any(|node|
+            matches!(node, egui_dock::Node::Vertical { fraction, .. } if (*fraction - 0.87).abs() < 0.001)));
+        let mut saved = dock::default_layout();
+        let (surface, node, _) = saved.find_tab(&Pane::Selected).unwrap();
+        let parent = node.parent().unwrap();
+        let egui_dock::Node::Vertical { fraction, .. } = &mut saved[surface][parent] else { panic!() };
+        *fraction = 0.67;
+        legacy.layout = Some(saved);
+        let (kept, _) = legacy.take_layout();
+        assert!(matches!(kept[surface][parent], egui_dock::Node::Vertical { fraction, .. } if fraction == 0.67));
+    }
+
+    #[test]
     fn settings_from_before_the_toggles_keep_their_arrangement_and_views() {
         // v0.6.0 text: no layout_version / hidden, no Graph pane, three 3D views.
         let mut layout = dock::default_layout();
@@ -5229,7 +5570,7 @@ mod tests {
         assert_eq!(back.workspace_roots, s.workspace_roots, "saved folders kept");
         let (dock, hidden) = back.take_layout();
         assert_eq!(dock::views(&dock), vec![0, 1, 3], "the 3D views stay");
-        assert!(!dock::has(&dock, Pane::Graph) && dock::has(&dock, Pane::Devices), "new first arrangement: no graph pane, the graph floats");
+        assert!(!dock::has(&dock, Pane::Graph) && !dock::has(&dock, Pane::Devices), "new first arrangement: no graph pane, the graph floats");
         assert!(back.graph_float);
         assert_eq!(hidden, dock::Hidden::default());
         assert_eq!(back.layout_version, dock::LAYOUT_VERSION);
@@ -5240,7 +5581,7 @@ mod tests {
         // v0.9.0 text: the graph pane below two 3D views, hidden by the bottom toggle, and
         // none of the floating-graph settings.
         let mut layout = dock::default_layout_for(&[0, 2]);
-        dock::show(&mut layout, Pane::Graph);
+        dock::graph_below(&mut layout);
         let mut hidden = dock::Hidden::default();
         dock::toggle_side(&mut layout, &mut hidden, dock::NOMINAL_AREA, Side::Bottom);
         let saved_hidden = hidden.clone();
@@ -5259,12 +5600,12 @@ mod tests {
         assert_eq!(back.graph_boxes, vec![GraphBox::default(); MAX_VIEWS]);
         let (dock, hidden) = back.take_layout();
         assert_eq!(dock::views(&dock), vec![0, 2], "the 3D views stay");
-        assert!(!dock::has(&dock, Pane::Graph) && dock::has(&dock, Pane::Devices) && back.graph_float);
+        assert!(!dock::has(&dock, Pane::Graph) && !dock::has(&dock, Pane::Devices) && back.graph_float);
         assert_eq!(hidden, saved_hidden, "the hidden bottom panel keeps its saved placement");
         // From then on the layout is used as saved: a graph pane brought back stays a pane.
         let mut dock = dock;
-        dock::show(&mut dock, Pane::Graph);
-        let mut again = Settings { layout: Some(dock), layout_version: dock::LAYOUT_VERSION, ..back.clone() };
+        dock::graph_below(&mut dock);
+        let mut again = Settings { layout: Some(dock), layout_version: 4, ..back.clone() };
         let (dock, _) = again.take_layout();
         assert!(dock::has(&dock, Pane::Graph) && !again.graph_float, "graph in its pane, not floating");
     }
@@ -5305,22 +5646,23 @@ mod tests {
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.views[0].graph_rect, None);
         app.settings.graph_boxes[0].collapsed = false;
-        // Back to the GRAPH pane: it opens below the view, the 3D gets lower, nothing floats.
+        // GRAPH below the view: the 3D gets lower, nothing floats.
+        dock::graph_below(&mut app.dock);
         app.set_graph_float(false);
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
         assert!(dock::has(&app.dock, Pane::Graph) && app.views[0].graph_rect.is_none());
         assert!(app.views[0].scene_rect.bottom() < whole.bottom() - 100.0, "{:?}", app.views[0].scene_rect);
-        // "3D 위로" in the pane: the pane closes and the graph floats where it was.
+        // "Float Graph" in the pane, alone in its place: it closes and the graph floats where it was.
         app.apply(Some(Action::GraphOver3d), 0.0);
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
         assert!(!dock::has(&app.dock, Pane::Graph) && app.settings.graph_float);
         assert_eq!(app.views[0].graph_rect, Some(g));
-        // The graph pane opened some other way (menu, Ctrl+J): the graph is there, not floating.
+        // The graph pane opened some other way (Ctrl+J): the graph is there, not floating.
         app.show_pane(Pane::Graph);
         frame_with(&ctx, &mut app, vec![]);
-        assert!(!app.settings.graph_float && app.views[0].graph_rect.is_none());
+        assert!(app.views[0].graph_rect.is_none());
     }
 
     #[test]
@@ -5963,16 +6305,14 @@ mod tests {
     }
 
     #[test]
-    fn the_devices_pane_3d_button_chooses_the_plate_for_the_active_view() {
+    fn the_graph_list_3d_button_chooses_the_plate_for_the_active_view() {
         let ctx = egui::Context::default();
         let mut app = views_with_plates(&ctx, 2);
         app.activate(1);
-        app.views[1].devices.folded=Some(false);
-        // The devices pane is the tab next to the selected marker: to the front.
-        let loc = app.dock.find_tab(&Pane::Devices).expect("devices pane in the first layout");
-        app.dock.set_active_tab(loc);
-        frame_with(&ctx, &mut app, vec![]);
-        let place = place_of(&app, Pane::Devices);
+        app.views[1].graph.list_open = true;
+        app.set_graph_float(false);
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+        let place = place_of(&app, Pane::Graph);
         let buttons = |app: &mut TakViewerApp| {
             let mut b: Vec<egui::Rect> = text_rects(&frame_with(&ctx, app, vec![]), "3D").into_iter().filter(|r| place.contains(r.center())).collect();
             b.sort_by(|x, y| x.top().total_cmp(&y.top()));
@@ -5998,7 +6338,7 @@ mod tests {
             name:format!("AnalogChannel{i}"),kind:"Analog".into(),dim:1,frames:vec![].into(),values:vec![].into(),
         }).collect()});
         let data=tak_core::view_data::ViewData::build(take); let device=data.devices[0].title.clone();
-        app.views[0].data=Some(std::sync::Arc::new(data)); app.views[0].devices.layout=Some(crate::device_grid::Layout::default());
+        app.views[0].data=Some(std::sync::Arc::new(data)); app.views[0].graph.layout=Some(crate::graph_cells::Layout::default());
         app.settings.channel_names.insert(device.clone(),[(0,"Before0".into()),(1,"Before1".into())].into());
         app.show_settings=true;
         for _ in 0..3 {frame_with(&ctx,&mut app,vec![]);} app.observe(false);
@@ -6036,69 +6376,6 @@ mod tests {
         assert_eq!(copy.device_layouts[0].cells[0].as_ref().unwrap().resolve(&data),Some((0,vec![0])));
     }
     #[test]
-    fn device_grid_and_app_names_presets_roundtrip_in_global_history_per_view() {
-        let ctx=egui::Context::default(); let mut app=views_with_plates(&ctx,2);
-        dock::show(&mut app.dock,Pane::Devices);
-        for _ in 0..3 { frame_with(&ctx,&mut app,vec![]); }
-        app.views[0].devices.layout=Some(crate::device_grid::Layout::default());
-        app.observe(false);
-        let unchanged=app.views[1].devices.arrangement();
-        let cell=crate::device_grid::items(app.views[0].data.as_ref().unwrap(),0)[0].clone();
-        let grid=|a:&TakViewerApp| a.views[0].devices.layout.clone();
-        round_trip(&ctx,&mut app,"size",|_,a|a.views[0].devices.layout.as_mut().unwrap().resize(3),grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"place",|_,a|a.views[0].devices.layout.as_mut().unwrap().place(0,&[cell.clone()]),grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"move",|_,a|a.views[0].devices.layout.as_mut().unwrap().move_or_swap(0,1),grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"replace",|_,a|{let cell=crate::device_grid::channel(a.views[0].data.as_ref().unwrap(),1,2).unwrap();a.views[0].devices.layout.as_mut().unwrap().place(1,&[cell]);},grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"second placement",|_,a|a.views[0].devices.layout.as_mut().unwrap().place(0,&[cell.clone()]),grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"swap",|_,a|a.views[0].devices.layout.as_mut().unwrap().move_or_swap(0,1),grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"manual fold",|_,a|a.views[0].devices.folded=Some(true),|a|a.views[0].devices.folded,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"clear",|_,a|a.views[0].devices.layout.as_mut().unwrap().cells[1]=None,grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"Fill",|_,a|{ let data=a.views[0].data.clone().unwrap(); a.views[0].devices.layout.as_mut().unwrap().fill_device(&data,0); },grid,"Undo · Device grid");
-        assert_eq!(app.views[1].devices.arrangement().layout,unchanged.layout);
-        round_trip(&ctx,&mut app,"save preset",|_,a|a.settings.device_layouts.push(a.views[0].devices.layout.clone().unwrap()),|a|a.settings.device_layouts.clone(),"Undo · Saved layouts");
-        round_trip(&ctx,&mut app,"load preset",|_,a|{let mut next=a.settings.device_layouts[0].clone();next.resize(4);a.views[0].devices.layout=Some(next);},grid,"Undo · Device grid");
-        round_trip(&ctx,&mut app,"delete preset",|_,a|a.settings.device_layouts.clear(),|a|a.settings.device_layouts.clone(),"Undo · Saved layouts");
-        round_trip(&ctx,&mut app,"rename",|_,a|{a.settings.channel_names.entry("D".into()).or_default().insert(0,"L TA".into());},|a|a.settings.channel_names.clone(),"Undo · Channel names");
-        round_trip(&ctx,&mut app,"reset names",|_,a|a.settings.channel_names.clear(),|a|a.settings.channel_names.clone(),"Undo · Channel names");
-    }
-    #[test]
-    fn device_metadata_click_never_arms_placement_and_drag_demands_samples() {
-        use tak_core::tak::{AnalogDevice, AnalogChannel};
-        let ctx = egui::Context::default();
-        let mut app = views_with_plates(&ctx, 1);
-        let mut take = views::sample_data("a.tak", &["M"]).take;
-        take.analog.push(AnalogDevice { channels: (0..2).map(|i| AnalogChannel {
-            name: format!("AnalogChannel{i}"), kind: "Analog".into(), dim: 1,
-            frames: vec![].into(), values: vec![].into(),
-        }).collect() });
-        let mut data = tak_core::view_data::ViewData::build(take);
-        data.emg_pending = true;
-        app.views[0].data = Some(std::sync::Arc::new(data));
-        app.views[0].devices.layout=Some(crate::device_grid::Layout::default());
-        app.views[0].devices.folded=Some(false);
-        app.views[0].devices.open_device=Some(0);
-        dock::show(&mut app.dock, Pane::Devices);
-        let out=frame_with(&ctx,&mut app,vec![]);
-        assert!(!text_rects(&out,"Filter").is_empty());
-        assert!(!app.views[0].devices.request_emg,"metadata/filter controls do not read samples");
-        let source=text_rects(&out,"●  AnalogChannel1");assert_eq!(source.len(),1);
-        let out=click_at(&ctx,&mut app,source[0].center());
-        assert!(!app.views[0].devices.request_emg,"source click does not read samples");
-        let target=text_rects(&out,"Drop here");assert_eq!(target.len(),4);
-        click_at(&ctx,&mut app,target[0].center());
-        assert!(app.views[0].devices.layout.as_ref().unwrap().cells.iter().all(Option::is_none),"click never arms placement");
-        let out=frame_with(&ctx,&mut app,vec![]);
-        let source=text_rects(&out,"●  AnalogChannel1")[0].center();
-        let target=text_rects(&out,"Drop here")[0].center();
-        drag(&ctx,&mut app,source,target);
-        frame_with(&ctx,&mut app,vec![]);
-        assert!(app.views[0].devices.request_emg,"a visible placed channel requests shared lazy samples");
-        assert!(matches!(&app.views[0].devices.layout.as_ref().unwrap().cells[0],Some(crate::device_grid::Cell::ChannelIndex{index:1,..})));
-        let settings=ron::to_string(&app.settings).unwrap();
-        let restored:Settings=ron::from_str(&settings).unwrap();assert!(restored.device_layouts.is_empty());
-    }
-
-    #[test]
     fn actual_lazy_file_close_undo_redo_preserves_jobs_before_and_during_emg_read() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input/static/000000_S01_static.tak");
         if !path.exists() { return; }
@@ -6126,7 +6403,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first_data, app.views[0].data.as_ref().unwrap()),
             "last-close undo keeps the loaded marker and forceplate data");
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
-        app.views[0].devices.request_emg = true;
+        app.views[0].graph.request_emg = true;
         app.views[0].request_emg(&ctx);
         assert!(app.views[0].emg_requested && app.views[0].emg_rx.is_some());
         app.close_view(0); frame_with(&ctx, &mut app, vec![]);
@@ -6142,7 +6419,7 @@ mod tests {
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.views[0].file_id, first_id);
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
-        app.views[0].devices.request_emg = true;
+        app.views[0].graph.request_emg = true;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             frame_with(&ctx, &mut app, vec![]);
@@ -6299,7 +6576,7 @@ mod tests {
             *tabs = vec![Pane::Labels];
             *active = egui_dock::TabIndex(0);
         }
-        dock::show(&mut layout, Pane::Graph);
+        dock::graph_below(&mut layout);
         let mut settings = Settings { layout: Some(layout), layout_version: 2, ..Settings::default() };
         let (layout, _) = settings.take_layout();
         assert!(dock::has(&layout, Pane::Graph));
@@ -6352,11 +6629,11 @@ mod tests {
         let mut layout = DockState::new(vec![Pane::View(1), Pane::View(3)]);
         let [_, labels] = layout.main_surface_mut().split_left(egui_dock::NodeIndex::root(), 0.27, vec![Pane::Labels, Pane::Devices]);
         layout.set_active_tab((egui_dock::SurfaceIndex::main(), labels, egui_dock::TabIndex(1)));
-        dock::show(&mut layout, Pane::Graph);
+        dock::graph_below(&mut layout);
         let mut expected = layout.clone();
         if let egui_dock::Node::Leaf { tabs, active, .. } = &mut expected.main_surface_mut()[labels] {
-            *tabs = vec![Pane::Labeling, Pane::EditTools, Pane::Devices];
-            *active = egui_dock::TabIndex(2);
+            *tabs = vec![Pane::Labeling, Pane::EditTools];
+            *active = egui_dock::TabIndex(1);
         }
         let settings = Settings { layout: Some(layout), layout_version: 1, ..Settings::default() };
         let saved = ron::to_string(&settings).unwrap();
@@ -6452,6 +6729,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
         // Panes on all three sides: the graph is in its pane below the view.
+        dock::graph_below(&mut app.dock);
         app.set_graph_float(false);
         let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
         let ctrl_alt = Modifiers { alt: true, ..ctrl };
@@ -6803,7 +7081,7 @@ mod tests {
         app.hold = None;
         let comment = Comment { id: 1, markers: vec![], start: 0, end: 1, comment_type: String::new(), type_meaning: None, text: String::new() };
         app.views[1].comments.list.apply(&Event::of(EventKind::Add, &comment, "t".into(), "b.tak|0".into()));
-        app.comment_edit = Some(comment_list::Edit::new(1, app.views[1].file_id, &comment, comment_list::Field::Markers, app.views[1].selection()));
+        app.comment_edit = Some(comment_list::Edit::new(1, app.views[1].file_id, &comment, 1, comment_list::Field::Markers, app.views[1].selection()));
         run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
         assert_eq!(app.open_views(), vec![0, 1]);
         app.comment_edit = None;
@@ -7131,6 +7409,7 @@ mod tests {
     }
 
     include!("app_comment_multi_tests.rs");
+    include!("app_comment_number_tests.rs");
 
     // ───────────── Comments (v0.14.0) ─────────────
 
@@ -7492,6 +7771,8 @@ mod tests {
         click_at(&ctx, &mut app, cancel);
         assert!(app.dirty_prompt.is_none());
         app.request_exit(&ctx);
+        // The question waits 0.3 s for a write that usually ends by itself.
+        std::thread::sleep(Duration::from_millis(320));
         frame_with(&ctx, &mut app, vec![]);
         let out = frame_with(&ctx, &mut app, vec![]);
         let discard = text_rects(&out, "Discard")[0].center();
@@ -8763,7 +9044,6 @@ mod tests {
                 c.insert(0);
             }
         }, |a| v0(a).labels.collapsed.clone().into_iter().collect::<Vec<_>>(), "Undo · Labeling");
-        round_trip(&ctx, &mut app, "device channel", |_, a| { a.views[0].devices.channel.insert(0, 2); }, |a| v0(a).devices.channel.get(&0).copied(), "Undo · Device channel");
         round_trip(&ctx, &mut app, "display option", |_, a| a.settings.scene.grid = !a.settings.scene.grid, |a| a.settings.scene.grid, "Undo · Display");
         let opacity = app.settings.graph_opacity;
         round_trip(&ctx, &mut app, "graph opacity", |_, a| a.settings.graph_opacity = 40, |a| a.settings.graph_opacity, &format!("Undo · Opacity {opacity}%"));
@@ -8772,8 +9052,8 @@ mod tests {
         let dir = _dir_guard.to_path_buf();
         round_trip(&ctx, &mut app, "saved folder", |_, a| { a.open_workspace(dir.clone()); }, |a| a.workspace.roots().to_vec(), "Undo · ");
         assert!(note(&app).ends_with("Folders"), "{}", note(&app));
-        // Each was one action of its own: these 12 and nothing else.
-        assert_eq!(steps(&app, 0), (n0 + 12, 0), "{:?}", app.history.kinds());
+        // Each was one action of its own: these 11 and nothing else.
+        assert_eq!(steps(&app, 0), (n0 + 11, 0), "{:?}", app.history.kinds());
     }
 
     #[test]
@@ -9158,6 +9438,29 @@ mod tests {
 
     // ───────────── COMMENTS pane (v0.17.0, Comment plan step 4; v0.17.1 select · edit) ─────────────
 
+    // These gestures need several visible rows and room for an open type menu.
+    fn expand_lower_pane(app: &mut TakViewerApp) {
+        let (surface, node, _) = app.dock.find_tab(&Pane::Selected).unwrap();
+        let egui_dock::Node::Vertical { fraction, .. } = &mut app.dock[surface][node.parent().unwrap()] else { panic!() };
+        *fraction = 0.67;
+    }
+
+    #[test]
+    fn compact_comments_scroll_to_the_rows_without_resizing_the_dock() {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("compact_comments");
+        two_comments_on_disk(&dir);
+        let mut app = comment_app(&ctx, &dir, false);
+        app.show_pane(Pane::Comments);
+        frame_with(&ctx, &mut app, vec![]);
+        let room = place_of(&app, Pane::Comments);
+        frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(room.center()),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., -100.), modifiers: Modifiers::NONE }]);
+        idle(&ctx, &mut app);
+        assert_eq!(room, place_of(&app, Pane::Comments));
+        assert!(app.comment_rows.iter().any(|(_, row)| room.contains(row.center())));
+    }
+
     /// `comment_app` with the COMMENTS pane opened (in front) and drawn; setup is no action.
     fn comments_tab_app(ctx: &egui::Context, dir: &Path, command_run: bool) -> TakViewerApp {
         tab_app_named(ctx, dir, command_run, &["M", "N"])
@@ -9172,6 +9475,7 @@ mod tests {
         app.add_comment(&ctx, 0, vec!["M".into()], 0, 0);
         until_saved(&ctx, &mut app);
         app.start_comment_edit(1, Field::Markers);
+        app.labeling_mode = crate::ui::labeling::LabelingMode::QuickLabel;
         app.views[0].armed_label = Some(tak_core::edit::LabelKey { parent: [7; 16], slot: 1 });
         assert!(!app.quick_label_available(&ctx, 0));
         let point = marker_on_screen(&app, 1);
@@ -9194,6 +9498,7 @@ mod tests {
     /// `comments_tab_app` with these marker names.
     fn tab_app_named(ctx: &egui::Context, dir: &Path, command_run: bool, names: &[&str]) -> TakViewerApp {
         let mut app = comment_app_named(ctx, dir, command_run, names);
+        expand_lower_pane(&mut app);
         app.show_pane(Pane::Comments);
         app.quiet();
         frame_with(ctx, &mut app, vec![]);
@@ -9633,37 +9938,34 @@ mod tests {
     }
 
     #[test]
-    fn another_row_the_tab_going_away_or_a_new_file_cancel_an_edit() {
+    fn another_row_or_the_tab_going_away_stores_a_marker_edit() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("tab_cancel");
         let dir = _dir_guard.to_path_buf();
         comments_on_disk(&dir, &[(1, &["M", "N", "O"], 2, 5), (2, &["N"], 7, 8)]);
         let mut app = tab_app_named(&ctx, &dir, false, &["M", "N", "O"]);
         let [markers, ..] = cells_of(&ctx, &mut app, 1);
-        // Another row: the edit is cancelled (selection back, nothing written), then that row
-        // is clicked as usual (one action).
+        // Another row: the edit is stored (one action), then that row is clicked as usual.
         double_click(&ctx, &mut app, markers);
         label_click(&mut app, 0, true);
         let kinds = app.history.kinds();
         let [_, row2, _, _] = cells_of(&ctx, &mut app, 2);
         tap(&ctx, &mut app, row2);
         assert!(app.comment_edit.is_none());
-        assert_eq!((sel(&app), picked(&app), comment(&app, 1).markers.len()), ((vec![1], Some(1)), Some(2), 3));
-        let mut want = kinds;
-        want.push("Selection".into());
-        assert_eq!(app.history.kinds(), want);
-        // A click on the edited row itself does nothing.
+        assert_eq!((sel(&app), picked(&app), comment(&app, 1).markers.len()), ((vec![1], Some(1)), Some(2), 2));
+        assert_eq!(app.history.kinds().len(), kinds.len() + 2);
+        until_saved(&ctx, &mut app);
+        assert_eq!(line_count(&dir), 3);
+        // A click on the edited row itself keeps the edit.
         let [markers, frames, ..] = cells_of(&ctx, &mut app, 1);
         double_click(&ctx, &mut app, markers);
-        label_click(&mut app, 2, true);
         tap(&ctx, &mut app, frames);
         assert_eq!(app.comment_edit.as_ref().map(|e| e.field), Some(Field::Markers));
-        // The tab hidden: cancelled.
+        // The tab hidden with nothing changed: nothing written.
         app.hide_pane(Pane::Comments);
         frame_with(&ctx, &mut app, vec![]);
         assert!(app.comment_edit.is_none());
-        assert_eq!(sel(&app), (vec![0, 1, 2], Some(0)), "the selection from the edit's start");
-        // Another file in the view: cancelled.
+        // Another file already in the view: nothing can be written to the old one.
         app.show_pane(Pane::Comments);
         let [markers, ..] = cells_of(&ctx, &mut app, 1);
         double_click(&ctx, &mut app, markers);
@@ -9672,7 +9974,7 @@ mod tests {
         app.views[0].show(views::sample_data(dir.join("b.tak").to_str().unwrap(), &["M"]), rx, 78, 1.0, 0.0);
         frame_with(&ctx, &mut app, vec![]);
         assert!(app.comment_edit.is_none());
-        assert_eq!(line_count(&dir), 2, "nothing written");
+        assert_eq!(line_count(&dir), 3, "nothing more written");
     }
 
     #[test]
@@ -9744,6 +10046,7 @@ mod tests {
         let (_tx, rx) = std::sync::mpsc::channel();
         app.views[0].show(tak_core::view_data::ViewData::build(take), rx, 10, 1.0, 0.0);
         app.views[0].comments.take_load(load_c(&tak));
+        expand_lower_pane(&mut app);
         app.show_pane(Pane::Comments);
         for _ in 0..4 {
             frame_with(ctx, &mut app, vec![]);
@@ -10281,6 +10584,7 @@ mod tests {
         let agent = added["added"][0]["id"].as_u64().unwrap();
         let original = std::fs::read(&path).unwrap();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        expand_lower_pane(&mut app);
         app.show_pane(Pane::Comments);
         let open = |app: &mut TakViewerApp| {
             app.open(&ctx, path.clone());
@@ -10689,7 +10993,7 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::M)]);
         assert_eq!((ids(&app), strip_for(&app)), (vec![1], None));
         // `--type-strip` (pictures): drawn, but a click on it writes nothing.
-        app.type_strip = Some(TypeStrip { slot: 0, file_id: app.views[0].file_id, id: 1, rect: egui::Rect::NOTHING, buttons: Vec::new(), shot: true });
+        app.type_strip = Some(TypeStrip { slot: 0, file_id: app.views[0].file_id, id: 1, number: 1, rect: egui::Rect::NOTHING, note: None, buttons: Vec::new(), shot: true });
         let out = frame_with(&ctx, &mut app, vec![]);
         assert_eq!(text_rects(&out, "Range bad").len(), 1, "shown for the picture");
         let at = strip_button(&ctx, &mut app, 0);
@@ -11106,7 +11410,7 @@ mod tests {
         // `--edit-comment 1:type` (agent pictures): the list is shown; a click on it writes
         // nothing.
         let v = &app.views[0];
-        app.comment_edit = Some(comment_list::Edit::new(0, v.file_id, v.comments.list.get(1).unwrap(), Field::Type, v.selection()));
+        app.comment_edit = Some(comment_list::Edit::new(0, v.file_id, v.comments.list.get(1).unwrap(), 1, Field::Type, v.selection()));
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.type_items.len(), comments::TYPES.len() + 1, "shown for the picture");
@@ -11124,14 +11428,14 @@ mod tests {
         dock::add_view(&mut layout, 1, dock::NOMINAL_AREA);
         let s = Settings { workspace_roots: vec![r"C:\data".into()], layout: Some(layout), layout_version: dock::LAYOUT_VERSION, ..Settings::default() };
         let text = ron::to_string(&s).unwrap();
-        assert!(!text.contains("Comments") && text.contains("Devices"), "{text}");
+        assert!(!text.contains("Comments") && !text.contains("Devices"), "{text}");
         let mut st = FileLike::default();
         eframe::set_value(&mut st, eframe::APP_KEY, &s);
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, Some(&st), vec![], None, None);
         app.hold_loads = true;
         assert_eq!(app.workspace.roots(), &[PathBuf::from(r"C:\data")], "saved folders kept");
-        for pane in [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Devices] {
+        for pane in [Pane::Explorer, Pane::Graph, Pane::Labeling, Pane::EditTools, Pane::Selected] {
             assert!(dock::has(&app.dock, pane), "layout kept: {pane:?}");
         }
         assert!(!dock::has(&app.dock, Pane::Comments));
@@ -12755,17 +13059,28 @@ mod tests {
         (app, f)
     }
 
+    /// Curves of the marker graph on screen: the floating one, or the first cell of GRAPH.
+    fn marker_curves(app: &TakViewerApp, slot: usize) -> &panels::LaneCache {
+        let view = &app.views[slot];
+        if app.settings.graph_float { &view.lanes } else { view.graph.markers(0).unwrap_or(&view.lanes) }
+    }
+
+    /// One of the ready layouts of the shape menu, in the first view.
+    fn set_graph(app: &mut TakViewerApp, layout: graph::tracks::Layout) {
+        app.views[0].graph.layout = Some(crate::graph_cells::Layout::of(layout));
+    }
+
     fn wait_marker_graph(ctx: &egui::Context, app: &mut TakViewerApp, slot: usize) -> egui::FullOutput {
         let watchdog = crate::work_queue::TestWatchdog::new();
         loop {
             let out = frame_with(ctx, app, vec![]);
             let pass = ctx.cumulative_pass_nr() - 1;
-            let view = &app.views[slot];
-            if view.lanes.painted_marker_graph(pass) {
+            if marker_curves(app, slot).painted_marker_graph(pass) {
                 return out;
             }
+            let view = &app.views[slot];
             watchdog.pause(|| format!("view {slot} (float={}, selected={:?}, pass={pass}) marker graph: {}",
-                app.settings.graph_float, view.selected, view.lanes.marker_graph_state()));
+                app.settings.graph_float, view.selected, marker_curves(app, slot).marker_graph_state()));
         }
     }
 
@@ -12779,6 +13094,9 @@ mod tests {
         let _dir_guard = comment_dir("pair_graph");
         let dir = _dir_guard.to_path_buf();
         let (mut app, f) = pair_app(&ctx, &dir);
+        // GRAPH alone below the view: closing it gives the view its size back.
+        dock::graph_below(&mut app.dock);
+        app.set_graph_float(true);
         let n = marker_index(&app, "N");
         app.views[0].select(n, false);
         wait_marker_graph(&ctx, &mut app, 0);
@@ -12820,7 +13138,7 @@ mod tests {
         // The GRAPH pane draws the same.
         app.set_graph_float(false);
         wait_marker_graph(&ctx, &mut app, 0);
-        let pane = app.views[0].lanes.drew().clone();
+        let pane = marker_curves(&app, 0).drew().clone();
         assert!(dock::has(&app.dock, Pane::Graph) && app.views[0].graph_rect.is_none());
         assert_eq!((pane.solid, pane.dashed, pane.legend, pane.ranges), (3, 6, true, both.ranges.clone()));
         app.set_graph_float(true);
@@ -13203,7 +13521,7 @@ mod tests {
         let drawn_graph = |app: &mut TakViewerApp| {
             wait_marker_graph(&ctx, app, 0);
             frame_with(&ctx, app, vec![]);
-            app.views[0].lanes.drew().clone()
+            marker_curves(app, 0).drew().clone()
         };
         // One marker: X red, Y green, Z blue, as before.
         app.views[0].select(n, false);
@@ -13315,7 +13633,7 @@ mod tests {
         for float in [true, false] {
             app.set_graph_float(float);
             wait_marker_graph(&ctx, &mut app, 0);
-            let d = app.views[0].lanes.drew().clone();
+            let d = marker_curves(&app, 0).drew().clone();
             assert_eq!(d.colors, vec![vec![theme::AXIS_X; 8], vec![theme::AXIS_Y; 8], vec![theme::AXIS_Z; 8]], "float {float}");
             let (lo, hi) = d.ranges[0];
             assert!(lo.abs() < 1e-3 && (hi - 700.0).abs() < 1e-3, "P0 … P7 (x = 0 … 700 mm), not P8 … P11: {lo} {hi}");

@@ -3,7 +3,7 @@
 //! The same app code runs (`TakViewerApp::frame`: menus, panels, 3D view, capture steps). Only
 //! the window part is replaced: a screenshot requested with `ViewportCommand::Screenshot` is
 //! painted on the CPU (`soft_render`) and handed back as `Event::Screenshot`, as the window
-//! backend does. Saved settings are neither read nor written. Never writes a `.tak`.
+//! backend does. Only --settings-file reads settings. Never saves settings or writes a `.tak`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -326,12 +326,16 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     }
     let stats = |v: &[f64]| (v.iter().sum::<f64>() / v.len().max(1) as f64, v.iter().cloned().fold(0.0, f64::max));
     println!("bench: {} file(s), window {}x{}", st.views.len(), size[0], size[1]);
-    if let Some(probe) = crate::ui::graph::tracks::PROBE.get() {
+    if let Some(probe) = crate::ui::graph::tracks::PROBE.get().filter(|_| crate::graph_cells::GRAPH_PROBE.get().is_none()) {
         println!("  docked GRAPH layout: {:?}", probe.layout);
     }
-    if crate::device_grid::PROBE.get().is_some_and(|p|p.size.is_some()) {
-        let (cells, filtered) = app.bench_grid_cells();
+    if crate::graph_cells::PROBE.get().is_some_and(|p|p.size.is_some()) {
+        let (cells, filtered) = app.bench_graph_cells();
         println!("  device grid: {cells} graph cells prepared, {filtered} with completed filter output");
+    }
+    if crate::graph_cells::GRAPH_PROBE.get().is_some() {
+        let (cells, filtered) = app.bench_graph_cells();
+        println!("  GRAPH cells: {cells} prepared, {filtered} with completed filter output");
     }
     println!("  app start (no file): {started:.0} ms");
     println!("  memory: actual whole-process resident/working set; per-file readiness samples overlap across files");

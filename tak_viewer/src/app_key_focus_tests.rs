@@ -26,12 +26,12 @@ fn delete_focus_workspace_click_and_delete_in_same_frame_keeps_markers() {
     let mut events = delete_focus_click(at);
     events.push(delete_focus_event());
     frame_with(&ctx, &mut app, events);
-    assert!(!app.marker_delete.is_some(), "Delete leaked from WORKSPACE to selected markers in the same frame");
+    assert!(!app.marker_job_running(0), "Delete leaked from WORKSPACE to selected markers in the same frame");
 }
 
 #[test]
 fn delete_focus_clicked_blocked_panel_keeps_delete_when_pointer_moves_to_graph() {
-    for pane in [Pane::Explorer, Pane::Selected, Pane::Devices, Pane::EditTools] {
+    for pane in [Pane::Explorer, Pane::Selected, Pane::EditTools] {
         let ctx = egui::Context::default();
         let mut app = delete_focus_app(&ctx);
         let (surface, node, tab) = app.dock.find_tab(&pane).unwrap();
@@ -42,7 +42,7 @@ fn delete_focus_clicked_blocked_panel_keeps_delete_when_pointer_moves_to_graph()
         assert!(app.views[0].selected.contains(&0));
         let graph = app.views[0].graph_rect.unwrap().center();
         frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(graph), delete_focus_event()]);
-        assert!(!app.marker_delete.is_some(), "Delete leaked from clicked {pane:?}; hover must not choose its recipient");
+        assert!(!app.marker_job_running(0), "Delete leaked from clicked {pane:?}; hover must not choose its recipient");
     }
 }
 
@@ -56,7 +56,7 @@ fn delete_focus_clicked_graph_keeps_delete_when_pointer_moves_to_workspace() {
     let clicked = key_focus::target(&ctx);
     let workspace = place_of(&app, Pane::Explorer).center();
     frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(workspace), delete_focus_event()]);
-    assert!(app.marker_delete.is_some(), "clicked floating marker graph must own Delete across pointer movement (clicked: {clicked:?}, retained: {:?}, selected: {:?}, note: {:?})",
+    assert!(app.marker_job_running(0), "clicked floating marker graph must own Delete across pointer movement (clicked: {clicked:?}, retained: {:?}, selected: {:?}, note: {:?})",
         key_focus::target(&ctx), app.views[0].selected, app.takm_note);
 }
 
@@ -65,7 +65,7 @@ fn delete_focus_initial_active_3d_keeps_marker_delete_without_a_pointer_click() 
     let ctx = egui::Context::default();
     let mut app = delete_focus_app(&ctx);
     frame_with(&ctx, &mut app, vec![delete_focus_event()]);
-    assert!(app.marker_delete.is_some());
+    assert!(app.marker_job_running(0));
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn delete_focus_marker_click_and_delete_in_same_frame_uses_current_selection() {
         pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
     }, delete_focus_event()]);
     assert_eq!(app.views[0].selected, BTreeSet::from([1]));
-    assert!(app.marker_delete.is_some());
+    assert!(app.marker_job_running(0));
 }
 
 #[test]
@@ -91,6 +91,7 @@ fn delete_focus_graph_panel_and_detached_graph_window_allow_marker_delete() {
         let mut app = delete_focus_app(&ctx);
         app.settings.graph_float = false;
         if floating {
+            dock::hide(&mut app.dock, Pane::Graph);
             let surface = app.dock.add_window(vec![Pane::Graph]);
             app.dock.get_window_state_mut(surface).unwrap()
                 .set_position(egui::pos2(410.0, 180.0)).set_size(egui::vec2(500.0, 400.0));
@@ -101,13 +102,13 @@ fn delete_focus_graph_panel_and_detached_graph_window_allow_marker_delete() {
         let mut events = delete_focus_click(at);
         events.push(delete_focus_event());
         frame_with(&ctx, &mut app, events);
-        assert!(app.marker_delete.is_some(), "GRAPH floating={floating} must accept Delete in the click frame");
+        assert!(app.marker_job_running(0), "GRAPH floating={floating} must accept Delete in the click frame");
     }
 }
 
 #[test]
-fn delete_focus_view_tab_ssh_and_labeling_legend_block_marker_delete() {
-    for surface in ["tab", "ssh", "legend"] {
+fn delete_focus_view_tab_ssh_and_labeling_heading_block_marker_delete() {
+    for surface in ["tab", "ssh", "heading"] {
         let ctx = egui::Context::default();
         let mut app = delete_focus_app(&ctx);
         let out = frame_with(&ctx, &mut app, vec![]);
@@ -116,14 +117,13 @@ fn delete_focus_view_tab_ssh_and_labeling_legend_block_marker_delete() {
                 .find(|r| r.center().y < app.views[0].scene_rect.top() + dock::TAB_H).expect("view name tag").center(),
             "ssh" => text_rects(&out, "SSH (0)").first().expect("SSH section").center(),
             _ => {
-                let text = crate::ui::labeling::LEGEND;
-                text_rects(&out, text).first().expect("Labeling legend").center()
+                text_rects(&out, "Labeled").first().expect("Labeling heading").center()
             }
         };
         let mut events = delete_focus_click(at);
         events.push(delete_focus_event());
         frame_with(&ctx, &mut app, events);
-        assert!(!app.marker_delete.is_some(), "Delete leaked from {surface}");
+        assert!(!app.marker_job_running(0), "Delete leaked from {surface}");
         assert_eq!(key_focus::target(&ctx), key_focus::Target::Blocked, "{surface} must own a blocked marker shortcut target");
     }
 }
@@ -146,7 +146,7 @@ fn delete_focus_settings_help_notice_error_and_warning_windows_block_marker_dele
         let mut events = delete_focus_click(at);
         events.push(delete_focus_event());
         frame_with(&ctx, &mut app, events);
-        assert!(!app.marker_delete.is_some(), "Delete leaked through {title} window");
+        assert!(!app.marker_job_running(0), "Delete leaked through {title} window");
         assert_eq!(key_focus::target(&ctx), key_focus::Target::Blocked);
     }
 }
@@ -162,7 +162,7 @@ fn delete_focus_search_input_and_open_popup_keep_priority_in_click_frame() {
     events.push(delete_focus_event());
     frame_with(&ctx, &mut app, events);
     assert!(ctx.wants_keyboard_input());
-    assert!(!app.marker_delete.is_some());
+    assert!(!app.marker_job_running(0));
 
     let ctx = egui::Context::default();
     let mut app = delete_focus_app(&ctx);
@@ -171,7 +171,7 @@ fn delete_focus_search_input_and_open_popup_keep_priority_in_click_frame() {
     let mut events = delete_focus_click(at);
     events.push(delete_focus_event());
     frame_with(&ctx, &mut app, events);
-    assert!(!app.marker_delete.is_some(), "a popup present at frame start keeps priority even if a click dismisses it");
+    assert!(!app.marker_job_running(0), "a popup present at frame start keeps priority even if a click dismisses it");
 }
 
 #[test]
@@ -232,20 +232,21 @@ fn delete_focus_graph_name_tag_footer_and_overlay_legends_block_marker_delete() 
             let bounds = if floating { app.views[0].graph_rect.unwrap() }
                 else { place_of(&app, Pane::Graph) };
             let at = if overlay_legend {
-                assert!(app.views[0].lanes.drew().legend, "line-style legend must be drawn");
+                assert!(marker_curves(&app, 0).drew().legend, "line-style legend must be drawn");
                 let legends = graph_selection_fill_rects(&out, egui::Color32::from_black_alpha(120));
                 text_rects(&out, "1").into_iter().filter(|rect| bounds.contains(rect.center())
                     && legends.iter().any(|legend| legend.contains(rect.center())))
                     .max_by(|a, b| a.center().x.total_cmp(&b.center().x)).expect("overlay curve legend 1").center()
             } else {
-                text_rects(&out, "M").into_iter().find(|rect| bounds.contains(rect.center()))
-                    .expect("floating graph name tag / GRAPH footer name").center()
+                text_rects(&out, if floating { "M" } else { "Selected · M" }).into_iter().find(|rect| bounds.contains(rect.center()))
+                    .expect("floating graph name tag / GRAPH cell name").center()
             };
             let mut events = delete_focus_click(at);
             events.push(delete_focus_event());
             frame_with(&ctx, &mut app, events);
-            assert!(!app.marker_delete.is_some(), "Delete leaked from graph legend: floating={floating} overlay={overlay_legend}");
-            assert_eq!(key_focus::target(&ctx), key_focus::Target::Blocked);
+            assert!(!app.marker_job_running(0), "Delete leaked from graph legend: floating={floating} overlay={overlay_legend}");
+            let blocked = if floating || overlay_legend { key_focus::Target::Blocked } else { key_focus::Target::GraphCell(0, 0) };
+            assert_eq!(key_focus::target(&ctx), blocked);
         }
     }
 }

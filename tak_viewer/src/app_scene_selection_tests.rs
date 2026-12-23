@@ -14,7 +14,7 @@ fn scene_shift_click_adds_in_order_refuses_duplicates_and_undoes() {
     let mut app = scene_selection_app(&ctx);
     let [m, n, o] = [0, 1, 2].map(|index| marker_on_screen(&app, index));
     click_at(&ctx, &mut app, o);
-    app.marker_ui[0].labeling.mode = crate::ui::labeling::LabelingMode::QuickLabel;
+    app.labeling_mode = crate::ui::labeling::LabelingMode::QuickLabel;
     let armed = Some(tak_core::edit::LabelKey { parent: [7; 16], slot: 1 });
     app.views[0].armed_label = armed;
     app.quiet();
@@ -190,6 +190,7 @@ fn scene_ctrl_a_relinks_labeling_and_undo_restores_both() {
 fn alt_inspects_a_marker_without_gesture_side_effects() {
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
+    app.labeling_mode = crate::ui::labeling::LabelingMode::QuickLabel;
     app.views[0].armed_label = Some(tak_core::edit::LabelKey { parent: [7; 16], slot: 1 });
     let point = marker_on_screen(&app, 1);
     click_with(&ctx, &mut app, point, Modifiers::ALT);

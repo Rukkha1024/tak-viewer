@@ -1,10 +1,12 @@
 use super::*;
 use crate::take_progress::{Pick, Stamp, State, Target};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use tak_core::edit::rescue::Rescue;
 use tak_core::edit::save::{FileVersion, ProgressSaved};
 use tak_core::tak::fast_read::AnalogJob;
 
-type LocalResult = Result<(ProgressSaved, Result<Option<AnalogJob>, String>), String>;
+type LocalResult = Result<(ProgressSaved, Result<Option<AnalogJob>, String>, Option<Arc<Rescue>>), String>;
 type RemoteResult = Result<tak_core::remote::RemoteWriteOutcome, String>;
 
 enum Work {
@@ -24,6 +26,7 @@ struct OpenFile {
     busy: bool,
     stamp: Option<(u64, Option<std::time::SystemTime>)>,
     version: Option<FileVersion>,
+    rescue: Option<Arc<Rescue>>,
     emg: bool,
 }
 
@@ -78,11 +81,9 @@ impl TakViewerApp {
             {
                 result.stamp = Some((stamp.1, stamp.2));
             }
-            if let Some(version) = id
-                .and_then(|id| self.marker_sessions.get(&id))
-                .and_then(|s| s.current_version.as_ref())
-            {
-                result.version = Some(version.clone());
+            if let Some(session) = id.and_then(|id| self.marker_sessions.get(&id)) {
+                if let Some(version) = &session.current_version { result.version = Some(version.clone()); }
+                if let Some(rescue) = &session.rescue { result.rescue = Some(rescue.clone()); }
             }
             result.emg |= view.data.as_ref().is_some_and(|d| d.emg_pending);
         };
@@ -159,13 +160,16 @@ impl TakViewerApp {
                     .stamp
                     .or_else(|| pick.stamp.map(|s| (s.size, Some(s.modified))));
                 let started = std::thread::Builder::new().name("save-progress".into()).spawn(move || {
+                    let quiet = open.rescue.as_ref().map(|rescue| rescue.pause_fill());
                     let result = tak_core::edit::save::save_progress(&path, before, after, stamp, open.version.as_ref())
                         .map(|saved| {
                             let job = if open.emg {
                                 tak_core::tak::fast_read::deferred_job_after_save(&saved.path)
                                     .map_err(|_| "파일을 다시 열어 근전도와 다른 장치 자료를 읽어 주세요.".into())
                             } else { Ok(None) };
-                            (saved, job)
+                            drop(quiet);
+                            let rescue = open.rescue.as_ref().and_then(|_| Rescue::read(&saved.path, saved.version.as_ref()?).ok()).map(Arc::new);
+                            (saved, job, rescue)
                         }).map_err(|error| match error {
                             tak_core::edit::EditError::FileChangedOnDisk =>
                                 "파일이 바뀌었어요. 다시 연 뒤 진행 상태를 바꿔 주세요.".into(),
@@ -213,7 +217,7 @@ impl TakViewerApp {
         let result = match &job.work {
             Work::Local(rx) => match rx.try_recv() {
                 Ok(result) => result
-                    .map(|(saved, deferred)| self.apply_local_progress(saved, &job.pick, deferred)),
+                    .map(|(saved, deferred, rescue)| self.apply_local_progress(saved, &job.pick, deferred, rescue)),
                 Err(TryRecvError::Empty) => {
                     self.progress_job = Some(job);
                     return;
@@ -229,6 +233,7 @@ impl TakViewerApp {
                             &job.pick.target,
                             state,
                             saved.fixed_len,
+                            None,
                             None,
                             Ok(None),
                         );
@@ -259,6 +264,7 @@ impl TakViewerApp {
         saved: ProgressSaved,
         pick: &Pick,
         deferred: Result<Option<AnalogJob>, String>,
+        rescue: Option<Arc<Rescue>>,
     ) {
         if let Some(modified) = saved.stamp.1 {
             let stamp = Stamp {
@@ -279,6 +285,7 @@ impl TakViewerApp {
             pick.after,
             saved.fixed_len,
             Some(&saved),
+            rescue,
             deferred,
         );
     }
@@ -289,6 +296,7 @@ impl TakViewerApp {
         state: State,
         fixed_len: u64,
         local: Option<&ProgressSaved>,
+        rescue: Option<Arc<Rescue>>,
         deferred: Result<Option<AnalogJob>, String>,
     ) {
         let (mut job, failure) = match deferred {
@@ -303,6 +311,7 @@ impl TakViewerApp {
             if let Some(saved) = local {
                 if let Some(session) = view.document_id().and_then(|id| sessions.get_mut(&id)) {
                     session.current_version = saved.version.clone();
+                    session.rescue = rescue.clone();
                 }
                 view.set_progress_stamp(saved.path.clone(), saved.stamp);
                 view.clear_deferred_emg_reader();

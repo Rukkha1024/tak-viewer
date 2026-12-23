@@ -228,6 +228,41 @@ pub struct EditSelection {
 pub struct AffectedFrames { pub first: u32, pub last: u32 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditResult { pub tracks: usize, pub samples: usize, pub gaps: usize, pub skipped: usize, pub message: String }
+
+/// A part an edit left out, for the status line.
+pub struct LeftOut<'a> { pub name: &'a str, pub frames: Option<(u32, u32)>, pub reason: &'a str }
+
+/// Marker names and frames first, the same reason said once. The short text ends with a count
+/// after three parts. The full text has one line for each part.
+pub fn left_out_text(parts: &[LeftOut], unit: &str) -> (String, String) {
+    const SHORT: usize = 3;
+    const LINES: usize = 30;
+    let place = |part: &LeftOut| {
+        let name = if part.name.is_empty() { "이름 없는 마커" } else { part.name };
+        part.frames.map_or_else(|| name.to_owned(), |(a, b)| if a == b { format!("{name} {a}") } else { format!("{name} {a}–{b}") })
+    };
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for part in parts.iter().take(SHORT) {
+        match groups.iter_mut().find(|(reason, _)| *reason == part.reason) {
+            Some((_, places)) => places.push(place(part)),
+            None => groups.push((part.reason, vec![place(part)])),
+        }
+    }
+    let mut short: String = groups.iter().map(|(reason, places)| format!(" · {}: {reason}", places.join(", "))).collect();
+    let mut full: Vec<String> = parts.iter().take(LINES).map(|part| format!("{}: {}", place(part), part.reason)).collect();
+    if parts.len() > SHORT { short.push_str(&format!(" · 외 {}{unit}", parts.len() - SHORT)); }
+    if parts.len() > LINES { full.push(format!("외 {}{unit}", parts.len() - LINES)); }
+    (short, full.join("\n"))
+}
+
+/// The marker's name when one marker changed, else how many did.
+pub(crate) fn changed_text(changes: &[TrackChange]) -> String {
+    match changes {
+        [TrackChange { before: Some(track), .. }] if !track.name.is_empty() => track.name.clone(),
+        _ => format!("{} tracks", changes.len()),
+    }
+}
+
 /// `None` before/after means creating/removing a trajectory and its records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackChange { pub uid: Uid, pub before: Option<Arc<RawTrack>>, pub after: Option<Arc<RawTrack>> }
@@ -582,5 +617,23 @@ mod tests {
         assert!(matches!(prepare(&d.snapshot(), duplicate), Err(EditError::AmbiguousLabel)));
         d.apply(&p, false).unwrap();
         assert_eq!(d.snapshot().track_order(), &[uid(1), uid(2)]);
+    }
+}
+
+#[cfg(test)]
+mod left_out_tests {
+    use super::{left_out_text, LeftOut};
+
+    #[test]
+    fn names_and_frames_come_first_and_the_count_covers_the_rest() {
+        let part = |name, a, b, reason| LeftOut { name, frames: Some((a, b)), reason };
+        let parts = [part("LTHI", 54, 99, "ends"), part("RTHI", 7, 7, "long"), part("LTHI", 120, 130, "ends"), part("C7", 1, 2, "ends")];
+        let (short, full) = left_out_text(&parts, "구간");
+        assert_eq!(short, " · LTHI 54–99, LTHI 120–130: ends · RTHI 7: long · 외 1구간");
+        assert_eq!(full, "LTHI 54–99: ends\nRTHI 7: long\nLTHI 120–130: ends\nC7 1–2: ends");
+        assert_eq!(left_out_text(&[], "구간"), (String::new(), String::new()));
+        let many: Vec<_> = (0..191).map(|i| part("A", i, i, "ends")).collect();
+        let (short, full) = left_out_text(&many, "구간");
+        assert!(short.ends_with(" · 외 188구간") && full.lines().count() == 31 && full.ends_with("외 161구간"));
     }
 }

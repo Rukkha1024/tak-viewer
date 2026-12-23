@@ -66,7 +66,8 @@ impl TakViewerApp {
             self.takm_note = Some((reason, ctx.input(|i| i.time)));
             return;
         }
-        self.cancel_comment_edit();
+        if self.comment_edit.as_ref().is_some_and(|e| ids.contains(&e.id)) { self.cancel_comment_edit(); }
+        else if !self.leave_comment_edit(ctx) { return; }
         self.observe(true);
         let items: Vec<_> = self.views[slot].comments.list.list().iter().filter(|c| ids.contains(&c.id)).cloned().collect();
         if items.is_empty() || !self.write_comment_batch(ctx, slot, EventKind::Delete, &items) { return; }
@@ -79,7 +80,7 @@ impl TakViewerApp {
             self.views[slot].picked = None;
         }
         let count = items.len();
-        let label = if count == 1 { format!("Comment {} deleted · Ctrl+Z", items[0].id) } else { format!("{count} Comments deleted · Ctrl+Z") };
+        let label = if count == 1 { format!("Comment {} deleted · Ctrl+Z", self.views[slot].comments.list.number(items[0].id)) } else { format!("{count} Comments deleted · Ctrl+Z") };
         self.push_comment(slot, if count == 1 && single { Change::Deleted(items[0].clone()) } else { Change::DeletedMany(items.into()) }, None);
         self.history.merge_open = false;
         self.history.note = Some((label, ctx.input(|i| i.time)));

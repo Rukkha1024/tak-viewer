@@ -190,7 +190,7 @@ fn last_close_saved_empty_session_restarts_empty_and_fresh_open_preserves_shared
         frame_with(&ctx, &mut again, vec![]);
         assert!(again.views.iter().all(|v| v.data.is_none()));
         let hidden = again.hidden.clone();
-        let shared_panes = [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Devices, Pane::Graph, Pane::Comments];
+        let shared_panes = [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments];
         let visibility = shared_panes.map(|pane| dock::has(&again.dock, pane));
         let graph_float = again.settings.graph_float;
         assert!(!dock::has(&again.dock, Pane::Selected), "the deliberately closed shared pane stays closed after restart");
@@ -254,7 +254,7 @@ fn last_close_empty_editor_opens_explorer_click_path_dialog_and_recent_menu() {
         app.close_view(0);
         let mut out = frame_with(&ctx, &mut app, vec![]);
         let hidden = app.hidden.clone();
-        let shared_panes = [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Devices, Pane::Graph, Pane::Comments];
+        let shared_panes = [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments];
         let visibility = shared_panes.map(|pane| dock::has(&app.dock, pane));
         match route {
             "explorer" => {

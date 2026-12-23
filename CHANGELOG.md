@@ -1,5 +1,78 @@
 # 변경 사항
 
+## v0.101.1 — 2026-12-23
+
+- Comments are numbered 1, 2, 3 in the list, on the timeline and in messages. Before, the first Comment after opening a file again was number 1025.
+- The number stays the same under every sort and closes up after a delete. Comments already made do not change.
+- `--list-comments` and `--add-comments` also give `number`, the one on screen, next to `id`. `--pick-comment` and `--edit-comment` still take the `id`.
+
+## v0.101.0 — 2026-12-22
+
+- GRAPH opens beside EXPLORER and holds up to 16 cells: selected markers, one marker, Combined, Tracks, force plates, EMG. Pick them from the list (▶) or the shape menu. Drag a name onto a cell, swap cells, enlarge one, save a layout.
+- Devices is now part of GRAPH. Saved layouts, channel names and filters stay. Where the Devices tab was, GRAPH opens.
+- All cells share one time and one yellow range. Drag in any cell to set the range, also in force plate and EMG cells, where a drag moved through time before. Drag the time strip to move through time.
+- Every curve shows its value at the current frame, and curves fill the panel height. While playing and zooming the white line stays in view, and all cells keep their curve when the page turns.
+- Selected, Combined and Tracks follow your selection: Delete, Fill, Smooth, Unlabel and M work on all selected markers after a click there. After a click in a cell of one marker, a force plate or EMG, they work only when that cell shows exactly the selected markers. Otherwise nothing changes and a note says which marker is selected. The time strip counts as the cell you clicked last.
+- Undo takes back every change of the cells. The next file and the next start open with your last arrangement, matched by marker name.
+
+## v0.100.0 — 2026-12-22
+
+- S and A step through names as shown: down the left column, then down the right, same as Go To Next Label.
+- Hiding and showing the right, left or bottom side brings back the same arrangement: side by side stays side by side, with the same sizes and front tabs. Also after closing and starting again.
+- After a new Comment, Enter opens a text field over the 3D, also with COMMENTS closed. Enter saves, Esc leaves the Comment without text, a click elsewhere saves first. M, T and playback work as before.
+- 3D right-click Label Marker shows all names of a set in the two Labeling columns. Lists stay inside the window. Too many names for the window height → the scroll bar shows from the start.
+- Fill, Smooth, Unlabel and Delete messages name the marker when one changed. Left-out gaps show names and frames, three at most, then a count. Point at the line for the list. Pattern Based says which marker and frames have the largest estimated error.
+- Corrected hints: `[ ]` and V / B on the yellow bar, Z / Shift+Z, Open Beside, Record my actions.
+
+## v0.99.0 — 2026-12-22
+
+- Shift+click in the marker lists picks the rows as shown: down the left column, then down the right. RKNE to RANK no longer takes left-leg names along. Names hidden by a search or a fold between the two rows still count.
+- Esc closes only the top menu, list or window, or leaves the text field. That press no longer clears the yellow range or your picks. Esc is Cancel in the Unsaved changes box.
+- Save As works after the opened file was renamed, moved, deleted or changed by another program. The changed file is never overwritten. The message says so.
+- A Comment cell stores what you typed when you click elsewhere, open another file or close the window. Esc drops it. If it cannot be written, the text stays and a Notice says so.
+- D switches QuickLabel on and off, same as Q.
+- Reorder on: a 3D click only selects, and Label Marker is off with a reason.
+
+## v0.98.1 — 2026-12-22
+
+- Fix undo after a click in a panel. A click on QuickLabel, an arrow, the asset filter, Link to 3D Selection, Interpolation, Max. Gap Size or Max. Freq also recorded two false panel moves. The next Ctrl+Z removed every panel, then undo and redo stayed stuck, so earlier fills and labels could not be undone. Q and D were not affected. The bug was already in v0.97.0.
+- Each of these clicks is now one undo step. Panels stay in place.
+
+## v0.98.0 — 2026-12-22
+
+- QuickLabel starts off, as in Motive. A click in 3D only selects until Q, D or the button turns it on. The choice then stays for every file, view and tab until the app closes. Never saved. Ctrl+Z and Ctrl+Y cover the switch in any view.
+- `--shot-label` turns QuickLabel on by itself.
+- Fix README. Delete removes at once since v0.91.0, no question first.
+
+## v0.97.0 — 2026-12-20
+
+- Conventional Full Body (39) shows LPSI before LASI. Drag names and extras between columns in Reorder. Label Marker and Markersets follow the saved columns across files.
+
+## v0.96.0 — 2026-12-20
+
+- Labeling shows Conventional Full Body (39) in two fixed columns. Extra markers follow each side. Use file order restores this layout.
+- Clear known November defaults on settings load. Keep custom orders. Headless screenshots can read a settings copy with `--settings-file`.
+
+## v0.95.0 — 2026-12-19
+
+- Result — one control row. Q toggles, D enables, Shift+D unlabels. Range popup keeps both lists fixed. Remove legend. Bold panel tabs, layout names and Labeled.
+
+## v0.94.0 — 2026-12-19
+
+- Drag the numbered yellow flags on the GRAPH ruler to adjust the edit range. V sets the start, B sets the end, and Shift+B clears both. Right-drag sideways to zoom time or up and down to zoom values. Shortened the graph hint.
+
+## v0.93.0 — 2026-12-19
+
+- Labeling shows Unlabeled Markers in two columns that grow with the pane. Ctrl and Shift clicks keep the list in place. Click either % to sort low first, high first, then return to name order.
+
+## v0.92.0 — 2026-12-19
+
+- Start Labeling on All. Keep the chosen set when picking markers in 3D, the list or the graph. Turn on Link to 3D Selection to follow the 3D pick. QuickLabel keeps the visible name order.
+
+## v0.91.0 — 2026-12-18
+
+- Delete selected marker samples immediately in the yellow range or across the whole take when no range is set. Ctrl+Z restores all removed samples in one step.
+
 ## v0.90.0 — 2026-12-15
 
 - Tracks → Merge Up keeps the upper name. Merge Down keeps the lower name. Pick either row first. Fill empty frames from the other row. At overlaps keep the surviving row’s XYZ (inferred) and move the other points to FKA. Yellow limits the edit. Undo once.

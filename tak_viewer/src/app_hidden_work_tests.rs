@@ -304,7 +304,7 @@ fn hidden_work_explicit_shared_emg_wakes_only_hidden_owner_including_late_subscr
             follower.show_shared_file(shared.clone(), 8, 1.0, 0.0);
             if late_subscription {
                 // Demand exists before the hidden scheduler has subscribed this owner.
-                follower.devices.request_emg = true;
+                follower.graph.request_emg = true;
                 follower.request_emg(&ctx);
             }
             let idle_tab = app.new_layout_tab();
@@ -323,7 +323,7 @@ fn hidden_work_explicit_shared_emg_wakes_only_hidden_owner_including_late_subscr
             app.refresh_hidden_work();
             app.hidden_work.visits.clear();
             if !late_subscription {
-                app.views[0].devices.request_emg = true;
+                app.views[0].graph.request_emg = true;
                 app.views[0].request_emg(&ctx);
             }
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -375,7 +375,7 @@ fn hidden_work_explicit_shared_emg_wakes_only_hidden_owner_including_late_subscr
             app.poll_hidden_file_work(&ctx);
             app.hidden_work.visits.clear();
             for _ in 0..100 {
-                app.views[0].devices.request_emg = true;
+                app.views[0].graph.request_emg = true;
                 app.views[0].request_emg(&ctx);
                 app.poll_overlays(&ctx);
                 app.poll_hidden_file_work(&ctx);

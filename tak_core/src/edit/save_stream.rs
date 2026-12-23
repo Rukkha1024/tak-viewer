@@ -1,10 +1,12 @@
 //! Save passthrough: deferred samples travel source -> bounded buffer -> output only.
 use super::*;
+use crate::edit::rescue::Rescue;
 use crate::edit::source::{Source,Stream};
 
 pub(super) struct Data {
     source: Source,
-    file: File,
+    /// The source file. None when every record comes from memory.
+    file: Option<File>,
     streams: Vec<Stream>,
     table: Value,
     tail: Vec<u8>,
@@ -15,22 +17,8 @@ impl Data {
     pub fn read(path:&Path,snapshot:&DocumentSnapshot)->Result<Self,EditError>{
         let source=Source::read(path)?;
         let file=File::open(path).map_err(error)?;
-        let mut streams=source.streams.iter().filter(|s|s.name!=takm::CAMERA_STREAM || source.seal.is_some()).cloned().collect::<Vec<_>>();
-        let ni=streams.iter().position(|s|s.name=="Nodes.dat").ok_or(EditError::UnsupportedLayout)?;
-        let ci=streams.iter().position(|s|s.name=="Channels.dat").ok_or(EditError::UnsupportedLayout)?;
-        let (nodes,channels)=serialize_markers(snapshot,&streams[ni].bytes,&streams[ci].bytes)?;
-        // Analog records stay in order. Their new positions may move after marker edits.
-        let old=tak::channels::iter_channel_inventory(&streams[ci].bytes).map_err(error)?;
-        let new=tak::channels::iter_channel_inventory(&channels).map_err(error)?;
-        let mut moved=Vec::new();
-        for &(a,b) in &streams[ci].deferred {
-            let rec=old.iter().find(|r|r.data_start as u64==a && r.data_end as u64==b).ok_or(EditError::UnsupportedLayout)?;
-            let occurrence=old.iter().take_while(|r|r.start!=rec.start).filter(|r|r.uid==rec.uid && r.name==rec.name && r.kind==rec.kind).count();
-            let other=new.iter().filter(|r|r.uid==rec.uid && r.name==rec.name && r.kind==rec.kind).nth(occurrence).ok_or(EditError::UnsupportedLayout)?;
-            if other.data_end-other.data_start != (b-a) as usize {return Err(EditError::UnsupportedLayout);}
-            moved.push((other.data_start as u64,other.data_end as u64));
-        }
-        streams[ni].bytes=nodes;streams[ci].bytes=channels;streams[ci].deferred=moved;
+        let mut streams=Self::kept(&source);
+        Self::put_markers(&mut streams,snapshot)?;
         let mut tail=Vec::new();
         let table=if let Some(table)=&source.table {
             if let Some(raw) = &source.v2_tail {
@@ -56,7 +44,76 @@ impl Data {
                 "source":{"name":path.file_name().unwrap_or_default().to_string_lossy(),"size":source.len,"sha256":"0".repeat(64)},
                 "streams":[],"dropped":dropped})
         };
-        Ok(Self{source,file,streams,table,tail,output_table:None,output_seal:None})
+        Ok(Self{source,file:Some(file),streams,table,tail,output_table:None,output_seal:None})
+    }
+
+    /// The same document with nothing read from disk: the opened file is gone or not it anymore.
+    pub fn from_memory(rescue:&Rescue,list:&[comments::Comment],snapshot:&DocumentSnapshot)->Result<Self,EditError>{
+        if let Some(what)=rescue.missing(){
+            return Err(error(format!("원본이 바뀌기 전에 {what}을 다 읽지 못해서, 빠진 것 없는 파일을 만들 수 없어요. 원본을 원래 이름과 내용으로 돌려놓으면 저장할 수 있어요.")));
+        }
+        let old=&rescue.source;
+        let filled=rescue.filled.get();
+        let mut original=old.streams.clone();
+        let mut samples=filled.into_iter().flat_map(|f|&f.samples);
+        for s in &mut original {
+            match s.name.as_str() {
+                "Nodes.dat"=>s.bytes=rescue.creation.nodes().to_vec(),
+                "Channels.dat"=>s.bytes=rescue.creation.channels().to_vec(),
+                _=>{}
+            }
+            for (a,b) in std::mem::take(&mut s.deferred) {
+                let from=samples.next().filter(|f|f.len() as u64==b-a).ok_or(EditError::UnsupportedLayout)?;
+                s.bytes.get_mut(a as usize..b as usize).ok_or(EditError::UnsupportedLayout)?.copy_from_slice(from);
+            }
+        }
+        let source=Source{streams:original,table:old.table.clone(),header:old.header.clone(),table_bytes:old.table_bytes.clone(),
+            seal:old.seal,archive_digest:old.archive_digest,tail_start:old.tail_start,v2_tail:None,len:old.len};
+        let mut streams=Self::kept(&source);
+        Self::put_markers(&mut streams,snapshot)?;
+        let secs=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_secs() as i64);
+        let now=comments::iso_time(comments::civil_from_unix(secs),0);
+        let table=match (&source.table,filled) {
+            (Some(table),_)=>table.clone(),
+            (None,Some(filled))=>json!({"format":"takm","layout":takm::LAYOUT,"made_by":format!("tak_viewer {}",env!("CARGO_PKG_VERSION")),
+                "made_at":now,"source":{"name":rescue.name,"size":source.len,"sha256":filled.source_sha},"streams":[],
+                "dropped":filled.dropped.iter().map(|(name,index,size,sha)|json!({"name":name,"index":index,"size":size,"sha256":sha})).collect::<Vec<_>>()}),
+            (None,None)=>return Err(EditError::UnsupportedLayout),
+        };
+        Ok(Self{tail:rescue.comment_tail(list,&now),source,file:None,streams,table,output_table:None,output_seal:None})
+    }
+
+    pub fn add_comments(&mut self,events:&[comments::Event]){
+        if events.is_empty() {return;}
+        // A write reported as failed can still have reached the file.
+        let known:HashSet<_>=comments::parse(&String::from_utf8_lossy(&self.tail)).events.into_iter().filter_map(|e|e.operation).collect();
+        if !self.tail.is_empty() && !self.tail.ends_with(b"\n") {self.tail.extend_from_slice(b"\r\n");}
+        for event in events.iter().filter(|e|e.operation.as_ref().is_none_or(|token|!known.contains(token))) {
+            self.tail.extend_from_slice(comments::encode(event).as_bytes());
+        }
+    }
+
+    fn kept(source:&Source)->Vec<Stream>{
+        source.streams.iter().filter(|s|s.name!=takm::CAMERA_STREAM || source.seal.is_some()).cloned().collect()
+    }
+
+    fn put_markers(streams:&mut [Stream],snapshot:&DocumentSnapshot)->Result<(),EditError>{
+        let ni=streams.iter().position(|s|s.name=="Nodes.dat").ok_or(EditError::UnsupportedLayout)?;
+        let ci=streams.iter().position(|s|s.name=="Channels.dat").ok_or(EditError::UnsupportedLayout)?;
+        let (nodes,channels)=serialize_markers(snapshot,&streams[ni].bytes,&streams[ci].bytes)?;
+        // Analog records stay in order. Their new positions may move after marker edits.
+        let old=tak::channels::iter_channel_inventory(&streams[ci].bytes).map_err(error)?;
+        let new=tak::channels::iter_channel_inventory(&channels).map_err(error)?;
+        let mut moved=Vec::new();
+        for &(a,b) in &streams[ci].deferred {
+            let rec=old.iter().find(|r|r.data_start as u64==a && r.data_end as u64==b).ok_or(EditError::UnsupportedLayout)?;
+            let occurrence=old.iter().take_while(|r|r.start!=rec.start).filter(|r|r.uid==rec.uid && r.name==rec.name && r.kind==rec.kind).count();
+            let other=new.iter().filter(|r|r.uid==rec.uid && r.name==rec.name && r.kind==rec.kind).nth(occurrence).ok_or(EditError::UnsupportedLayout)?;
+            if other.data_end-other.data_start != (b-a) as usize {return Err(EditError::UnsupportedLayout);}
+            moved.push((other.data_start as u64,other.data_end as u64));
+        }
+        streams[ni].bytes=nodes;streams[ci].bytes=channels;streams[ci].deferred=moved;
+        Ok(())
     }
     pub fn write(
         &mut self, file: &mut File, save_v2: bool,
@@ -104,11 +161,12 @@ impl Data {
             }
         }
         copies.sort_unstable();
-        let before=self.file.metadata().map_err(error)?;
+        if let Some(from)=&self.file {
+        let before=from.metadata().map_err(error)?;
         let mut hash=Sha256::new();let mut buffer=vec![0;64*1024];let mut off=0;let mut first=0;
         while (self.source.table.is_none() || !copies.is_empty()) && off<self.source.len {
             let n=(self.source.len-off).min(buffer.len() as u64) as usize;let chunk=&mut buffer[..n];
-            tak::fast_read::read_exact_at(&self.file,chunk,off).map_err(error)?;hash.update(&*chunk);
+            tak::fast_read::read_exact_at(from,chunk,off).map_err(error)?;hash.update(&*chunk);
             while first<copies.len() && copies[first].1<=off {first+=1;}
             for &(a,b,dest) in copies[first..].iter().take_while(|c|c.0<off+n as u64){
                 let lo=a.max(off);let hi=b.min(off+n as u64);
@@ -116,9 +174,10 @@ impl Data {
             }
             off+=n as u64;
         }
-        let after=self.file.metadata().map_err(error)?;
+        let after=from.metadata().map_err(error)?;
         if (before.len(),before.modified().ok())!=(after.len(),after.modified().ok()){return Err(conflict());}
         if self.source.table.is_none(){self.table["source"]["sha256"]=format!("{:x}",hash.finalize()).into();}
+        }
         file.seek(SeekFrom::Start(0)).map_err(error)?;
         self.table["streams"]=entries.into();
         let template=serde_json::to_vec(&self.table).map_err(error)?;

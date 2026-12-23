@@ -62,12 +62,34 @@ pub(super) fn label_key(marker: &MarkerView, group: GroupKind) -> Option<LabelKe
 }
 
 enum CatalogRow {
-    Group(String, Vec<CatalogRow>),
+    /// Names of the left column, then of the right one, and how many are on the left.
+    Group(String, Vec<CatalogRow>, usize),
     Label(String, LabelKey),
 }
 
+#[cfg(test)]
+pub(super) fn check_columns(state: &LabelingState, data: &ViewData, expected: &[i32]) {
+    let rows = label_catalog(state, data);
+    let labels = rows.iter().find_map(|row| match row {
+        CatalogRow::Group(_, labels, _) => Some(labels),
+        _ => None,
+    }).unwrap();
+    assert_eq!(labels.iter().filter_map(|r| match r {
+        CatalogRow::Label(_, key) => Some(key.slot),
+        _ => None,
+    }).collect::<Vec<_>>(), expected);
+}
+
+/// An open menu with these names in one set: `R…` on the right.
+#[cfg(test)]
+pub(super) fn use_names(app: &mut TakViewerApp, names: &[String]) {
+    let labels = names.iter().zip(1..).map(|(name, slot)| CatalogRow::Label(name.clone(), LabelKey { parent: [90; 16], slot })).collect();
+    let left = names.iter().filter(|name| !name.starts_with('R')).count();
+    app.scene_marker_menu.catalog = Some(vec![CatalogRow::Group("Set".into(), labels, left)]);
+}
+
 fn label_catalog(state: &LabelingState, data: &ViewData) -> Vec<CatalogRow> {
-    // live2 §5. Ignore display filters, coverage sort and manual row order.
+    // Ignore display filters and coverage sort.
     let mut labels: Vec<_> = state.groups.iter().flat_map(|group| &group.labels)
         .filter_map(|row| Some((row.key?, &row.name))).collect();
     labels.sort_by_key(|(key, _)| state.inventory.get(key).copied().unwrap_or(usize::MAX));
@@ -83,7 +105,20 @@ fn label_catalog(state: &LabelingState, data: &ViewData) -> Vec<CatalogRow> {
             }
         }
         if !children.is_empty() {
-            rows.push(CatalogRow::Group(asset.name.clone(), children));
+            // The two columns of Labeling.
+            let left = if let Some(columns) = state.conventional_columns(asset.uid) {
+                let slots = columns.concat();
+                children.sort_by_key(|row| match row {
+                    CatalogRow::Label(_, key) => slots.iter().position(|&s| s == key.slot).unwrap_or(usize::MAX),
+                    _ => usize::MAX,
+                });
+                columns[0].len().min(children.len())
+            } else {
+                let right = |row: &CatalogRow| matches!(row, CatalogRow::Label(name, _) if name.starts_with('R'));
+                children.sort_by_key(right);
+                children.iter().filter(|row| !right(row)).count()
+            };
+            rows.push(CatalogRow::Group(asset.name.clone(), children, left));
         }
     }
     for (key, name) in labels {
@@ -94,40 +129,77 @@ fn label_catalog(state: &LabelingState, data: &ViewData) -> Vec<CatalogRow> {
     rows
 }
 
-fn show_labels(ui: &mut Ui, rows: &[CatalogRow]) -> Option<LabelKey> {
-    const WIDTH: f32 = 200.0;
-    ui.set_width(WIDTH);
+const LIST_WIDTH: f32 = 200.0;
+const NAME_WIDTH: f32 = 104.0;
+
+/// `left`: the rows are names in two columns, this many of them on the left.
+fn show_labels(ui: &mut Ui, rows: &[CatalogRow], left: Option<usize>) -> Option<LabelKey> {
+    let gap = ui.spacing().item_spacing;
+    let left = left.unwrap_or(rows.len());
+    let two = left < rows.len() && left > 0;
+    let lines = if two { left.max(rows.len() - left) } else { rows.len() };
+    let width = if two { 2.0 * NAME_WIDTH + gap.x } else { LIST_WIDTH };
+    ui.set_width(width);
     if rows.is_empty() {
         ui.label("이 파일에 붙일 라벨이 없어요.");
         return None;
     }
     let row_height = ui.spacing().interact_size.y;
-    ScrollArea::vertical()
-        .max_height(285.0)
-        .show_rows(ui, row_height, rows.len(), |ui, visible| {
-            let mut label = None;
-            for row in &rows[visible] {
-                match row {
-                    CatalogRow::Group(name, children) => {
-                        if let Some(key) = ui.menu_button(name, |ui| show_labels(ui, children)).inner.flatten() {
-                            label = Some(key);
-                        }
-                    }
-                    CatalogRow::Label(name, key) => {
-                        let response = ui.add_sized(
-                            [ui.available_width(), row_height],
-                            Button::new(name).truncate(),
-                        );
-                        if response.on_hover_text(name).clicked() {
-                            label = Some(*key);
-                            ui.close_menu();
-                        }
-                    }
-                }
+    // egui moves the popup up to keep it in the window, so only the window limits its height.
+    let room = ui.ctx().screen_rect().height() - egui::Frame::menu(ui.style()).total_margin().sum().y - 8.0;
+    // A new popup starts 400 points high at most and keeps its size.
+    ui.set_max_height(room);
+    let mut area = ScrollArea::vertical().max_height(room);
+    if lines as f32 * (row_height + gap.y) - gap.y > room {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+        ui.set_width(width + ui.spacing().scroll.allocated_width());
+    }
+    area.show_rows(ui, row_height, lines, |ui, visible| {
+        let mut label = None;
+        for line in visible {
+            if !two {
+                label = label.or(show_label(ui, &rows[line], width, row_height));
+                continue;
             }
-            label
-        })
-        .inner
+            ui.horizontal(|ui| {
+                match rows[..left].get(line) {
+                    Some(row) => label = label.or(show_label(ui, row, NAME_WIDTH, row_height)),
+                    None => { ui.allocate_space(egui::vec2(NAME_WIDTH, row_height)); }
+                }
+                if let Some(row) = rows[left..].get(line) {
+                    label = label.or(show_label(ui, row, NAME_WIDTH, row_height));
+                }
+            });
+        }
+        label
+    }).inner
+}
+
+fn show_label(ui: &mut Ui, row: &CatalogRow, width: f32, height: f32) -> Option<LabelKey> {
+    match row {
+        CatalogRow::Group(name, children, left) => {
+            ui.menu_button(name, |ui| show_labels(ui, children, Some(*left))).inner.flatten()
+        }
+        CatalogRow::Label(name, key) => {
+            let response = ui.add_sized([width, height], Button::new(name).truncate());
+            let clicked = response.on_hover_text(name).clicked();
+            if clicked { ui.close_menu(); }
+            clicked.then_some(*key)
+        }
+    }
+}
+
+/// Where the menu's right edge must seem to be for egui to open the label lists beside it: they
+/// go to the left of the menu when both lists do not fit on its right.
+fn label_menu_edge(ui: &Ui, menu: egui::Rect) -> f32 {
+    let screen = ui.ctx().screen_rect();
+    let gap = ui.spacing().menu_spacing;
+    let frame = egui::Frame::menu(ui.style()).total_margin().sum().x;
+    let names = 2.0 * NAME_WIDTH + ui.spacing().item_spacing.x + frame;
+    let both = LIST_WIDTH + frame + names + 2.0 * gap;
+    if menu.right() + both <= screen.right() { return menu.right(); }
+    (menu.left() - LIST_WIDTH - frame - 2.0 * gap).min(screen.right() - both).max(screen.left() - gap)
 }
 
 fn marker_info(ui: &mut Ui, marker: &MarkerView, frame: i64) {
@@ -263,6 +335,7 @@ impl TakViewerApp {
             && !self.marker_job_running(slot)
             && !self.marker_saving(slot);
         let mut catalog = self.scene_marker_menu.catalog.take();
+        let state = root.as_ref().map(|root| root.menu_state.clone());
         root.show(response, |ui| {
             self.scene_marker_menu.drawn = true;
             ui.label(RichText::new(format!("Selected Markers ({})", selection.count)).strong());
@@ -289,10 +362,16 @@ impl TakViewerApp {
             } else {
                 self.log_notice("marker_info", None);
             }
+            let can_label = can_edit && !self.labeling_reorder;
+            if let Some(state) = &state {
+                // egui places a submenu by this edge and sets it again after drawing.
+                let mut state = state.write();
+                state.rect.max.x = label_menu_edge(ui, state.rect);
+            }
             let label = ui
-                .add_enabled_ui(can_edit && selection.source.is_some(), |ui| {
+                .add_enabled_ui(can_label && selection.source.is_some(), |ui| {
                     ui.menu_button("Label Marker", |ui| {
-                        if !can_edit || selection.source.is_none() {
+                        if !can_label || selection.source.is_none() {
                             ui.close_menu();
                             return None;
                         }
@@ -300,10 +379,16 @@ impl TakViewerApp {
                             self.refresh_marker_ui(slot);
                             label_catalog(&self.marker_ui[slot].labeling, &data)
                         });
-                        show_labels(ui, rows)
+                        show_labels(ui, rows, None)
                     })
                 })
                 .inner;
+
+            if self.labeling_reorder {
+                // Not a hover text: the open Marker Info submenu beside it would keep that hidden.
+                ui.add(egui::Label::new(RichText::new(crate::ui::labeling::LABEL_REORDER).size(11.0)
+                    .color(crate::ui::theme::TEXT_DIM)).extend());
+            }
 
             let action = if let Some(key) = label.inner.flatten() {
                 Some(Action::Label(key))

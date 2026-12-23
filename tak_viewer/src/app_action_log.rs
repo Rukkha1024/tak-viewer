@@ -106,13 +106,16 @@ impl MotionKind {
     }
 }
 
+/// Value zoom of each lane of each GRAPH cell.
+type CellScales = [[f64; graph::conveniences::MAX_LANES]; crate::graph_cells::MAX_CELLS];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Measure {
     Frame(i64),
     Camera(Camera),
     Range(Option<(i64, i64)>),
     GraphTime([Option<(f64, f64)>; 4]),
-    GraphValue([[f64; 3]; 2]),
+    GraphValue(CellScales),
     GraphScroll(f32),
 }
 
@@ -124,7 +127,10 @@ impl Measure {
             Self::Range(bounds) => json!(bounds),
             Self::GraphTime(extents) => json!({"tracks": extents[0], "channels": extents[1],
                 "floating_marker": extents[2], "floating_plate": extents[3]}),
-            Self::GraphValue(extents) => json!({"channels": extents[0], "combined": extents[1]}),
+            // Zoomed cells only: place in reading order from 1, scale of each lane.
+            Self::GraphValue(cells) => json!({"cells": cells.iter().enumerate()
+                .filter(|(_, scales)| scales.iter().any(|s| *s != 1.0))
+                .map(|(at, scales)| json!({"cell": at + 1, "scales": scales})).collect::<Vec<_>>()}),
             Self::GraphScroll(offset) => json!(offset),
         }
     }
@@ -138,7 +144,7 @@ struct Motion {
     range: views::Range,
     working: (i64, i64),
     graph_time: [Option<(f64, f64)>; 4],
-    graph_value: [[f64; 3]; 2],
+    graph_value: CellScales,
     graph_scroll: (f32, Option<usize>),
 }
 
@@ -162,7 +168,7 @@ impl Motion {
                     )
                 }),
             ],
-            graph_value: view.graph_view.zoom_scales(),
+            graph_value: view.graph.zoom_scales(),
             graph_scroll: (view.tracks.scroll_offset(), view.primary),
         })
     }

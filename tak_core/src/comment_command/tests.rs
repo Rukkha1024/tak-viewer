@@ -362,7 +362,7 @@ fn cuts_tail_before_append_and_lists_real_timestamps_and_bad_rows() {
     let output: Value = serde_json::from_slice(&fs::read(out).unwrap()).unwrap();
     assert_eq!(
         output["comments"],
-        json!([{"id":1,"markers":[],"start":3,"end":4,
+        json!([{"number":1,"id":1,"markers":[],"start":3,"end":4,
         "type":"Jitter","type_meaning":null,"text":"edited","time":"edited-time","by":"viewer"}])
     );
     assert_eq!(output["cut_tail"], false);
@@ -493,7 +493,7 @@ fn directory_list_preserves_the_single_shape_and_reports_writer_and_tail_damage(
         plain,
         json!({
             "file": a.display().to_string(),
-            "comments": [{"id":1,"markers":["LKNE","RKNE"],"start":0,"end":299,
+            "comments": [{"number":1,"id":1,"markers":["LKNE","RKNE"],"start":0,"end":299,
                           "type":"Range bad","type_meaning":"this frame range is not normal","text":"check","time":TIME,"by":"agent"}],
             "skipped_lines":2,"malformed_lines":1,"cut_tail":true,
         })
@@ -600,4 +600,37 @@ fn custom_cli_types_are_validated_and_capture_the_meaning_at_add_time() {
     assert!(rows[1]["type_meaning"].is_null());
     assert_eq!(rows[2]["type_meaning"], "this frame range is normal");
     assert!(fs::read(path).unwrap().starts_with(&before));
+}
+
+#[test]
+fn lists_and_receipts_give_the_shown_number_next_to_the_id() {
+    let (dir, path) = fixture("comment_command_number");
+    let comment = |id, start| Comment {
+        id, markers: vec![], start, end: start, comment_type: String::new(), type_meaning: None, text: format!("row {start}"),
+    };
+    let event = |kind, id, start| Event::of(kind, &comment(id, start), TIME.into(), "a.takm".into());
+    takm::append_events(&path, &[
+        event(Kind::Add, 1, 1), event(Kind::Add, 1025, 2), event(Kind::Add, 2049, 3), event(Kind::Add, 2049, 4),
+        event(Kind::Delete, 1, 1),
+    ]).unwrap();
+    let pairs = |rows: &Value| rows.as_array().unwrap().iter()
+        .map(|row| (row["number"].as_u64(), row["id"].as_u64())).collect::<Vec<_>>();
+    let expected = [(Some(1), Some(1025)), (Some(2), Some(2049)), (Some(3), Some(2049))];
+    assert_eq!(pairs(&serde_json::to_value(list(&path).unwrap()).unwrap()["comments"]), expected);
+
+    let rows = br#"[{"markers":[],"start":2,"end":2,"text":"row 2"},{"markers":[],"start":9,"end":9,"text":"new"},{"markers":[],"start":9,"end":9,"text":"new"}]"#;
+    let dry = AddOptions { dry_run: true, ..Default::default() };
+    let plan = serde_json::to_value(add(&path, rows, dry, || unreachable!()).unwrap()).unwrap();
+    assert_eq!(pairs(&plan["added"]), [(None, None)]);
+    assert_eq!(pairs(&plan["skipped_existing"]), [(Some(1), Some(1025)), (None, None)]);
+    let done = serde_json::to_value(add_default(&path, rows).unwrap()).unwrap();
+    assert_eq!(done["added"][0]["number"], 4);
+    assert!(done["added"][0]["id"].as_u64().unwrap() > 2049);
+
+    // A filter hides rows. It does not renumber the ones left.
+    let (batch, failed) = batch::list(vec![path.clone()], Some("agent"));
+    assert!(!failed);
+    let batch = serde_json::to_value(batch).unwrap();
+    assert_eq!(batch[0]["comments"][0]["number"], 4);
+    drop(dir);
 }

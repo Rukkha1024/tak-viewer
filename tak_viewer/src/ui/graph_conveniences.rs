@@ -1,14 +1,17 @@
-use super::{theme, Lane};
-use eframe::egui::{self, RichText, Ui};
+use super::Lane;
+use eframe::egui::{self, Ui};
 use tak_core::tak::Uid;
 use tak_core::view_data::ViewData;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ValueZoom([f64; 3]);
+pub(crate) struct ValueZoom([f64; MAX_LANES]);
+
+/// Lanes of one graph: a force plate has six.
+pub(crate) const MAX_LANES: usize = 6;
 
 impl Default for ValueZoom {
     fn default() -> Self {
-        Self([1.0; 3])
+        Self([1.0; MAX_LANES])
     }
 }
 
@@ -20,7 +23,7 @@ impl ValueZoom {
     }
 
     pub(crate) fn bounds(&self, lane: usize, (lo, hi): (f64, f64)) -> (f64, f64) {
-        let scale = self.0[lane];
+        let scale = self.0.get(lane).copied().unwrap_or(1.0);
         if scale == 1.0 || !lo.is_finite() {
             return (lo, hi);
         }
@@ -36,6 +39,20 @@ impl ValueZoom {
     pub(crate) fn is_auto(&self) -> bool {
         *self == Self::default()
     }
+
+    /// One per lane, 1 = automatic. For the action log.
+    pub(crate) fn scales(&self) -> [f64; MAX_LANES] {
+        self.0
+    }
+
+    /// The same lines keep their zoom when a cell shows others. `from`, `to`: line of each lane.
+    pub(crate) fn follow_lines(&mut self, from: &[usize], to: &[usize]) {
+        let old = self.0;
+        self.0 = std::array::from_fn(|lane| {
+            let line = to.get(lane);
+            line.and_then(|line| from.iter().position(|l| l == line)).and_then(|at| old.get(at).copied()).unwrap_or(1.0)
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -47,6 +64,11 @@ pub(crate) struct LockedSelection {
 impl LockedSelection {
     pub(crate) fn new(data: &ViewData, shown: &[usize], total: usize) -> Self {
         Self { markers: shown.iter().map(|&i| (i, data.markers[i].uid)).collect(), total }
+    }
+
+    /// The locked markers of this file as it is now, looked up by UID.
+    pub(crate) fn now(&self, data: &ViewData) -> Vec<usize> {
+        self.markers.iter().filter_map(|(_, uid)| data.markers.iter().position(|m| m.uid == *uid)).collect()
     }
 
     pub(crate) fn shown(
@@ -68,26 +90,10 @@ impl LockedSelection {
     }
 }
 
+/// Of one view: its GRAPH cells that follow the selection stay on these markers.
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) lock: Option<LockedSelection>,
-    channels: ValueZoom,
-    combined: ValueZoom,
-}
-
-impl State {
-    pub(crate) fn zoom_scales(&self) -> [[f64; 3]; 2] {
-        [self.channels.0, self.combined.0]
-    }
-
-    pub(crate) fn zoom(&mut self, combined: bool) -> &mut ValueZoom {
-        if combined { &mut self.combined } else { &mut self.channels }
-    }
-
-    pub(crate) fn reset_zoom(&mut self) {
-        self.channels = ValueZoom::default();
-        self.combined = ValueZoom::default();
-    }
 }
 
 /// Keep sample storage and curve colors. The painter takes one primary lane and
@@ -97,12 +103,6 @@ pub(in crate::ui) fn combine(sets: impl IntoIterator<Item = Vec<Lane>>) -> impl 
         let mut lanes = lanes.into_iter();
         std::array::from_fn::<_, 3, _>(|_| lanes.next().into_iter().collect())
     })
-}
-
-pub(in crate::ui) fn axis_legend(ui: &mut Ui) {
-    for (axis, color) in [("X", theme::AXIS_X), ("Y", theme::AXIS_Y), ("Z", theme::AXIS_Z)] {
-        ui.label(RichText::new(axis).small().strong().color(color));
-    }
 }
 
 pub(crate) fn fit_button(ui: &mut Ui, has_range: bool) -> bool {
@@ -115,15 +115,14 @@ pub(crate) fn fit_button(ui: &mut Ui, has_range: bool) -> bool {
     clicked
 }
 
-pub(crate) fn auto_button(ui: &mut Ui, zoom: &mut ValueZoom) {
-    if ui.add_enabled(!zoom.is_auto(), egui::Button::new("Auto Extents").small())
+pub(crate) fn auto_button(ui: &mut Ui, zoomed: bool, before: impl FnOnce() -> serde_json::Value) -> bool {
+    let clicked = ui.add_enabled(zoomed, egui::Button::new("Auto Extents").small())
         .on_hover_text("Reset value zoom")
-        .clicked()
-    {
-        crate::app::action_log::ui_action(ui.ctx(), "graph_value", "Auto Extents", ||
-            serde_json::json!({"before": zoom.0, "after": [1.0, 1.0, 1.0]}));
-        *zoom = ValueZoom::default();
+        .clicked();
+    if clicked {
+        crate::app::action_log::ui_action(ui.ctx(), "graph_value", "Auto Extents", || serde_json::json!({"before": before()}));
     }
+    clicked
 }
 
 pub(crate) fn lock_button(ui: &mut Ui, locked: bool, available: bool) -> bool {

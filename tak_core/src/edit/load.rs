@@ -24,9 +24,9 @@ impl PreparedInput {
     pub fn read_local_edit(
         path: &Path,
         canonical: std::path::PathBuf,
-    ) -> Result<(PreparedInput, super::save::FileVersion, super::label::CreationStreams), EditError> {
-        let (input, version, creation, _) = Self::read_local_edit_with_check(path, canonical, false)?;
-        Ok((input, version, creation))
+    ) -> Result<(PreparedInput, super::save::FileVersion, std::sync::Arc<super::label::CreationStreams>), EditError> {
+        let (input, version, rescue, _) = Self::read_local_edit_with_check(path, canonical, false)?;
+        Ok((input, version, rescue.creation().clone()))
     }
 
     /// Keep a native read plan only for a prepared press. Save still uses the ordinary version.
@@ -34,21 +34,14 @@ impl PreparedInput {
         path: &Path,
         canonical: std::path::PathBuf,
         check: bool,
-    ) -> Result<(Self, super::save::FileVersion, super::label::CreationStreams, Option<super::NativeContentCheck>), EditError> {
+    ) -> Result<(Self, super::save::FileVersion, super::rescue::Rescue, Option<super::NativeContentCheck>), EditError> {
         let mut layout = None;
-        let mut source = super::source::Source::read_with_layout(path, check.then_some(&mut layout))?;
+        let source = super::source::Source::read_with_layout(path, check.then_some(&mut layout))?;
         let version = super::save::FileVersion::from_edit_source(canonical, &source)?;
         let (input, _) = Self::from_source(path, &source)?;
         let content = layout.and_then(|layout| super::NativeContentCheck::new(&source, layout));
-        let mut take_bytes = |name| {
-            let stream = source.streams.iter_mut().find(|s| s.name == name)
-                .ok_or(EditError::UnsupportedLayout)?;
-            Ok(std::mem::take(&mut stream.bytes))
-        };
-        let creation = super::label::CreationStreams::from_streams(
-            take_bytes("Nodes.dat")?, take_bytes("Channels.dat")?,
-        );
-        Ok((input, version, creation, content))
+        let rescue = super::rescue::Rescue::new(path, source, version.clone())?;
+        Ok((input, version, rescue, content))
     }
 
     fn from_source(path: &Path, source: &super::source::Source) -> Result<(PreparedInput, Take), EditError> {

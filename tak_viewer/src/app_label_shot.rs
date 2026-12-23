@@ -1,6 +1,6 @@
 //! Headless screenshots of in-memory QuickLabel actions.
 use super::{egui, Pane, TakViewerApp};
-use crate::ui::labeling::LabelingAction;
+use crate::ui::labeling::{LabelingAction, LabelingMode};
 use std::sync::OnceLock;
 use tak_core::edit::{LabelKey, Revision};
 
@@ -159,6 +159,8 @@ impl TakViewerApp {
             same_label: source == track_uid,
         });
         self.show_pane(Pane::Labeling);
+        // The window starts in pointer mode; this hook shows QuickLabel at work.
+        self.labeling_mode = LabelingMode::QuickLabel;
         self.labeling_action(
             ctx,
             slot,
