@@ -69,7 +69,8 @@ fn view_menu(ctx: &egui::Context, app: &mut TakViewerApp, item: &str) {
     // The menu is painted last, over panel texts of the same name.
     let at = text_rects(&out, item).last().unwrap_or_else(|| panic!("no {item} in the View menu")).center();
     click_at(ctx, app, at);
-    // The menu stays open after a check box: a click on the empty menu bar closes it.
+    // The menu stays open after a check box: a click on the empty top bar (between the panel
+    // buttons and the side icons) closes it.
     click_at(ctx, app, egui::pos2(800.0, 10.0));
     settle(ctx, app);
 }
@@ -197,7 +198,7 @@ fn opening_graph_widens_a_narrow_explorer_column_once_and_undo_restores_it() {
     assert!(front(&app, Pane::Explorer) && front(&app, Pane::Selected) && !dock::has(&app.dock, Pane::Devices));
     let (shape, scene, right) = (dock::shape(&app.dock), app.views[0].scene_rect, place_of(&app, Pane::Labeling));
     app.quiet();
-    view_menu(&ctx, &mut app, "Graph");
+    press_bar(&ctx, &mut app, "Graph");
     let graph = place_of(&app, Pane::Graph);
     assert!(front(&app, Pane::Graph) && graph == place_of(&app, Pane::Explorer) && near(graph.width(), 480.0), "{graph:?}");
     assert!(near(place_of(&app, Pane::Labeling).left(), right.left()));
@@ -214,7 +215,7 @@ fn opening_graph_widens_a_narrow_explorer_column_once_and_undo_restores_it() {
     let width = place_of(&app, Pane::Graph).width();
     assert!(width < 400.0, "{width}");
     close_graph_tab(&ctx, &mut app);
-    view_menu(&ctx, &mut app, "Graph");
+    press_bar(&ctx, &mut app, "Graph");
     assert!(near(place_of(&app, Pane::Graph).width(), width));
 }
 
@@ -228,7 +229,7 @@ fn the_tab_put_in_for_devices_widens_on_its_first_look_only() {
     app = restarted(&mut app).1;
     close_graph_tab(&ctx, &mut app);
     let (ctx, mut app) = restarted(&mut app);
-    view_menu(&ctx, &mut app, "Graph");
+    press_bar(&ctx, &mut app, "Graph");
     assert!(near(place_of(&app, Pane::Graph).width(), 480.0));
 
     let ctx = egui::Context::default();
@@ -302,9 +303,9 @@ fn graph_reopens_where_it_was_closed() {
     };
     type Close = fn(&egui::Context, &mut TakViewerApp);
     let by_x: Close = |c, a| close_graph_tab(c, a);
-    let by_menu: Close = |c, a| view_menu(c, a, "Graph");
+    let by_button: Close = |c, a| press_bar(c, a, "Graph");
     for (name, place) in [("left", left), ("bottom", bottom), ("right", right), ("right tab", right_tab), ("window", window)] {
-        for (how, close) in [("x", by_x), ("menu", by_menu)] {
+        for (how, close) in [("x", by_x), ("button", by_button)] {
             for restart in [false, true] {
                 let at = format!("{name}, closed by {how}, restart {restart}");
                 let mut ctx = egui::Context::default();
@@ -324,7 +325,7 @@ fn graph_reopens_where_it_was_closed() {
                 close(&ctx, &mut app);
                 assert!(!dock::has(&app.dock, Pane::Graph), "{at}");
                 if restart { (ctx, app) = restarted(&mut app); }
-                view_menu(&ctx, &mut app, "Graph");
+                press_bar(&ctx, &mut app, "Graph");
                 assert!(front(&app, Pane::Graph), "{at}");
                 let after = rect(&app);
                 assert_eq!(after.0, before.0, "{at}");
@@ -336,12 +337,12 @@ fn graph_reopens_where_it_was_closed() {
 }
 
 #[test]
-fn graph_hidden_with_a_side_opens_from_the_menu_on_that_side() {
+fn graph_hidden_with_a_side_opens_from_its_button_on_that_side() {
     let ctx = egui::Context::default();
     let mut app = started_with(&ctx, old_settings("v0.100.0 hidden_sides"));
     let mut whole: Settings = ron::from_str(old_settings("v0.100.0 side_by_side")).unwrap();
     let (whole, _) = whole.take_layout();
-    view_menu(&ctx, &mut app, "Graph");
+    press_bar(&ctx, &mut app, "Graph");
     assert!(app.hidden.bottom.is_none() && app.hidden.right.is_some());
     assert!(dock::side_open(&app.dock, app.dock_area, Side::Bottom));
     app.toggle_side(Side::Right);
@@ -393,7 +394,7 @@ fn undo_and_reset_layout_keep_the_remembered_place_of_that_arrangement() {
     undo_key(&ctx, &mut app);
     settle(&ctx, &mut app);
     assert_eq!(app.settings.graph_place, place);
-    view_menu(&ctx, &mut app, "Graph");
+    press_bar(&ctx, &mut app, "Graph");
     assert_eq!(dock::shape(&app.dock), shape);
 }
 
@@ -424,11 +425,11 @@ fn box_shows_while_explorer_is_in_front_and_hides_while_graph_is() {
 }
 
 #[test]
-fn view_menu_opens_and_closes_graph_and_floats_it() {
+fn the_top_bar_opens_and_closes_graph_and_the_view_menu_floats_it() {
     let ctx = egui::Context::default();
     let mut app = started_with(&ctx, "()");
-    view_menu(&ctx, &mut app, "Graph");
-    assert!(front(&app, Pane::Graph) && !app.settings.graph_float, "behind EXPLORER: the item shows it");
+    press_bar(&ctx, &mut app, "Graph");
+    assert!(front(&app, Pane::Graph) && !app.settings.graph_float, "behind EXPLORER: the button shows it");
     click_title(&ctx, &mut app, "EXPLORER");
     assert!(!box_shown(&app), "the panel was chosen, so no box");
     view_menu(&ctx, &mut app, "Float Graph");
@@ -438,7 +439,7 @@ fn view_menu_opens_and_closes_graph_and_floats_it() {
     assert!(box_shown(&app) && front(&app, Pane::Explorer), "in front with the box on: floats at once");
     view_menu(&ctx, &mut app, "Float Graph");
     assert!(!box_shown(&app) && front(&app, Pane::Graph));
-    view_menu(&ctx, &mut app, "Graph");
+    press_bar(&ctx, &mut app, "Graph");
     assert!(!dock::has(&app.dock, Pane::Graph));
 }
 

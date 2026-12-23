@@ -15,10 +15,18 @@ pub const ROW_ALT: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x2c);
 pub const MENU_BG: Color32 = Color32::from_rgb(0x3c, 0x3c, 0x3c);
 /// Tab row behind the tabs; a pane title (EXPLORER, LABELS …) sits on it without a tab shape.
 pub const TAB_BAR_BG: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
-/// 3D view tabs that are not the shown one of their place.
+/// Key caps in the controls help and the layout row's + hover (tabs themselves have no box).
 pub const TAB_BG_INACTIVE: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
 pub const TAB_TEXT_ACTIVE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const TAB_TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x8f);
+pub const TAB_UNDERLINE: Color32 = Color32::from_rgb(0xe7, 0xe7, 0xe7);
+pub const TAB_UNDERLINE_W: f32 = 3.0;
+/// Dividers between tabs and the bottom line of the layout and file rows.
+pub const TAB_LINE: Color32 = Color32::from_rgb(0x3c, 0x3c, 0x3c);
+pub const LAYOUT_TAB_DIVIDER_H: f32 = 16.0;
+pub const FILE_TAB_DIVIDER_H: f32 = 14.0;
+/// Close × of tabs that are not shown.
+pub const TAB_CLOSE_DIM: Color32 = Color32::from_rgb(0x6f, 0x6f, 0x6f);
 pub const STATUS_BG: Color32 = Color32::from_rgb(0x00, 0x7a, 0xcc);
 pub const STATUS_TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const HEADER_BG: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
@@ -35,7 +43,7 @@ pub const LABEL_UNTRACKED: Color32 = Color32::from_rgb(0xe0, 0x3c, 0xe0);
 
 // 3D viewport. Settings default background "black"; screenshot ≈ #1c1c1c. Grid default white.
 pub const VIEW_BG: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x1c);
-/// Line on top of the active 3D view's tab, pane borders while dragged (VS Code focus blue).
+/// Edge of the active 3D view, pane borders while dragged (VS Code focus blue).
 pub const ACTIVE_VIEW: Color32 = Color32::from_rgb(0x00, 0x7f, 0xd4);
 /// Where a dragged pane tab or file would land (ACTIVE_VIEW, about 35% opaque).
 pub const DROP_FILL: Color32 = Color32::from_rgba_premultiplied(0x00, 0x2d, 0x4b, 0x5a);

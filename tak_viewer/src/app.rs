@@ -94,6 +94,8 @@ mod window_launch;
 mod scene_modes;
 #[path = "app_graph_tracks.rs"]
 mod graph_tracks;
+#[path = "app_panel_bar.rs"]
+mod panel_bar;
 use crate::workspace::{self, AddRoot, Workspace, MAX_ROOTS};
 use eframe::egui::{self, Key, Modifiers, RichText};
 use egui_dock::{DockArea, DockState};
@@ -1103,7 +1105,7 @@ impl TakViewerApp {
         true
     }
 
-    /// Show a pane (menu "보기", a folder was added): at its first place unless it is open.
+    /// Show a pane (top bar, a folder was added): at its first place unless it is open.
     /// GRAPH opens where it was closed or hidden, the first time beside EXPLORER.
     fn show_pane(&mut self, pane: Pane) {
         let unopened = self.settings.graph_place == Some(dock::GraphPlace::BesideExplorer);
@@ -1127,7 +1129,7 @@ impl TakViewerApp {
         self.labeling_reorder = true;
     }
 
-    /// Close a pane (menu "보기").
+    /// Close a pane (top bar).
     fn hide_pane(&mut self, pane: Pane) {
         if pane == Pane::Graph {
             let place = dock::graph_place(&self.dock, self.dock_area).or_else(|| self.hidden.graph_place());
@@ -3367,29 +3369,7 @@ impl TakViewerApp {
                         }
                     }
                     ui.separator();
-                    ui.label(RichText::new("Panels · Drag titles to move").color(theme::TEXT_DIM));
-                    for (pane, label) in [
-                        (Pane::Explorer, "Explorer"),
-                        (Pane::Labeling, "Labeling"),
-                        (Pane::Markersets, "Markersets"),
-                        (Pane::EditTools, "Edit Tools"),
-                        (Pane::Selected, "Marker Info"),
-                        (Pane::Comments, "Comments"),
-                        (Pane::Graph, "Graph"),
-                    ] {
-                        // Graph behind another tab: a click shows it, like the graph's own button.
-                        let mut on = if pane == Pane::Graph { dock::graph_in_front(&self.dock) } else { dock::has(&self.dock, pane) };
-                        if ui.checkbox(&mut on, label).changed() {
-                            self.log_menu("View", label);
-                            if on && pane == Pane::Graph {
-                                self.set_graph_float(false);
-                            } else if on {
-                                self.show_pane(pane);
-                            } else {
-                                self.hide_pane(pane);
-                            }
-                        }
-                    }
+                    ui.label(RichText::new("Layout").color(theme::TEXT_DIM));
                     let mut float = self.graph_floats();
                     if ui.checkbox(&mut float, "Float Graph").on_hover_text("Turn off to use the Graph panel.").changed() {
                         self.log_menu("View", "Float Graph");
@@ -3439,11 +3419,7 @@ impl TakViewerApp {
                 let menu = crate::update::help_menu(ui, !self.no_persist, update_preview);
                 if menu.controls { self.log_menu("Help", "Controls"); self.show_help = true; }
                 if menu.check { self.log_menu("Help", "Check for Updates"); self.updater.open(ctx); }
-                if let Some(elapsed) = self.action_log.elapsed() {
-                    let seconds = elapsed.as_secs();
-                    ui.label(RichText::new(format!("● Recording {:02}:{:02}", seconds / 60, seconds % 60))
-                        .color(egui::Color32::from_rgb(255, 100, 100)).strong());
-                }
+                self.panel_bar(ui);
                 // Side toggles at the right end (VS Code layout controls): left, bottom, right.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
@@ -4043,6 +4019,8 @@ struct Tabs<'a> {
     lone: [bool; MAX_VIEWS],
     /// Where egui_dock put those views' tabs this frame (`on_tab_button`, before the view).
     tags: [Option<dock::ViewTag>; MAX_VIEWS],
+    /// The tab shown in each place, read before drawing: these get the underline.
+    shown: Vec<Pane>,
     /// The views on screen in reading order (OPEN EDITORS groups) and what a click there asked.
     order: Vec<usize>,
     ed_action: Option<crate::ui::open_editors::EditorAction>,
@@ -4115,6 +4093,13 @@ impl egui_dock::TabViewer for Tabs<'_> {
             }
             Pane::View(k) => {
                 let k = usize::from(*k);
+                if !self.lone[k] {
+                    // File tab row: its bottom line runs past the last tab to the row's end.
+                    let body = ui.max_rect();
+                    let mut row = ui.painter().clone();
+                    row.set_clip_rect(egui::Rect::from_min_max(egui::pos2(body.left(), body.top() - 1.0), egui::pos2(body.right(), body.top())));
+                    dock::paint_file_row_line(&row, body);
+                }
                 let tag = self.tags[k].take();
                 if app.scene_tab(ui, k, self.open.len() > 1, tag) {
                     self.pressed_view = Some(k);
@@ -4267,20 +4252,25 @@ impl egui_dock::TabViewer for Tabs<'_> {
         Some(s)
     }
 
-    /// A view alone in its place keeps where its tab is (the view paints it as a name tag).
-    /// Other views: blue line on top of the active view's tab (VS Code active editor tab).
     fn on_tab_button(&mut self, tab: &mut Pane, response: &egui::Response) {
-        let Pane::View(k) = *tab else { return };
+        let shown = self.shown.contains(tab);
+        let closeable = self.closeable(tab);
+        // Clipped to the visible part of the tab (the row scrolls when tabs do not fit).
+        let edge = response.ctx.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
+        let Pane::View(k) = *tab else {
+            if Pane::PANELS.contains(tab) {
+                dock::paint_pane_title_edge(&edge, response.rect, shown, closeable);
+            }
+            return;
+        };
         let k = usize::from(k);
         self.app.view_tag_input(k, response);
         self.app.record_overlay_menu_shot(k, response.rect.center());
         if self.lone[k] {
             let label = self.view_title(k).unwrap_or_else(|| tab.title().to_owned());
             self.tags[k] = Some(dock::ViewTag { rect: response.rect, label, hovered: response.hovered(), dragged: response.dragged() });
-        } else if k == self.app.active {
-            let r = response.rect;
-            let line = egui::Stroke::new(2.0_f32, theme::ACTIVE_VIEW);
-            response.ctx.layer_painter(response.layer_id).hline(r.x_range(), r.top() + 1.0, line);
+        } else {
+            dock::paint_file_tab_edge(&edge, response.rect, shown, closeable);
         }
         if !self.lone[k] {
             if let Some(order) = self.app.view_pick_order(k) {
@@ -4552,7 +4542,8 @@ impl TakViewerApp {
         let mut dock_state = self.dock.clone();
         let style = dock::style(&ctx.style());
         let dock_enabled = self.dirty_prompt.is_none();
-        let mut tabs = Tabs { title_family: theme::title_family(ctx), app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), order, ed_action: None };
+        let shown = dock::shown_tabs(&dock_state);
+        let mut tabs = Tabs { title_family: theme::title_family(ctx), app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), shown, order, ed_action: None };
         let area = egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -5297,6 +5288,7 @@ mod tests {
     include!("app_scene_modes_tests.rs");
     include!("app_merge_tests.rs");
     include!("app_graph_home_tests.rs");
+    include!("app_panel_bar_tests.rs");
     include!("app_graph_selection_tests.rs");
     include!("app_scene_selection_tests.rs");
     include!("app_graph_tracks_tests.rs");

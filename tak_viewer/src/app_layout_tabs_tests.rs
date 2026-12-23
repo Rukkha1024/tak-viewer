@@ -684,3 +684,128 @@ fn layout_tabs_measure_open_files_when_requested() {
     let over_limit = times.iter().filter(|&&ms| ms > 20.0).count();
     println!("200 tab switches: average {switch_avg:.3} ms, max {switch_max:.3} ms; frames over 16 ms: {over_budget}/600; over 20 ms: {over_limit}/600");
 }
+
+fn tab_edge_scene(ctx: &egui::Context) -> TakViewerApp {
+    let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
+    dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
+    for (k, name) in [(0, "walk_01.takm"), (1, "walk_02.takm")] {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.views[k].show(views::sample_data(name, &["M"]), rx, 10 + k, 1.0, 0.0);
+    }
+    let (surface, node, tab) = app.dock.find_tab(&Pane::View(1)).unwrap();
+    app.dock.remove_tab((surface, node, tab));
+    let (surface, node, _) = app.dock.find_tab(&Pane::View(0)).unwrap();
+    app.dock[surface][node].append_tab(Pane::View(1));
+    app.dock.set_active_tab(app.dock.find_tab(&Pane::View(0)).unwrap());
+    let first = app.layout_tabs.active_id().unwrap();
+    app.new_layout_tab();
+    app.switch_layout_tab(first);
+    app.active = 0;
+    for _ in 0..3 {
+        frame_with(ctx, &mut app, vec![]);
+    }
+    app
+}
+
+/// Picture of the tab edge scene into `TAK_TAB_EDGE_CAPTURE` (default: temp folder/tab_edge).
+fn tab_edge_capture(ctx: &egui::Context, app: &mut TakViewerApp, name: &str) {
+    let dir = std::env::var_os("TAK_TAB_EDGE_CAPTURE").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tab_edge"));
+    // A fresh font atlas, so this frame's texture delta holds every glyph.
+    ctx.set_fonts(egui::FontDefinitions::default());
+    frame_with(ctx, app, vec![]);
+    theme::install_fonts(ctx);
+    let out = frame_with(ctx, app, vec![]);
+    let mut textures = crate::soft_render::Textures::default();
+    textures.set(&out.textures_delta);
+    let ppp = out.pixels_per_point;
+    let size = [(1600.0 * ppp).round() as usize, (960.0 * ppp).round() as usize];
+    let primitives = ctx.tessellate(out.shapes, ppp);
+    let image = crate::soft_render::paint(&primitives, &textures, size, ppp, egui::Color32::from_rgb(25, 25, 25));
+    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::shot::save_png(&std::path::Path::new(&dir).join(name), size[0], size[1], &rgba).unwrap();
+}
+
+/// Inspection picture only (writes a file): `cargo test -p tak_viewer tab_edge_scene_capture -- --ignored`.
+#[test]
+#[ignore]
+fn tab_edge_scene_capture() {
+    let ctx = egui::Context::default();
+    let mut app = tab_edge_scene(&ctx);
+    assert_eq!(app.layout_tabs.tabs().len(), 2);
+    assert!(dock::lone_views(&app.dock).is_empty(), "both files share one place with a tab row");
+    tab_edge_capture(&ctx, &mut app, "tab_edge.png");
+}
+
+#[test]
+fn tab_edges_follow_draft_4_underline() {
+    let ctx = egui::Context::default();
+    let mut app = tab_edge_scene(&ctx);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let shapes = painted(&out);
+    // The layout row may still be fading in after the tab switch: compare colors without alpha.
+    let like = |c: egui::Color32, want: egui::Color32| c.a() > 0 && {
+        let un = |x: u8| (x as f32 * 255.0 / c.a() as f32).round() as i32;
+        [un(c.r()), un(c.g()), un(c.b())].iter().zip([want.r(), want.g(), want.b()]).all(|(x, y)| (x - y as i32).abs() <= 3)
+    };
+    let solid = |m: &egui::epaint::ColorMode, want: egui::Color32| matches!(m, egui::epaint::ColorMode::Solid(c) if like(*c, want));
+    // A tab's name: the place above the 3D (file names also show in EXPLORER and the status bar)
+    // and below the top bar, whose panel buttons have the same names.
+    let scene = app.views[0].scene_rect;
+    let bar = app.dock_area.top();
+    let text = |t: &str| {
+        let found: Vec<egui::Rect> = text_rects(&out, t).into_iter().filter(|r| r.top() > bar && r.bottom() < scene.top() && (!t.ends_with(".takm") || r.left() >= scene.left())).collect();
+        assert_eq!(found.len(), 1, "{t} painted once as a tab");
+        found[0]
+    };
+    let underlines: Vec<egui::Rect> = shapes.iter().filter_map(|s| match s {
+        egui::Shape::Rect(r) if like(r.fill, theme::TAB_UNDERLINE) => Some(r.rect),
+        _ => None,
+    }).collect();
+    let under = |label: egui::Rect| underlines.iter().copied().find(|u| u.x_range().contains(label.center().x) && u.top() > label.bottom() && u.top() - label.bottom() < 12.0);
+    for shown in ["tab1", "walk_01.takm", "EXPLORER", "Labeling"] {
+        let u = under(text(shown)).unwrap_or_else(|| panic!("{shown}: underline; text {:?}, underlines {underlines:?}", text(shown)));
+        assert!((u.height() - 3.0).abs() < 0.01, "{shown}: 3 pt, {u:?}");
+        assert!(u.width() > text(shown).width(), "{shown}: across the whole tab");
+    }
+    for other in ["tab2", "walk_02.takm", "Edit Tools"] {
+        assert!(under(text(other)).is_none(), "{other}: no underline");
+    }
+    // Layout row: underline on the row's bottom edge. File row: 1 pt above the row's bottom
+    // line, which is the 3D place's top (where the blue edge starts).
+    // Thin lines in a color, as rectangles (egui paints straight lines either way).
+    let lines = |want: egui::Color32| -> Vec<egui::Rect> { shapes.iter().filter_map(|s| match s {
+        egui::Shape::LineSegment { points, stroke } if solid(&stroke.color, want) => Some(egui::Rect::from_two_pos(points[0], points[1]).expand(stroke.width / 2.0)),
+        egui::Shape::Rect(r) if like(r.fill, want) && r.rect.width().min(r.rect.height()) <= 1.01 => Some(r.rect),
+        _ => None,
+    }).collect() };
+    let grey = lines(theme::TAB_LINE);
+    let tab1 = under(text("tab1")).unwrap();
+    let row_line = grey.iter().any(|l| l.width() > 400.0 && l.height() <= 1.01 && l.center().y > tab1.top() && l.center().y < tab1.bottom());
+    assert!(row_line, "layout underline lies over the row's bottom line: {tab1:?}");
+    let file = under(text("walk_01.takm")).unwrap();
+    let scene_top = scene.top();
+    assert!((file.bottom() - (scene_top - 1.0)).abs() < 0.6, "file underline {file:?}, scene top {scene_top}");
+    // No tab box: nothing but the row color behind tab names.
+    for label in ["tab1", "tab2", "walk_01.takm", "walk_02.takm"] {
+        let at = text(label).center();
+        let boxes = shapes.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.rect.contains(at) && r.fill.a() > 0 && !like(r.fill, theme::TAB_BAR_BG) && !like(r.fill, theme::TAB_UNDERLINE) && r.rect.height() < 40.0)).count();
+        assert_eq!(boxes, 0, "{label}: no tab box");
+    }
+    // Dividers: a short #3c3c3c line at the right edge of each layout and file tab, none in
+    // the pane title rows.
+    let dividers: Vec<egui::Rect> = grey.iter().copied().filter(|l| l.width() <= 1.01 && l.height() > 4.0).collect();
+    // Same row as the name, to its right within one tab width.
+    let beside = |l: &egui::Rect, r: egui::Rect| (l.center().y - r.center().y).abs() < 6.0 && l.center().x > r.right() && l.center().x - r.right() < 100.0;
+    // A 1 pt line of length `height` paints as a rectangle `height` + 1 tall (round caps).
+    let near = |label: &str, height: f32| dividers.iter().filter(|l| (l.height() - (height + 1.0)).abs() < 0.5 && beside(l, text(label))).count();
+    for label in ["tab1", "tab2"] { assert_eq!(near(label, 16.0), 1, "{label}: divider {dividers:?}"); }
+    for label in ["walk_01.takm", "walk_02.takm"] { assert_eq!(near(label, 14.0), 1, "{label}: divider {dividers:?}"); }
+    for label in ["EXPLORER", "Labeling", "Edit Tools"] {
+        assert!(!dividers.iter().any(|l| beside(l, text(label))), "{label}: no divider");
+    }
+    // No blue line on tabs; the active view's blue edge is still there.
+    let blue_on_tabs = lines(theme::ACTIVE_VIEW).iter().filter(|l| l.bottom() < scene_top - 0.5).count();
+    assert_eq!(blue_on_tabs, 0, "no blue line above the 3D place");
+    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if like(r.stroke.color, theme::ACTIVE_VIEW) && (r.stroke.width - 2.0).abs() < 0.01)), "blue edge of the active view stays");
+}

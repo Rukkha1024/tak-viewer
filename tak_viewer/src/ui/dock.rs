@@ -849,19 +849,74 @@ fn with_states(base: &TabStyle, shown: TabInteractionStyle, shown_unfocused: Tab
     t
 }
 
-/// File tab of a 3D view (VS Code editor tab). `chosen` = the app's active view: its tab is
-/// bright whichever pane has the keyboard; the other views' tabs are dim.
+/// File tab of a 3D view. No tab box (draft 4): every tab on the row color; `on_tab_button`
+/// adds the underline and dividers. `chosen` = the app's active view: its shown tab has white
+/// text whichever pane has the keyboard; the other views' tabs are dim.
 pub fn view_tab_style(base: &TabStyle, chosen: bool) -> TabStyle {
-    let bright = tab(theme::VIEW_BG, theme::TAB_TEXT_ACTIVE);
-    let dim = tab(theme::VIEW_BG, theme::TAB_TEXT_DIM);
-    let shown = if chosen { bright } else { dim };
-    with_states(base, shown.clone(), shown, tab(theme::TAB_BG_INACTIVE, theme::TAB_TEXT_DIM), tab(theme::TAB_BG_INACTIVE, theme::TEXT))
+    let shown = tab(theme::TAB_BAR_BG, if chosen { theme::TAB_TEXT_ACTIVE } else { theme::TAB_TEXT_DIM });
+    with_states(base, shown.clone(), shown, tab(theme::TAB_BAR_BG, theme::TAB_TEXT_DIM), tab(theme::TAB_BAR_BG, theme::TEXT))
 }
 
-/// Title of a side / bottom pane: plain text on the tab row, no tab shape (VS Code view title).
+/// Title of a side / bottom pane: plain text on the tab row, no tab shape; the shown title is
+/// white with an underline (`paint_pane_title_edge`).
 pub fn panel_tab_style(base: &TabStyle) -> TabStyle {
-    let shown = tab(theme::TAB_BAR_BG, theme::TEXT);
-    with_states(base, shown.clone(), shown, tab(theme::TAB_BAR_BG, theme::TAB_TEXT_DIM), tab(theme::TAB_BAR_BG, theme::TAB_TEXT_ACTIVE))
+    let shown = tab(theme::TAB_BAR_BG, theme::TAB_TEXT_ACTIVE);
+    with_states(base, shown.clone(), shown, tab(theme::TAB_BAR_BG, theme::TAB_TEXT_DIM), tab(theme::TAB_BAR_BG, theme::TEXT))
+}
+
+/// The tab shown in each place (leaf) of every surface, floating windows included.
+pub fn shown_tabs(dock: &DockState<Pane>) -> Vec<Pane> {
+    dock.iter_surfaces()
+        .filter_map(|s| s.node_tree())
+        .flat_map(|t| t.iter())
+        .filter_map(|n| match n {
+            Node::Leaf { tabs, active, .. } => tabs.get(active.0).copied(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Underline under a shown tab, `lift` points above the tab's bottom edge.
+fn paint_underline(painter: &egui::Painter, r: Rect, lift: f32) {
+    let bottom = r.bottom() - lift;
+    painter.rect_filled(Rect::from_min_max(pos2(r.left(), bottom - theme::TAB_UNDERLINE_W), pos2(r.right(), bottom)), 0.0, theme::TAB_UNDERLINE);
+}
+
+/// egui_dock paints every tab's × in one color (`close_tab_color`); a shown tab's is white.
+fn paint_close_bright(painter: &egui::Painter, r: Rect) {
+    let close = Rect::from_center_size(pos2(r.right() - TAB_CLOSE_W.min(TAB_H) / 2.0, r.center().y), egui::Vec2::splat(TAB_CLOSE_X));
+    // Two-point paths, not line segments: scene tests count white 1 pt segments as the laid-over
+    // file's sticks, and these marks are not sticks. Same look.
+    let stroke = Stroke::new(1.0_f32, theme::TAB_TEXT_ACTIVE);
+    painter.add(egui::Shape::line(vec![close.left_top(), close.right_bottom()], stroke));
+    painter.add(egui::Shape::line(vec![close.right_top(), close.left_bottom()], stroke));
+}
+
+/// Pane title edge (draft 4): underline on the row's bottom edge under the shown title, no
+/// dividers. `r` = the tab as egui_dock drew it.
+pub fn paint_pane_title_edge(painter: &egui::Painter, r: Rect, shown: bool, closeable: bool) {
+    if shown {
+        paint_underline(painter, r, 0.0);
+        if closeable { paint_close_bright(painter, r); }
+    }
+}
+
+/// File tab edge (draft 4): bottom line, divider at the right edge, and on the shown tab an
+/// underline 1 pt above the bottom line (clear of the active view's blue edge below the row).
+pub fn paint_file_tab_edge(painter: &egui::Painter, r: Rect, shown: bool, closeable: bool) {
+    painter.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, theme::TAB_LINE));
+    let half = theme::FILE_TAB_DIVIDER_H / 2.0;
+    painter.vline(r.right() - 0.5, (r.center().y - half)..=(r.center().y + half), Stroke::new(1.0_f32, theme::TAB_LINE));
+    if shown {
+        paint_underline(painter, r, 1.0);
+        if closeable { paint_close_bright(painter, r); }
+    }
+}
+
+/// Bottom line of a file tab row past its last tab, painted from the 3D body below (`body` =
+/// the view's place under the row).
+pub fn paint_file_row_line(painter: &egui::Painter, body: Rect) {
+    painter.hline(body.x_range(), body.top() - 0.5, Stroke::new(1.0_f32, theme::TAB_LINE));
 }
 
 /// Width of egui_dock's close-button square at the right end of a tab
@@ -1089,7 +1144,7 @@ pub fn style(egui_style: &egui::Style) -> Style {
     s.tab = panel_tab_style(&s.tab);
     s.tab.tab_body.stroke = Stroke::NONE;
     s.tab.tab_body.rounding = Rounding::ZERO;
-    s.buttons.close_tab_color = theme::TAB_TEXT_DIM;
+    s.buttons.close_tab_color = theme::TAB_CLOSE_DIM;
     s.buttons.close_tab_active_color = theme::TAB_TEXT_ACTIVE;
     s.separator.color_idle = theme::GRAPH_SEP;
     s.separator.color_hovered = theme::ACTIVE_VIEW;

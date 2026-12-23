@@ -169,6 +169,7 @@ const SECTIONS: &[(&str, Rows)] = &[
     ("Other Controls", &[
         ("Esc", "Close the top menu or window, or leave a text box. With none open, clear your edit range, then your picks."),
         ("Ctrl+Z or Ctrl+Alt+Z / Ctrl+Y or Ctrl+Shift+Z", "Undo / redo."),
+        ("Click a panel name in the top bar", "Open the panel, bring it to the front, or close it when it is in front."),
         ("Ctrl+B / Ctrl+J / Ctrl+Alt+B", "Show or hide the left / bottom / right panels."),
         ("Drag a panel title", "Move a panel, group it with tabs, or pull it into its own window."),
         ("Ctrl+Shift+S", "Save pictures from this angle and from the top, side, and front."),

@@ -58,6 +58,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | `View → Distance / Angle` | Toggle the readout for two or three selected markers. Select the angle vertex second. |
 | Left drag / Ctrl+drag | Box-select / add box; nearest release marker primary |
 | Right drag / middle drag / wheel | Orbit / pan / zoom |
+| Click a panel name in the top bar | Open the panel, bring it to the front, or close it when in front |
 | Ctrl+B / Ctrl+J / Ctrl+Alt+B | Toggle left / bottom / right panels |
 | Right-click 3D point | Selected Markers count, Marker Info, Label Marker for free points, Unlabel Marker(s) for named points. Keep existing selection on any selected point |
 | 3D double-click / F / Shift+F | Double-click fits the selected marker. With GRAPH outside key focus, F fits selected and Shift+F fits all in the 3D view under the pointer |

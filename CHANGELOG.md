@@ -1,5 +1,18 @@
 # 변경 사항
 
+## v0.103.0 — 2026-12-23
+
+- Seven panel buttons in the top bar, after Help: Explorer, Labeling, Markersets, Edit Tools, Marker Info, Comments, Graph. One click opens or closes a panel. They are no longer in the View menu.
+- Filled = in front. Outlined = open behind another tab. Plain = closed.
+- Click a panel behind another tab to bring it to the front. Before, choosing it in the View menu closed it.
+- All seven fit in the smallest window, also while recording. With a zoomed window the last ones move into `···`.
+
+## v0.102.0 — 2026-12-23
+
+- Tabs are easier to tell apart. The open tab has white text and a light line under it, in the top tab row, in the file tabs of a 3D view and in pane titles such as EXPLORER, GRAPH, Labeling and Edit Tools.
+- Tabs no longer sit in grey boxes. Thin lines separate the top tabs and the file tabs. Pane titles have no lines between them.
+- The blue line on top of tabs is gone. The blue edge around the active 3D view stays.
+
 ## v0.101.1 — 2026-12-23
 
 - Comments are numbered 1, 2, 3 in the list, on the timeline and in messages. Before, the first Comment after opening a file again was number 1025.

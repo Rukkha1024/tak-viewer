@@ -496,10 +496,9 @@ impl TabStrip {
     }
 
     pub fn show<L, V>(&mut self, ui: &mut egui::Ui, model: &TabModel<L, V>, rename_shortcut: bool) -> Vec<TabAction> {
-        const BG: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
-        const INACTIVE: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
-        const ACTIVE: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x1c);
-        const BLUE: Color32 = Color32::from_rgb(0x00, 0x7f, 0xd4);
+        use crate::ui::theme;
+        const BG: Color32 = theme::TAB_BAR_BG;
+        const PLUS_HOVER: Color32 = theme::TAB_BG_INACTIVE;
         const RED: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
 
         if self
@@ -542,7 +541,7 @@ impl TabStrip {
         ui.painter().hline(
             bar.x_range(),
             bar.bottom() - 0.5,
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0_f32, theme::TAB_LINE),
         );
 
         let mut actions = Vec::new();
@@ -584,21 +583,16 @@ impl TabStrip {
                                 Sense::click(),
                             );
                             drawn.push((tab.id, rect));
-                            ui.painter().rect_filled(
-                                rect,
-                                0.0,
-                                if active { ACTIVE } else { INACTIVE },
-                            );
                             ui.painter().vline(
                                 rect.right() - 0.5,
-                                rect.y_range(),
-                                Stroke::new(1.0, Color32::from_gray(24)),
+                                (rect.center().y - theme::LAYOUT_TAB_DIVIDER_H / 2.0)..=(rect.center().y + theme::LAYOUT_TAB_DIVIDER_H / 2.0),
+                                Stroke::new(1.0_f32, theme::TAB_LINE),
                             );
                             if active {
-                                ui.painter().hline(
-                                    rect.x_range(),
-                                    rect.top() + 1.0,
-                                    Stroke::new(2.0, BLUE),
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - theme::TAB_UNDERLINE_W), rect.max),
+                                    0.0,
+                                    theme::TAB_UNDERLINE,
                                 );
                             }
                             // Middle-click owns the complete chip, including the name,
@@ -667,17 +661,16 @@ impl TabStrip {
                                     ui.id().with(("layout_tab", tab.id)),
                                     Sense::click_and_drag(),
                                 );
-                                if response.hovered() && !active {
-                                    ui.painter().rect_filled(hit, 0.0, Color32::from_gray(51));
-                                }
                                 let galley = ui.fonts(|fonts| {
                                     let mut job = egui::text::LayoutJob::simple_singleline(
                                         tab.name.clone(),
                                         font,
                                         if active {
-                                            Color32::WHITE
+                                            theme::TAB_TEXT_ACTIVE
+                                        } else if response.hovered() {
+                                            theme::TEXT
                                         } else {
-                                            Color32::from_gray(160)
+                                            theme::TAB_TEXT_DIM
                                         },
                                     );
                                     job.wrap.max_width = name_rect.width();
@@ -728,7 +721,7 @@ impl TabStrip {
                                 );
                             }
                             let x = close_rect.center();
-                            let stroke = Stroke::new(1.0, Color32::from_gray(190));
+                            let stroke = Stroke::new(1.0_f32, if active || close.hovered() { theme::TEXT } else { theme::TAB_CLOSE_DIM });
                             ui.painter().line_segment(
                                 [x - egui::vec2(3.0, 3.0), x + egui::vec2(3.0, 3.0)],
                                 stroke,
@@ -746,7 +739,7 @@ impl TabStrip {
                             Sense::click(),
                         );
                         if response.hovered() {
-                            ui.painter().rect_filled(rect, 0.0, INACTIVE);
+                            ui.painter().rect_filled(rect, 0.0, PLUS_HOVER);
                         }
                         let p = rect.center();
                         let stroke = Stroke::new(1.0, Color32::from_gray(190));
@@ -838,7 +831,7 @@ impl TabStrip {
                     ui.painter().vline(
                         x.clamp(bar.left(), bar.right().max(bar.left())),
                         bar.y_range(),
-                        Stroke::new(2.0, BLUE),
+                        Stroke::new(2.0_f32, theme::ACTIVE_VIEW),
                     );
                     if ui.input(|input| input.pointer.button_released(PointerButton::Primary)) {
                         if let Some(from) = drawn.iter().position(|(tab_id, _)| *tab_id == id) {

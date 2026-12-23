@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "tak_core"
-version = "0.101.1"
+version = "0.103.0"
 dependencies = [
  "flate2",
  "memchr",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "tak_viewer"
-version = "0.101.1"
+version = "0.103.0"
 dependencies = [
  "ab_glyph",
  "eframe",
