@@ -131,9 +131,8 @@ pub(crate) struct Click {
     gesture: SelectionGesture,
 }
 
-/// Rows of a Tracks cell (`rows`) and the range band under them (`band`). The column's frame
-/// strip lies between them or below. `gutter`: width of the name column, also of the other
-/// cells in the column.
+/// Rows of a Tracks cell and its range band. Only a single column can have the grid's
+/// frame strip between them. Cells in this column share the name gutter.
 #[derive(Clone, Copy)]
 pub(crate) struct Place {
     pub rows: Rect,

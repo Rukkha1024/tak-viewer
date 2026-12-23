@@ -226,9 +226,12 @@ pub struct Settings {
     /// The selected marker's graph floats over its 3D view (`graph_float.rs`) while GRAPH is not
     /// in front; false = it is in the GRAPH pane only (or nowhere, when that pane is closed).
     pub graph_float: bool,
-    /// Where GRAPH was closed; it opens there again. Not in settings before layout version 5.
+    /// Where each closed panel was; it opens there again. Not in settings before v0.104.1.
     #[serde(with = "crate::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
-    pub graph_place: Option<dock::GraphPlace>,
+    pub panel_places: Option<dock::Places>,
+    /// GRAPH's part of `panel_places`, for v0.101.0 to v0.104.0. Only written and read with the file.
+    #[serde(with = "crate::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
+    graph_place: Option<dock::PanelPlace>,
     /// How dark the floating graph's background is, in percent: 0 = lines only, 100 = nothing
     /// shows through (menu "보기 → 설정…").
     pub graph_opacity: u8,
@@ -289,6 +292,7 @@ impl Default for Settings {
             file_memory: vec![],
             speed: 1.0,
             graph_float: true,
+            panel_places: None,
             graph_place: None,
             graph_opacity: graph_float::DEFAULT_OPACITY,
             graph_boxes: vec![GraphBox::default(); MAX_VIEWS],
@@ -333,7 +337,13 @@ impl Settings {
         };
         dock::merge_label_panels(&mut dock, &mut hidden);
         hidden.clean(&dock);
-        dock::merge_devices(&mut dock, &mut hidden, &mut self.graph_place);
+        let mut places = self.panel_places.take().unwrap_or_default();
+        // The file may come from a version that knows only GRAPH's place.
+        let mut graph = places.take(Pane::Graph).or(self.graph_place.take());
+        dock::merge_devices(&mut dock, &mut hidden, &mut graph);
+        if let Some(place) = graph { places.set(Pane::Graph, place); }
+        places.clean(&dock, &hidden);
+        self.panel_places = Some(places);
         if one_place && had_graph {
             self.graph_float = false;
         } else if old {
@@ -1106,18 +1116,12 @@ impl TakViewerApp {
     }
 
     /// Show a pane (top bar, a folder was added): at its first place unless it is open.
-    /// GRAPH opens where it was closed or hidden, the first time beside EXPLORER.
+    /// It opens where it was closed or hidden. GRAPH the first time beside EXPLORER.
     fn show_pane(&mut self, pane: Pane) {
-        let unopened = self.settings.graph_place == Some(dock::GraphPlace::BesideExplorer);
-        let place = if pane == Pane::Graph { self.hidden.graph_place().filter(|_| !unopened).or_else(|| self.settings.graph_place.clone()) } else { None };
-        self.hidden.forget(pane);
-        if pane == Pane::Graph {
-            dock::show_graph(&mut self.dock, place.as_ref(), self.dock_area);
-            if unopened { self.settings.graph_place = None; }
-        } else {
-            dock::show(&mut self.dock, pane);
-        }
+        self.settings.panel_places.get_or_insert_default().open(&mut self.dock, &mut self.hidden, pane, self.dock_area);
         self.activate(self.active);
+        // A tab of the active 3D view's own place: that view came to the front just now.
+        if let Some(at) = self.dock.find_tab(&pane) { self.dock.set_active_tab(at); }
     }
 
     fn start_labeling_reorder(&mut self) {
@@ -1131,19 +1135,14 @@ impl TakViewerApp {
 
     /// Close a pane (top bar).
     fn hide_pane(&mut self, pane: Pane) {
-        if pane == Pane::Graph {
-            let place = dock::graph_place(&self.dock, self.dock_area).or_else(|| self.hidden.graph_place());
-            self.graph_closed_at(place);
-        }
-        self.hidden.forget(pane);
+        let before = self.dock.clone();
         dock::hide(&mut self.dock, pane);
+        self.panels_closed(&before);
     }
 
-    /// Remember where GRAPH was closed. A tab nobody opened yet has no place of its own.
-    fn graph_closed_at(&mut self, place: Option<dock::GraphPlace>) {
-        if place.is_some() && self.settings.graph_place != Some(dock::GraphPlace::BesideExplorer) {
-            self.settings.graph_place = place;
-        }
+    /// Panels were closed since `before`: remember where, and leave the others where they are.
+    fn panels_closed(&mut self, before: &DockState<Pane>) {
+        self.settings.panel_places.get_or_insert_default().closed(before, &mut self.dock, &mut self.hidden, self.dock_area);
     }
 
     /// Where the selected marker's graph is: floating over the 3D views (GRAPH goes behind the
@@ -1165,7 +1164,12 @@ impl TakViewerApp {
     /// Side toggle (menu bar buttons, Ctrl+B / Ctrl+J / Ctrl+Alt+B): hide everything docked on
     /// that side of the 3D views, or bring it back. The active view keeps the keyboard.
     fn toggle_side(&mut self, side: Side) {
-        dock::toggle_side(&mut self.dock, &mut self.hidden, self.dock_area, side);
+        let nothing = !dock::side_open(&self.dock, self.dock_area, side) && self.hidden.is_empty(side);
+        // Only closed panels of that side: they come back where they were closed.
+        let closed: Vec<Pane> = self.settings.panel_places.iter().filter(|_| nothing).flat_map(|p| p.closed_on(side))
+            .filter(|p| dock::brings(&self.dock, &self.hidden, side).contains(p)).collect();
+        for pane in &closed { self.show_pane(*pane); }
+        if closed.is_empty() { dock::toggle_side(&mut self.dock, &mut self.hidden, self.dock_area, side); }
         self.activate(self.active);
     }
 
@@ -3382,7 +3386,7 @@ impl TakViewerApp {
                         self.dock = dock::default_layout_for(&open);
                         self.hidden = dock::Hidden::default();
                         self.settings.graph_float = true;
-                        self.settings.graph_place = None;
+                        self.settings.panel_places = None;
                         self.activate(self.active);
                     }
                     ui.separator();
@@ -4571,17 +4575,18 @@ impl TakViewerApp {
         for view in &mut self.views {
             if view.graph.hidden(ctx) { view.graph.rest(&[]); }
         }
-        // GRAPH closed by its × (or its window's): it opens there again.
-        if !dock::has(&dock_state, Pane::Graph) {
-            self.graph_closed_at(dock::graph_place(&self.dock, area));
-        }
         let graph_was_front = dock::graph_in_front(&self.dock);
-        self.dock = dock_state;
+        let drawn = std::mem::replace(&mut self.dock, dock_state);
         self.dock_area = area;
+        // Closed by their × (or their window's), or from the tab's menu.
+        if dock_before.is_none() && Pane::PANELS.iter().any(|p| dock::has(&drawn, *p) && !dock::has(&self.dock, *p)) {
+            self.panels_closed(&drawn);
+        }
         // Its tab clicked: room for it, and the floating graph goes or comes.
         if dock::graph_in_front(&self.dock) != graph_was_front {
-            dock::widen_first_look(&mut self.dock, self.settings.graph_place.as_ref(), area);
-            if !graph_was_front && self.settings.graph_place == Some(dock::GraphPlace::BesideExplorer) { self.settings.graph_place = None; }
+            let places = self.settings.panel_places.get_or_insert_default();
+            dock::widen_first_look(&mut self.dock, places.get(Pane::Graph), area);
+            if !graph_was_front && places.get(Pane::Graph) == Some(&dock::PanelPlace::BesideExplorer) { places.take(Pane::Graph); }
             ctx.request_repaint();
         }
         let mut view_to_new_tab = None;
@@ -5259,6 +5264,7 @@ impl TakViewerApp {
         self.settings.layout = Some(self.dock.clone());
         self.settings.layout_version = dock::LAYOUT_VERSION;
         self.settings.hidden = self.hidden.clone();
+        self.settings.graph_place = self.settings.panel_places.as_ref().and_then(|p| p.get(Pane::Graph)).cloned();
         // Views and where each file is being looked at; the active view is remembered last so
         // it is the newest entry.
         let open = self.open_views();
@@ -5289,6 +5295,7 @@ mod tests {
     include!("app_merge_tests.rs");
     include!("app_graph_home_tests.rs");
     include!("app_panel_bar_tests.rs");
+    include!("app_panel_place_tests.rs");
     include!("app_graph_selection_tests.rs");
     include!("app_scene_selection_tests.rs");
     include!("app_graph_tracks_tests.rs");

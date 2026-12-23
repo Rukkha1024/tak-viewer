@@ -272,7 +272,7 @@ fn opening_graph_in_the_users_own_panels_takes_room_from_the_3d_only() {
         out.into_iter().collect::<std::collections::HashMap<_, _>>()
     };
     let before = widths(&dock);
-    dock::show_graph(&mut dock, None, area);
+    dock::Places::default().open(&mut dock, &mut dock::Hidden::default(), Pane::Graph, area);
     let after = widths(&dock);
     assert!((after[&Pane::Explorer] - 480.0).abs() < 0.1 && after[&Pane::Graph] == after[&Pane::Explorer]);
     for pane in [Pane::Labeling, Pane::EditTools] { assert!((after[&pane] - before[&pane]).abs() < 0.1, "{pane:?}"); }
@@ -386,14 +386,14 @@ fn undo_and_reset_layout_keep_the_remembered_place_of_that_arrangement() {
     let mut app = started_with(&ctx, old_settings("v0.100.0 side_by_side"));
     let shape = dock::shape(&app.dock);
     close_graph_tab(&ctx, &mut app);
-    let place = app.settings.graph_place.clone();
-    assert!(place.is_some());
+    let place = app.settings.panel_places.clone();
+    assert!(place.as_ref().is_some_and(|p| p.get(Pane::Graph).is_some()));
     view_menu(&ctx, &mut app, "Reset Layout");
-    assert!(app.settings.graph_place.is_none() && app.settings.graph_float);
+    assert!(app.settings.panel_places.is_none() && app.settings.graph_float);
     assert!(near(place_of(&app, Pane::Explorer).width(), 304.0));
     undo_key(&ctx, &mut app);
     settle(&ctx, &mut app);
-    assert_eq!(app.settings.graph_place, place);
+    assert_eq!(app.settings.panel_places, place);
     press_bar(&ctx, &mut app, "Graph");
     assert_eq!(dock::shape(&app.dock), shape);
 }

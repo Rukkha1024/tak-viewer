@@ -1,6 +1,7 @@
 //! Devices became part of GRAPH: what happens to a saved Devices tab. Runs on every start before
 //! undo history begins; a dock without Devices is left alone.
-use super::graph_home::{panel_node, GraphPlace};
+use super::graph_home::panel_node;
+use super::places::PanelPlace;
 use super::sides::Place;
 use super::*;
 
@@ -9,7 +10,7 @@ const GRAPH_LEAST: egui::Vec2 = egui::vec2(250.0, 200.0);
 
 /// Devices alone in a large enough place or in a window: GRAPH takes that place, nothing moves.
 /// Otherwise the Devices tab goes, and without any GRAPH a tab of it waits behind EXPLORER.
-pub fn merge_devices(dock: &mut DockState<Pane>, hidden: &mut Hidden, place: &mut Option<GraphPlace>) {
+pub fn merge_devices(dock: &mut DockState<Pane>, hidden: &mut Hidden, place: &mut Option<PanelPlace>) {
     let docked = has(dock, Pane::Devices);
     let stashed = hidden.panes().any(|p| p == Pane::Devices);
     if docked || stashed {
@@ -28,7 +29,7 @@ pub fn merge_devices(dock: &mut DockState<Pane>, hidden: &mut Hidden, place: &mu
                 // Also in the arrangement a hidden side returns to, or it would not fit any more.
                 hidden.whole = hidden.whole.as_ref().and_then(|w| w.only(true, &|p| p != Pane::Graph));
                 if let Some(whole) = &mut hidden.whole { whole.add_tab(Pane::Explorer, Pane::Graph); }
-                *place = Some(GraphPlace::BesideExplorer);
+                *place = Some(PanelPlace::BesideExplorer);
             }
         }
         while let Some(at) = dock.find_tab(&Pane::Devices) { dock.remove_tab(at); }
@@ -41,8 +42,8 @@ pub fn merge_devices(dock: &mut DockState<Pane>, hidden: &mut Hidden, place: &mu
         stash.arrangement = stash.arrangement.as_ref().and_then(|a| without(a, false));
     }
     match place {
-        Some(GraphPlace::Docked { whole, .. }) => if let Some(kept) = without(whole, true) { *whole = kept; },
-        Some(GraphPlace::Window { mates, .. }) => mates.retain(|p| *p != Pane::Devices),
+        Some(PanelPlace::Docked { whole, .. }) => if let Some(kept) = without(whole, true) { *whole = kept; },
+        Some(PanelPlace::Window { mates, .. }) => mates.retain(|p| *p != Pane::Devices),
         _ => {}
     }
 }
@@ -99,7 +100,7 @@ mod tests {
 
     /// The merge with nothing hidden, and with every side hidden before and shown after it.
     /// Both must end the same.
-    fn merged(d: &DockState<Pane>) -> (DockState<Pane>, Option<GraphPlace>) {
+    fn merged(d: &DockState<Pane>) -> (DockState<Pane>, Option<PanelPlace>) {
         let (mut shown, mut place) = (d.clone(), None);
         merge_devices(&mut shown, &mut Hidden::default(), &mut place);
         let again = (read(&shown), place.clone());
@@ -151,7 +152,7 @@ mod tests {
             let (node, _) = want.main_surface().find_tab(&Pane::Explorer).unwrap();
             if let Node::Leaf { tabs, .. } = &mut want.main_surface_mut()[node] { tabs.push(Pane::Graph); }
             assert_eq!(read(&after), read(&want), "no size changes, EXPLORER and Marker Info in front");
-            assert_eq!(place, Some(GraphPlace::BesideExplorer));
+            assert_eq!(place, Some(PanelPlace::BesideExplorer));
         }
     }
 
@@ -159,7 +160,7 @@ mod tests {
     fn merge_devices_alone_in_the_thin_strip_does_not_put_graph_there() {
         let (after, place) = merged(&dock_with(&[], &[Pane::Devices], 0.87));
         assert_eq!(after.find_tab(&Pane::Graph).map(|t| t.1), after.find_tab(&Pane::Explorer).map(|t| t.1));
-        assert_eq!(place, Some(GraphPlace::BesideExplorer));
+        assert_eq!(place, Some(PanelPlace::BesideExplorer));
     }
 
     #[test]
@@ -173,7 +174,7 @@ mod tests {
     fn merge_devices_keeps_the_place_where_graph_was_closed() {
         let mut d = dock_with(&[Pane::Graph, Pane::Devices], &[Pane::Selected], 0.87);
         let before = d.clone();
-        let mut place = graph_place(&d, NOMINAL_AREA);
+        let mut place = places::place_now(&d, Pane::Graph, NOMINAL_AREA);
         hide(&mut d, Pane::Graph);
         hide(&mut d, Pane::Devices);
         let (node, _) = d.main_surface().find_tab(&Pane::Selected).unwrap();
@@ -181,12 +182,12 @@ mod tests {
         merge_devices(&mut d, &mut Hidden::default(), &mut place);
         assert!(!has(&d, Pane::Graph), "closed by the user: stays closed");
         assert!(!ron::to_string(&place).unwrap().contains("Devices"));
-        show_graph(&mut d, place.as_ref(), NOMINAL_AREA);
+        graph_home::show_graph(&mut d, place.as_ref(), NOMINAL_AREA);
         let mut want = before;
         hide(&mut want, Pane::Devices);
         assert_eq!(leaf_rects(d.main_surface(), NOMINAL_AREA), leaf_rects(want.main_surface(), NOMINAL_AREA));
-        let mut window = Some(GraphPlace::Window { mates: vec![Pane::Devices, Pane::Comments], rect: NOMINAL_AREA });
+        let mut window = Some(PanelPlace::Window { mates: vec![Pane::Devices, Pane::Comments], rect: NOMINAL_AREA, whole: None });
         merge_devices(&mut d, &mut Hidden::default(), &mut window);
-        assert_eq!(window, Some(GraphPlace::Window { mates: vec![Pane::Comments], rect: NOMINAL_AREA }));
+        assert_eq!(window, Some(PanelPlace::Window { mates: vec![Pane::Comments], rect: NOMINAL_AREA, whole: None }));
     }
 }

@@ -14,7 +14,7 @@ pub(crate) enum Target {
     /// The rest of a GRAPH cell: its name row, force plate and EMG curves. Same rule, and Delete
     /// never removes marker samples here.
     GraphCell(usize, usize),
-    /// The rest of the GRAPH pane: toolbar, list, time strip. Fits the graph like the curves, but
+    /// The rest of the GRAPH pane: toolbar and list. Fits the graph like the curves, but
     /// Delete there removes no marker samples.
     GraphTools(usize),
     /// The time strip under the cells. A press there leaves the clicked cell as it was

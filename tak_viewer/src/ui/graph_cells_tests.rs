@@ -69,7 +69,7 @@ fn columns_line_up_and_a_column_with_tracks_uses_its_name_width() {
     let body = bench.ctx.read_response(tracks::graph_id(1).with("tracks_body")).unwrap().rect;
     assert!((plot.left() - body.left() - tracks::name_width(480.0)).abs() < 0.6, "{plot:?} {body:?}");
     assert!((plot.right() - body.right()).abs() < 0.6, "the same frame is at the same x: {plot:?} {body:?}");
-    // Four columns in 480 pt: no gutter, no letter over the curve, flags without numbers.
+    // Four columns in 480 pt: no gutter, no letter over the curve.
     let channels = (0..16).map(|ci| model::channel(&bench.data, 2, ci).unwrap()).collect();
     layout = Layout::stacked(channels);
     let mut bench = Bench::new(vec2(480.0, 700.0), layout);
@@ -91,7 +91,7 @@ fn a_narrow_cell_keeps_the_number_of_its_channel() {
 }
 
 #[test]
-fn a_wide_column_numbers_its_flags_and_a_narrow_one_does_not() {
+fn a_wide_grid_numbers_its_flags_and_a_narrow_one_does_not() {
     for (width, numbers) in [(480.0, 1), (270.0, 0)] {
         let mut bench = Bench::new(vec2(width, 400.0), Layout::channels());
         bench.range = Some((2, 6));
@@ -100,6 +100,96 @@ fn a_wide_column_numbers_its_flags_and_a_narrow_one_does_not() {
         let flags = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "6"
             && t.galley.job.sections[0].format.color == Color32::BLACK)).count();
         assert_eq!(flags, numbers, "{width} pt");
+    }
+}
+
+fn channel_grid(side: usize) -> Layout {
+    let data = model::tests::gait();
+    let cells = (0..side * side).map(|ci| model::channel(&data, 2, ci)).collect();
+    Layout { rows: side, cols: side, cells, chosen: true, ..Default::default() }
+}
+
+#[test]
+fn one_strip_spans_the_first_and_last_plots() {
+    for (side, width) in [(2, 800.0), (4, 480.0)] {
+        let mut bench = Bench::new(vec2(width, 700.0), channel_grid(side));
+        bench.draw();
+        let out = bench.draw();
+        let (first, last) = (bench.plot(0), bench.plot(side * side - 1));
+        // The gutter has a separate background to the left of the first plot.
+        let strips: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == theme::NAV_BG && r.rect.left() >= first.left()
+                && (r.rect.height() - graph::NAV_H).abs() < 0.01 => Some(r.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(strips.len(), 1, "{side}×{side}: {strips:?}");
+        assert_eq!(strips[0].x_range(), egui::Rangef::new(first.left(), last.right()));
+        assert!((strips[0].top() - last.bottom()).abs() < 0.1);
+        let cursors: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == egui::epaint::ColorMode::Solid(theme::GRAPH_CURSOR)
+                && a.y == strips[0].top() && b.y == strips[0].bottom() => Some(a.x),
+            _ => None,
+        }).collect();
+        assert_eq!(cursors.len(), 1);
+        assert!((cursors[0] - (first.left() + 0.35 * strips[0].width())).abs() < 0.1);
+    }
+}
+
+#[test]
+fn one_strip_keeps_the_first_tick_inside_without_a_gutter() {
+    let mut bench = Bench::new(vec2(480.0, 700.0), channel_grid(2));
+    let mut take = model::tests::gait().take;
+    take.end_frame = 1965;
+    bench.data = Arc::new(ViewData::build(take));
+    bench.draw();
+    let out = bench.draw();
+    let bottom = bench.plot(3).bottom();
+    let zero: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.pos.y >= bottom && t.galley.text() == "0" => Some(t.pos.x),
+        _ => None,
+    }).collect();
+    assert_eq!(zero.len(), 1);
+    assert!(zero[0] >= bench.plot(0).left(), "first label starts at {}", zero[0]);
+}
+
+#[test]
+fn one_strip_draws_both_flag_numbers_at_grid_positions() {
+    let mut bench = Bench::new(vec2(480.0, 700.0), channel_grid(4));
+    bench.range = Some((2, 6));
+    bench.draw();
+    let out = bench.draw();
+    let (left, right) = (bench.plot(0).left(), bench.plot(3).right());
+    for frame in [2, 6] {
+        let xs: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == frame.to_string()
+                && t.galley.job.sections[0].format.color == Color32::BLACK => Some(t.pos.x + t.galley.size().x / 2.0),
+            _ => None,
+        }).collect();
+        assert_eq!(xs.len(), 1);
+        let expected = left + (frame as f32 + 0.5) / 10.0 * (right - left);
+        assert!((xs[0] - expected).abs() < 1.0, "{frame}: {xs:?}, expected {expected}");
+    }
+}
+
+#[test]
+fn bottom_tracks_band_changes_sides_only_with_more_columns() {
+    for cols in [1, 2] {
+        let mut layout = channel_grid(2);
+        layout.cols = cols;
+        layout.cells.truncate(2 * cols);
+        layout.cells[2 * cols - 1] = Some(Cell::Tracks);
+        let mut bench = Bench::new(vec2(800.0, 700.0), layout);
+        for _ in 0..3 { bench.draw(); }
+        let id = tracks::graph_id(1);
+        let rows = bench.ctx.read_response(id.with("tracks_body")).unwrap().rect;
+        let band = bench.ctx.read_response(id.with("tracks_range")).unwrap().rect;
+        let strip = bench.ctx.read_response(id.with("strip").with("plot")).unwrap().rect;
+        let (upper, lower) = if cols == 1 { (strip, band) } else { (band, strip) };
+        assert!((rows.bottom() - upper.top()).abs() < 0.6, "{cols}: {rows:?} {upper:?}");
+        assert!((upper.bottom() - lower.top()).abs() < 0.6);
+        assert!((lower.bottom() - (8.0 + bench.size.y)).abs() < 0.6);
+        assert!((strip.left() - bench.plot(0).left()).abs() < 0.6);
+        assert!((strip.right() - band.right()).abs() < 0.6);
     }
 }
 
@@ -213,11 +303,15 @@ fn the_letter_has_the_color_of_the_signal_not_of_the_raw_curve() {
 #[test]
 fn the_strip_under_tracks_rests_with_the_rows() {
     for enabled in [true, false] {
-        let mut bench = Bench::new(vec2(480.0, 300.0), Layout::stacked(vec![Cell::Tracks]));
-        bench.enabled = enabled;
-        for _ in 0..3 { bench.draw(); }
-        let strip = bench.ctx.read_response(tracks::graph_id(1).with(("strip", 0)).with("plot")).map(|r| r.enabled);
-        assert_eq!(strip, Some(enabled));
+        let mut grid = channel_grid(2);
+        grid.cells[3] = Some(Cell::Tracks);
+        for layout in [Layout::stacked(vec![Cell::Tracks]), grid] {
+            let mut bench = Bench::new(vec2(480.0, 300.0), layout);
+            bench.enabled = enabled;
+            for _ in 0..3 { bench.draw(); }
+            let strip = bench.ctx.read_response(tracks::graph_id(1).with("strip").with("plot")).map(|r| r.enabled);
+            assert_eq!(strip, Some(enabled));
+        }
     }
 }
 

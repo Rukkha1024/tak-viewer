@@ -1,6 +1,6 @@
-//! Where GRAPH opens: beside EXPLORER at first, afterwards where it was closed. How wide its
-//! column gets, and when it is in front (the graph floating over the 3D waits meanwhile).
-use super::sides::{show_side, Place};
+//! Where GRAPH opens first: beside EXPLORER. Afterwards where it was closed (`dock_places.rs`). How
+//! wide its column gets, and when it is in front (the graph floating over the 3D waits meanwhile).
+use super::places::{put_back, PanelPlace};
 use super::*;
 
 /// Left column of a new arrangement, as a share of the window. As wide as before v5 (0.19), but
@@ -11,23 +11,6 @@ pub const START_LEFT: f32 = 0.1899;
 const GRAPH_W: f32 = 480.0;
 /// The 3D views keep this much when the column gets wider.
 const VIEWS_W: f32 = 320.0;
-
-/// A panel window's edge, and the row with its fold and close buttons above the panels.
-const WINDOW_EDGE: f32 = 6.0;
-const WINDOW_ROW: f32 = 24.0;
-
-/// Where GRAPH was when it was closed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum GraphPlace {
-    /// In the main window. `whole` = all its panels then; GRAPH goes back into it while the
-    /// other panels still fit, else next to its old tabs, else to that side of the window.
-    Docked { side: Side, share: f32, whole: Place },
-    /// In a window of its own (`mates` = the other tabs there, `rect` = its panels on screen).
-    Window { mates: Vec<Pane>, rect: Rect },
-    /// Never opened: the update put its tab behind EXPLORER where Devices was a tab elsewhere.
-    /// Its first look gets the width of a first opening.
-    BesideExplorer,
-}
 
 /// GRAPH is the shown tab of its place.
 pub fn graph_in_front(dock: &DockState<Pane>) -> bool {
@@ -47,78 +30,17 @@ pub fn put_graph_behind(dock: &mut DockState<Pane>) -> bool {
     true
 }
 
-/// GRAPH's place now. None = not on screen, or a tab of a 3D view's place.
-pub fn graph_place(dock: &DockState<Pane>, area: Rect) -> Option<GraphPlace> {
-    let (surface, node, _) = dock.find_tab(&Pane::Graph)?;
-    if surface != SurfaceIndex::main() {
-        // egui_dock 0.14 never fills in `WindowState::rect`: the panels as drawn say where it is.
-        let drawn = |node: &Node<Pane>| node.rect().filter(|r| node.is_leaf() && r.is_finite() && r.is_positive());
-        let rect = dock[surface].iter().filter_map(drawn).fold(Rect::NOTHING, |all, r| all.union(r));
-        let mates = dock[surface][node].tabs()?.iter().copied().filter(|p| *p != Pane::Graph).collect();
-        return (rect.is_finite() && rect.is_positive()).then_some(GraphPlace::Window { mates, rect });
-    }
-    let tree = dock.main_surface();
-    let whole = Place::read(tree, NodeIndex::root()).filter(|w| w.holds(Pane::Graph))?;
-    let views = views_rect(tree, area);
-    let rect = leaf_rects(tree, area).into_iter().find(|(n, _)| *n == node)?.1;
-    let side = side_of(rect.center(), views).unwrap_or(Side::Bottom);
-    let share = match side {
-        Side::Bottom => rect.height() / (views.height() + rect.height()).max(1.0),
-        _ => rect.width() / area.width().max(1.0),
-    };
-    Some(GraphPlace::Docked { side, share, whole })
-}
-
-impl Hidden {
-    /// Where a side toggle took GRAPH from.
-    pub fn graph_place(&self) -> Option<GraphPlace> {
-        [(Side::Left, &self.left), (Side::Bottom, &self.bottom), (Side::Right, &self.right)].into_iter().find_map(|(side, stash)| {
-            let stash = stash.as_ref().filter(|s| s.leaves.iter().any(|l| l.tabs.contains(&Pane::Graph)))?;
-            let whole = self.whole.clone().filter(|w| w.holds(Pane::Graph)).or_else(|| stash.place(side))?;
-            Some(GraphPlace::Docked { side, share: stash.share, whole })
-        })
-    }
-}
-
 /// Bring GRAPH to the front: where it is, else in `place`, else beside EXPLORER.
-pub fn show_graph(dock: &mut DockState<Pane>, place: Option<&GraphPlace>, area: Rect) {
+pub fn show_graph(dock: &mut DockState<Pane>, place: Option<&PanelPlace>, area: Rect) {
     if let Some(at) = dock.find_tab(&Pane::Graph) {
         dock.set_active_tab(at);
         widen_first_look(dock, place, area);
         return;
     }
     match place {
-        Some(GraphPlace::Window { mates, rect }) if rect.is_finite() && rect.is_positive() => {
-            let there = mates.iter().find_map(|p| dock.find_tab(p)).filter(|(surface, ..)| !surface.is_main());
-            if let Some((surface, node, _)) = there {
-                add_tab(&mut dock[surface][node]);
-            } else {
-                let window = dock.add_window(vec![Pane::Graph]);
-                if let Some(state) = dock.get_window_state_mut(window) {
-                    state.set_position(rect.min - egui::vec2(WINDOW_EDGE, WINDOW_EDGE + WINDOW_ROW))
-                        .set_size(rect.size() + egui::vec2(0.0, WINDOW_ROW));
-                }
-            }
-        }
-        Some(GraphPlace::Docked { side, share, whole }) => {
-            let on_screen: Vec<Pane> = dock.main_surface().tabs().copied().collect();
-            let shown = |p: Pane| on_screen.contains(&p);
-            let tree = dock.main_surface_mut();
-            if whole.holds(Pane::Graph) && whole.fits(tree, NodeIndex::root(), &shown) {
-                whole.insert(tree, NodeIndex::root(), &shown, &|p| p == Pane::Graph);
-            } else if let Some(node) = whole.mates(Pane::Graph).iter().find_map(|p| panel_node(tree, *p)) {
-                add_tab(&mut tree[node]);
-            } else {
-                let leaves = vec![StashLeaf { tabs: vec![Pane::Graph], active: 0, size: 1.0 }];
-                show_side(dock, &Stash { share: *share, leaves, arrangement: None }, *side);
-            }
-            if let Some(at) = dock.find_tab(&Pane::Graph) { dock.set_active_tab(at); }
-            if *side == Side::Left {
-                // As wide as it was. A start column nobody opened GRAPH in had no width for it.
-                let was = share * area.width();
-                let untouched = (share - START_LEFT).abs() < 1e-4;
-                widen_column(dock, area, if untouched { GRAPH_W } else { was.min(GRAPH_W) });
-            }
+        Some(place) if *place != PanelPlace::BesideExplorer => {
+            put_back(dock, Pane::Graph, place, area);
+            widen_reopened(dock, place, area);
         }
         _ => {
             let tree = dock.main_surface_mut();
@@ -136,6 +58,15 @@ pub fn show_graph(dock: &mut DockState<Pane>, place: Option<&GraphPlace>, area: 
     }
 }
 
+/// GRAPH is back on the left: as wide as it was. A start column nobody opened it in had no width for it.
+pub(super) fn widen_reopened(dock: &mut DockState<Pane>, place: &PanelPlace, area: Rect) {
+    if let PanelPlace::Docked { side: Side::Left, share, .. } = place {
+        let was = share * area.width();
+        let untouched = (share - START_LEFT).abs() < 1e-4;
+        widen_column(dock, area, if untouched { GRAPH_W } else { was.min(GRAPH_W) });
+    }
+}
+
 /// EXPLORER comes back as the first tab of a left column that GRAPH has. False = no such column.
 pub(super) fn explorer_beside_graph(dock: &mut DockState<Pane>) -> bool {
     let tree = dock.main_surface_mut();
@@ -149,12 +80,12 @@ pub(super) fn explorer_beside_graph(dock: &mut DockState<Pane>) -> bool {
 
 /// GRAPH came to the front beside EXPLORER for the first time, in a start column that was never
 /// resized or in a tab the update made: room for it.
-pub fn widen_first_look(dock: &mut DockState<Pane>, place: Option<&GraphPlace>, area: Rect) {
+pub fn widen_first_look(dock: &mut DockState<Pane>, place: Option<&PanelPlace>, area: Rect) {
     let tree = dock.main_surface();
     let beside = panel_node(tree, Pane::Graph).filter(|n| tree[*n].tabs().is_some_and(|t| t.contains(&Pane::Explorer)));
     let start = beside.and_then(|n| column_split(tree, n))
         .is_some_and(|split| matches!(&tree[split], Node::Horizontal { fraction, .. } if *fraction == START_LEFT));
-    let first = start || (beside.is_some() && place == Some(&GraphPlace::BesideExplorer));
+    let first = start || (beside.is_some() && place == Some(&PanelPlace::BesideExplorer));
     if first && graph_in_front(dock) { widen_column(dock, area, GRAPH_W); }
 }
 
@@ -171,7 +102,7 @@ pub(super) fn panel_node(tree: &Tree<Pane>, pane: Pane) -> Option<NodeIndex> {
 }
 
 /// The rectangle around all 3D views.
-fn views_rect(tree: &Tree<Pane>, area: Rect) -> Rect {
+pub(super) fn views_rect(tree: &Tree<Pane>, area: Rect) -> Rect {
     leaf_rects(tree, area).into_iter().filter(|(n, _)| has_view(&tree[*n])).fold(Rect::NOTHING, |all, (_, r)| all.union(r))
 }
 

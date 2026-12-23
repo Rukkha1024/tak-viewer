@@ -71,8 +71,8 @@ pub(super) struct LayoutSnap {
     dock: DockState<Pane>,
     shape: u64,
     hidden: dock::Hidden,
-    /// Where GRAPH opens again in this arrangement.
-    graph_place: Option<dock::GraphPlace>,
+    /// Where the closed panels open again in this arrangement.
+    panel_places: Option<dock::Places>,
     /// File shown or being read in each view slot.
     files: [Option<PathBuf>; MAX_VIEWS],
     /// The particular closed view, so a reused same-file slot cannot consume an old item.
@@ -1061,7 +1061,7 @@ impl TakViewerApp {
             dock: self.dock.clone(),
             shape: dock::shape(&self.dock),
             hidden: self.hidden.clone(),
-            graph_place: self.settings.graph_place.clone(),
+            panel_places: self.settings.panel_places.clone(),
             files: std::array::from_fn(|k| self.views[k].target().map(Path::to_path_buf)),
             file_ids: std::array::from_fn(|k| self.views[k].file_id),
             spots: std::array::from_fn(|k| layout_spot(&self.views[k])),
@@ -1311,7 +1311,7 @@ impl TakViewerApp {
             target.dock = self.dock.clone();
             dock::set_editor_layout(&mut target.dock, &editor);
             target.hidden = self.hidden.clone();
-            target.graph_place = self.settings.graph_place.clone();
+            target.panel_places = self.settings.panel_places.clone();
             self.restoring_layout = true;
             self.restore_layout(ctx, current, &target);
             self.restoring_layout = false;
@@ -2491,7 +2491,7 @@ impl TakViewerApp {
         self.dock = snap.dock.clone();
         dock::place_windows(&mut self.dock);
         self.hidden = snap.hidden.clone();
-        self.settings.graph_place = snap.graph_place.clone();
+        self.settings.panel_places = snap.panel_places.clone();
         let open = self.open_views();
         for k in 0..MAX_VIEWS {
             let want = snap.files[k].as_ref().filter(|_| open.contains(&k));

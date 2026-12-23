@@ -119,7 +119,7 @@ impl Place {
     }
 
     /// Take the sizes and front tabs of the panes on screen. Only after `fits`.
-    fn follow(&mut self, tree: &Tree<Pane>, at: NodeIndex, shown: &impl Fn(Pane) -> bool) {
+    pub(super) fn follow(&mut self, tree: &Tree<Pane>, at: NodeIndex, shown: &impl Fn(Pane) -> bool) {
         match self {
             Place::Editor => {}
             Place::Tabs { tabs, active } => {
@@ -375,9 +375,9 @@ mod tests {
             // One of the two shown on its own meanwhile: the next hide and show joins them again.
             for alone in [Pane::Explorer, Pane::Graph] {
                 toggle_side(&mut d, &mut hidden, NOMINAL_AREA, Side::Left);
-                let place = hidden.graph_place();
+                let place = hidden.place_of(Pane::Graph);
                 hidden.forget(alone);
-                if alone == Pane::Graph { show_graph(&mut d, place.as_ref(), NOMINAL_AREA); } else { show(&mut d, alone); }
+                if alone == Pane::Graph { graph_home::show_graph(&mut d, place.as_ref(), NOMINAL_AREA); } else { show(&mut d, alone); }
                 toggle_side(&mut d, &mut hidden, NOMINAL_AREA, Side::Left);
                 toggle_side(&mut d, &mut hidden, NOMINAL_AREA, Side::Left);
                 let (node, _) = d.main_surface().find_tab(&Pane::Graph).unwrap();

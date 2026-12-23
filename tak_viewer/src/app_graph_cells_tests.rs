@@ -198,6 +198,58 @@ fn one_drag_in_an_emg_cell_sets_the_range_seen_in_every_cell_and_is_one_undo() {
 }
 
 #[test]
+fn one_strip_seeks_scrubs_and_moves_flags_across_columns() {
+    let ctx = egui::Context::default();
+    let mut app = cells_app(&ctx, false);
+    let cells = cells_from(&app, |d| (0..16).map(|ci| cell_model::channel(d, 2, ci).unwrap()).collect());
+    app.views[0].graph.layout = Some(cell_model::Layout::stacked(cells));
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    let (first, last) = (cells_plot(&ctx, &app, 0), cells_plot(&ctx, &app, 15));
+    let at = |f: f32| egui::pos2(first.left() + (last.right() - first.left()) * (f + 0.5) / 10.0,
+        last.bottom() + graph::NAV_H / 2.0);
+    click_at(&ctx, &mut app, at(8.0));
+    assert_eq!(app.views[0].pb.frame, 8);
+    drag(&ctx, &mut app, at(1.0), at(6.0));
+    assert_eq!((app.views[0].pb.frame, app.views[0].range), (6, None));
+    app.views[0].set_range(2, 8);
+    frame_with(&ctx, &mut app, vec![]);
+    drag(&ctx, &mut app, at(2.0), at(5.0));
+    assert_eq!((app.views[0].pb.frame, app.views[0].range), (6, Some((5, 8))));
+    undo_key(&ctx, &mut app);
+    assert_eq!(app.views[0].range, Some((2, 8)));
+}
+
+#[test]
+fn one_strip_navigates_across_the_column_gap() {
+    let ctx = egui::Context::default();
+    let mut app = cells_app(&ctx, false);
+    let mut layout = cell_model::Layout::default();
+    layout.cells[0] = Some(Cell::Combined);
+    layout.cells[1] = Some(Cell::Selected { axes: Axes::default() });
+    app.views[0].graph.layout = Some(layout);
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    let first = cells_plot(&ctx, &app, 0);
+    let at = egui::pos2(first.right() + 2.0, cells_pane(&app).bottom() - 8.0);
+    let id = app.views[0].file_id;
+    let data = app.views[0].data.clone().unwrap();
+    let close = || graph::tracks::set_zoom(&ctx, id, (3, 6), &data);
+    let extent = || graph::tracks::zoom_extent(&ctx, id).unwrap();
+    close();
+    frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+    frame_with(&ctx, &mut app, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -100.0), modifiers: Modifiers::NONE }]);
+    assert_eq!(extent(), (-0.5, 9.5));
+    close();
+    drag_with(&ctx, &mut app, at, at + egui::vec2(40.0, 0.0), egui::PointerButton::Middle);
+    assert!(extent().0 < 2.5 && extent().1 < 6.5);
+    double_click(&ctx, &mut app, at);
+    assert_eq!(extent(), (-0.5, 9.5));
+    close();
+    drag_with(&ctx, &mut app, at, at - egui::vec2(40.0, 0.0), egui::PointerButton::Secondary);
+    assert_eq!(extent(), (-0.5, 9.5));
+}
+
+#[test]
 fn wheel_in_one_cell_moves_all_cells_in_the_same_pass() {
     let ctx = egui::Context::default();
     let mut app = cells_app(&ctx, false);
@@ -956,12 +1008,12 @@ fn random_docks_survive_the_devices_merge() {
         rest.sort(); want.sort();
         assert_eq!(rest, want, "seed {seed}");
         // Saved and started again: the same.
-        let place = s.graph_place.clone();
+        let place = s.panel_places.clone();
         let float = s.graph_float;
         s.layout = Some(d1.clone()); s.hidden = h1.clone();
         let mut s2: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
         let (d2, h2) = s2.take_layout();
-        assert_eq!((dock::shape(&d2), &h2, &s2.graph_place, s2.graph_float), (dock::shape(&d1), &h1, &place, float), "seed {seed}: second start");
+        assert_eq!((dock::shape(&d2), &h2, &s2.panel_places, s2.graph_float), (dock::shape(&d1), &h1, &place, float), "seed {seed}: second start");
         // Every hidden side comes back with its panels.
         let (mut d3, mut h3) = (d2, h2);
         for side in [Side::Left, Side::Bottom, Side::Right] {
@@ -969,11 +1021,12 @@ fn random_docks_survive_the_devices_merge() {
         }
         assert_eq!(list(&d3, &h3), got, "seed {seed}: shown again");
         // GRAPH closed and opened keeps the others.
-        let at = dock::graph_place(&d3, dock::NOMINAL_AREA);
+        let (before, mut places) = (d3.clone(), dock::Places::default());
         dock::hide(&mut d3, Pane::Graph);
-        let text = ron::to_string(&at).unwrap();
-        let back: Option<dock::GraphPlace> = ron::from_str(&text).unwrap_or_else(|e| panic!("seed {seed}: {e} {text}"));
-        dock::show_graph(&mut d3, back.as_ref(), dock::NOMINAL_AREA);
+        places.closed(&before, &mut d3, &mut h3, dock::NOMINAL_AREA);
+        let text = ron::to_string(&places).unwrap();
+        let mut back: dock::Places = ron::from_str(&text).unwrap_or_else(|e| panic!("seed {seed}: {e} {text}"));
+        back.open(&mut d3, &mut h3, Pane::Graph, dock::NOMINAL_AREA);
         let mut again: Vec<_> = list(&d3, &h3).into_iter().filter(|p| p != "Graph").collect();
         again.sort();
         assert_eq!(again, want, "seed {seed}: GRAPH reopened");
@@ -1180,6 +1233,9 @@ fn odd_settings_text_costs_only_its_own_value() {
         r#"graph_place:Some(Window(mates:[Comments],rect:(min:(x:inf,y:NaN),max:(x:-inf,y:0.0))))"#,
         r#"graph_place:Some(7)"#,
         r#"graph_place:Later(a:1,b:[2,"c"])"#,
+        r#"panel_places:Some("([(Explorer,Later(3))])")"#,
+        r#"panel_places:Some("([(LaterPanel,Docked(side:Left,share:0.2,whole:Editor))])")"#,
+        r#"panel_places:Later(a:1)"#,
     ] {
         let text = format!(r#"(graph_opacity:37,{extra},workspace_roots:["/example"])"#);
         let mut s: Settings = ron::from_str(&text).unwrap_or_else(|e| panic!("{extra}: whole file lost: {e}"));
@@ -1189,7 +1245,7 @@ fn odd_settings_text_costs_only_its_own_value() {
         s.take_layout();
         s.graph_start().normalize();
     }
-    let place = Some(dock::GraphPlace::BesideExplorer);
+    let place = Some(dock::PanelPlace::BesideExplorer);
     let s = Settings { graph_place: place.clone(), ..Settings::default() };
     let text = ron::to_string(&s).unwrap();
     assert!(text.contains(r#"graph_place:Some("BesideExplorer")"#), "{text}");

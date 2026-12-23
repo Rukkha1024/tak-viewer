@@ -90,8 +90,8 @@ pub struct State {
     /// `--graph-open`: drawn open once.
     pub open: Option<Open>,
     runtimes: Vec<Option<Runtime>>,
-    /// Frame strip of each column.
-    strips: Vec<graph::Strip>,
+    /// Frame strip shared by the grid.
+    strip: graph::Strip,
     /// Places drawn last.
     visible: Vec<usize>,
     spans: SpanCache,
@@ -447,15 +447,12 @@ impl Shown {
     }
 }
 
-/// One column: its cells share the gutter and the strip under them.
+/// Cells in one column share the same plot edges.
 struct Column {
-    x: egui::Rangef,
     gutter: f32,
     /// Kept free on the right (scroll bar of Tracks rows).
     inset: f32,
-    strip: Rect,
-    /// Range band of Tracks rows that end the column.
-    band: Option<Rect>,
+    bottom_tracks: bool,
 }
 
 /// Cell rectangles of the pane.
@@ -1088,7 +1085,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         let place = match &s.content {
             Content::Text(_) => None,
             Content::Tracks => {
-                let (body, band) = tracks_rects(s, column);
+                let (body, band) = tracks_rects(s, &grid);
                 rows = ui.add_enabled_ui(p.enabled && payload.is_none(), |ui| {
                     tracks::input(ui, tracks::Place { rows: body, band, gutter: column.gutter }, p.tracks, data, file_id, frame, p.primary, p.range)
                 }).inner;
@@ -1107,19 +1104,17 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         });
         inputs.push((input, rows));
     }
-    let mut strips = Vec::new();
-    for (col, column) in columns.iter().enumerate() {
-        let gutter = column.gutter;
-        let place = graph::Place::strip(column.strip.with_max_x(column.x.max - column.inset), gutter, column.x.span());
-        // As before the cells: with Tracks above it, the strip rests while M is held or a Comment is edited.
-        let input = ui.add_enabled_ui(p.enabled || column.band.is_none(), |ui| {
-            graph::input(ui, extent, extent.with(("strip", col)), &place, Rect::NOTHING, take, Some(frame), Some(p.range), None)
-        }).inner;
-        input.resp.clone().on_hover_text(STRIP_TIP);
-        goto = goto.or(input.goto);
-        key_focus::region(ui, column.strip, Target::GraphStrip(slot));
-        strips.push(place);
-    }
+    let bottom_tracks = columns.iter().any(|c| c.bottom_tracks);
+    let bottom = area.bottom() - if grid.cols == 1 && bottom_tracks { panels::BAND_H } else { 0.0 };
+    let row = Rect::from_x_y_ranges(area.x_range(), bottom - graph::NAV_H..=bottom);
+    let strip = graph::Place::strip(row.with_max_x(row.right() - columns[grid.cols - 1].inset), columns[0].gutter, row.width());
+    // With Tracks above it, the whole strip rests during held M or Comment editing.
+    let input = ui.add_enabled_ui(p.enabled || !bottom_tracks, |ui| {
+        graph::input(ui, extent, extent.with("strip"), &strip, Rect::NOTHING, take, Some(frame), Some(p.range), None)
+    }).inner;
+    input.resp.on_hover_text(STRIP_TIP);
+    goto = goto.or(input.goto);
+    key_focus::region(ui, row, Target::GraphStrip(slot));
 
     // 2. The current frame stays in view.
     graph::follow(ui.ctx(), extent, take, frame);
@@ -1145,7 +1140,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
             if matches!(s.content, Content::Markers(_)) { key_focus::region(ui, place.plot(), Target::Graph(slot, s.at)); }
             values = st.paint(ui, s, place, input, &p, extent, bands);
         } else if let Some(rows) = rows {
-            let (body, band) = tracks_rects(s, &columns[grid.spot(s.at).1]);
+            let (body, band) = tracks_rects(s, &grid);
             key_focus::region(ui, body, Target::Graph(slot, s.at));
             key_focus::region(ui, band, Target::Graph(slot, s.at));
             if rows.click.is_some() { out.click = rows.click; }
@@ -1157,10 +1152,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         chip_row(ui, st, s, &p, &values, filled > 1, alone.is_some(), ready && p.enabled, edit, out);
     }
     st.spans = spans;
-    st.strips.resize_with(st.strips.len().max(strips.len()), Default::default);
-    for (strip, place) in st.strips.iter_mut().zip(&strips) {
-        strip.paint(ui, place, extent, take, *p.range);
-    }
+    st.strip.paint(ui, &strip, extent, take, *p.range, (grid.cols > 1).then_some(frame));
     for &at in places.iter().filter(|&&at| layout.cells[at].is_none()) {
         let rect = grid.rect(at).shrink(1.0);
         dashed(ui, rect, if payload.is_some() { theme::ACCENT } else { Color32::from_gray(65) });
@@ -1199,31 +1191,24 @@ fn cell_id(extent: Id, at: usize) -> Id {
 fn columns(grid: &Grid, shown: &[Shown]) -> Vec<Column> {
     let size = grid.size();
     (0..grid.cols).map(|col| {
-        let left = grid.area.left() + col as f32 * (size.x + GAP.x);
-        let x = egui::Rangef::new(left, left + size.x);
         let mut inside = shown.iter().filter(|s| grid.spot(s.at).1 == col && matches!(s.content, Content::Tracks)).peekable();
         let tracks = inside.peek().is_some();
-        let last = inside.any(|s| grid.spot(s.at).0 + 1 == grid.rows);
-        let bottom = grid.area.bottom();
-        // Tracks rows at the bottom: the strip stands between them and their band.
-        let strip_bottom = if last { bottom - panels::BAND_H } else { bottom };
         Column {
-            x,
             gutter: if tracks { tracks::name_width(size.x) } else { graph::gutter(size.x) },
             inset: if tracks { tracks::scroll_width() } else { 0.0 },
-            strip: Rect::from_x_y_ranges(x, strip_bottom - graph::NAV_H..=strip_bottom),
-            band: last.then(|| Rect::from_x_y_ranges(x, strip_bottom..=bottom)),
+            bottom_tracks: inside.any(|s| grid.spot(s.at).0 + 1 == grid.rows),
         }
     }).collect()
 }
 
 /// Rows and band of a Tracks cell.
-fn tracks_rects(s: &Shown, column: &Column) -> (Rect, Rect) {
+fn tracks_rects(s: &Shown, grid: &Grid) -> (Rect, Rect) {
     let body = s.body();
     let split = pos2(body.right(), body.bottom() - panels::BAND_H);
     let rows = Rect::from_min_max(body.min, split);
-    let bottom = s.rect.bottom() + graph::NAV_H + 1.0 >= column.strip.bottom();
-    let band = column.band.filter(|_| bottom).unwrap_or_else(|| Rect::from_min_max(pos2(body.left(), split.y), body.max));
+    // Only a single column can put its bottom band below the time strip.
+    let bottom = if grid.cols == 1 && grid.spot(s.at).0 + 1 == grid.rows { grid.area.bottom() } else { body.bottom() };
+    let band = Rect::from_x_y_ranges(body.x_range(), bottom - panels::BAND_H..=bottom);
     (rows, band)
 }
 

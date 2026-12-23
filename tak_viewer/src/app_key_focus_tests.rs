@@ -19,6 +19,25 @@ fn delete_focus_click(at: egui::Pos2) -> Vec<egui::Event> {
 }
 
 #[test]
+fn one_strip_keeps_the_last_cell_even_between_columns() {
+    let ctx = egui::Context::default();
+    let mut app = cells_app(&ctx, false);
+    let mut layout = cell_model::Layout::default();
+    layout.cells[0] = Some(Cell::Combined);
+    layout.cells[1] = cell_model::channel(app.views[0].data.as_ref().unwrap(), 2, 0);
+    app.views[0].graph.layout = Some(layout);
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    let gap = egui::pos2(cells_plot(&ctx, &app, 0).right() + 2.0, cells_pane(&app).bottom() - 8.0);
+    for at in [1, 0] {
+        let plot = cells_plot(&ctx, &app, at);
+        click_at(&ctx, &mut app, plot.center());
+        click_at(&ctx, &mut app, gap);
+        assert_eq!(key_focus::target(&ctx).cell(), Some((0, at)));
+        assert_eq!(app.edit_key_refused(&ctx, "Fill"), at == 1);
+    }
+}
+
+#[test]
 fn delete_focus_workspace_click_and_delete_in_same_frame_keeps_markers() {
     let ctx = egui::Context::default();
     let mut app = delete_focus_app(&ctx);

@@ -549,7 +549,7 @@ pub fn hide(dock: &mut DockState<Pane>, pane: Pane) {
 /// right-side pane (or on the right edge); GRAPH beside Explorer (`show_graph`).
 pub fn show(dock: &mut DockState<Pane>, pane: Pane) {
     if pane == Pane::Graph {
-        return show_graph(dock, None, NOMINAL_AREA);
+        return graph_home::show_graph(dock, None, NOMINAL_AREA);
     }
     if let Some(loc) = dock.find_tab(&pane) {
         dock.set_active_tab(loc);
@@ -608,7 +608,10 @@ pub use sides::{toggle_side, Place};
 use sides::arranged;
 #[path = "dock_graph.rs"]
 mod graph_home;
-pub use graph_home::{graph_in_front, graph_place, put_graph_behind, show_graph, widen_first_look, GraphPlace};
+pub use graph_home::{graph_in_front, put_graph_behind, widen_first_look};
+#[path = "dock_places.rs"]
+mod places;
+pub use places::{PanelPlace, Places};
 use graph_home::{explorer_beside_graph, START_LEFT};
 #[path = "dock_devices.rs"]
 mod devices;
@@ -685,6 +688,15 @@ pub fn migrate_labeling(dock: &mut DockState<Pane>, hidden: &mut Hidden) {
 }
 
 impl Hidden {
+    /// An icon has nothing to bring back to this side.
+    pub fn is_empty(&self, side: Side) -> bool {
+        match side {
+            Side::Left => self.left.is_none(),
+            Side::Bottom => self.bottom.is_none(),
+            Side::Right => self.right.is_none(),
+        }
+    }
+
     pub(crate) fn slot(&mut self, side: Side) -> &mut Option<Stash> {
         match side {
             Side::Left => &mut self.left,
@@ -808,6 +820,11 @@ fn hide_side(dock: &mut DockState<Pane>, area: Rect, side: Side) -> Option<Stash
         }
     }
     Some(stash)
+}
+
+/// The panes an icon would bring to a side that has nothing, shown or hidden.
+pub fn brings(dock: &DockState<Pane>, hidden: &Hidden, side: Side) -> Vec<Pane> {
+    home_stash(dock, hidden, side).into_iter().flat_map(|s| s.leaves).flat_map(|l| l.tabs).collect()
 }
 
 /// The panes that belong to this side in the first arrangement and are neither on screen nor

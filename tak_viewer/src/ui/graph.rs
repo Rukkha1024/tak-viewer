@@ -198,7 +198,7 @@ pub(crate) struct Place {
     small_flags: bool,
 }
 
-/// A GRAPH column narrower than this has edit flags without numbers.
+/// A GRAPH grid narrower than this has edit flags without numbers.
 const NUMBER_FLAGS_MIN_W: f32 = 280.0;
 
 /// Gutter of a GRAPH column.
@@ -207,18 +207,18 @@ pub(crate) fn gutter(column_w: f32) -> f32 {
 }
 
 impl Place {
-    /// Plot of one GRAPH cell. Its column has the frame strip (`strip`).
+    /// Plot of one GRAPH cell. The grid owns the frame strip (`strip`).
     pub(crate) fn cell(rect: Rect, gutter: f32, lanes: usize) -> Self {
         let plot = Rect::from_min_max(rect.min + vec2(gutter, 0.0), rect.max);
         let nav = Rect::from_min_max(plot.left_bottom(), plot.right_bottom());
         Self { rect, hit: rect, plot, nav, gutter, lane_h: rect.height() / lanes.max(1) as f32, lanes, small_flags: false }
     }
 
-    /// The frame strip under a GRAPH column `column_w` wide.
-    pub(crate) fn strip(rect: Rect, gutter: f32, column_w: f32) -> Self {
+    /// Frame strip under the grid. Count the gutter and scrollbar in the flag width budget.
+    pub(crate) fn strip(rect: Rect, gutter: f32, grid_w: f32) -> Self {
         let nav = Rect::from_min_max(rect.min + vec2(gutter, 0.0), rect.max);
         let plot = Rect::from_min_max(nav.left_top(), nav.right_top());
-        Self { rect, hit: rect, plot, nav, gutter, lane_h: 0.0, lanes: 0, small_flags: column_w < NUMBER_FLAGS_MIN_W }
+        Self { rect, hit: rect, plot, nav, gutter, lane_h: 0.0, lanes: 0, small_flags: grid_w < NUMBER_FLAGS_MIN_W }
     }
 
     fn is_strip(&self) -> bool {
@@ -734,6 +734,8 @@ struct NavDecorationKey {
     bg: Color32,
     /// Shift the last frame number left instead of cutting it at the edge.
     whole_labels: bool,
+    /// The grid-wide strip can start flush against the pane edge.
+    inset_first: bool,
 }
 
 struct NavDecoration {
@@ -840,6 +842,7 @@ impl Decorations {
             let galley = painter.layout_no_wrap(format!("{tk:.0}"), FontId::monospace(10.0), theme::TEXT);
             let mut at = Align2::CENTER_CENTER.anchor_size(pos2(x, nav.center().y + 1.0), galley.size()).min;
             if key.whole_labels { at.x = at.x.min(nav.right() - 2.0 - galley.size().x); }
+            if key.inset_first { at.x = at.x.max(nav.left() + 2.0); }
             ticks.push(Shape::galley(at, galley, theme::TEXT));
         }
         self.nav = Some(NavDecoration { key, background, ticks });
@@ -2649,7 +2652,7 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, cache: Option<&mu
     // Frame bar with gap marks and tick labels. A pane marks gaps in the plot instead:
     // there the flags do not cover them.
     if nav.is_positive() {
-        paint_nav_ground(&painter, place, &mut drawn.decorations, decoration_geometry(nav), look.nav_bg);
+        paint_nav_ground(&painter, place, &mut drawn.decorations, decoration_geometry(nav), look.nav_bg, false);
     }
     let gap_y = if range.is_none() { (nav.top() + 2.0)..=(nav.bottom() - 2.0) }
         else { (plot.bottom() - GAP_BAR_H).max(plot.top())..=plot.bottom() };
@@ -2720,9 +2723,9 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, cache: Option<&mu
     outside
 }
 
-fn paint_nav_ground(painter: &egui::Painter, place: &Place, decorations: &mut Decorations, geometry: DecorationGeometry, bg: Color32) {
+fn paint_nav_ground(painter: &egui::Painter, place: &Place, decorations: &mut Decorations, geometry: DecorationGeometry, bg: Color32, inset_first: bool) {
     let Place { rect, nav, gutter, .. } = *place;
-    decorations.prepare_nav(painter, NavDecorationKey { geometry, bg, whole_labels: gutter > 0.0 || place.is_strip() });
+    decorations.prepare_nav(painter, NavDecorationKey { geometry, bg, whole_labels: gutter > 0.0 || place.is_strip(), inset_first });
     painter.add(decorations.nav.as_ref().unwrap().background.clone());
     if gutter > 0.0 {
         painter.rect_filled(Rect::from_min_max(pos2(rect.left(), nav.top()), nav.left_bottom()), 0.0, bg);
@@ -2739,12 +2742,12 @@ fn paint_nav_ticks(painter: &egui::Painter, place: &Place, decorations: &Decorat
     paint_flags(painter, nav, small_flags, vr, range);
 }
 
-/// The frame strip under one GRAPH column: its texts, made again only when they change.
+/// The grid's frame strip. Rebuild its texts only when they change.
 #[derive(Default)]
 pub(crate) struct Strip(Decorations);
 
 impl Strip {
-    pub(crate) fn paint(&mut self, ui: &Ui, place: &Place, extent: Id, (first, last): (i64, i64), range: Option<(i64, i64)>) {
+    pub(crate) fn paint(&mut self, ui: &Ui, place: &Place, extent: Id, (first, last): (i64, i64), range: Option<(i64, i64)>, cursor: Option<i64>) {
         if ui.is_sizing_pass() || !ui.is_visible() || ui.ctx().will_discard() || !place.nav.is_positive() { return; }
         let vr = ViewRange::load(ui, extent, ViewRange::full(first, last));
         let painter = ui.painter_at(place.rect);
@@ -2754,7 +2757,12 @@ impl Strip {
             frames: (vr.lo.to_bits(), vr.hi.to_bits()), pixels_per_point: ui.ctx().pixels_per_point(),
             options: ui.ctx().tessellation_options(|o| *o),
         };
-        paint_nav_ground(&painter, place, &mut self.0, geometry, theme::NAV_BG);
+        paint_nav_ground(&painter, place, &mut self.0, geometry, theme::NAV_BG, cursor.is_some());
+        // In a multi-column grid the cell playheads no longer line up with the strip.
+        if let Some(frame) = cursor.filter(|&f| vr.has(f)) {
+            let x = vr.x(place.nav, frame as f64);
+            painter.vline(x, place.nav.y_range(), Stroke::new(1.0_f32, theme::GRAPH_CURSOR));
+        }
         paint_nav_ticks(&painter, place, &self.0, vr, range);
     }
 }

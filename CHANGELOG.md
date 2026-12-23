@@ -1,5 +1,18 @@
 # 변경 사항
 
+## v0.104.1 — 2026-12-23
+
+- A closed panel opens again where it was: same place, same width, same tab order. This works for all seven panels, however you close them, in any order, and after a restart. Before, only Graph came back to its place. Explorer could come back wider or inside the Graph column, and Labeling and Edit Tools side by side became one tab group.
+- While a panel is closed, only the 3D view takes its room. Panels at the other side keep their width.
+- If you moved other panels meanwhile, the panel opens next to its old neighbors, or at its old side of the window.
+- The side icons bring back panels you closed on that side to their old places.
+
+## v0.104.0 — 2026-12-23
+
+- GRAPH has one time strip under the whole grid, not one per column. Its numbers run once across the full width.
+- Click, drag, the V/B flags, wheel zoom and the other strip actions work across that full width. Each graph above still shows the full time range, so the strip numbers no longer line up with each column.
+- With two or more columns, the Tracks range band sits above the shared strip. One-column grids look as before.
+
 ## v0.103.0 — 2026-12-23
 
 - Seven panel buttons in the top bar, after Help: Explorer, Labeling, Markersets, Edit Tools, Marker Info, Comments, Graph. One click opens or closes a panel. They are no longer in the View menu.

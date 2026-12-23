@@ -184,7 +184,7 @@ fn panel_undo_a_real_panel_move_after_a_setting_is_its_own_step() {
 fn an_edit_that_finishes_while_playing_never_leaves_the_old_curve() {
     let ctx = egui::Context::default();
     let (_dir, mut app) = panel_app(&ctx, true, Pane::EditTools);
-    dock::show_graph(&mut app.dock, None, dock::NOMINAL_AREA);
+    dock::show(&mut app.dock, Pane::Graph);
     app.settings.speed = 0.5;
     let quiet = |app: &TakViewerApp| !app.marker_job_running(0) && app.views[0].edit_refresh.is_none();
     let painted = |app: &TakViewerApp| {
