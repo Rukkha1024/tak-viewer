@@ -7,6 +7,7 @@ use crate::model::graph_cells::{self as cell_model, Cell};
 // Actual App frames: a selected marker must never receive Delete from a different panel.
 pub(super) fn delete_focus_app(ctx: &egui::Context) -> TakViewerApp {
     let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
+    app.set_graph_float(true);
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("focus-delete.tak", &["M", "N"]), rx, 10, 1.0, 0.0);
     app.views[0].select(0, false);
@@ -59,6 +60,7 @@ fn delete_focus_clicked_blocked_panel_keeps_delete_when_pointer_moves_to_graph()
     for pane in [Pane::Explorer, Pane::Selected, Pane::EditTools] {
         let ctx = egui::Context::default();
         let mut app = delete_focus_app(&ctx);
+        app.show_pane(pane);
         let (surface, node, tab) = app.dock.find_tab(&pane).unwrap();
         app.dock.set_active_tab((surface, node, tab));
         frame_with(&ctx, &mut app, vec![]);

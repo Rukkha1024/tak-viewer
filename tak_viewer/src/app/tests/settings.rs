@@ -198,8 +198,8 @@ fn marker_list_split_survives_settings_and_old_docks_keep_their_fraction() {
     let restored: Settings = ron::from_str(&ron::to_string(&legacy).unwrap()).unwrap();
     assert_eq!(restored.label_split, 0.39);
     assert!(dock::default_layout().main_surface().iter().any(|node|
-        matches!(node, egui_dock::Node::Vertical { fraction, .. } if (*fraction - 0.87).abs() < 0.001)));
-    let mut saved = dock::default_layout();
+        matches!(node, egui_dock::Node::Vertical { fraction, .. } if (*fraction - 1412.0 / 1998.0).abs() < 0.001)));
+    let mut saved = dock::v6_layout();
     let (surface, node, _) = saved.find_tab(&Pane::Selected).unwrap();
     let parent = node.parent().unwrap();
     let egui_dock::Node::Vertical { fraction, .. } = &mut saved[surface][parent] else { panic!() };

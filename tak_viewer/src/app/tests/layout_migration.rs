@@ -35,19 +35,19 @@ fn layout_and_hidden_panes_come_back_as_saved() {
     assert_eq!(hidden, app.hidden);
     let mut dock = dock;
     dock::toggle_side(&mut dock, &mut hidden, dock::NOMINAL_AREA, Side::Right);
-    assert!(dock::has(&dock, Pane::Labeling) && dock::has(&dock, Pane::Selected), "the toggle brings them back after a restart");
+    assert!(dock::has(&dock, Pane::Labeling) && dock::has(&dock, Pane::Comments), "the toggle brings them back from the saved panel data");
     // The menu shows a hidden pane right away; it is then no longer the toggle's.
     app.show_pane(Pane::Labeling);
     assert!(dock::has(&app.dock, Pane::Labeling));
     app.toggle_side(Side::Right);
     app.toggle_side(Side::Right);
-    assert!(dock::has(&app.dock, Pane::Labeling) && dock::has(&app.dock, Pane::Selected), "no pane is lost or doubled");
+    assert!(dock::has(&app.dock, Pane::Labeling) && dock::has(&app.dock, Pane::Comments), "no pane is lost or doubled");
     assert_eq!(app.active, 0);
 }
 
 #[test]
 fn version_two_layout_migrates_label_tabs_without_resetting_custom_panes() {
-    let mut layout = dock::default_layout();
+    let mut layout = dock::v6_layout();
     let (surface, node, _) = layout.find_tab(&Pane::Labeling).unwrap();
     if let egui_dock::Node::Leaf { tabs, active, .. } = &mut layout[surface][node] {
         *tabs = vec![Pane::Labels];

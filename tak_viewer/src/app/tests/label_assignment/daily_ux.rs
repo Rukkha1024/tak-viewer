@@ -10,6 +10,7 @@ use tak_core::view_data::ViewData;
 fn s_and_a_go_down_the_left_column_then_the_right_and_stop_at_the_ends() {
     let ctx = egui::Context::default();
     let mut app = window_app();
+    app.dock = dock::v6_layout();
     let mut take = views::sample_take("steps.tak", &["LA", "RA", "LB", "RB", "C7"]);
     for (i, t) in take.trajectories.iter_mut().enumerate() {
         t.kind = tak_core::tak::MarkerKind::Template;
@@ -76,6 +77,7 @@ fn enter_after_m_writes_the_comment_text_with_the_comments_panel_closed() {
     let ctx = egui::Context::default();
     let dir = comment_dir("strip_text");
     let mut app = comment_app(&ctx, &dir, false);
+    app.hide_pane(Pane::Comments);
     assert!(!dock::has(&app.dock, Pane::Comments));
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::M)]);
     let out = frame_with(&ctx, &mut app, vec![]);

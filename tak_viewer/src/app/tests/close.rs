@@ -177,7 +177,7 @@ fn last_close_reopen_restores_the_selected_comment_and_its_markers() {
 fn last_close_saved_empty_session_restarts_empty_and_fresh_open_preserves_shared_panels() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
-    app.hide_pane(Pane::Selected);
+    app.hide_pane(Pane::Graph);
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     let mut storage = FileLike::default();
     app.save(&mut storage);
@@ -195,7 +195,7 @@ fn last_close_saved_empty_session_restarts_empty_and_fresh_open_preserves_shared
         let shared_panes = [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments];
         let visibility = shared_panes.map(|pane| dock::has(&again.dock, pane));
         let graph_float = again.settings.graph_float;
-        assert!(!dock::has(&again.dock, Pane::Selected), "the deliberately closed shared pane stays closed after restart");
+        assert!(dock::graph_in_front(&again.dock), "the deliberately closed GRAPH is back at startup");
         let path = missing(30 + usize::from(side));
         if side { again.open_side(&ctx, path.clone()); } else { again.open(&ctx, path.clone()); }
         assert_eq!(again.open_views(), vec![0]);

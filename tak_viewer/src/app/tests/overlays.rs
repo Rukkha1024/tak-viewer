@@ -242,6 +242,7 @@ fn explorer_fills_two_slots_then_keys_and_tag_three_close_work_independently() {
     assert!(app.overlay_note.as_ref().unwrap().0.contains("3개까지만"));
     assert!(!app.views[0].overlay_loading());
     let marker = marker_index(&app, "M");
+    app.set_graph_float(true);
     app.views[0].select(marker, false);
     wait_marker_graph(&ctx, &mut app, 0);
     let both = app.views[0].lanes.drew().clone();

@@ -441,31 +441,6 @@ pub(crate) fn biomech_device_nodes(nodes: &[u8]) -> Result<Vec<PlateDeviceMetada
     device_nodes::<true>(nodes).map(|(_, plates)| plates)
 }
 
-/// A device with the name and unit of each channel, as a C3D export writes them.
-#[derive(Clone, Debug)]
-pub(crate) struct ExportDevice {
-    pub uid: Uid,
-    /// `Some` = force plate.
-    pub plate: Option<ForcePlate>,
-    pub order: u32,
-    pub sampling: Option<super::DeviceSampling>,
-    pub channels: Vec<(String, String)>,
-}
-
-pub(crate) fn export_devices(nodes: &[u8]) -> Result<Vec<ExportDevice>> {
-    let records = device_records(nodes)?;
-    let typed = analog_device_nodes(nodes)?;
-    let mut plates = 0;
-    records.iter().zip(typed).enumerate().map(|(i, (record, node))| {
-        let limit = records.get(i + 1).map_or(nodes.len(), |next| next.start);
-        let (_, channels) = channel_descriptors(record, nodes.get(record.end..limit).unwrap_or_default())?;
-        let plate = node.forceplate.then(|| plate_from_properties(&record.props, plates)).transpose()?;
-        plates += usize::from(node.forceplate);
-        let order = device_order(record).ok_or_else(|| TakError("device order missing".into()))?;
-        Ok(ExportDevice { uid: node.uid, plate, order, sampling: node.sampling, channels })
-    }).collect()
-}
-
 fn device_order(record: &PropRecord) -> Option<u32> {
     record.props.get("DeviceNode_Order")
         .and_then(|value| super::metadata::python_int(&py_str(value)).ok())

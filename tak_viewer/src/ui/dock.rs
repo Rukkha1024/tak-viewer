@@ -1,10 +1,8 @@
-//! Pane layout, arranged like VS Code: Explorer on the left (primary side bar), the 3D views in
-//! the middle (editor), Labeling / Edit Tools and below them the selected marker on the right
-//! (secondary side bar). GRAPH is a tab beside Explorer (`dock/graph_home.rs`); while it is not in
-//! front, the selected marker's graph floats over its 3D view (`ui/graph/float.rs`). Nothing is
-//! below the views at first. That is only the first arrangement: each pane has a title that
-//! can be dragged with the mouse to any side, stacked with other panes as tabs, or pulled out
-//! into a floating window (`egui_dock`). The layout is saved with the settings.
+//! Every start and Reset Layout use this dock: EXPLORER over GRAPH on the left. 3D views fill the center. Labeling left of
+//! Edit Tools at top right, COMMENTS across the right below both. Marker Info, Markersets and
+//! Anatomy start closed. GRAPH starts in front, so the floating marker graph waits
+//! (`ui/graph/float.rs`). Drag a panel to another side, tab it with others, or float it
+//! (`egui_dock`). Save the layout with the settings.
 //! Toggles (`Side`): everything docked left of / below / right of the 3D views is hidden as a
 //! whole and comes back where it was, split as it was (`dock/sides.rs`, `Hidden`).
 //! 3D views: up to `MAX_VIEWS` (`views.rs`), always in the main window. A new view splits the
@@ -27,7 +25,8 @@ use std::collections::HashMap;
 /// 5: GRAPH beside Explorer in new docks only. Saved docks stay as they are; a GRAPH pane no
 /// longer turns the floating graph off for good.
 /// 6: Devices is part of GRAPH (`merge_devices`); no other panel of a saved dock moves.
-pub const LAYOUT_VERSION: u32 = 6;
+/// 7: GRAPH below EXPLORER, editing panes side by side above COMMENTS on every start.
+pub const LAYOUT_VERSION: u32 = 7;
 /// Height of the tab row (file tabs of the 3D views, pane titles).
 pub const TAB_H: f32 = 30.0;
 
@@ -143,7 +142,6 @@ impl Pane {
             Pane::Markersets | Pane::EditTools => Some(Pane::Labeling),
             Pane::Selected => Some(Pane::Comments),
             Pane::Devices => Some(Pane::Selected),
-            // Not in the first arrangement (v0.17.0): opened, it joins the selected marker.
             Pane::Comments => Some(Pane::Selected),
             Pane::Anatomy => Some(Pane::EditTools),
             _ => None,
@@ -167,17 +165,17 @@ pub fn default_layout() -> DockState<Pane> {
     default_layout_for(&[0])
 }
 
-/// The first arrangement with these 3D views (first one where the single view sits): Explorer
-/// and GRAPH as tabs on the left, views in the middle down to the bottom, Labeling / Edit
-/// Tools on the right with the selected marker below them. Split fractions are the share of
-/// the left / upper part.
+/// Start dock with these 3D views. Split fractions are shares of the parent, from its left or top.
 pub fn default_layout_for(slots: &[u8]) -> DockState<Pane> {
     let first = slots.first().copied().unwrap_or(0);
     let mut d = DockState::new(vec![if slots.is_empty() { Pane::Empty } else { Pane::View(first) }]);
     let s = d.main_surface_mut();
-    let [scene, _explorer] = s.split_left(NodeIndex::root(), START_LEFT, vec![Pane::Explorer, Pane::Graph]);
-    let [scene, right] = s.split_right(scene, 0.70, vec![Pane::Labeling, Pane::EditTools]);
-    s.split_below(right, 0.87, vec![Pane::Selected]);
+    // Pane edges measured in the start layout screenshot (3840 px wide, 1998 px dock height).
+    let [scene, explorer] = s.split_left(NodeIndex::root(), 703.0 / 3840.0, vec![Pane::Explorer]);
+    s.split_below(explorer, 0.5, vec![Pane::Graph]);
+    let [scene, right] = s.split_right(scene, (2899.0 - 703.0) / (3840.0 - 703.0), vec![Pane::Labeling]);
+    let [labeling, _] = s.split_below(right, 1412.0 / 1998.0, vec![Pane::Comments]);
+    s.split_right(labeling, 517.0 / 941.0, vec![Pane::EditTools]);
     s.set_focused_node(scene);
     d.translations = translations();
     for &k in &slots[1.min(slots.len())..] {
@@ -548,10 +546,8 @@ pub fn hide(dock: &mut DockState<Pane>, pane: Pane) {
     }
 }
 
-/// Bring a pane back: shown as the active tab if it is open; otherwise it goes to its first
-/// place (`Pane::home`): Explorer on the left edge; selected marker / devices as a tab next to
-/// the other one when that is in the main window; else right-side panes below another
-/// right-side pane (or on the right edge); GRAPH beside Explorer (`show_graph`).
+/// Bring a pane to the front. First open goes beside its tab mate when available, else to
+/// its side (`Pane::home`). GRAPH has its own fallback for older docks (`show_graph`).
 pub fn show(dock: &mut DockState<Pane>, pane: Pane) {
     if pane == Pane::Graph {
         return graph_home::show_graph(dock, None, NOMINAL_AREA);
@@ -614,7 +610,7 @@ mod graph_home;
 pub use graph_home::{graph_in_front, put_graph_behind, widen_first_look};
 mod places;
 pub use places::{PanelPlace, Places};
-use graph_home::{explorer_beside_graph, START_LEFT};
+use graph_home::explorer_beside_graph;
 mod devices;
 pub use devices::merge_devices;
 
@@ -1195,6 +1191,18 @@ pub(crate) fn view_rects(dock: &DockState<Pane>, area: Rect) -> Vec<(u8, Rect)> 
         .collect();
     out.sort_by_key(|(k, _)| *k);
     out
+}
+
+#[cfg(test)]
+pub(crate) fn v6_layout() -> DockState<Pane> {
+    let mut dock = DockState::new(vec![Pane::View(0)]);
+    let tree = dock.main_surface_mut();
+    let [view, _] = tree.split_left(NodeIndex::root(), graph_home::START_LEFT, vec![Pane::Explorer, Pane::Graph]);
+    let [view, right] = tree.split_right(view, 0.70, vec![Pane::Labeling, Pane::EditTools]);
+    tree.split_below(right, 0.87, vec![Pane::Selected]);
+    tree.set_focused_node(view);
+    dock.translations = translations();
+    dock
 }
 
 #[cfg(test)]

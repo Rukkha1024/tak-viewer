@@ -209,6 +209,9 @@ pub struct Settings {
     /// The choices of the last `Export to C3D…`.
     #[serde(with = "crate::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
     pub c3d_export: Option<tak_core::c3d::Options>,
+    /// Folders of the last exports, newest first. The window opens in the first one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub c3d_folders: Vec<String>,
     /// Place, size and folded state of each view's floating graph, by view slot.
     pub graph_boxes: Vec<GraphBox>,
     /// The same for each view's floating force plate graph (the chosen plate). Not in
@@ -271,6 +274,7 @@ impl Default for Settings {
             graph_place: None,
             graph_opacity: graph_float::DEFAULT_OPACITY,
             c3d_export: None,
+            c3d_folders: vec![],
             graph_boxes: vec![GraphBox::default(); MAX_VIEWS],
             plate_boxes: vec![GraphBox::default(); MAX_VIEWS],
             plate_channels: vec![LaneSet::default(); MAX_VIEWS],
@@ -289,6 +293,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Start panels and the list divider fresh. Keep the editor split and other preferences.
+    fn reset_panels(&mut self, dock: &mut DockState<Pane>, hidden: &mut dock::Hidden) {
+        let editor = dock::editor_layout(dock);
+        *dock = dock::default_layout_for(&[]);
+        dock::set_editor_layout(dock, &editor);
+        *hidden = dock::Hidden::default();
+        self.graph_place = None;
+        self.panel_places = None;
+        self.label_split = crate::ui::labeling::DEFAULT_SPLIT;
+    }
+
     /// The pane layout and hidden sides to start with. Older valid layouts migrate in place:
     /// rename the marker list, merge its duplicates, and add Edit Tools before version 3.
     /// Before version 5 an open GRAPH pane meant that the graph does not float.
@@ -896,7 +911,9 @@ impl TakViewerApp {
             settings.workspace_roots.clear();
             settings.workspace_names.clear();
         }
-        let (dock, hidden) = settings.take_layout();
+        let (mut dock, mut hidden) = settings.take_layout();
+        const RESET_PANELS_ON_START: bool = true;
+        if RESET_PANELS_ON_START { settings.reset_panels(&mut dock, &mut hidden); }
         let settings_python = settings.ssh_python.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         let settings_ssh = settings.ssh_platforms.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         let mut app = TakViewerApp {
@@ -1788,6 +1805,7 @@ impl TakViewerApp {
         let anatomy_wait = auto.stage > 0 && self.waiting_for_anatomy_picture(ctx);
         if waiting || processing_wait || anatomy_wait || (auto.stage > 0 && self.body_waiting())
             || self.workspace.is_loading() || self.explorer.progress.has_work()
+            || self.c3d_window.as_ref().is_some_and(|window| window.view.browser.is_waiting())
         {
             ctx.request_repaint();
             return;
@@ -1805,8 +1823,9 @@ impl TakViewerApp {
                     self.graph_for_devices();
                 }
                 if auto.c3d_export {
-                    if let Some(path) = self.current_path().map(Path::to_path_buf) { self.open_c3d_export(vec![path]); }
+                    if let Some(path) = self.current_path().map(Path::to_path_buf) { self.open_c3d_export(ctx, vec![path]); }
                 }
+                self.open_c3d_sample(ctx);
                 // `--frame` / `--select` / `--plate` / `--range` apply to every view (several
                 // files compared side by side).
                 for &k in &open {
@@ -3511,7 +3530,7 @@ impl TakViewerApp {
                     if ui.add_enabled(file.is_some(), egui::Button::new("Export to C3D…")).clicked() {
                         self.log_menu("File", "Export to C3D…");
                         ui.close_menu();
-                        self.open_c3d_export(file.into_iter().collect());
+                        self.open_c3d_export(ctx, file.into_iter().collect());
                     }
                     ui.separator();
                     ui.menu_button("Recent Folders", |ui| {
@@ -3585,11 +3604,8 @@ impl TakViewerApp {
                     if ui.button("Reset Layout").clicked() {
                         self.log_menu("View", "Reset Layout");
                         ui.close_menu();
-                        let open: Vec<u8> = dock::views(&self.dock);
-                        self.dock = dock::default_layout_for(&open);
-                        self.hidden = dock::Hidden::default();
+                        self.settings.reset_panels(&mut self.dock, &mut self.hidden);
                         self.settings.graph_float = true;
-                        self.settings.panel_places = None;
                         self.activate(self.active);
                     }
                     ui.separator();

@@ -200,26 +200,7 @@ fn downloads_root(
 
 #[cfg(windows)]
 fn known_downloads() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
-
-    let mut raw = std::ptr::null_mut();
-    // The shell returns an allocated, NUL-terminated path. Free it even on failure.
-    unsafe {
-        let hr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY as u32, 0, &mut raw);
-        let path = if hr >= 0 && !raw.is_null() {
-            let mut len = 0;
-            while *raw.add(len) != 0 {
-                len += 1;
-            }
-            Some(PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len))))
-        } else {
-            None
-        };
-        CoTaskMemFree(raw.cast());
-        path
-    }
+    crate::platform::places::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads)
 }
 
 #[cfg(not(windows))]

@@ -83,7 +83,7 @@ mod tests {
 
     /// Explorer | view over `below` | Labeling over `lower`; the right column split at `share`.
     fn dock_with(below: &[Pane], lower: &[Pane], share: f32) -> DockState<Pane> {
-        let mut d = default_layout();
+        let mut d = v6_layout();
         for p in [Pane::Graph, Pane::Selected] { hide(&mut d, p); }
         if !lower.is_empty() {
             let (node, _) = d.main_surface().find_tab(&Pane::Labeling).unwrap();

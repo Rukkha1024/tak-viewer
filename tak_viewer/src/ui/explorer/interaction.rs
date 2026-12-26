@@ -114,6 +114,15 @@ impl DiskEdit {
     }
 }
 
+/// Mark the whole text of a field, so that typing replaces it.
+pub(in crate::ui) fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+        state.cursor.set_char_range(Some(all));
+        state.store(ctx, id);
+    }
+}
+
 impl ExplorerState {
     pub fn start_disk_edit(&mut self, ctx: &egui::Context, kind: EditKind, path: PathBuf) {
         self.disk_edit = Some(DiskEdit::new(ctx, kind, path));
@@ -161,11 +170,7 @@ impl ExplorerState {
         let focus = std::mem::take(&mut edit.focus);
         if focus {
             response.request_focus();
-            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(edit.name.chars().count()));
-                state.cursor.set_char_range(Some(all));
-                state.store(ui.ctx(), id);
-            }
+            select_all(ui.ctx(), id, &edit.name);
             return None;
         }
         let key = |key| ui.input(|i| i.raw.events.iter().any(|event| matches!(event,

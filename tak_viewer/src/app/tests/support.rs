@@ -32,6 +32,13 @@ pub(super) fn window_app() -> TakViewerApp {
     TakViewerApp::build(&egui::Context::default(), None, vec![], None, None)
 }
 
+/// The old panel arrangement for one-view tests that need covered tabs or taller panels.
+pub(super) fn use_v6_panels(app: &mut TakViewerApp) {
+    assert_eq!(dock::views(&app.dock), [0]);
+    app.dock = dock::v6_layout();
+    dock::ensure_layout_strip(&mut app.dock, 0);
+}
+
 /// Width of the floating graph's name for the sample marker "M".
 pub(super) fn marker_name_w(ctx: &egui::Context) -> f32 {
     ctx.fonts(|f| f.layout_no_wrap("M".to_owned(), egui::FontId::proportional(12.0), egui::Color32::WHITE)).size().x
@@ -54,15 +61,16 @@ pub(super) fn view_tab(ctx: &egui::Context, app: &TakViewerApp, k: u8) -> egui::
     r
 }
 
-/// One view with file a.tak (markers "M", "N"), marker 0 selected (its graph floats), drawn
-/// twice. Returns the view's tab (under its name tag).
+/// One view with file a.tak (markers "M", "N"), marker 0 selected (its graph floats).
+/// Return the file tab after egui has its settled hit rectangle.
 pub(super) fn one_view_with_graph(ctx: &egui::Context) -> (TakViewerApp, egui::Rect) {
-    let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.views[0].show(views::sample_data("a.tak", &["M", "N"]), rx, 10, 1.0, 0.0);
+    let mut app = one_view(ctx);
+    app.set_graph_float(true);
     app.views[0].select(0, false);
+    // Drawing uses this frame's geometry; egui hits widgets from the previous frame.
     frame_with(ctx, &mut app, vec![]);
     frame_with(ctx, &mut app, vec![]);
+    assert!(app.graph_floats() && !dock::has(&app.dock, Pane::Graph));
     let tab = view_tab(ctx, &app, 0);
     (app, tab)
 }
@@ -73,6 +81,7 @@ pub(super) fn one_view_with_graph(ctx: &egui::Context) -> (TakViewerApp, egui::R
 /// three times.
 pub(super) fn views_with_plates(ctx: &egui::Context, n: usize) -> TakViewerApp {
     let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
+    app.set_graph_float(true);
     for k in 1..n {
         dock::add_view(&mut app.dock, k as u8, dock::NOMINAL_AREA);
     }
@@ -655,7 +664,7 @@ pub(super) fn take_files(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
 
 // These gestures need several visible rows and room for an open type menu.
 pub(super) fn expand_lower_pane(app: &mut TakViewerApp) {
-    let (surface, node, _) = app.dock.find_tab(&Pane::Selected).unwrap();
+    let (surface, node, _) = app.dock.find_tab(&Pane::Comments).unwrap();
     let egui_dock::Node::Vertical { fraction, .. } = &mut app.dock[surface][node.parent().unwrap()] else { panic!() };
     *fraction = 0.67;
 }
@@ -1066,7 +1075,7 @@ pub(super) fn pair_app_named(ctx: &egui::Context, dir: &Path, first: &str) -> (T
 /// Curves of the marker graph on screen: the floating one, or the first cell of GRAPH.
 pub(super) fn marker_curves(app: &TakViewerApp, slot: usize) -> &panels::LaneCache {
     let view = &app.views[slot];
-    if app.settings.graph_float { &view.lanes } else { view.graph.markers(0).unwrap_or(&view.lanes) }
+    if app.graph_floats() { &view.lanes } else { view.graph.markers(0).unwrap_or(&view.lanes) }
 }
 
 /// One of the ready layouts of the shape menu, in the first view.

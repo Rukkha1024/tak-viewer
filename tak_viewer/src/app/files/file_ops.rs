@@ -15,6 +15,8 @@ pub(in crate::app) struct Job {
     replay: Option<bool>,
     record: Option<Arc<Change>>,
     pub(in crate::app) name_edit: bool,
+    /// A new folder of the export window: that window shows the result.
+    pub(in crate::app) for_export: bool,
     cut_clipboard: Option<explorer::Clipboard>,
 }
 
@@ -99,7 +101,7 @@ impl TakViewerApp {
         if replay.is_none() {
             self.observe(true);
         }
-        self.file_job = Some(Job { rx, replay, record, name_edit: false, cut_clipboard: None });
+        self.file_job = Some(Job { rx, replay, record, name_edit: false, for_export: false, cut_clipboard: None });
         true
     }
 
@@ -119,6 +121,10 @@ impl TakViewerApp {
             }
             Err(TryRecvError::Disconnected) => Outcome { done: None, skipped: vec!["파일 작업이 끝나지 않았어요. 폴더를 확인해 주세요.".into()] },
         };
+        if job.for_export {
+            self.c3d_folder_made(&out);
+            if out.done.is_none() { return; }
+        }
         let now = ctx.input(|i| i.time);
         if let Some(done) = &out.done {
             if let Done::Moved(pairs) = done {

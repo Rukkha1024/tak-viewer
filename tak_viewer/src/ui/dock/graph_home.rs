@@ -1,11 +1,9 @@
-//! Where GRAPH opens first: beside EXPLORER. Afterwards where it was closed (`dock/places.rs`). How
-//! wide its column gets, and when it is in front (the graph floating over the 3D waits meanwhile).
+//! First-look width for old GRAPH tabs beside EXPLORER. Saved places return via `dock/places.rs`.
+//! The floating marker graph waits while GRAPH is in front.
 use super::places::{put_back, PanelPlace};
 use super::*;
 
-/// Left column of a new arrangement, as a share of the window. As wide as before v5 (0.19), but
-/// not the same number: a column with this share was made by v5 and never resized, so the first
-/// look at GRAPH may widen it. A column from older settings or sized by hand never matches.
+/// Untouched start width from versions 5 and 6. Keep this marker for old saved docks.
 pub const START_LEFT: f32 = 0.1899;
 /// The left column gets at least this wide when GRAPH opens in it.
 const GRAPH_W: f32 = 480.0;

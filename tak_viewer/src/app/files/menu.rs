@@ -89,7 +89,7 @@ impl TakViewerApp {
                 let remote_paths = paths.iter().filter(|p| menu::take(p)).filter_map(|p| remote(p)).collect();
                 self.convert_explorer_batch(ctx, local_paths, remote_paths);
             }
-            ExportC3d => self.open_c3d_export(paths),
+            ExportC3d => self.open_c3d_export(ctx, paths),
             ShowFiles => {
                 for p in paths.iter().filter(|p| local(p)) { file_ops::show_in_files(p); }
             }

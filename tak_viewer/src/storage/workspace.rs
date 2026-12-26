@@ -57,32 +57,40 @@ pub fn split_entries(dir: &Path, entries: Vec<RawEntry>) -> (Vec<PathBuf>, Vec<W
 /// Read one folder level (no recursion).
 pub(crate) fn list_dir(dir: &Path) -> Listing {
     if is_remote_root_key(dir) { return Listing::Failed("SSH 폴더는 서버 연결로 읽어요.".into()); }
-    match std::fs::read_dir(dir) {
+    match read_entries(dir, is_take_file, false, || false) {
         Err(e) => Listing::Failed(e.to_string()),
-        Ok(it) => {
-            let mut entries = Vec::new();
-            for e in it.flatten() {
-                let Ok(ft) = e.file_type() else { continue };
-                let name = e.file_name().to_string_lossy().into_owned();
-                let take_name = is_take_file(&name);
-                let linked_take = if take_name && ft.is_symlink() {
-                    std::fs::metadata(e.path()).ok().filter(std::fs::Metadata::is_file)
-                } else {
-                    None
-                };
-                let is_tak = take_name && (ft.is_file() || linked_take.is_some());
-                if !(ft.is_dir() || is_tak) {
-                    continue;
-                }
-                let metadata = if is_tak { linked_take.or_else(|| e.metadata().ok()) } else { None };
-                let size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
-                let modified = metadata.and_then(|m| m.modified().ok());
-                entries.push(RawEntry { name, is_dir: ft.is_dir(), size, modified });
-            }
+        Ok(entries) => {
             let (dirs, files) = split_entries(dir, entries);
             Listing::Ready { dirs, files }
         }
     }
+}
+
+/// Folders and the files with a `wanted` name in one folder level, in disk order. Links to files
+/// count, broken links and links to folders do not. `folder_dates` = folders with their time too.
+/// Ends early once `stop` says so.
+pub(crate) fn read_entries(dir: &Path, wanted: impl Fn(&str) -> bool, folder_dates: bool, stop: impl Fn() -> bool) -> std::io::Result<Vec<RawEntry>> {
+    let mut entries = Vec::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if stop() { break; }
+        let Ok(ft) = e.file_type() else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_wanted = wanted(&name);
+        let linked = if is_wanted && ft.is_symlink() {
+            std::fs::metadata(e.path()).ok().filter(std::fs::Metadata::is_file)
+        } else {
+            None
+        };
+        let is_file = is_wanted && (ft.is_file() || linked.is_some());
+        if !(ft.is_dir() || is_file) {
+            continue;
+        }
+        let metadata = if is_file || folder_dates { linked.or_else(|| e.metadata().ok()) } else { None };
+        let size = metadata.as_ref().filter(|_| is_file).map_or(0, std::fs::Metadata::len);
+        let modified = metadata.and_then(|m| m.modified().ok());
+        entries.push(RawEntry { name, is_dir: ft.is_dir(), size, modified });
+    }
+    Ok(entries)
 }
 
 /// A folder's own name on disk (the whole path for a drive root like `L:\`).

@@ -391,10 +391,14 @@ fn a_type_strip_follows_each_new_comment_a_click_sets_the_type_and_the_next_acti
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::M)]);
     assert_eq!((ids(&app), strip_for(&app)), (vec![1], Some(1)));
     let out = frame_with(&ctx, &mut app, vec![]);
-    for &t in comments::TYPES {
-        assert_eq!(text_rects(&out, t).len(), 1, "{t} on the strip");
-    }
     let s = app.type_strip.clone().unwrap();
+    let pane = place_of(&app, Pane::Comments);
+    for &t in comments::TYPES {
+        let rects = text_rects(&out, t);
+        assert_eq!(rects.iter().filter(|r| s.rect.contains(r.center())).count(), 1, "{t} on the strip");
+        assert_eq!(rects.iter().filter(|r| pane.contains(r.center())).count(), 1, "{t} in COMMENTS");
+        assert_eq!(rects.len(), 2, "{t} appears only in those two places");
+    }
     let scene = app.views[0].scene_rect;
     assert_eq!(scene, scene_before, "the 3D keeps its place");
     assert_eq!(comment_button_at(&ctx, &mut app), button_before, "the bar keeps its place");
@@ -492,7 +496,12 @@ fn no_type_strip_where_comments_cannot_be_written_and_a_picture_strip_writes_not
     // `--type-strip` (pictures): drawn, but a click on it writes nothing.
     app.type_strip = Some(TypeStrip { slot: 0, file_id: app.views[0].file_id, id: 1, number: 1, rect: egui::Rect::NOTHING, note: None, buttons: Vec::new(), shot: true });
     let out = frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(text_rects(&out, "Range bad").len(), 1, "shown for the picture");
+    let strip = app.type_strip.as_ref().unwrap().rect;
+    let pane = place_of(&app, Pane::Comments);
+    let rects = text_rects(&out, "Range bad");
+    assert_eq!(rects.iter().filter(|r| strip.contains(r.center())).count(), 1, "shown for the picture");
+    assert_eq!(rects.iter().filter(|r| pane.contains(r.center())).count(), 1, "also in COMMENTS");
+    assert_eq!(rects.len(), 2);
     let at = strip_button(&ctx, &mut app, 0);
     tap(&ctx, &mut app, at);
     assert_eq!(type_of(&app, 1), "");

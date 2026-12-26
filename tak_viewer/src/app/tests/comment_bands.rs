@@ -272,6 +272,7 @@ fn the_marker_graph_shows_the_comments_of_its_marker_and_follows_add_edit_delete
     let _dir_guard = comment_dir("graph_spans");
     let dir = _dir_guard.to_path_buf();
     let mut app = comment_app(&ctx, &dir, false);
+    app.set_graph_float(true);
     let m = app.views[0].data.as_ref().unwrap().markers.iter().position(|x| x.name == "M").unwrap();
     app.views[0].select(m, false);
     // (plain bands, selected bands) painted in the floating graph.

@@ -9,7 +9,7 @@ use tak_core::edit::LabelKey;
 use tak_core::tak::{uid_hex, Uid};
 
 const ROW_H: f32 = 20.0;
-pub(crate) const DEFAULT_SPLIT: f32 = 16. / 30.;
+pub(crate) const DEFAULT_SPLIT: f32 = 0.682;
 const GRIP: f32 = 6.;
 /// Reasons shown while the names are being reordered; nothing assigns a label then.
 pub(crate) const QUICK_REORDER: &str = "순서 변경을 끝낸 뒤 모드를 바꿀 수 있어요.";

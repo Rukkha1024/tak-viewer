@@ -4,6 +4,62 @@ use eframe::{App, Storage};
 use crate::platform::instances::LoadState;
 use crate::command::window::{StartupFile, StartupView};
 
+#[test]
+fn startup_resets_moved_hidden_and_closed_panels_but_restores_two_split_tabs() {
+    use dock::EditorLayout::{Horizontal, Leaf, Vertical};
+    let dir = tak_core::test_support::TempDir::new("tak_start_dock");
+    let files = take_files(&dir, &["a.takm", "b.takm", "c.takm", "d.takm"]);
+    let leaf = |slot| Box::new(Leaf { slots: vec![slot], active: slot });
+    let first = Horizontal { fraction: 0.34, left: leaf(0), right: leaf(1) };
+    let second = Vertical { fraction: 0.63, top: leaf(0), bottom: leaf(1) };
+    let mut layout = dock::v6_layout();
+    let mut hidden = dock::Hidden::default();
+    let mut places = dock::Places::default();
+    let before = layout.clone();
+    dock::hide(&mut layout, Pane::Graph);
+    places.closed(&before, &mut layout, &mut hidden, dock::NOMINAL_AREA);
+    dock::hide(&mut layout, Pane::Explorer);
+    layout.add_window(vec![Pane::Explorer]);
+    dock::toggle_side(&mut layout, &mut hidden, dock::NOMINAL_AREA, Side::Right);
+    let tab = |name: &str, layout, start: usize| SavedLayoutTab {
+        name: name.into(), layout, active: 1,
+        views: (0..2).map(|slot| SavedLayoutView {
+            slot: slot as u8, path: files[start + slot].to_string_lossy().into_owned(), spot: None,
+        }).collect(),
+        ..Default::default()
+    };
+    let settings = Settings {
+        layout: Some(layout), hidden, panel_places: Some(places), layout_version: 6, label_split: 0.41,
+        layout_tabs: Some(vec![tab("Horizontal", first.clone(), 0), tab("Vertical", second.clone(), 2)]),
+        active_layout_tab: 1, speed: 1.5, workspace_roots: vec![dir.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let mut storage = FileLike::default();
+    eframe::set_value(&mut storage, eframe::APP_KEY, &settings);
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, Some(&storage), vec![], None, None);
+    assert_eq!(app.layout_tabs.tabs().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Horizontal", "Vertical"]);
+    assert_eq!(app.layout_tabs.active().unwrap().name, "Vertical");
+    assert_eq!(app.active, 1);
+    assert_eq!(app.settings.speed, 1.5);
+    assert_eq!(app.workspace.roots(), std::slice::from_ref(&*dir));
+    assert_eq!(app.settings.label_split, crate::ui::labeling::DEFAULT_SPLIT);
+    assert!(app.settings.panel_places.is_none() && app.settings.graph_place.is_none());
+    assert_eq!(app.hidden, dock::Hidden::default());
+    assert!(app.history.actions.is_empty());
+    let mut expected = dock::default_layout_for(&[]);
+    dock::ensure_layout_strip(&mut expected, 0);
+    let mut actual = app.dock.clone();
+    dock::set_editor_layout(&mut actual, &dock::EditorLayout::Empty);
+    assert_eq!(dock::shape(&actual), dock::shape(&expected));
+    for (tab_index, editor) in [(1, second), (0, first)] {
+        let id = app.layout_tabs.tabs()[tab_index].id;
+        if app.layout_tabs.active_id() != Some(id) { app.switch_layout_tab_internal(id); }
+        assert_eq!(dock::editor_layout(&app.dock), editor);
+        for slot in 0..2 { assert_eq!(app.views[slot].target(), Some(files[tab_index * 2 + slot].as_path())); }
+    }
+}
+
 pub(super) fn startup_tab(name: &str, files: &[PathBuf], options: StartupView) -> StartupTab {
     StartupTab {
         name: name.into(),
@@ -82,7 +138,7 @@ fn only_launch_overlays_wait_for_primary_and_keep_slots_and_load_results() {
 }
 
 #[test]
-fn only_build_uses_saved_panels_and_opens_four_named_files_in_order() {
+fn only_build_resets_panels_and_opens_four_named_files_in_order() {
     let dir = tak_core::test_support::TempDir::new("tak_viewer_only_build");
     let named = take_files(&dir, &["d.tak", "b.tak", "c.tak", "a.tak"]);
     let old = take_files(&dir, &["saved.tak"]);
@@ -141,7 +197,7 @@ fn only_build_uses_saved_panels_and_opens_four_named_files_in_order() {
             },
         )]),
     );
-    assert!(!dock::has(&app.dock, Pane::Explorer));
+    assert!(dock::has(&app.dock, Pane::Explorer) && dock::graph_in_front(&app.dock));
     assert!(dock::has(&app.dock, Pane::Comments));
     assert_eq!(app.settings.speed, 1.5);
     assert_eq!(app.layout_tabs.tabs().len(), 1);

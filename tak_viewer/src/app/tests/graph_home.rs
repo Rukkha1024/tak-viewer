@@ -31,11 +31,19 @@ pub(super) fn old_settings(name: &str) -> &'static str {
     OLD_SETTINGS.iter().find(|(n, _)| *n == name).unwrap().1
 }
 
-/// The app started with this settings file, one take open with a marker selected.
+/// A fresh app with one take and a selected marker. Nonempty settings supply a panel fixture
+/// for tests of older layouts within a run. Test actual startup separately.
 pub(super) fn started_with(ctx: &egui::Context, settings: &str) -> TakViewerApp {
     let mut storage = FileLike::default();
     storage.set_string(eframe::APP_KEY, settings.to_owned());
     let mut app = TakViewerApp::build(ctx, Some(&storage), vec![], None, None);
+    if settings != "()" {
+        let mut fixture: Settings = ron::from_str(settings).unwrap();
+        (app.dock, app.hidden) = fixture.take_layout();
+        app.settings.panel_places = fixture.panel_places;
+        app.settings.graph_float = fixture.graph_float;
+        dock::ensure_layout_strip(&mut app.dock, 0);
+    }
     // These settings name no file, so the start leaves the editor empty: the view goes back in.
     if dock::views(&app.dock).is_empty() {
         dock::set_editor_layout(&mut app.dock, &dock::EditorLayout::Leaf { slots: vec![0], active: 0 });
@@ -52,6 +60,11 @@ pub(super) fn restarted(app: &mut TakViewerApp) -> (egui::Context, TakViewerApp)
     let ctx = egui::Context::default();
     let again = started_with(&ctx, &ron::to_string(&app.settings).unwrap());
     (ctx, again)
+}
+
+pub(super) fn start_with_v6_panels(ctx: &egui::Context) -> TakViewerApp {
+    let settings = Settings { layout_version: 6, layout: Some(dock::v6_layout()), ..Settings::default() };
+    started_with(ctx, &ron::to_string(&settings).unwrap())
 }
 
 pub(super) fn settle(ctx: &egui::Context, app: &mut TakViewerApp) {
@@ -98,27 +111,42 @@ fn close_graph_tab(ctx: &egui::Context, app: &mut TakViewerApp) {
 }
 
 #[test]
-fn fresh_layout_has_explorer_and_graph_tabs_and_graph_opens_at_480_of_1600() {
+fn fresh_layout_shows_graph_below_explorer_and_reopens_at_the_same_width() {
     let ctx = egui::Context::default();
     let mut app = started_with(&ctx, "()");
-    let (node, _) = app.dock.main_surface().find_tab(&Pane::Graph).unwrap();
-    assert_eq!(app.dock.main_surface()[node].tabs(), Some([Pane::Explorer, Pane::Graph].as_slice()));
-    assert!(front(&app, Pane::Explorer));
-    // The 3D is as large as in v0.100.0 until GRAPH is opened.
-    let old = started_with(&egui::Context::default(), old_settings("v0.100.0 first"));
-    let (now, before) = (app.views[0].scene_rect, old.views[0].scene_rect);
-    assert!(now.width() >= before.width() && near(now.width(), before.width()) && now.height() == before.height(), "{now:?} {before:?}");
-
-    let right = place_of(&app, Pane::Labeling);
+    let explorer = place_of(&app, Pane::Explorer);
+    let graph = place_of(&app, Pane::Graph);
+    let labels = place_of(&app, Pane::Labeling);
+    let scene = app.views[0].scene_rect;
+    assert!(front(&app, Pane::Explorer) && front(&app, Pane::Graph) && !box_shown(&app));
+    assert!(near(explorer.bottom(), graph.top()) && near(graph.width(), 1600.0 * 703.0 / 3840.0));
+    let shape = dock::shape(&app.dock);
     app.quiet();
     let acts = app.history.actions.len();
+    press_bar(&ctx, &mut app, "Graph");
+    assert!(!dock::has(&app.dock, Pane::Graph));
+    assert_eq!(app.views[0].scene_rect, scene);
+    press_bar(&ctx, &mut app, "Graph");
+    assert!(front(&app, Pane::Graph));
+    assert_eq!(dock::shape(&app.dock), shape);
+    assert_eq!(place_of(&app, Pane::Graph), graph);
+    assert_eq!(place_of(&app, Pane::Labeling), labels);
+    assert_eq!(app.history.actions.len(), acts + 2);
+}
+
+#[test]
+fn starting_column_of_a_v6_panel_fixture_still_widens_on_first_look() {
+    let ctx = egui::Context::default();
+    let mut app = start_with_v6_panels(&ctx);
+    assert!(front(&app, Pane::Explorer) && !front(&app, Pane::Graph));
+    let right = place_of(&app, Pane::Labeling);
+    app.quiet();
+    let actions = app.history.actions.len();
     click_title(&ctx, &mut app, "GRAPH");
-    assert!(near(place_of(&app, Pane::Graph).width(), 480.0), "{:?}", place_of(&app, Pane::Graph));
-    assert!(near(place_of(&app, Pane::Labeling).left(), right.left()), "only the 3D gives room");
-    // Under 900 points the playback bar takes a second row, as in v0.100.0.
-    assert!(near(app.views[0].scene_rect.height(), 772.0) && near(app.views[0].scene_rect.width(), 730.0), "{:?}", app.views[0].scene_rect);
-    assert_eq!(app.history.actions.len(), acts + 1, "{:?}", app.history.actions);
-    // Going back and forth changes no size any more.
+    assert!(near(place_of(&app, Pane::Graph).width(), 480.0));
+    assert!(near(place_of(&app, Pane::Labeling).left(), right.left()));
+    assert!(near(app.views[0].scene_rect.height(), 772.0) && near(app.views[0].scene_rect.width(), 730.0));
+    assert_eq!(app.history.actions.len(), actions + 1);
     let shape = dock::shape(&app.dock);
     click_title(&ctx, &mut app, "EXPLORER");
     assert!(near(place_of(&app, Pane::Explorer).width(), 480.0));
@@ -129,7 +157,7 @@ fn fresh_layout_has_explorer_and_graph_tabs_and_graph_opens_at_480_of_1600() {
 #[test]
 fn a_start_column_sized_by_hand_keeps_its_size_when_graph_is_clicked() {
     let ctx = egui::Context::default();
-    let mut app = started_with(&ctx, "()");
+    let mut app = start_with_v6_panels(&ctx);
     let edge = place_of(&app, Pane::Explorer).right() + 0.5;
     drag(&ctx, &mut app, egui::pos2(edge, 500.0), egui::pos2(edge + 40.0, 500.0));
     settle(&ctx, &mut app);
@@ -159,7 +187,7 @@ fn version_four_docks_load_with_every_split_unchanged() {
         assert_eq!(ron::to_string(&dock).unwrap(), ron::to_string(&layout).unwrap(), "{name}: every panel and window as read");
         assert_eq!(hidden, saved.hidden, "{name}");
         assert_eq!(loading.graph_float, saved.graph_float, "{name}");
-        assert_eq!(loading.layout_version, 6);
+        assert_eq!(loading.layout_version, dock::LAYOUT_VERSION);
         // Drawn, saved and started again.
         let ctx = egui::Context::default();
         let mut app = started_with(&ctx, text);
@@ -287,7 +315,7 @@ fn graph_reopens_where_it_was_closed() {
         d.main_surface_mut().split_below(node, 0.35, vec![Pane::Graph]);
     };
     let right_tab: Move = |d| {
-        let (node, _) = d.main_surface().find_tab(&Pane::Selected).unwrap();
+        let (node, _) = d.main_surface().find_tab(&Pane::Comments).unwrap();
         d.main_surface_mut()[node].insert_tab(egui_dock::TabIndex(1), Pane::Graph);
         if let egui_dock::Node::Leaf { active, .. } = &mut d.main_surface_mut()[node] { *active = egui_dock::TabIndex(1); }
     };
@@ -360,7 +388,7 @@ fn graph_goes_to_its_old_side_when_the_other_panels_changed() {
     let after = place_of(&app, Pane::Graph);
     assert!(near(after.height(), before.height()) && near(after.left(), app.views[0].scene_rect.left()), "{after:?} {before:?}");
     // Its old tab neighbours, wherever they are now.
-    let mut app = started_with(&ctx, "()");
+    let mut app = start_with_v6_panels(&ctx);
     app.set_graph_float(false);
     app.hide_pane(Pane::Graph);
     app.hide_pane(Pane::Explorer);
@@ -386,16 +414,19 @@ fn graph_comes_back_to_its_place_and_reset_layout_forgets_it() {
     assert_eq!(dock::shape(&app.dock), shape);
     close_graph_tab(&ctx, &mut app);
     assert_eq!(app.settings.panel_places, place);
+    app.settings.label_split = 0.41;
     view_menu(&ctx, &mut app, "Reset Layout");
     assert!(app.settings.panel_places.is_none() && app.settings.graph_float);
-    assert!(near(place_of(&app, Pane::Explorer).width(), 304.0));
+    assert_eq!(app.settings.label_split, crate::ui::labeling::DEFAULT_SPLIT);
+    assert!(near(place_of(&app, Pane::Explorer).width(), 1600.0 * 703.0 / 3840.0));
+    assert!(front(&app, Pane::Graph) && !box_shown(&app));
 }
 
 #[test]
 fn box_shows_while_explorer_is_in_front_and_hides_while_graph_is() {
     let ctx = egui::Context::default();
-    let mut app = started_with(&ctx, "()");
-    assert!(app.settings.graph_float && box_shown(&app), "a start layout keeps the box");
+    let mut app = start_with_v6_panels(&ctx);
+    assert!(app.settings.graph_float && box_shown(&app), "the old tab fixture starts with the box");
     click_title(&ctx, &mut app, "GRAPH");
     assert!(!box_shown(&app));
     let (_, mut again) = restarted(&mut app);
@@ -420,7 +451,7 @@ fn box_shows_while_explorer_is_in_front_and_hides_while_graph_is() {
 #[test]
 fn the_top_bar_opens_and_closes_graph_and_the_view_menu_floats_it() {
     let ctx = egui::Context::default();
-    let mut app = started_with(&ctx, "()");
+    let mut app = start_with_v6_panels(&ctx);
     press_bar(&ctx, &mut app, "Graph");
     assert!(front(&app, Pane::Graph) && !app.settings.graph_float, "behind EXPLORER: the button shows it");
     click_title(&ctx, &mut app, "EXPLORER");
@@ -440,7 +471,7 @@ fn the_top_bar_opens_and_closes_graph_and_the_view_menu_floats_it() {
 fn float_graph_button_during_dock_drawing_adds_one_action() {
     for alone in [false, true] {
         let ctx = egui::Context::default();
-        let mut app = started_with(&ctx, if alone { old_settings("v0.100.0 side_by_side") } else { "()" });
+        let mut app = if alone { started_with(&ctx, old_settings("v0.100.0 side_by_side")) } else { start_with_v6_panels(&ctx) };
         app.set_graph_float(false);
         settle(&ctx, &mut app);
         app.quiet();
@@ -493,6 +524,6 @@ fn older_versions_read_settings_with_a_remembered_graph_place() {
     let text = ron::to_string(&app.settings).unwrap();
     assert!(text.contains("graph_place"));
     let old: Old = ron::from_str(&text).unwrap();
-    assert_eq!((old.workspace_roots, old.layout_version, old.graph_float), (vec!["my-folder".to_owned()], 6, false));
+    assert_eq!((old.workspace_roots, old.layout_version, old.graph_float), (vec!["my-folder".to_owned()], dock::LAYOUT_VERSION, false));
     assert_eq!(dock::shape(&old.layout.unwrap()), dock::shape(&app.dock));
 }

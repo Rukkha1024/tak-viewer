@@ -215,7 +215,7 @@ fn controls_and_list_boundary_ignore_population() {
             assert_eq!(*boundary.get_or_insert(top), top);
         }
     }
-    assert_eq!(list_heights(600., DEFAULT_SPLIT), (320., 280.));
+    assert_eq!(list_heights(600., DEFAULT_SPLIT), (409., 191.));
     assert_eq!(list_heights(600., -1.), (80., 520.));
     assert_eq!(list_heights(600., 2.), (520., 80.));
 }
@@ -251,8 +251,31 @@ fn splitter_drag_resizes_both_viewports_and_stops_at_four_rows() {
 
 #[test]
 fn free_list_grows_past_six_rows() {
-    let painted = texts(&draw(&egui::Context::default(), &free_rows(100), 440., vec![]).0);
-    assert!(painted.iter().any(|t| t.text == "Free 12" && t.clip.contains_rect(t.rect)));
+    let ctx = egui::Context::default();
+    let state = free_rows(100);
+    let painted = texts(&draw(&ctx, &state, 440., vec![]).0);
+    let visible = |t: &Painted| t.clip.contains_rect(t.rect);
+    let mut rows: Vec<i32> = painted.iter().filter(|t| t.text.starts_with("Free ") && visible(t)).map(|t| t.rect.top().round() as i32).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    assert!(rows.len() > 6, "{} rows before scrolling", rows.len());
+    let first = painted.iter().find(|t| t.text == "Free 0" && visible(t)).unwrap();
+    let at = first.clip.center();
+    let scroll = |delta| {
+        draw(&ctx, &state, 440., vec![Event::PointerMoved(at), Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0., delta), modifiers: Modifiers::NONE,
+        }]);
+        for _ in 0..30 {
+            draw(&ctx, &state, 440., vec![]);
+        }
+        texts(&draw(&ctx, &state, 440., vec![]).0)
+    };
+    // The deeper named list takes some rows, but the Unlabeled viewport still scrolls.
+    let painted = scroll(-80.);
+    assert!(painted.iter().any(|t| t.text == "Free 12" && visible(t)));
+    let painted = scroll(-1000.);
+    assert!(painted.iter().any(|t| t.text == "Free 99" && visible(t)));
+    assert!(!painted.iter().any(|t| t.text == "Free 0" && visible(t)));
 }
 
 #[test]

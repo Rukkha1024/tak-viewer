@@ -63,14 +63,12 @@ fn graph_lock_button_captures_selection_and_stays_after_ctrl_z() {
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
     app.views[0].clear_selection();
-    let out = frame_with(&ctx, &mut app, vec![]);
-    let button = text_rects(&out, "Lock Selection")[0].center();
-    click_at(&ctx, &mut app, button);
+    click_graph_tool(&ctx, &mut app, "Lock Selection");
     assert!(app.views[0].graph_view.lock.is_none(), "empty selection cannot lock");
 
     app.views[0].select(0, false);
     frame_with(&ctx, &mut app, vec![]);
-    click_at(&ctx, &mut app, button);
+    click_graph_tool(&ctx, &mut app, "Lock Selection");
     assert!(app.views[0].graph_view.lock.is_some());
     assert_eq!(app.history.actions.last().map(String::as_str), Some("GraphLock"));
     app.views[0].select(1, false);
@@ -87,15 +85,29 @@ fn graph_lock_button_captures_selection_and_stays_after_ctrl_z() {
     let out = frame_with(&ctx, &mut app, vec![]);
     assert!(shown(&out, &first) && !shown(&out, &second), "the lock is no undo step");
 
-    click_at(&ctx, &mut app, button);
+    click_graph_tool(&ctx, &mut app, "Lock Selection");
     assert!(app.views[0].graph_view.lock.is_none(), "second click follows the scene again");
-    click_at(&ctx, &mut app, button);
+    click_graph_tool(&ctx, &mut app, "Lock Selection");
     assert!(app.views[0].graph_view.lock.is_some());
     app.views[0].graph.zoom_mut(0).unwrap().magnify(8.0);
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("new-graph-file.tak", &["A", "B"]), rx, 100, 1.0, 0.0);
     assert!(app.views[0].graph_view.lock.is_none());
     assert!(!app.views[0].graph.zoomed());
+}
+
+/// Narrow GRAPH puts some of its tools in the toolbar's overflow menu.
+fn click_graph_tool(ctx: &egui::Context, app: &mut TakViewerApp, name: &str) {
+    idle(ctx, app);
+    let mut out = frame_with(ctx, app, vec![]);
+    if text_rects(&out, name).is_empty() {
+        let graph = place_of(app, Pane::Graph);
+        let overflow = text_rects(&out, "···").into_iter().find(|r| graph.contains(r.center())).unwrap();
+        out = click_at(ctx, app, overflow.center());
+    }
+    let buttons = text_rects(&out, name);
+    assert_eq!(buttons.len(), 1, "the graph toolbar or menu shows {name} once");
+    click_at(ctx, app, buttons[0].center());
 }
 
 #[test]
@@ -133,22 +145,20 @@ fn graph_value_drag_changes_only_the_pressed_lane_and_toolbar_resets_it() {
         assert_eq!(marker_curves(&app, 0).builds, source_builds);
         last_range = drew.ranges[1];
     }
-    let out = frame_with(&ctx, &mut app, vec![down(above, false)]);
+    frame_with(&ctx, &mut app, vec![down(above, false)]);
     assert_eq!(marker_curves(&app, 0).drew().remade, 1, "release prepares exact shapes once for the dragged lane");
     let after = &marker_curves(&app, 0).drew().ranges;
     assert_eq!(after[0], before[0]);
     assert_eq!(after[2], before[2]);
     assert_ne!(after[1], before[1]);
     assert_eq!(app.views[0].range, None);
-    let extent = text_rects(&out, "Auto Extents")[0].center();
-    click_at(&ctx, &mut app, extent);
+    click_graph_tool(&ctx, &mut app, "Auto Extents");
     assert_eq!(marker_curves(&app, 0).drew().ranges, before);
     assert!(!app.views[0].graph.zoomed());
     assert_eq!(marker_curves(&app, 0).builds, source_builds, "reset reuses the source curves");
 
     app.views[0].set_range(4, 4);
-    let out = frame_with(&ctx, &mut app, vec![]);
-    click_at(&ctx, &mut app, text_rects(&out, "Zoom Fit")[0].center());
+    click_graph_tool(&ctx, &mut app, "Zoom Fit");
     assert_eq!(graph::tracks::zoom_extent(&ctx, app.views[0].file_id), Some((3.5, 4.5)));
     assert_eq!(app.views[0].range, Some((4, 4)));
 }

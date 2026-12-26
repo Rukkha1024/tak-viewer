@@ -225,8 +225,9 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
 | --shot-comment-types | With `--headless --screenshot out.png`, open Settings at Comment types. Crop with `--crop-panel Settings`. A take is optional |
 | --shot-c3d-export | With `--headless --screenshot out.png` and a take, open `Export to C3D…` |
+| --shot-c3d-sample STATE | The same window with made-up folders and the workers that read them. A take is needed and not shown in it. States: `one`, `several`, `more`, `not-writable`, `not-readable`, `empty`, `hard`, `search`, `new-folder`, `start-list` |
 | --shot-marker-order [PREFIX:]NAME[,NAME…] | Headless screenshot with a temporary name order. Default opens Reorder on. Prefix names with menu: for its open menu, off: for Reorder off, or settings: for Settings. Supply a take. |
-| --settings-file COPY.ron | Headless screenshot only. Read an eframe app.ron copy, apply startup migrations in memory, leave the copy unchanged. Omit for fresh settings |
+| --settings-file COPY.ron | Headless screenshot only. Read preferences from an eframe app.ron copy. Use the start panels and divider. Leave the copy unchanged. Omit for fresh settings |
 | --shot-update menu\|ready\|progress\|restart | Headless screenshot only. Render the Help menu or an example update state. Preview never checks for updates or starts a build. A take is optional |
 | --shot-help | Use with `--headless --screenshot out.png`, without a take. Open `Controls`. Default 1600×960 px at 100%. Optional `--shot-help-size 1920x1080@1.5` sets pixel size and scale. Add `--shot-help-bottom` to capture the last rows |
 | --comments | Bring COMMENTS forward |
@@ -251,7 +252,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --menu-capture | Exercise menu capture and screenshot completion dialog |
 | --drop-preview x,y incoming… | Headless screenshot only. Put last. Preview a drop at egui window points without opening incoming files |
 
-Use one crop selector. Native window pixels follow display scale. Crop points map to full-image pixels. Clip to the image and round minimum edges down and maximum edges up. Names ignore case: EXPLORER, Labeling, Edit Tools, Selected Marker (`선택 마커` is also accepted, window tab `Marker Info`), COMMENTS, GRAPH (`Devices` means GRAPH), Layout Tabs, footer, timeline, timeline N, 3D view N. N is view slot 1–4. Plain timeline uses the active view. `--comments`, `--edit-tools`, `--labeling-link` and `--graph-layout channels` can bring panels forward.
+Use one crop selector. Native window pixels follow display scale. Crop points map to full-image pixels. Clip to the image and round minimum edges down and maximum edges up. Names ignore case: EXPLORER, Labeling, Edit Tools, Selected Marker (`선택 마커` is also accepted, window tab `Marker Info`), COMMENTS, GRAPH (`Devices` means GRAPH), Layout Tabs, Settings, Export to C3D (with `--shot-c3d-export` or `--shot-c3d-sample`), footer, timeline, timeline N, 3D view N. N is view slot 1–4. Plain timeline uses the active view. `--comments`, `--edit-tools`, `--labeling-link` and `--graph-layout channels` can bring panels forward.
 
 If text clips in the panel, increase `--size` to give it more room before scaling.
 
@@ -331,11 +332,11 @@ Set `TAKE` to a take with exact marker name C7, `FRAME` to a frame in that take,
 ### Export to C3D
 
 ```text
-tak_viewer.exe --headless --export-c3d OUT.c3d [--frames START:END] [--scale N] [--one-based] [--unlabeled] [--rename-unlabeled] [--units m|cm|mm] [--axis motionbuilder|visual3d|AXES] [--names marker|asset:marker|asset_marker] FILE
-tak_viewer.exe --headless --export-c3d gait.c3d --units mm --axis visual3d file.takm
+tak_viewer.exe --headless --export-c3d OUT.c3d [--frames START:END] [--unlabeled|--no-unlabeled] [--rename-unlabeled] [--names unique|marker|asset:marker|asset_marker] [--units m|cm|mm] [--axis visual3d|motionbuilder|AXES] [--scale N] [--zero-based|--one-based] FILE
+tak_viewer.exe --headless --export-c3d gait.c3d file.takm
 ```
 
-Follows the layout of Motive 2.2.0. Options, format and what was compared
+Follows the layout of Motive 2.2.0. No option = our standard: every marker, Visual3D axes, meters. Options, examples, format and what was compared
 
 ### Calculate biomechanics
 
@@ -411,14 +412,14 @@ Directory lists sort by path. `--recursive` descends without following directory
 - Add `--bench-record-actions` to the ordinary `--bench` command to measure with recording on. Uses the normal action-log folder and stops recording at the end. [Outputs](../docs/cli-outputs.md#action-log)
 
 ~~~text
-tak_viewer.exe --bench [frames] file.takm [more files …] [--overlay file …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR]
+tak_viewer.exe --bench [frames] file.takm [more files …] [--overlay file …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-c3d-export]
 tak_viewer.exe --bench-load file1.tak file2.takm …
 tak_viewer.exe --bench-progress file.tak file.takm …
 tak_viewer.exe --bench-edit pattern|cubic FILE (--most-gaps N | --markers NAME,uid:HEX,… | --set-markers N|all) [--range A-B] [--max-gap FRAMES] [--repeat N] [--inject FRAMES] [--inject-at FRAME] [--successive] [--support-reference] [--prepared]
 tak_viewer.exe --bench-value-zoom FRAMES file.tak [--graph-layout channels|combined] [--bench-select N] [--bench-detached] [--bench-trace] [--bench-screenshot out.png]
 ~~~
 
-- `--bench` runs up to four views without a window. Default 300 playing frames. Repeat `--overlay` in view order, with a second pass for slot 3. `--bench-select N` selects the first N markers. `--bench-hover` alternates curves and outside every two frames. `--bench-emg` includes demand loading and device graphs. `--bench-trace` records per-frame wall and main-thread CPU time. `--bench-workspace DIR` lists one local folder before timing normal file open. Combine graph layout and device hooks when measuring those panels.
+- `--bench` runs up to four views without a window. Default 300 playing frames. Repeat `--overlay` in view order, with a second pass for slot 3. `--bench-select N` selects the first N markers. `--bench-hover` alternates curves and outside every two frames. `--bench-emg` includes demand loading and device graphs. `--bench-trace` records per-frame wall and main-thread CPU time. `--bench-workspace DIR` lists one local folder before timing normal file open. `--bench-c3d-export` keeps the export window with its `hard` sample open while the files play. Combine graph layout and device hooks when measuring those panels.
 - `--bench-load` retains 1–30 file models concurrently without views. Memory samples overlap across the whole process.
 - `--bench-progress` reads only saved Progress. All benchmark commands leave settings untouched. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)
 - `--bench-edit` runs Fill All, or Fill Selected with an inclusive `--range`, on a private local document. For Pattern Based, `--set-markers N|all` selects structural set tracks. `--inject FRAMES` hides recorded interior runs in memory. With `--markers`, `--inject-at FRAME` starts every injected gap at the same frame and requires both recorded anchors on each track. Set `--max-gap FRAMES` explicitly for timing comparisons with longer gaps. `--prepared` waits for preparation before timing the first press. `--repeat N` counts the first run and defaults to 6. The viewer undoes each round. Pattern Based fills the selected tracks in one action. `--successive` dispatches one target per action. `--support-reference` records a suitable reference for a legacy one-target probe. The receipt reports publication and first CPU paint separately. [Output fields](../docs/cli-outputs.md#diagnostic-outputs)

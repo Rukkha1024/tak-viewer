@@ -114,7 +114,7 @@ impl Places {
         } else if let Some(place) = stashed {
             put_back(dock, pane, &place, area);
         } else if self.reopen(dock, hidden, pane) {
-            if let Some(place) = self.get(pane).filter(|_| pane == Pane::Graph) { graph_home::widen_reopened(dock, place, area); }
+            if pane == Pane::Graph { graph_home::widen_first_look(dock, self.get(pane), area); }
         } else {
             match self.get(pane) {
                 place if pane == Pane::Graph => show_graph(dock, place, area),

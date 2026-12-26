@@ -4,7 +4,7 @@ use super::support::*;
 #[test]
 fn settings_saved_before_the_comments_pane_still_load_with_folders_and_layout() {
     // v0.16.0 text: no COMMENTS pane in the layout (it is not in the first arrangement).
-    let mut layout = dock::default_layout();
+    let mut layout = dock::v6_layout();
     dock::add_view(&mut layout, 1, dock::NOMINAL_AREA);
     let s = Settings { workspace_roots: vec![r"C:\data".into()], layout: Some(layout), layout_version: dock::LAYOUT_VERSION, ..Settings::default() };
     let text = ron::to_string(&s).unwrap();
@@ -15,12 +15,10 @@ fn settings_saved_before_the_comments_pane_still_load_with_folders_and_layout() 
     let mut app = TakViewerApp::build(&ctx, Some(&st), vec![], None, None);
     app.hold_loads = true;
     assert_eq!(app.workspace.roots(), &[PathBuf::from(r"C:\data")], "saved folders kept");
-    for pane in [Pane::Explorer, Pane::Graph, Pane::Labeling, Pane::EditTools, Pane::Selected] {
-        assert!(dock::has(&app.dock, pane), "layout kept: {pane:?}");
+    for pane in [Pane::Explorer, Pane::Graph, Pane::Labeling, Pane::EditTools, Pane::Comments] {
+        assert!(dock::has(&app.dock, pane), "start panel shown: {pane:?}");
     }
-    assert!(!dock::has(&app.dock, Pane::Comments));
-    // Opened from the menu: a tab next to the selected marker; saved and read back.
-    app.show_pane(Pane::Comments);
+    assert!(!dock::has(&app.dock, Pane::Selected));
     app.sync_settings();
     let again: Settings = ron::from_str(&ron::to_string(&app.settings).unwrap()).unwrap();
     assert!(dock::has(again.layout.as_ref().unwrap(), Pane::Comments));

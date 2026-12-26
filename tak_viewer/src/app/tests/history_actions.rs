@@ -196,6 +196,8 @@ fn a_band_drag_is_one_action_v_and_b_are_two_and_each_clear_is_one() {
 fn selection_clicks_ctrl_clicks_boxes_labels_and_clears_are_one_action_each() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
+    app.set_graph_float(true);
+    app.quiet();
     let empty = egui::pos2(app.views[0].scene_rect.left() + 30.0, app.views[0].scene_rect.center().y);
     assert_eq!(markers_at(&app, 0, empty), None);
     // 3D click, Ctrl+click, Labels click, box, click on empty space: five actions.

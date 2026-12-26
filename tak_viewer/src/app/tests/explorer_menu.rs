@@ -20,6 +20,12 @@ fn explorer_point(out: &egui::FullOutput, word: &str) -> egui::Pos2 {
     text_rects(out, word).first().unwrap_or_else(|| panic!("Missing Explorer text {word:?}")).center()
 }
 
+/// Near the first letters of a long name. Its middle can lie under the row's buttons on the right.
+fn explorer_name_start(out: &egui::FullOutput, word: &str) -> egui::Pos2 {
+    let name = *text_rects(out, word).first().unwrap_or_else(|| panic!("Missing Explorer text {word:?}"));
+    name.left_center() + egui::vec2(20.0, 0.0)
+}
+
 fn pick_explorer_menu(ctx: &egui::Context, app: &mut TakViewerApp, menu: &egui::FullOutput, word: &str) -> egui::FullOutput {
     let at = text_rects(menu, word).last().unwrap_or_else(|| panic!("Missing menu command {word:?}")).center();
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -215,14 +221,14 @@ fn explorer_inline_rename_and_new_folder_validate_commit_cancel_and_keep_duplica
     assert!(!source.exists() && dir.join("renamed.takm").exists());
     let root = workspace::folder_name(&dir).to_uppercase();
     let out = frame_with(&ctx, &mut app, vec![]);
-    let menu = right_click_explorer(&ctx, &mut app, explorer_point(&out, &root));
+    let menu = right_click_explorer(&ctx, &mut app, explorer_name_start(&out, &root));
     click_at(&ctx, &mut app, explorer_point(&menu, "New Folder…"));
     explorer_wait(&ctx, &mut app, |_, _| key_focus::text_input_focused(&ctx));
     assert!(!dir.join("New Folder 2").exists());
     explorer_key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
     assert!(!dir.join("New Folder 2").exists());
     let out = frame_with(&ctx, &mut app, vec![]);
-    let menu = right_click_explorer(&ctx, &mut app, explorer_point(&out, &root));
+    let menu = right_click_explorer(&ctx, &mut app, explorer_name_start(&out, &root));
     click_at(&ctx, &mut app, explorer_point(&menu, "New Folder…"));
     explorer_wait(&ctx, &mut app, |_, _| key_focus::text_input_focused(&ctx));
     click_at(&ctx, &mut app, egui::pos2(700.0, 90.0));

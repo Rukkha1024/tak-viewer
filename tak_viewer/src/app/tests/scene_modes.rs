@@ -18,8 +18,11 @@ fn scene_modes_follow_only_the_focused_scene_and_respect_exact_keys() {
     assert!(app.views[1].cam.follow);
 
     // Clicking a different panel changes focus. Merely moving back never changes it.
-    let explorer = place_of(&app, Pane::Explorer).center();
-    click_at(&ctx, &mut app, explorer);
+    let explorer = place_of(&app, Pane::Explorer);
+    // The middle of the short Explorer pane can be on Add Folder.
+    let blank = explorer.left_bottom() + egui::vec2(20.0, -24.0);
+    click_at(&ctx, &mut app, blank);
+    assert_eq!(key_focus::target(&ctx), key_focus::Target::Blocked);
     let other_scene = app.views[0].scene_rect.center();
     frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(other_scene)]);
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::G)]);

@@ -5,16 +5,22 @@
 //! of one sample before the next sample.
 
 pub mod command;
+mod labels;
+mod place;
+mod read;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::edit::DocumentSnapshot;
-use crate::tak::nodes::ExportDevice;
 use crate::tak::{self, err, MarkerKind, Result, Take, TakError, Trajectory, Uid};
+use labels::Name;
+pub use place::free_names;
+use place::write_error;
+use read::Device;
 
 /// Length unit of the points and plates. Moments follow it, forces stay in newtons.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -46,22 +52,34 @@ pub const MOTION_BUILDER: [Axis; 3] = [axis(0, true), axis(2, false), axis(1, fa
 pub const VISUAL_3D: [Axis; 3] = [axis(0, false), axis(2, true), axis(1, false)];
 
 /// How a marker name carries its asset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum NameSyntax { #[default] Marker, AssetColonMarker, AssetUnderscoreMarker }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NameSyntax {
+    /// The marker name alone. Names that come more than once in the file are written as
+    /// `<Asset Name>_<Marker Name>`, all of them, so that every name in the file is different.
+    #[default]
+    Unique,
+    Marker,
+    AssetColonMarker,
+    AssetUnderscoreMarker,
+}
 
 impl NameSyntax {
-    pub const ALL: [NameSyntax; 3] = [NameSyntax::Marker, NameSyntax::AssetColonMarker, NameSyntax::AssetUnderscoreMarker];
+    /// The choices of the window. `Marker`, which leaves equal names equal, is for commands only.
+    pub const IN_WINDOW: [NameSyntax; 3] = [NameSyntax::Unique, NameSyntax::AssetColonMarker, NameSyntax::AssetUnderscoreMarker];
     pub fn label(self) -> &'static str {
-        match self { NameSyntax::Marker => "<Marker Name>", NameSyntax::AssetColonMarker => "<Asset Name>:<Marker Name>", NameSyntax::AssetUnderscoreMarker => "<Asset Name>_<Marker Name>" }
+        match self {
+            NameSyntax::Unique | NameSyntax::Marker => "<Marker Name>",
+            NameSyntax::AssetColonMarker => "<Asset Name>:<Marker Name>",
+            NameSyntax::AssetUnderscoreMarker => "<Asset Name>_<Marker Name>",
+        }
     }
 }
 
-/// The choices of Motive's C3D export form, with the values it starts with.
+/// The choices of Motive's C3D export form. They start as the user's standard for our files.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(from = "Saved", into = "Saved")]
 pub struct Options {
-    /// Frames of the take, both ends included. `None` = the whole take. Not remembered.
-    #[serde(skip)]
+    /// Frames of the take, both ends included. `None` = the whole take.
     pub frames: Option<(i64, i64)>,
     pub scale: f32,
     pub zero_based: bool,
@@ -72,10 +90,47 @@ pub struct Options {
     pub names: NameSyntax,
 }
 
+/// What the settings remember. The standard decides the rest, not what an earlier version saved.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Saved {
+    scale: f32,
+    zero_based: bool,
+    units: Units,
+    axes: [Axis; 3],
+    /// The person had the present first axes before them. v0.111.0 and v0.112.0 did not write
+    /// this. They saved their own first axes, MotionBuilder, with every export.
+    axes_chosen: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self { Saved { axes_chosen: false, ..Options::default().into() } }
+}
+
+impl From<Options> for Saved {
+    fn from(o: Options) -> Self { Saved { scale: o.scale, zero_based: o.zero_based, units: o.units, axes: o.axes, axes_chosen: true } }
+}
+
+impl From<Saved> for Options {
+    fn from(s: Saved) -> Self {
+        let first = Options::default();
+        let axes = if !s.axes_chosen && s.axes == MOTION_BUILDER { first.axes } else { s.axes };
+        Options { scale: s.scale, zero_based: s.zero_based, units: s.units, axes, ..first }
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
-        Options { frames: None, scale: 1.0, zero_based: true, unlabeled: false, rename_unlabeled: false,
-            units: Units::Meters, axes: MOTION_BUILDER, names: NameSyntax::Marker }
+        Options { frames: None, scale: 1.0, zero_based: true, unlabeled: true, rename_unlabeled: false,
+            units: Units::Meters, axes: VISUAL_3D, names: NameSyntax::Unique }
+    }
+}
+
+impl Options {
+    /// What the next export starts with: the person's choices of the window, and the standard for
+    /// the frames, the names and the unlabeled markers.
+    pub fn remembered(&self) -> Options {
+        Options { scale: self.scale, zero_based: self.zero_based, units: self.units, axes: self.axes, ..Options::default() }
     }
 }
 
@@ -83,23 +138,31 @@ impl Default for Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report { pub frames: usize, pub markers: usize, pub analog_channels: usize, pub plates: usize }
 
+/// What to do when the name of the new file is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    Refuse,
+    /// The person agreed to replace the file.
+    Replace,
+    /// Take the next free name: `walk (1).c3d`.
+    Number,
+}
+
 /// A take with everything a C3D file needs.
 pub struct Source {
     take: Take,
     /// `take.analog[i]` belongs to `devices[i]`.
-    devices: Vec<ExportDevice>,
+    devices: Vec<Device>,
+    /// Names of everything a marker can belong to.
+    assets: HashMap<Uid, String>,
 }
 
 impl Source {
     /// Read a `.tak` or `.takm` (never written).
     pub fn read(path: &Path) -> Result<Source> {
         tak::with_streams(path, |size, nodes, channels, meta| {
-            let take = tak::decode_streams(path, size, nodes, channels, meta)?;
-            let devices = tak::export_devices(nodes, channels)?;
-            if devices.len() != take.analog.len() {
-                return err("힘판이나 근전도 자료를 읽을 수 없어요.");
-            }
-            Ok(Source { take, devices })
+            let read::Parts { take, devices, assets } = read::read(path, size, nodes, channels, meta)?;
+            Ok(Source { take, devices, assets })
         })
     }
 
@@ -124,18 +187,25 @@ impl Source {
         }).collect();
     }
 
-    /// Write a new `.c3d`, or replace one when the person agreed. Never a take, never inside the
-    /// repository's `input/`. A failed export leaves the old file as it was.
-    pub fn save(&self, options: &Options, path: &Path, replace: bool) -> Result<Report> {
-        if !command::is_c3d(path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
+    /// Write a `.c3d` and return its name. Never a take, never inside the repository's `input/`.
+    /// A failed export leaves the old file as it was.
+    pub fn save(&self, options: &Options, path: &Path, taken: Taken) -> Result<(PathBuf, Report)> {
+        if !command::is_c3d(path) || crate::take_paths::is_take_output(path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
         if tak::repo_root(path).is_some_and(|root| tak::in_repo_input(path, &root)) { return err("input/ 폴더에는 저장하지 않아요. 다른 폴더를 골라 주세요."); }
-        if !replace && path.exists() { return err("같은 이름의 파일이 이미 있어요."); }
-        let mut result = err("파일을 쓰지 못했어요.");
-        crate::take_paths::replace_output(path, |file| {
-            result = self.write(options, file);
+        // Checked again at the end. Here it only saves the work.
+        if taken == Taken::Refuse && path.exists() { return Err(write_error(std::io::ErrorKind::AlreadyExists.into())); }
+        let mut report = None;
+        let fill = |file: &mut std::fs::File| {
+            let result = report.insert(self.write(options, file));
             result.as_ref().map(|_| ()).map_err(|e| std::io::Error::other(e.to_string()))
-        })?;
-        result
+        };
+        let placed = match taken {
+            Taken::Replace => crate::take_paths::replace_output(path, fill).map(|()| path.to_owned()),
+            _ => place::write_new(path, taken == Taken::Number, fill),
+        };
+        let report = report.transpose()?;
+        let path = placed.map_err(write_error)?;
+        report.map(|report| (path, report)).ok_or_else(|| write_error(std::io::ErrorKind::Other.into()))
     }
 
     pub fn write(&self, options: &Options, out: &mut impl Write) -> Result<Report> {
@@ -143,109 +213,136 @@ impl Source {
         let (first, last) = options.frames.unwrap_or((take.start_frame, take.end_frame));
         if first > last || first < take.start_frame || last > take.end_frame { return err("프레임 범위가 파일을 벗어났어요."); }
         let frames = usize::try_from(last - first + 1).map_err(|_| TakError("프레임이 너무 많아요.".into()))?;
-        // The frame count and both header fields are 16-bit.
-        let base = u16::from(!options.zero_based);
-        let (Ok(count), Some(end)) = (u16::try_from(frames), u16::try_from(frames - 1).ok().and_then(|n| n.checked_add(base))) else {
-            return err("C3D 파일 하나에는 65,535프레임까지만 담을 수 있어요. 구간을 나눠 주세요.");
-        };
+        // The frame count and both header fields are 16-bit. A file that reaches their end says
+        // 65,535 there, has the real count in parameters of its own and always counts from 1: only
+        // then do readers that look at the header go on to the end of the file.
+        let long = frames >= usize::from(u16::MAX);
+        let count = u16::try_from(frames).unwrap_or(u16::MAX);
+        let base = u16::from(long || !options.zero_based);
         if !options.scale.is_finite() || options.scale <= 0.0 { return err("크기 배율은 0보다 커야 해요."); }
         if (0..3).any(|a| !options.axes.iter().any(|axis| axis.from == a)) { return err("X, Y, Z축을 한 번씩만 골라 주세요."); }
 
-        let points = self.points(options, first, last)?;
-        if points.is_empty() { return err("이 구간에는 내보낼 마커가 없어요."); }
+        let (names, mut points): (Vec<Name>, Vec<Point>) = self.points(options, first, last).into_iter().unzip();
         let factor = options.units.per_meter() * options.scale;
         let place = |p: [f32; 3]| options.axes.map(|axis| p[axis.from] * if axis.negative { -factor } else { factor });
 
         // Other devices first, then the plates, each kind by its number in Motive.
         let mut order: Vec<usize> = (0..self.devices.len()).collect();
-        order.sort_by_key(|&i| (self.devices[i].plate.is_some(), self.devices[i].order));
-        let samples = self.devices.iter().filter_map(|d| d.sampling).map(|s| s.samples_per_frame).max().unwrap_or(0);
-        let rate = self.devices.iter().filter_map(|d| d.sampling).map(|s| s.rate_hz).fold(0.0, f64::max);
+        let on_platform = |device: &Device| device.corners.is_some() && device.channels.len() == 6;
+        order.sort_by_key(|&i| (on_platform(&self.devices[i]), self.devices[i].order));
+        let samples = self.devices.iter().map(|d| d.samples_per_frame).max().unwrap_or(0);
+        let rate = self.devices.iter().map(|d| d.rate_hz).fold(0.0, f64::max);
+        // Readers divide this rate by the frame rate to find the samples of a frame. A few takes
+        // carry a device rate that disagrees with the samples they hold.
+        let by_frames = samples as f64 * take.frame_rate;
+        let rate = if by_frames > 0.0 && (rate - by_frames).abs() > by_frames * 1e-3 { by_frames } else { rate };
         let mut analog = Vec::new();
         for &i in &order {
             let device = &self.devices[i];
-            let sampling = device.sampling.ok_or_else(|| TakError("장치의 초당 측정 횟수를 알 수 없어요.".into()))?;
             for ((name, unit), channel) in device.channels.iter().zip(&self.take.analog[i].channels) {
-                let moment = device.plate.is_some() && unit == "N m";
+                let moment = device.corners.is_some() && unit == "N m";
                 analog.push(Analog {
                     label: format!("{name}{}", device.order),
                     unit: if moment { format!("N {}", options.units.short()) } else { unit.clone() },
                     // Motive writes the force on the person, the take holds the force on the plate.
-                    factor: if device.plate.is_some() { -1.0 } else { 1.0 } * if moment { options.units.per_meter() } else { 1.0 },
-                    samples: sampling.samples_per_frame, dim: channel.dim, frames: &channel.frames, values: &channel.values, at: 0,
+                    factor: if device.corners.is_some() { -1.0 } else { 1.0 } * if moment { options.units.per_meter() } else { 1.0 },
+                    samples: device.samples_per_frame.min(channel.dim), dim: channel.dim, frames: &channel.frames, values: &channel.values, at: 0,
                 });
             }
         }
-        let plates: Vec<_> = order.iter().filter_map(|&i| self.devices[i].plate.as_ref()).collect();
+        // One list holds 255 plates. The channels of any further plate stay in the file.
+        let plates: Vec<_> = order.iter().map(|&i| &self.devices[i]).filter(|device| on_platform(device)).collect();
+        let first_plate_channel = analog.len() - 6 * plates.len() + 1;
+        let plates: Vec<_> = plates.into_iter().filter_map(|device| device.corners).take(labels::PER_LIST).collect();
+        let too_many = || TakError(format!("장치 채널 {}개는 C3D 파일 하나에 담을 수 없어요. 채널은 약 10,000개, 한 프레임의 값은 65,535개까지만 들어가요.", analog.len()));
+        let per_frame = u16::try_from(analog.len() * samples).map_err(|_| too_many())?;
+        let used = u16::try_from(points.len()).map_err(|_| TakError(format!("마커 {}개는 C3D 파일 하나에 담을 수 없어요. 65,535개까지만 들어가요.", points.len())))?;
 
-        let mut p = Parameters::default();
-        let text = |names: &[String], width: usize| -> Vec<Vec<u8>> { names.iter().map(|name| padded(name.as_bytes(), width)).collect() };
-        p.group("POINT");
-        p.short("USED", &[], &[fit(points.len())?]);
-        p.real("SCALE", &[], &[-1.0]);
-        p.real("RATE", &[], &[take.frame_rate as f32]);
-        let data_start_at = p.short("DATA_START", &[], &[0]);
-        p.short("FRAMES", &[], &[count as i16]);
-        let labels: Vec<String> = points.iter().map(|point| point.label.clone()).collect();
-        p.texts("LABELS", &text(&labels, NAME_WIDTH), "Marker labels")?;
-        p.text("UNITS", &padded(options.units.short().as_bytes(), 4));
-        if !analog.is_empty() {
-            let n = analog.len();
-            p.group("ANALOG");
-            p.short("USED", &[], &[fit(n)?]);
-            p.texts("LABELS", &text(&analog.iter().map(|a| a.label.clone()).collect::<Vec<_>>(), NAME_WIDTH), "Analog labels")?;
-            p.real("GEN_SCALE", &[], &[1.0]);
-            p.real("SCALE", &[n], &vec![1.0; n]);
-            p.short("OFFSET", &[n], &vec![0; n]);
-            p.short("GAIN", &[n], &vec![1; n]);
-            // Units are C strings in a four-byte field: the end mark stays, blanks follow.
-            p.texts("UNITS", &analog.iter().map(|a| {
-                let mut unit = a.unit.clone().into_bytes();
-                if unit.len() < 4 { if unit.len() < 3 { unit.push(0); } unit.resize(4, b' '); }
-                unit.truncate(4);
-                unit
-            }).collect::<Vec<_>>(), "")?;
-            p.real("RATE", &[], &[rate as f32]);
-        }
-        if !plates.is_empty() {
-            let n = plates.len();
-            p.group("FORCE_PLATFORM");
-            p.short("USED", &[], &[fit(n)?]);
-            p.short("TYPE", &[n], &vec![2; n]);
-            p.short("ZERO", &[2], &[0, 0]);
-            p.real("CORNERS", &[3, 4, n], &plates.iter().flat_map(|plate| plate.corners).flat_map(place).collect::<Vec<_>>());
-            p.real("ORIGIN", &[3, n], &vec![0.0; 3 * n]);
-            let from = analog.len() - 6 * n;
-            p.short("CHANNEL", &[6, n], &(from + 1..=analog.len()).map(fit).collect::<Result<Vec<_>>>()?);
-        }
-        p.group("MANUFACTURER");
-        for (name, value) in [("COMPANY", "OptiTrack"), ("SOFTWARE", "Motive"), ("VERSION_LABEL", "2.2.0 Final")] { p.text(name, value.as_bytes()); }
-        let subjects: Vec<String> = take.assets.iter().map(|asset| asset.name.clone()).collect();
-        if let Some(width) = subjects.iter().map(|name| name.len() + 1).max() {
-            p.group("SUBJECTS");
-            p.texts("NAMES", &text(&subjects, width), "")?;
-            p.texts("LABEL_PREFIXES", &vec![vec![b' '; width]; subjects.len()], "")?;
-        }
-        let blocks = p.blocks(points.len(), analog.len());
-        let data_start = u8::try_from(blocks + 3).map_err(|_| TakError("마커나 채널이 너무 많아 C3D 파일 하나에 담을 수 없어요.".into()))?;
-        p.bytes[data_start_at..data_start_at + 2].copy_from_slice(&u16::from(data_start).to_le_bytes());
+        let section = |points: &(Vec<String>, usize), channels: &(Vec<String>, usize)| -> (Parameters, usize) {
+            let mut p = Parameters::default();
+            p.group("POINT");
+            p.short("USED", &[], &[used as i16]);
+            p.real("SCALE", &[], &[-1.0]);
+            p.real("RATE", &[], &[take.frame_rate as f32]);
+            let data_start_at = p.short("DATA_START", &[], &[0]);
+            p.short("FRAMES", &[], &[count as i16]);
+            p.texts("LABELS", points.1, &points.0, "Marker labels");
+            p.text("UNITS", &padded(options.units.short().as_bytes(), 4));
+            if long { p.real("LONG_FRAMES", &[], &[frames as f32]); }
+            if !analog.is_empty() {
+                let n = analog.len();
+                p.group("ANALOG");
+                p.short("USED", &[], &[n as i16]);
+                p.texts("LABELS", channels.1, &channels.0, "Analog labels");
+                p.real("GEN_SCALE", &[], &[1.0]);
+                for (k, part) in lists(n) { p.real(&numbered("SCALE", k), &[part], &vec![1.0; part]); }
+                for (k, part) in lists(n) { p.short(&numbered("OFFSET", k), &[part], &vec![0; part]); }
+                for (k, part) in lists(n) { p.short(&numbered("GAIN", k), &[part], &vec![1; part]); }
+                // Units are C strings in a four-byte field: the end mark stays, blanks follow.
+                p.texts("UNITS", 4, &analog.iter().map(|a| {
+                    let mut unit = a.unit[..a.unit.floor_char_boundary(4)].to_owned();
+                    if unit.len() < 3 { unit.push('\0'); }
+                    unit
+                }).collect::<Vec<_>>(), "");
+                p.real("RATE", &[], &[rate as f32]);
+            }
+            if !plates.is_empty() {
+                let n = plates.len();
+                p.group("FORCE_PLATFORM");
+                p.short("USED", &[], &[n as i16]);
+                p.short("TYPE", &[n], &vec![2; n]);
+                p.short("ZERO", &[2], &[0, 0]);
+                p.real("CORNERS", &[3, 4, n], &plates.iter().flatten().copied().flat_map(place).collect::<Vec<_>>());
+                p.real("ORIGIN", &[3, n], &vec![0.0; 3 * n]);
+                p.short("CHANNEL", &[6, n], &(first_plate_channel..).take(6 * n).map(|c| c as i16).collect::<Vec<_>>());
+            }
+            p.group("MANUFACTURER");
+            for (name, value) in [("COMPANY", "OptiTrack"), ("SOFTWARE", "Motive"), ("VERSION_LABEL", "2.2.0 Final")] { p.text(name, value.as_bytes()); }
+            let subjects = labels::distinct(take.assets.iter().map(|asset| asset.name.clone()).collect(), labels::LONGEST - 1, false);
+            if let Some(width) = subjects.iter().map(|name| name.len() + 1).max() {
+                p.group("SUBJECTS");
+                p.texts("NAMES", width, &subjects, "");
+                // Filled as Motive does, when every name of an asset starts with it.
+                p.texts("LABEL_PREFIXES", width, &subjects.iter().map(|name| match options.names {
+                    NameSyntax::AssetColonMarker => format!("{name}:"),
+                    NameSyntax::AssetUnderscoreMarker => format!("{name}_"),
+                    NameSyntax::Unique | NameSyntax::Marker => String::new(),
+                }).collect::<Vec<_>>(), "");
+            }
+            if long {
+                p.group("TRIAL");
+                for (name, frame) in [("ACTUAL_START_FIELD", 1), ("ACTUAL_END_FIELD", frames as u32)] {
+                    p.short(name, &[2], &[frame as i16, (frame >> 16) as i16]);
+                }
+            }
+            (p, data_start_at)
+        };
+        // Everything but the labels, then the labels in the room that is left.
+        let empty = (vec![], labels::WIDTH);
+        let room = (SECTION * BLOCK).saturating_sub(4 + section(&empty, &empty).0.bytes.len());
+        let all = options.names == NameSyntax::Unique;
+        let channel_labels = labels::fit(analog.iter().map(|a| a.label.clone()).collect(), |_| false, room / 2, false);
+        let marker_labels = labels::fit(labels::written(&names, options.names), |i| !names[i].labeled,
+            room - labels::size(channel_labels.0.len(), channel_labels.1).min(room), all);
+        let (mut p, data_start_at) = section(&marker_labels, &channel_labels);
+        let blocks = u8::try_from(p.blocks(points.len() * marker_labels.1, analog.len() * channel_labels.1, analog.len())).map_err(|_| too_many())?;
+        let data_start = u16::from(blocks) + 3;
+        p.bytes[data_start_at..data_start_at + 2].copy_from_slice(&data_start.to_le_bytes());
 
         let mut out = BufWriter::with_capacity(1 << 20, out);
         let mut header = Vec::with_capacity(BLOCK);
         header.extend([2, 0x50]);
-        let per_frame = u16::try_from(analog.len() * samples).map_err(|_| TakError("장치 자료가 너무 많아 C3D 파일 하나에 담을 수 없어요.".into()))?;
-        for word in [fit(points.len())? as u16, per_frame, base, end, 0] { header.extend(word.to_le_bytes()); }
+        for word in [used, per_frame, base, base + (count - 1), 0] { header.extend(word.to_le_bytes()); }
         header.extend((-1.0f32).to_le_bytes());
-        for word in [u16::from(data_start), samples as u16] { header.extend(word.to_le_bytes()); }
+        for word in [data_start, samples as u16] { header.extend(word.to_le_bytes()); }
         header.extend((take.frame_rate as f32).to_le_bytes());
         header.resize(BLOCK, 0);
         write_all(&mut out, &header)?;
-        let mut section = vec![0, 0, blocks as u8, 84];
+        let mut section = vec![0, 0, blocks, 84];
         section.append(&mut p.bytes);
         section.resize((usize::from(data_start) - 2) * BLOCK, 0);
         write_all(&mut out, &section)?;
 
-        let mut points = points;
         let mut record: Vec<u8> = Vec::with_capacity(points.len() * 16 + usize::from(per_frame) * 4);
         let mut block = vec![0f32; analog.len() * samples];
         for frame in first..=last {
@@ -260,38 +357,32 @@ impl Source {
             for value in &block { record.extend(value.to_le_bytes()); }
             write_all(&mut out, &record)?;
         }
-        out.flush().map_err(TakError::from)?;
+        out.flush().map_err(write_error)?;
         Ok(Report { frames, markers: points.len(), analog_channels: analog.len(), plates: plates.len() })
     }
 
     /// Markers with at least one sample in the range, in the order of the take.
-    fn points(&self, options: &Options, first: i64, last: i64) -> Result<Vec<Point<'_>>> {
-        let assets: HashMap<Uid, &str> = self.take.assets.iter().map(|a| (a.uid, a.name.as_str()))
-            .chain(self.take.label_groups.iter().map(|g| (g.uid, g.name.as_str()))).collect();
+    fn points(&self, options: &Options, first: i64, last: i64) -> Vec<(Name, Point<'_>)> {
         let mut free = 0;
         let mut points = Vec::new();
         for t in &self.take.trajectories {
             let from = t.frames.partition_point(|&f| i64::from(f) < first);
             if t.frames.get(from).is_none_or(|&f| i64::from(f) > last) { continue; }
-            let named = t.parent_uid.is_some_and(|parent| parent != Uid::default());
-            if !named && !options.unlabeled { continue; }
-            let asset = t.parent_uid.and_then(|parent| assets.get(&parent)).copied();
-            let label = match (named, options.names, asset) {
-                (false, ..) if options.rename_unlabeled => { free += 1; format!("_{free:04}") }
-                (true, NameSyntax::AssetColonMarker, Some(asset)) => format!("{asset}:{}", t.name),
-                (true, NameSyntax::AssetUnderscoreMarker, Some(asset)) => format!("{asset}_{}", t.name),
-                _ => t.name.clone(),
-            };
-            points.push(Point { label, frames: &t.frames, xyz: &t.xyz, at: from });
+            let labeled = t.parent_uid.is_some_and(|parent| parent != Uid::default());
+            if !labeled && !options.unlabeled { continue; }
+            let own = if !labeled && options.rename_unlabeled { free += 1; format!("_{free:04}") } else { t.name.clone() };
+            let asset = t.parent_uid.and_then(|parent| self.assets.get(&parent)).cloned();
+            points.push((Name { own, asset, labeled }, Point { frames: &t.frames, xyz: &t.xyz, at: from }));
         }
-        Ok(points)
+        points
     }
 }
 
 const BLOCK: usize = 512;
-const NAME_WIDTH: usize = 30;
+/// The head of the parameter section counts its blocks in one byte.
+const SECTION: usize = 255;
 
-struct Point<'a> { label: String, frames: &'a [u32], xyz: &'a [[f32; 3]], at: usize }
+struct Point<'a> { frames: &'a [u32], xyz: &'a [[f32; 3]], at: usize }
 
 impl Point<'_> {
     fn next(&mut self, frame: i64) -> Option<[f32; 3]> {
@@ -316,9 +407,13 @@ impl Analog<'_> {
     }
 }
 
-fn write_all(out: &mut impl Write, bytes: &[u8]) -> Result<()> { out.write_all(bytes).map_err(TakError::from) }
+fn write_all(out: &mut impl Write, bytes: &[u8]) -> Result<()> { out.write_all(bytes).map_err(write_error) }
 
-fn fit(n: usize) -> Result<i16> { i16::try_from(n).map_err(|_| TakError("마커나 채널이 너무 많아 C3D 파일 하나에 담을 수 없어요.".into())) }
+/// NAME, NAME2, NAME3: a list of more than 255 goes on in the next one.
+fn numbered(name: &str, list: usize) -> String { if list == 0 { name.to_owned() } else { format!("{name}{}", list + 1) } }
+
+/// Number and length of each list for `n` values.
+fn lists(n: usize) -> impl Iterator<Item = (usize, usize)> { (0..n.div_ceil(labels::PER_LIST)).map(move |k| (k, (n - k * labels::PER_LIST).min(labels::PER_LIST))) }
 
 fn padded(text: &[u8], width: usize) -> Vec<u8> {
     let mut field = text[..text.len().min(width)].to_vec();
@@ -368,21 +463,21 @@ impl Parameters {
 
     fn text(&mut self, name: &str, value: &[u8]) { self.put(name, -1, &[value.len()], value, ""); }
 
-    /// Fields of one width. More than 255 go on in NAME2, NAME3, as the format asks.
-    fn texts(&mut self, name: &str, fields: &[Vec<u8>], about: &str) -> Result<()> {
-        for (k, part) in fields.chunks(255).enumerate() {
-            let width = part[0].len();
-            if width > 255 { return err("이름이 너무 길어 C3D 파일에 담을 수 없어요."); }
-            let name = if k == 0 { name.to_owned() } else { format!("{name}{}", k + 1) };
-            self.put(&name, -1, &[width, part.len()], &part.concat(), about);
+    /// Fields of one width, filled up with blanks. No field at all is an empty list.
+    fn texts(&mut self, name: &str, width: usize, fields: &[String], about: &str) {
+        if fields.is_empty() { self.put(name, -1, &[width, 0], &[], about); }
+        for (k, part) in fields.chunks(labels::PER_LIST).enumerate() {
+            let data: Vec<u8> = part.iter().flat_map(|field| padded(field.as_bytes(), width)).collect();
+            self.put(&numbered(name, k), -1, &[width, part.len()], &data, about);
         }
-        Ok(())
     }
 
-    /// Blocks named in the head of the section: Motive counts the two label tables, not the
-    /// bytes, and starts the data one block later. `docs/c3d-export.md#section-size`
-    fn blocks(&self, points: usize, channels: usize) -> usize {
-        let counted = (points * NAME_WIDTH).div_ceil(BLOCK) + (channels * NAME_WIDTH).div_ceil(BLOCK) + 3;
-        counted.max((4 + self.bytes.len()).div_ceil(BLOCK))
+    /// Blocks named in the head of the section, as in every Motive file seen: whole blocks for
+    /// the marker labels, for the channel labels and for the rest of `ANALOG` (140 bytes and 12
+    /// for each channel, also without a device), and two more. The data starts one block later.
+    /// `docs/c3d-export.md#section-size`
+    fn blocks(&self, marker_labels: usize, channel_labels: usize, channels: usize) -> usize {
+        let counted = marker_labels.div_ceil(BLOCK) + channel_labels.div_ceil(BLOCK) + (140 + 12 * channels).div_ceil(BLOCK) + 2;
+        counted.min(SECTION).max((4 + self.bytes.len()).div_ceil(BLOCK))
     }
 }

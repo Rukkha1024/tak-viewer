@@ -252,6 +252,7 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if let Err(error) = pictures::c3d_sample::take(&mut args, headless) { cli_exit(2, &error); }
     if args.iter().any(|a| a == "--bench") {
         // `--bench [frames] <file.tak>…`: open speed and frame time, up to 4 files side by side
         // (`headless::bench`, never a window).
@@ -445,6 +446,7 @@ fn usage() -> String {
         "Headless marker order screenshot: --shot-marker-order [PREFIX:]NAME[,NAME…] with --headless --screenshot and a take (prefix: menu, off or settings)",
         "Headless Settings screenshot: --shot-comment-types with --headless --screenshot",
         "Headless export window screenshot: --shot-c3d-export with --headless --screenshot and a take",
+        pictures::c3d_sample::USAGE,
         tak_core::c3d::command::USAGE,
         comment_command::USAGE,
         window_command::USAGE,

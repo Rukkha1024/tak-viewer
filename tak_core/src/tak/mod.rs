@@ -322,16 +322,6 @@ pub(crate) fn decode_streams(path: &Path, file_size: usize, nodes: &[u8], channe
     Ok(take)
 }
 
-/// The devices of `Take::analog`, in its order, with channel names and units for a C3D export.
-pub(crate) fn export_devices(nodes: &[u8], channels: &[u8]) -> Result<Vec<nodes::ExportDevice>> {
-    let mut found = nodes::export_devices(nodes)?;
-    let inventory = channels::iter_channel_inventory(channels)?;
-    inventory.iter().filter(|record| record.name == "AnalogChannel0").map(|record| {
-        let at = found.iter().position(|device| device.uid == record.uid).ok_or_else(|| TakError("analog channels without a device".into()))?;
-        Ok(found.swap_remove(at))
-    }).collect()
-}
-
 /// Header-only display identity; values and marker/device classification unchanged.
 pub(crate) fn names_from_streams(nodes: &[u8], channels: &[u8]) -> Result<Vec<Option<String>>> {
     let typed = nodes::analog_device_nodes(nodes)?;

@@ -364,7 +364,7 @@ impl TakViewerApp {
             }
             ExportC3d => {
                 let paths = selection().filter(|entry| entry.remote.is_none()).map(|entry| entry.path.clone()).collect();
-                self.open_c3d_export(paths);
+                self.open_c3d_export(ctx, paths);
             }
             ShowWorkspace => {
                 let path = if let Some(location) = &entry.remote { self.workspace.key_for_remote(location) }

@@ -1,6 +1,6 @@
 use crate::app::*;
 use super::support::*;
-use super::graph_home::{click_title, front, near, settle, started_with};
+use super::graph_home::{click_title, front, near, settle, start_with_v6_panels, started_with};
 
 // The seven panel buttons of the top bar: their looks, a press in each state, the shorter View
 // menu, and the bar in the narrowest window with the recording sign.
@@ -85,7 +85,7 @@ fn the_top_bar_has_seven_panel_buttons_with_three_looks() {
     let names: Vec<String> = bar_texts(&out).into_iter().map(|(text, _)| text).collect();
     assert_eq!(names, ["File", "View", "Help", "Explorer", "Labeling", "Markersets", "Edit Tools", "Marker Info", "Comments", "Graph", "Anatomy"]);
     let looks = PANEL_BUTTONS.map(|(_, name)| bar_look(&out, name));
-    assert_eq!(looks, [IN_FRONT, IN_FRONT, CLOSED, BEHIND, IN_FRONT, CLOSED, BEHIND, CLOSED]);
+    assert_eq!(looks, [IN_FRONT, IN_FRONT, CLOSED, IN_FRONT, CLOSED, IN_FRONT, IN_FRONT, CLOSED]);
     assert_eq!(side_icons(&out).len(), 3, "the side icons stay");
     assert!(near(app.dock_area.top(), BAR_H), "the bar is as high as before: {:?}", app.dock_area);
 }
@@ -94,7 +94,7 @@ fn the_top_bar_has_seven_panel_buttons_with_three_looks() {
 fn a_panel_button_shows_a_closed_or_covered_panel_and_closes_the_one_in_front() {
     for (pane, name) in PANEL_BUTTONS {
         let ctx = egui::Context::default();
-        let mut app = started_with(&ctx, "()");
+        let mut app = start_with_v6_panels(&ctx);
         let look = |app: &mut TakViewerApp| bar_look(&frame_with(&ctx, app, vec![]), name);
         if front(&app, pane) { press_bar(&ctx, &mut app, name); }
         // Closed, or a tab behind another one (Edit Tools, Graph): a press shows it.
@@ -119,7 +119,7 @@ fn a_panel_button_shows_a_closed_or_covered_panel_and_closes_the_one_in_front() 
 #[test]
 fn a_panel_button_follows_tabs_and_hidden_sides() {
     let ctx = egui::Context::default();
-    let mut app = started_with(&ctx, "()");
+    let mut app = start_with_v6_panels(&ctx);
     click_title(&ctx, &mut app, "Edit Tools");
     let out = frame_with(&ctx, &mut app, vec![]);
     assert_eq!((bar_look(&out, "Labeling"), bar_look(&out, "Edit Tools")), (BEHIND, IN_FRONT));
@@ -227,6 +227,7 @@ fn the_top_bar_fits_the_narrowest_window_while_recording() {
                 for events in [vec![egui::Event::PointerMoved(at)], vec![press(at, true)], vec![press(at, false)]] { wide_frame(&ctx, app, width, events); }
                 wide_frame(&ctx, app, width, vec![])
             };
+            app.hide_pane(Pane::Comments);
             let menu = click(&mut app, at);
             assert!(!dock::has(&app.dock, Pane::Comments));
             click(&mut app, text_rects(&menu, "Comments").last().expect("Comments is in the menu").center());

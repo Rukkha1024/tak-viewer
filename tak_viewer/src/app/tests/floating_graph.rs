@@ -5,6 +5,7 @@ use super::support::*;
 fn graph_floats_over_its_view_takes_the_mouse_and_goes_back_to_the_panel() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.set_graph_float(true);
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("a.tak", &["M"]), rx, 10, 1.0, 0.0);
     frame_with(&ctx, &mut app, vec![]);
@@ -60,6 +61,7 @@ fn graph_floats_over_its_view_takes_the_mouse_and_goes_back_to_the_panel() {
 fn floating_graph_resizes_by_its_corner_moves_by_its_tag_and_its_buttons_fold_it_and_send_it_to_the_pane() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.set_graph_float(true);
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("a.tak", &["M"]), rx, 10, 1.0, 0.0);
     app.views[0].select(0, false);
@@ -119,7 +121,7 @@ fn the_graph_goes_up_into_the_tab_row_of_a_view_alone_and_works_there() {
     let (mut app, tab) = one_view_with_graph(&ctx);
     let whole = app.views[0].scene_rect;
     let row_bottom = whole.top() + dock::TAB_H;
-    assert!((tab.top() - whole.top()).abs() < 0.5, "the 3D is drawn up over the tab row");
+    assert!((tab.top() - whole.top()).abs() < 0.5, "the 3D is drawn up over the tab row: {tab:?} in {whole:?}");
     let name_w = marker_name_w(&ctx);
     let points = |app: &TakViewerApp| graph_float::test_points(Kind::Marker, &app.settings.graph_boxes[0], whole, tab, name_w);
     // Smaller, then dragged by its tag to the top, right of the view's name tag.
@@ -203,7 +205,7 @@ fn the_3d_takes_the_mouse_in_the_tab_row_right_of_the_name_tag() {
     // On the name tag the 3D does not take the mouse: a click there (egui_dock's tab) keeps
     // the selection (a click on empty 3D would clear it).
     click_at(&ctx, &mut app, tab.center());
-    assert_eq!(app.views[0].selected.len(), 2);
+    assert_eq!(app.views[0].selected.len(), 2, "click on the name tag at {tab:?} in {whole:?}, now at {:?}", view_tab(&ctx, &app, 0));
     // Right drag = orbit.
     let cam = (app.views[0].cam.yaw, app.views[0].cam.pitch);
     drag_with(&ctx, &mut app, row, row + egui::vec2(120.0, 60.0), egui::PointerButton::Secondary);
@@ -219,6 +221,7 @@ fn the_3d_takes_the_mouse_in_the_tab_row_right_of_the_name_tag() {
 fn the_name_tag_keeps_its_drag_close_and_click_with_a_graph_parked_under_it() {
     let ctx = egui::Context::default();
     let mut app = two_views(&ctx);
+    app.set_graph_float(true);
     app.views[1].select(0, false);
     app.views[1].pb.set_frame(5, 0.0);
     app.activate(0);

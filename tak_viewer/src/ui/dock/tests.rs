@@ -9,7 +9,7 @@ fn editor_layout_round_trip_keeps_split_and_the_surrounding_panels() {
     set_editor_layout(&mut another, &layout);
     assert_eq!(editor_layout(&another), layout);
     assert_eq!(views(&another), vec![0, 1, 2]);
-    for pane in [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Selected, Pane::Graph] {
+    for pane in [Pane::Explorer, Pane::Labeling, Pane::EditTools, Pane::Comments, Pane::Graph] {
         assert!(has(&another, pane), "panel {pane:?} must remain");
     }
     set_editor_layout(&mut another, &EditorLayout::Empty);
@@ -46,14 +46,13 @@ fn tabs(d: &DockState<Pane>) -> Vec<Pane> {
     v
 }
 
-/// Comments and Markersets open on demand.
 fn all(views: &[u8]) -> Vec<Pane> {
-    views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Comments | Pane::Markersets | Pane::Labels | Pane::Anatomy)).collect()
+    views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Selected | Pane::Markersets | Pane::Anatomy)).collect()
 }
 
 #[test]
 fn the_comments_pane_opens_as_a_tab_next_to_the_selected_marker_and_reads_back() {
-    let mut d = default_layout();
+    let mut d = v6_layout();
     assert!(!has(&d, Pane::Comments), "not in the first arrangement");
     show(&mut d, Pane::Comments);
     let s = d.main_surface();
@@ -135,7 +134,7 @@ fn only_a_view_alone_in_its_place_gets_a_name_tag() {
 fn default_layout_has_every_pane_once_and_3d_in_main_window() {
     let mut d = default_layout();
     assert_eq!(tabs(&d), all(&[0]));
-    assert!(has(&d, Pane::Graph) && !graph_in_front(&d), "GRAPH waits behind Explorer");
+    assert!(has(&d, Pane::Graph) && graph_in_front(&d), "GRAPH is shown under Explorer");
     assert!(d.find_main_surface_tab(&Pane::View(0)).is_some());
     assert_eq!(d.find_active_focused().map(|(_, t)| *t), Some(Pane::View(0)));
 }
@@ -144,15 +143,22 @@ fn default_layout_has_every_pane_once_and_3d_in_main_window() {
 fn default_layout_is_the_vs_code_arrangement() {
     let d = default_layout();
     let view = rect_of(&d, Pane::View(0));
-    let (explorer, labels, selected) = (rect_of(&d, Pane::Explorer), rect_of(&d, Pane::Labeling), rect_of(&d, Pane::Selected));
-    assert!(explorer.right() <= view.left() + 0.5 && explorer.height() == NOMINAL_AREA.height(), "Explorer: left, full height");
-    assert!(labels.left() >= view.right() - 0.5 && selected.top() >= labels.bottom() - 0.5, "Labels right, selected marker below it");
-    assert_eq!(explorer, rect_of(&d, Pane::Graph), "GRAPH is a tab beside Explorer");
-    assert_eq!(labels, rect_of(&d, Pane::EditTools), "the two editing tabs share a place");
+    let (explorer, graph) = (rect_of(&d, Pane::Explorer), rect_of(&d, Pane::Graph));
+    let (labels, edit, comments) = (rect_of(&d, Pane::Labeling), rect_of(&d, Pane::EditTools), rect_of(&d, Pane::Comments));
+    assert_eq!(explorer.bottom(), graph.top());
+    assert_eq!(explorer.union(graph).right(), view.left());
+    assert_eq!(labels.right(), edit.left());
+    let upper_right = labels.union(edit);
+    assert_eq!((upper_right.left(), upper_right.bottom(), upper_right.right()), (comments.left(), comments.top(), comments.right()));
+    assert_eq!(labels.left(), view.right());
+    for (actual, expected) in [
+        (explorer.width(), NOMINAL_AREA.width() * 703.0 / 3840.0),
+        (explorer.height(), NOMINAL_AREA.height() * 0.5),
+        (comments.width(), NOMINAL_AREA.width() * 941.0 / 3840.0),
+        (labels.width(), comments.width() * 517.0 / 941.0),
+        (labels.height(), NOMINAL_AREA.height() * 1412.0 / 1998.0),
+    ] { assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}"); }
     assert!(!has(&d, Pane::Devices) && !Pane::PANELS.contains(&Pane::Devices), "Devices is part of GRAPH");
-    let s = d.main_surface();
-    let (node, _) = s.find_tab(&Pane::Selected).unwrap();
-    assert!(matches!(&s[node], Node::Leaf { active, .. } if active.0 == 0), "the selected marker is the shown tab");
     assert_eq!(view.height(), NOMINAL_AREA.height(), "nothing below the 3D view: it is as high as the window");
     assert!(side_open(&d, NOMINAL_AREA, Side::Left) && side_open(&d, NOMINAL_AREA, Side::Right) && !side_open(&d, NOMINAL_AREA, Side::Bottom));
     // GRAPH below the views, as older versions had it.
@@ -288,7 +294,7 @@ fn toggles_hide_a_whole_side_and_bring_it_back_where_it_was() {
     add_view(&mut d, 1, NOMINAL_AREA);
     let before: Vec<(Pane, Rect)> = tabs(&d).into_iter().map(|p| (p, rect_of(&d, p))).collect();
     let mut hidden = Hidden::default();
-    for (side, gone) in [(Side::Left, vec![Pane::Explorer]), (Side::Bottom, vec![Pane::Graph]), (Side::Right, vec![Pane::Labeling, Pane::EditTools, Pane::Selected])] {
+    for (side, gone) in [(Side::Left, vec![Pane::Explorer]), (Side::Bottom, vec![Pane::Graph]), (Side::Right, vec![Pane::Labeling, Pane::EditTools, Pane::Comments])] {
         toggle_side(&mut d, &mut hidden, NOMINAL_AREA, side);
         assert!(!side_open(&d, NOMINAL_AREA, side));
         assert!(gone.iter().all(|p| !has(&d, *p)), "{side:?} panes are off the screen");
@@ -308,14 +314,14 @@ fn toggles_hide_a_whole_side_and_bring_it_back_where_it_was() {
         assert!(close(rect_of(&d, p), r), "{p:?}: {:?} != {r:?}", rect_of(&d, p));
     }
     let s = d.main_surface();
-    let (node, _) = s.find_tab(&Pane::Selected).unwrap();
-    assert_eq!(s[node].tabs(), Some([Pane::Selected].as_slice()), "tab order kept");
+    let (node, _) = s.find_tab(&Pane::Comments).unwrap();
+    assert_eq!(s[node].tabs(), Some([Pane::Comments].as_slice()), "tab order kept");
 }
 
 #[test]
 fn toggle_follows_dragged_panes_and_keeps_the_shown_tab() {
     // Labeling dragged to the left under Explorer; comments is the shown tab of its place.
-    let mut d = default_layout();
+    let mut d = v6_layout();
     hide(&mut d, Pane::Labeling);
     let (node, _) = d.main_surface().find_tab(&Pane::Explorer).unwrap();
     d.main_surface_mut().split_below(node, 0.5, vec![Pane::Labeling]);
@@ -388,7 +394,10 @@ fn layout_survives_save_and_load() {
     let mut st = MemStorage::default();
     eframe::set_value(&mut st, "layout", &d);
     let back: DockState<Pane> = eframe::get_value(&st, "layout").expect("layout reads back");
-    assert_eq!(tabs(&back), all(&[0, 2]));
+    let mut want = all(&[0, 2]);
+    want.push(Pane::Selected);
+    want.sort_by_key(order);
+    assert_eq!(tabs(&back), want);
     assert!(back.find_main_surface_tab(&Pane::Selected).is_none(), "floating window kept");
     let mut st2 = MemStorage::default();
     eframe::set_value(&mut st2, "layout", &sanitize(back));

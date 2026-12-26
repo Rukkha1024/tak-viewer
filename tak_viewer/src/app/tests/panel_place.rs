@@ -64,7 +64,7 @@ fn explorer_and_graph_buttons_in_turn_leave_the_left_side_as_it_was() {
         let (ctx, mut app) = opened(settings, false);
         let explorer = place_of(&app, Pane::Explorer);
         let strip = dock::layout_strip_rect(&app.dock).unwrap();
-        press_bar(&ctx, &mut app, "Graph");
+        if !front(&app, Pane::Graph) { press_bar(&ctx, &mut app, "Graph"); }
         let with_graph = picture(&app);
         // GRAPH, EXPLORER, EXPLORER.
         by_button(&ctx, &mut app, Pane::Explorer, "Explorer");
@@ -81,6 +81,33 @@ fn explorer_and_graph_buttons_in_turn_leave_the_left_side_as_it_was() {
             assert_eq!(place_of(&app, Pane::Explorer), explorer);
             assert_eq!(dock::layout_strip_rect(&app.dock).unwrap(), strip, "the tab row stays over the 3D");
         }
+    }
+}
+
+#[test]
+fn startup_panes_return_to_their_tab_mates_and_side_splits() {
+    let (ctx, mut app) = opened("()", false);
+    let start = picture(&app);
+    for side in [Side::Right, Side::Left] { app.toggle_side(side); }
+    assert!(picture(&app).is_empty());
+    for side in [Side::Right, Side::Left] { app.toggle_side(side); }
+    settle(&ctx, &mut app);
+    assert_same_places(&app, &start, "side round trip");
+    for (pane, name, mate) in [
+        (Pane::Selected, "Marker Info", Pane::Comments),
+        (Pane::Markersets, "Markersets", Pane::Labeling),
+        (Pane::Anatomy, "Anatomy", Pane::EditTools),
+    ] {
+        assert!(!dock::has(&app.dock, pane));
+        press_bar(&ctx, &mut app, name);
+        assert!(front(&app, pane));
+        assert_eq!(place_of(&app, pane), place_of(&app, mate));
+        let with_pane = picture(&app);
+        press_bar(&ctx, &mut app, name);
+        assert!(!dock::has(&app.dock, pane));
+        press_bar(&ctx, &mut app, name);
+        assert!(front(&app, pane));
+        assert_same_places(&app, &with_pane, name);
     }
 }
 
@@ -167,7 +194,7 @@ fn a_size_changed_while_a_panel_is_closed_stays() {
     for name in ["Labeling", "Labeling", "Explorer"] { press_bar(&ctx, &mut app, name); }
     let now = place_of(&app, Pane::Labeling);
     assert!(near(now.left(), labeling.left()) && near(now.width(), labeling.width()), "{now:?}, was {labeling:?}");
-    assert!(near(place_of(&app, Pane::Explorer).width(), 304.0), "{:?}", place_of(&app, Pane::Explorer));
+    assert!(near(place_of(&app, Pane::Explorer).width(), 1600.0 * 703.0 / 3840.0), "{:?}", place_of(&app, Pane::Explorer));
 }
 
 #[test]
@@ -228,7 +255,7 @@ fn a_panel_opens_near_its_old_neighbours_after_the_others_changed() {
     assert!(dock::layout_strip_rect(&app.dock).unwrap().left() >= now.right() - 1.0, "the tab row stays right of it");
     assert_whole(&app, "Labeling moved below the 3D");
     // Its tab neighbour in another place: beside it there, in the old order.
-    let (ctx, mut app) = opened("()", false);
+    let (ctx, mut app) = opened(old_settings("v0.100.0 first"), false);
     press_bar(&ctx, &mut app, "Labeling");
     let loc = app.dock.find_tab(&Pane::EditTools).unwrap();
     app.dock.remove_tab(loc);
@@ -395,7 +422,7 @@ fn older_and_newer_versions_read_each_others_closed_places() {
     app.settings.workspace_roots = vec!["my-folder".into()];
     let text = ron::to_string(&app.settings).unwrap();
     let old: Old = ron::from_str(&text).unwrap();
-    assert_eq!((old.layout_version, old.workspace_roots), (6, vec!["my-folder".to_owned()]));
+    assert_eq!((old.layout_version, old.workspace_roots), (dock::LAYOUT_VERSION, vec!["my-folder".to_owned()]));
     assert_eq!(dock::shape(&old.layout.unwrap()), dock::shape(&app.dock));
     assert!(matches!(old.graph_place, Some(OldPlace::Docked { side: Side::Left, .. })), "{:?}", old.graph_place);
     // Back from such a version, which drops what it does not know: GRAPH still has its place.

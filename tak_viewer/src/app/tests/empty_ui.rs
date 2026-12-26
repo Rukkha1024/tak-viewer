@@ -224,7 +224,7 @@ fn empty_ui_layout_reset_menu_keeps_the_editor_empty() {
     click_at(&ctx, &mut app, reset);
     let out = empty_ui_output(&ctx, &mut app);
     assert!(app.open_views().is_empty());
-    assert!(dock::has(&app.dock, Pane::Graph) && !dock::graph_in_front(&app.dock));
+    assert!(dock::has(&app.dock, Pane::Graph) && dock::graph_in_front(&app.dock));
     assert_eq!(text_rects(&out, crate::ui::empty::EDITOR_HINT).len(), 1);
 }
 

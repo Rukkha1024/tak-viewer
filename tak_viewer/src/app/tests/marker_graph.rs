@@ -10,6 +10,7 @@ fn every_selected_marker_is_in_the_graph_lanes_in_the_lane_colors_with_overlay_b
     let _dir_guard = comment_dir("multi_graph");
     let dir = _dir_guard.to_path_buf();
     let (mut app, f) = pair_app_named(&ctx, &dir, "a.takm");
+    app.set_graph_float(true);
     wait_comment_ids(&ctx, &mut app, 0);
     let (m, n, q) = (marker_index(&app, "M"), marker_index(&app, "N"), marker_index(&app, "Q"));
     let drawn_graph = |app: &mut TakViewerApp| {

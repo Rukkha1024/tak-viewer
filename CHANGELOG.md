@@ -1,5 +1,27 @@
 # 변경 사항
 
+## v0.116.0 — 2026-12-26
+
+- Every start shows the same panels: Explorer above Graph on the left, the 3D view in the middle, Labeling beside Edit Tools on the right and Comments below them. How you left the panels last time no longer matters.
+- Your tabs, open files and 3D view splits come back as before. You can still move, resize and hide panels while you work. That lasts until you close the viewer.
+- `Reset Layout` brings back the same panels.
+- Marker Info, Markersets and Anatomy start closed. Open them with the buttons in the top bar. The small floating graph does not show at the start, because Graph has its own place now.
+- The bar between the Labeled and Unlabeled lists starts lower, so more named markers fit.
+- In a window about 1,600 wide, the Interpolation choice in Edit Tools shows `…` in place of its name. It fits at 1,920 and wider.
+
+## v0.115.0 — 2026-12-26
+
+- `Export to C3D…` is one window now, 760 × 600: folder, file name and settings together. No second window from Windows follows.
+- The folder part has the tree you know from Explorer on the left (workspace, recent export folders, this PC) and folders and C3D files with date and size on the right. Back, forward, up, a path you can click, search with subfolders and `New Folder` are above it.
+- A file that is already there is never replaced and never stops the export. The new one gets a number: `walk_01 (1).c3d`. The window shows the final name before you export.
+- Several files: three names, and `+9 more` opens the rest.
+- The settings: start and end frame, zero based, units, scale and the three axes. A changed row has a small arrow back to its first value. The axes start with +X −Z +Y. Frame rate is shown, not changed.
+- Unlabeled markers are always in the file. A marker keeps its plain name. Only when two assets use the same name, the asset name stands in front of it. The command `--headless --export-c3d` keeps every choice for names, unlabeled markers and axes.
+- Recordings that failed before can be exported now: 65,535 frames and more, more than 255 markers or channels, very long marker names, no marker in the range, and recordings of 2018 with other plate names.
+- With three force plates the first part of the file has the same size as in Motive's files.
+- A problem with a folder is written in the middle of the file list. After an export the status bar names every file that could not be written.
+- An export you start while another one runs waits for its turn.
+
 ## v0.114.0 — 2026-12-26
 
 - A click now gives a name only up to the next break: a move of more than 45 mm in one frame, or more than 10 missing frames. Unlabel stops at the same breaks. Before, a click named the whole take.

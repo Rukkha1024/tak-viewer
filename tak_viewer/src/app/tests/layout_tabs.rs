@@ -639,6 +639,7 @@ fn layout_tabs_measure_open_files_when_requested() {
 
 fn tab_edge_scene(ctx: &egui::Context) -> TakViewerApp {
     let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
+    use_v6_panels(&mut app);
     dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
     for (k, name) in [(0, "walk_01.takm"), (1, "walk_02.takm")] {
         let (_tx, rx) = std::sync::mpsc::channel();

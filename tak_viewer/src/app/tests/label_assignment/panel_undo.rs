@@ -78,15 +78,20 @@ fn panel_settings(app: &TakViewerApp) -> String {
         app.settings.labeling_increment, &app.views[0].labels.collapsed, t.interpolation, &t.max_gap, &t.max_frequency))
 }
 
+fn stack_edit_tools(app: &mut TakViewerApp) {
+    let at = app.dock.find_tab(&Pane::EditTools).unwrap();
+    app.dock.remove_tab(at);
+    let (node, _) = app.dock.main_surface().find_tab(&Pane::Labeling).unwrap();
+    app.dock.main_surface_mut().split_below(node, 0.5, vec![Pane::EditTools]);
+}
+
 /// The file open with Edit Tools tabbed behind Labeling (`false`) or under it (`true`).
 pub(super) fn panel_app(ctx: &egui::Context, apart: bool, front: Pane) -> (TempDir, TakViewerApp) {
     let (dir, mut app) = fixture_as_opened(ctx, tak_core::sample_tak::sample_tak_for_definitions());
+    use_v6_panels(&mut app);
     app.settings.graph_float = false;
     if apart {
-        let at = app.dock.find_tab(&Pane::EditTools).unwrap();
-        app.dock.remove_tab(at);
-        let (node, _) = app.dock.main_surface().find_tab(&Pane::Labeling).unwrap();
-        app.dock.main_surface_mut().split_below(node, 0.5, vec![Pane::EditTools]);
+        stack_edit_tools(&mut app);
         // Room for every field of the lower panel.
         if let Some((node, _)) = app.dock.main_surface().find_tab(&Pane::Selected) {
             let tabs = app.dock.main_surface()[node].tabs().unwrap().to_vec();
@@ -144,6 +149,28 @@ fn panel_undo_every_control_is_one_action_and_keeps_the_panels() {
             }
         }
     }
+
+    // The narrow start pane at 1600 × 960 also leaves the Max. Freq field reachable.
+    let ctx = egui::Context::default();
+    let (_dir, mut app) = fixture_as_opened(&ctx, tak_core::sample_tak::sample_tak_for_definitions());
+    panel_text(&ctx, &mut app, Pane::EditTools, "Max. Freq (Hz)");
+    panel_type(&ctx, &mut app, "6", "5");
+    assert_eq!(app.marker_ui[0].tools.max_frequency, "5");
+
+    // The short stacked pane that failed before must still let the user scroll to the field.
+    stack_edit_tools(&mut app);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = place_of(&app, Pane::EditTools);
+    assert!(text_rects(&out, "Max. Freq (Hz)").iter().all(|r| !place.contains(r.center())));
+    frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(place.center())]);
+    frame_with(&ctx, &mut app, vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -500.0), modifiers: Modifiers::NONE,
+    }]);
+    idle(&ctx, &mut app);
+    panel_text(&ctx, &mut app, Pane::EditTools, "Max. Freq (Hz)");
+    panel_click(&ctx, &mut app, Pane::EditTools, "5");
+    type_over(&ctx, &mut app, "4");
+    assert_eq!(app.marker_ui[0].tools.max_frequency, "4");
 }
 
 #[test]

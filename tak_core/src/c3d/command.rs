@@ -2,11 +2,21 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Axis, NameSyntax, Options, Source, Units, MOTION_BUILDER, VISUAL_3D};
+use super::{Axis, NameSyntax, Options, Source, Taken, Units, MOTION_BUILDER, VISUAL_3D};
 use crate::cli_args::{self, CommandError, ValuePolicy};
 use crate::{tak, takm};
 
-pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [--frames START:END] [--scale N] [--one-based] [--unlabeled] [--rename-unlabeled] [--units m|cm|mm] [--axis motionbuilder|visual3d|AXES] [--names marker|asset:marker|asset_marker] FILE.tak|FILE.takm\nAXES: file axis for X, Y and Z of the C3D, such as +X,-Z,+Y";
+pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTIONS] FILE.tak|FILE.takm
+  --frames START:END            frames of the take, both included (default: all)
+  --unlabeled | --no-unlabeled  with or without unlabeled markers (default: with)
+  --rename-unlabeled            name them _0001, _0002 (default: their own names)
+  --names unique                marker name, with the asset name in front when two markers share it (default)
+  --names marker|asset:marker|asset_marker
+  --units m|cm|mm               (default: m)
+  --axis visual3d|motionbuilder|AXES
+                                AXES = take axis for X, Y and Z of the C3D (default: visual3d = +X,-Z,+Y)
+  --scale N                     (default: 1)
+  --zero-based | --one-based    number of the first frame (default: 0)";
 
 pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
@@ -16,7 +26,7 @@ pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
             return Err(CommandError::Argument("마지막에 .tak 또는 .takm 파일을 지정해 주세요.".into()));
         }
         let fail = |e: tak::TakError| CommandError::Failure(format!("C3D로 내보내지 못했어요. {e}"));
-        let report = Source::read(&source).and_then(|take| take.save(&command.options, &output, false)).map_err(fail)?;
+        let (output, report) = Source::read(&source).and_then(|take| take.save(&command.options, &output, Taken::Refuse)).map_err(fail)?;
         println!("saved: {} ({} frames, {} markers, {} plates, {} analog channels)", output.display(),
             report.frames, report.markers, report.plates, report.analog_channels);
         Ok(0)
@@ -43,8 +53,8 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
                     .ok_or_else(|| bad("--frames 뒤에 시작:끝 순서로 프레임 번호를 써 주세요.".into()))?);
             }
             "--scale" => options.scale = value()?.parse().ok().filter(|n: &f32| n.is_finite() && *n > 0.0).ok_or_else(|| bad("--scale 뒤에 0보다 큰 수를 써 주세요.".into()))?,
-            "--one-based" => options.zero_based = false,
-            "--unlabeled" => options.unlabeled = true,
+            "--zero-based" | "--one-based" => options.zero_based = arg == "--zero-based",
+            "--unlabeled" | "--no-unlabeled" => options.unlabeled = arg == "--unlabeled",
             "--rename-unlabeled" => options.rename_unlabeled = true,
             "--units" => options.units = match value()? {
                 "m" => Units::Meters, "cm" => Units::Centimeters, "mm" => Units::Millimeters,
@@ -55,8 +65,8 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
                 text => axes(text).ok_or_else(|| bad("--axis 뒤에 motionbuilder, visual3d 또는 +X,-Z,+Y 모양을 써 주세요.".into()))?,
             },
             "--names" => options.names = match value()? {
-                "marker" => NameSyntax::Marker, "asset:marker" => NameSyntax::AssetColonMarker, "asset_marker" => NameSyntax::AssetUnderscoreMarker,
-                _ => return Err(bad("--names 뒤에 marker, asset:marker, asset_marker 가운데 하나를 써 주세요.".into())),
+                "unique" => NameSyntax::Unique, "marker" => NameSyntax::Marker, "asset:marker" => NameSyntax::AssetColonMarker, "asset_marker" => NameSyntax::AssetUnderscoreMarker,
+                _ => return Err(bad("--names 뒤에 unique, marker, asset:marker, asset_marker 가운데 하나를 써 주세요.".into())),
             },
             _ => return Err(bad(format!("이 옵션을 알 수 없어요. ({arg})"))),
         }
@@ -84,18 +94,30 @@ mod tests {
 
     #[test]
     fn every_option_is_read() {
-        let given = args("out.c3d --frames 5:9 --scale 2 --one-based --unlabeled --rename-unlabeled --units mm --axis +X,-Z,+Y --names asset:marker a.takm");
+        let read = |text: &str| parse(&args(text)).unwrap().options;
+        let given = args("out.c3d --frames 5:9 --scale 2 --one-based --no-unlabeled --rename-unlabeled --units mm --axis -X,+Z,+Y --names asset:marker a.takm");
         let command = parse(&given).unwrap();
         assert_eq!((command.output, command.file), ("out.c3d", "a.takm"));
-        assert_eq!(command.options, Options { frames: Some((5, 9)), scale: 2.0, zero_based: false, unlabeled: true, rename_unlabeled: true,
-            units: Units::Millimeters, axes: VISUAL_3D, names: NameSyntax::AssetColonMarker });
-        assert_eq!(parse(&args("out.C3D a.tak")).unwrap().options, Options::default());
+        assert_eq!(command.options, Options { frames: Some((5, 9)), scale: 2.0, zero_based: false, unlabeled: false, rename_unlabeled: true,
+            units: Units::Millimeters, axes: MOTION_BUILDER, names: NameSyntax::AssetColonMarker });
+        // The standard of our files, said in full and not said at all.
+        let standard = Options { frames: None, scale: 1.0, zero_based: true, unlabeled: true, rename_unlabeled: false,
+            units: Units::Meters, axes: VISUAL_3D, names: NameSyntax::Unique };
+        assert_eq!(read("out.C3D a.tak"), standard);
+        assert_eq!(read("out.c3d --names unique --unlabeled --zero-based --units m --scale 1 --axis visual3d a.tak"), standard);
+        for (name, syntax) in [("marker", NameSyntax::Marker), ("asset_marker", NameSyntax::AssetUnderscoreMarker)] {
+            assert_eq!(read(&format!("out.c3d --names {name} a.tak")).names, syntax);
+        }
+        assert_eq!(read("out.c3d --axis motionbuilder --units cm a.tak"), Options { axes: MOTION_BUILDER, units: Units::Centimeters, ..standard });
+        for option in ["--frames", "--scale", "--one-based", "--zero-based", "--no-unlabeled", "--unlabeled", "--rename-unlabeled", "--units", "--axis", "--names"] {
+            assert!(USAGE.contains(option), "{option}");
+        }
     }
 
     #[test]
     fn wrong_arguments_are_refused() {
         for text in ["", "a.tak", "out.takm a.tak", "out.c3d", "out.c3d a.tak b.tak", "out.c3d --units km a.tak", "out.c3d --axis +X,+X,+Y a.tak",
-            "out.c3d --axis X,Y,Z a.tak", "out.c3d --frames 9:5 a.tak", "out.c3d --scale 0 a.tak", "out.c3d --what a.tak"] {
+            "out.c3d --axis X,Y,Z a.tak", "out.c3d --frames 9:5 a.tak", "out.c3d --scale 0 a.tak", "out.c3d --what a.tak", "out.c3d --names short a.tak"] {
             assert!(matches!(parse(&args(text)), Err(CommandError::Argument(_))), "{text}");
         }
     }

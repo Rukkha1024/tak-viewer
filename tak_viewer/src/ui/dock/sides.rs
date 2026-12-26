@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn graph_as_a_left_tab_hides_and_returns_with_its_column() {
         for front in [Pane::Explorer, Pane::Graph] {
-            let mut d = default_layout();
+            let mut d = v6_layout();
             show(&mut d, front);
             let before = exact(&d);
             let mut hidden = Hidden::default();

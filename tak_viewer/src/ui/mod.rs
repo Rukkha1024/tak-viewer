@@ -10,15 +10,18 @@
 //! - `scrub`: drag a frame number up / down to change it (v0.17.3, "hot text"), used by the
 //!   playback bar's frame box and the COMMENTS pane's frame boxes.
 //! - `explorer`: VS Code style folder tree (Workspace, up to 10 saved folders).
+//! - `c3d_export` and `folder_browser`: the export window, its lower and its folder part.
 //! - `dock`: pane layout (VS Code arrangement, side toggles, drag titles to move panes; saved
 //!   with the settings) and the tab look.
 //! - `theme`: all colors and fonts (VS Code frame, Motive inside; `apps/docs/design.md`).
+pub(crate) mod c3d_export;
 pub mod channel_names;
 pub mod comment_list;
 pub mod dock;
 pub mod explorer;
 pub mod edit_tools;
 pub mod empty;
+pub(crate) mod folder_browser;
 pub mod graph;
 use self::graph::float as graph_float;
 pub(crate) mod help_window;

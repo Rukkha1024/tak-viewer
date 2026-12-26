@@ -120,7 +120,7 @@ fn scene_ctrl_a_keeps_the_floating_marker_graph_outside_scene_focus() {
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
     app.views[0].select(0, false);
-    app.settings.graph_float = true;
+    app.set_graph_float(true);
     frame_with(&ctx, &mut app, vec![]);
     let at = app.views[0].graph_rect.unwrap().center();
     let mut events = delete_focus_click(at);
@@ -142,6 +142,7 @@ fn scene_measurements_read_older_settings_and_toggle() {
 
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
+    app.show_pane(Pane::Selected);
     app.views[0].select_many(vec![0, 1], Some(1), false);
     let out = frame_with(&ctx, &mut app, vec![]);
     assert_eq!(text_rects(&out, "100.00 mm").len(), 2);
@@ -200,6 +201,7 @@ fn alt_inspects_a_marker_without_gesture_side_effects() {
 fn orthographic_picks_draw_distance_and_angle() {
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
+    app.show_pane(Pane::Selected);
     app.views[0].cam.preset = crate::model::camera::Preset::Top;
     frame_with(&ctx, &mut app, vec![]);
     let [a, vertex, b] = [0, 1, 2].map(|index| marker_on_screen(&app, index));

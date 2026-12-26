@@ -163,6 +163,7 @@ fn graph_selection_keeps_3d_overlay_drag_as_frame_scrubbing() {
 fn graph_selection_floating_plot_scrubs_live_while_topology_is_held() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
+    app.set_graph_float(true);
     let release = app.views[0].lanes.hold_marker_topology();
     app.views[0].select(0, false);
     frame_with(&ctx, &mut app, vec![]);

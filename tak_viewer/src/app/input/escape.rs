@@ -5,7 +5,7 @@
 use crate::app::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppWindow { Error, Notice, Warnings, Path, Captures, Hotkey, Settings, Help, Updates, AnatomyAbout }
+enum AppWindow { Error, Notice, Warnings, Path, Captures, Hotkey, Settings, Help, Updates, AnatomyAbout, C3dExport }
 
 impl AppWindow {
     fn layer(self) -> egui::LayerId {
@@ -20,6 +20,7 @@ impl AppWindow {
             Self::Help => (egui::Order::Middle, "Controls"),
             Self::Updates => (egui::Order::Middle, "Updates"),
             Self::AnatomyAbout => (egui::Order::Middle, "About TAK Viewer"),
+            Self::C3dExport => (egui::Order::Middle, "c3d export"),
         };
         egui::LayerId::new(order, egui::Id::new(id))
     }
@@ -77,6 +78,7 @@ impl TakViewerApp {
             AppWindow::Help => self.show_help,
             AppWindow::Updates => self.updater.is_open(),
             AppWindow::AnatomyAbout => self.show_anatomy_about,
+            AppWindow::C3dExport => self.c3d_window.is_some(),
         }
     }
 
@@ -104,6 +106,7 @@ impl TakViewerApp {
             AppWindow::Help => self.show_help = false,
             AppWindow::Updates => self.updater.close(),
             AppWindow::AnatomyAbout => self.show_anatomy_about = false,
+            AppWindow::C3dExport => self.close_c3d_export(),
         }
     }
 
@@ -170,7 +173,7 @@ impl TakViewerApp {
         if std::mem::take(&mut self.escape.popup) { ctx.memory_mut(|m| m.close_popup()); }
         self.escape.text = ctx.memory(|m| m.focused()).filter(|_| key_focus::text_input_focused(ctx));
         let all = [AppWindow::Error, AppWindow::Notice, AppWindow::Warnings, AppWindow::Path, AppWindow::Captures,
-            AppWindow::Hotkey, AppWindow::Settings, AppWindow::Help, AppWindow::Updates, AppWindow::AnatomyAbout];
+            AppWindow::Hotkey, AppWindow::Settings, AppWindow::Help, AppWindow::Updates, AppWindow::AnatomyAbout, AppWindow::C3dExport];
         let mut shown = std::mem::take(&mut self.escape.shown);
         shown.retain(|w| self.window_open(*w));
         shown.extend(all.into_iter().filter(|w| self.window_open(*w)).filter(|w| !shown.contains(w)).collect::<Vec<_>>());

@@ -296,6 +296,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
                 com_ready = Some(ms(opened));
             }
             playback_started = true;
+            app.open_c3d_sample(&ctx);
             if BENCH_PREPARE_PATTERN.load(std::sync::atomic::Ordering::Relaxed) {
                 let pattern_trace = trace.enabled().then(|| {
                     let (trace, receiver) = PatternTrace::new(opened);

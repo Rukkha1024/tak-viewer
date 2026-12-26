@@ -146,7 +146,11 @@ fn a_tak_has_no_comments_and_m_the_button_and_t_write_nothing_and_say_why() {
     assert!(app.hold.is_none());
     assert_eq!(takm_note(&app), views::TAK_NO_COMMENTS);
     let out = frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(text_rects(&out, views::TAK_NO_COMMENTS).len(), 1, "the status bar says why");
+    let pane = place_of(&app, Pane::Comments);
+    let reasons = text_rects(&out, views::TAK_NO_COMMENTS);
+    assert_eq!(reasons.iter().filter(|r| r.center().y > app.dock_area.bottom()).count(), 1, "the status bar says why");
+    assert_eq!(reasons.iter().filter(|r| pane.contains(r.center())).count(), 1, "the pane also says why");
+    assert_eq!(reasons.len(), 2);
     app.takm_note = None;
     let button = text_rects(&out, "Comment")[0];
     click_at(&ctx, &mut app, button.center());

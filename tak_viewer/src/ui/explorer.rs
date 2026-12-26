@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod interaction;
+pub(in crate::ui) use interaction::select_all;
 pub use interaction::{Clipboard, EditKind, Selection};
 
 // VS Code Default Dark+ theme values.
@@ -21,8 +22,8 @@ pub(super) const FG_DIM: Color32 = Color32::from_rgb(0x8b, 0x8b, 0x8b);
 pub(super) const HOVER_BG: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x2e);
 pub(super) const ACTIVE_SEL_BG: Color32 = Color32::from_rgb(0x04, 0x39, 0x5e);
 /// Files open in another 3D view (VS Code inactive selection).
-const OTHER_SEL_BG: Color32 = Color32::from_rgb(0x37, 0x37, 0x3d);
-const FOCUS_OUTLINE: Color32 = Color32::from_rgb(0x00, 0x7f, 0xd4);
+pub(super) const OTHER_SEL_BG: Color32 = Color32::from_rgb(0x37, 0x37, 0x3d);
+pub(super) const FOCUS_OUTLINE: Color32 = Color32::from_rgb(0x00, 0x7f, 0xd4);
 const INDENT_GUIDE: Color32 = Color32::from_rgb(0x58, 0x58, 0x58);
 pub(super) const ICON_FG: Color32 = Color32::from_rgb(0xc5, 0xc5, 0xc5);
 pub(super) const BUTTON_BG: Color32 = Color32::from_rgb(0x0e, 0x63, 0x9c);
@@ -806,11 +807,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                         let focused = ui.ctx().memory(|m| m.has_focus(id));
                         if st.rename_started {
                             edit.request_focus();
-                            if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(buf.chars().count()));
-                                state.cursor.set_char_range(Some(all));
-                                state.store(ui.ctx(), id);
-                            }
+                            select_all(ui.ctx(), id, buf);
                             st.rename_started = false;
                         } else if !focused {
                             rename_done = Some((path.clone(), (!esc).then(|| buf.clone())));
