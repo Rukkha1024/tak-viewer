@@ -286,11 +286,13 @@ fn playback_flow(pb: &tak_core::playback::Playback) -> crate::ui::graph::Flow {
     crate::ui::graph::Flow { rate: pb.rate * pb.speed.max(1.0), speed: if pb.playing { speed } else { 0.0 } }
 }
 
+/// Playback stays in the fitted range too, as in Motive (user). The frame and the yellow range stay.
 fn fit_graph(view: &mut View, ctx: &egui::Context, whole: bool) {
     let Some(data) = &view.data else { return };
     let range = if whole { Some((data.start_frame, data.end_frame)) } else { view.range };
     if let Some(range) = range {
         tracks::set_zoom(ctx, view.file_id, range, data);
+        view.pb.set_working_range(range.0, range.1, ctx.input(|input| input.time));
         view.graph.reset_zoom();
         ctx.request_repaint();
     }

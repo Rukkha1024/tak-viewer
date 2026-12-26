@@ -256,6 +256,16 @@ fn long_names_stay_whole_or_are_cut_between_characters() {
 }
 
 #[test]
+fn an_unlabeled_marker_has_no_blank_in_its_name() {
+    let mut take = source(vec![]);
+    take.take.trajectories = [("Big toe", true), ("Unlabeled 5034", false), ("Active 256", false)].into_iter().zip(1..)
+        .map(|((name, labeled), uid)| marker(uid, name, labeled, &[(10, [1.0; 3])])).collect();
+    for names in [NameSyntax::Unique, NameSyntax::Marker] {
+        assert_eq!(labels(&export(&take, &Options { names, ..Options::default() }), "POINT"), ["Big toe", "Unlabeled_5034", "Active_256"], "{names:?}");
+    }
+}
+
+#[test]
 fn label_prefixes_are_filled_only_when_every_name_carries_its_asset() {
     let mut take = source(vec![]);
     take.take.assets = vec![asset(ASSET, "Walker_ABC"), asset(OTHER, "Bar")];

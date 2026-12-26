@@ -1,5 +1,12 @@
 # 변경 사항
 
+## v0.118.0 — 2026-12-26
+
+- `F` in a graph limits playback to the yellow range too, as in Motive. `Shift+F` gives the whole take back. `Zoom Fit` does the same as `F`. The frame you are looking at stays, and you can still go to frames outside the range.
+- `F` in the 3D view works as before.
+- `Export to C3D…` writes unlabeled markers as `Unlabeled_5034`, as Motive does. Before, there was a blank instead of `_`.
+- Compared with Motive again: centimeters, frames counted from 1 and numbered unlabeled markers give the same file byte for byte.
+
 ## v0.117.0 — 2026-12-26
 
 - One click on an unlabeled point now names its whole track, also across gaps and jumps. You do not need `All` for it.

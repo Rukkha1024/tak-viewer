@@ -314,6 +314,7 @@ fn f_and_auto_extents_cover_all_cells() {
     // And after a toolbar button.
     let out = frame_with(&ctx, &mut app, vec![]);
     cells_press(&ctx, &mut app, &out, "Zoom Fit");
+    assert_eq!(app.views[0].pb.working_range(), (3, 5), "the button does what F does");
     graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::SHIFT);
     assert_eq!(graph::tracks::zoom_extent(&ctx, id), Some((-0.5, 9.5)));
 }

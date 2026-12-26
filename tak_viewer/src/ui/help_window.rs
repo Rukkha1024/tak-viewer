@@ -136,7 +136,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Wheel over Tracks rows", "Scroll the marker list."),
         ("Left drag to the right of a Tracks name", "Drag sideways to pick a yellow edit range. Keep your picks and frame."),
         ("Graph right drag / Auto Extents", "Drag sideways to zoom time, up or down to zoom values / reset values."),
-        ("F / Shift+F in a graph", "Click the graph first. Fit the edit range / the whole file."),
+        ("F / Shift+F in a graph", "Click the graph first. Fit the edit range / the whole file, and play only there."),
         ("Zoom Fit / Lock Selection", "Fit the edit range / hold or free the marker picks in Selected and Combined."),
         ("Drag a graph tag or corner in 3D", "Drag the tag to move it or a corner to resize it. Double-click the tag to fold or open it."),
         ("3D graph click or drag / Wheel", "Go to a frame / zoom time."),

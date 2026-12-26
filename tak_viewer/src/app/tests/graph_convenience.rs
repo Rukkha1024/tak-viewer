@@ -26,12 +26,14 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
         frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(plot)]);
         graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::NONE);
         assert_eq!(zoom_extent(&ctx, id), full, "{layout:?} hover cannot claim F");
+        assert_eq!(app.views[0].pb.working_range(), (0, 9));
         let mut click = delete_focus_click(plot);
         click.push(key_event(Key::F, true, Modifiers::NONE));
         click.push(key_event(Key::F, false, Modifiers::NONE));
         frame_with(&ctx, &mut app, click);
         assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0, 0));
         assert_eq!(zoom_extent(&ctx, id), Some((2.5, 5.5)));
+        assert_eq!(app.views[0].pb.working_range(), (3, 5), "playback stays in the fitted range, as in Motive");
 
         let scene = app.views[0].scene_rect.left_center() + egui::vec2(20.0, 0.0);
         frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(scene)]);
@@ -42,6 +44,7 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
         app.views[0].range = None;
         graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::NONE);
         assert_eq!(zoom_extent(&ctx, id), Some((2.5, 5.5)), "no edit range");
+        assert_eq!(app.views[0].pb.working_range(), (3, 5), "no edit range");
 
         app.views[0].graph.zoom_mut(0).unwrap().magnify(4.0);
         let frame = app.views[0].pb.frame;
@@ -52,10 +55,38 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
             key_event(Key::M, false, Modifiers::NONE)]);
         graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::SHIFT);
         assert_eq!(zoom_extent(&ctx, id), full);
+        assert_eq!(app.views[0].pb.working_range(), (0, 9));
         assert_eq!(app.views[0].cam, camera, "leaving the graph with the pointer keeps its focus");
         assert_eq!(app.views[0].pb.frame, frame);
         assert!(!app.views[0].graph.zoomed());
     }
+}
+
+#[test]
+fn f_in_a_graph_limits_playback_and_leaves_the_frame_and_the_yellow_range() {
+    let ctx = egui::Context::default();
+    let mut app = graph_selection_setup(&ctx, false);
+    app.views[0].set_range(3, 5);
+    app.views[0].pb.set_frame(8, 0.0);
+    app.quiet();
+    frame_with(&ctx, &mut app, vec![]);
+    let graph = place_of(&app, Pane::Graph).center();
+    click_at(&ctx, &mut app, graph);
+    app.views[0].pb.set_frame(8, 0.0);
+    app.quiet();
+    let before = app.history.actions.len();
+    graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::NONE);
+    let view = &app.views[0];
+    assert_eq!((view.pb.working_range(), view.range, view.pb.frame), ((3, 5), Some((3, 5)), 8));
+    assert_eq!(app.history.actions[before..], ["PlaybackControls"]);
+    app.views[0].pb.set_frame(0, 0.0);
+    assert_eq!(app.views[0].pb.frame, 0, "a frame outside can still be looked at");
+    app.quiet();
+    let before = app.history.actions.len();
+    graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::SHIFT);
+    let view = &app.views[0];
+    assert_eq!((view.pb.working_range(), view.range, view.pb.frame), ((0, 9), Some((3, 5)), 0));
+    assert_eq!(app.history.actions[before..], ["PlaybackControls"]);
 }
 
 #[test]
@@ -269,6 +300,7 @@ fn graph_fit_keeps_orthographic_camera_and_scene_fit_keeps_graph_extent() {
     assert_eq!(app.views[0].cam, camera);
     let extent = graph::tracks::zoom_extent(&ctx, id);
     assert_eq!(extent, Some((2.5, 5.5)));
+    assert_eq!(app.views[0].pb.working_range(), (3, 5));
 
     let scene = app.views[0].scene_rect.left_center() + egui::vec2(20.0, 0.0);
     click_at(&ctx, &mut app, scene);
@@ -277,4 +309,5 @@ fn graph_fit_keeps_orthographic_camera_and_scene_fit_keeps_graph_extent() {
     assert_eq!(app.views[0].cam.preset, crate::model::camera::Preset::Top);
     assert_ne!(app.views[0].cam.distance, camera.distance);
     assert_eq!(graph::tracks::zoom_extent(&ctx, id), extent);
+    assert_eq!(app.views[0].pb.working_range(), (3, 5), "F and Shift+F in the 3D view leave it");
 }

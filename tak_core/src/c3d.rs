@@ -370,7 +370,12 @@ impl Source {
             if t.frames.get(from).is_none_or(|&f| i64::from(f) > last) { continue; }
             let labeled = t.parent_uid.is_some_and(|parent| parent != Uid::default());
             if !labeled && !options.unlabeled { continue; }
-            let own = if !labeled && options.rename_unlabeled { free += 1; format!("_{free:04}") } else { t.name.clone() };
+            let own = match (labeled, options.rename_unlabeled) {
+                (true, _) => t.name.clone(),
+                (false, true) => { free += 1; format!("_{free:04}") }
+                // `Unlabeled 5034` in the take, `Unlabeled_5034` in Motive's file.
+                (false, false) => t.name.replace(' ', "_"),
+            };
             let asset = t.parent_uid.and_then(|parent| self.assets.get(&parent)).cloned();
             points.push((Name { own, asset, labeled }, Point { frames: &t.frames, xyz: &t.xyz, at: from }));
         }

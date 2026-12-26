@@ -100,7 +100,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Upper timeline / floating-graph click/drag | Seek frame |
 | GRAPH curve click / drag>4 pt | Seek / inclusive edit range, current frame unchanged |
 | GRAPH curve right-drag up/down | Zoom value scale of pressed lane in/out. `Auto Extents` resets it |
-| F / Shift+F after click in GRAPH | Fit yellow range / whole take and reset value zoom. No range = F does nothing |
+| F / Shift+F after click in GRAPH | Fit yellow range / whole take, play only there, and reset value zoom. No range = F does nothing |
 | `Zoom Fit` / `Lock Selection` | Fit yellow range / pin or release markers of `Selected` and `Combined` cells |
 | GRAPH ▶ / name, letter or checkbox in the list | Open the list / add a graph. Click a lit one or × to close it |
 | GRAPH shape button | Rows × columns, ready and saved layouts |
