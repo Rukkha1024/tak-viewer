@@ -42,5 +42,6 @@ name = "tak_viewer"
 path = "src/main.rs"
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
 tak_core = { path = "../tak_core", features = ["test-support"] }
 sha2 = "0.10"

@@ -31,6 +31,7 @@ use crate::tak::container::{sha256_hex, Container};
 use crate::tak::fast_read::read_exact_at;
 use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakError};
 
+pub mod convert_folder;
 pub mod v2;
 
 pub mod verify;

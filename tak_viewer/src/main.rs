@@ -127,8 +127,14 @@ fn main() -> eframe::Result<()> {
         if let Err((code, message)) = comment_types::run_list(&args[2..]) { cli_exit(code, &message); }
         return Ok(());
     }
-    if matches!(args.get(1).map(String::as_str), Some("--add-comments" | "--list-comments")) {
-        let types = if args[1] == "--add-comments" {
+    if args.get(1).map(String::as_str) == Some("--convert-folder") {
+        std::process::exit(tak_core::takm::convert_folder::run(&args[2..], workspace::resolve_path));
+    }
+    if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--export-c3d-batch") {
+        std::process::exit(tak_core::c3d::command::run_batch(&args[3..], workspace::resolve_path));
+    }
+    if matches!(args.get(1).map(String::as_str), Some("--add-comments" | "--edit-comments" | "--delete-comments" | "--list-comments")) {
+        let types = if matches!(args[1].as_str(), "--add-comments" | "--edit-comments") {
             let data = instances::data_dir_override().unwrap_or_else(|error| cli_exit(2, &error));
             let snapshot = comment_types::read(comment_types::path(data.as_deref()).as_deref());
             if let Some(message) = snapshot.message().filter(|_| snapshot.is_broken()) { eprintln!("{message}"); }
@@ -447,6 +453,8 @@ fn usage() -> String {
         "Headless export window screenshot: --shot-c3d-export with --headless --screenshot and a take",
         pictures::c3d_sample::USAGE,
         tak_core::c3d::command::USAGE,
+        tak_core::c3d::command::BATCH_USAGE,
+        tak_core::takm::convert_folder::USAGE,
         comment_command::USAGE,
         window_command::USAGE,
         summary_command::USAGE,

@@ -1,6 +1,8 @@
 //! Commands that run only from command-line flags and need no private app state.
 pub(crate) mod bench_load;
 pub(crate) mod check;
+#[cfg(test)]
+mod coverage_tests;
 pub(crate) mod headless;
 pub(crate) mod help_shot;
 pub(crate) mod ssh_probe;

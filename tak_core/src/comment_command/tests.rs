@@ -3,6 +3,9 @@ use crate::sample_tak::sample_tak_with_devices;
 use crate::test_support::TempDir;
 use serde_json::json;
 
+mod guarded;
+mod identity;
+
 const TIME: &str = "2026-11-18T12:00:00+09:00";
 const ROW: &[u8] =
     br#"[{"markers":["LKNE","RKNE"],"start":0,"end":299,"type":"rAnGe BaD","text":"check"}]"#;

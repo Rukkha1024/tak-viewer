@@ -6,6 +6,9 @@ use super::{Axis, NameSyntax, Options, Source, Taken, Units, MOTION_BUILDER, VIS
 use crate::cli_args::{self, CommandError, ValuePolicy};
 use crate::{tak, takm};
 
+mod batch;
+pub use batch::{run_batch, BATCH_USAGE};
+
 pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTIONS] FILE.tak|FILE.takm
   --frames START:END            frames of the take, both included (default: all)
   --unlabeled | --no-unlabeled  with or without unlabeled markers (default: with)
@@ -37,17 +40,31 @@ pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
 struct Command<'a> { file: &'a str, output: &'a str, options: Options }
 
 fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
+    let Inputs { files, output, options, .. } = parse_inputs(args, false)?;
+    Ok(Command { file: files[0], output, options })
+}
+
+#[derive(Debug)]
+struct Inputs<'a> { files: Vec<&'a str>, output: &'a str, options: Options, dry_run: bool }
+
+fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError> {
     let bad = |text: String| CommandError::Argument(text);
     let mut args = args.iter().map(String::as_str).peekable();
-    let output = args.next_if(|arg| !arg.starts_with('-') && is_c3d(Path::new(arg))).ok_or_else(|| bad("--export-c3d 뒤에 저장할 .c3d 파일을 써 주세요.".into()))?;
-    let (mut file, mut options) = (None, Options::default());
+    let output = if batch {
+        cli_args::next_value(&mut args, "--export-c3d-batch", ValuePolicy::NonEmpty).map_err(bad)?
+    } else {
+        args.next_if(|arg| !arg.starts_with('-') && is_c3d(Path::new(arg))).ok_or_else(|| bad("--export-c3d 뒤에 저장할 .c3d 파일을 써 주세요.".into()))?
+    };
+    let (mut files, mut options, mut dry_run) = (Vec::new(), Options::default(), false);
     while let Some(arg) = args.next() {
         if !arg.starts_with("--") {
-            if file.replace(arg).is_some() { return Err(bad("파일은 하나만 써 주세요.".into())); }
+            if !batch && !files.is_empty() { return Err(bad("파일은 하나만 써 주세요.".into())); }
+            files.push(arg);
             continue;
         }
         let mut value = || cli_args::next_value(&mut args, arg, ValuePolicy::NonEmpty).map_err(CommandError::Argument);
         match arg {
+            "--dry-run" if batch => dry_run = true,
             "--frames" => {
                 options.frames = Some(value()?.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).filter(|(a, b)| a <= b)
                     .ok_or_else(|| bad("--frames 뒤에 시작:끝 순서로 프레임 번호를 써 주세요.".into()))?);
@@ -71,8 +88,8 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
             _ => return Err(bad(format!("이 옵션을 알 수 없어요. ({arg})"))),
         }
     }
-    let file = file.ok_or_else(|| bad("마지막에 .tak 또는 .takm 파일을 지정해 주세요.".into()))?;
-    Ok(Command { file, output, options })
+    if files.is_empty() { return Err(bad("마지막에 .tak 또는 .takm 파일을 지정해 주세요.".into())); }
+    Ok(Inputs { files, output, options, dry_run })
 }
 
 fn axes(text: &str) -> Option<[Axis; 3]> {

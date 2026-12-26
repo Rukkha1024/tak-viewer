@@ -18,6 +18,10 @@ use std::{
 pub const USAGE: &str = "\
 tak_viewer --add-comments <file.takm> --from <rows.json> [--dry-run] [--allow-unknown-markers] [--allow-duplicates]
 tak_viewer --add-comments --from <batch.json> [--dry-run] [--allow-unknown-markers] [--allow-duplicates] [--envelope]
+tak_viewer --edit-comments <file.takm> --from <rows.json> [--dry-run]
+tak_viewer --edit-comments --from <batch.json> [--dry-run] [--envelope]
+tak_viewer --delete-comments <file.takm> --from <rows.json> [--dry-run]
+tak_viewer --delete-comments --from <batch.json> [--dry-run] [--envelope]
 tak_viewer --list-comments <file.takm> [out.json]
 tak_viewer --list-comments <file.takm> … [--json out.json] [--by agent|viewer|legacy] [--envelope]
 tak_viewer --list-comments --dir <폴더> [--recursive] [--json out.json] [--by agent|viewer|legacy] [--envelope]";
@@ -29,7 +33,8 @@ pub struct AddOptions {
     pub allow_duplicates: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Row {
     markers: Vec<String>,
     start: i64,
@@ -139,7 +144,47 @@ fn target(path: &Path, writing: bool) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    if writing {
+        check_single_link(&actual)?;
+    }
     Ok(actual)
+}
+
+// Canonical paths unify symbolic links for the window's lock and ledger.
+// Hard links can have unrelated canonical paths, even inside protected input/.
+fn check_single_link(path: &Path) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(read_error)?;
+    if link_count(&file).map_err(read_error)? != 1 {
+        return Err("같은 파일에 이름이 여러 개라 Comment를 쓸 수 없어요. 별도 파일로 복사해 주세요.".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_count(file: &fs::File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+fn link_count(file: &fs::File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut [u32; 13]) -> i32;
+    }
+    let mut info = [0u32; 13];
+    // SAFETY: file owns the handle for the call. BY_HANDLE_FILE_INFORMATION
+    // spans 13 DWORDs, with nNumberOfLinks immediately before the file index.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info[10]))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_count(_: &fs::File) -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "파일의 연결 수를 확인할 수 없어요."))
 }
 
 fn read_input<T: serde::de::DeserializeOwned>(bytes: &[u8], shape: &str) -> Result<T, String> {
@@ -245,8 +290,8 @@ fn validate_row(
     })
 }
 
-fn validate_rows(rows: &[Value], take: &Take, allow_unknown: bool, types: &TypeList) -> Result<Vec<Row>, String> {
-    let names = take
+fn marker_names(take: &Take) -> HashSet<&str> {
+    take
         .trajectories
         .iter()
         .filter(|t| {
@@ -256,7 +301,11 @@ fn validate_rows(rows: &[Value], take: &Take, allow_unknown: bool, types: &TypeL
             )
         })
         .map(|t| t.name.as_str())
-        .collect();
+        .collect()
+}
+
+fn validate_rows(rows: &[Value], take: &Take, allow_unknown: bool, types: &TypeList) -> Result<Vec<Row>, String> {
+    let names = marker_names(take);
     let mut valid = Vec::with_capacity(rows.len());
     let mut errors = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -279,24 +328,24 @@ fn validate_rows(rows: &[Value], take: &Take, allow_unknown: bool, types: &TypeL
     }
 }
 
-struct PreparedAdd<'a> {
+struct Prepared<'a, R> {
     types: &'a TypeList,
     path: PathBuf,
     actual: PathBuf,
     before: (u64, [u8; 32]),
-    rows: Vec<Row>,
+    rows: Vec<R>,
 }
 
 fn read_error(e: impl std::fmt::Display) -> String {
     format!(".takm을 읽지 못했어요. ({e})")
 }
 
-impl<'a> PreparedAdd<'a> {
-    fn new(path: PathBuf, rows: &[Value], options: AddOptions, types: &'a TypeList) -> Result<Self, String> {
+impl<'a, R> Prepared<'a, R> {
+    fn new(path: PathBuf, types: &'a TypeList, validate: impl FnOnce(&Take) -> Result<Vec<R>, String>) -> Result<Self, String> {
         let actual = target(&path, true)?;
         let before = takm::verify_fixed_seal(&actual).map_err(read_error)?;
         let take = read_take_fast(&actual, false).map_err(read_error)?.take;
-        let rows = validate_rows(rows, &take, options.allow_unknown_markers, types)?;
+        let rows = validate(&take)?;
         if !rows.is_empty() {
             OpenOptions::new()
                 .read(true)
@@ -317,15 +366,37 @@ impl<'a> PreparedAdd<'a> {
         takm::lock_path(&self.actual).map_err(|e| format!(".takm을 잠그지 못했어요. ({e})"))
     }
 
-    fn plan(&mut self, options: AddOptions) -> Result<AddResult, String> {
+    fn journal(&self) -> Result<(comments::Parsed, Option<&'static str>), String> {
+        // Recheck after waiting for the lock, including before each guarded append.
+        if target(&self.path, true)? != self.actual {
+            return Err("읽는 동안 파일 경로가 바뀌었어요. 다시 확인해 주세요.".into());
+        }
         if takm::fixed_seal(&self.actual).map_err(read_error)? != self.before {
             return Err(
                 ".takm 고정 부분이 읽는 동안 바뀌었어요. 명령을 다시 실행해 주세요.".into(),
             );
         }
-        let current = takm::read_comments(&self.actual)
-            .map_err(read_error)?
-            .comments();
+        takm::read_comments_with_health(&self.actual).map_err(read_error)
+    }
+
+    fn healthy_journal(&self) -> Result<comments::Parsed, String> {
+        let (parsed, damage) = self.journal()?;
+        if let Some(reason) = damage {
+            return Err(reason.to_owned());
+        }
+        if parsed.cut {
+            return Err("마지막 Comment 기록이 잘렸거나 손상되어 수정하거나 지울 수 없어요.".into());
+        }
+        if parsed.skipped != 0 {
+            return Err(format!("읽지 못한 Comment 기록이 {}개라 수정하거나 지울 수 없어요.", parsed.skipped));
+        }
+        Ok(parsed)
+    }
+}
+
+impl Prepared<'_, Row> {
+    fn plan(&mut self, options: AddOptions) -> Result<AddResult, String> {
+        let current = self.journal()?.0.comments();
         let mut result = AddResult {
             file: self.path.display().to_string(),
             added: Vec::new(),
@@ -378,6 +449,7 @@ impl<'a> PreparedAdd<'a> {
     }
 
     fn append(&self, result: &mut AddResult, time: &str) -> Result<(), String> {
+        check_single_link(&self.actual)?;
         let label = comments::file_label(&self.path, self.before.0);
         let mut events = Vec::with_capacity(result.added.len());
         for added in &result.added {
@@ -440,7 +512,9 @@ pub fn add_with_types(
     types: &TypeList,
 ) -> Result<AddResult, String> {
     let rows: Vec<Value> = read_input(json, "배열")?;
-    let mut prepared = PreparedAdd::new(path.to_path_buf(), &rows, options, types)?;
+    let mut prepared = Prepared::new(path.to_path_buf(), types, |take| {
+        validate_rows(&rows, take, options.allow_unknown_markers, types)
+    })?;
     // Dry runs never create a lock. Real adds keep lookup and append under the same lock.
     let _lock = (!options.dry_run && !prepared.rows.is_empty())
         .then(|| prepared.lock())
@@ -454,6 +528,7 @@ pub fn add_with_types(
 }
 
 mod batch;
+mod change;
 
 /// Read live rows with timestamps, including legacy rows with duplicate IDs.
 pub fn list(path: &Path) -> Result<ListResult, String> {
@@ -519,7 +594,8 @@ pub fn check_output(path: &Path) -> Result<PathBuf, String> {
 
 #[derive(Debug)]
 enum Command<'a> {
-    Add {
+    Write {
+        kind: Kind,
         file: Option<&'a str>,
         from: &'a str,
         options: AddOptions,
@@ -595,7 +671,12 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
             }
             Ok(Command::List(list))
         }
-        Some("--add-comments") => {
+        Some(flag @ ("--add-comments" | "--edit-comments" | "--delete-comments")) => {
+            let kind = match flag {
+                "--edit-comments" => Kind::Edit,
+                "--delete-comments" => Kind::Delete,
+                _ => Kind::Add,
+            };
             let file = args.next_if(is_arg_path);
             let mut options = AddOptions::default();
             let mut from = None;
@@ -610,10 +691,10 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
                         );
                     }
                     "--dry-run" if !options.dry_run => options.dry_run = true,
-                    "--allow-unknown-markers" if !options.allow_unknown_markers => {
+                    "--allow-unknown-markers" if kind == Kind::Add && !options.allow_unknown_markers => {
                         options.allow_unknown_markers = true
                     }
-                    "--allow-duplicates" if !options.allow_duplicates => {
+                    "--allow-duplicates" if kind == Kind::Add && !options.allow_duplicates => {
                         options.allow_duplicates = true
                     }
                     "--envelope" if !envelope && file.is_none() => envelope = true,
@@ -621,7 +702,8 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
                 }
             }
             let from = from.ok_or("--from으로 Comment 목록 JSON을 지정해 주세요.")?;
-            Ok(Command::Add {
+            Ok(Command::Write {
+                kind,
                 file,
                 from,
                 options,
@@ -656,7 +738,8 @@ pub fn run_with_types(
         Err(reason) => return cli_args::finish(Err(CommandError::Argument(reason)), USAGE),
     };
     let result = match command {
-        Command::Add {
+        Command::Write {
+            kind,
             file,
             from,
             options,
@@ -664,6 +747,19 @@ pub fn run_with_types(
         } => fs::read(resolve(from))
             .map_err(|e| format!("Comment 목록 JSON을 읽지 못했어요. ({e})"))
             .and_then(|rows| match file {
+                _ if kind != Kind::Add => {
+                    let input = match file {
+                        Some(file) => batch::BatchRows([(file.to_owned(), read_input(&rows, "배열")?)].into()),
+                        None => read_input(&rows, "파일별 객체")?,
+                    };
+                    let (report, failed) = change::run(input, &resolve, kind, options.dry_run, now, types);
+                    if file.is_some() {
+                        json_output(&report[0], None)?;
+                    } else {
+                        batch_output(&report, envelope, None)?;
+                    }
+                    Ok(failed)
+                }
                 Some(file) => {
                     json_output(&add_with_types(&resolve(file), &rows, options, now, types)?, None).map(|()| false)
                 }

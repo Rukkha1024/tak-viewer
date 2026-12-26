@@ -5,7 +5,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 
-pub(super) struct BatchRows(BTreeMap<String, Vec<Value>>);
+pub(super) struct BatchRows(pub(super) BTreeMap<String, Vec<Value>>);
 
 impl<'de> Deserialize<'de> for BatchRows {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -36,6 +36,15 @@ impl<'de> Deserialize<'de> for BatchRows {
 #[serde(untagged)]
 pub(super) enum AddItem {
     Result(AddResult),
+    Changed(change::Receipt),
+    Interrupted {
+        file: String,
+        status: &'static str,
+        error: Option<String>,
+        changes: Vec<change::Change>,
+        #[serde(flatten)]
+        version: Version,
+    },
     Error {
         file: String,
         status: &'static str,
@@ -43,7 +52,7 @@ pub(super) enum AddItem {
     },
 }
 
-fn add_error(path: &Path, status: &'static str, error: Option<String>) -> AddItem {
+pub(super) fn add_error(path: &Path, status: &'static str, error: Option<String>) -> AddItem {
     if let Some(error) = &error {
         eprintln!("{}: {error}", path.display());
     }
@@ -54,7 +63,7 @@ fn add_error(path: &Path, status: &'static str, error: Option<String>) -> AddIte
     }
 }
 
-fn abandoned(
+pub(super) fn abandoned(
     paths: &[PathBuf],
     errors: impl IntoIterator<Item = (usize, String)>,
 ) -> (Vec<AddItem>, bool) {
@@ -67,13 +76,19 @@ fn abandoned(
     (items, true)
 }
 
-pub(super) fn add(
+pub(super) struct Locked<'a, R> {
+    pub paths: Vec<PathBuf>,
+    pub prepared: Vec<Prepared<'a, R>>,
+    _locks: Vec<fs::File>,
+}
+
+pub(super) fn prepare<'a, R>(
     rows: BatchRows,
     resolve: impl Fn(&str) -> PathBuf,
-    options: AddOptions,
-    now: impl FnOnce() -> String,
-    types: &TypeList,
-) -> (Vec<AddItem>, bool) {
+    dry_run: bool,
+    types: &'a TypeList,
+    validate: impl Fn(&[Value], &Take) -> Result<Vec<R>, String>,
+) -> Result<Locked<'a, R>, (Vec<AddItem>, bool)> {
     let (paths, rows): (Vec<_>, Vec<_>) = rows
         .0
         .into_iter()
@@ -85,7 +100,7 @@ pub(super) fn add(
     let mut errors = Vec::new();
     for (i, (path, rows)) in paths.iter().zip(rows).enumerate() {
         let prepare = || {
-            let target = PreparedAdd::new(path.clone(), &rows, options, types)?;
+            let target = Prepared::new(path.clone(), types, |take| validate(&rows, take))?;
             let key = takm::path_lock_key(&target.actual).map_err(read_error)?;
             let identity = same_file::Handle::from_path(&target.actual).map_err(read_error)?;
             Ok::<_, String>((key, identity, target))
@@ -103,7 +118,7 @@ pub(super) fn add(
         }
     }
     if !errors.is_empty() {
-        return abandoned(&paths, errors);
+        return Err(abandoned(&paths, errors));
     }
 
     // Always lock in a shared order across overlapping batches. Keep every lock
@@ -111,26 +126,48 @@ pub(super) fn add(
     let mut order: Vec<_> = (0..prepared.len()).collect();
     order.sort_unstable_by(|&a, &b| prepared[a].0.cmp(&prepared[b].0));
     let mut locks = Vec::new();
-    if !options.dry_run {
+    if !dry_run {
         for i in order {
             let target = &prepared[i].1;
             if !target.rows.is_empty() {
                 match target.lock() {
                     Ok(lock) => locks.push(lock),
-                    Err(error) => return abandoned(&paths, [(i, error)]),
+                    Err(error) => return Err(abandoned(&paths, [(i, error)])),
                 }
             }
         }
     }
 
+    Ok(Locked {
+        paths,
+        prepared: prepared.into_iter().map(|(_, target)| target).collect(),
+        _locks: locks,
+    })
+}
+
+pub(super) fn add(
+    rows: BatchRows,
+    resolve: impl Fn(&str) -> PathBuf,
+    options: AddOptions,
+    now: impl FnOnce() -> String,
+    types: &TypeList,
+) -> (Vec<AddItem>, bool) {
+    let mut locked = match prepare(rows, resolve, options.dry_run, types, |rows, take| {
+        validate_rows(rows, take, options.allow_unknown_markers, types)
+    }) {
+        Ok(batch) => batch,
+        Err(failure) => return failure,
+    };
+    let paths = locked.paths;
+    let prepared = &mut locked.prepared;
     let mut plans = Vec::new();
-    for (i, (_, target)) in prepared.iter_mut().enumerate() {
+    for (i, target) in prepared.iter_mut().enumerate() {
         match target.plan(options) {
             Ok(plan) => plans.push(plan),
             Err(error) => return abandoned(&paths, [(i, error)]),
         }
     }
-    for (i, ((_, target), plan)) in prepared.iter().zip(&mut plans).enumerate() {
+    for (i, (target, plan)) in prepared.iter().zip(&mut plans).enumerate() {
         if let Err(error) = target.reserve(plan) {
             return abandoned(&paths, [(i, error)]);
         }
@@ -141,7 +178,7 @@ pub(super) fn add(
     let items = prepared
         .iter()
         .zip(plans)
-        .map(|((_, target), mut plan)| {
+        .map(|(target, mut plan)| {
             if failed {
                 return add_error(&target.path, "not_written", None);
             }

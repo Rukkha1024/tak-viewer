@@ -1,5 +1,15 @@
 # 변경 사항
 
+## v0.119.0 — 2026-12-27
+
+- Nothing on the screen changes. This version is for agents that work with the viewer through commands.
+- Saved Comments of a `.takm` can be changed and deleted by command (`--edit-comments`, `--delete-comments`). Each row names the Comment by its ID and says what it holds now. If the Comment says something else, the command refuses.
+- A viewer window that already shows the file keeps its old list until you open the file again.
+- `--convert-folder` makes `.takm` copies of all `.tak` files in one folder. Files that already have one beside them are skipped. It tells how many Comments came along and how many did not.
+- `--headless --export-c3d-batch` exports several takes to C3D at once. A taken name gets a number, no file is overwritten.
+- All four can show first what they would do (`--dry-run`).
+- `docs/cli-coverage.csv` lists the viewer's actions with their command, or the reason why there is none. A check fails when a new menu item, a new hotkey or a new command is missing there.
+
 ## v0.118.1 — 2026-12-26
 
 - You can close the 3D view you are in while `Record my actions` is on and another view is open. Before, the viewer stopped.

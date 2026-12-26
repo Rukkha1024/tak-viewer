@@ -395,7 +395,30 @@ Existing TAKM outside repo input for adds. WSL and Windows paths work. Runs with
 ]
 ```
 
-Frames inclusive, in the viewer's numbering. Omit `type` for None. Text may be empty. Rows take no number or ID: adds always make new Comments. No command edits or deletes one. Without a positional file, supply a JSON object mapping each TAKM path to its row array. Relative paths start at the working directory. Validate every file and row before appending to any file.
+Frames inclusive, in the viewer's numbering. Omit `type` for None on add. Text may be empty. Adds always make new Comments. Without a positional file, supply a JSON object mapping each TAKM path to its row array. Relative paths start at the working directory. Validate every file and row before appending to any file.
+
+#### Change saved Comments and process several takes
+
+```text
+tak_viewer.exe --edit-comments walk.takm --from edits.json [--dry-run]
+tak_viewer.exe --delete-comments walk.takm --from deletes.json [--dry-run]
+tak_viewer.exe --edit-comments --from batch.json [--dry-run] [--envelope]
+tak_viewer.exe --delete-comments --from batch.json [--dry-run] [--envelope]
+tak_viewer.exe --convert-folder DIR [--dry-run]
+tak_viewer.exe --headless --export-c3d-batch DIR [OPTIONS] [--dry-run] a.tak b.takm
+```
+
+Get `id` and all five editable fields from `--list-comments`. Copy those fields exactly into `expected`. Use `""` for no type. For edits give all five new values. For deletes omit `replacement`. Example edit array
+
+```json
+[{"id":1025,
+  "expected":{"markers":[],"start":30,"end":30,"type":"","text":"check"},
+  "replacement":{"markers":["LKNE"],"start":30,"end":35,"type":"Jump","text":"check knee"}}]
+```
+
+Use the same batch map as adds. A stale row, damaged journal or shortage of journal space for change plus recovery blocks every edit or delete. CLI Comment writes refuse hard links. Reopen an already loaded take to see changes. Folder conversion checks direct TAK children only and lists existing siblings as skipped. Check `imported` and `dropped` in preview and output. Dropped rows give exit 1 even on successful conversion. C3D batch uses single-export options and the initially resolved destination folder. Taken names get numbers. Both continue after a file fails. Rules
+
+#### Comment types and listing
 
 Read the ordered choices and meanings with `--list-comment-types --json`. The list lives in `%APPDATA%\tak_viewer\data\comment_types.json` on Windows, or beside `app.ron` in `TAK_VIEWER_DATA_DIR`. For an existing Comment use its saved `type_meaning` from `--list-comments`. Null means no saved meaning. A blank string means a saved empty meaning.
 

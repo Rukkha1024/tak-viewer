@@ -523,6 +523,12 @@ pub(super) fn check_append_size(used: u64, bytes: usize) -> Result<()> {
     Ok(())
 }
 
+/// Both appends replace the same terminal zero blocks. Each has its own header and padding.
+pub(crate) fn check_change_size(used: u64, forward: usize, inverse: usize) -> Result<()> {
+    check_append_size(used, forward)?;
+    check_append_size(used + span(forward) as u64, inverse)
+}
+
 pub(super) fn append_member(out: &mut impl Write, ordinal: u64, suffix: &[u8]) -> Result<()> {
     if !suffix.is_empty() {
         let name = format!("comments/{ordinal:016}-{:x}.csv", Sha256::digest(suffix));
