@@ -69,6 +69,10 @@ impl<'a> Help<'a> {
                 continue;
             }
             let count = match flag {
+                "--range" if primary == Some("--send") => 2,
+                "--tab" if primary == Some("--send") => 1,
+                "--send" => 1,
+                "--state" | "--clear-range" => 0,
                 "--bench-value-zoom" | "--bench-pan" | "--bench-time-zoom" | "--bench-paging"
                 | "--bench" | "--bench-edit" | "--screenshot" | "--export-c3d"
                 | "--anatomy-probe" | "--ssh-list" | "--ssh-open" | "--ssh-workspace"
@@ -96,7 +100,7 @@ impl<'a> Help<'a> {
         if viewer && !file && !args.iter().any(|s| matches!(*s,
             "--help" | "--version" | "--list-comment-types" | "--list-windows" | "--shot-help"
             | "--shot-comment-types" | "--anatomy-window" | "--ssh-list" | "--ssh-workspace"
-            | "--ssh-open" | "--ssh-test-progress" | "--convert-folder" | "--list-takes")) && args != ["tak_viewer", "FOLDER"] {
+            | "--ssh-open" | "--ssh-test-progress" | "--convert-folder" | "--list-takes" | "--send")) && args != ["tak_viewer", "FOLDER"] {
             errors.push(format!("{id}: missing FILE"));
         }
         if args.windows(2).any(|p| p == ["--fit", "selected"]) && !args.contains(&"--select") {

@@ -69,12 +69,15 @@ use tak_core::summary_command;
 const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
 
 fn main() -> eframe::Result<()> {
+    let mut args: Vec<String> = std::env::args_os().map(|arg| arg.into_string()
+        .unwrap_or_else(|raw| cli_exit(2, &format!("명령에 글자로 표시할 수 없는 값이 있어요. ({raw:?})")))).collect();
+    if args.get(1).map(String::as_str) == Some("--send") {
+        std::process::exit(command::send::run(&args[2..]));
+    }
     #[cfg(windows)]
     if cpu_graphics::chosen() {
         cpu_graphics::load().unwrap_or_else(|error| cli_exit(1, &error));
     }
-    let mut args: Vec<String> = std::env::args_os().map(|arg| arg.into_string()
-        .unwrap_or_else(|raw| cli_exit(2, &format!("명령에 글자로 표시할 수 없는 값이 있어요. ({raw:?})")))).collect();
     let first = if args.get(1).is_some_and(|s| s == "--headless") { 2 } else { 1 };
     match args.get(first).map(String::as_str) {
         Some("--numbers") => std::process::exit(tak_core::numbers_command::run(&args[first + 1..], workspace::literal_path)),

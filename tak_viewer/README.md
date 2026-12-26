@@ -191,6 +191,29 @@ Manifest example. Relative paths start at the JSON file's folder.
 
 Wait defaults to 120 s. Use `--envelope` with the list form. Result shapes and exit codes → [live windows](../docs/cli-outputs.md#live-windows).
 
+### Control an open window
+
+```text
+tak_viewer.exe --send 1234 --state
+tak_viewer.exe --send 1234 --frame 600 --select LASI,LKNE --range 590 610
+tak_viewer.exe --send 1234 --if-window TOKEN --if-tab 7 --tab 2 --view 1 --clear-range
+tak_viewer.exe --send 1234 --from actions.json
+```
+
+Replace 1234 with the PID from `--list-windows`. Omit options or use `--state` to read the window. Only windows opened with `--only` accept changes. Tab and view numbers start at 1. Pass the current tab ID with `--if-tab` to reject a request if the active tab changed. Use exact marker names, or `--select ""` to clear. Both ends of the yellow range count.
+
+Use the returned `state.window` as `--if-window TOKEN` to reject a reused PID. For several requests, give `--from` a UTF-8 JSON list. Send up to 128 requests within 1 MiB. Each object gets one result in order. An empty object reads state.
+
+```json
+[{}, {"tab":2,"view":1,"frame":600,"select":"LASI,LKNE","range":[590,610]}, {"clear_range":true}]
+```
+
+Use `--tab id:7` for a stable tab ID (`tab_id` in JSON), or guard the destination with `--if-target 7 --if-file 3` (`if_target`, `if_file`). Read `state.busy` for the reason changes are blocked. During playback, frame follows the timeline click and range rules.
+
+Sender allows four seconds from preparation. Each window keeps its latest 256 request IDs in memory. Older states may be omitted to stay within the 16 MiB state budget. A fresh window has no prior results. Pass `--if-window` on retries. Never rerun an expired or missing ID assuming it failed.
+
+Give each operation a fresh `--id move-1` or use the generated ID. After a lost reply run `tak_viewer.exe --send 1234 --lookup move-1`. A recent ID returns the saved result without running again. Lookup never runs a missing request. JSON accepts `{"id":"move-1","kind":"view","frame":600}` and `{"id":"move-1","lookup":true}`. Kinds default to `read` or `view`. Duplicate keys fail. Oversized replies keep row outcomes and mark omitted state.
+
 ### Screenshot options
 
 ```text

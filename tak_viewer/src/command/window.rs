@@ -13,7 +13,11 @@ tak_viewer --only [공통 옵션] [file …] [--overlay FILE …] --tab [--name 
 tak_viewer --only --from <tabs.json>
   --overlay FILE: 화면 순서대로 파일을 하나씩 얹어요. 한 번 더 쓰면 각 화면의 3번 파일이 돼요.
 tak_viewer --list-windows [--envelope]
-tak_viewer --list-windows --wait <pid> [--timeout 초]";
+tak_viewer --list-windows --wait <pid> [--timeout 초]
+tak_viewer --send PID [--state] [--id ID | --lookup ID]
+tak_viewer --send PID [--id ID] [--tab id:ID] [--if-target ID] [--if-file ID] [--frame N]
+tak_viewer --send PID [--if-window TOKEN] [--if-tab ID] [--tab N] [--view N] [--frame N] [--select A,B] [--range FIRST LAST | --clear-range]
+tak_viewer --send PID --from actions.json";
 
 pub const NO_DESKTOP: &str =
     "지금 실행한 곳은 Windows 0번 세션이에요. 화면이 없어 뷰어 창을 열 수 없어요.";

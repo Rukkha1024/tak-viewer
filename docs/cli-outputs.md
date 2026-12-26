@@ -7,6 +7,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | Output | Shape | Schema | Exit |
 |---|---|---|---|
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
+| `--send PID` | JSON with `pid`, ordered `results` entries (`id`, `ok` and `state`, `state_omitted` or `error`), or top-level `error` on input/connection failure. `ids` available even after transport failure. Live control | 1 | 0 all succeeded, 1 request/connection failed, 2 invalid input |
 | `--dump`, `--dump-fast`, `tak_dump` | Reader object in requested file | 1 | 0 exported, 1 read/write failure, 2 arguments or protected extension |
 | `--numbers` | stdout JSON Lines, one object per frame with producer, schema, frame, coordinate_units, markers (name, kind, uid_hex, xyz_mm), missing (timeline names), missing_count. Optional distance_mm, angle_deg, gap_from, previous_gap and next_gap (inclusive pairs), display_com_8_xyz_mm, front_back (X/Z), facing (Along/Back/Turning). Missing values null. Along means +X or −Z. Separate from `--biomech` com_model = nine_segment. | 1 | 0 done, 1 I/O, 2 arguments |
 | `--numbers` sample fields | sample_status = valid, absent (no frame record), invalid (unusable coordinate). Only valid samples have xyz_mm. Both other states count toward missing for timeline markers. | 1 | As above |

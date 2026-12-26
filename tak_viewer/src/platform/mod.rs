@@ -1,5 +1,6 @@
 //! Process and operating system services, user folders and drives, window tracking, clocks, threads and updates.
 pub(crate) mod bench_timing;
+pub(crate) mod control;
 #[cfg(windows)]
 pub(crate) mod cpu_graphics;
 pub(crate) mod desktop_drop;

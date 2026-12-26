@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.123.0 — 2026-12-27
+
+- An agent can now read and move a viewer window that is already open, with `--send`: frame, chosen markers, yellow range, tab and view.
+- Only windows that a command opened with `--only` can be moved. A window you opened yourself tells its state and refuses every change.
+- While a question is open, or you type, drag or edit, the window refuses changes and says why.
+- A command that comes too late is not carried out, and the same command never runs twice.
+- These changes are only a different view. They do not enter `Ctrl+Z` and do not touch a file.
+
 ## v0.122.0 — 2026-12-27
 
 - Nothing on the screen changes. This version is for agents that work with the viewer through commands.

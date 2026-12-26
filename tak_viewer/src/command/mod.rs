@@ -7,6 +7,7 @@ mod coverage_tests;
 pub(crate) mod edit;
 pub(crate) mod headless;
 pub(crate) mod help_shot;
+pub(crate) mod send;
 pub(crate) mod ssh_probe;
 pub(crate) mod ssh_progress_probe;
 pub(crate) mod ssh_timeline;

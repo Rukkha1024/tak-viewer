@@ -311,6 +311,7 @@ pub struct TakViewerApp {
     pub graph_put_off: bool,
     /// This window in the open-window list (`instances.rs`). None for command line runs.
     registration: Option<Registration>,
+    control: Option<crate::platform::control::Inbox>,
     registry_checked: Option<Instant>,
     /// Named-file launches read settings but never write back their temporary layout.
     only: bool,
@@ -332,7 +333,9 @@ impl TakViewerApp {
         if cc.gl.is_some() && auto.is_none() && capture_plan.is_none() {
             crate::anatomy::device_started();
         }
+        let interactive = auto.is_none() && capture_plan.is_none();
         let mut app = Self::build_window(&cc.egui_ctx, cc.storage, initial, auto, capture_plan, startup);
+        if interactive { app.control = Some(crate::platform::control::Inbox::start(&cc.egui_ctx)); }
         #[cfg(windows)] app.desktop_hover.set_window(cc);
         app
     }
@@ -577,6 +580,7 @@ impl TakViewerApp {
             native_command_result: None,
             graph_put_off: false,
             registration: None,
+            control: None,
             registry_checked: None,
             only: startup.is_some(),
             launch: None,
@@ -714,6 +718,13 @@ impl eframe::App for TakViewerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some((batch, session)) = self.control.as_ref().and_then(|inbox| inbox.next()) {
+            let now = ctx.input(|i| i.time);
+            batch.apply(&session, self.only, |id, kind, request| {
+                self.agent_request(id, kind, request, now, ctx)
+            });
+            ctx.request_repaint();
+        }
         self.frame(ctx);
         crate::anatomy::retire_gpu(ctx);
         if self.updater.restart_needs_launch() {

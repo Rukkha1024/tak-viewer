@@ -13,6 +13,13 @@ fn arrangements() -> [(&'static str, &'static str); 3] {
     [("own", GRAPH_BESIDE_3D), ("start", "()"), ("side by side", old_settings("v0.100.0 side_by_side"))]
 }
 
+/// Arrangement and "all open" of one test. The two longest checks run as six tests side by side; every pass opens its
+/// own app. A new arrangement does not compile here until it has its two passes. Add their tests below as well.
+fn passes() -> [((&'static str, &'static str), bool); 6] {
+    let [own, start, side_by_side] = arrangements();
+    [(own, false), (own, true), (start, false), (start, true), (side_by_side, false), (side_by_side, true)]
+}
+
 type ClosePanel = fn(&egui::Context, &mut TakViewerApp, Pane, &str);
 
 /// The top-bar button. A panel behind another tab comes to the front first.
@@ -137,33 +144,44 @@ fn each_panel_opens_again_where_it_was_closed() {
     }
 }
 
-#[test]
-fn panels_closed_together_come_back_in_any_order() {
+fn close_together_and_reopen(pass: usize) {
+    let ((which, settings), all) = passes()[pass];
     let sets: [&[usize]; 7] = [&[0, 6], &[1, 3], &[0, 1], &[4, 5], &[1, 2, 3], &[0, 3, 5, 6], &[0, 1, 2, 3, 4, 5, 6]];
-    for (which, settings) in arrangements() {
-        for all in [false, true] {
-            for set in sets {
-                let (ctx, mut app) = opened(settings, all);
-                let set: Vec<_> = set.iter().map(|k| PANEL_BUTTONS[*k]).filter(|(pane, _)| dock::has(&app.dock, *pane)).collect();
-                if set.is_empty() { continue; }
-                for (pane, name) in &set { if !front(&app, *pane) { press_bar(&ctx, &mut app, name); } }
-                let before = picture(&app);
-                let n = set.len();
-                for close in 0..n {
-                    for open in 0..n {
-                        for back in [false, true] {
-                            let order = |from: usize, back: bool| (0..n).map(|k| set[(from + if back { n - k } else { k }) % n]).collect::<Vec<_>>();
-                            let (closing, opening) = (order(close, false), order(open, back));
-                            for (pane, name) in &closing { by_button(&ctx, &mut app, *pane, name); assert!(!dock::has(&app.dock, *pane)); }
-                            for (_, name) in &opening { press_bar(&ctx, &mut app, name); }
-                            let names = |o: &[(Pane, &str)]| o.iter().map(|p| p.1.to_owned()).collect::<Vec<_>>().join(", ");
-                            assert_same_places(&app, &before, &format!("{which}, all open {all}: closed {}; opened {}", names(&closing), names(&opening)));
-                        }
-                    }
+    for set in sets {
+        let (ctx, mut app) = opened(settings, all);
+        let set: Vec<_> = set.iter().map(|k| PANEL_BUTTONS[*k]).filter(|(pane, _)| dock::has(&app.dock, *pane)).collect();
+        if set.is_empty() { continue; }
+        for (pane, name) in &set { if !front(&app, *pane) { press_bar(&ctx, &mut app, name); } }
+        let before = picture(&app);
+        let n = set.len();
+        for close in 0..n {
+            for open in 0..n {
+                for back in [false, true] {
+                    let order = |from: usize, back: bool| (0..n).map(|k| set[(from + if back { n - k } else { k }) % n]).collect::<Vec<_>>();
+                    let (closing, opening) = (order(close, false), order(open, back));
+                    for (pane, name) in &closing { by_button(&ctx, &mut app, *pane, name); assert!(!dock::has(&app.dock, *pane)); }
+                    for (_, name) in &opening { press_bar(&ctx, &mut app, name); }
+                    let names = |o: &[(Pane, &str)]| o.iter().map(|p| p.1.to_owned()).collect::<Vec<_>>().join(", ");
+                    assert_same_places(&app, &before, &format!("{which}, all open {all}: closed {}; opened {}", names(&closing), names(&opening)));
                 }
             }
         }
     }
+}
+
+mod panels_closed_together_come_back_in_any_order {
+    #[test]
+    fn own() { super::close_together_and_reopen(0); }
+    #[test]
+    fn own_all_open() { super::close_together_and_reopen(1); }
+    #[test]
+    fn start() { super::close_together_and_reopen(2); }
+    #[test]
+    fn start_all_open() { super::close_together_and_reopen(3); }
+    #[test]
+    fn side_by_side() { super::close_together_and_reopen(4); }
+    #[test]
+    fn side_by_side_all_open() { super::close_together_and_reopen(5); }
 }
 
 #[test]
@@ -357,45 +375,56 @@ fn reset_layout_forgets_the_closed_places() {
     assert_same_places(&app, &before, "after Reset Layout");
 }
 
-#[test]
-fn any_mix_of_buttons_icons_undo_and_restarts_ends_in_the_first_arrangement() {
-    for (which, settings) in arrangements() {
-        for all in [false, true] {
-            for seed in 0..40u64 {
-                let mut x = seed * 2 + 1;
-                let mut roll = |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x % n };
-                let (mut ctx, mut app) = opened(settings, all);
-                let mine: Vec<_> = PANEL_BUTTONS.into_iter().filter(|(p, _)| dock::has(&app.dock, *p)).collect();
-                // GRAPH's first look widens its start column: done before.
-                if dock::has(&app.dock, Pane::Graph) && !front(&app, Pane::Graph) { press_bar(&ctx, &mut app, "Graph"); }
-                let before = picture(&app);
-                let mut did = vec![];
-                for _ in 0..12 {
-                    let k = roll(10);
-                    let (pane, name) = mine[roll(mine.len() as u64) as usize];
-                    match k {
-                        0..=6 => { did.push(name.to_owned()); press_bar(&ctx, &mut app, name); }
-                        7 if dock::has(&app.dock, pane) => { did.push(format!("{name} x")); by_cross(&ctx, &mut app, pane, name); }
-                        8 => { did.push("undo".into()); undo_key(&ctx, &mut app); settle(&ctx, &mut app); }
-                        9 => { did.push("restart".into()); (ctx, app) = restarted(&mut app); }
-                        _ => {}
-                    }
-                    assert_whole(&app, &format!("{which} {all} {seed}: {did:?}"));
-                }
-                for (pane, name) in &mine { if !dock::has(&app.dock, *pane) { press_bar(&ctx, &mut app, name); } }
-                assert_same_places(&app, &before, &format!("{which} {all} {seed}: {did:?}"));
-                // With the side icons too: nothing lost, doubled or empty.
-                for _ in 0..12 {
-                    let side = [Side::Left, Side::Bottom, Side::Right][roll(3) as usize];
-                    let (_, name) = PANEL_BUTTONS[roll(7) as usize];
-                    if roll(3) == 0 { did.push(format!("{side:?}")); app.toggle_side(side); settle(&ctx, &mut app); } else { did.push(name.into()); press_bar(&ctx, &mut app, name); }
-                    assert_whole(&app, &format!("{which} {all} {seed}: {did:?}"));
-                    let away: Vec<Pane> = app.hidden.panes().collect();
-                    assert!(away.iter().all(|p| !dock::has(&app.dock, *p)), "{which} {all} {seed}: {did:?}: shown and hidden");
-                }
+fn mix_and_return(pass: usize) {
+    let ((which, settings), all) = passes()[pass];
+    for seed in 0..40u64 {
+        let mut x = seed * 2 + 1;
+        let mut roll = |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x % n };
+        let (mut ctx, mut app) = opened(settings, all);
+        let mine: Vec<_> = PANEL_BUTTONS.into_iter().filter(|(p, _)| dock::has(&app.dock, *p)).collect();
+        // GRAPH's first look widens its start column: done before.
+        if dock::has(&app.dock, Pane::Graph) && !front(&app, Pane::Graph) { press_bar(&ctx, &mut app, "Graph"); }
+        let before = picture(&app);
+        let mut did = vec![];
+        for _ in 0..12 {
+            let k = roll(10);
+            let (pane, name) = mine[roll(mine.len() as u64) as usize];
+            match k {
+                0..=6 => { did.push(name.to_owned()); press_bar(&ctx, &mut app, name); }
+                7 if dock::has(&app.dock, pane) => { did.push(format!("{name} x")); by_cross(&ctx, &mut app, pane, name); }
+                8 => { did.push("undo".into()); undo_key(&ctx, &mut app); settle(&ctx, &mut app); }
+                9 => { did.push("restart".into()); (ctx, app) = restarted(&mut app); }
+                _ => {}
             }
+            assert_whole(&app, &format!("{which} {all} {seed}: {did:?}"));
+        }
+        for (pane, name) in &mine { if !dock::has(&app.dock, *pane) { press_bar(&ctx, &mut app, name); } }
+        assert_same_places(&app, &before, &format!("{which} {all} {seed}: {did:?}"));
+        // With the side icons too: nothing lost, doubled or empty.
+        for _ in 0..12 {
+            let side = [Side::Left, Side::Bottom, Side::Right][roll(3) as usize];
+            let (_, name) = PANEL_BUTTONS[roll(7) as usize];
+            if roll(3) == 0 { did.push(format!("{side:?}")); app.toggle_side(side); settle(&ctx, &mut app); } else { did.push(name.into()); press_bar(&ctx, &mut app, name); }
+            assert_whole(&app, &format!("{which} {all} {seed}: {did:?}"));
+            let away: Vec<Pane> = app.hidden.panes().collect();
+            assert!(away.iter().all(|p| !dock::has(&app.dock, *p)), "{which} {all} {seed}: {did:?}: shown and hidden");
         }
     }
+}
+
+mod any_mix_of_buttons_icons_undo_and_restarts_ends_in_the_first_arrangement {
+    #[test]
+    fn own() { super::mix_and_return(0); }
+    #[test]
+    fn own_all_open() { super::mix_and_return(1); }
+    #[test]
+    fn start() { super::mix_and_return(2); }
+    #[test]
+    fn start_all_open() { super::mix_and_return(3); }
+    #[test]
+    fn side_by_side() { super::mix_and_return(4); }
+    #[test]
+    fn side_by_side_all_open() { super::mix_and_return(5); }
 }
 
 /// Settings of v0.101.0 to v0.104.0 know GRAPH's place only; those versions read the new file too.
