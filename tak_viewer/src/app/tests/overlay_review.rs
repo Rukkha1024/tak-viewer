@@ -1,3 +1,7 @@
+use crate::app::*;
+use super::support::*;
+use super::editor_batch::editor_batch_prepare_dirty;
+
 #[test]
 fn overlay_review_move_transfers_dirty_and_loading_overlays() {
     let ctx = egui::Context::default();

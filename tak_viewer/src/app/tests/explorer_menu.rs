@@ -1,3 +1,9 @@
+use crate::app::*;
+use super::support::*;
+use super::editor_batch::editor_batch_prepare_dirty;
+use super::file_ops::{HomeDir, until_batch_done, until_files_done};
+use super::take_progress::wait_for_progress;
+
 // Drive the painted Explorer and its focused key dispatch through real egui input frames.
 
 fn right_click_explorer(ctx: &egui::Context, app: &mut TakViewerApp, at: egui::Pos2) -> egui::FullOutput {

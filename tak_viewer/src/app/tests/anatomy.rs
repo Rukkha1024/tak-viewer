@@ -1,3 +1,7 @@
+use crate::app::*;
+use super::support::*;
+use super::close_wait_until;
+
 #[test]
 #[ignore = "requires a real converted walk and same-day static as test arguments"]
 fn anatomy_real_edit_and_jump() {
@@ -118,6 +122,7 @@ fn anatomy_real_edit_and_jump() {
     app.views[0].select(index, false);
     app.views[0].set_range(frame, frame);
     frame_with(&ctx, &mut app, vec![]);
+    app.marker_ui[0].labeling.fragment = false;
     app.quiet();
     app.history.undo.clear();
     let revision = app.views[0].data.as_ref().unwrap().edit_revision;

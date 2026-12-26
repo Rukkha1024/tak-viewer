@@ -134,6 +134,7 @@ mod shared_overlay_tests {
         app.overlay_on(&ctx, "different_rate.tak".into());
         app.poll_overlays(&ctx);
         assert_eq!(app.views[0].overlay_path(), Some(Path::new("old_overlay.tak")));
+        assert!(app.views[0].overlays[1].is_none());
         let why = app.overlay_note.as_ref().unwrap().0.as_str();
         assert!(why.contains("100 Hz") && why.contains("120 Hz"));
     }

@@ -1,3 +1,9 @@
+use crate::app::*;
+use super::support::*;
+use super::close_wait_until;
+use super::hidden_work::hidden_work_write_emg;
+use eframe::App;
+
 #[test]
 fn command_screenshot_skips_only_the_layout_strip_fade() {
     for command in [false, true] {
@@ -271,72 +277,6 @@ fn layout_tabs_reopen_after_fresh_open_reuses_the_live_document() {
 
 #[test]
 fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reader() {
-    use sha2::{Digest, Sha256};
-
-    // A tiny sealed TAKM with one structurally identified EMG device. Moving its channel
-    // stream models a marker save while keeping this regression independent of input/.
-    fn write_emg(path: &Path, padding: usize, values: &[f32]) {
-        // Include genuine marker/metadata streams so an ordinary asynchronous open can
-        // exercise this fixture. Omit the sample's anonymous analog records: this file's
-        // one non-marker device is the structurally identified EMG below.
-        let sample = tak_core::sample_tak::sample_tak();
-        let container = tak_core::tak::container::Container::parse(&sample).unwrap();
-        let entries = container.streams().unwrap();
-        let stream = |name: &str| container.read_stream(entries.iter().find(|(n, _)| n == name).unwrap().1).unwrap();
-        let mut nodes = stream("Nodes.dat");
-        let marker_channels = stream("Channels.dat");
-        let marker_records: Vec<_> = tak_core::tak::channels::iter_channel_inventory(&marker_channels).unwrap().into_iter()
-            .filter(|record| record.name == "Translation").collect();
-        let text = "{\n    \"properties\": [{\"name\":\"NodeName\",\"value\":\"Synthetic EMG\"},{\"name\":\"DeviceNode_DeviceType\",\"value\":\"1\"}]\n}";
-        let kind = "class MoCapCore::cDeviceNode<float,16>";
-        nodes.extend((kind.len() as u16).to_le_bytes());
-        nodes.extend(kind.as_bytes());
-        nodes.extend((text.encode_utf16().count() as u16).to_le_bytes());
-        nodes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        nodes.extend([0; 19]);
-        nodes.extend([9; 16]);
-        nodes.extend([0; 33]);
-        let mut channels = tak_core::tak::channels::CHANNELS_HEADER.to_vec();
-        channels.extend(((marker_records.len() + 1) as u32).to_le_bytes());
-        for record in marker_records { channels.extend(&marker_channels[record.start..record.end]); }
-        channels.extend(12u16.to_le_bytes());
-        channels.extend(b"FloatChannel");
-        channels.push(4);
-        let name = "AnalogChannel0";
-        channels.extend((name.len() as u16).to_le_bytes());
-        channels.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
-        channels.extend([9; 16]);
-        channels.extend([0; 4]);
-        channels.extend((values.len() as u32).to_le_bytes());
-        for (frame, value) in values.iter().enumerate() {
-            channels.extend((frame as u32).to_le_bytes());
-            channels.extend(value.to_le_bytes());
-        }
-        let padding = vec![0x55; padding];
-        let mut bytes = vec![0; tak_core::takm::HEADER_LEN as usize];
-        let mut streams = Vec::new();
-        for (index, (name, data)) in [("Nodes.dat", nodes), ("Calibration.dat", padding), ("Channels.dat", channels), ("MetaData.dat", stream("MetaData.dat"))].into_iter().enumerate() {
-            streams.push(serde_json::json!({"name":name,"index":index,"offset":bytes.len(),"size":data.len()}));
-            bytes.extend(data);
-        }
-        let table_at = bytes.len() as u64;
-        let table = serde_json::to_vec(&serde_json::json!({
-            "streams":streams,"dropped":[],
-            "source":{"name":"synthetic.tak","size":0,"sha256":"0".repeat(64)},
-            "made_by":"closed reader regression","made_at":"2026-11-16T00:00:00Z"
-        })).unwrap();
-        bytes.extend(&table);
-        let fixed = bytes.len() as u64;
-        bytes[..8].copy_from_slice(&tak_core::takm::MAGIC);
-        bytes[8..12].copy_from_slice(&tak_core::takm::LAYOUT.to_le_bytes());
-        bytes[16..24].copy_from_slice(&table_at.to_le_bytes());
-        bytes[24..32].copy_from_slice(&(table.len() as u64).to_le_bytes());
-        bytes[32..40].copy_from_slice(&fixed.to_le_bytes());
-        let seal = Sha256::digest(&bytes);
-        bytes.extend(seal);
-        std::fs::write(path, bytes).unwrap();
-    }
-
     fn put_in_overlay(view: &mut View, path: &Path, file_id: usize) {
         let shared = view.shared_file().unwrap();
         let mut host = View::default();
@@ -356,7 +296,7 @@ fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reade
                 let _dir_guard = comment_dir(&format!("closed_emg_{tab}_{target_overlay}_{source_overlay}"));
                 let dir = _dir_guard.to_path_buf();
                 let path = dir.join("deferred.takm");
-                write_emg(&path, 0, &[1.0, 2.0, 3.0]);
+                hidden_work_write_emg(&path, 0, &[1.0, 2.0, 3.0]);
                 let old_offset = tak_core::takm::read_index_path(&path).unwrap().unique("Channels.dat").unwrap().offset;
                 let fast = tak_core::tak::fast_read::read_take_fast(&path, false).unwrap();
                 let (_, lazy) = fast.analog.unwrap().split();
@@ -390,7 +330,7 @@ fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reade
                 assert_eq!(app.views[0].document_id(), Some(document));
                 assert!(app.views[0].owns_shared_file_work());
                 if source_overlay { put_in_overlay(&mut app.views[0], &path, 13); }
-                write_emg(&path, 4096, &[41.25, -7.5, 99.0]);
+                hidden_work_write_emg(&path, 4096, &[41.25, -7.5, 99.0]);
                 assert_ne!(tak_core::takm::read_index_path(&path).unwrap().unique("Channels.dat").unwrap().offset, old_offset);
                 let fresh = tak_core::tak::fast_read::deferred_job_after_save(&path).unwrap().unwrap();
                 let source = if source_overlay { app.views[0].overlay_owner_mut().unwrap() } else { &mut app.views[0] };
@@ -503,12 +443,12 @@ fn layout_tabs_saved_names_layouts_and_independent_spots_return() {
     assert_eq!(restored.views[0].restore.as_ref().map(|spot| spot.frame), Some(3));
 }
 
-/// Optional real-file, headless captures used to compare the three approved mockups.
+/// Headless captures of a real file, used to compare the three approved mockups.
 #[test]
+#[ignore = "needs TAK_TABS_SHOTS_DIR for pictures and TAK_TABS_SHOTS_FILE, a recording"]
 fn layout_tabs_make_review_shots_when_requested() {
-    let (Some(dir), Some(file)) = (std::env::var_os("TAK_TABS_SHOTS_DIR"), std::env::var_os("TAK_TABS_SHOTS_FILE")) else { return };
-    let dir = PathBuf::from(dir);
-    let file = PathBuf::from(file);
+    let dir = PathBuf::from(std::env::var_os("TAK_TABS_SHOTS_DIR").expect("set TAK_TABS_SHOTS_DIR to a picture folder"));
+    let file = PathBuf::from(std::env::var_os("TAK_TABS_SHOTS_FILE").expect("set TAK_TABS_SHOTS_FILE to a recording"));
     assert!(file.is_file(), "missing screenshot input {}", file.display());
     let source_before = std::fs::metadata(&file).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
@@ -529,9 +469,10 @@ fn layout_tabs_make_review_shots_when_requested() {
         std::thread::sleep(Duration::from_millis(5));
     }
     app.set_graph_float(false);
+    // The approved 1600×960 mockups put GRAPH below the editor at y=612. Fixture state,
+    // the app's own first arrangement keeps GRAPH beside EXPLORER.
+    dock::graph_below(&mut app.dock);
     for _ in 0..3 { review_frame(&ctx, &mut app, &mut textures); }
-    // The approved 1600×960 mockups put GRAPH at y=612. Set only its parent
-    // split; this is fixture state, not a change to the app's default layout.
     let (_, graph, _) = app.dock.find_tab(&Pane::Graph).unwrap();
     let parent = egui_dock::NodeIndex((graph.0 - 1) / 2);
     if let egui_dock::Node::Vertical { rect, fraction } = &mut app.dock.main_surface_mut()[parent] {
@@ -607,15 +548,16 @@ fn layout_tabs_make_review_shots_when_requested() {
     assert_eq!(source_before.modified().unwrap(), source_after.modified().unwrap(), "screenshot input was modified");
 }
 
-/// Optional real-file tab timing. Inputs are read only; no screenshots or TAKs
+/// Real-file tab timing. Inputs are read only; no screenshots or TAKs
 /// are written. Timings cover the UI and tessellation on the CPU, not GPU presentation.
 #[test]
+#[ignore = "needs TAK_TABS_BENCH_LIST or TAK_TABS_BENCH_DIR"]
 fn layout_tabs_measure_open_files_when_requested() {
     let files: Vec<PathBuf> = if let Some(list) = std::env::var_os("TAK_TABS_BENCH_LIST") {
         std::fs::read_to_string(list).unwrap().lines().filter(|line| !line.is_empty()).map(PathBuf::from).collect()
     } else if let Some(folder) = std::env::var_os("TAK_TABS_BENCH_DIR") {
         (1..=12).map(|n| PathBuf::from(&folder).join(format!("gait_{n}.tak"))).collect()
-    } else { return };
+    } else { panic!("set TAK_TABS_BENCH_LIST or TAK_TABS_BENCH_DIR") };
     let count = files.len();
     assert!((1..=MAX_OPEN_FILES).contains(&count));
     let ctx = egui::Context::default();
@@ -720,20 +662,8 @@ fn tab_edge_scene(ctx: &egui::Context) -> TakViewerApp {
 /// Picture of the tab edge scene into `TAK_TAB_EDGE_CAPTURE` (default: temp folder/tab_edge).
 fn tab_edge_capture(ctx: &egui::Context, app: &mut TakViewerApp, name: &str) {
     let dir = std::env::var_os("TAK_TAB_EDGE_CAPTURE").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tab_edge"));
-    // A fresh font atlas, so this frame's texture delta holds every glyph.
-    ctx.set_fonts(egui::FontDefinitions::default());
-    frame_with(ctx, app, vec![]);
-    theme::install_fonts(ctx);
-    let out = frame_with(ctx, app, vec![]);
-    let mut textures = crate::pictures::soft_render::Textures::default();
-    textures.set(&out.textures_delta);
-    let ppp = out.pixels_per_point;
-    let size = [(1600.0 * ppp).round() as usize, (960.0 * ppp).round() as usize];
-    let primitives = ctx.tessellate(out.shapes, ppp);
-    let image = crate::pictures::soft_render::paint(&primitives, &textures, size, ppp, egui::Color32::from_rgb(25, 25, 25));
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
     std::fs::create_dir_all(&dir).unwrap();
-    crate::pictures::shot::save_png(&std::path::Path::new(&dir).join(name), size[0], size[1], &rgba).unwrap();
+    save_window_picture(ctx, app, &dir.join(name));
 }
 
 /// Inspection picture only (writes a file): `cargo test -p tak_viewer tab_edge_scene_capture -- --ignored`.

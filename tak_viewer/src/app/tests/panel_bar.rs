@@ -1,13 +1,17 @@
+use crate::app::*;
+use super::support::*;
+use super::graph_home::{click_title, front, near, settle, started_with};
+
 // The seven panel buttons of the top bar: their looks, a press in each state, the shorter View
 // menu, and the bar in the narrowest window with the recording sign.
 
-const PANEL_BUTTONS: [(Pane, &str); 8] = [
+pub(super) const PANEL_BUTTONS: [(Pane, &str); 8] = [
     (Pane::Explorer, "Explorer"), (Pane::Labeling, "Labeling"), (Pane::Markersets, "Markersets"),
     (Pane::EditTools, "Edit Tools"), (Pane::Selected, "Marker Info"), (Pane::Comments, "Comments"),
     (Pane::Graph, "Graph"),
     (Pane::Anatomy, "Anatomy"),
 ];
-const BAR_H: f32 = 24.0;
+pub(super) const BAR_H: f32 = 24.0;
 
 fn wide_frame(ctx: &egui::Context, app: &mut TakViewerApp, width: f32, events: Vec<egui::Event>) -> egui::FullOutput {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
@@ -60,7 +64,7 @@ fn side_icons(out: &egui::FullOutput) -> Vec<egui::Rect> {
     }).collect()
 }
 
-fn press_bar(ctx: &egui::Context, app: &mut TakViewerApp, name: &str) {
+pub(super) fn press_bar(ctx: &egui::Context, app: &mut TakViewerApp, name: &str) {
     idle(ctx, app);
     let out = frame_with(ctx, app, vec![]);
     click_at(ctx, app, bar_button(&out, name).center());

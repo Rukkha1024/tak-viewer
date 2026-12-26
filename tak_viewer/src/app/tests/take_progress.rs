@@ -1,3 +1,7 @@
+use crate::app::*;
+use super::support::*;
+use super::{close_wait_until, wait_for_close_edit};
+
 #[test]
 fn progress_worker_waits_for_explorer_and_foreground_open() {
     let ctx = egui::Context::default();
@@ -77,7 +81,7 @@ fn picked_progress_writes_unopened_and_clean_open_takm_with_undo_redo() {
     assert_eq!(app.explorer.progress.visible_row(&path, old), Some((stamp(), State(Some(5)))));
 }
 
-fn wait_for_progress(ctx: &egui::Context, app: &mut TakViewerApp, path: &Path) {
+pub(super) fn wait_for_progress(ctx: &egui::Context, app: &mut TakViewerApp, path: &Path) {
     assert!(app.progress_writing(path), "no write started for {path:?}: {:?}", app.takm_note);
     let watchdog = crate::platform::work_queue::TestWatchdog::new();
     while app.progress_writing(path) {

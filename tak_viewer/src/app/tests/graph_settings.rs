@@ -1,3 +1,5 @@
+use crate::app::*;
+
 /// app.ron as v0.98.1 declares it: the same fields, and the cell kinds it knows. It has to read
 /// everything a later version writes, or that version's user loses the saved folders.
 mod v098 {

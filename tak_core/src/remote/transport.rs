@@ -727,17 +727,21 @@ mod tests {
 
     #[test]
     fn rejects_malformed_truncated_and_oversized_frames() {
-        for data in [
-            b"not json\n".as_slice(),
-            b"{\"ok\":true,\"lengths\":[3]}\nxy",
-            b"{\"ok\":true,\"lengths\":[6]}\n",
-            b"{\"ok\":true,\"lengths\":[3,3]}\n",
-            b"{\"ok\":true,\"lengths\":[-1]}\n",
-            b"{\"ok\":true}\n",
-            b"{\"lengths\":[]}\n",
-            b"{\"ok\":true,\"lengths\":[]}",
+        let long_header = vec![b'x'; MAX_HEADER + 1];
+        for (case, data, limit) in [
+            ("bad JSON", b"not json\n".as_slice(), 5),
+            ("short body", b"{\"ok\":true,\"lengths\":[3]}\nxy", 5),
+            ("single excess", b"{\"ok\":true,\"lengths\":[6]}\n", 5),
+            ("aggregate excess", b"{\"ok\":true,\"lengths\":[3,3]}\n", 5),
+            ("negative length", b"{\"ok\":true,\"lengths\":[-1]}\n", 5),
+            ("missing lengths", b"{\"ok\":true}\n", 5),
+            ("missing ok", b"{\"lengths\":[]}\n", 5),
+            ("missing newline", b"{\"ok\":true,\"lengths\":[]}", 5),
+            ("oversized header", &long_header, 10),
+            ("missing error", b"{\"ok\":false}\n", 10),
+            ("length overflow", b"{\"ok\":true,\"lengths\":[18446744073709551615,1]}\n", usize::MAX),
         ] {
-            assert!(read_frame(&mut Cursor::new(data), 5).is_err());
+            assert!(read_frame(&mut Cursor::new(data), limit).is_err(), "{case}, limit {limit}");
         }
     }
 
@@ -781,17 +785,6 @@ mod tests {
         );
         #[cfg(not(windows))]
         assert_eq!(command.get_program(), "ssh");
-    }
-
-    #[test]
-    fn oversized_header_and_invalid_error_are_rejected() {
-        assert!(read_frame(&mut Cursor::new(vec![b'x'; MAX_HEADER + 1]), 10).is_err());
-        assert!(read_frame(&mut Cursor::new(b"{\"ok\":false}\n"), 10).is_err());
-        assert!(read_frame(
-            &mut Cursor::new(b"{\"ok\":true,\"lengths\":[18446744073709551615,1]}\n"),
-            usize::MAX
-        )
-        .is_err());
     }
 
     #[test]

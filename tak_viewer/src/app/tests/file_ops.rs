@@ -1,10 +1,13 @@
+use crate::app::*;
+use super::support::*;
+
 // EXPLORER file changes in the whole app (backend; no menu yet): background work, one undo step
-// each, Ctrl+Z / Ctrl+Y run the inverse, open files are refused. Included in `app/mod.rs` tests.
+// each, Ctrl+Z / Ctrl+Y run the inverse, open files are refused.
 
 /// A test folder where a trash exists (Linux home / Windows temp drive), removed after.
-struct HomeDir(PathBuf);
+pub(super) struct HomeDir(pub(super) PathBuf);
 impl HomeDir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let p = crate::storage::file_ops::tests::test_base().join("tak_viewer_app_file_ops").join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
@@ -17,7 +20,7 @@ impl Drop for HomeDir {
     }
 }
 
-fn until_files_done(ctx: &egui::Context, app: &mut TakViewerApp) {
+pub(super) fn until_files_done(ctx: &egui::Context, app: &mut TakViewerApp) {
     let deadline = Instant::now() + Duration::from_secs(20);
     frame_with(ctx, app, vec![]);
     while app.file_working() {
@@ -108,7 +111,7 @@ fn open_files_and_tak_files_are_refused_with_the_reason_and_nothing_changes() {
     assert_eq!(takm_note(&app), "Added 2 files · Ctrl+Z");
 }
 
-fn until_batch_done(ctx: &egui::Context, app: &mut TakViewerApp) {
+pub(super) fn until_batch_done(ctx: &egui::Context, app: &mut TakViewerApp) {
     let deadline = Instant::now() + Duration::from_secs(60);
     frame_with(ctx, app, vec![]);
     while app.takm_batch.is_some() || app.takm_job.is_some() {

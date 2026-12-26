@@ -1,4 +1,8 @@
-fn scene_selection_app(ctx: &egui::Context) -> TakViewerApp {
+use crate::app::*;
+use super::support::*;
+use super::key_focus::delete_focus_click;
+
+pub(super) fn scene_selection_app(ctx: &egui::Context) -> TakViewerApp {
     let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
     app.settings.graph_float = false;
     let (_tx, rx) = std::sync::mpsc::channel();

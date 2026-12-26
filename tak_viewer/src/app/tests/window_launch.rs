@@ -1,7 +1,10 @@
+use crate::app::*;
+use super::support::*;
+use eframe::{App, Storage};
 use crate::platform::instances::LoadState;
 use crate::command::window::{StartupFile, StartupView};
 
-fn startup_tab(name: &str, files: &[PathBuf], options: StartupView) -> StartupTab {
+pub(super) fn startup_tab(name: &str, files: &[PathBuf], options: StartupView) -> StartupTab {
     StartupTab {
         name: name.into(),
         files: files

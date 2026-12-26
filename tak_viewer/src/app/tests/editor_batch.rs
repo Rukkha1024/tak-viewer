@@ -1,4 +1,7 @@
-// Included in app::tests to exercise the existing real frame/load/undo fixtures.
+use crate::app::*;
+use super::support::*;
+
+// Exercise the existing real frame/load/undo fixtures.
 
 #[test]
 fn editor_batch_close_is_one_action_and_reopens_as_one_recent_item() {
@@ -209,19 +212,11 @@ fn editor_batch_cancel_in_hidden_tab_restores_origin_and_keeps_all_occurrences()
     assert_eq!(hidden.views[0].comments.failed.as_deref(), Some("first unsaved"));
 }
 
-fn editor_batch_prepare_dirty(app: &mut TakViewerApp, slot: usize) {
-    use tak_core::edit::{DocumentInput, RawSample, RawTrack, RecordBytes};
-    let tracks = app.views[slot].data.as_ref().unwrap().take.trajectories.iter().map(|track| RawTrack {
-        uid: track.uid, name: track.name.clone(), label: None,
-        records: RecordBytes { node: std::sync::Arc::from([1]), translation_header: std::sync::Arc::from([2]), serialization_verified: true },
-        samples: track.frames.iter().zip(&track.xyz).map(|(&frame, &xyz)| RawSample::new(frame, xyz)).collect::<Vec<_>>().into(),
-    }).collect();
+pub(super) fn editor_batch_prepare_dirty(app: &mut TakViewerApp, slot: usize) {
+    let input = views::sample_document(&app.views[slot].data.as_ref().unwrap().take);
     let mut document = app.views[slot].edit_document.as_ref().unwrap().lock().unwrap();
     let revision = document.revision();
-    document.install_input(revision, DocumentInput {
-        streams: Vec::new().into(), nodes_prefix: std::sync::Arc::from([]), channels_prefix: std::sync::Arc::from([]),
-        tracks, labels: Vec::new(), first_frame: 0, last_frame: 9,
-    }).unwrap();
+    document.install_input(revision, input).unwrap();
     drop(document);
     app.views[slot].select(0, false);
     let snapshot = app.views[slot].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
@@ -306,98 +301,54 @@ fn editor_batch_failed_primary_alias_refuses_every_close_before_any_clean_row() 
 
 #[test]
 fn editor_batch_repeated_reopen_restores_tab_order_with_shared_overlays() {
-    let ctx = egui::Context::default();
-    let _dir_guard = comment_dir("editor_batch_tab_order_shared_overlays");
-    let (mut app, files) = editors_app(&ctx, &_dir_guard);
-    let first = app.layout_tabs.active_id().unwrap();
-    let shared_overlay_document = app.views[0].overlay_document_id().unwrap();
-    let second = app.new_layout_tab();
-    app.open(&ctx, files[0].clone());
-    assert!(app.views[0].data.is_some(), "the repeated primary shares its loaded document");
-    app.start_overlay(&ctx, 0, files[1].clone(), false);
-    app.poll_overlays(&ctx);
-    assert_eq!(app.views[0].overlay_document_id(), Some(shared_overlay_document));
-    let order_before: Vec<_> = app.layout_tabs.tabs().iter().map(|tab| tab.id).collect();
-    assert_eq!(order_before, vec![first, second]);
-    let rows_before = app.editor_rows();
-    assert_eq!(rows_before.len(), 5);
-    assert_eq!(rows_before.iter().filter(|row| row.file_slot > 0).count(), 2);
-    app.select_all_editors();
-    let selected_before = app.editor_selection.clone();
-    app.close_selected_editors(&ctx);
-    assert!(app.layout_tabs.tabs().is_empty());
-    app.reopen_layout_item_with_context(&ctx);
-    let order_after_first: Vec<_> = app.layout_tabs.tabs().iter().map(|tab| tab.id).collect();
-    assert_eq!(order_after_first, order_before, "sequential native close indices must not reverse a batch's tabs");
-    assert_eq!(app.editor_rows(), rows_before, "OPEN EDITORS preserves exact tab/view/overlay row order");
-    assert_eq!(app.editor_selection, selected_before);
-    assert_eq!(app.layout_tabs.active_id(), Some(second));
-    assert_eq!(app.views[0].overlay_document_id(), Some(shared_overlay_document));
-    let hidden_first = app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap();
-    assert_eq!(hidden_first.views[0].overlay_document_id(), Some(shared_overlay_document));
-    app.close_selected_editors(&ctx);
-    assert!(app.layout_tabs.tabs().is_empty());
-    let recent_before = app.layout_tabs.closed_len();
-    app.reopen_layout_item_with_context(&ctx);
-    let order_after_reopen: Vec<_> = app.layout_tabs.tabs().iter().map(|tab| tab.id).collect();
-    assert_eq!(order_after_reopen, order_before);
-    assert_eq!(app.editor_rows(), rows_before);
-    assert_eq!(app.editor_selection, selected_before);
-    assert_eq!(app.layout_tabs.closed_len(), recent_before - 1, "the ordered tabs reopen as one recent item");
-    assert_eq!(app.views[0].overlay_document_id(), Some(shared_overlay_document));
+    // Tabs in the order they were made, then in a strip order set by hand.
+    for (case, order) in [("tabs 1, 2", &[1, 2][..]), ("tabs 3, 2, 1", &[3, 2, 1])] {
+        let ctx = egui::Context::default();
+        let _dir_guard = comment_dir(&format!("editor_batch_{case}"));
+        let (mut app, files) = editors_app(&ctx, &_dir_guard);
+        let base_document = app.views[0].document_id();
+        let overlay_document = app.views[0].overlay_document_id();
+        assert!(base_document.is_some() && overlay_document.is_some(), "{case}");
+        let mut tabs = vec![app.layout_tabs.active_id().unwrap()];
+        while tabs.len() < order.len() {
+            tabs.push(app.new_layout_tab());
+            app.open(&ctx, files[0].clone());
+            assert!(app.views[0].data.is_some(), "{case}: the repeated primary shares its loaded document");
+            app.start_overlay(&ctx, 0, files[1].clone(), false);
+            app.poll_overlays(&ctx);
+            assert_eq!(app.views[0].document_id(), base_document, "{case}");
+            assert_eq!(app.views[0].overlay_document_id(), overlay_document, "{case}");
+        }
+        let tab_order: Vec<_> = order.iter().map(|n| tabs[n - 1]).collect();
+        if order.len() == 3 {
+            for (at, &tab) in tab_order[..2].iter().enumerate() { app.layout_tabs.move_tab(tab, at); }
+            app.observe(false);
+        }
+        let ids = |app: &TakViewerApp| app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>();
+        assert_eq!(ids(&app), tab_order, "{case}");
+        let rows = app.editor_rows();
+        assert_eq!(rows.len(), 2 * order.len() + 1, "{case}");
+        assert_eq!(rows.iter().filter(|row| row.file_slot > 0).count(), order.len(), "{case}");
+        app.select_all_editors();
+        let selection = app.editor_selection.clone();
+        for round in ["first", "second"] {
+            app.close_selected_editors(&ctx);
+            assert!(app.layout_tabs.tabs().is_empty(), "{case}, {round} close");
+            let recent = app.layout_tabs.closed_len();
+            app.reopen_layout_item_with_context(&ctx);
+            assert_eq!(ids(&app), tab_order, "{case}, {round} reopen: strip order");
+            assert_eq!(app.editor_rows(), rows, "{case}, {round} reopen: OPEN EDITORS keeps the tab/view/overlay row order");
+            assert_eq!(app.editor_selection, selection, "{case}, {round} reopen");
+            assert_eq!(app.layout_tabs.active_id(), tabs.last().copied(), "{case}, {round} reopen");
+            assert_eq!(app.views[0].document_id(), base_document, "{case}, {round} reopen");
+            assert_eq!(app.views[0].overlay_document_id(), overlay_document, "{case}, {round} reopen");
+            let hidden_first = app.layout_tabs.tab(tabs[0]).unwrap().layout.as_ref().unwrap();
+            assert_eq!(hidden_first.views[0].overlay_document_id(), overlay_document, "{case}, {round} reopen");
+            assert_eq!(app.layout_tabs.closed_len(), recent - 1, "{case}, {round} reopen: the ordered tabs are one recent item");
+        }
+    }
 }
 
-
-#[test]
-fn editor_batch_three_custom_ordered_tabs_restore_after_all_tabs_exist() {
-    let ctx = egui::Context::default();
-    let _dir_guard = comment_dir("editor_batch_three_custom_tabs");
-    let (mut app, files) = editors_app(&ctx, &_dir_guard);
-    let first = app.layout_tabs.active_id().unwrap();
-    let base_document = app.views[0].document_id().unwrap();
-    let overlay_document = app.views[0].overlay_document_id().unwrap();
-    let second = app.new_layout_tab();
-    app.open(&ctx, files[0].clone());
-    app.start_overlay(&ctx, 0, files[1].clone(), false);
-    app.poll_overlays(&ctx);
-    assert_eq!(app.views[0].document_id(), Some(base_document));
-    assert_eq!(app.views[0].overlay_document_id(), Some(overlay_document));
-    let third = app.new_layout_tab();
-    app.open(&ctx, files[0].clone());
-    app.start_overlay(&ctx, 0, files[1].clone(), false);
-    app.poll_overlays(&ctx);
-    assert_eq!(app.views[0].document_id(), Some(base_document));
-    assert_eq!(app.views[0].overlay_document_id(), Some(overlay_document));
-    app.layout_tabs.move_tab(third, 0);
-    app.layout_tabs.move_tab(second, 1);
-    app.observe(false);
-    let original_order = vec![third, second, first];
-    assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), original_order);
-    let original_rows = app.editor_rows();
-    assert_eq!(original_rows.len(), 7);
-    assert_eq!(original_rows.iter().filter(|row| row.file_slot > 0).count(), 3);
-    app.select_all_editors();
-    let original_selection = app.editor_selection.clone();
-    app.close_selected_editors(&ctx);
-    assert!(app.layout_tabs.tabs().is_empty());
-    app.reopen_layout_item_with_context(&ctx);
-    assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), original_order,
-        "custom strip order is restored after every batch tab exists");
-    assert_eq!(app.editor_rows(), original_rows);
-    assert_eq!(app.editor_selection, original_selection);
-    assert_eq!(app.views[0].document_id(), Some(base_document));
-    assert_eq!(app.views[0].overlay_document_id(), Some(overlay_document));
-    app.close_selected_editors(&ctx);
-    assert!(app.layout_tabs.tabs().is_empty());
-    let recent_before = app.layout_tabs.closed_len();
-    app.reopen_layout_item_with_context(&ctx);
-    assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), original_order);
-    assert_eq!(app.editor_rows(), original_rows);
-    assert_eq!(app.editor_selection, original_selection);
-    assert_eq!(app.layout_tabs.closed_len(), recent_before - 1);
-    assert_eq!(app.views[0].document_id(), Some(base_document));
-    assert_eq!(app.views[0].overlay_document_id(), Some(overlay_document));
-}
 
 fn editor_batch_reopen_preflight_fixture(ctx: &egui::Context) -> (
     tak_core::test_support::TempDir, TakViewerApp, Vec<PathBuf>, u64, u64, u64,

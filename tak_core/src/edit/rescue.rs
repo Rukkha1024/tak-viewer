@@ -288,7 +288,7 @@ fn progress_only(old: &[u8], new: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::edit::save::{save_progress, Records, SaveRequest, TakmSave};
-    use crate::edit::{AffectedFrames, DocumentSnapshot, EditDocument, EditPatch, EditResult, EditSelection, PreparedInput, RawSample, TrackChange};
+    use crate::edit::{DocumentSnapshot, EditDocument, PreparedInput};
     use crate::test_support::TempDir;
 
     struct Open { dir: TempDir, path: PathBuf, doc: EditDocument, rescue: Rescue }
@@ -327,17 +327,7 @@ mod tests {
 
     impl Open {
         fn edit(&mut self, add: f32) {
-            let snap = self.doc.snapshot();
-            let before = snap.track(&snap.track_order()[0]).unwrap().clone();
-            let mut after = (*before).clone();
-            let mut samples = after.samples.to_vec();
-            let mut point = samples[0].xyz();
-            point[0] += add;
-            samples[0] = RawSample::new(samples[0].frame(), point);
-            after.samples = samples.into();
-            let patch = EditPatch::prepare(&snap, vec![TrackChange { uid: before.uid, before: Some(before), after: Some(Arc::new(after)) }],
-                EditSelection::default(), EditSelection::default(), AffectedFrames { first: 0, last: 299 }, EditResult::default()).unwrap();
-            self.doc.apply(&patch, true).unwrap();
+            crate::edit::shift_first_sample(&mut self.doc, add);
         }
     }
 

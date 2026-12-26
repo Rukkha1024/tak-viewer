@@ -602,6 +602,32 @@ pub fn parse(text: &str) -> Parsed {
     p
 }
 
+/// A retry can find a completed write even if the writer reported failure.
+pub(crate) enum OperationHistory<'a> {
+    /// Append checks the actual staged bytes, including any repaired record.
+    StagedTail(&'a [u8]),
+    /// Marker save preserves repeats within the incoming batch.
+    BatchStart(std::collections::HashSet<String>),
+}
+
+fn operation_ids(tail: &[u8]) -> impl Iterator<Item = String> {
+    parse(&String::from_utf8_lossy(tail)).events.into_iter().filter_map(|e| e.operation)
+}
+
+impl OperationHistory<'_> {
+    pub(crate) fn at_batch_start(tail: &[u8]) -> Self {
+        Self::BatchStart(operation_ids(tail).collect())
+    }
+
+    pub(crate) fn pending(&self, event: &Event) -> bool {
+        let Some(id) = &event.operation else { return true };
+        match self {
+            Self::StagedTail(tail) => !operation_ids(tail).any(|old| old == *id),
+            Self::BatchStart(known) => !known.contains(id),
+        }
+    }
+}
+
 /// Read a comment file. None when there is none.
 pub fn read(path: &Path) -> io::Result<Option<Parsed>> {
     match std::fs::read(path) {

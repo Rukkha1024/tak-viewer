@@ -1,3 +1,8 @@
+use crate::app::*;
+use super::support::*;
+use super::graph_cells::{cells_click, cells_edit, cells_filled, cells_layout, cells_plot, cells_press, cells_texts};
+use crate::model::graph_cells::{self as cell_model, Axes, Cell};
+
 #[test]
 fn com_display_setting_is_one_action_and_an_old_settings_file_loads() {
     let old: Settings =
@@ -20,7 +25,7 @@ fn com_display_setting_is_one_action_and_an_old_settings_file_loads() {
 }
 
 /// A TAK converted to `.takm` and opened as a user opens it: the real reader, no handed-in data.
-fn open_converted(ctx: &egui::Context, dir: &Path, name: &str, tak: Vec<u8>) -> (TakViewerApp, PathBuf) {
+pub(super) fn open_converted(ctx: &egui::Context, dir: &Path, name: &str, tak: Vec<u8>) -> (TakViewerApp, PathBuf) {
     let source = dir.join(format!("{name}.tak"));
     std::fs::write(&source, tak).unwrap();
     let path = tak_core::takm::convert(&source, None).unwrap().out;

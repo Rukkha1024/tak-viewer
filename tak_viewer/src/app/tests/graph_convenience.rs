@@ -1,4 +1,9 @@
-fn graph_convenience_tap(ctx: &egui::Context, app: &mut TakViewerApp, key: Key, modifiers: Modifiers) {
+use crate::app::*;
+use super::support::*;
+use super::graph_selection::{graph_selection_point, graph_selection_setup};
+use super::key_focus::delete_focus_click;
+
+pub(super) fn graph_convenience_tap(ctx: &egui::Context, app: &mut TakViewerApp, key: Key, modifiers: Modifiers) {
     frame_with(ctx, app, vec![key_event(key, true, modifiers), key_event(key, false, modifiers)]);
 }
 

@@ -700,10 +700,17 @@ impl TakViewerApp {
             let open = self.open_views();
             for item in saved_tab.views {
                 let slot = usize::from(item.slot);
+                let own = item.spot.filter(|spot| spot.path == item.path);
                 let path = PathBuf::from(item.path);
                 if !open.contains(&slot) || remote_ui::is_remote_key(&path) || !path.is_file() { continue; }
                 self.open_in(ctx, slot, path);
-                if item.spot.is_some() { self.views[slot].restore = item.spot; }
+                // Without a camera of its own the tab takes the one of the file's older view.
+                let older = self.views[slot].restore.take();
+                self.views[slot].restore = match (own, older) {
+                    (Some(own), Some(older)) if own.distance <= 0.0 =>
+                        Some(Spot { frame: own.frame, selected: own.selected, primary: own.primary, plate: own.plate, ..older }),
+                    (own, older) => own.or(older),
+                };
             }
             // Missing files do not create phantom 3D views.
             for slot in self.open_views() {
@@ -726,7 +733,7 @@ impl TakViewerApp {
                 Some(SavedLayoutView {
                     slot: slot as u8,
                     path: path.to_string_lossy().into_owned(),
-                    spot: view.restore.clone().or_else(|| view.spot()),
+                    spot: view.target_spot(),
                 })
             }).collect();
             SavedLayoutTab {

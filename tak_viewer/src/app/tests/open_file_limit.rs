@@ -1,3 +1,6 @@
+use crate::app::*;
+use super::support::*;
+
 #[test]
 fn reopen_tab_key_obeys_cap_and_keeps_refused_tab_in_history() {
     let ctx = egui::Context::default();

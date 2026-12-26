@@ -1,10 +1,12 @@
+use super::*;
 
-fn press(ctx: &egui::Context, app: &mut TakViewerApp, key: Key) {
+
+pub(super) fn press(ctx: &egui::Context, app: &mut TakViewerApp, key: Key) {
     run_frame(ctx, app, &[(Modifiers::NONE, key)]);
 }
 
 /// The mode the Labeling pane of the active view shows.
-fn shown_mode(app: &mut TakViewerApp) -> LabelingMode {
+pub(super) fn shown_mode(app: &mut TakViewerApp) -> LabelingMode {
     let slot = app.active;
     app.refresh_marker_ui(slot);
     app.marker_ui[slot].labeling.mode

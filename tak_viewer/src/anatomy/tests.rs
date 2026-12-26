@@ -5,28 +5,18 @@ use tak_core::anatomy::{Joint, Structure};
 
 #[test]
 fn anatomy_vertices_depend_on_matrices_and_rest_mesh() {
-    use tak_core::anatomy::fit::Sample;
     let model = Model::bundled().unwrap();
     let mut pose = Pose::rest(&model);
-    let mut markers = Sample::default();
-    markers.markers.insert("LFHD".into(), [0., 1.6, 0.]);
-    let draw = |model: &Model, pose: &Pose, observed: &Sample| {
-        // The observed points are passed to the marker layer separately.
-        let mesh: Vec<_> = model.vertices.iter().map(|v| skin(v, pose).unwrap().0).collect();
-        (mesh, observed.markers["LFHD"])
-    };
-    let (before, observed) = draw(&model, &pose, &markers);
-    markers.markers.insert("LFHD".into(), [2., -1., 5.]);
-    let (after, moved) = draw(&model, &pose, &markers);
-    assert_ne!(observed, moved);
+    let draw = |pose: &Pose| model.vertices.iter().map(|v| skin(v, pose).unwrap().0).collect::<Vec<_>>();
+    let before = draw(&pose);
     assert_eq!(before.len(), model.vertices.len());
-    assert_eq!(before, after);
+    assert_eq!(before, draw(&pose));
 
     // Every layer responds to a matrix change, including connective and head surfaces.
     for matrix in &mut pose.matrices {
         matrix[0][3] += 0.25;
     }
-    let (translated, _) = draw(&model, &pose, &markers);
+    let translated = draw(&pose);
     for (a, b) in before.into_iter().zip(translated) {
         assert!((b.x - a.x - 0.25).abs() < 1e-5);
     }
@@ -294,13 +284,7 @@ fn crossing_triangles_depth_clip_pick_headless_2x() {
 #[test]
 fn crossing_triangles_depth_clip_pick_gl_2x() {
     let (renderer, frame) = crossing();
-    let mut gl = match offscreen::Context::new([640, 320]) {
-        Ok(gl) => gl,
-        Err(error) => {
-            eprintln!("CGL unavailable: {error}");
-            return;
-        }
-    };
+    let mut gl = offscreen::Context::new([640, 320]).expect("CGL test context");
     let ctx = egui::Context::default();
     let output = draw(&ctx, &renderer, &frame);
     gl.draw(&ctx, output);

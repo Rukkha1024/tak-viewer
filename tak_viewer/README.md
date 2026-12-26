@@ -126,6 +126,10 @@ Follow and projection per view. Right drag leaves orthographic mode. `View` trai
 
 Fill Gaps offers Constant, Linear, Cubic (default) and Pattern Based. Select one or more tracks for Pattern Based. Fill Target lists the selected tracks. Drag a frame range and use Fill Selected or Shift+C. Fill All uses the full take for the selected tracks. Max. Gap Size limits the full gap length in frames and defaults to 1000. Longer gaps count among the remaining gaps. Edit rules · Undo table
 
+QuickLabel, 3D `Label Marker` and Unlabel follow the direction arrows. In `Range (mm / frame)`, leave `All` off to stop at a break. Start at the current point. Stop before motion above `Max Spike` (45 mm/frame) or a gap longer than `Max Gap` (10 missing frames). Drag a number or click and type. Check `All` to use the whole take and ignore both limits.
+
+Pick a yellow range to work only inside `Only A–B`, including both ends. All three controls dim. Clear the range to use the same settings again.
+
 Labeling honors saved 3D-selection link and increment settings. A/S steps through visible labels. Right-click a free 3D point → `Label Marker` to choose a name. Right-click a named row to unlabel it. `%` shows the take share with a point.
 
 ## Agent commands
@@ -217,7 +221,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --com-auto-dir | `auto dir` of the Center of Mass cell on. |
 | --static FILE | Static for joint-angle cells of a screenshot or bench. Omit to search the folder of the take. Cells: `--graph-cells 2x3:lhip,lknee,lankle,rhip,rknee,rankle` |
 | --range a-b | Clamp/sort endpoints; malformed warns, never filename |
-| --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Turn QuickLabel on and apply it in memory at --frame/--range. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
+| --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Turn QuickLabel on and apply it in memory at --frame. With --range A-B use only A-B. Otherwise All is off. Stop above 45 mm/frame or over 10 missing frames. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
 | --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
 | --shot-comment-types | With `--headless --screenshot out.png`, open Settings at Comment types. Crop with `--crop-panel Settings`. A take is optional |
 | --shot-c3d-export | With `--headless --screenshot out.png` and a take, open `Export to C3D…` |

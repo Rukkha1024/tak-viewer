@@ -412,6 +412,16 @@ fn motive_unlabel_keeps_source_selection_and_armed_label_through_undo_redo() {
     assert!(created.iter().all(|t| d.snapshot().track(&t.uid).is_none()));
     d.apply(&p, true).unwrap();
     assert_eq!(d.snapshot().revision(), p.after_revision());
+
+    // A track without a sample at the current frame.
+    let out = LabelEditor::with_creation(&proof)
+        .unlabel_with_outcome(
+            &s,
+            &UnlabelRequest { tracks: vec![uid(2)], selection: EditSelection::default(), ..req },
+        )
+        .unwrap();
+    assert!(out.skipped.is_empty());
+    assert_eq!(out.patch.unwrap().result.samples, 2);
 }
 #[test]
 fn all_skipped_retains_reasons_without_creating_history() {
@@ -440,27 +450,6 @@ fn all_skipped_retains_reasons_without_creating_history() {
         vec![SkipReason::NoSamplesInScope, SkipReason::NotLabeled]
     );
     assert_eq!(d.revision(), s.revision());
-}
-#[test]
-fn unlabel_does_not_require_a_sample_at_the_current_frame() {
-    let (d, n, c) = fixture();
-    let snapshot = d.snapshot();
-    let proof = VerifiedCreation::from_source_streams(&snapshot, &n, &c).unwrap();
-    let request = UnlabelRequest {
-        tracks: vec![uid(2)],
-        current_frame: 5,
-        scope: LabelScope::SelectedOrAll {
-            range: Some((3, 7)),
-        },
-        backward: true,
-        forward: true,
-        selection: EditSelection::default(),
-    };
-    let outcome = LabelEditor::with_creation(&proof)
-        .unlabel_with_outcome(&snapshot, &request)
-        .unwrap();
-    assert!(outcome.skipped.is_empty());
-    assert_eq!(outcome.patch.unwrap().result.samples, 2);
 }
 #[test]
 fn missing_label_group_creation_requires_proof_and_preserves_unrelated_json_bytes() {

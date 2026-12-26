@@ -1,3 +1,7 @@
+use crate::app::*;
+use super::support::*;
+use super::graph_selection::graph_selection_fill_rects;
+
 #[test]
 fn playback_working_range_handle_drag_sorts_and_clamps_as_one_action() {
     let ctx = egui::Context::default();

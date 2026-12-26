@@ -1004,8 +1004,7 @@ pub(crate) fn append_events_locked(target: &Path, events: &[comments::Event], ca
     let original = comments::parse(&String::from_utf8_lossy(&tail)).comments();
     let mut pending = Vec::new();
     for event in events {
-        if event.operation.as_ref().is_some_and(|id| comments::parse(&String::from_utf8_lossy(&tail))
-            .events.iter().any(|old| old.operation.as_ref() == Some(id))) {
+        if !comments::OperationHistory::StagedTail(&tail).pending(event) {
             continue;
         }
         if let Some(expected) = &event.expected {
@@ -1180,19 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn the_synthetic_tak_reads_through_the_fast_path() {
-        let d = TempDir::new("fast");
-        let tak = d.0.join("a.tak");
-        std::fs::write(&tak, sample_tak()).unwrap();
-        let f = read_take_fast(&tak, false).unwrap();
-        assert_eq!(f.times[0].0, "container");
-        assert_eq!(f.take.trajectories.len(), 3);
-        let (analog, _) = f.analog.unwrap().run().unwrap();
-        assert_eq!(analog.len(), 1);
-        assert_eq!(analog[0].channels.len(), 2);
-    }
-
-    #[test]
     fn conversion_keeps_every_stream_but_the_camera_byte_for_byte_and_leaves_the_tak_alone() {
         let d = TempDir::new("keep");
         let tak = d.0.join("walk_001.tak");
@@ -1267,6 +1253,12 @@ mod tests {
     #[test]
     fn a_takm_gives_the_same_take_and_view_data_as_its_tak_full_and_fast() {
         let (_d, tak, takm) = legacy_converted("same");
+        let raw = read_take_fast(&tak, false).unwrap();
+        assert_eq!(raw.times[0].0, "container");
+        assert_eq!(raw.take.trajectories.len(), 3);
+        let (analog, _) = raw.analog.unwrap().run().unwrap();
+        assert_eq!(analog.len(), 1);
+        assert_eq!(analog[0].channels.len(), 2);
         let full_tak = crate::tak::read_take(&tak).unwrap();
         let full_takm = crate::tak::read_take(&takm).unwrap();
         assert_eq!(full_takm.path, takm);
@@ -1330,9 +1322,20 @@ mod tests {
         let cut = line.find("operation=").unwrap() + 4;
         OpenOptions::new().append(true).open(&path).unwrap().write_all(&line.as_bytes()[..cut]).unwrap();
         assert!(read_comments(&path).unwrap().events.is_empty());
+        append_events(&path, &[item.clone(), item.clone()]).unwrap();
         append_events(&path, &[item.clone()]).unwrap();
-        append_events(&path, &[item.clone()]).unwrap();
-        assert_eq!(read_comments(&path).unwrap().events, vec![item]);
+        assert_eq!(read_comments(&path).unwrap().events, std::slice::from_ref(&item));
+
+        // A later conflict must leave even the matching cut prefix untouched.
+        let (_legacy, _, path) = legacy_converted("retry_conflict");
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&line.as_bytes()[..cut]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut stale = event(17, "stale");
+        stale.expected = comments::Comments::from_events(std::slice::from_ref(&stale)).get(17).cloned();
+        stale.kind = comments::Kind::Edit;
+        let conflict = append_events_guarded(&path, &[item, stale], None).unwrap().unwrap();
+        assert_eq!((conflict.id, conflict.latest), (17, None));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

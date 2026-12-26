@@ -1,3 +1,8 @@
+use crate::app::*;
+use super::support::*;
+use super::panel_bar::press_bar;
+use eframe::Storage;
+
 // GRAPH beside EXPLORER: the start arrangement, where GRAPH opens again, what older settings
 // keep, and when the graph floats over the 3D. All sizes at the test window's 1600 points.
 
@@ -22,12 +27,12 @@ const OLD_SETTINGS: [(&str, &str); 16] = [
     ("user panels", include_str!("old_settings/v0980_user_panels.ron")),
 ];
 
-fn old_settings(name: &str) -> &'static str {
+pub(super) fn old_settings(name: &str) -> &'static str {
     OLD_SETTINGS.iter().find(|(n, _)| *n == name).unwrap().1
 }
 
 /// The app started with this settings file, one take open with a marker selected.
-fn started_with(ctx: &egui::Context, settings: &str) -> TakViewerApp {
+pub(super) fn started_with(ctx: &egui::Context, settings: &str) -> TakViewerApp {
     let mut storage = FileLike::default();
     storage.set_string(eframe::APP_KEY, settings.to_owned());
     let mut app = TakViewerApp::build(ctx, Some(&storage), vec![], None, None);
@@ -42,19 +47,19 @@ fn started_with(ctx: &egui::Context, settings: &str) -> TakViewerApp {
     app
 }
 
-fn restarted(app: &mut TakViewerApp) -> (egui::Context, TakViewerApp) {
+pub(super) fn restarted(app: &mut TakViewerApp) -> (egui::Context, TakViewerApp) {
     app.sync_settings();
     let ctx = egui::Context::default();
     let again = started_with(&ctx, &ron::to_string(&app.settings).unwrap());
     (ctx, again)
 }
 
-fn settle(ctx: &egui::Context, app: &mut TakViewerApp) {
+pub(super) fn settle(ctx: &egui::Context, app: &mut TakViewerApp) {
     for _ in 0..3 { frame_with(ctx, app, vec![]); }
 }
 
 /// Click a panel's title (its dock tab).
-fn click_title(ctx: &egui::Context, app: &mut TakViewerApp, title: &str) {
+pub(super) fn click_title(ctx: &egui::Context, app: &mut TakViewerApp, title: &str) {
     idle(ctx, app);
     let out = frame_with(ctx, app, vec![]);
     let at = text_rects(&out, title).into_iter().min_by(|a, b| a.top().total_cmp(&b.top())).unwrap_or_else(|| panic!("{title} is drawn"));
@@ -62,7 +67,7 @@ fn click_title(ctx: &egui::Context, app: &mut TakViewerApp, title: &str) {
     settle(ctx, app);
 }
 
-fn view_menu(ctx: &egui::Context, app: &mut TakViewerApp, item: &str) {
+pub(super) fn view_menu(ctx: &egui::Context, app: &mut TakViewerApp, item: &str) {
     idle(ctx, app);
     let out = frame_with(ctx, app, vec![]);
     let out = click_at(ctx, app, text_rects(&out, "View")[0].center());
@@ -75,11 +80,11 @@ fn view_menu(ctx: &egui::Context, app: &mut TakViewerApp, item: &str) {
     settle(ctx, app);
 }
 
-fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 2.0 }
+pub(super) fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 2.0 }
 
 fn box_shown(app: &TakViewerApp) -> bool { app.views[0].graph_rect.is_some() }
 
-fn front(app: &TakViewerApp, pane: Pane) -> bool {
+pub(super) fn front(app: &TakViewerApp, pane: Pane) -> bool {
     app.dock.find_tab(&pane).is_some_and(|(s, n, t)| matches!(&app.dock[s][n], egui_dock::Node::Leaf { active, .. } if *active == t))
 }
 

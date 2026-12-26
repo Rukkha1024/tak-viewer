@@ -416,12 +416,9 @@ os.scandir = scan
     }
 
     #[test]
+    #[ignore = "needs input/ recordings or TAK_SELECTIVE_TEST_FILE"]
     fn real_helper_full_dump_and_selective_stages_keep_exact_samples() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input");
-        let mut paths = vec![root.join("raw/000000_S01_perturb_20_001.tak"), root.join("static/000000_S01_static.tak")];
-        if let Some(path) = std::env::var_os("TAK_SELECTIVE_TEST_FILE") { paths.push(path.into()); }
-        for path in paths {
-            if !path.exists() { continue; } // Real references are optional outside this workspace.
+        for path in crate::test_support::recordings(&["raw/000000_S01_perturb_20_001.tak", "static/000000_S01_static.tak"]) {
             let expected = crate::tak::read_take(&path).unwrap();
             let cancel = CancelToken::default();
             let assert_samples = |loaded: &RemoteTake| {
@@ -446,6 +443,7 @@ os.scandir = scan
             assert_samples(&loaded); // --ssh-dump's explicit full branch, with every device.
             let mut loaded = session.open(path.to_str().unwrap(), &cancel).unwrap();
             let lazy = loaded.lazy_device_indices();
+            assert!(!lazy.is_empty(), "{}: no deferred device", path.display());
             session.read_initial_analog(&mut loaded, &cancel).unwrap();
             assert!(lazy.iter().all(|i| loaded.take.analog[*i].channels.iter().all(|c| c.frames.is_empty())));
             assert!(loaded.marker_channels.is_empty(), "deferred metadata must release marker sample bytes");
@@ -582,6 +580,17 @@ os.scandir = scan
     #[test]
     fn server_conversion_preserves_all_streams_except_camera_and_refuses_changed_source() {
         let fixture = Fixture::new(false);
+        // Both independent importers read this same synthetic sibling CSV.
+        let csv = crate::comments::path_for(&fixture.0);
+        let kept = concat!("t,add,1,M,0,1,,\"first\nsecond\",1,,x.tak|10,\r\n",
+                           "@event:61:t,edit,1,M,0,1,,\"한글, note\",1,,x.tak|10,,operation=a\r\n");
+        let header = crate::comments::header_line();
+        let raw = format!("\u{feff}{header}{kept}@event:62:t,add,2,M,0,1,,bad,1,,x,,operation=a\r\nt,add,3,M,0,1,,\"cut\n");
+        std::fs::write(&csv, &raw).unwrap();
+        let local = crate::takm::convert(&fixture.0, Some(&fixture.1.join("local"))).unwrap();
+        assert_eq!((local.imported, local.import_skipped), (2, 2));
+        let expected_tail = header + kept;
+        assert_eq!(crate::takm::read_tail_text(&local.out).unwrap(), expected_tail);
         let original = std::fs::read(&fixture.0).unwrap();
         let original_container = crate::tak::container::Container::parse(&original).unwrap();
         let mut remote = session(); let cancel = CancelToken::default();
@@ -589,6 +598,9 @@ os.scandir = scan
         let outcome = remote.convert(&loaded.source, &cancel).unwrap();
         assert!(outcome.verified && !outcome.existing);
         let output = std::path::Path::new(&outcome.path);
+        assert_eq!(outcome.imported_comments, 2);
+        assert_eq!(crate::takm::read_tail_text(output).unwrap(), expected_tail);
+        assert_eq!(std::fs::read_to_string(csv).unwrap(), raw);
         crate::takm::verify_fixed(output).unwrap();
         let index = crate::takm::read_index_path(output).unwrap();
         let raw = std::fs::read(output).unwrap();

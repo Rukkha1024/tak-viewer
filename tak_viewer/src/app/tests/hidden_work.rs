@@ -1,3 +1,6 @@
+use crate::app::*;
+use super::support::*;
+
 /// Count actual scheduler inspections, including dirty-index rebuilds, rather than asserting
 /// only that a hidden playback frame happened to stay unchanged.
 #[test]
@@ -179,7 +182,9 @@ fn hidden_work_indexed_hidden_file_comment_and_overlay_work_finishes_then_become
     );
 }
 
-fn hidden_work_write_emg(path: &Path, padding: usize, values: &[f32]) {
+/// A tiny sealed TAKM with one structurally identified EMG device. `padding` moves the channel
+/// stream, as a marker save does.
+pub(super) fn hidden_work_write_emg(path: &Path, padding: usize, values: &[f32]) {
     // Include genuine marker/metadata streams so an ordinary asynchronous open can
     // exercise this fixture. Omit the sample's anonymous analog records: this file's
     // one non-marker device is the structurally identified EMG below.
@@ -604,51 +609,10 @@ fn hidden_work_editor_cache_updates_shared_dirty_save_comment_rename_and_active_
 }
 
 fn hidden_work_prepare_document(app: &mut TakViewerApp) {
-    use std::sync::Arc;
-    use tak_core::edit::{DocumentInput, RawSample, RawTrack, RecordBytes};
-    let tracks = app.views[0]
-        .data
-        .as_ref()
-        .unwrap()
-        .take
-        .trajectories
-        .iter()
-        .map(|track| RawTrack {
-            uid: track.uid,
-            name: track.name.clone(),
-            label: None,
-            records: RecordBytes {
-                node: Arc::from([1]),
-                translation_header: Arc::from([2]),
-                serialization_verified: true,
-            },
-            samples: track
-                .frames
-                .iter()
-                .zip(&track.xyz)
-                .map(|(&frame, &xyz)| RawSample::new(frame, xyz))
-                .collect::<Vec<_>>()
-                .into(),
-        })
-        .collect();
-    {
-        let mut document = app.views[0].edit_document.as_ref().unwrap().lock().unwrap();
-        let revision = document.revision();
-        document
-            .install_input(
-                revision,
-                DocumentInput {
-                    streams: Vec::new().into(),
-                    nodes_prefix: Arc::from([]),
-                    channels_prefix: Arc::from([]),
-                    tracks,
-                    labels: Vec::new(),
-                    first_frame: 0,
-                    last_frame: 9,
-                },
-            )
-            .unwrap();
-    }
+    let input = views::sample_document(&app.views[0].data.as_ref().unwrap().take);
+    let mut document = app.views[0].edit_document.as_ref().unwrap().lock().unwrap();
+    let revision = document.revision();
+    document.install_input(revision, input).unwrap();
 }
 
 #[test]

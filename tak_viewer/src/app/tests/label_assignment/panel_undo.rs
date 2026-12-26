@@ -1,3 +1,6 @@
+use super::*;
+use super::quicklabel_mode::press;
+
 // Panel controls run while the dock is being drawn. Their undo must see the real panels,
 // so these tests use pointer events through the whole window frame.
 
@@ -10,8 +13,18 @@ fn panel_text(ctx: &egui::Context, app: &mut TakViewerApp, pane: Pane, text: &st
         .unwrap_or_else(|| panic!("{text} is not drawn in {pane:?}"))
 }
 
+/// The value of the asset list, on the line of `Selected`. The range row above has an `All` too.
+pub(super) fn asset_list_at(ctx: &egui::Context, app: &mut TakViewerApp, shown: &str) -> egui::Pos2 {
+    let line = panel_text(ctx, app, Pane::Labeling, "Selected").y;
+    let out = frame_with(ctx, app, vec![]);
+    let place = place_of(app, Pane::Labeling);
+    text_rects(&out, shown).into_iter().map(|r| r.center())
+        .find(|p| place.contains(*p) && (p.y - line).abs() < 4.)
+        .unwrap_or_else(|| panic!("{shown} is not beside Selected"))
+}
+
 /// One click of its own (past the double-click time) on a text of a panel.
-fn panel_click(ctx: &egui::Context, app: &mut TakViewerApp, pane: Pane, text: &str) {
+pub(super) fn panel_click(ctx: &egui::Context, app: &mut TakViewerApp, pane: Pane, text: &str) {
     let at = panel_text(ctx, app, pane, text);
     idle(ctx, app);
     click_at(ctx, app, at);
@@ -20,6 +33,10 @@ fn panel_click(ctx: &egui::Context, app: &mut TakViewerApp, pane: Pane, text: &s
 /// Open a list by its shown value, then choose a row of the popup.
 fn panel_choose(ctx: &egui::Context, app: &mut TakViewerApp, pane: Pane, shown: &str, row: &str) {
     panel_click(ctx, app, pane, shown);
+    choose_row(ctx, app, row);
+}
+
+fn choose_row(ctx: &egui::Context, app: &mut TakViewerApp, row: &str) {
     idle(ctx, app);
     let out = frame_with(ctx, app, vec![]);
     let at = text_rects(&out, row).last().unwrap_or_else(|| panic!("no {row} in the list")).center();
@@ -39,7 +56,10 @@ const PANEL_CONTROLS: [(&str, Pane, Step); 10] = [
     ("right arrow", Pane::Labeling, |c, a| panel_click(c, a, Pane::Labeling, "→")),
     ("asset filter", Pane::Labeling, |c, a| {
         let name = a.marker_ui[0].labeling.assets[0].name.clone();
-        panel_choose(c, a, Pane::Labeling, "All", &name);
+        let at = asset_list_at(c, a, "All");
+        idle(c, a);
+        click_at(c, a, at);
+        choose_row(c, a, &name);
     }),
     ("Link", Pane::Labeling, |c, a| panel_click(c, a, Pane::Labeling, "Link to 3D Selection")),
     ("Increment", Pane::Labeling, |c, a| panel_choose(c, a, Pane::Labeling, "Increment", "Do not increment after labeling")),
@@ -54,12 +74,12 @@ const PANEL_CONTROLS: [(&str, Pane, Step); 10] = [
 
 fn panel_settings(app: &TakViewerApp) -> String {
     let (l, t) = (&app.marker_ui[0].labeling, &app.marker_ui[0].tools);
-    format!("{:?}", (app.labeling_mode, l.backward, l.forward, l.asset_filter, app.settings.labeling_link,
+    format!("{:?}", (app.labeling_mode, l.backward, l.forward, l.fragment, l.asset_filter, app.settings.labeling_link,
         app.settings.labeling_increment, &app.views[0].labels.collapsed, t.interpolation, &t.max_gap, &t.max_frequency))
 }
 
 /// The file open with Edit Tools tabbed behind Labeling (`false`) or under it (`true`).
-fn panel_app(ctx: &egui::Context, apart: bool, front: Pane) -> (TempDir, TakViewerApp) {
+pub(super) fn panel_app(ctx: &egui::Context, apart: bool, front: Pane) -> (TempDir, TakViewerApp) {
     let (dir, mut app) = fixture_as_opened(ctx, tak_core::sample_tak::sample_tak_for_definitions());
     app.settings.graph_float = false;
     if apart {
@@ -81,6 +101,26 @@ fn panel_app(ctx: &egui::Context, apart: bool, front: Pane) -> (TempDir, TakView
     app.quiet();
     app.history.actions.clear();
     (dir, app)
+}
+
+#[test]
+fn range_all_box_is_locked_by_a_yellow_range_and_one_action_without_it() {
+    let ctx = egui::Context::default();
+    let (_dir, mut app) = panel_app(&ctx, false, Pane::Labeling);
+    assert!(app.views[0].range.is_some(), "the fixture opens with a yellow range");
+    // The first `All` of the panel is the box of the range row.
+    panel_click(&ctx, &mut app, Pane::Labeling, "All");
+    idle(&ctx, &mut app);
+    assert!(app.marker_ui[0].labeling.fragment, "locked");
+    app.views[0].range = None;
+    idle(&ctx, &mut app);
+    for all_on in [true, false] {
+        let count = app.history.actions.len();
+        panel_click(&ctx, &mut app, Pane::Labeling, "All");
+        idle(&ctx, &mut app);
+        assert_eq!(app.marker_ui[0].labeling.fragment, !all_on);
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (count + 1, (0, 0)), "{:?}", app.history.actions);
+    }
 }
 
 #[test]

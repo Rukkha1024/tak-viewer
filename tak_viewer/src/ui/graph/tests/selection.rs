@@ -1,3 +1,5 @@
+use super::{HoverGraph, ViewRange};
+
 // Real pointer events against the GRAPH-only interaction path. The existing HoverGraph
 // tests continue to exercise legacy device / 3D-overlay scrubbing via graph::show.
 impl HoverGraph {
@@ -23,7 +25,7 @@ impl HoverGraph {
     }
 }
 
-fn graph_selection_button(pos: eframe::egui::Pos2, pressed: bool) -> eframe::egui::Event {
+pub(super) fn graph_selection_button(pos: eframe::egui::Pos2, pressed: bool) -> eframe::egui::Event {
     use eframe::egui::{Event, Modifiers, PointerButton};
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
 }

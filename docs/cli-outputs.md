@@ -179,6 +179,8 @@ Print `capture: N shots -> PATH` and a WSL spelling when available. Shot PNGs us
 
 ## Screenshots and PNG comparison
 
+`--shot-label` shows QuickLabel edits in memory. With `--range A-B`, show yellow `Only A–B` and disable the limits and All. Otherwise start with All off. Stop above 45 mm/frame or over 10 missing frames. All on ignores both breaks.
+
 Repeat `--overlay FILE` in view order. A second pass fills slot 3. Use `--hide 1|2|3` for the corresponding file. `--shot-overlay-picks` takes a headless PNG of 2–4 file tags with pick order and the first tag's menu.
 
 Standalone screenshot writes the requested full PNG unless `--crop-only` is set. A requested crop writes `<stem>.crop.png`. Empty or hidden crop → exit 1. Full and crop PNG sizes are checked after writing. Print `screenshot saved: PATH (WxH)` per image and `screenshot (WSL): PATH (WxH)` where available. Help-window and SSH screenshot hooks have their own printers and options.

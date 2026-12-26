@@ -1,3 +1,7 @@
+use super::*;
+use super::panel_undo::{panel_app, panel_click};
+use super::quicklabel_mode::{press, shown_mode};
+
 
 fn names_of(app: &TakViewerApp) -> Vec<String> {
     let view = &app.views[0];
@@ -280,9 +284,7 @@ fn esc_closes_a_menu_or_list_and_keeps_range_and_picks() {
     // A drop-down of a panel, over an open window.
     app.show_help = true;
     frame_with(&ctx, &mut app, vec![]);
-    let place = place_of(&app, Pane::Labeling);
-    let out = frame_with(&ctx, &mut app, vec![]);
-    let all = text_rects(&out, "All").into_iter().find(|r| place.contains(r.center())).unwrap().center();
+    let all = super::panel_undo::asset_list_at(&ctx, &mut app, "All");
     app.show_help = false;
     frame_with(&ctx, &mut app, vec![]);
     click_at(&ctx, &mut app, all);

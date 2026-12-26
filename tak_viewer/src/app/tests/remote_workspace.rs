@@ -1,3 +1,6 @@
+use crate::app::*;
+use super::support::*;
+
 // SSH roots retain the existing folder undo/persistence format without starting SSH.
 #[test]
 fn remote_workspace_ron_restore_is_collapsed_and_never_starts_network() {

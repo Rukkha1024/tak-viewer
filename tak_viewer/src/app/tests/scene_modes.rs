@@ -1,3 +1,6 @@
+use crate::app::*;
+use super::support::*;
+
 #[test]
 fn scene_modes_follow_only_the_focused_scene_and_respect_exact_keys() {
     let ctx = egui::Context::default();

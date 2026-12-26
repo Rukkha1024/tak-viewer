@@ -432,11 +432,7 @@ fn print_saved(path: &Path, size: Option<[usize; 2]>) {
 mod tests {
     use super::*;
     use eframe::egui::{Color32, ColorImage};
-    use tak_core::test_support::TempDir;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
-    }
+    use tak_core::test_support::{args, TempDir};
 
     #[test]
     fn size_is_shared_with_capture_and_never_a_file() {

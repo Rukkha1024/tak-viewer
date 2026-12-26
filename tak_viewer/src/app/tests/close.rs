@@ -1,4 +1,8 @@
-// Included in app::tests; closes exercise the real keys, tab and Explorer actions.
+use crate::app::*;
+use super::support::*;
+use eframe::App;
+
+// Closes exercise the real keys, tab and Explorer actions.
 
 #[test]
 fn last_close_all_three_entry_points_restore_the_whole_view_with_one_reopen() {
@@ -370,7 +374,7 @@ fn last_close_dirty_dialog_cancel_and_discard_work_for_all_three_entry_points() 
     }
 }
 
-pub(super) fn close_wait_until(ctx: &egui::Context, app: &mut TakViewerApp, ready: impl Fn(&TakViewerApp) -> bool) {
+pub(in crate::app) fn close_wait_until(ctx: &egui::Context, app: &mut TakViewerApp, ready: impl Fn(&TakViewerApp) -> bool) {
     let watchdog = crate::platform::work_queue::TestWatchdog::new();
     while !ready(app) {
         frame_with(ctx, app, vec![]);
@@ -381,7 +385,7 @@ pub(super) fn close_wait_until(ctx: &egui::Context, app: &mut TakViewerApp, read
     }
 }
 
-pub(super) fn wait_for_close_edit(ctx: &egui::Context, app: &mut TakViewerApp, before: tak_core::edit::Revision) {
+pub(in crate::app) fn wait_for_close_edit(ctx: &egui::Context, app: &mut TakViewerApp, before: tak_core::edit::Revision) {
     close_wait_until(ctx, app, |app| {
         let view = &app.views[0];
         let revision = view.edit_document.as_ref().unwrap().lock().unwrap().revision();

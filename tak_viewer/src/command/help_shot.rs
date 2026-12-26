@@ -62,10 +62,7 @@ fn parse_size(size: &str) -> Option<([usize; 2], f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(ToString::to_string).collect()
-    }
+    use tak_core::test_support::args;
 
     #[test]
     fn help_shot_requires_headless_and_protects_take_paths() {

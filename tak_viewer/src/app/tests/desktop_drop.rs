@@ -1,3 +1,7 @@
+use crate::app::*;
+use super::support::*;
+use super::{close_wait_until, wait_for_close_edit};
+
 fn os_drop_input(ctx: &egui::Context, app: &mut TakViewerApp, position: Option<egui::Pos2>, paths: &[PathBuf], drop: bool) -> egui::FullOutput {
     let mut raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 960.0))),

@@ -1,3 +1,8 @@
+use crate::app::*;
+use super::support::*;
+use super::comment_multi::{multi_app, multi_click, multi_drain, multi_ids};
+use super::key_focus::{delete_focus_app, delete_focus_event};
+
 // Ported from audit_tabs/independent_probe.rs. Use loaded fixtures so these probes
 // run on both platforms without external TAK files or environment variables.
 fn tab_input_frame(

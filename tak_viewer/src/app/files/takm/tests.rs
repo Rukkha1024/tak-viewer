@@ -1,6 +1,5 @@
 use super::*;
 use tak_core::view_data::ViewData;
-use tak_core::edit::{DocumentInput, RawSample, RawTrack, RecordBytes};
 use tak_core::edit::delete::{delete_samples, DeleteRequest};
 
 fn shown(app: &mut TakViewerApp, slot: usize, path: &Path) {
@@ -29,18 +28,11 @@ fn finish(ctx: &egui::Context, app: &mut TakViewerApp) {
 }
 
 fn dirtify(view: &mut View) {
-    let tracks = view.data.as_ref().unwrap().take.trajectories.iter().map(|track| RawTrack {
-        uid: track.uid, name: track.name.clone(), label: None,
-        records: RecordBytes { node: Arc::from([1]), translation_header: Arc::from([2]), serialization_verified: true },
-        samples: track.frames.iter().zip(&track.xyz).map(|(&frame, &xyz)| RawSample::new(frame, xyz)).collect::<Vec<_>>().into(),
-    }).collect();
+    let input = crate::model::views::sample_document(&view.data.as_ref().unwrap().take);
     let mut document = view.edit_document.as_ref().unwrap().lock().unwrap();
     if !document.snapshot().is_loaded() {
         let revision = document.revision();
-        document.install_input(revision, DocumentInput {
-            streams: Vec::new().into(), nodes_prefix: Arc::from([]), channels_prefix: Arc::from([]),
-            tracks, labels: vec![], first_frame: 0, last_frame: 9,
-        }).unwrap();
+        document.install_input(revision, input).unwrap();
     }
     let snapshot = document.snapshot();
     let selection = tak_core::edit::EditSelection {

@@ -375,6 +375,18 @@ pub fn save_png(path: &Path, width: usize, height: usize, rgba: &[u8]) -> std::i
     })
 }
 
+/// Optional review picture of a 440 × 900 side pane, `name` inside `TAK_W2_2D_SNAPSHOT_DIR`. Writes nothing when that is unset.
+#[cfg(test)]
+pub(crate) fn save_pane_snapshot(ctx: &eframe::egui::Context, output: eframe::egui::FullOutput, name: &str) {
+    let Some(dir) = std::env::var_os("TAK_W2_2D_SNAPSHOT_DIR") else { return };
+    let mut textures = super::soft_render::Textures::default();
+    textures.set(&output.textures_delta);
+    let prims = ctx.tessellate(output.shapes, output.pixels_per_point);
+    let image = super::soft_render::paint(&prims, &textures, [440, 900], output.pixels_per_point, eframe::egui::Color32::BLACK);
+    let rgba: Vec<_> = image.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
+    save_png(&PathBuf::from(dir).join(name), 440, 900, &rgba).unwrap_or_else(|e| panic!("{name}: {e}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,10 @@
-// Included in app::tests to exercise the actual docked / detached panes, playback band,
+use crate::app::*;
+use super::support::*;
+use super::graph_tracks::tracks_frame_x;
+
+// Exercise the actual docked / detached panes, playback band,
 // per-view range and undo history with the same input events as a person.
-fn graph_selection_setup(ctx: &egui::Context, detached: bool) -> TakViewerApp {
+pub(super) fn graph_selection_setup(ctx: &egui::Context, detached: bool) -> TakViewerApp {
     let mut app = one_view(ctx);
     app.views[0].select(0, false);
     app.views[0].select(1, true);
@@ -19,17 +23,17 @@ fn graph_selection_setup(ctx: &egui::Context, detached: bool) -> TakViewerApp {
     app
 }
 
-fn graph_selection_point(app: &TakViewerApp, frame: f64) -> egui::Pos2 {
+pub(super) fn graph_selection_point(app: &TakViewerApp, frame: f64) -> egui::Pos2 {
     let d = marker_curves(app, 0).drew();
     let (lo, hi) = d.ranges[1];
     d.point(1, frame, (lo + hi) / 2.0).unwrap()
 }
 
-fn graph_selection_primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+pub(super) fn graph_selection_primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
 }
 
-fn graph_selection_fill_rects(out: &egui::FullOutput, fill: egui::Color32) -> Vec<egui::Rect> {
+pub(super) fn graph_selection_fill_rects(out: &egui::FullOutput, fill: egui::Color32) -> Vec<egui::Rect> {
     out.shapes.iter().filter_map(|s| match &s.shape {
         egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
         _ => None,
@@ -37,20 +41,9 @@ fn graph_selection_fill_rects(out: &egui::FullOutput, fill: egui::Color32) -> Ve
 }
 
 /// Optional review artifact from an actual GRAPH drag. Normal test runs never write files.
-fn graph_selection_capture(ctx: &egui::Context, app: &mut TakViewerApp, env: &str) {
+pub(super) fn graph_selection_capture(ctx: &egui::Context, app: &mut TakViewerApp, env: &str) {
     let Some(path) = std::env::var_os(env) else { return };
-    ctx.set_fonts(egui::FontDefinitions::default());
-    frame_with(ctx, app, vec![]);
-    theme::install_fonts(ctx);
-    let out = frame_with(ctx, app, vec![]);
-    let mut textures = crate::pictures::soft_render::Textures::default();
-    textures.set(&out.textures_delta);
-    let ppp = out.pixels_per_point;
-    let size = [(1600.0 * ppp).round() as usize, (960.0 * ppp).round() as usize];
-    let primitives = ctx.tessellate(out.shapes, ppp);
-    let image = crate::pictures::soft_render::paint(&primitives, &textures, size, ppp, egui::Color32::from_rgb(25, 25, 25));
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-    crate::pictures::shot::save_png(std::path::Path::new(&path), size[0], size[1], &rgba).unwrap();
+    save_window_picture(ctx, app, Path::new(&path));
 }
 
 #[test]

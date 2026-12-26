@@ -1,4 +1,7 @@
-// Included in app::tests: exercise the real post-close dock and every file-dependent pane.
+use crate::app::*;
+use super::support::*;
+
+// Exercise the real post-close dock and every file-dependent pane.
 fn empty_ui_after_close(ctx: &egui::Context) -> TakViewerApp {
     let mut app = one_view(ctx);
     app.set_command_run();
@@ -227,28 +230,6 @@ fn empty_ui_layout_reset_menu_keeps_the_editor_empty() {
 
 /// Optional inspection artifact from the real post-close app. Normal tests write nothing.
 fn empty_ui_capture(ctx: &egui::Context, app: &mut TakViewerApp) {
-    let Some(path) = std::env::var_os("TAK_EMPTY_UI_CAPTURE") else {
-        return;
-    };
-    ctx.set_fonts(egui::FontDefinitions::default());
-    frame_with(ctx, app, vec![]);
-    theme::install_fonts(ctx);
-    let out = frame_with(ctx, app, vec![]);
-    let mut textures = crate::pictures::soft_render::Textures::default();
-    textures.set(&out.textures_delta);
-    let ppp = out.pixels_per_point;
-    let size = [
-        (1600.0 * ppp).round() as usize,
-        (960.0 * ppp).round() as usize,
-    ];
-    let primitives = ctx.tessellate(out.shapes, ppp);
-    let image = crate::pictures::soft_render::paint(
-        &primitives,
-        &textures,
-        size,
-        ppp,
-        egui::Color32::from_rgb(25, 25, 25),
-    );
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-    crate::pictures::shot::save_png(std::path::Path::new(&path), size[0], size[1], &rgba).unwrap();
+    let Some(path) = std::env::var_os("TAK_EMPTY_UI_CAPTURE") else { return };
+    save_window_picture(ctx, app, Path::new(&path));
 }

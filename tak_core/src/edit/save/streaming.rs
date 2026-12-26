@@ -85,10 +85,9 @@ impl Data {
 
     pub fn add_comments(&mut self,events:&[comments::Event]){
         if events.is_empty() {return;}
-        // A write reported as failed can still have reached the file.
-        let known:HashSet<_>=comments::parse(&String::from_utf8_lossy(&self.tail)).events.into_iter().filter_map(|e|e.operation).collect();
+        let history = comments::OperationHistory::at_batch_start(&self.tail);
         if !self.tail.is_empty() && !self.tail.ends_with(b"\n") {self.tail.extend_from_slice(b"\r\n");}
-        for event in events.iter().filter(|e|e.operation.as_ref().is_none_or(|token|!known.contains(token))) {
+        for event in events.iter().filter(|e| history.pending(e)) {
             self.tail.extend_from_slice(comments::encode(event).as_bytes());
         }
     }

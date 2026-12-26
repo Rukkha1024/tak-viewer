@@ -1,3 +1,6 @@
+use crate::app::*;
+use super::support::*;
+
 // The number a person reads = the Comment's place among the live Comments, in ID order.
 
 /// What each drawn COMMENTS row says in its # column, top to bottom.

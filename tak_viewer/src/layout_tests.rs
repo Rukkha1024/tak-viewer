@@ -967,67 +967,20 @@ fn reader_fixtures() {
 }
 
 const PATHS: (usize, &str) = (line!() as usize + 1, "\
-app/mod.rs, attribute tests/tab_wheel.rs, T6
-app/mod.rs, paste tests/anatomy.rs, T6
-app/mod.rs, paste tests/c3d_export.rs, T6
-app/mod.rs, paste tests/close.rs, T6
-app/mod.rs, paste tests/com.rs, T6
-app/mod.rs, paste tests/comment_multi.rs, T6
-app/mod.rs, paste tests/comment_number.rs, T6
-app/mod.rs, paste tests/desktop_drop.rs, T6
-app/mod.rs, paste tests/editor_batch.rs, T6
-app/mod.rs, paste tests/empty_ui.rs, T6
-app/mod.rs, paste tests/explorer_menu.rs, T6
-app/mod.rs, paste tests/file_ops.rs, T6
-app/mod.rs, paste tests/freshness.rs, T6
-app/mod.rs, paste tests/graph_cells.rs, T6
-app/mod.rs, paste tests/graph_convenience.rs, T6
-app/mod.rs, paste tests/graph_home.rs, T6
-app/mod.rs, paste tests/graph_selection.rs, T6
-app/mod.rs, paste tests/graph_settings.rs, T6
-app/mod.rs, paste tests/graph_tracks.rs, T6
-app/mod.rs, paste tests/hidden_work.rs, T6
-app/mod.rs, paste tests/key_focus.rs, T6
-app/mod.rs, paste tests/label_assignment.rs, T6
-app/mod.rs, paste tests/layout_tabs.rs, T6
-app/mod.rs, paste tests/merge.rs, T6
-app/mod.rs, paste tests/open_file_limit.rs, T6
-app/mod.rs, paste tests/overlay_review.rs, T6
-app/mod.rs, paste tests/panel_bar.rs, T6
-app/mod.rs, paste tests/panel_place.rs, T6
-app/mod.rs, paste tests/remote_workspace.rs, T6
-app/mod.rs, paste tests/scene_modes.rs, T6
-app/mod.rs, paste tests/scene_selection.rs, T6
-app/mod.rs, paste tests/tab_input.rs, T6
-app/mod.rs, paste tests/take_progress.rs, T6
-app/mod.rs, paste tests/undo_content.rs, T6
-app/mod.rs, paste tests/window_launch.rs, T6
-app/mod.rs, paste tests/working_range.rs, T6
-app/tests/label_assignment.rs, paste label_assignment/daily_ux.rs, T6
-app/tests/label_assignment.rs, paste label_assignment/panel_undo.rs, T6
-app/tests/label_assignment.rs, paste label_assignment/quicklabel_mode.rs, T6
-app/tests/label_assignment.rs, paste label_assignment/scene_marker_menu.rs, T6
-app/tests/label_assignment.rs, paste label_assignment/ux_fixes.rs, T6
-model/views.rs, paste views/merge_tests.rs, T8
-ui/graph.rs, paste graph/tests/pane.rs, T8
-ui/graph.rs, paste graph/tests/selection.rs, T8");
+");
 
 const SIZES: (usize, &str) = (line!() as usize + 1, "\
 anatomy/probe.rs, anatomy command and measurements
-app/edit/mod.rs, T7 and T10
+app/edit/integration_tests.rs, editor integration tests
+app/edit/mod.rs, T10
 app/history/undo.rs, T11
 app/input/hotkeys.rs, keyboard and keypad handling
-app/layout/tabs.rs, layout tab operations and tests
 app/mod.rs, T9
-app/ssh.rs, remote actions and tests
-app/tests/graph_cells.rs, graph editing scenarios
-model/graph_cells.rs, graph layout and migration tests
 model/views.rs, T11
 storage/ssh.rs, remote workspace and transfers
-ui/dock.rs, panel layout and tests
 ui/graph.rs, T12
 ui/graph/cells.rs, T12
-ui/labeling.rs, label controls and tests
+ui/graph/tests.rs, inherited graph rendering tests
 ui/panels.rs, T12");
 
 const DIRECTIONS: (usize, &str) = (line!() as usize + 1, "\

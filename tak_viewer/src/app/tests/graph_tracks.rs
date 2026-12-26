@@ -1,3 +1,8 @@
+use crate::app::*;
+use super::support::*;
+use super::graph_selection::{graph_selection_capture, graph_selection_fill_rects, graph_selection_point, graph_selection_primary};
+use super::scene_selection::scene_selection_app;
+
 #[test]
 fn edit1214_live2_section6_tracks_toolbar() {
     let ctx = egui::Context::default();
@@ -65,7 +70,7 @@ fn tracks_body_and_band(out: &egui::FullOutput) -> (egui::Rect, egui::Rect) {
     (body, band)
 }
 
-fn tracks_frame_x(band: egui::Rect, first: i64, last: i64, frame: i64) -> f32 {
+pub(super) fn tracks_frame_x(band: egui::Rect, first: i64, last: i64, frame: i64) -> f32 {
     band.left() + band.width() * ((frame - first) as f32 + 0.5) / (last - first + 1) as f32
 }
 

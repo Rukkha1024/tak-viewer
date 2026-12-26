@@ -568,17 +568,7 @@ mod tests {
                 expected_source: FileVersion::capture(source).unwrap(), expected_destination: FileVersion::capture(dest).unwrap() }
         }
         fn edit(&mut self, add: f32) -> EditPatch {
-            let snap = self.doc.snapshot();
-            let before = snap.track(&snap.track_order()[0]).unwrap().clone();
-            let mut after = (*before).clone();
-            let mut samples = after.samples.to_vec();
-            let mut point = samples[0].xyz(); point[0] += add;
-            samples[0] = RawSample::new(samples[0].frame(), point);
-            after.samples = samples.into();
-            let patch = EditPatch::prepare(&snap, vec![TrackChange { uid: before.uid, before: Some(before), after: Some(Arc::new(after)) }],
-                EditSelection::default(), EditSelection::default(), AffectedFrames { first: 0, last: 299 }, EditResult::default()).unwrap();
-            self.doc.apply(&patch, true).unwrap();
-            patch
+            crate::edit::shift_first_sample(&mut self.doc, add)
         }
     }
     fn event(id: u64, file: String) -> comments::Event {
@@ -1087,6 +1077,16 @@ mod tests {
         assert_eq!(std::fs::read(csv).unwrap(), csv_before);
         assert_eq!(takm::read_comments(&output).unwrap().events, vec![prior]);
         assert!(!takm::read_comments(&output).unwrap().cut);
+
+        // The snapshot advances between saves, never between rows in one save.
+        let mut next = event(45, "first.takm|42".into());
+        next.operation = Some("retry-45".into());
+        let batch = [next.clone(), next];
+        let expected = takm::read_tail_text(&output).unwrap() + &comments::encode(&batch[0]).repeat(2);
+        for _ in 0..2 {
+            save_inner(f.request(&output, &output), &Records::File(&batch), |_| Ok(())).unwrap();
+            assert_eq!(takm::read_tail_text(&output).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -1222,9 +1222,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "kills its child process on purpose, run it alone"]
     fn shared_barrier_aborts_if_a_writer_exits_before_flushing() {
-        // The intentionally killed process is isolated from other parallel save tests.
-        if std::env::var_os("TAK_2C_TEST_CRASH").is_none() { return; }
         let mut f = Fixture::new("shared_exit");
         let (source, _) = saved(&mut f);
         let original = std::fs::read(&source).unwrap();

@@ -64,10 +64,7 @@ impl TabShot {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(ToString::to_string).collect()
-    }
+    use tak_core::test_support::args;
 
     #[test]
     fn tab_shot_keeps_grouped_file_arguments_and_accepts_legacy_padding() {

@@ -57,6 +57,29 @@ impl Drop for TempDir {
     }
 }
 
+pub fn args(values: &[&str]) -> Vec<String> {
+    values.iter().map(ToString::to_string).collect()
+}
+
+/// A one-byte file.
+pub fn touch(path: &Path) {
+    std::fs::write(path, b"x").unwrap();
+}
+
+/// Recordings for the opt-in reader tests: those of `names` found under the repository's `input/`,
+/// then the file in `TAK_SELECTIVE_TEST_FILE`. Fails without any, or when the named file is missing.
+#[cfg(test)]
+pub(crate) fn recordings(names: &[&str]) -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input");
+    let mut paths: Vec<_> = names.iter().map(|name| root.join(name)).filter(|path| path.is_file()).collect();
+    if let Some(path) = std::env::var_os("TAK_SELECTIVE_TEST_FILE").map(PathBuf::from) {
+        assert!(path.is_file(), "TAK_SELECTIVE_TEST_FILE is missing: {}", path.display());
+        paths.push(path);
+    }
+    assert!(!paths.is_empty(), "no recording under {}. Set TAK_SELECTIVE_TEST_FILE", root.display());
+    paths
+}
+
 /// Libtest names omit the crate component of the caller's module path.
 pub fn child_test(module: &str, function: &str) -> std::process::Command {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());

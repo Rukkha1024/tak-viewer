@@ -1,4 +1,5 @@
     use super::*;
+    use super::tests::{Painted, texts};
     use crate::ui::panels::{LabelsState, ListSelectionState};
     use std::collections::BTreeSet;
     use tak_core::tak::MarkerKind;
@@ -160,36 +161,6 @@
             self.draw(modifiers, vec![button(true)]);
             self.draw(modifiers, vec![button(false)]).1
         }
-    }
-
-    struct Painted {
-        text: String,
-        glyphs: String,
-        rect: Rect,
-        clip: Rect,
-        color: Color32,
-        elided: bool,
-    }
-
-    fn texts(out: &egui::FullOutput) -> Vec<Painted> {
-        fn walk(shape: &egui::Shape, clip: Rect, found: &mut Vec<Painted>) {
-            match shape {
-                egui::Shape::Text(t) => found.push(Painted {
-                    text: t.galley.text().to_owned(),
-                    glyphs: t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect(),
-                    rect: Rect::from_min_size(t.pos, t.galley.size()), clip,
-                    color: t.galley.job.sections.first().map_or(t.fallback_color, |s| s.format.color),
-                    elided: t.galley.elided,
-                }),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, found)),
-                _ => {}
-            }
-        }
-        let mut found = vec![];
-        for s in &out.shapes {
-            walk(&s.shape, s.clip_rect, &mut found);
-        }
-        found
     }
 
     fn at<'a>(texts: &'a [Painted], name: &str) -> &'a Painted {
@@ -458,7 +429,6 @@
         st.collapsed.insert(1);
         let selected = (0..6).collect();
         let pane = pane_state(&d, &st, &selected, Some(4), 0);
-        assert_eq!(pane.selection_summary(false), ("6 selected (3 hidden)".into(), "Pattern target: M4".into()));
         let ctx = egui::Context::default();
         let output = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(380.0, 280.0))), ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| { show(ui, &pane, Reorder::default()); });

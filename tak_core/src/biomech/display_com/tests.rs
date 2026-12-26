@@ -277,15 +277,15 @@ fn unlabel_rebuild_and_undo_change_only_the_overlaid_result() {
 #[test]
 #[ignore = "requires the locally prepared plain-coordinate port fixtures"]
 fn port_reference_bundle() {
-    use std::{fs, path::Path, time::Instant};
+    use std::{fs, time::Instant};
 
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.com-port-fixtures");
+    let folder = std::env::var_os("TAK_COM_PORT_FIXTURES").expect("set TAK_COM_PORT_FIXTURES to the folder of the four bundles");
     let mut paths = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect::<Vec<_>>();
     paths.sort();
-    assert!(paths.len() >= 4);
+    assert_eq!(paths.len(), 4, "{paths:?}");
     for path in paths {
         let bytes = fs::read(&path).unwrap();
         let rate = f64::from_le_bytes(bytes[..8].try_into().unwrap());

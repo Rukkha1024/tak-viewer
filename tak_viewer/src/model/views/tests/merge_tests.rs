@@ -1,3 +1,5 @@
+use super::{comments, sample_take, selection_view, View, ViewData};
+
 #[test]
 fn merged_shared_comment_deletion_prunes_only_that_views_selection() {
     let mut owner = selection_view();

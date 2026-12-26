@@ -159,6 +159,11 @@ impl TakViewerApp {
             same_label: source == track_uid,
         });
         self.show_pane(Pane::Labeling);
+        // Show the requested scope in the pane, including arm-only shots.
+        if self.auto.as_ref().is_some_and(|shot| shot.range.is_some()) {
+            self.refresh_marker_ui(slot);
+            self.marker_ui[slot].labeling.fragment = false;
+        }
         // The window starts in pointer mode; this hook shows QuickLabel at work.
         self.labeling_mode = LabelingMode::QuickLabel;
         self.labeling_action(

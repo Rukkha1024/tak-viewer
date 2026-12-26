@@ -1,5 +1,7 @@
+use super::{promotion_graph, selection::graph_selection_button, texts, Color32, Lane, ViewRange};
+
 // GRAPH pane rules: frame kept in view, playhead value, curves never at a wrong time.
-// Included in graph::tests and driven through `show_select`, as the pane does.
+// Driven through `show_select`, as the pane does.
 struct PaneGraph {
     ctx: eframe::egui::Context,
     drawn: super::Drawn,

@@ -1,3 +1,8 @@
+use crate::app::*;
+use super::support::*;
+use super::graph_home::{front, near, old_settings, restarted, settle, started_with, view_menu};
+use super::panel_bar::{BAR_H, PANEL_BUTTONS, press_bar};
+
 // A panel closed in any way opens again where it was: same splits, same sizes, same tab order,
 // whatever else was closed meanwhile. For all seven panels, in several arrangements.
 

@@ -423,7 +423,7 @@ pub fn show(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{pos2, vec2, Color32, Event, Modifiers, PointerButton, RawInput, Rect};
+    use eframe::egui::{pos2, vec2, Event, Modifiers, PointerButton, RawInput, Rect};
 
     fn state() -> EditToolsState {
         EditToolsState {
@@ -494,34 +494,6 @@ mod tests {
         draw(ctx, state, 440.0, vec![Event::PointerMoved(at)]);
         draw(ctx, state, 440.0, vec![button(true)]);
         draw(ctx, state, 440.0, vec![button(false)]).1
-    }
-
-    fn save_snapshot(ctx: &egui::Context, output: egui::FullOutput) {
-        let Some(dir) = std::env::var_os("TAK_W2_2D_SNAPSHOT_DIR") else {
-            return;
-        };
-        let mut textures = crate::pictures::soft_render::Textures::default();
-        textures.set(&output.textures_delta);
-        let prims = ctx.tessellate(output.shapes, output.pixels_per_point);
-        let image = crate::pictures::soft_render::paint(
-            &prims,
-            &textures,
-            [440, 900],
-            output.pixels_per_point,
-            Color32::BLACK,
-        );
-        let rgba: Vec<_> = image
-            .pixels
-            .iter()
-            .flat_map(|pixel| pixel.to_array())
-            .collect();
-        crate::pictures::shot::save_png(
-            &std::path::PathBuf::from(dir).join("edit_tools.png"),
-            440,
-            900,
-            &rgba,
-        )
-        .unwrap();
     }
 
     #[test]
@@ -742,7 +714,7 @@ mod tests {
                 "missing {name}"
             );
         }
-        save_snapshot(&ctx, output);
+        crate::pictures::shot::save_pane_snapshot(&ctx, output, "edit_tools.png");
     }
 
     #[test]

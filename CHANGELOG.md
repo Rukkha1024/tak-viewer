@@ -1,5 +1,21 @@
 # 변경 사항
 
+## v0.114.0 — 2026-12-26
+
+- A click now gives a name only up to the next break: a move of more than 45 mm in one frame, or more than 10 missing frames. Unlabel stops at the same breaks. Before, a click named the whole take.
+- The range row under `QuickLabel` is one line now: `Range (mm / frame)`, `Max Spike`, `Max Gap` and `All`. Change the two numbers right there. The old pop-up is gone.
+- Check `All` to name the whole take, breaks or not.
+- A yellow range always wins. The row then shows `Only 300–900` in yellow and names change only inside it. Clear the range to go back to your settings.
+- The text of the two top rows in Labeling is 11 pt and shrinks with a narrow panel.
+
+## v0.113.1 — 2026-12-26
+
+- First time you open a file on this computer: the view fits the whole motion as soon as it is there. Before, it could stay fitted to the starting pose, and the figure walked out of the picture. If you turn, move or zoom the view while the file loads, it stays where you put it.
+- The view the viewer remembers for a file on this computer belongs to that file. If you close the viewer while the next file is still loading, that file no longer opens with the view and frame of the file before it.
+- A file you step past quickly, or one in a tab you never looked at, opens on its whole motion next time, unless the viewer already remembers an older view of it.
+- Narrow views saved by older versions stay. Press `Shift+F` to see the whole motion again. Files on a server keep their first view, as before.
+- Everything else looks and works the same. Inside, the tests are grouped by topic and repeated tests are merged. 15 tests that need a recording, an output folder or a run of their own now count as skipped, not as passed.
+
 ## v0.112.0 — 2026-12-26
 
 - The other muscles have their textbook shape too: neck, shoulder, chest, abdomen, arm, hand, hip, thigh, calf and foot. 46 shapes changed. Hide the muscles on top with the eyes to see the deep ones.

@@ -863,6 +863,7 @@ mod tests {
             .settings
             .steps
             .push(Step::Rectify);
+        assert!(first.filters.lock().unwrap().devices.entry(1).or_default().settings.steps.is_empty());
         assert_eq!(
             second.filters.lock().unwrap().devices[&0].settings.steps,
             vec![Step::Rectify]
@@ -889,24 +890,6 @@ mod tests {
         device.update(&later, 0, &ctx);
         assert!(!device.pending());
         assert!(Arc::ptr_eq(&ready, device.ready.as_ref().unwrap()));
-    }
-    #[test]
-    fn independent_devices_keep_separate_settings() {
-        let mut filters = Filters::default();
-        filters
-            .devices
-            .entry(0)
-            .or_default()
-            .settings
-            .steps
-            .push(Step::Rectify);
-        assert!(filters
-            .devices
-            .entry(1)
-            .or_default()
-            .settings
-            .steps
-            .is_empty());
     }
 }
 

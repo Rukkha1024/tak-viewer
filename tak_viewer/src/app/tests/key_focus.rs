@@ -1,5 +1,11 @@
+use crate::app::*;
+use super::support::*;
+use super::graph_cells::{cells_app, cells_pane, cells_plot};
+use super::graph_selection::graph_selection_fill_rects;
+use crate::model::graph_cells::{self as cell_model, Cell};
+
 // Actual App frames: a selected marker must never receive Delete from a different panel.
-fn delete_focus_app(ctx: &egui::Context) -> TakViewerApp {
+pub(super) fn delete_focus_app(ctx: &egui::Context) -> TakViewerApp {
     let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("focus-delete.tak", &["M", "N"]), rx, 10, 1.0, 0.0);
@@ -8,11 +14,11 @@ fn delete_focus_app(ctx: &egui::Context) -> TakViewerApp {
     app
 }
 
-fn delete_focus_event() -> egui::Event {
+pub(super) fn delete_focus_event() -> egui::Event {
     egui::Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
 }
 
-fn delete_focus_click(at: egui::Pos2) -> Vec<egui::Event> {
+pub(super) fn delete_focus_click(at: egui::Pos2) -> Vec<egui::Event> {
     vec![egui::Event::PointerMoved(at),
         egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
         egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]
@@ -127,16 +133,20 @@ fn delete_focus_graph_panel_and_detached_graph_window_allow_marker_delete() {
 
 #[test]
 fn delete_focus_view_tab_ssh_and_labeling_heading_block_marker_delete() {
-    for surface in ["tab", "ssh", "heading"] {
+    for surface in ["tab", "ssh", "heading", "strip", "resize"] {
         let ctx = egui::Context::default();
         let mut app = delete_focus_app(&ctx);
-        let out = frame_with(&ctx, &mut app, vec![]);
-        let at = match surface {
-            "tab" => text_rects(&out, "focus-delete.tak").into_iter()
-                .find(|r| r.center().y < app.views[0].scene_rect.top() + dock::TAB_H).expect("view name tag").center(),
-            "ssh" => text_rects(&out, "SSH (0)").first().expect("SSH section").center(),
-            _ => {
-                text_rects(&out, "Labeled").first().expect("Labeling heading").center()
+        let at = if surface == "resize" {
+            // Without a frame drawn first.
+            app.views[0].graph_rect.expect("marker graph").center_bottom()
+        } else {
+            let out = frame_with(&ctx, &mut app, vec![]);
+            match surface {
+                "tab" => text_rects(&out, "focus-delete.tak").into_iter()
+                    .find(|r| r.center().y < app.views[0].scene_rect.top() + dock::TAB_H).expect("view name tag").center(),
+                "ssh" => text_rects(&out, "SSH (0)").first().expect("SSH section").center(),
+                "strip" => text_rects(&out, &app.layout_tabs.active().unwrap().name).first().expect("top-level tab").center(),
+                _ => text_rects(&out, "Labeled").first().expect("Labeling heading").center(),
             }
         };
         let mut events = delete_focus_click(at);
@@ -144,6 +154,7 @@ fn delete_focus_view_tab_ssh_and_labeling_heading_block_marker_delete() {
         frame_with(&ctx, &mut app, events);
         assert!(!app.marker_job_running(0), "Delete leaked from {surface}");
         assert_eq!(key_focus::target(&ctx), key_focus::Target::Blocked, "{surface} must own a blocked marker shortcut target");
+        if surface == "strip" { assert_eq!(app.views[0].selected, BTreeSet::from([0]), "{surface}"); }
     }
 }
 

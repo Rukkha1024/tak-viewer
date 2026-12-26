@@ -1,4 +1,4 @@
-use super::*;
+use crate::app::*;
 use egui::{Event, MouseWheelUnit, Pos2, Rect};
 
 struct Fixture {
