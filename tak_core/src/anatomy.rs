@@ -171,7 +171,7 @@ fn shown_alone() -> f32 { 0.4828 }
 
 const MAGIC: &[u8; 8] = b"ANATOMY2";
 const LEGACY_MAGIC: &[u8; 8] = b"ANATOMY1";
-pub const ATTRIBUTION: &str = "human-muscle-rig © 2026 Robin Neubauer, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Adapted from BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/). Changes: revised mesh and rig, baked normals and shading, quantized normals and weights, and viewer rendering.";
+pub const ATTRIBUTION: &str = "human-muscle-rig © 2026 Robin Neubauer, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Adapted from BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/). Changes: revised mesh and rig, erector spinae, multifidus and quadratus lumborum built anew after textbook descriptions with the sheets behind them moved to fit, baked normals and shading, quantized normals and weights, and viewer rendering.";
 const VERTEX_BYTES: usize = 53;
 const LEGACY_VERTEX_BYTES: usize = 33;
 const MAX_DECODED: u64 = 64 * 1024 * 1024;
@@ -419,8 +419,8 @@ mod tests {
     fn upgraded_atlas_has_baked_look_and_region_tables() {
         let model = Model::bundled().unwrap();
         assert!(include_bytes!("../assets/anatomy.bin").len() < 4_000_000);
-        assert_eq!(model.vertices.len(), 84_211);
-        assert_eq!(model.indices.len() / 3, 160_608);
+        assert_eq!(model.vertices.len(), 87_911);
+        assert_eq!(model.indices.len() / 3, 167_768);
         assert_eq!(model.joints.len(), 80);
         assert_eq!(model.capsules.len(), 9);
         assert_eq!(model.blades.len(), 2);

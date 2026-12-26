@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.109.0 — 2026-12-26
+
+- The deep muscles of the lower back have their textbook shape: erector spinae, multifidus (row `Deep spinal muscles`) and quadratus lumborum, both sides. The erector spinae now fills the hollow beside the spine from the pelvis to the ribs.
+- The sheets behind them (thoracolumbar fascia, latissimus dorsi, serratus posterior inferior, lower trapezius) lie on the new shape. Muscles poke through them less than before when the body bends, turns or walks.
+- The dark slits beside the lower ribs and the small holes in `X-ray` are gone.
+
 ## v0.108.2 — 2026-12-26
 
 - `Help → Check for Updates…` no longer reports a failure after a good update on Windows. The viewer now takes the install folder from the build script it just ran, so it checks and restarts the viewer that was really built.
