@@ -171,7 +171,7 @@ fn left_out<'a>(snapshot: &DocumentSnapshot, skips: impl Iterator<Item = (&'a ta
 }
 
 /// The patch, its status line, and the hover text (what was left out, line by line).
-fn run_marker_command(
+pub(super) fn run_marker_command(
     snapshot: &DocumentSnapshot,
     session: &PreparedSession,
     command: MarkerCommand,

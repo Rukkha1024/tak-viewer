@@ -2,6 +2,7 @@
 //! loaded on a worker only when needed. No GUI type or file-writing implementation lives here.
 
 mod document;
+pub mod batch;
 mod load;
 pub mod rescue;
 mod source;

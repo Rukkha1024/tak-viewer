@@ -1,22 +1,22 @@
 id,action,command,class,reason,sources
-A01,Assign or replace label,tak_viewer --headless --screenshot OUT.png --frame F --shot-label SOURCE=TARGET FILE,partial,Window names the whole free track across breaks unless range or direction limits it. Shot needs an existing unique target. Collision releases displaced samples. Picture only.,MarkerCommand.Label|LabelingAction.LabelMarker|tak_viewer::app::edit::scene_menu.Label|Menu.Label Marker
-A02,Populate a declared label without a track,,gap,Core can create a track. Picture requires an existing target.,manual
-A03,Remove labels locally,,gap,Core. SSH hook only operates remotely.,MarkerCommand.Unlabel|LabelingAction.Unlabel|tak_viewer::app::edit::scene_menu.Unlabel|Key.Unlabel|Menu.Unlabel Marker(s)
-A04,Exchange two markers,tak_viewer --headless --anatomy-probe OUT motion FILE.takm STATIC.takm F:F --exchange=CASE:A=B,partial,Viewer probe only. Exchanges template points on a one-frame copy. No editor swap or saved take.,manual
-A05,Merge tracks up or down,,gap,No command selects merge direction. Mixed labeled and unlabeled overlaps are rejected.,MarkerCommand.Merge
-A06,Delete samples,,gap,Benchmark hides samples without invoking the delete operation.,MarkerCommand.Delete|LabelingAction.EditContextTrack|LabelingAction.RemoveMarker|Key.Delete|Menu.Remove Marker
-A07,Fill gaps,tak_viewer --bench-edit pattern FILE --markers NAME,partial,Core. PatternBased and Cubic timed then undone. Linear and Constant inaccessible.,MarkerCommand.Fill|EditToolsAction.SetInterpolation|EditToolsAction.SetMaxGap|EditToolsAction.Fill|Key.Fill Gap|Key.Fill Gap with Pattern|Key.Model Based (unavailable)
-A08,Smooth samples,,gap,Core. No cutoff or scope command.,MarkerCommand.Smooth|EditToolsAction.SetMaxFrequency|EditToolsAction.Smooth|Key.Smooth Selected Markers|Key.Smooth All in Range|Key.Smooth Full Take
+A01,Assign or replace label,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Assign across the whole free track including breaks. Range and direction still apply. Named tracks default to fragments.,MarkerCommand.Label|LabelingAction.LabelMarker|tak_viewer::app::edit::scene_menu.Label|Menu.Label Marker|tak_core::edit::batch::labels.Assign
+A02,Populate a declared label without a track,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Assign to a unique empty declaration by name.,manual
+A03,Remove labels locally,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Unlabel selected tracks with frame and direction controls.,MarkerCommand.Unlabel|LabelingAction.Unlabel|tak_viewer::app::edit::scene_menu.Unlabel|Key.Unlabel|Menu.Unlabel Marker(s)|tak_core::edit::batch::labels.Unlabel
+A04,Exchange two markers,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Exchange samples and gaps over an optional range.,tak_core::edit::batch::labels.Exchange
+A05,Merge tracks up or down,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Merge up or down in document order. Destination keeps overlaps.,MarkerCommand.Merge|tak_core::edit::batch::labels.Merge
+A06,Delete samples,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Delete selected samples in an inclusive range.,MarkerCommand.Delete|LabelingAction.EditContextTrack|LabelingAction.RemoveMarker|Key.Delete|Menu.Remove Marker
+A07,Fill gaps,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Constant linear cubic and pattern fills with a gap limit. Model Based unavailable in the window.,MarkerCommand.Fill|EditToolsAction.SetInterpolation|EditToolsAction.SetMaxGap|EditToolsAction.Fill|Key.Fill Gap|Key.Fill Gap with Pattern|Key.Model Based (unavailable)
+A08,Smooth samples,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Smooth selected tracks or all with range and cutoff.,MarkerCommand.Smooth|EditToolsAction.SetMaxFrequency|EditToolsAction.Smooth|Key.Smooth Selected Markers|Key.Smooth All in Range|Key.Smooth Full Take
 A09,Save or reset personal labeling order,tak_viewer --headless --screenshot OUT.png --shot-marker-order NAME FILE,partial,App settings preview only. Distinct from file definitions.,LabelingAction.SetReorder|LabelingAction.MoveLabel|LabelingAction.MoveColumn|LabelingAction.UseFileOrder|LabelingAction.AddOpenNames|tak_viewer::ui::marker_order.UseFileOrder
-A10,Move definition,,gap,No command chooses a definition and its new position.,MarkerCommand.Definition|DefinitionEdit.MoveTo
-A11,Rename definition,,gap,No command changes the name of an existing or empty definition.,DefinitionEdit.Rename|Direct.row.Enter
-A12,Delete definition,,gap,No command removes a definition while keeping its samples.,DefinitionEdit.Delete
+A10,Move definition,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Move within the group by final index.,MarkerCommand.Definition|DefinitionEdit.MoveTo|tak_core::edit::batch::labels.Move
+A11,Rename definition,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Rename a definition and its associated track.,DefinitionEdit.Rename|Direct.row.Enter|tak_core::edit::batch::labels.Rename
+A12,Delete definition,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Delete a definition while retaining its points.,DefinitionEdit.Delete|tak_core::edit::batch::labels.DeleteDefinition
 A13,Set working bounds,tak_viewer --headless --screenshot OUT.png --working-range A-B FILE,partial,Viewer playback state only. No physical take trim.,MotionKind.WorkingRange
-A14,Set edit interval,tak_viewer --headless --screenshot OUT.png --range A-B FILE,partial,App selection used in shots and fill benchmark. No saved take.,MotionKind.Range
+A14,Set edit interval,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Set an inclusive range per edit in the saved take.,MotionKind.Range
 A15,Undo,tak_viewer --bench-edit cubic FILE --markers NAME,partial,Only the automatic fill undo and fixed demo sequence.,Key.Undo
 A16,Redo,tak_viewer --action-log-demo FILE OUT_DIR,partial,Fixed demo sequence only.,Key.Redo
-A17,Save edited markers locally,,gap,Core snapshot writer. Conversion reads original disk data.,Explorer.Save|Key.Save|Menu.Save
-A18,Save edited markers under a new name,,gap,No command passes the edited document to the Save As writer.,Menu.Save As…
+A17,Save edited markers locally,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,partial,New verified TAKM only. No in-place Save.,Explorer.Save|Key.Save|Menu.Save
+A18,Save edited markers under a new name,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Save ordered edits to a fresh verified TAKM.,Menu.Save As…
 A19,Rescue edits after source change or loss,,gap,App retains records in session for core Save As. No persisted rescue session in commands.,manual
 A20,Discard unsaved edits,,gap,App must clear session work and pending changes.,manual
 A21,Convert named TAK files to new TAKM files,tak_viewer --to-takm FILE --out-dir DIR --verify,full,Multiple paths accepted. Existing output refused.,WsAction.ToTakm|Explorer.Convert|Menu.Save as .takm
@@ -138,7 +138,7 @@ B92,File load time and memory,tak_viewer --bench-load FILE,full,Command only. Te
 A46,Verify a TAKM on its own,tak_viewer --verify-takm FILE,full,Standalone seal and journal checks.,manual
 A47,"Explorer copy, cut, paste, rename, trash, new folder",,gap,No viewer command for filesystem changes.,WsAction.CommitName|Explorer.Cut|Explorer.Copy|Explorer.Paste|Explorer.Rename|Explorer.Delete|Explorer.NewFolder|Key.Copy|Key.Cut|Key.Paste
 C01,Sort and filter label lists,,gap,List order and filters live in the panel.,LabelingAction.SortColumn|LabelingAction.SortUnlabeled|LabelingAction.SetFilter|LabelingAction.SetAssetFilter|LabelingAction.ToggleGroup
-C02,Configure QuickLabel and step through labels,,gap,Labeling mode and cursor live in the window.,LabelingAction.SetMode|LabelingAction.SetIncrement|LabelingAction.SetLinkTo3d|LabelingAction.SetBackward|LabelingAction.SetForward|LabelingAction.SetFragment|LabelingAction.SetSpikeLimit|LabelingAction.SetGapLimit|LabelingAction.StepLabel|Key.Toggle QuickLabel|Key.Next Label|Key.Previous Label
+C02,Configure QuickLabel and step through labels,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,partial,Direction and fragment thresholds per row. No live mode or stepping.,LabelingAction.SetMode|LabelingAction.SetIncrement|LabelingAction.SetLinkTo3d|LabelingAction.SetBackward|LabelingAction.SetForward|LabelingAction.SetFragment|LabelingAction.SetSpikeLimit|LabelingAction.SetGapLimit|LabelingAction.StepLabel|Key.Toggle QuickLabel|Key.Next Label|Key.Previous Label
 C03,"Select, sort and navigate comments and types",,gap,Needs the live list and playback cursor.,DeckAction.GotoComment|ListAction.Select|ListAction.MultiSelect|ListAction.Goto|ListAction.Sort|Key.Next Comment Type
 C04,Remove overlays,,gap,Needs the active view and its overlay list.,WsAction.OverlayOff|EditorAction.OverlayOff|Explorer.RemoveAllOverlays
 C05,Select and accept Explorer entries,,gap,Needs pane focus and the current selection.,WsAction.Select|WsAction.Command|EditorAction.Select|EditorAction.Command|Key.Open or Accept

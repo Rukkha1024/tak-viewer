@@ -6,7 +6,7 @@ pub(super) fn is_free(marker: &MarkerView, group: GroupKind) -> bool {
     marker.kind == MarkerKind::Unlabeled || group == GroupKind::Unlabeled
 }
 
-fn label_scope(state: &LabelingState, range: Option<(u32, u32)>, data: &ViewData, source: Option<&MarkerView>) -> LabelScope {
+pub(super) fn label_scope(state: &LabelingState, range: Option<(u32, u32)>, data: &ViewData, source: Option<&MarkerView>) -> LabelScope {
     if range.is_none() && !source.is_some_and(|m| is_free(m, data.groups[m.group].kind)) && state.fragment {
         LabelScope::FragmentSpike {
             max_gap: state.gap_limit,

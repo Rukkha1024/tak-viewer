@@ -286,13 +286,28 @@ pub(crate) fn definition_group(rows: &[(&str, u8)]) -> Vec<u8> {
 
 pub fn sample_tak_for_definitions() -> Vec<u8> {
     let raw = crate::sample_tak::sample_tak_for_label_assignments();
+    with_definitions(raw, &[("Empty", 1), ("A", 2), ("B", 3)])
+}
+
+/// Moving skeleton for pattern fill, free track for releases and a separate empty marker set.
+pub fn sample_tak_for_edit_list() -> Vec<u8> {
+    let raw = sample_full_body_tak(500, |name, frame| {
+        let mut xyz = standing_marker(name, 0.0);
+        xyz[0] += frame as f32 * 0.001;
+        if name == "LSHO" && frame == 320 { xyz[1] += 0.02; }
+        Some(xyz)
+    });
+    with_definitions(raw, &[("RMKN", 1), ("Spare1", 2), ("Spare2", 3)])
+}
+
+fn with_definitions(raw: Vec<u8>, rows: &[(&str, u8)]) -> Vec<u8> {
     let c = crate::tak::container::Container::parse(&raw).unwrap();
     let mut streams = Vec::new();
     for (name, entry) in c.streams().unwrap() {
         let mut bytes = c.read_stream(entry).unwrap();
         if name == "Nodes.dat" {
             bytes[1] += 1;
-            bytes.splice(5..5, definition_group(&[("Empty", 1), ("A", 2), ("B", 3)]));
+            bytes.splice(5..5, definition_group(rows));
         }
         streams.push((name, bytes));
     }

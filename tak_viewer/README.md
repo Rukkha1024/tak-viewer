@@ -320,6 +320,21 @@ Use `--skeleton` with display COM to choose one person. Check graph_facing for t
 
 List one folder. Add `--find` for recursive filename substring search ignoring case. Skip unreadable subfolders like Explorer. Pass paths literally, without extra quotes inside the argument.
 
+### Edit markers
+
+```text
+tak_viewer.exe --edit FILE --from EDITS.json --out NEW.takm [--dry-run]
+tak_viewer.exe --edit walk.takm --from edits.json --out reviewed.takm --dry-run
+```
+
+Read one TAK or TAKM. Put edits in a JSON array in execution order. Example for deleting two samples of A:
+
+```json
+[{"op":"delete","tracks":["A"],"range":[1,2]}]
+```
+
+Check the JSON receipt on stdout. Omit `--dry-run` to save once. Use a new name outside repo input. A bad row stops the whole list before save. [Operations, track names and IDs, receipt and exits](../docs/cli-outputs.md#marker-edits)
+
 ### Summarize takes
 
 ```text

@@ -43,10 +43,53 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--ssh-list`, `--ssh-open` | JSON stage lines to stdout. Open can save screenshot and `--ssh-dump` JSON | Unversioned stages. Dump 1 | 0 done, 1 failure, 2 arguments |
 | `--ssh-test-progress` | JSON stage lines to stdout for two test files and an optional saved mark | Unversioned | 0 done, 1 failure, 2 missing or invalid arguments before SSH |
 | `--ssh-workspace` | Restart screenshot PNG and JSON restart line | Unversioned | 0 saved, 1 failure, 2 missing/invalid required arguments |
+| `--edit` | [Marker edit receipt](#marker-edits) and optional new TAKM | 1 | 0 saved or previewed, 1 file or edit failure, 2 arguments |
 
 Fields required unless marked optional. `null` means the field exists without a value. Frames use viewer numbering and inclusive endpoints. Marker kinds (where present) = `template`, `skeleton_extra`, `other_parent`, `unlabeled`, `unknown`. UIDs = hex strings. Paths use host syntax unless a WSL field is supplied.
 
 `--summary` and `--check` use simple English for results and help. Reasons for refusals, failed reads and failed writes stay in Korean. Use JSON fields and codes for scripts. Human notes, error details and view labels can change wording.
+
+## Marker edits
+
+`--edit FILE --from EDITS.json --out NEW.takm [--dry-run]` → stdout object, schema 1.
+Exit 0 success, 1 file or edit failure, 2 bad arguments. Use a nonempty JSON array.
+Rows run in order. Resolve exact, unique names or `{"uid":"32 hex digits"}` against current tracks each time.
+Ranges use inclusive source frame numbers. Any invalid row cancels the list. Row numbers start at 1.
+Omit optional fields to use defaults. Reject null, wrong types and duplicate keys, including keys inside UID objects.
+Supply `range` as exactly two unsigned integer frames.
+
+| op | Required fields | Optional fields and defaults |
+|---|---|---|
+| `assign` | `source`, `target` (existing label or unique empty declaration) | Label options below |
+| `unlabel` | `tracks` array | Label options below |
+| `merge` | `tracks` pair, `direction` = `up` or `down` | `range`, default whole take. Document order, named above unnamed. Destination keeps overlaps |
+| `exchange` | `tracks` pair | `range`, default whole take. Swap points and gaps, keep identities |
+| `delete` | `tracks` array, `range` = [first,last] | Use [n,n] for one sample |
+| `fill` | `tracks` array or `"all"` | `range`, `method` = `constant`, `linear`, `cubic` (default) or `pattern`, `max_gap` = 1000 frames. All tracks excludes range and pattern |
+| `smooth` | `tracks` array or `"all"` | `range`, `cutoff_hz` = 6 |
+| `move` | `target`, `index` (final zero-based group position) | Same group only |
+| `rename` | `target`, `name` | Definition and associated track |
+| `delete_definition` | `target` | Release points, retain samples |
+
+Label options include `frame` (first source sample in scope, else scope start),
+`backward`, `forward` and `fragment` (each true), `max_gap` (10) and `max_spike_mm` (45).
+Explicit `range` takes priority. Assigning a name to a free point spans its whole track across gaps and jumps.
+Named sources and unlabel use fragments unless `fragment` is false. Direction limits still apply.
+Assign and unlabel receipts give the effective `frame`. The window uses the current frame.
+Pass that frame explicitly to match its choice of fragment and direction.
+For a missing reference point, skip that track and report the single frame.
+Fill and smooth default to full tracks. Example with a later reference to a renamed track
+
+```json
+[{"op":"rename","target":"A","name":"Left"},{"op":"delete","tracks":["Left"],"range":[4,6]}]
+```
+
+Receipt includes producer, schema, source, out, dry_run, source_unchanged, saved, verified and rows.
+Each row gives row, op, changed, tracks (uid, name before/after and changed frame ranges),
+changed_frames (union of inclusive ranges), skipped (uid, range, reason) and message.
+Definition changes can leave all sample bytes intact. Even without a track, `definition` gives
+`set`, `set_uid`, `before` and `after`. Each side gives `name` and zero-based `index`. Deletion sets `after` to null.
+Dry run reports edits with saved and verified false. A late source conflict returns exit 1 without a success receipt.
 
 ## Action log
 

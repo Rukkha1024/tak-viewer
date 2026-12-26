@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.122.0 — 2026-12-27
+
+- Nothing on the screen changes. This version is for agents that work with the viewer through commands.
+- `--edit` reads a list of marker edits, does them in order and saves the result as a new `.takm`: name and unname, merge, exchange two markers, delete points, fill gaps in four ways, smooth, and move, rename or delete a marker of the set.
+- The file you start from is never changed. One bad line in the list stops everything, and no new file is left.
+- The answer tells for every line which tracks and frames changed, and which gaps were skipped and why. `--dry-run` shows this without saving.
+- Naming an unlabeled point names its whole track, as in the window.
+
 ## v0.121.0 — 2026-12-27
 
 - Nothing on the screen changes. This version is for agents that work with the viewer through commands.

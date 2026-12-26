@@ -124,3 +124,9 @@ mod labeling_additions_tests;
 
 #[cfg(test)]
 mod integration_tests;
+
+#[cfg(test)]
+mod batch_tests;
+
+#[cfg(test)]
+mod batch_label_tests;
