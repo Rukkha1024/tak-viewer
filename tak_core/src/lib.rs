@@ -29,6 +29,8 @@ pub mod edit;
 pub mod geom;
 pub mod marker_sets;
 pub(crate) mod par;
+mod numbers_com;
+pub mod numbers_command;
 pub mod playback;
 /// Signal processing for device graphs and marker smoothing.
 pub mod signal;

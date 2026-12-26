@@ -58,8 +58,8 @@ B10,"Read the current frame, selection, range and camera of an open window",,gap
 B11,"Switch, rename, move, close and reopen tabs and views in an open window",,gap,Requires control of a running window.,TabAction.New|TabAction.Activate|TabAction.Close|TabAction.Rename|TabAction.Move|WsAction.OpenNewTab|EditorAction.Activate|EditorAction.Close|Explorer.NewTab|Explorer.Close|Explorer.CloseOthers|Explorer.CloseSaved|Explorer.CloseAll|Key.New Tab|Key.Reopen Closed|Key.Close View|Key.Next Tab|Key.Previous Tab|Key.Rename|Menu.Rename|Menu.Close Tab
 B13,Close the window (Exit),,gap,"Needs a running window to handle the unsaved edits prompt.",Menu.Exit
 B14,Add a folder to WORKSPACE,tak_viewer FOLDER,partial,Opens a normal window and saves the folder without a readable receipt.,WsAction.PickFolder|EditorAction.AddFolder|EditorAction.Full|SshAction.AddWorkspace|Explorer.AddRoot|Key.Add Folder|Menu.Add Folder…|Menu.Recent Folders
-B15,List the takes of a folder,,gap,Workspace benchmark reports only a count.,manual
-B16,Find files by name under a folder,,gap,Folder search is available only through Explorer.,WsAction.Scope|WsAction.Search|Explorer.Find|Key.Find in Folder
+B15,List the takes of a folder,tak_viewer --list-takes DIR,full,Direct take entries.,manual
+B16,Find files by name under a folder,tak_viewer --list-takes DIR --find TEXT,full,Recursive filename matches.,WsAction.Scope|WsAction.Search|Explorer.Find|Key.Find in Folder
 B17,"Show the take progress letter (Recorded, Labeled ...)",tak_viewer --summary FILE --json,full,file.progress in the JSON. Several files per call.,manual
 B18,"Rename the shown name, reset it, remove a saved folder",,gap,User preference kept in app.ron. Tied to app state.,Explorer.RenameShown|Explorer.ResetShown|Explorer.RemoveRoot
 B19,"Copy path or name, show in File Explorer, open capture folder",,gesture,Clipboard and desktop handling. The agent already has the path.,Explorer.ShowWorkspace|Explorer.ShowFiles|Explorer.CopyPath|Explorer.CopyName|Key.Copy Path|Key.Show in File Explorer|Menu.Copy WSL Path
@@ -68,8 +68,8 @@ B21,Read warnings,tak_viewer --summary FILE --json,full,warnings in the JSON.,ma
 B22,"Marker tree: names, kinds, sets, slots, UIDs, sticks, colours",tak_viewer --dump FILE OUT.json,full,"Also bin tak_dump. No coordinates, only a hash per track.",manual
 B23,"Selected Marker / Marker Info: kind, UID, slot, gaps, XYZ at a frame",tak_viewer --summary FILE --markers A --xyz A --frames F,full,With --xyz a frame list or range applies.,Menu.Marker Info
 B24,Gap list of chosen markers,"tak_viewer --summary FILE --markers A,B --json",full,All ranges when --markers is given. Otherwise the worst --top.,manual
-B25,How many markers are missing over time (red timeline heat),tak_viewer --check FILE --out DIR --frames SPEC --no-pictures,partial,"At most 60 chosen frames, plus whole-take minimum and median in --summary. Counting code is in tak_core.",manual
-B26,Distance of two / angle of three selected markers,"tak_viewer --headless --screenshot OUT.png --select A,B,C --frame F FILE",partial,"Number only inside the picture, one frame. Formula needs no app state.",manual
+B25,How many markers are missing over time (red timeline heat),tak_viewer --numbers FILE,full,Missing counts per frame across the take.,manual
+B26,Distance of two / angle of three selected markers,"tak_viewer --numbers FILE --distance A,B --angle A,B,C",full,Scene measurements per frame.,manual
 B27,Go to a frame when opening,tak_viewer --only --frame F FILE,full,Out-of-range frames are clamped. Requires window launch mode.,manual
 B28,"Go to or step a frame in an open window (keys, ruler, frame box, graph click)",,gap,Requires access to playback in a running window.,tak_viewer::ui::panels.GotoFrame|Key.Next Frame|Key.Previous Frame|Key.Next 10 Frames|Key.Previous 10 Frames|Key.First Frame|Key.Last Frame|MotionKind.Scrub|MotionKind.Step|Direct.frame_field.Escape
 B29,Play / pause,tak_viewer --bench FRAMES FILE,partial,Plays only inside a benchmark or a --reverse-playing picture. Never in a window.,Key.Play or Stop|MotionKind.Playback
@@ -77,7 +77,7 @@ B30,Playback speed 0.1x-8x,tak_viewer --bench-paging FRAMES FILE --bench-play SP
 B31,Play in reverse,tak_viewer --headless --screenshot OUT.png --reverse-playing FILE,partial,Picture of the pressed button. Nothing keeps playing.,manual
 B32,Working range (green),tak_viewer --headless --screenshot OUT.png --working-range A-B FILE,partial,Picture only. --only has no such flag.,Key.Set Work Start|Key.Set Work End|Key.Reset Work Range|Direct.owns_escape.Escape|Direct.field.Escape
 B33,"Edit range (yellow): V, B, Shift+V, Shift+B, drag",tak_viewer --headless --screenshot OUT.png --range A-B FILE,partial,Picture only. --only has no such flag.,Key.Set Edit Start|Key.Set Edit End|Key.Clear Edit Range|Key.Select Full Edit Range
-B34,"Jump to the next / previous gap of the selection (Z, Shift+Z)",tak_viewer --summary FILE --markers A --json,partial,The gap frames are readable. The jump in a window is not. No jump (sudden move) list exists in the GUI.,Key.Next Gap|Key.Previous Gap
+B34,"Jump to the next / previous gap of the selection (Z, Shift+Z)",tak_viewer --numbers FILE --markers A --gap-from F,partial,Reports complete gaps before and after F. No live jump.,Key.Next Gap|Key.Previous Gap
 B35,Select markers by name when opening,"tak_viewer --only --select A,B FILE",full,Unknown names are skipped without a message.,manual
 B36,"Change the selection in an open window (click, Ctrl, Shift, box, list, Esc)",,gap,Requires the live selection.,LabelingAction.SelectLabel|LabelingAction.SelectUnlabeled|LabelingAction.SelectTracks|tak_viewer::ui::panels.Select|Key.Clear or Cancel
 B37,Select every visible marker (Ctrl+A in 3D),tak_viewer --headless --screenshot OUT.png --select-visible FILE,partial,Picture only.,Key.Select All
@@ -92,7 +92,7 @@ B45,Centre of mass ball,tak_viewer --headless --screenshot OUT.png --com FILE,pa
 B46,"Hide or show file 1, 2, 3 of an overlay",tak_viewer --headless --screenshot OUT.png FILE --overlay FILE2 --hide 2,partial,Picture only.,EditorAction.ToggleShown|Key.Show or Hide Take|Key.Show or Hide File 2|Key.Show or Hide File 3
 B47,"Compare takes in numbers: moved points, label changes, slots",tak_viewer --check FILE FILE2 --out DIR,full,Command only. The GUI shows the difference as overlay rings and dashed curves.,manual
 B48,See takes laid over each other in 3D and in graphs,tak_viewer --headless --screenshot OUT.png FILE --overlay FILE2,partial,One frame per picture. Capture and check refuse overlays.,manual
-B49,Marker X/Y/Z curve values over the take,"tak_viewer --summary FILE --xyz A,B --frames START:END --json",partial,At most 8 names and 500 frames per call.,manual
+B49,Marker X/Y/Z curve values over the take,"tak_viewer --numbers FILE --markers A,B",full,Streams positions across the whole take.,manual
 B50,"Graph arrangement: rows x columns, which cells, enlarge, list","tak_viewer --headless --screenshot OUT.png --graph-cells 1x2:marker:NAME,com FILE",partial,Picture only.,GraphEdit.Click|GraphEdit.Joint|GraphEdit.Close|GraphEdit.Reshape|GraphEdit.Fill|GraphEdit.FillJoints|GraphEdit.Drop|GraphEdit.Move|GraphEdit.Lanes|GraphEdit.Enlarge|GraphEdit.List
 B51,"Ready layouts: Channels, Combined, Tracks, Force plates, EMG",tak_viewer --headless --screenshot OUT.png --graph-layout tracks FILE,partial,Picture only. Force plates and EMG only through --graph-cells or --device-fill.,GraphEdit.Load|Layout.Channels|Layout.Combined|Layout.Tracks|Layout.Force plates|Layout.EMG
 B52,"Save, load and delete named graph layouts",,gap,Preview draws the menu only. Layouts live in settings.,GraphPreset.Save|GraphPreset.Delete|Direct.shape_menu.Enter
@@ -108,8 +108,8 @@ B61,Choose a force plate and see its graph,tak_viewer --headless --screenshot OU
 B62,Force plate names and corner positions,tak_viewer --dump FILE OUT.json,full,,manual
 B63,"Centre of pressure, ground reaction force, free moment (per plate, combined)",tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,Command only. Also bin tak_biomech.,manual
 B64,"Joint angle curves (hip, knee, ankle)",tak_viewer --biomech FILE --vars angles --json OUT,full,Same angle code. Equality with the drawn curve was not run.,manual
-B65,Centre of mass curve (eight markers),tak_viewer --headless --screenshot OUT.png --graph-cells 1x1:com FILE,partial,"Picture only. --biomech com is another method (whole-body model), so its numbers are not the drawn ones. Series is in tak_core.",manual
-B66,COM directions follow walking (auto dir),tak_viewer --headless --screenshot OUT.png --graph-cells 1x1:com --com-auto-dir FILE,partial,Picture only. Direction code is in tak_core.,manual
+B65,Centre of mass curve (eight markers),tak_viewer --numbers FILE --display-com,full,Eight-marker series used by the graph.,manual
+B66,COM directions follow walking (auto dir),tak_viewer --numbers FILE --display-com,full,Reports graph direction and axis. Missing pelvis direction returns null.,manual
 B67,Pick the static and the skeleton,tak_viewer --biomech FILE --static STATIC --skeleton NAME,full,Without --static it searches the folder and reports the candidates.,manual
 B68,"Whole-body COM position, speed, acceleration / segment centres",tak_viewer --biomech FILE --vars com --json OUT.json,full,Command only.,manual
 B69,"Joint centres, segment poses, virtual inner points",tak_viewer --biomech FILE --internal --json OUT,full,Command only.,manual

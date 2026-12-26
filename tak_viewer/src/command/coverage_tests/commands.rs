@@ -80,7 +80,7 @@ impl<'a> Help<'a> {
                 | "--com" | "--com-auto-dir" | "--internal" | "--anatomy" | "--anatomy-xray"
                 | "--anatomy-stretch" | "--anatomy-panel" | "--anatomy-about" | "--comments"
                 | "--regions" | "--bench-record-actions" | "--shot-help" | "--shot-comment-types"
-                | "--ssh-save" | "--dry-run" => 0,
+                | "--display-com" | "--ssh-save" | "--dry-run" => 0,
                 _ if !viewer || self.commands.contains(flag) => 0,
                 _ => 1,
             };

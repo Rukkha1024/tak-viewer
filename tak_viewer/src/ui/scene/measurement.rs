@@ -1,7 +1,8 @@
 use crate::ui::theme;
 use crate::model::camera::View;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Stroke};
-use tak_core::geom::Vec3;
+use tak_core::geom::{angle_at, distance_mm, Vec3};
+pub use tak_core::geom::DISPLAY_MM_PER_UNIT;
 use tak_core::view_data::ViewData;
 
 impl crate::model::views::View {
@@ -11,9 +12,6 @@ impl crate::model::views::View {
         Measurement::at(self.data.as_deref()?, self.pb.frame, &self.ordered_selection())
     }
 }
-
-// Match the existing selected-marker XYZ display of ViewData positions.
-pub const DISPLAY_MM_PER_UNIT: f64 = 1000.0;
 
 #[derive(Clone, Copy)]
 pub struct Measurement {
@@ -32,7 +30,7 @@ impl Measurement {
         let angle = order.len() == 3;
         let value = match (points, angle) {
             ([Some(a), Some(b), Some(c)], true) => angle_at(a, b, c),
-            ([Some(a), Some(b), _], false) => Some(length(delta(a, b)) * DISPLAY_MM_PER_UNIT),
+            ([Some(a), Some(b), _], false) => distance_mm(a, b),
             _ => None,
         };
         Some(Self { points, angle, value })
@@ -77,21 +75,6 @@ impl Measurement {
             painter.galley(label.min, galley, theme::HUD_TEXT);
         }
     }
-}
-
-fn delta(a: Vec3, b: Vec3) -> [f64; 3] {
-    [a.x as f64 - b.x as f64, a.y as f64 - b.y as f64, a.z as f64 - b.z as f64]
-}
-
-fn length([x, y, z]: [f64; 3]) -> f64 { (x * x + y * y + z * z).sqrt() }
-
-fn angle_at(a: Vec3, b: Vec3, c: Vec3) -> Option<f64> {
-    let u = delta(a, b);
-    let v = delta(c, b);
-    if u == [0.0; 3] || v == [0.0; 3] { return None; }
-    let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-    let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    Some(length(cross).atan2(dot).to_degrees())
 }
 
 #[cfg(test)]

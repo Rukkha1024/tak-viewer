@@ -8,6 +8,10 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 |---|---|---|---|
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
 | `--dump`, `--dump-fast`, `tak_dump` | Reader object in requested file | 1 | 0 exported, 1 read/write failure, 2 arguments or protected extension |
+| `--numbers` | stdout JSON Lines, one object per frame with producer, schema, frame, coordinate_units, markers (name, kind, uid_hex, xyz_mm), missing (timeline names), missing_count. Optional distance_mm, angle_deg, gap_from, previous_gap and next_gap (inclusive pairs), display_com_8_xyz_mm, front_back (X/Z), facing (Along/Back/Turning). Missing values null. Along means +X or −Z. Separate from `--biomech` com_model = nine_segment. | 1 | 0 done, 1 I/O, 2 arguments |
+| `--numbers` sample fields | sample_status = valid, absent (no frame record), invalid (unusable coordinate). Only valid samples have xyz_mm. Both other states count toward missing for timeline markers. | 1 | As above |
+| `--numbers` display COM | graph_facing preserves the graph category. facing null without both recorded pelvis points. display_com_8_source = recorded, markers_filled, centre_filled or null. display_com_8_unavailable = multiple_skeletons, no_skeleton, no_trunk, missing_markers or null on success. | 1 | As above |
+| `--list-takes` | stdout JSON object with producer, schema, items (paths). No match gives empty items. | 1 | 0 done, 1 I/O, 2 arguments |
 | `--summary` | English text or `--json` array in input order, optional envelope | 1 in envelope | 0 exported, 1 read/write failure, 2 arguments |
 | `--biomech`, `tak_biomech` | One JSON object to stdout or an explicit file | `biomech/1` | 0 completed, 1 read/calculation/output failure, 2 arguments or protected destination |
 | `--headless --export-c3d` | New `.c3d` file and one line to stdout: `saved: PATH (N frames, N markers, N plates, N analog channels)`. Options and examples: `c3d-export.md` | C3D | 0 saved, 1 read/write failure, frames outside the take or existing file, 2 arguments |

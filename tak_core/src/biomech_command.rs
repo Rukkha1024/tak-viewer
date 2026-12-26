@@ -471,6 +471,7 @@ struct Warning<'a> {
 
 #[derive(Serialize)]
 struct Report<'a> {
+    com_model: &'static str,
     producer: Producer,
     schema: &'static str,
     source: Source<'a>,
@@ -609,6 +610,7 @@ fn report<'a>(
         }
     }
     Report {
+        com_model: "nine_segment",
         producer: PRODUCER,
         schema: "biomech/1",
         source: Source {

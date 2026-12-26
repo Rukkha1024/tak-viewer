@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.121.0 — 2026-12-27
+
+- Nothing on the screen changes. This version is for agents that work with the viewer through commands.
+- `--numbers` gives the coordinates of all markers for every frame, without the limit of 8 markers and 500 frames that `--summary` has.
+- It can add the distance of two markers, the angle of three, the missing markers of each frame, the gaps before and after a frame, and the center of mass that the 3D view draws.
+- A value that is not there is empty, never 0. The center of mass says if markers were filled in for it. The direction of the pelvis is empty when a pelvis marker it needs is missing.
+- `--list-takes` lists the takes of a folder. With `--find` it also looks in the folders inside.
+
 ## v0.119.0 — 2026-12-27
 
 - Nothing on the screen changes. This version is for agents that work with the viewer through commands.

@@ -108,6 +108,28 @@ pub(crate) mod vec3d {
     }
 }
 
+/// Scale for ViewData positions in the selected-marker XYZ display.
+pub const DISPLAY_MM_PER_UNIT: f64 = 1000.0;
+
+fn delta(a: Vec3, b: Vec3) -> [f64; 3] {
+    [a.x as f64 - b.x as f64, a.y as f64 - b.y as f64, a.z as f64 - b.z as f64]
+}
+
+/// Three-dimensional distance in the viewer's displayed mm.
+pub fn distance_mm(a: Vec3, b: Vec3) -> Option<f64> {
+    (a.is_finite() && b.is_finite()).then(|| vec3d::norm(delta(a, b)) * DISPLAY_MM_PER_UNIT)
+}
+
+/// Unsigned angle ABC in degrees, undefined when either ray has zero length.
+pub fn angle_at(a: Vec3, b: Vec3, c: Vec3) -> Option<f64> {
+    let u = delta(a, b);
+    let v = delta(c, b);
+    if !vec3d::finite(u) || !vec3d::finite(v) || u == [0.0; 3] || v == [0.0; 3] {
+        return None;
+    }
+    Some(vec3d::norm(vec3d::cross(u, v)).atan2(vec3d::dot(u, v)).to_degrees())
+}
+
 /// Reuse the ranking buffer across gaps. Always read from the original tracks.
 pub(crate) struct GapDonors {
     ranked: Vec<(f64, usize)>,
@@ -155,5 +177,25 @@ impl GapDonors {
             *slot = index;
         }
         Some((left, right, &self.indices[..count]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_measurements_distinguish_zero_and_missing() {
+        let origin = Vec3::default();
+        let a = v3(0.0, 3.0, 0.0);
+        let b = v3(0.0, 0.0, 4.0);
+        let missing = v3(f32::NAN, 0.0, 0.0);
+        assert_eq!(distance_mm(a, b), Some(5000.0));
+        assert_eq!(distance_mm(a, a), Some(0.0));
+        assert_eq!(distance_mm(a, missing), None);
+        assert_eq!(angle_at(a, origin, b), Some(90.0));
+        assert_eq!(angle_at(a, origin, a), Some(0.0));
+        assert_eq!(angle_at(a, a, b), None);
+        assert_eq!(angle_at(a, origin, missing), None);
     }
 }

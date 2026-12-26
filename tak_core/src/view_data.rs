@@ -353,6 +353,41 @@ pub fn gaps(frames: &[u32], first: i64, last: i64) -> Vec<(i64, i64)> {
     out
 }
 
+/// Same complete-gap search for saved trajectories and cached screen ranges.
+/// Ties keep the first marker in the selection's iteration order.
+pub fn closest_gap<G: AsRef<[(i64, i64)]>>(
+    selection: impl Iterator<Item = G>,
+    frame: i64,
+    forward: bool,
+) -> Option<(i64, i64)> {
+    selection.filter_map(|ranges| {
+        let gaps = ranges.as_ref();
+        if forward {
+            gaps.get(gaps.partition_point(|&(start, _)| start <= frame)).copied()
+        } else {
+            gaps.partition_point(|&(_, end)| end < frame).checked_sub(1)
+                .and_then(|at| gaps.get(at)).copied()
+        }
+    }).min_by_key(|&(start, end)| if forward { start } else { !end })
+}
+
+/// Search in file order without constructing a dense ViewData for a command.
+pub(crate) fn selected_gaps(take: &Take, indices: &[usize], frame: i64) -> [Option<(i64, i64)>; 2] {
+    let mut best = [None, None];
+    for &i in indices {
+        let ranges = gaps_from_segments(&segments(&take.trajectories[i].frames), take.start_frame, take.end_frame);
+        for (slot, forward) in best.iter_mut().zip([false, true]) {
+            *slot = closest_gap([slot.as_slice(), ranges.as_slice()].into_iter(), frame, forward);
+        }
+    }
+    best
+}
+
+pub(crate) fn counts_for_occlusion(kind: MarkerKind, has_template: bool) -> bool {
+    if has_template { kind == MarkerKind::Template }
+    else { !matches!(kind, MarkerKind::Unlabeled | MarkerKind::Unknown) }
+}
+
 pub(crate) fn detect_unit_scale(take: &Take) -> f32 {
     let mut values: Vec<f32> = take
         .trajectories
@@ -454,13 +489,7 @@ fn track(t: &Trajectory, start: i64, end: i64, scale: f32, runs: Option<&SharedV
         }
     }
     let segments = runs.cloned().unwrap_or_else(|| segments(&t.frames).into());
-    let mut cursor = start;
-    let mut gap_list = Vec::new();
-    for &(first, last) in segments.iter().skip_while(|&&(_, last)| last < start).take_while(|&&(first, _)| first <= end) {
-        if cursor < first { gap_list.push((cursor, first - 1)); }
-        cursor = last + 1;
-    }
-    if cursor <= end { gap_list.push((cursor, end)); }
+    let gap_list = gaps_from_segments(&segments, start, end);
     let in_range = if preview {
         segments.iter().map(|&(a, b)| (b - a + 1) as usize).sum()
     } else {
@@ -468,6 +497,17 @@ fn track(t: &Trajectory, start: i64, end: i64, scale: f32, runs: Option<&SharedV
     };
     let max_gap = gap_list.iter().map(|(a, b)| b - a + 1).max().unwrap_or(0);
     Track { span, dense: dense.into(), bounds, in_range, gaps: gap_list, max_gap, segments }
+}
+
+fn gaps_from_segments(segments: &[(i64, i64)], start: i64, end: i64) -> Vec<(i64, i64)> {
+    let mut cursor = start;
+    let mut gap_list = Vec::new();
+    for &(first, last) in segments.iter().skip_while(|&&(_, last)| last < start).take_while(|&&(first, _)| first <= end) {
+        if cursor < first { gap_list.push((cursor, first - 1)); }
+        cursor = last + 1;
+    }
+    if cursor <= end { gap_list.push((cursor, end)); }
+    gap_list
 }
 
 /// Preserve the original finite-value summation order without allocating one vector per row.
@@ -851,7 +891,7 @@ impl ViewData {
         let has_template = markers.iter().any(|m| m.kind == MarkerKind::Template);
         let labeled: Vec<&MarkerView> = markers
             .iter()
-            .filter(|m| if has_template { m.kind == MarkerKind::Template } else { !matches!(m.kind, MarkerKind::Unlabeled | MarkerKind::Unknown) })
+            .filter(|m| counts_for_occlusion(m.kind, has_template))
             .collect();
         let mut occlusion = if pose_frame.is_some() { Vec::new() } else { vec![0.0f32; n] };
         if !occlusion.is_empty() && !labeled.is_empty() {
@@ -1352,6 +1392,28 @@ mod tests {
                 }).collect();
                 assert_eq!(finite_mean(&row).map(f32::to_bits), reference(&row), "row length {len}");
             }
+        }
+    }
+
+    #[test]
+    fn selected_gap_skips_current_range_and_keeps_nearest_complete_gap() {
+        let channel = AnalogChannel { name: "A".into(), kind: "Analog".into(),
+            dim: 1, frames: vec![].into(), values: vec![].into() };
+        let mut take = analog_test_take(channel, None);
+        take.end_frame = 110;
+        let marker = |id: u8, frames: Vec<u32>| Trajectory {
+            uid: [id; 16], name: id.to_string(), parent_uid: None, slot_raw: None, slot: None,
+            kind: MarkerKind::Unlabeled, asset_uid: None, xyz: vec![[0.0; 3]; frames.len()].into(),
+            frames: frames.into(), raw16_sha256: String::new(), lenient_membership: false,
+        };
+        take.trajectories = vec![marker(1, vec![101, 102, 107, 108]), marker(2, vec![103, 104, 105, 106])];
+        let view = ViewData::build(take);
+        for (frame, forward, expected) in [
+            (100, false, None), (103, true, Some((107, 110))), (106, false, Some((100, 102))),
+            (104, true, Some((107, 110))), (110, true, None),
+        ] {
+            assert_eq!(selected_gaps(&view.take, &[0, 1], frame)[forward as usize], expected);
+            assert_eq!(closest_gap(view.markers.iter().map(|m| &m.gaps), frame, forward), expected);
         }
     }
 

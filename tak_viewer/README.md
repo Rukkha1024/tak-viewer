@@ -306,6 +306,20 @@ tak_viewer.exe --dump-fast file.takm out.json
 - `--verify-takm` defaults to a same-stem sibling `.tak` if present. With one input, `--source FILE` selects an explicit source and a bare final path selects the JSON output. With one or more inputs, use `--source-dir DIR` to resolve each recorded source basename and `--json FILE` for a named output. Choose one source override. Use `--envelope` for a versioned array wrapper.
 - `--to-takm --verify` checks each conversion against its actual source. Result fields and verdicts → [CLI outputs](../docs/cli-outputs.md#takm-verification).
 
+### Read frame numbers and find takes
+
+```text
+tak_viewer --numbers FILE [--markers A,B] [--frames a:b] [--distance A,B] [--angle A,B,C] [--gap-from N] [--display-com [--skeleton NAME|UID]]
+tak_viewer --list-takes DIR [--find TEXT]
+```
+
+Optional `--headless` before either command. Stdout only. Coordinates for every track and frame by default, no summary caps. Inclusive range. Exact names, all matching tracks. Measurements need unique names. Angle at B in degrees. Missing counts cover all template markers, falling back to other labeled markers when no template exists. Gap search uses selected tracks, all by default. With a cursor and no range, print the cursor frame. Display COM uses eight markers and pelvis facing. Biomechanics COM uses nine segments. Missing values print as null.
+
+For `--markers`, a whole track name takes precedence over splitting at commas. Use `uid:HEX` from uid_hex to select individual tracks, including in measurements.
+Use `--skeleton` with display COM to choose one person. Check graph_facing for the graph category even when facing lacks pelvis data.
+
+List one folder. Add `--find` for recursive filename substring search ignoring case. Skip unreadable subfolders like Explorer. Pass paths literally, without extra quotes inside the argument.
+
 ### Summarize takes
 
 ```text

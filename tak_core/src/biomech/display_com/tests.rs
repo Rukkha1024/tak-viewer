@@ -51,7 +51,7 @@ fn hide(
 }
 
 fn positions(points: &[Vec<Point>; TRACKING_COUNT], rate: f64) -> Vec<DisplayFrame> {
-    calculate(points, rate, &|| false).unwrap()
+    calculate(points, rate, &|| false, None).unwrap()
 }
 
 fn same_motion(actual: &[DisplayFrame], reference: &[DisplayFrame], range: std::ops::Range<usize>) {
@@ -128,7 +128,7 @@ fn no_neighbour_leaves_a_long_gap_open_and_partial_support_is_allowed() {
         &positions(&original, 100.0),
         40..90,
     );
-    assert!(calculate(&hidden, 100.0, &|| true).is_none());
+    assert!(calculate(&hidden, 100.0, &|| true, None).is_none());
 }
 
 fn read_synthetic(bytes: Vec<u8>) -> Take {
@@ -310,7 +310,7 @@ fn port_reference_bundle() {
             }
         }
         let start = Instant::now();
-        let result = calculate(&columns, rate, &|| false).unwrap();
+        let result = calculate(&columns, rate, &|| false, None).unwrap();
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         let mut max_mm: f64 = 0.0;
         let mut valid = 0;

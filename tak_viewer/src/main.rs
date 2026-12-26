@@ -73,7 +73,17 @@ fn main() -> eframe::Result<()> {
     if cpu_graphics::chosen() {
         cpu_graphics::load().unwrap_or_else(|error| cli_exit(1, &error));
     }
-    let mut args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args_os().map(|arg| arg.into_string()
+        .unwrap_or_else(|raw| cli_exit(2, &format!("명령에 글자로 표시할 수 없는 값이 있어요. ({raw:?})")))).collect();
+    let first = if args.get(1).is_some_and(|s| s == "--headless") { 2 } else { 1 };
+    match args.get(first).map(String::as_str) {
+        Some("--numbers") => std::process::exit(tak_core::numbers_command::run(&args[first + 1..], workspace::literal_path)),
+        Some("--list-takes") => {
+            command::takes::run(&args[first + 1..]).unwrap_or_else(|(code, error)| cli_exit(code, &error));
+            return Ok(());
+        }
+        _ => {}
+    }
     if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--anatomy-probe") {
         let result = anatomy::probe::run(&args[3..]);
         if let Err(error) = result { cli_exit(1, &error); }
@@ -457,6 +467,8 @@ fn usage() -> String {
         tak_core::takm::convert_folder::USAGE,
         comment_command::USAGE,
         window_command::USAGE,
+        tak_core::numbers_command::USAGE,
+        command::takes::USAGE,
         summary_command::USAGE,
         biomech_command::USAGE,
         tak_core::takm::USAGE,

@@ -74,10 +74,27 @@ pub fn display_series(
     scale: f32,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Result<DisplaySeries, Unavailable>> {
+    series_with_sources(take, selected, scale, cancelled, None)
+}
+
+/// Optional per-frame evidence for a headless export. No extra screen buffer.
+pub(crate) struct Evidence {
+    pub pelvis_recorded: bool,
+    pub all_recorded: bool,
+    pub centre_filled: bool,
+}
+
+pub(crate) fn series_with_sources(
+    take: &Take,
+    selected: Option<Uid>,
+    scale: f32,
+    cancelled: &dyn Fn() -> bool,
+    sources: Option<&mut Vec<Evidence>>,
+) -> Option<Result<DisplaySeries, Unavailable>> {
     let result = bind(take, selected, scale, cancelled);
     match result {
         Ok(Some(columns)) => {
-            let frames = calculate(&columns, take.frame_rate, cancelled)?;
+            let frames = calculate(&columns, take.frame_rate, cancelled, sources)?;
             let front_back = direction::front_back(&columns[0], &columns[1]);
             Some(Ok(DisplaySeries {
                 first_frame: take.start_frame,
@@ -265,6 +282,7 @@ fn calculate(
     columns: &[Vec<Point>; TRACKING_COUNT],
     rate: f64,
     cancelled: &dyn Fn() -> bool,
+    mut sources: Option<&mut Vec<Evidence>>,
 ) -> Option<Vec<DisplayFrame>> {
     let marker_limit = (rate * 0.5) as usize;
     let blind_limit = (rate * 0.25) as usize;
@@ -275,6 +293,10 @@ fn calculate(
     let count = columns[0].len();
     let mut com = Vec::with_capacity(count);
     let mut result = Vec::with_capacity(count);
+    if let Some(rows) = &mut sources {
+        rows.clear();
+        rows.reserve(count);
+    }
     for frame in 0..count {
         if frame % 1024 == 0 && cancelled() {
             return None;
@@ -289,6 +311,13 @@ fn calculate(
                 missing = Some(missing.map_or(part, |earlier: BodyPart| earlier.min(part)));
             }
         }
+        if let Some(rows) = &mut sources {
+            rows.push(Evidence {
+                pelvis_recorded: finite(columns[0][frame]) && finite(columns[1][frame]),
+                all_recorded: WEIGHTS.iter().all(|&(i, _, _)| finite(columns[i][frame])),
+                centre_filled: false,
+            });
+        }
         com.push(if missing.is_some() { MISSING } else { sum });
         result.push(missing.map_or_else(
             || DisplayFrame::Position(sum.map(|v| v as f32)),
@@ -300,6 +329,9 @@ fn calculate(
         for gap in gaps(&com) {
             if gap.start > 0 && gap.end < count && gap.len() <= blind_limit {
                 for frame in gap {
+                    if let Some(rows) = &mut sources {
+                        rows[frame].centre_filled = true;
+                    }
                     result[frame] = DisplayFrame::Position(full[frame].map(|value| value as f32));
                 }
             }

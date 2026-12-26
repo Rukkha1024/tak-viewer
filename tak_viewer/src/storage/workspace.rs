@@ -56,8 +56,13 @@ pub fn split_entries(dir: &Path, entries: Vec<RawEntry>) -> (Vec<PathBuf>, Vec<W
 
 /// Read one folder level (no recursion).
 pub(crate) fn list_dir(dir: &Path) -> Listing {
+    list_dir_with_names(dir, false)
+}
+
+/// Command output must identify a real path even when a lossy Explorer label would collide.
+pub(crate) fn list_dir_with_names(dir: &Path, strict: bool) -> Listing {
     if is_remote_root_key(dir) { return Listing::Failed("SSH 폴더는 서버 연결로 읽어요.".into()); }
-    match read_entries(dir, is_take_file, false, || false) {
+    match read_entries_inner(dir, is_take_file, false, || false, strict) {
         Err(e) => Listing::Failed(e.to_string()),
         Ok(entries) => {
             let (dirs, files) = split_entries(dir, entries);
@@ -70,11 +75,16 @@ pub(crate) fn list_dir(dir: &Path) -> Listing {
 /// count, broken links and links to folders do not. `folder_dates` = folders with their time too.
 /// Ends early once `stop` says so.
 pub(crate) fn read_entries(dir: &Path, wanted: impl Fn(&str) -> bool, folder_dates: bool, stop: impl Fn() -> bool) -> std::io::Result<Vec<RawEntry>> {
+    read_entries_inner(dir, wanted, folder_dates, stop, false)
+}
+
+fn read_entries_inner(dir: &Path, wanted: impl Fn(&str) -> bool, folder_dates: bool, stop: impl Fn() -> bool, strict: bool) -> std::io::Result<Vec<RawEntry>> {
     let mut entries = Vec::new();
     for e in std::fs::read_dir(dir)?.flatten() {
         if stop() { break; }
         let Ok(ft) = e.file_type() else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
+        let raw = e.file_name();
+        let name = raw.to_string_lossy().into_owned();
         let is_wanted = wanted(&name);
         let linked = if is_wanted && ft.is_symlink() {
             std::fs::metadata(e.path()).ok().filter(std::fs::Metadata::is_file)
@@ -82,6 +92,10 @@ pub(crate) fn read_entries(dir: &Path, wanted: impl Fn(&str) -> bool, folder_dat
             None
         };
         let is_file = is_wanted && (ft.is_file() || linked.is_some());
+        if strict && is_file && raw.to_str().is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                format!("파일 이름을 글자로 표시할 수 없어요. ({raw:?})")));
+        }
         if !(ft.is_dir() || is_file) {
             continue;
         }
@@ -759,6 +773,16 @@ impl Workspace {
 /// Pure string conversion of a pasted path. `distro` is used for Linux absolute paths.
 pub fn convert_path(input: &str, distro: &str) -> String {
     let s = input.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    convert_literal_path(s, distro)
+}
+
+/// Shell arguments are already unquoted. Never probe another WSL distribution.
+pub(crate) fn literal_path(input: &str) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(convert_literal_path(input, "Ubuntu")) }
+    else { PathBuf::from(input) }
+}
+
+pub(crate) fn convert_literal_path(s: &str, distro: &str) -> String {
     if s.starts_with("//") || s.starts_with(r"\\") {
         return s.replace('/', r"\");
     }

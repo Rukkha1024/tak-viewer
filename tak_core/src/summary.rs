@@ -105,6 +105,13 @@ pub struct CoordinateSample {
     pub xyz_mm: Option<[f64; 3]>,
 }
 
+pub(crate) const COORDINATE_UNITS: &str = "mm by viewer convention (coordinate unit unverified)";
+
+pub(crate) fn recorded_xyz(track: &Trajectory, frame: i64, scale: f32) -> Option<[f32; 3]> {
+    let i = track.frames.binary_search(&u32::try_from(frame).ok()?).ok()?;
+    Some(track.xyz[i].map(|v| v * scale))
+}
+
 impl Coordinates {
     pub fn read(take: &Take, names: &[String], frames: &[i64]) -> Result<Self, SummaryError> {
         let scale = view_data::detect_unit_scale(take);
@@ -115,12 +122,8 @@ impl Coordinates {
                 let samples = frames
                     .iter()
                     .map(|&frame| {
-                        let xyz_mm = u32::try_from(frame)
-                            .ok()
-                            .and_then(|frame| track.frames.binary_search(&frame).ok())
-                            .map(|i| track.xyz[i])
-                            .filter(view_data::display_sample_present)
-                            .map(|xyz| view_data::capture_xyz_mm(xyz.map(|v| v * scale)));
+                        let xyz_mm = recorded_xyz(track, frame, scale)
+                            .filter(view_data::display_sample_present).map(view_data::capture_xyz_mm);
                         CoordinateSample {
                             frame,
                             present: xyz_mm.is_some(),
@@ -144,7 +147,7 @@ impl Coordinates {
             }
         }
         Ok(Self {
-            coordinate_units: "mm by viewer convention (coordinate unit unverified)",
+            coordinate_units: COORDINATE_UNITS,
             trajectories,
         })
     }
