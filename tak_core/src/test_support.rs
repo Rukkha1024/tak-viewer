@@ -57,8 +57,43 @@ impl Drop for TempDir {
     }
 }
 
+/// Libtest names omit the crate component of the caller's module path.
+pub fn child_test(module: &str, function: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    let name = match module.split_once("::") {
+        Some((_, path)) => format!("{path}::{function}"),
+        None => function.to_owned(),
+    };
+    command.arg("--exact").arg(name)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    command
+}
+
+pub fn assert_one_passed(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.lines().any(|line|
+        line.starts_with("test result: ok. 1 passed; 0 failed;")),
+        "expected 1 passed, got {}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+}
+
 /// Close subprocess handles before the directory guard runs, including after assertions fail.
 pub struct ChildGuard(pub std::process::Child);
+impl ChildGuard {
+    pub fn assert_one_passed(&mut self) {
+        use std::io::Read;
+        let mut stdout = self.stdout.take().unwrap();
+        let mut stderr = self.stderr.take().unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| stderr.read_to_end(&mut err).unwrap());
+            stdout.read_to_end(&mut out).unwrap();
+        });
+        assert_one_passed(&std::process::Output {
+            status: self.wait().unwrap(), stdout: out, stderr: err,
+        });
+    }
+}
 impl std::ops::Deref for ChildGuard {
     type Target = std::process::Child;
     fn deref(&self) -> &Self::Target { &self.0 }
@@ -85,6 +120,14 @@ pub fn coordination_root() -> PathBuf { crate::takm::coordination_root() }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "expected 1 passed")]
+    fn child_rejects_zero_matches() {
+        let output = child_test(module_path!(), "no_such_child_test").output().unwrap();
+        assert!(output.status.success());
+        assert_one_passed(&output);
+    }
 
     #[test]
     fn scratch_cleanup_unwinds_after_open_file_handles() {

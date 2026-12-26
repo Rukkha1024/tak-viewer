@@ -1,6 +1,7 @@
 //! Local TAKM Comment commands. The viewer supplies path resolution and its Comment clock.
 
-use crate::cli_json::{Envelope, Version};
+use crate::cli_args::{self, CommandError};
+use crate::cli_json::{pretty_line, Envelope, Version};
 use crate::comment_types::TypeList;
 use crate::comments::{self, Comment, Event, Kind};
 use crate::tak::{fast_read::read_take_fast, is_take_path, MarkerKind, Take};
@@ -632,9 +633,7 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
 }
 
 pub fn json_output(value: &impl Serialize, output: Option<&Path>) -> Result<(), String> {
-    let mut json =
-        serde_json::to_vec_pretty(value).map_err(|e| format!("JSON을 만들지 못했어요. ({e})"))?;
-    json.push(b'\n');
+    let json = pretty_line(value).map_err(|e| format!("JSON을 만들지 못했어요. ({e})"))?;
     match output {
         Some(path) => crate::cli_json::replace_file(path, &json),
         None => io::stdout().lock().write_all(&json),
@@ -654,10 +653,7 @@ pub fn run_with_types(
 ) -> i32 {
     let command = match parse_args(args) {
         Ok(command) => command,
-        Err(reason) => {
-            eprintln!("{reason}\n{USAGE}");
-            return 2;
-        }
+        Err(reason) => return cli_args::finish(Err(CommandError::Argument(reason)), USAGE),
     };
     let result = match command {
         Command::Add {
@@ -696,13 +692,7 @@ pub fn run_with_types(
             batch_output(&report, list.envelope, output.as_deref()).map(|()| failed)
         })(),
     };
-    match result {
-        Ok(failed) => i32::from(failed),
-        Err(reason) => {
-            eprintln!("{reason}");
-            1
-        }
-    }
+    cli_args::finish(result.map(i32::from).map_err(CommandError::Failure), USAGE)
 }
 
 fn batch_output(

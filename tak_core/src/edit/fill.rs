@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 #[doc(hidden)]
 pub use super::pattern;
-#[path = "pattern/document_fill.rs"]
 mod document_fill;
 pub use document_fill::PreparedPattern;
 
@@ -1022,8 +1021,7 @@ mod numeric_crosscheck {
                         .map(|s| f64::from(s.xyz()[axis]))
                         .collect();
                     curves.push(
-                        super::super::smooth::crosscheck_butterworth(&values, 100.0, cutoff)
-                            .unwrap(),
+                        crate::signal::lowpass_full_mirror(&values, cutoff, 100.0).unwrap(),
                     );
                 }
                 let double: Vec<[f64; 3]> = (sa..=sb)

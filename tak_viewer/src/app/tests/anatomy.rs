@@ -1,0 +1,255 @@
+#[test]
+#[ignore = "requires a real converted walk and same-day static as test arguments"]
+fn anatomy_real_edit_and_jump() {
+    let paths: Vec<PathBuf> = std::env::args().filter(|arg| arg.ends_with(".takm")).map(PathBuf::from).collect();
+    assert_eq!(paths.len(), 2, "pass walking and static TAKM");
+    let source = std::fs::read(&paths[0]).unwrap();
+    let scratch = tak_core::test_support::TempDir::new("anatomy_real_edit");
+    let disposable = scratch.join(paths[0].file_name().unwrap());
+    std::fs::write(&disposable, &source).unwrap();
+    let ctx = egui::Context::default();
+    // Real marker edits are disabled during read-only command runs. Open a
+    // disposable copy in normal window mode and never invoke Save.
+    let mut app = TakViewerApp::build(&ctx, None, vec![disposable.clone()], None, None);
+    close_wait_until(&ctx, &mut app, |a| a.views[0].data.is_some() && !a.views[0].busy());
+    let frame = 418;
+    assert!(app.views[0].pb.first <= frame && frame < app.views[0].pb.last);
+    app.views[0].pb.set_frame(frame, 0.);
+    app.settings.scene.anatomy = true;
+    app.show_pane(Pane::Anatomy);
+    app.anatomy_panel.file_id = Some(app.views[0].file_id);
+    app.choose_body_static(0, paths[1].clone());
+    let ready = |a: &TakViewerApp| {
+        a.anatomy_driver.as_ref().is_some_and(|d| d.ready(&a.views[0]))
+            && !a.marker_job_running(0) && a.views[0].edit_refresh.is_none()
+    };
+    close_wait_until(&ctx, &mut app, ready);
+    let pose = |a: &TakViewerApp| {
+        let v = &a.views[0];
+        let anatomy = v.anatomy.as_ref().expect("anatomy ready");
+        assert_eq!(anatomy.frame_index, v.pb.frame);
+        anatomy.frame.pose.matrices.clone()
+    };
+    let initial = pose(&app);
+    // Exercise the actual panel cells, then the scene's marker-first pointer route.
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let glutes = text_rects(&out, "Glutes")[0];
+    click_at(&ctx, &mut app, glutes.center());
+    let both = app.anatomy_panel.pick.expect("name picked both sides");
+    assert_eq!(both.side, None);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let left = text_rects(&out, "L").into_iter()
+        .find(|rect| (rect.center().y - glutes.center().y).abs() < 4.).unwrap();
+    click_at(&ctx, &mut app, left.center());
+    assert_eq!(app.anatomy_panel.pick, Some(crate::anatomy::panel::Pick { row: both.row, side: Some(0) }));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
+    assert!(app.anatomy_panel.pick.is_none());
+    let (point, group, muscle, marker_point, marker_index) = {
+        let v = &app.views[0];
+        let rect = v.scene_rect;
+        let camera = v.cam.view(rect);
+        let projected = scene::project_markers(&camera, v.data.as_ref().unwrap(), frame, &app.settings.scene, &v.selected);
+        let bounds = egui::Rect::from_points(&projected.iter().map(|p| p.pos).collect::<Vec<_>>());
+        let anatomy = v.anatomy.as_ref().unwrap();
+        let mut hit = None;
+        'points: for y in [0.45, 0.35, 0.55, 0.25, 0.65, 0.75] {
+            for x in [0.5, 0.4, 0.6, 0.3, 0.7] {
+                let point = egui::pos2(bounds.left() + bounds.width()*x, bounds.top() + bounds.height()*y);
+                if scene::pick(&projected, point).is_none() {
+                    if let Some(id) = anatomy.renderer.pick(&anatomy.frame, &camera, rect, point) {
+                        let index = anatomy.renderer.catalog.index(id).unwrap();
+                        hit = Some((point, index));
+                        break 'points;
+                    }
+                }
+            }
+        }
+        let (point, index) = hit.expect("a real visible anatomy surface away from markers");
+        let group = anatomy.renderer.catalog.cycle(None, index);
+        let muscle = anatomy.renderer.catalog.cycle(group, index);
+        let marker = projected.iter().find(|p| rect.contains(p.pos)).unwrap();
+        (point, group, muscle, marker.pos, scene::pick(&projected, marker.pos).unwrap())
+    };
+    click_at(&ctx, &mut app, point);
+    assert_eq!(app.anatomy_panel.pick, group, "first real scene click picks a group");
+    let scene = app.views[0].anatomy.as_ref().unwrap();
+    assert_eq!(scene.pick_name.as_deref(), Some(scene.renderer.catalog.rows[group.unwrap().row].name.as_str()));
+    click_at(&ctx, &mut app, point);
+    assert_eq!(app.anatomy_panel.pick, muscle, "second real scene click picks a structure");
+    click_at(&ctx, &mut app, point);
+    assert_eq!(app.anatomy_panel.pick, None, "third real scene click clears the pick");
+    click_at(&ctx, &mut app, marker_point);
+    assert!(app.views[0].selected.contains(&marker_index), "marker priority");
+    assert_eq!(app.anatomy_panel.pick, None);
+    app.views[0].clear_selection();
+    println!("anatomy real panel name/L, Esc, three scene clicks and marker priority passed");
+    app.show_pane(Pane::Graph);
+    app.views[0].graph.layout = Some(crate::model::graph_cells::Layout::stacked(vec![
+        crate::model::graph_cells::Cell::Joint { joint: crate::model::graph_cells::Joint::Hip, side: crate::model::graph_cells::Side::L },
+    ]));
+    for _ in 0..4 { frame_with(&ctx, &mut app, vec![]); }
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let hip = text_rects(&out, "L Hip")[0].center();
+    let out = click_at(&ctx, &mut app, hip);
+    let scene = app.views[0].anatomy.as_ref().unwrap();
+    let index = |id: &str| scene.renderer.model.structures.iter().position(|s| s.id == id).unwrap();
+    assert_eq!(scene.frame.layer_visible, [false, true, false, false]);
+    assert_eq!(scene.frame.paint[index("hip_bone_l")].rgba, [1., 212./255., 132./255., 1.]);
+    assert_eq!(scene.frame.paint[index("femur_l")].rgba, [216./255., 137./255., 50./255., 1.]);
+    assert!(!scene.frame.paint[index("lumbar_vertebrae")].selected);
+    let hip = text_rects(&out, "L Hip")[0].center();
+    click_at(&ctx, &mut app, hip);
+    let scene = app.views[0].anatomy.as_ref().unwrap();
+    assert_eq!(scene.frame.layer_visible, [true; 4]);
+    assert!(app.anatomy_panel.joint.is_none());
+    assert!(app.views[1].anatomy.is_none());
+    println!("angle graph click tints pelvis and left thigh; second click restores layers");
+    let far = app.views[0].pb.last - 20;
+    assert!((far - frame).abs() > 96);
+    let start = Instant::now();
+    app.views[0].pb.set_frame(far, 0.);
+    close_wait_until(&ctx, &mut app, ready);
+    let _ = pose(&app);
+    println!("anatomy jump {frame} -> {far}: {:.2} ms", start.elapsed().as_secs_f64()*1000.);
+    app.views[0].pb.set_frame(frame, 0.);
+    close_wait_until(&ctx, &mut app, ready);
+    assert_eq!(pose(&app), initial, "returning to the same frame reproduces its pose");
+    let index = app.views[0].data.as_ref().unwrap().markers.iter().position(|m| m.name == "LASI").unwrap();
+    app.views[0].select(index, false);
+    app.views[0].set_range(frame, frame);
+    frame_with(&ctx, &mut app, vec![]);
+    app.quiet();
+    app.history.undo.clear();
+    let revision = app.views[0].data.as_ref().unwrap().edit_revision;
+    app.unlabel_selected(&ctx, 0);
+    assert!(app.marker_job_running(0), "edit refused: {:?}", app.takm_note);
+    close_wait_until(&ctx, &mut app, |a| a.views[0].data.as_ref().unwrap().edit_revision != revision && ready(a));
+    let edited = pose(&app);
+    assert_eq!(edited.len(), initial.len());
+    undo_key(&ctx, &mut app);
+    close_wait_until(&ctx, &mut app, ready);
+    assert_eq!(pose(&app), initial, "marker undo restores the original pose");
+    // Move both front/back pairs between their declared labels in one edit.
+    // The real application path must publish the new head for the same frame.
+    use std::sync::Arc;
+    use tak_core::edit::{AffectedFrames, EditPatch, EditResult, RawSample, TrackChange};
+    let snapshot = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
+    let number = u32::try_from(frame).unwrap();
+    let track = |name| {
+        let before = snapshot.tracks().find(|t| t.name == name && t.label.is_some()).unwrap().clone();
+        let index = before.samples.binary_search_by_key(&number, |s| s.frame()).unwrap();
+        (before, index)
+    };
+    let mut changes = Vec::new();
+    for (front, back) in [("LFHD", "LBHD"), ("RFHD", "RBHD")] {
+        let (a, i) = track(front);
+        let (b, j) = track(back);
+        for (before, index, point) in [
+            (a.clone(), i, b.samples[j].xyz()),
+            (b, j, a.samples[i].xyz()),
+        ] {
+            let mut after = (*before).clone();
+            Arc::make_mut(&mut after.samples)[index] = RawSample::new(number, point);
+            changes.push(TrackChange { uid: before.uid, before: Some(before), after: Some(Arc::new(after)) });
+        }
+    }
+    let selection = app.views[0].edit_selection_state();
+    let result = EditResult { tracks: changes.len(), samples: changes.len(), ..Default::default() };
+    let patch = EditPatch::prepare(&snapshot, changes, selection.clone(), selection,
+        AffectedFrames { first: number, last: number }, result).unwrap();
+    let head = app.views[0].anatomy.as_ref().unwrap().renderer.model.joints.iter()
+        .position(|j| j.name == "head").unwrap();
+    app.commit_marker_edit(0, Arc::new(patch)).unwrap();
+    close_wait_until(&ctx, &mut app, ready);
+    let renamed = pose(&app);
+    let trace: f32 = renamed[head].iter().zip(initial[head]).map(|(a, b)| {
+        a[..3].iter().zip(&b[..3]).map(|(x, y)| x * y).sum::<f32>()
+    }).sum();
+    assert!(trace < 0., "front/back name exchange must turn the head over");
+    assert_eq!(app.views[0].pb.frame, frame);
+    undo_key(&ctx, &mut app);
+    close_wait_until(&ctx, &mut app, ready);
+    assert_eq!(pose(&app), initial, "one undo restores the original head and all other bones");
+    assert!(app.settings.scene.anatomy);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), source, "inspection did not write the take");
+    assert_eq!(std::fs::read(&disposable).unwrap(), source, "the edit stayed in memory");
+    println!("anatomy head relabel and single undo restored {} matrices on the same frame; source bytes unchanged", initial.len());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a real converted walk and same-day static as test arguments"]
+fn anatomy_real_gpu_timing() {
+    *crate::anatomy::driver::POSE_TRACE.lock().unwrap() = Some(Vec::new());
+    *crate::anatomy::driver::GAP_TRACE.lock().unwrap() = Some(Vec::new());
+    let paths: Vec<PathBuf> = std::env::args().filter(|arg| arg.ends_with(".takm")).map(PathBuf::from).collect();
+    assert!(matches!(paths.len(), 2 | 5), "pass the primary walking/static pair and optionally three more walking takes");
+    let mut takes = vec![paths[0].clone()];
+    takes.extend(paths[2..].iter().cloned());
+    let panes = takes.len();
+    let ctx = egui::Context::default();
+    let mut gl = crate::anatomy::offscreen::Context::new([1600, 960]).unwrap();
+    let start = Instant::now();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 960.));
+    let mut app = TakViewerApp::build(&ctx, None, takes, None, None);
+    app.set_command_run();
+    let mut draw = |app: &mut TakViewerApp| {
+        let output = ctx.run(crate::command::headless::frame_input(screen, start, vec![]), |ctx| app.frame(ctx));
+        gl.draw(&ctx, output);
+    };
+    let began = Instant::now();
+    while app.views.iter().take(panes).any(|view| view.data.is_none() || view.busy()) {
+        draw(&mut app);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.active = 0;
+    println!("GPU actual app {panes} pane(s) files ready {:.2} ms", began.elapsed().as_secs_f64()*1000.);
+    app.choose_body_static(0, paths[1].clone());
+    for mode in ["off", "solid", "xray"] {
+        app.settings.scene.anatomy = mode != "off";
+        app.settings.scene.anatomy_display.xray = mode == "xray";
+        if mode != "off" {
+            app.show_pane(Pane::Anatomy);
+            app.anatomy_panel.file_id = Some(app.views[0].file_id);
+        }
+        for view in app.views.iter_mut().take(panes) {
+            view.pb.set_frame(380.clamp(view.pb.first, view.pb.last), 0.);
+        }
+        let began = Instant::now();
+        let mut first_use_max = 0_f64;
+        loop {
+            let at = Instant::now();
+            draw(&mut app);
+            first_use_max = first_use_max.max(at.elapsed().as_secs_f64() * 1000.);
+            if mode == "off" || app.views[0].anatomy.as_ref().is_some_and(|a| a.frame_index == 380) { break; }
+            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", app.anatomy_driver.as_ref().and_then(|d| d.error.as_ref()));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("GPU actual app {panes} pane(s) {mode} first ready {:.2} ms, largest draw {:.2} ms",
+            began.elapsed().as_secs_f64() * 1000., first_use_max);
+        // The bounded pose cache can hold this whole frame range. Warm its first horizon.
+        std::thread::sleep(Duration::from_millis(220));
+        let mut times = Vec::new();
+        let mut ready = 0;
+        for frame in 380_i64..451 {
+            for view in app.views.iter_mut().take(panes) {
+                view.pb.set_frame(frame.clamp(view.pb.first, view.pb.last), 0.);
+            }
+            let at = Instant::now();
+            draw(&mut app);
+            times.push(at.elapsed().as_secs_f64()*1000.);
+            if app.views[0].anatomy.as_ref().is_some_and(|a| a.frame_index == frame) { ready += 1; }
+            else if mode != "off" { println!("GPU pose missed {panes} {mode} {frame}"); }
+        }
+        println!("GPU actual app {panes} pane(s) {mode}: {} frames ready={ready}, mean {:.2} ms, max {:.2} ms",
+            times.len(), times.iter().sum::<f64>()/times.len() as f64, times.iter().copied().fold(0., f64::max));
+    }
+    println!("pose_trace columns=frame,fit_ms,finish_ms,pack_ms,gap_ms,publish_ms,park_ms");
+    for row in crate::anatomy::driver::POSE_TRACE.lock().unwrap().take().unwrap() {
+        println!("pose_trace {row:?}");
+    }
+    for row in crate::anatomy::driver::GAP_TRACE.lock().unwrap().take().unwrap() {
+        println!("gap_trace {row:?}");
+    }
+}

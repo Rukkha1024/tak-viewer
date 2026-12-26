@@ -4,12 +4,14 @@
 //! ("Perspective", marker count, frame readout, axis triad).
 //! Mouse (Motive): left click = select, left drag = box select (Ctrl adds), right drag =
 //! orbit, middle drag = pan, wheel = zoom. A left click on a force plate (no marker there)
-//! chooses / un-chooses that plate for its floating graph (`graph_float.rs`).
+//! chooses / un-chooses that plate for its floating graph (`ui/graph/float.rs`).
+pub mod measurement;
 
 use super::input::{self, PrimaryNavigation};
 use super::theme;
-use super::scene_measurement::Measurement;
-use crate::camera::{Camera, Preset, View};
+use crate::ui::scene::measurement::Measurement;
+use crate::model::camera::{Camera, Preset, View};
+use crate::model::body::com::Frame as ComFrame;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -19,6 +21,7 @@ use tak_core::view_data::{GroupKind, ViewData};
 
 /// Settings default marker size 14 mm -> radius 7 mm.
 pub const MARKER_RADIUS_M: f32 = 0.007;
+const COM_RADIUS_M: f32 = 0.035;
 pub const PICK_MIN_PX: f32 = 7.0;
 /// Settings default History Length 250 frames.
 pub const HISTORY_FRAMES: i64 = 250;
@@ -29,6 +32,8 @@ const HUD_BAND: f32 = 64.0;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SceneOptions {
+    pub anatomy: bool,
+    pub anatomy_display: crate::anatomy::panel::Display,
     pub grid: bool,
     pub axes: bool,
     pub names: bool,
@@ -41,6 +46,7 @@ pub struct SceneOptions {
     pub asset_names: bool,
     pub history: bool,
     pub marker_colors: bool,
+    pub center_of_mass: bool,
     pub measurements: bool,
     /// History trail length in frames (Motive default 250).
     pub trail_frames: i64,
@@ -51,6 +57,8 @@ pub struct SceneOptions {
 impl Default for SceneOptions {
     fn default() -> Self {
         SceneOptions {
+            anatomy: false,
+            anatomy_display: Default::default(),
             grid: true,
             axes: true,
             names: false,
@@ -62,6 +70,7 @@ impl Default for SceneOptions {
             asset_names: true,
             history: true,
             marker_colors: true,
+            center_of_mass: false,
             measurements: true,
             trail_frames: HISTORY_FRAMES,
             trail_all: false,
@@ -91,6 +100,8 @@ fn marker_click(modifiers: egui::Modifiers) -> MarkerClick {
 
 #[derive(Default)]
 pub struct SceneOutput {
+    /// Drag owner and start of this view in the layer's paint list.
+    pub orbit: Option<(egui::Id, usize)>,
     /// Left click without drag: Some(marker) or None (empty space).
     pub clicked: Option<Option<usize>>,
     pub marker_click: MarkerClick,
@@ -106,6 +117,34 @@ pub struct SceneOutput {
     /// Left click without Ctrl on no marker but inside this force plate (as drawn): choose or
     /// un-choose it. `clicked` is then `Some(None)`; the marker selection stays.
     pub plate: Option<usize>,
+    /// Visible anatomy structure ID, after marker priority.
+    pub anatomy_pick: Option<String>,
+}
+
+fn com_ball(view: &View, center: Vec3) -> Option<(Pos2, f32, f32)> {
+    let (pos, depth) = view.project(center)?;
+    Some((pos, depth, view.radius_px(COM_RADIUS_M, depth)))
+}
+
+fn com_stroke(painter: &egui::Painter, view: &View, center: Vec3, floor_y: f32, ball: Option<(Pos2, f32, f32)>) {
+    let floor = v3(center.x, floor_y, center.z);
+    if let Some((mut start, end)) = view.project_segment(center, floor) {
+        let delta = end - start;
+        let length = delta.length();
+        let inset = ball.map_or(0.0, |(_, _, radius)| radius);
+        if length > inset {
+            start += delta * (inset / length);
+            painter.line_segment([start, end], Stroke::new(1.25, Color32::from_rgba_unmultiplied(255, 154, 60, 191)));
+        }
+    }
+    if let Some((dot, _)) = view.project(floor) {
+        painter.circle_filled(dot, 4.0, Color32::from_rgb(255, 154, 60));
+    }
+}
+
+fn paint_com_ball(painter: &egui::Painter, (pos, _, radius): (Pos2, f32, f32)) {
+    painter.circle(pos, radius, Color32::from_rgba_unmultiplied(255, 154, 60, 128),
+        Stroke::new(1.5, Color32::from_rgb(255, 154, 60)));
 }
 
 /// Box selection: markers whose drawn center lies inside the box from `from` to `to`
@@ -304,19 +343,21 @@ fn plates(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, cho
     quads
 }
 
-fn sticks(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, standard: bool) {
-    sticks_in(painter, view, data, frame, standard, None);
+fn sticks(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, standard: bool, opacity: f32) {
+    sticks_in(painter, view, data, frame, standard, None, opacity);
 }
 
 /// The sticks of `data` at `frame`; a stick whose end marker is missing is not drawn. `one` =
 /// one stroke for all of them (the laid-over file's thin white lines, plan step 8), else each in
 /// its own color.
-fn sticks_in(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, standard: bool, one: Option<Stroke>) {
+fn sticks_in(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, standard: bool, one: Option<Stroke>, opacity: f32) {
     for s in data.sticks.iter().filter(|s| standard || !s.standard) {
         let a = s.a.iter().find_map(|&m| data.markers[m].position(frame));
         let b = s.b.iter().find_map(|&m| data.markers[m].position(frame));
         if let (Some(a), Some(b)) = (a, b) {
-            line3(painter, view, a, b, one.unwrap_or_else(|| Stroke::new(1.6_f32, theme::color(s.color))));
+            let mut stroke = one.unwrap_or_else(|| Stroke::new(1.6_f32, theme::color(s.color)));
+            if opacity < 1. { stroke.color = stroke.color.gamma_multiply(opacity); }
+            line3(painter, view, a, b, stroke);
         }
     }
 }
@@ -361,8 +402,11 @@ fn asset_pill(painter: &egui::Painter, center: Pos2, text: &str) {
 /// What of the two files of a view with a file laid over it (plan step 7) is drawn.
 #[derive(Clone, Copy)]
 pub struct Layers<'a> {
+    pub playing: bool,
+    pub export: bool,
     /// The view's own file: its markers (and sticks, trail, names, asset tags) are drawn.
     pub own: bool,
+    pub anatomy: Option<&'a crate::anatomy::SceneFrame>,
     /// The laid-over file shown, and its frame: its markers as white rings (and its sticks as
     /// thin white lines, plan step 8).
     pub overlays: [Option<(&'a ViewData, i64)>; 2],
@@ -370,7 +414,7 @@ pub struct Layers<'a> {
 
 impl Default for Layers<'_> {
     fn default() -> Self {
-        Layers { own: true, overlays: [None; 2] }
+        Layers { own: true, overlays: [None; 2], anatomy: None, playing: false, export: false }
     }
 }
 
@@ -387,7 +431,7 @@ pub const OVERLAY_RING_W: f32 = 1.5;
 /// `TakViewerApp::scene_tab`); `row` = the part of that tab row right of the name tag, where
 /// the 3D takes the mouse too (`Rect::NOTHING` = none; the tab under the name tag keeps its own).
 /// `tag` = size of the name tag at its top-left corner, kept free of HUD text (zero = none).
-/// `covers` = the open floating graphs over this 3D (`graph_float.rs`): HUD items at the
+/// `covers` = the open floating graphs over this 3D (`ui/graph/float.rs`): HUD items at the
 /// bottom that one would hide are drawn just above it. `plate` = the chosen force plate
 /// (bright edge). `layers` = a second file laid over this one (plan step 7): whether this file's
 /// markers are shown (hidden ones are not drawn and cannot be clicked: no sticks, trail, names
@@ -420,6 +464,7 @@ pub fn show(
     legacy_capture: bool,
     follow_target: Option<Vec3>,
     layers: Layers,
+    com: Option<ComFrame>,
 ) -> SceneOutput {
     let (_, mut response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     if row.is_positive() {
@@ -428,6 +473,17 @@ pub fn show(
         row_ui.set_clip_rect(row);
         response = response.union(row_ui.interact(row, response.id.with("tab_row"), Sense::click_and_drag()));
     }
+    show_response(ui, response, rect, tag, covers, data, frame, cam, opts, selected,
+        primary, measurement, plate, capture_label, legacy_capture, follow_target, layers, com)
+}
+
+pub(crate) fn show_response(
+    ui: &mut Ui, response: egui::Response, rect: Rect, tag: egui::Vec2, covers: &[Rect],
+    data: Option<&ViewData>, frame: i64, cam: &mut Camera, opts: &SceneOptions,
+    selected: &BTreeSet<usize>, primary: Option<usize>, measurement: Option<Measurement>,
+    plate: Option<usize>, capture_label: Option<&str>, legacy_capture: bool,
+    follow_target: Option<Vec3>, layers: Layers, com: Option<ComFrame>,
+) -> SceneOutput {
     let mut out = SceneOutput::default();
 
     // Mouse (Motive): left click / left drag box = select markers, right drag = orbit
@@ -436,6 +492,18 @@ pub fn show(
     let navigation = input::primary_navigation(ui, &response);
     let primary_drag = response.dragged_by(PointerButton::Primary);
     let orbit = response.dragged_by(PointerButton::Secondary) || (primary_drag && navigation == Some(PrimaryNavigation::Orbit));
+    // egui waits until it can distinguish a drag from a click. Include the first
+    // few points when the drag starts, and never integrate a second time on a sizing pass.
+    let delta = if ui.ctx().output(|o| o.num_completed_passes > 0) {
+        egui::Vec2::ZERO
+    } else if orbit && response.drag_started() {
+        ui.input(|i| i.pointer.interact_pos().zip(i.pointer.press_origin()))
+            .map_or(delta, |(pos, origin)| pos - origin)
+    } else { delta };
+    if response.dragged_by(PointerButton::Secondary) {
+        let start = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.next_idx().0));
+        out.orbit = ui.ctx().dragged_id().map(|id| (id, start));
+    }
     if orbit && delta != egui::Vec2::ZERO {
         cam.orbit(delta.x, delta.y);
     }
@@ -510,15 +578,26 @@ pub fn show(
     let plate_quads = if opts.plates { plates(&painter, &view, data, frame, plate) } else { Vec::new() };
     // This file's markers hidden (name tag 1 / key 1): nothing of them is drawn or clicked.
     let own = layers.own;
+    let requested = layers.anatomy.filter(|a| own && a.frame.layer_visible.iter().any(|&visible| visible));
+    let anatomy = requested.filter(|layer| {
+        if layers.export && crate::anatomy::cpu_capture(painter.ctx()) {
+            layer.renderer.paint(&painter, &layer.frame, &view, rect);
+            true
+        } else {
+            let moving = !layers.export && (layers.playing || layer.frame_index != frame || ((orbit || pan) && delta != egui::Vec2::ZERO));
+            layer.paint_live(&painter, &view, rect, frame, data.take.frame_rate, data.edit_revision, moving)
+        }
+    });
+    let stick_opacity = if anatomy.is_some() { 0.35 } else { 1. };
     // Plan step 8: the laid-over file's sticks, thin white, under everything of this file.
     if opts.sticks {
         for ((od, of), color) in layers.overlays.into_iter().zip(theme::OVERLAY_COLORS)
             .filter_map(|(source, color)| source.map(|source| (source, color))) {
-            sticks_in(&painter, &view, od, of, opts.standard_sticks, Some(Stroke::new(OVERLAY_STICK_W, color)));
+            sticks_in(&painter, &view, od, of, opts.standard_sticks, Some(Stroke::new(OVERLAY_STICK_W, color)), stick_opacity);
         }
     }
     if own && opts.sticks {
-        sticks(&painter, &view, data, frame, opts.standard_sticks);
+        sticks(&painter, &view, data, frame, opts.standard_sticks, stick_opacity);
         if opts.standard_sticks && data.sticks.iter().any(|s| s.standard) {
             painter.text(
                 rect.left_top() + vec2(10.0, note_y + if show_follow { 16.0 } else { 0.0 }),
@@ -545,7 +624,17 @@ pub fn show(
 
     let mut projected = if own { project_markers(&view, data, frame, opts, selected) } else { Vec::new() };
     projected.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ball = if let Some(ComFrame::Position { center, floor_y }) = com {
+        let ball = com_ball(&view, center);
+        com_stroke(&painter, &view, center, floor_y, ball);
+        ball
+    } else {
+        None
+    };
     for p in &projected {
+        if ball.is_some_and(|(_, depth, _)| depth >= p.depth) {
+            paint_com_ball(&painter, ball.take().expect("COM ball"));
+        }
         let m = &data.markers[p.marker];
         let color = if opts.marker_colors || m.kind == MarkerKind::Unlabeled { theme::color(m.color) } else { theme::LABELED_DEFAULT };
         marker_dot(&painter, p.pos, p.radius, color);
@@ -554,6 +643,9 @@ pub fn show(
         } else if selected.contains(&p.marker) {
             painter.circle_stroke(p.pos, p.radius + 3.0, Stroke::new(2.0_f32, theme::SELECT_SECONDARY));
         }
+    }
+    if let Some(ball) = ball {
+        paint_com_ball(&painter, ball);
     }
     // The laid-over file: white rings over the dots (a marker in the same place in both files is
     // a dot with a white edge; one that differs stands apart). Not in `projected`: never clicked.
@@ -590,9 +682,17 @@ pub fn show(
         }
     }
 
-    let hover = response.hover_pos()
+    let hover_pos = if orbit || pan { None } else { response.hover_pos() };
+    let hover = hover_pos
         .filter(|p| legacy_capture || !covers.iter().any(|cover| cover.contains(*p)))
         .and_then(|p| pick(&projected, p));
+    if let Some(layer) = anatomy.filter(|_| hover.is_none()) {
+        if let Some(pointer) = hover_pos.filter(|p| !covers.iter().any(|cover| cover.contains(*p))) {
+            if let Some(name) = &layer.pick_name {
+                name_tag(&painter, pointer + vec2(10., -7.), name, theme::HUD_TEXT, 13.);
+            }
+        }
+    }
     for p in &projected {
         let m = &data.markers[p.marker];
         let labeled = !matches!(data.groups[m.group].kind, GroupKind::Unlabeled);
@@ -609,8 +709,16 @@ pub fn show(
         }
     }
     if let Some(measurement) = measurement.filter(|_| own) {
-        let _span = crate::bench_timing::span("scene.measurement_paint");
+        let _span = crate::platform::bench_timing::span("scene.measurement_paint");
         measurement.paint(&painter, &view);
+    }
+
+    if let Some(ComFrame::Unavailable(reason)) = com {
+        let notes_above = u8::from(show_follow) + u8::from(own && opts.sticks
+            && opts.standard_sticks && data.sticks.iter().any(|stick| stick.standard));
+        let pos = rect.left_top() + vec2(10.0, note_y + 16.0 * f32::from(notes_above));
+        let font = FontId::proportional(12.0);
+        painter.text(pos, Align2::LEFT_TOP, reason.text(), font, Color32::from_gray(140));
     }
 
     // Left drag: selection box (translucent fill + outline) while dragging.
@@ -628,6 +736,16 @@ pub fn show(
     let mut click = |at: Pos2| {
         if gesture == MarkerClick::Ignore { return; }
         let marker = pick(&projected, at);
+        if marker.is_none() && gesture == MarkerClick::Plain {
+            let hit = anatomy.and_then(|layer| layer.pick_live(&view, rect, at)).or_else(|| {
+                let layer = requested.filter(|a| a.frame_index == frame && !layers.playing)?;
+                layer.renderer.pick(&layer.frame, &view, rect, at)
+            });
+            if let Some(id) = hit {
+                out.anatomy_pick = Some(id.to_owned());
+                return;
+            }
+        }
         out.clicked = Some(marker);
         out.marker_click = gesture;
         out.plate = if marker.is_none() && gesture == MarkerClick::Plain { pick_plate(&plate_quads, at) } else { None };
@@ -783,11 +901,26 @@ mod tests {
     }
 
     #[test]
+    fn com_radius_uses_true_scale_at_two_distances() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut camera = Camera::default();
+        let mut radius = Vec::new();
+        for distance in [1.25, 10.0] {
+            camera.distance = distance;
+            let (_, _, projected) = com_ball(&camera.view(rect), camera.pivot).unwrap();
+            let expected = 0.035 * rect.height() / (2.0 * (camera.fov_y / 2.0).tan() * distance);
+            assert!((projected - expected).abs() < 0.001);
+            radius.push(projected);
+        }
+        assert!((radius[0] / radius[1] - 8.0).abs() < 0.001);
+    }
+
+    #[test]
     fn right_click_point_passes_the_context_target_to_the_app() {
         use eframe::egui::{Event, Modifiers, RawInput};
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        let data = crate::views::sample_data("scene.tak", &["M"]);
+        let data = crate::model::views::sample_data("scene.tak", &["M"]);
         let selected = BTreeSet::from([0]);
         let state = std::cell::RefCell::new((Camera::default(), Rect::NOTHING, SceneOutput::default()));
         let render = |events: Vec<Event>| {
@@ -797,7 +930,7 @@ mod tests {
                     state.1 = ui.max_rect();
                     let rect = state.1;
                     state.2 = show(ui, rect, Rect::NOTHING, vec2(0.0, 0.0), &[], Some(&data), 0, &mut state.0,
-                        &SceneOptions::default(), &selected, Some(0), None, None, None, false, None, Layers { own: true, overlays: [None; 2] });
+                        &SceneOptions::default(), &selected, Some(0), None, None, None, false, None, Layers::default(), None);
                 });
             })
         };

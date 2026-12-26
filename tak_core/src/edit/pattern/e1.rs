@@ -2,7 +2,7 @@
 
 mod evaluate;
 
-use super::math::{add, norm, scale, sub};
+use super::math::{add, mean_point, norm, scale, sub};
 use super::rows::Rows;
 use super::{finite, Gap, Packet, Point, Prediction, MISSING};
 use evaluate::{Calibration, FitCache};
@@ -483,7 +483,7 @@ pub(super) fn handover(
         let step = if steps.is_empty() {
             [0.0; 3]
         } else {
-            evaluate::mean_point(&steps)
+            mean_point(&steps)
         };
         let jump = sub(sub(points[b], points[b - 1]), step);
         let share = (nr * nr) as f64 / (nl * nl + nr * nr) as f64;
@@ -495,7 +495,7 @@ pub(super) fn handover(
         if span.len() == 1 {
             let edges: Vec<_> = shifts[k].into_iter().flatten().collect();
             if !edges.is_empty() {
-                span[0] = add(span[0], evaluate::mean_point(&edges));
+                span[0] = add(span[0], mean_point(&edges));
             }
             continue;
         }

@@ -1,0 +1,123 @@
+//! Visual3D joint angles from the pelvis and the leg frames of the official marker set.
+
+use super::inputs::{SampleClock, Series, VariableResult};
+use super::model::geometry::V;
+use super::model::{Side, TrackedModel};
+use super::registry::{AngleJoint, ComputeKey, VariableSpec, VARIABLES};
+
+mod geometry;
+pub(crate) use geometry::unavailable_geometry;
+
+pub const METHOD: &str = "visual3d/joint-angle-xyz/2342969/official-set-legs";
+
+type Axes = [V; 3]; // X, Y, Z columns in LAB
+type Degrees = [f64; 3];
+
+pub struct AngleVariable {
+    pub spec: &'static VariableSpec,
+    pub series: Result<AngleSeries, String>,
+}
+
+pub struct AngleSeries {
+    pub public: Series,
+    pub raw: Series,
+}
+
+pub struct AngleOutput {
+    pub angles: Vec<AngleVariable>,
+    pub geometry: Vec<VariableResult<f64>>,
+}
+
+impl AngleSeries {
+    fn new(clock: SampleClock, samples: usize) -> Self {
+        Self {
+            public: Series::with_capacity(clock, 3, samples),
+            raw: Series::with_capacity(clock, 3, samples),
+        }
+    }
+}
+
+fn relative_degrees(reference: Axes, moving: Axes) -> Degrees {
+    let r = reference.map(|axis| moving.map(|v| axis.dot(v)));
+    // CLI_anything calls scipy's intrinsic XYZ extraction on this relative rotation.
+    let cos_y = r[0][0].hypot(r[0][1]);
+    let y = r[0][2].atan2(cos_y);
+    let (x, z) = if cos_y <= 1e-7 {
+        // The equivalent singular representation retains X and sets Z to zero.
+        (r[2][1].atan2(r[1][1]), 0.)
+    } else {
+        ((-r[1][2]).atan2(r[2][2]), (-r[0][1]).atan2(r[0][0]))
+    };
+    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+}
+
+fn public_signs(side: Side, joint: AngleJoint, mut values: Degrees) -> Degrees {
+    for (value, sign) in values.iter_mut().zip(joint.component_signs(side)) {
+        *value *= f64::from(sign);
+    }
+    values
+}
+
+fn append_angles(series: &mut AngleSeries, side: Side, joint: AngleJoint, raw: Option<Degrees>) {
+    let missing = [f32::NAN; 3];
+    series
+        .raw
+        .push(&raw.map_or(missing, |row| row.map(|v| v as f32)));
+    series.public.push(&raw.map_or(missing, |row| {
+        public_signs(side, joint, row).map(|v| v as f32)
+    }));
+}
+
+/// Use the complete model clock. Geometry and angles share the same angle poses.
+pub(crate) fn compute_with_geometry(
+    model: &TrackedModel<'_>,
+    selected: &[&VariableSpec],
+) -> AngleOutput {
+    let clock = model.clock;
+    let count = model.frame_count();
+    let mut outputs: Vec<_> = VARIABLES
+        .iter()
+        .filter_map(|spec| {
+            let ComputeKey::Angle(side, joint) = spec.compute else {
+                return None;
+            };
+            let (moving, reference) = joint.segments(side);
+            let series = model
+                .calibration
+                .angle_segment_ready(reference)
+                .and_then(|()| model.calibration.angle_segment_ready(moving))
+                .map(|()| AngleSeries::new(clock, count))
+                .map_err(str::to_owned);
+            Some((AngleVariable { spec, series }, side, joint))
+        })
+        .collect();
+    let mut geometry = geometry::tracks(selected, clock, count, &outputs);
+    for index in 0..count {
+        let mut valid = 0;
+        for (output, side, joint) in &mut outputs {
+            if let Ok(series) = &mut output.series {
+                let (moving, reference) = joint.segments(*side);
+                let raw = model
+                    .angle_pose(reference, index)
+                    .zip(model.angle_pose(moving, index))
+                    .map(|(reference, moving)| {
+                        relative_degrees(reference.axes_lab.map(V), moving.axes_lab.map(V))
+                    });
+                append_angles(series, *side, *joint, raw);
+                if raw.is_some() {
+                    valid |= geometry::angle_bit(*side, *joint);
+                }
+            }
+        }
+        for track in &mut geometry {
+            track.append(model, index, valid);
+        }
+    }
+    AngleOutput {
+        angles: outputs.into_iter().map(|(output, ..)| output).collect(),
+        geometry: geometry.into_iter().map(|track| track.result).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

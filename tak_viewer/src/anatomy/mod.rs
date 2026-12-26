@@ -1,0 +1,500 @@
+//! Shared anatomy scene input, projection, depth drawing and picking.
+mod cpu;
+pub(crate) mod driver;
+pub(crate) mod panel;
+mod gpu;
+mod look;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod offscreen;
+pub(crate) mod probe;
+mod tests;
+
+use crate::model::camera::{View, NEAR};
+use eframe::egui::{self, ColorImage, Pos2, Rect};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tak_core::anatomy::{Layer, Model, Pose, Vertex};
+use tak_core::geom::{v3, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Solid,
+    Xray,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    /// sRGB and shading strength. Visibility is separate from shading.
+    pub rgba: [f32; 4],
+    pub visible: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub pose: Arc<Pose>,
+    /// One entry per Model::structures, in that order.
+    pub paint: Arc<[Paint]>,
+    pub mode: Mode,
+    pub layer_visible: [bool; 4],
+    pub lower_only: bool,
+    pub row_values: Arc<[[Option<f32>; 2]]>,
+    /// Stretch intensity before copying it to surface fascia.
+    pub direct_stretch: Arc<[f32]>,
+}
+
+#[derive(Clone, Copy)]
+struct Surface {
+    color: [f32; 4],
+    layer: Layer,
+    solid: bool,
+}
+
+impl Frame {
+    pub fn new(model: &Model, pose: Arc<Pose>) -> Self {
+        Self {
+            pose,
+            paint: default_paint(model),
+            mode: Mode::Solid,
+            layer_visible: [true; 4],
+            lower_only: false,
+            row_values: Arc::from([]),
+            direct_stretch: Arc::from([]),
+        }
+    }
+}
+
+fn default_paint(model: &Model) -> Arc<[Paint]> {
+        model
+            .structures
+            .iter()
+            .map(|s| {
+                let rgb = model.default_colors[s.layer as usize].map(|c| c as f32 / 255.);
+                Paint {
+                    rgba: [rgb[0], rgb[1], rgb[2], 1.],
+                    visible: true,
+                    selected: false,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+}
+
+impl Frame {
+    fn surface(&self, model: &Model, cell: u16) -> Option<Surface> {
+        let index = model.cells.get(cell as usize).copied().flatten()?;
+        let paint = self.paint.get(index)?;
+        let layer = model.structures[index].layer;
+        if !self.layer_visible[layer as usize]
+            || (self.lower_only && !model.lower_cells[cell as usize])
+            || (self.mode == Mode::Xray && model.filler_cells[cell as usize])
+        {
+            return None;
+        }
+        let mut color = paint.rgba;
+        if self.mode == Mode::Solid {
+            if let Some(deep) = model.patch_deep[cell as usize]
+                .iter()
+                .filter_map(|&i| self.paint.get(i))
+                .find(|p| p.selected && p.visible)
+            {
+                // Inherit the pick color without undoing the cover's reduced shading.
+                let strength = color[3].min(deep.rgba[3]);
+                color = deep.rgba;
+                color[3] = strength;
+            }
+        }
+        let solid = paint.selected || (self.mode == Mode::Xray && paint.rgba[3] < 1.);
+        if self.mode == Mode::Xray && solid {
+            color[3] = model.shown_alone;
+        }
+        paint.visible.then(|| Surface {
+            color,
+            layer,
+            solid,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pass {
+    layer: Option<Layer>,
+    xray: bool,
+}
+
+impl Pass {
+    fn accepts(self, surface: Surface) -> bool {
+        match self.layer {
+            Some(layer) => surface.layer == layer && !surface.solid,
+            None => !self.xray || surface.solid || surface.layer == Layer::Bones,
+        }
+    }
+}
+
+fn passes(mode: Mode) -> impl Iterator<Item = Pass> {
+    let xray = mode == Mode::Xray;
+    [
+        None,
+        Some(Layer::Muscles),
+        Some(Layer::Connective),
+        Some(Layer::Shell),
+    ]
+    .into_iter()
+    .take(if xray { 4 } else { 1 })
+    .map(move |layer| Pass { layer, xray })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Projection {
+    rows: [[f32; 4]; 4],
+    /// Right, up and towards the camera.
+    axes: [Vec3; 3],
+    eye: Vec3,
+    orthographic: bool,
+    /// Metres per pixel, multiplied by physical image height (per metre of distance in perspective).
+    pixel_height: f32,
+}
+
+impl Projection {
+    fn new(view: &View, rect: Rect) -> Self {
+        let row = |axis: Vec3, scale: f32, offset: f32| {
+            [
+                axis.x * scale,
+                axis.y * scale,
+                axis.z * scale,
+                offset - axis.dot(view.eye) * scale,
+            ]
+        };
+        let sx = 2. * view.focal_px / rect.width();
+        let sy = 2. * view.focal_px / rect.height();
+        let rows = if let Some(distance) = view.orthographic_distance() {
+            [
+                row(view.right, sx / distance, 0.),
+                row(view.up, sy / distance, 0.),
+                row(view.forward, 1. / 4096., 0.),
+                [0., 0., 0., 1.],
+            ]
+        } else {
+            let far = 4096.;
+            [
+                row(view.right, sx, 0.),
+                row(view.up, sy, 0.),
+                row(
+                    view.forward,
+                    (far + NEAR) / (far - NEAR),
+                    -2. * far * NEAR / (far - NEAR),
+                ),
+                row(view.forward, 1., 0.),
+            ]
+        };
+        Self {
+            rows,
+            axes: [view.right, view.up, view.forward * -1.],
+            eye: view.eye,
+            orthographic: view.orthographic_distance().is_some(),
+            pixel_height: rect.height() / view.focal_px * view.orthographic_distance().unwrap_or(1.),
+        }
+    }
+    fn clip(self, p: Vec3) -> [f32; 4] {
+        self.rows
+            .map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3])
+    }
+    fn towards_eye(self, p: Vec3) -> Vec3 {
+        if self.orthographic { self.axes[2] } else { (self.eye - p).normalized() }
+    }
+    fn metres_per_pixel(self, p: Vec3, height: f32) -> f32 {
+        let distance = if self.orthographic { 1. } else { (self.eye - p).dot(self.axes[2]) };
+        self.pixel_height * distance / height
+    }
+}
+
+fn skin(v: &Vertex, pose: &Pose) -> Option<(Vec3, Vec3)> {
+    let mut p = [0.; 3];
+    let mut n = [0.; 3];
+    for (j, w) in v.joints.into_iter().zip(v.weights) {
+        if w <= 0. {
+            continue;
+        }
+        if !*pose.visible.get(j as usize)? {
+            return None;
+        }
+        let m = &pose.matrices[j as usize];
+        for k in 0..3 {
+            let r = m[k];
+            p[k] += w * (r[0] * v.position[0] + r[1] * v.position[1] + r[2] * v.position[2] + r[3]);
+            n[k] += w * (r[0] * v.normal[0] + r[1] * v.normal[1] + r[2] * v.normal[2]);
+        }
+    }
+    Some((Vec3::from_arr(p), Vec3::from_arr(n)))
+}
+
+pub struct Renderer {
+    picker: cpu::Picker,
+    contacts: Vec<Vec<usize>>,
+    #[cfg(windows)]
+    trial: Mutex<gpu::Trial>,
+    // Only the UI touches the front. The worker never acquires this mutex.
+    front: Mutex<Option<cpu::Front>>,
+    stage: gpu::Stage,
+    pub model: Arc<Model>,
+    pub catalog: panel::Catalog,
+    pub default_paint: Arc<[Paint]>,
+    gpu: Mutex<Option<gpu::Gpu>>,
+    repaint: Mutex<Option<egui::Context>>,
+    timings: Option<Arc<Mutex<Vec<gpu::Timing>>>>,
+}
+
+/// The scene owner publishes the new pose only for the matching displayed file/frame.
+pub struct SceneFrame {
+    pub file_id: usize,
+    pub frame_index: i64,
+    pub renderer: Arc<Renderer>,
+    pub frame: Frame,
+    pub original: Frame,
+    pub decoration: Option<(panel::Display, Option<panel::Pick>, Option<panel::JointFocus>)>,
+    pub pick_name: Option<String>,
+}
+
+pub(crate) use cpu::{nearby, Status};
+#[cfg(windows)]
+pub(crate) use gpu::device_started;
+
+impl SceneFrame {
+    /// Two crossing triangles as the anatomy of this file and frame.
+    #[cfg(test)]
+    pub(crate) fn sample(file_id: usize, frame_index: i64) -> Self {
+        let (renderer, frame) = tests::crossing();
+        Self { file_id, frame_index, renderer, original: frame.clone(), frame, decoration: None, pick_name: None }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn measure_device(&self, ctx: &egui::Context, view: View, rect: Rect) {
+        gpu::Trial::measure(&self.renderer,ctx,&self.frame,view,rect);
+    }
+
+    pub(crate) fn pick_live(&self, view: &View, rect: Rect, at: Pos2) -> Option<&str> {
+        let front = self.renderer.front.try_lock().ok()?;
+        let cell = front.as_ref()?.hit(rect, at, Projection::new(view,rect))? as usize;
+        let model = &self.renderer.model;
+        if model.filler_cells[cell] || self.frame.surface(model, cell as u16).is_none() { return None; }
+        Some(&model.structures[model.cells[cell]?].id)
+    }
+
+    pub(crate) fn paint_live(&self, painter: &egui::Painter, view: &View, rect: Rect,
+        frame: i64, rate: f64, revision: Option<tak_core::edit::Revision>, playing: bool) -> bool {
+        if !rect.is_positive() || !self.frame.pose.matches(&self.renderer.model) { return false; }
+        let Ok(mut slot) = self.renderer.front.try_lock() else { return false; };
+        let front = slot.get_or_insert_with(|| cpu::Front::new(self.renderer.model.clone()));
+        #[cfg(windows)]
+        if !cpu_capture(painter.ctx()) {
+            let ppp = painter.ctx().pixels_per_point();
+            let size = [(rect.max.x*ppp).round() as i32 - (rect.min.x*ppp).round() as i32,
+                        (rect.max.y*ppp).round() as i32 - (rect.min.y*ppp).round() as i32];
+            let ready = self.renderer.gpu.try_lock().is_ok_and(|g| g.as_ref().is_some_and(|g| g.prepared(size)));
+            if ready && front.direct(self.frame_index, frame, rate, playing) {
+                self.renderer.paint(painter,&self.frame,view,rect);
+                return true;
+            }
+        }
+        front.draw(self, painter, view, rect, frame, rate, revision, playing)
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        self.renderer.front.try_lock().ok().and_then(|f| f.as_ref().map(|p| p.status)).unwrap_or_default()
+    }
+}
+
+static RETIRED: Mutex<Vec<gpu::Gpu>> = Mutex::new(Vec::new());
+static RETIRE_PENDING: AtomicBool = AtomicBool::new(false);
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if let Some(gpu) = self.gpu.get_mut().unwrap().take() {
+            RETIRED.lock().unwrap().push(gpu);
+            RETIRE_PENDING.store(true, Ordering::Release);
+            if let Some(ctx) = self.repaint.get_mut().unwrap().take() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+/// Queue GL deletion on the current context even if the source pane was closed or hidden.
+pub fn retire_gpu(ctx: &egui::Context) {
+    if !RETIRE_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.add(egui::PaintCallback {
+        rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1., 1.)),
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(|_, painter| {
+            let gl = painter.gl();
+            let mut retired = RETIRED.lock().unwrap();
+            let mut i = 0;
+            while i < retired.len() {
+                if retired[i].belongs_to(gl) {
+                    unsafe {
+                        retired.swap_remove(i).destroy(gl);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            RETIRE_PENDING.store(!retired.is_empty(), Ordering::Release);
+        })),
+    });
+}
+
+// Built once on the calibration worker. Patch cells belong to their covering structure.
+fn rest_contacts(model: &Model) -> Vec<Vec<usize>> {
+    use std::collections::{HashMap, HashSet};
+    const STEP: f32 = 0.005;
+    let mut grid = HashMap::<[i32; 3], Vec<(usize, [f32; 3])>>::new();
+    let mut contacts = vec![HashSet::new(); model.structures.len()];
+    for vertex in &model.vertices {
+        let Some(i) = model.cells[vertex.structure as usize] else { continue };
+        let p = vertex.position;
+        let key = p.map(|v| (v / STEP).floor() as i32);
+        let [x, y, z] = key;
+        for a in x-1..=x+1 {
+            for b in y-1..=y+1 {
+                for c in z-1..=z+1 {
+                    let Some(bucket) = grid.get(&[a, b, c]) else { continue };
+                    for &(j, q) in bucket {
+                        if i == j { continue; }
+                        let d2 = (p[0]-q[0]).powi(2) + (p[1]-q[1]).powi(2) + (p[2]-q[2]).powi(2);
+                        if d2 <= STEP * STEP {
+                            contacts[i].insert(j);
+                            contacts[j].insert(i);
+                        }
+                    }
+                }
+            }
+        }
+        grid.entry(key).or_default().push((i, p));
+    }
+    contacts.into_iter().map(|set| set.into_iter().collect()).collect()
+}
+
+impl Renderer {
+    pub fn new(model: Arc<Model>) -> Arc<Self> {
+        Self::with_timings(model, None)
+    }
+    fn with_timings(model: Arc<Model>, timings: Option<Arc<Mutex<Vec<gpu::Timing>>>>) -> Arc<Self> {
+        Arc::new(Self {
+            picker: cpu::Picker::new(&model),
+            contacts: rest_contacts(&model),
+            #[cfg(windows)]
+            trial: Mutex::new(gpu::Trial::default()),
+            front: Mutex::new(None),
+            stage: gpu::Stage::Complete,
+            catalog: panel::Catalog::new(&model),
+            default_paint: default_paint(&model),
+            model,
+            gpu: Mutex::new(None),
+            repaint: Mutex::new(None),
+            timings,
+        })
+    }
+    pub fn pick(&self, frame: &Frame, view: &View, rect: Rect, pointer: Pos2) -> Option<&str> {
+        if !rect.contains(pointer) || !frame.pose.matches(&self.model) {
+            return None;
+        }
+        let projection = Projection::new(view, rect);
+        let pixel = [pointer.x - rect.left(), pointer.y - rect.top()];
+        let hit = self.picker.pick(
+            &self.model,
+            frame,
+            projection,
+            [rect.width(), rect.height()],
+            pixel,
+        )?;
+        let index = self.model.cells[hit as usize]?;
+        Some(&self.model.structures[index].id)
+    }
+    pub fn image(&self, frame: &Frame, view: &View, rect: Rect, size: [usize; 2]) -> ColorImage {
+        cpu::image(&self.model, frame, Projection::new(view, rect), size)
+    }
+    pub fn paint(
+        self: &Arc<Self>,
+        painter: &egui::Painter,
+        frame: &Frame,
+        view: &View,
+        rect: Rect,
+    ) {
+        if !rect.is_positive() || !frame.pose.matches(&self.model) {
+            return;
+        }
+        if cpu_capture(painter.ctx()) {
+            let ppp = painter.ctx().pixels_per_point();
+            let size = [
+                (rect.width() * ppp).round().max(1.) as usize,
+                (rect.height() * ppp).round().max(1.) as usize,
+            ];
+            let texture = painter.ctx().load_texture(
+                "anatomy",
+                self.image(frame, view, rect, size),
+                egui::TextureOptions::NEAREST,
+            );
+            painter.image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+            return;
+        }
+        {
+            let mut repaint = self.repaint.lock().unwrap();
+            if repaint.is_none() {
+                *repaint = Some(painter.ctx().clone());
+            }
+        }
+        let renderer = self.clone();
+        let frame = frame.clone();
+        let projection = Projection::new(view, rect);
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                let gl = painter.gl();
+                let mut gpu = renderer.gpu.lock().unwrap();
+                let mut timing = renderer.timings.as_ref().map(|_| gpu::Timing::default());
+                if gpu.is_none() {
+                    let start = timing.as_ref().map(|_| std::time::Instant::now());
+                    match unsafe { gpu::Gpu::new(gl, &renderer.model, renderer.stage) } {
+                        Ok(created) => *gpu = Some(created),
+                        Err(error) => {
+                            eprintln!("Anatomy graphics: {error}");
+                            return;
+                        }
+                    }
+                    if let (Some(timing), Some(start)) = (&mut timing, start) {
+                        timing.built = true;
+                        timing.build_ms = start.elapsed().as_secs_f64() * 1000.;
+                    }
+                }
+                if let Some(gpu) = gpu.as_mut() {
+                    unsafe { gpu.paint(gl, &renderer.model, &frame, projection, info, timing.as_mut()) };
+                    if let Some(delay) = gpu.refine_after() {
+                        if let Some(ctx) = renderer.repaint.lock().unwrap().as_ref() {
+                            ctx.request_repaint_after(delay);
+                        }
+                    }
+                }
+                if let (Some(timings), Some(timing)) = (&renderer.timings, timing) {
+                    timings.lock().unwrap().push(timing);
+                }
+            })),
+        });
+    }
+}
+
+pub fn cpu_capture(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("anatomy.cpu"))).unwrap_or(false)
+}
+
+pub fn use_cpu(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("anatomy.cpu"), true));
+}

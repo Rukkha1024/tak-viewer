@@ -1,5 +1,61 @@
 # 변경 사항
 
+## v0.108.2 — 2026-12-26
+
+- `Help → Check for Updates…` no longer reports a failure after a good update on Windows. The viewer now takes the install folder from the build script it just ran, so it checks and restarts the viewer that was really built.
+- An update counts as done only when the installed viewer reports the version of the downloaded source. An older viewer left in the folder no longer passes.
+- If you update from v0.104.1 or older with a public copy, that old viewer can still show the failure message one last time. Close it and open the viewer again: the new version is there.
+
+## v0.108.1 — 2026-12-26
+
+- Biomechanics reports skip static recordings made on a different day and try the next candidate. If you specify a mismatched recording or no suitable candidate remains, the report gives both dates and leaves the affected angles unavailable.
+- Dump, help image, SSH workspace and benchmark image commands protect recordings when an output path links to them. Ordinary output folder rules stay the same.
+- Automatic screenshots use the final tab colors immediately. The interactive viewer keeps its layout, controls and animation.
+- Grouped the viewer and reader files by task. Shared vector, filter and gap-filling calculations. Smooth and graph filters retain their current end rules.
+- Added checks for damaged files, missing tests and incomplete public exports.
+
+## v0.108.0 — 2026-12-25
+
+- Every row of the Anatomy list has an eye. Click it to hide or show that muscle, bone or whole group, left and right together. This is the way to see deep muscles: hide what lies over them.
+- `Show all` and the number of hidden rows appear above the list while something is hidden. Ctrl+Z and Ctrl+Y work on the eyes. Everything is on again when the viewer starts.
+- A click in 3D goes through hidden parts to what is behind. Muscles that come into view lose the dark shade of the ones that covered them.
+- Obliques and Lower back are now under `Core`, the hand group is under `Upper body` and the foot group under `Lower body`.
+- New command option `--anatomy-hide` for pictures.
+
+## v0.107.0 — 2026-12-24
+
+- New `Anatomy` button in the top bar, also `View → Anatomy`: muscles, bones, tendons and fasciae, and the head stand on your markers in 3D. It starts off.
+- The body takes its size from the static of the same person and day. You type nothing. The viewer looks for the static in the folder of the take, `Pick Static…` lets you choose one. A static recorded on another day than the take is not used, and the viewer names both days. The joint angles follow the same rule.
+- The bones follow the marker names as they are in the file. A wrong name makes the body look wrong: with front and back of the head exchanged, the head stands upside down. Correct the name and the body is right at once. The viewer never changes a marker or a file for this.
+- A thin line joins a marker to the body when it stands more than 21 mm off the skin: gray for the usual distance at that place, amber for the rest. `Marker Gaps` turns the lines off.
+- Short hints in the Anatomy panel: check the front and back names of the head, pelvis markers that look low, names in the static that cannot be in that order.
+- The panel lists the muscles by group, with search, left and right. Click a muscle in 3D or in the list to mark it red. `Muscles`, `Bones`, `Tendons and fasciae` and `Head` can be hidden one by one. `X-ray` shows the bones through the muscles. `Stretch` colors leg muscles that are longer than in the static.
+- With Anatomy on, click the name of a joint angle graph to see only its two bones in color.
+- With the 16-marker lower body set you see the pelvis and legs only. When a knee, ankle, foot or wrist marker is missing for more than half a second, that limb is hidden until the marker is back.
+- Leg length is an estimate from the markers. Against a tape the rule was within about 2 cm for half of 54 people, and 7 cm or more off for one in twenty. The trunk is drawn without clothes, so markers on chest, back and pelvis stand a little off it.
+- The viewer also opens on a computer without a graphics driver, and Anatomy works there.
+- Fixed: after a click in a GRAPH cell that was not drawn yet, a key such as `C` could edit the selected marker instead of the clicked one. Now nothing is changed and the status line says why.
+- Model: human-muscle-rig by Robin Neubauer, adapted from BodyParts3D, CC BY 4.0. See `Help → About TAK Viewer…`.
+
+## v0.106.0 — 2026-12-24
+
+- GRAPH list, `Body` title: new small button `auto dir` for `Center of Mass`. It is off at first, and the viewer remembers your choice.
+- With `auto dir` on, a file in which the person walks both ways shows AP rising on the way there and on the way back. ML plus is the same side of the body both ways. UD does not change.
+- Gray bands mark the turns. AP and ML have no line and no value there.
+- On the way back the AP and ML numbers are turned around the middle of the walked path. They are not positions in the lab. A blue `auto dir` beside the cell name tells you so.
+- A file in which the person faces one way only stays as it is, also with the button on.
+- More files now get the names AP and ML instead of X and Z, also with the button off. 60 % of the frames must fit an axis, before it was 80 %. So walks with long turns get names too.
+
+## v0.105.0 — 2026-12-24
+
+- `View → 3D View → Center of Mass (COM)` shows the body's center as an orange 7 cm ball. A line goes down to a dot at the height of the force plate. It starts off.
+- The ball uses eight markers: C7, CLAV, both ASIS, both knees and both ankles. When some of them are hidden for up to 50 frames (at 100 Hz), it goes on smoothly. At the start and end of a file it stays hidden until the markers are there. You cannot click it, and it is never saved in a file.
+- GRAPH has a `Body` group in its list. `Center of Mass` draws the same center in mm, also with the ball off.
+- Its three lines are named AP (front-back), ML (side to side) and UD (up-down) when the pelvis markers show that the person faces along an axis of the file. If not, they are X, Y and Z. Plus and minus of the named lines match the lab's C3D files, so the line on file Z has the opposite sign of a marker's Z line.
+- `Hip`, `Knee` and `Ankle` draw the joint angles in degrees, left and right apart. `Fill grid` shows all six. The lines are plain X, Y and Z.
+- Joint angles need a static file of the same person and day. They use only the markers of the official Motive set: pelvis, KNE, ANK, HEE and TOE. Your own inner knee and ankle markers change nothing, and the static needs none. Read X, the bend. Y and Z rest on an assumption about how the leg is turned. The viewer looks for the static in the folder of the take. If there is none, `Pick Static…` in the graph lets you choose one.
+- New command `--biomech FILE` writes center of mass, center of pressure, ground force and joint angles as numbers. It opens no window and changes no take.
+
 ## v0.104.1 — 2026-12-23
 
 - A closed panel opens again where it was: same place, same width, same tab order. This works for all seven panels, however you close them, in any order, and after a restart. Before, only Graph came back to its place. Explorer could come back wider or inside the Graph column, and Labeling and Edit Tools side by side became one tab group.

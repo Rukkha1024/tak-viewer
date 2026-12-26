@@ -20,43 +20,49 @@
 //! themselves and a plain window run stops with exit 2 instead of waiting forever unseen.
 //! TAK reading and calculations live in the `tak_core` crate (no GUI); this program only draws.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+pub(crate) mod command;
+pub(crate) mod model;
+pub(crate) mod pictures;
+pub(crate) mod platform;
+pub(crate) mod storage;
 
+mod anatomy;
 mod app;
-mod bench_load;
-mod bench_timing;
-mod camera;
-mod device_filter;
-mod desktop_drop;
-mod file_ops;
-mod comment_selection;
-mod comment_types;
-mod capture;
-mod check_command;
+use self::command::bench_load;
+use self::model::body::angles as angle_display;
+use self::model::body::curves as body_curves;
+use self::model::body::worker as body_worker;
+#[cfg(windows)]
+use self::platform::cpu_graphics;
+use self::model::device_filter;
+use self::model::body::com as com_display;
+use self::platform::desktop_drop;
+use self::model::comment_types;
+use self::pictures::capture;
+use self::command::check as check_command;
 #[cfg(test)]
 mod cli_docs_tests;
-mod graph_cells;
-mod headless;
-mod help_shot;
-mod instances;
-mod shot;
-mod shot_output;
-mod update;
-mod label_increment;
-mod marker_order;
-mod ssh;
-mod ssh_probe;
-mod ssh_timeline;
-mod ssh_progress_probe;
-mod soft_render;
-mod take_progress;
+#[cfg(test)]
+mod layout_tests;
+use self::model::graph_cells;
+use self::command::headless;
+use self::command::help_shot;
+use self::platform::instances;
+use self::pictures::shot;
+use self::pictures::shot_output;
+use self::storage::ssh;
+use self::command::ssh_probe;
+use self::command::ssh_progress_probe;
+use self::pictures::soft_render;
+use self::storage::take_progress;
 mod ui;
-mod version;
-mod views;
-mod window_command;
-mod work_queue;
-mod workspace;
+use self::platform::version;
+use self::model::views;
+use self::command::window as window_command;
+use self::storage::workspace;
 
 use std::path::PathBuf;
+use tak_core::biomech_command;
 use tak_core::comment_command;
 use tak_core::summary_command;
 
@@ -64,7 +70,19 @@ const MAX_OPEN_FILES: usize = 30;
 const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if cpu_graphics::chosen() {
+        cpu_graphics::load().unwrap_or_else(|error| cli_exit(1, &error));
+    }
     let mut args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--anatomy-probe") {
+        let result = anatomy::probe::run(&args[3..]);
+        if let Err(error) = result { cli_exit(1, &error); }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--anatomy-window") {
+        return anatomy::probe::window(&args[2..]);
+    }
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h"))
         || (args.iter().any(|arg| arg == "--screenshot")
             && args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")))
@@ -124,6 +142,9 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--summary") {
         std::process::exit(summary_command::run(&args[2..], workspace::resolve_path));
     }
+    if args.get(1).map(String::as_str) == Some("--biomech") {
+        std::process::exit(biomech_command::run(&args[2..], workspace::resolve_path));
+    }
     if args.get(1).map(String::as_str) == Some("--check") {
         std::process::exit(check_command::run(&args[2..]));
     }
@@ -137,6 +158,7 @@ fn main() -> eframe::Result<()> {
         Err(error) => cli_exit(2, &error),
     }
     if let Err(error)=device_filter::take_probe(&mut args){eprintln!("{error}");std::process::exit(2);}
+    if let Err(error)=anatomy::driver::take_args(&mut args){cli_exit(2,&error);}
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
         println!("{}", version::VERSION);
         std::process::exit(0);
@@ -180,14 +202,21 @@ fn main() -> eframe::Result<()> {
     if headless {
         args.retain(|a| a != "--headless");
     }
-    if let Some(gesture) = args.get(1).and_then(|a| headless::graph_gesture::Gesture::parse(a)) {
-        std::process::exit(headless::graph_gesture::run(gesture, &args[2..]));
+    // Before the gesture benches: they take cells of joint angles too.
+    if let Err(error) = angle_display::parse_command(&mut args) {
+        cli_exit(2, error);
+    }
+    if let Some(gesture) = args.get(1).and_then(|a| command::headless::graph_gesture::Gesture::parse(a)) {
+        std::process::exit(command::headless::graph_gesture::run(gesture, &args[2..]));
     }
     if let Err(error) = take_progress::parse_demo(&mut args, headless) {
         eprintln!("{error}");
         std::process::exit(2);
     }
-    if let Err(error) = ui::explorer_menu::parse_preview(&mut args, headless) {
+    if let Err(error) = ui::explorer::menu::parse_preview(&mut args, headless) {
+        cli_exit(2, error);
+    }
+    if let Err(error) = com_display::parse_command(&mut args) {
         cli_exit(2, error);
     }
     if let Err(error) = ui::graph::tracks::parse_probe(&mut args) {
@@ -214,7 +243,7 @@ fn main() -> eframe::Result<()> {
         let [_, _, take, out] = args.as_slice() else {
             cli_exit(2, "Use --action-log-demo TAKE OUT_DIR");
         };
-        match app::action_log_demo::run(workspace::resolve_path(take), workspace::resolve_path(out)) {
+        match app::history::action_log_demo::run(workspace::resolve_path(take), workspace::resolve_path(out)) {
             Ok(path) => println!("{}", path.display()),
             Err(error) => cli_exit(1, &error),
         }
@@ -275,15 +304,15 @@ fn main() -> eframe::Result<()> {
         }
         std::process::exit(headless::bench(files, overlays, frames.unwrap_or(300), [1600.0, 960.0], folder, record_actions));
     }
-    if let Err(error) = app::label_shot::take_probe(&mut args, headless) {
+    if let Err(error) = app::edit::label_shot::take_probe(&mut args, headless) {
         eprintln!("{error}");
         std::process::exit(2);
     }
-    if let Err(error) = app::scene_marker_menu::take_probe(&mut args, headless) {
+    if let Err(error) = app::edit::scene_menu::take_probe(&mut args, headless) {
         eprintln!("{error}");
         std::process::exit(2);
     }
-    let tab_shot = app::tab_shot::TabShot::take(&mut args, headless)
+    let tab_shot = app::layout::tab_shot::TabShot::take(&mut args, headless)
         .unwrap_or_else(|error| cli_exit(2, error));
     let no_desktop = !headless && instances::no_desktop();
     if args.iter().any(|a| a == "--shot-comment-types")
@@ -339,7 +368,7 @@ fn main() -> eframe::Result<()> {
         || auto.as_ref().is_some_and(|shot| !shot.overlays.is_empty())) {
         cli_exit(2, &format!("--shot-tabs에는 TAK 또는 TAKM 파일을 1개부터 {MAX_OPEN_FILES}개까지 넣어요. --overlay는 함께 쓸 수 없어요."));
     }
-    if app::label_shot::enabled() && (initial.len() != 1 || auto.is_none()) {
+    if app::edit::label_shot::enabled() && (initial.len() != 1 || auto.is_none()) {
         eprintln!("--shot-label requires one local take and --screenshot");
         std::process::exit(2);
     }
@@ -371,6 +400,9 @@ fn usage() -> String {
     let bench_load_usage = bench_load::usage();
     [
         "tak_viewer [file.tak|file.takm …]\ntak_viewer --help (-h)\ntak_viewer --version (-V)",
+        "Anatomy diagnostic: tak_viewer --headless --anatomy-probe OUT [REFERENCE_DIR]",
+        "Anatomy motion (macOS): tak_viewer --headless --anatomy-probe OUT motion WALK STATIC FIRST:LAST [--control=A=B] [--exchange=NAME:A=B]",
+        "Anatomy window diagnostic: tak_viewer --anatomy-window OUT 1|4 off|solid|xray",
         capture::USAGE,
         shot_output::USAGE,
         "Headless label screenshot: tak_viewer --headless --screenshot out.png --range A-B --shot-label SOURCE=TARGET file.takm",
@@ -382,6 +414,12 @@ fn usage() -> String {
         "Headless Labeling link: --labeling-link with --select NAME",
         "Headless 3D selection: --select-visible or --select A,B[,C]",
         "Headless 3D camera: --scene-view perspective|front|back|left|right|top|bottom and --scene-follow",
+        "Headless anatomy: --anatomy [--anatomy-static SAME_DAY_STATIC] [--anatomy-skeleton NAME_OR_UID]",
+        "  --anatomy-panel --anatomy-layers muscles,bones,connective,head --anatomy-xray --anatomy-stretch",
+        "  --anatomy-hide ID1,ID2 (omit _l or _r for both sides)",
+        "  --anatomy-pick STRUCTURE_ID --anatomy-search TEXT --anatomy-expand GROUP",
+        "  --anatomy-joint REFERENCE,MOVING --anatomy-about --anatomy-view-menu",
+        "Center of Mass for screenshot, capture or bench: --com\n  --com-auto-dir: GRAPH cell with auto dir on",
         "Saved progress benchmark: tak_viewer --bench-progress file.tak [file.takm …]",
         app::edit_bench::USAGE,
         "Headless Progress menu: --progress-menu NAME with --screenshot. Use --ssh-demo progress for fake SSH rows.",
@@ -392,7 +430,7 @@ fn usage() -> String {
         "Graph gestures:\n  tak_viewer --bench-value-zoom FRAMES FILE\n  tak_viewer --bench-time-zoom FRAMES FILE\n  tak_viewer --bench-pan FRAMES FILE\n  tak_viewer --bench-paging FRAMES FILE [--bench-window FRAMES] [--bench-play SPEED] [--bench-overlay FILE] [--bench-size WxH]",
         "Graph gesture options: choose Channels or Combined, then use --bench-select N, --bench-detached, --bench-trace, --bench-screenshot out.png",
         "Headless playback: --working-range A-B and --reverse-playing",
-        "GRAPH cells, screenshot or benchmark: --graph-cells ROWSxCOLS:CELL,… --graph-list open --graph-enlarge N --graph-open shape|save|filter\n  Cells: sel[:xyz] marker:NAME[:xyz] combined tracks plate:N[:LANE] ch:DEVICE:CHANNEL empty missing",
+        "GRAPH cells, screenshot or benchmark: --graph-cells ROWSxCOLS:CELL,… --graph-list open --graph-enlarge N --graph-open shape|save|filter\n  Cells: sel[:xyz] marker:NAME[:xyz] com[:xyz] lhip lknee lankle rhip rknee rankle combined tracks plate:N[:LANE] ch:DEVICE:CHANNEL empty missing\n  --static FILE: the static for joint angles, instead of the one in the folder of the take",
         "GRAPH screenshot: --graph-fit-range, --graph-y-zoom N and --graph-lock NAME[,NAME…] with --graph-layout",
         "Headless drop preview: --drop-preview x,y <incoming files …> last, with --screenshot",
         BENCH_USAGE,
@@ -405,6 +443,7 @@ fn usage() -> String {
         comment_command::USAGE,
         window_command::USAGE,
         summary_command::USAGE,
+        biomech_command::USAGE,
         tak_core::takm::USAGE,
         tak_core::takm::verify::USAGE,
         check_command::USAGE,
@@ -461,9 +500,15 @@ fn run_window(
         persist_window: !command_run && !only,
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(app::install_keypad_message_hook)),
+        #[cfg(windows)]
+        hardware_acceleration: if cpu_graphics::pretend_none() {
+            eframe::HardwareAcceleration::Off
+        } else {
+            eframe::HardwareAcceleration::Preferred
+        },
         ..Default::default()
     };
-    eframe::run_native(
+    let opened = eframe::run_native(
         "tak_viewer",
         options,
         Box::new(move |cc| {
@@ -481,7 +526,23 @@ fn run_window(
             }
             Ok(Box::new(app))
         }),
-    )?;
+    );
+    #[cfg(windows)]
+    if matches!(opened, Err(eframe::Error::OpenGL(_) | eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..)))
+        && !cpu_graphics::chosen()
+    {
+        match cpu_graphics::start_again() {
+            Ok(code) => std::process::exit(code),
+            Err(error) => eprintln!("CPU로 그리는 뷰어를 켤 수 없어요. {error}"),
+        }
+    }
+    #[cfg(windows)]
+    if let (Err(error), false) = (&opened, command_run || only) {
+        // The program has no console of its own, so say it in a window.
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("TAK Viewer")
+            .set_description(format!("이 컴퓨터에서 창을 그릴 수 없어요.\n{error}")).show();
+    }
+    opened?;
     if let Some(result) = command_result {
         match result.get() {
             Some(true) => {}

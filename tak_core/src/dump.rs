@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::tak::{is_take_path, read_take, uid_hex, Take, Uid};
+use crate::tak::{read_take, uid_hex, Take, Uid};
 use crate::view_data::gaps;
 
 fn opt_uid(uid: &Option<Uid>) -> Value {
@@ -148,7 +148,7 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
-    if is_take_path(output) || crate::takm::is_takm_path(output) {
+    if crate::take_paths::is_take_output(output) {
         eprintln!("refusing to write dump output to a .tak/.takm path: {}", output.display());
         return 2;
     }
@@ -167,7 +167,8 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = std::fs::write(output, text) {
+    use std::io::Write;
+    if let Err(e) = crate::take_paths::replace_output(output, |file| file.write_all(text.as_bytes())) {
         eprintln!("error: cannot write {}: {}", output.display(), e);
         return 1;
     }

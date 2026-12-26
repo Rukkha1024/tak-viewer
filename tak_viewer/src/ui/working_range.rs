@@ -250,5 +250,4 @@ fn select_number(ui: &Ui, id: Id, draft: &str, button: &Response) {
 }
 
 #[cfg(test)]
-#[path = "working_range_tests.rs"]
 mod tests;

@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "tak_core"
-version = "0.104.1"
+version = "0.108.2"
 dependencies = [
  "flate2",
  "memchr",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "tak_viewer"
-version = "0.104.1"
+version = "0.108.2"
 dependencies = [
  "ab_glyph",
  "eframe",
@@ -3002,6 +3002,7 @@ dependencies = [
  "ttf-parser",
  "windows-sys 0.52.0",
  "winit",
+ "zstd",
 ]
 
 [[package]]

@@ -48,7 +48,20 @@ impl<T> Envelope<T> {
     }
 }
 
+pub(crate) fn pretty_line(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut json = serde_json::to_vec_pretty(value)?;
+    json.push(b'\n');
+    Ok(json)
+}
+
 pub fn replace_file(destination: &Path, json: &[u8]) -> io::Result<()> {
+    replace_file_with(destination, |file| file.write_all(json))
+}
+
+pub(crate) fn replace_file_with(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let temporary = destination.with_file_name(format!(
         ".tak-cli-{}-{}.part",
@@ -59,7 +72,7 @@ pub fn replace_file(destination: &Path, json: &[u8]) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    let written = file.write_all(json);
+    let written = write(&mut file);
     drop(file);
     let result = written.and_then(|()| fs::rename(&temporary, destination));
     if result.is_err() {

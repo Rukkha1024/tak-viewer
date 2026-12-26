@@ -9,12 +9,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[path = "save_stream.rs"]
 mod streaming;
 #[cfg(test)]
-#[path = "definition_tests.rs"]
 mod definition_tests;
-#[path = "save_progress.rs"]
 mod progress;
 pub use progress::{save_progress, ProgressSaved};
 
@@ -1065,14 +1062,14 @@ mod tests {
         let mut f = Fixture::new("process_lock");
         let (out, _) = saved(&mut f);
         let guard = takm::lock_path(&out).unwrap();
-        let mut child = crate::test_support::ChildGuard(std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact").arg("edit::save::tests::lock_covers_another_process")
-            .env("TAK_2C_CHILD_APPEND", &out).stdout(std::process::Stdio::null())
+        let mut child = crate::test_support::ChildGuard(crate::test_support::child_test(
+            module_path!(), "lock_covers_another_process")
+            .env("TAK_2C_CHILD_APPEND", &out)
             .spawn().unwrap());
         std::thread::sleep(Duration::from_millis(150));
         assert!(child.try_wait().unwrap().is_none(), "child did not wait for the lock");
         drop(guard);
-        assert!(child.wait().unwrap().success());
+        child.assert_one_passed();
         assert_eq!(takm::read_comments(&out).unwrap().events[0].id, 22);
     }
 
@@ -1166,10 +1163,10 @@ mod tests {
         let output = f.dir.join("save_as.takm");
         let signal = f.dir.join("queued");
         let lock = takm::lock_path(&source).unwrap();
-        let mut child = crate::test_support::ChildGuard(std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact").arg("edit::save::tests::save_as_drains_another_process_comment_queued_before_its_file_lock")
+        let mut child = crate::test_support::ChildGuard(crate::test_support::child_test(
+            module_path!(), "save_as_drains_another_process_comment_queued_before_its_file_lock")
             .env("TAK_2C_CHILD_QUEUED", &source).env("TAK_2C_CHILD_SIGNAL", &signal)
-            .stdout(std::process::Stdio::null()).spawn().unwrap());
+            .spawn().unwrap());
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while !signal.exists() { assert!(std::time::Instant::now() < deadline); std::thread::sleep(Duration::from_millis(10)); }
         let req = f.request(&source, &output);
@@ -1179,7 +1176,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(lock);
-        assert!(child.wait().unwrap().success());
+        child.assert_one_passed();
         save.join().unwrap().unwrap();
         assert_eq!(takm::read_comments(&output).unwrap().events[0].id, 71);
     }
@@ -1203,11 +1200,11 @@ mod tests {
         let output = f.dir.join("save_as.takm");
         let paused = f.dir.join("paused"); let release = f.dir.join("release"); let queued = f.dir.join("queued");
         let lock = takm::lock_path(&source).unwrap();
-        let mut child = crate::test_support::ChildGuard(std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact").arg("edit::save::tests::shared_barrier_drains_events_queued_during_an_idle_poll")
+        let mut child = crate::test_support::ChildGuard(crate::test_support::child_test(
+            module_path!(), "shared_barrier_drains_events_queued_during_an_idle_poll")
             .env("TAK_2C_IDLE_CHILD", &source).env("TAK_2C_TIMEOUT_PAUSED", &paused)
             .env("TAK_2C_TIMEOUT_RELEASE", &release).env("TAK_2C_CHILD_SIGNAL", &queued)
-            .stdout(std::process::Stdio::null()).spawn().unwrap());
+            .spawn().unwrap());
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while !queued.exists() { assert!(std::time::Instant::now() < deadline); std::thread::sleep(Duration::from_millis(5)); }
         let req = f.request(&source, &output);
@@ -1219,7 +1216,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(comments::test_shared_request_for_process(child.id()), "barrier acknowledged a queued event");
         drop(lock);
-        assert!(child.wait().unwrap().success());
+        child.assert_one_passed();
         save.join().unwrap().unwrap();
         assert_eq!(takm::read_comments(&output).unwrap().events[0].id, 72);
     }
@@ -1234,8 +1231,8 @@ mod tests {
         let output = f.dir.join("save_as.takm");
         let signal = f.dir.join("queued");
         let lock = takm::lock_path(&source).unwrap();
-        let mut child = crate::test_support::ChildGuard(std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact").arg("edit::save::tests::save_as_drains_another_process_comment_queued_before_its_file_lock")
+        let mut child = crate::test_support::ChildGuard(crate::test_support::child_test(
+            module_path!(), "save_as_drains_another_process_comment_queued_before_its_file_lock")
             .env("TAK_2C_CHILD_QUEUED", &source).env("TAK_2C_CHILD_SIGNAL", &signal)
             .stdout(std::process::Stdio::null()).spawn().unwrap());
         let deadline = std::time::Instant::now() + Duration::from_secs(8);

@@ -21,6 +21,14 @@ const HELPER: &str = concat!(
 );
 type Result<T> = std::result::Result<T, String>;
 
+/// Suppress the child console without changing stream or environment settings.
+#[cfg(windows)]
+pub fn hide_console(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
 /// Local Python is used only by backend tests of the server helper, never at runtime.
 /// Fail clearly if unavailable; silently skipping these checks would hide regressions.
 #[cfg(test)]
@@ -40,10 +48,7 @@ fn test_python() -> &'static str {
             let mut command = std::process::Command::new(candidate);
             command.args(["-c", "import sys; print(sys.version_info.major)"]);
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x0800_0000);
-            }
+            hide_console(&mut command);
             if let Ok(output) = command.output() {
                 if output.status.success()
                     && (output.stdout == b"3\n" || output.stdout == b"3\r\n")

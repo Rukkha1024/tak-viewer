@@ -86,13 +86,7 @@ fn make_bone(ids: Vec<usize>, calibration: &Frames) -> Option<Bone> {
     }
     let rich: Vec<_> = (0..counts.len()).filter(|&i| counts[i] == max).collect();
     let seed = calibration.row(rich[rich.len() / 2]);
-    let mean = scale(
-        ids.iter()
-            .map(|&id| seed[id])
-            .filter(|&p| finite(p))
-            .fold([0.0; 3], add),
-        1.0 / max as f64,
-    );
+    let mean = mean_with_count(ids.iter().map(|&id| seed[id]).filter(|&p| finite(p)), max);
     let local = ids.iter().map(|&id| sub(seed[id], mean)).collect();
     let weights = vec![1.0; ids.len()];
     let mut bone = Bone {
@@ -115,8 +109,7 @@ fn make_bone(ids: Vec<usize>, calibration: &Frames) -> Option<Bone> {
                 })
                 .collect();
             if back.len() >= PAIR_ROWS {
-                let local = center(&back);
-                let residual = quantile(back.iter().map(|&p| norm(sub(p, local))).collect(), 0.75);
+                let (local, residual) = center_residual(&back, 0.75);
                 bone.local[j] = local;
                 bone.weights[j] = 1.0 / (1.0 + (residual / 0.004).powi(2));
             }
@@ -160,8 +153,7 @@ fn attach_loose(
             if back.len() < PAIR_ROWS {
                 continue;
             }
-            let local = center(&back);
-            let error = quantile(back.iter().map(|&p| norm(sub(p, local))).collect(), 0.8);
+            let (local, error) = center_residual(&back, 0.8);
             if error < 0.011 && candidates[track].is_none_or(|entry| error < entry.0) {
                 if candidates[track].is_none() {
                     order.push(track);

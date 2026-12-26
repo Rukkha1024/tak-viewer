@@ -1,7 +1,7 @@
 //! N07 exact neighborhood search and supported interpolation.
 use crate::edit::pattern::{
     finite,
-    math::{add, chol_apply, chol_factor, scale, sub},
+    math::{add, chol_apply, chol_factor, scale, squared_distance, sub},
     Point, MISSING,
 };
 
@@ -47,14 +47,7 @@ fn closest(
 ) -> ([usize; 10], [f64; 10]) {
     distances.clear();
     distances.extend(bank.iter().enumerate().map(|(i, point)| {
-        (
-            query
-                .iter()
-                .zip(&point.features)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum(),
-            i,
-        )
+        (squared_distance(query, &point.features), i)
     }));
     let compare = |&(a, i): &(f64, usize), &(b, j): &(f64, usize)| {
         a.total_cmp(&b)

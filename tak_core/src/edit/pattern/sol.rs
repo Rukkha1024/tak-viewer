@@ -1,6 +1,7 @@
 // Frozen i2_router_sol recovery. The caller shares Astra's hash-canonical
 // snapshot and its E1 proposal, both computed after erasing the whole action.
 use super::math::{add, norm, scale, sub};
+use crate::geom::vec3d::stored as float32;
 use super::{Gap, Packet, Point, Prediction, finite};
 
 mod analogue;
@@ -117,10 +118,6 @@ fn median(mut values: Vec<f64>) -> f64 {
     } else {
         values[mid]
     }
-}
-
-fn float32(point: Point) -> Point {
-    point.map(|value| f64::from(value as f32))
 }
 
 /// Mix rounded proposals. Taper only where the alternative has a dropout,

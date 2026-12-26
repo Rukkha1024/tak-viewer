@@ -1,9 +1,10 @@
 //! Same-take donor regression, coordinate frames, and rehearsal-weighted routing.
 use super::c1::{centered_row, midpoint, quantile, sample_rows, CenteredFit};
 use super::e1::{handover, rehearsals};
-use super::math::{add, chol_apply, chol_factor, cross, dot, norm, scale, sub};
+use super::math::{add, chol_apply, chol_factor, cross, dot, norm, scale, squared_distance, sub};
 use super::rows::Rows;
 use super::{c1, finite, Gap, Packet, Point, Prediction, MISSING};
+use crate::geom::vec3d::stored as as_stored;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -82,10 +83,6 @@ fn feature_row(p: &Observations<'_>, ids: &[usize], row: usize) -> (Vec<f64>, Po
         }
     }
     (feat, origin)
-}
-
-fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -214,10 +211,6 @@ fn basis(p: &Observations<'_>, row: usize, [a, b, c]: [usize; 3]) -> (Point, [Po
     let height = norm(n);
     let n = scale(n, height.max(1e-12).recip());
     (origin, [u, cross(n, u), n], height)
-}
-
-fn as_stored(point: Point) -> Point {
-    point.map(|v| v as f32 as f64)
 }
 
 fn local_frame(

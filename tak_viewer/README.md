@@ -56,6 +56,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | 3D Alt+click | Inspect one marker without QuickLabel or plate picking. |
 | 3D Ctrl+A | Select visible markers in the last-clicked 3D view at its current frame. |
 | `View → Distance / Angle` | Toggle the readout for two or three selected markers. Select the angle vertex second. |
+| `View → 3D View → Center of Mass (COM)` | Show the 7 cm ball and its floor point from eight markers. Default off. |
 | Left drag / Ctrl+drag | Box-select / add box; nearest release marker primary |
 | Right drag / middle drag / wheel | Orbit / pan / zoom |
 | Click a panel name in the top bar | Open the panel, bring it to the front, or close it when in front |
@@ -135,6 +136,17 @@ Run `tak_viewer.exe --help` (alias `-h`) for built-in help. `--version` (alias `
 
 Use `--headless` for automated screenshots and captures. Same app, CPU renderer. [CLI outputs](../docs/cli-outputs.md)
 
+Anatomy diagnostics use the shared render code with the bundled atlas and synthetic markers. Run `tak_viewer.exe --headless --anatomy-probe OUT [REFERENCE_DIR]` for CPU pictures (plus on macOS off-screen OpenGL readback and timings). Native window timing and picture: `tak_viewer.exe --anatomy-window OUT 1|4 off|solid|xray`. Use a separate new or empty output folder for each run.
+
+On macOS, use `tak_viewer --headless --anatomy-probe OUT motion WALK.takm STATIC.takm FIRST:LAST [FIRST:LAST …]` to review the fitted anatomy in motion. Output is a 1920×640 image every two frames, with fixed back, side and front cameras for each interval, stretch colors, floor grid and marker sticks. `motion.json` gives the intervals and visible joint counts. The probe reads converted takes only.
+At a single frame, add `--exchange=NAME:A=B,C=D` to make a separate picture and JSON row for an in-memory exchange. Repeat for other exchanges. An optional `--control=A=B,C=D` defines the starting labels at that frame. The receipt includes the observed points, the fit input after gap bridging and the fitted bone matrices.
+
+Use `tak_viewer.exe --headless --screenshot OUT.png --frame N --anatomy --anatomy-static STATIC.takm WALK.takm` to capture the marker-driven anatomy overlay. The optional static path must match subject and capture day. Without it, search beside the walking file. `--anatomy-skeleton NAME_OR_UID` resolves multiple eligible Skeletons. The picture waits for the completed pose or displays the short failure reason. Default off.
+
+`--anatomy-hide external_oblique,erector_spinae_l` hides both external obliques and the left erector spinae for capture. Separate atlas IDs with commas. Omit `_l` or `_r` for both sides.
+
+`--anatomy-panel` opens the Anatomy tab. `--anatomy-layers muscles,bones,connective,head` sets visible layers (use `none` for all off). `--anatomy-xray` and `--anatomy-stretch` set the two display modes. `--anatomy-pick STRUCTURE_ID` selects that side, `--anatomy-search TEXT` fills the search and `--anatomy-expand GROUP` opens a group. `--anatomy-joint REFERENCE,MOVING` tints bones by atlas joint name. `--anatomy-about` opens the credits and `--anatomy-view-menu` opens the View menu.
+
 ### Show named files in a window
 
 ```text
@@ -201,6 +213,9 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --plate index/name | Zero-based plate, exact name preferred |
 | --scene-view perspective\|front\|back\|left\|right\|top\|bottom | Set direction in all screenshot views |
 | --scene-follow | Enable Follow Selected in all screenshot views |
+| --com | Show the Center of Mass ball and wait for the result or reason. Use with screenshot, capture or bench. Its graph: `--graph-cells 1x1:com` |
+| --com-auto-dir | `auto dir` of the Center of Mass cell on. |
+| --static FILE | Static for joint-angle cells of a screenshot or bench. Omit to search the folder of the take. Cells: `--graph-cells 2x3:lhip,lknee,lankle,rhip,rknee,rankle` |
 | --range a-b | Clamp/sort endpoints; malformed warns, never filename |
 | --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Turn QuickLabel on and apply it in memory at --frame/--range. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
 | --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
@@ -222,7 +237,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --hover NAME | Force marker hover, Y lane at cursor+12 pt; absent marker warns; screenshot only, not capture |
 | --graph-zoom A-B | Set graph time bounds with a graph layout |
 | --graph-layout channels\|tracks\|combined | Dock GRAPH with that one cell. Also works with `--bench` |
-| --graph-cells ROWSxCOLS:CELL,… | Dock GRAPH with these cells: `sel[:xyz]`, `marker:NAME[:xyz]`, `combined`, `tracks`, `plate:0`, `plate:0:2` (Fz), `ch:3:0`, `empty`, `missing`. Also works with `--bench` |
+| --graph-cells ROWSxCOLS:CELL,… | Dock GRAPH with these cells: `sel[:xyz]`, `marker:NAME[:xyz]`, `com[:xyz]` (file axes), `lhip` … `rankle` (joint angles), `combined`, `tracks`, `plate:0`, `plate:0:2` (Fz), `ch:3:0`, `empty`, `missing`. Also works with `--bench` |
 | --graph-list open / --graph-enlarge N | Open the GRAPH list / enlarge cell N (from 0) of `--graph-cells` |
 | --graph-open shape\|save\|filter | Screenshot with the shape menu, its name field or the filter box open |
 | --graph-fit-range / --graph-y-zoom N / --graph-lock NAME[,NAME…] | With `--graph-layout`, fit the yellow range, set value magnification for all plotted lanes, or pin named markers while `--select` sets scene selection. Lock and value zoom need Channels or Combined |
@@ -257,6 +272,7 @@ tak_viewer.exe --capture file.takm --headless --frames 600,900 --views persp,top
 | `--trail N` | Set the trail length in frames. Integer clamped to 1–100,000. Default 250 frames for the last selected marker |
 | `--size WxH` | Window points, default 1600×1000. Same bounds as screenshot. PNG size follows the cropped view |
 | `--ui`, `--no-names`, `--no-sheet` | Keep side panels, hide marker names, or omit the sheet |
+| `--com` | Show Center of Mass from the open take |
 | `--out DIR` | Explicit capture folder. Default = new folder under `experiments/tak_captures/` when the repo is found. Set it explicitly for out-of-repo checks. Standalone public build can default to a temp folder |
 
 Reports the output folder, shots, optional sheet and capture manifest. Paths and fields → [capture outputs](../docs/cli-outputs.md#capture).
@@ -306,6 +322,30 @@ Set `TAKE` to a take with exact marker name C7, `FRAME` to a frame in that take,
 ~~~
 
 [Take summary fields](../docs/cli-outputs.md#take-summary)
+
+### Calculate biomechanics
+
+```text
+tak_viewer.exe --biomech FILE [--skeleton NAME|UID] [--static STATIC] [--knee-width-l MM] [--knee-width-r MM] [--ankle-width-l MM] [--ankle-width-r MM] [--mass KG] [--height M] [--marker ROLE=NAME[,ROLE=NAME...]] [--extra-segment NAME=SEGMENT] [--frames START:END] [--vars ID,ID|GROUP] [--rate point|analog] [--internal] [--json [OUT.json]]
+tak_viewer.exe --biomech file.takm --vars cop --frames 100:300 --rate analog
+tak_viewer.exe --biomech file.takm --skeleton "Walking Skeleton"
+tak_biomech file.takm --vars combined.cop.lab --json result.json
+```
+
+Use `tak_viewer.exe --biomech --help` or `tak_biomech --help` for syntax. The standalone command uses native paths. Viewer paths also accept WSL spelling.
+
+- Default = all visible variables except segment centroids, all recorded frames, point rate, JSON to stdout. `--frames` uses inclusive point-frame bounds, including at analog rate.
+- `--vars` takes exact IDs or one group. Groups include `center_of_mass` (`com`), `center_of_pressure` (`cop`), `joint_angle` (`angles`), `ground_reaction_force` (`grf`), `free_moment` and optional `segment_centroid`. Request `joint_center` or `segment_pose` for public point-rate angle geometry. Add `--internal` for virtual medial point paths.
+- Typed widths, mass and height must be positive finite numbers. A typed static takes priority over same-day, same-subject discovery in the walking file's own folder.
+- Repeat `--marker` to assign roles by exact display name, for example `--marker "LKNE=Custom knee,LANK=Custom ankle"`. See `markers.role_table` in the report for valid roles.
+- `--skeleton` picks one supported asset by exact name or hex UID. Omit it when only one asset matches. With several matches, the report lists `skeleton_candidates` and keeps the available plate output. Check `inputs.static_skeleton` for the static pairing rule.
+- Check `markers.extras` for suggestions. Repeat `--extra-segment "Custom thigh=left_thigh"` to include additional points in the center-of-mass tracking when the static gives a usable offset. Joint angles do not use them.
+- Joint angles need a static of the same person and day, and only the official markers in it: pelvis, KNE, ANK, HEE and TOE. Inner knee and ankle markers do not count. Read X (bend). Y and Z rest on an assumption about how the leg is turned.
+- Stand with pelvis, knees and feet to the front in the static. A turned pelvis shifts hip and knee X of the whole day by some degrees.
+- `--biomech` center of mass uses all segments and takes knee and ankle widths from inner markers in the static, or typed.
+- A path after `--json` saves outside repo input/. Take paths are refused. The command opens no window and reads takes without changing them.
+
+[Biomechanics fields](../docs/cli-outputs.md#biomechanics)
 
 ### Check takes with numbers and pictures
 

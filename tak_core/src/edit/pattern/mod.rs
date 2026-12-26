@@ -75,6 +75,15 @@ pub struct Packet {
     pub selected: Vec<usize>,
 }
 
+/// Missing tracks stay unmapped. Repeated tracks resolve to the last projection.
+fn inverse_columns(tracks: usize, columns: &[usize]) -> Vec<usize> {
+    let mut map = vec![usize::MAX; tracks];
+    for (new, &old) in columns.iter().enumerate() {
+        map[old] = new;
+    }
+    map
+}
+
 impl Packet {
     #[inline]
     fn tracks(&self) -> usize {
@@ -88,10 +97,7 @@ impl Packet {
 
     /// Project observations only, retaining row order. Return old-to-new column indices.
     fn project(&self, columns: &[usize]) -> (Self, Vec<usize>) {
-        let mut map = vec![usize::MAX; self.tracks()];
-        for (new, &old) in columns.iter().enumerate() {
-            map[old] = new;
-        }
+        let map = inverse_columns(self.tracks(), columns);
         let points = if columns.iter().copied().eq(0..self.tracks()) {
             self.points.clone()
         } else {
@@ -185,10 +191,7 @@ impl SetGeometry {
     }
 
     fn with_columns(packet: &Packet, columns: Vec<usize>, prepare_offsets: bool) -> Self {
-        let mut map = vec![usize::MAX; packet.tracks()];
-        for (new, &old) in columns.iter().enumerate() {
-            map[old] = new;
-        }
+        let map = inverse_columns(packet.tracks(), &columns);
         let model = geometry::learn(&geometry::SetPoints::new(packet, &columns), prepare_offsets);
         Self { columns, map, model }
     }
@@ -651,6 +654,18 @@ pub(super) fn solve_in_uid_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_keeps_last_duplicate_and_marks_omitted_columns() {
+        let packet = Packet {
+            points: Arc::new(vec![[1.0; 3], [2.0; 3], [3.0; 3]]),
+            frames: 1, kinds: vec![Kind::Set; 3], fps: 100.0, gaps: vec![], selected: vec![],
+        };
+        let (projected, map) = packet.project(&[2, 0, 2]);
+        assert_eq!(map, [1, usize::MAX, 2]);
+        assert_eq!(projected.points.as_slice(), &[[3.0; 3], [1.0; 3], [3.0; 3]]);
+        assert_eq!(packet.project(&[]).1, [usize::MAX; 3]);
+    }
 
     #[test]
     fn parallel_and_reordered_gaps_keep_points_and_estimates_bit_identical() {

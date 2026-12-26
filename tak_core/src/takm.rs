@@ -31,13 +31,10 @@ use crate::tak::container::{sha256_hex, Container};
 use crate::tak::fast_read::read_exact_at;
 use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakError};
 
-#[path = "takm_v2.rs"]
 pub mod v2;
 
-#[path = "takm_verify.rs"]
 pub mod verify;
 
-#[path = "takm_progress.rs"]
 pub(crate) mod progress;
 
 /// First 8 bytes. The first `.takm` (markers only, removed in v0.4.0) began `TAKM\r\n\x1a\n`.
@@ -124,7 +121,7 @@ impl Index {
     }
 
     /// The last stream of that name (the full read's rule, like `Container::read_named`).
-    fn last(&self, name: &str) -> Option<&Stream> {
+    pub(crate) fn last(&self, name: &str) -> Option<&Stream> {
         self.streams.iter().rev().find(|s| s.name == name)
     }
 }
@@ -331,7 +328,6 @@ pub fn read_take(path: &Path) -> Result<Take> {
 
 // ───────────────────────────── Writing (conversion) ─────────────────────────────
 
-#[path = "takm_v2_write.rs"]
 pub(crate) mod v2_write;
 
 /// Write a layout 2 archive from a complete, sealed layout 1 take and its raw Comment tail.

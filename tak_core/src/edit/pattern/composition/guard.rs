@@ -7,6 +7,7 @@ use crate::edit::pattern::{
     rows::Rows,
     Gap, Kind, Packet, Point,
 };
+use crate::geom::vec3d::stored as float32;
 use std::cmp::Reverse;
 
 const MIN_PAIRS: usize = 16;
@@ -220,10 +221,6 @@ fn exceed(point: Point, shells: &[Shell]) -> f64 {
             (s.low - d).max(d - s.high)
         })
         .fold(0.0, f64::max)
-}
-
-fn float32(point: Point) -> Point {
-    point.map(|x| x as f32 as f64)
 }
 
 fn project(point: Point, shells: &[Shell]) -> Point {

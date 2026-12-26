@@ -3,6 +3,7 @@ use super::{
     AffectedFrames, DocumentSnapshot, EditError, EditPatch, EditResult, EditSelection, RawSample,
     TrackChange, changed_text,
 };
+use crate::signal::lowpass_full_mirror;
 use crate::tak::Uid;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -113,51 +114,6 @@ fn validate_cutoff(rate: f64, cutoff: f64) -> Result<(), EditError> {
         Ok(())
     }
 }
-/// Double-precision port of `src/trajectory.py::butterworth1`; endpoints stay pinned.
-fn butterworth1(values: &[f64], rate: f64, cutoff: f64) -> Result<Vec<f64>, &'static str> {
-    if values.len() < 3 {
-        return Err("fewer than three contiguous samples");
-    }
-    if !values.iter().all(|v| v.is_finite()) {
-        return Err("non-finite input");
-    }
-    let k = (std::f64::consts::PI * cutoff / rate).tan();
-    let (b0, a) = (k / (1.0 + k), (k - 1.0) / (1.0 + k));
-    let (diag, scale) = (1.0 + a * a, b0 * b0);
-    let n = values.len();
-    let mut rhs: Vec<_> = (1..n - 1)
-        .map(|i| scale * (values[i - 1] + 2.0 * values[i] + values[i + 1]))
-        .collect();
-    rhs[0] -= a * values[0];
-    let last = rhs.len() - 1;
-    rhs[last] -= a * values[n - 1];
-    let mut upper: Vec<f64> = Vec::with_capacity(rhs.len());
-    let mut solved: Vec<f64> = Vec::with_capacity(rhs.len());
-    for r in rhs {
-        let d = diag - a * upper.last().copied().unwrap_or(0.0);
-        upper.push(a / d);
-        solved.push((r - a * solved.last().copied().unwrap_or(0.0)) / d);
-    }
-    for i in (0..solved.len().saturating_sub(1)).rev() {
-        solved[i] -= upper[i] * solved[i + 1];
-    }
-    let mut result = Vec::with_capacity(n);
-    result.push(values[0]);
-    result.extend(solved);
-    result.push(values[n - 1]);
-    if !result.iter().all(|v| v.is_finite()) {
-        return Err("non-finite filtering result");
-    }
-    Ok(result)
-}
-#[cfg(test)]
-pub(super) fn crosscheck_butterworth(
-    values: &[f64],
-    rate: f64,
-    cutoff: f64,
-) -> Result<Vec<f64>, &'static str> {
-    butterworth1(values, rate, cutoff)
-}
 impl NumericalSmooth {
     /// Build one patch for all changed samples and retain skipped runs for status reporting.
     pub fn smooth_detailed(
@@ -213,15 +169,15 @@ impl NumericalSmooth {
                     } else {
                         None
                     };
-                    let filtered: Result<Vec<Vec<f64>>, &'static str> = match reason {
-                        Some(r) => Err(r),
+                    let filtered: Result<Vec<Vec<f64>>, String> = match reason {
+                        Some(r) => Err(r.into()),
                         None => (0..3)
                             .map(|axis| {
                                 let values: Vec<_> = track.samples[begin..end]
                                     .iter()
                                     .map(|s| f64::from(s.xyz()[axis]))
                                     .collect();
-                                butterworth1(&values, request.sample_rate_hz, cutoff)
+                                lowpass_full_mirror(&values, cutoff, request.sample_rate_hz)
                             })
                             .collect(),
                     };
@@ -277,7 +233,7 @@ impl NumericalSmooth {
                             uid: *uid,
                             first,
                             last,
-                            reason: reason.into(),
+                            reason,
                         }),
                     }
                 }
@@ -369,8 +325,8 @@ mod tests {
     #[test]
     fn matches_python_at_literal_six_and_five_and_pins_endpoints() {
         let x = [0.0, 10.0, 0.0, 10.0, 0.0];
-        let y6 = butterworth1(&x, 100.0, ui_cutoff_to_design_hz(6.0)).unwrap();
-        let y5 = butterworth1(&x, 100.0, ui_cutoff_to_design_hz(5.0)).unwrap();
+        let y6 = lowpass_full_mirror(&x, ui_cutoff_to_design_hz(6.0), 100.0).unwrap();
+        let y5 = lowpass_full_mirror(&x, ui_cutoff_to_design_hz(5.0), 100.0).unwrap();
         assert!((y6[2] - 1.1934285710498673).abs() < 1e-12);
         assert!((y5[2] - 0.8716772568966966).abs() < 1e-12);
         assert_eq!((y6[0], y6[4], y5[0], y5[4]), (0.0, 0.0, 0.0, 0.0));

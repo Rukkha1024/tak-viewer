@@ -1,5 +1,6 @@
 use super::super::math::{
-    add, chol_apply, chol_factor, cross, det, dot, eye, matmul, matvec, norm, scale, sub, svd3, transpose,
+    add, chol_apply, chol_factor, cross, det, dot, eye, matmul, matvec, mean_point, norm, scale,
+    squared_distance, sub, svd3, transpose,
 };
 use super::super::{finite, Mat3, Packet, Point, MISSING};
 use super::super::rows::Rows;
@@ -198,13 +199,6 @@ impl Calibration<'_> {
     }
 }
 
-pub(super) fn mean_point(points: &[Point]) -> Point {
-    scale(
-        points.iter().copied().fold([0.0; 3], add),
-        1.0 / points.len() as f64,
-    )
-}
-
 fn rotation(base: &[Point], points: &[Point]) -> Mat3 {
     // Row-vector rotation from the base pose to the queried donor pose.
     let b = mean_point(base);
@@ -388,10 +382,6 @@ impl AffineDesign {
     }
 }
 
-fn shape_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(u, v)| (u - v).powi(2)).sum()
-}
-
 #[derive(PartialEq, Eq, Hash)]
 struct FitKey {
     donors: Vec<usize>,
@@ -466,7 +456,7 @@ fn local_centres(x: &[Vec<f64>]) -> Vec<usize> {
     // the three nearest local fits, weighted in donor-shape space.
     let first = x.len() / 2;
     let mut centres = vec![first];
-    let mut nearest: Vec<_> = x.iter().map(|row| shape_distance(row, &x[first])).collect();
+    let mut nearest: Vec<_> = x.iter().map(|row| squared_distance(row, &x[first])).collect();
     for _ in 1..LOCAL_CENTRES {
         let j = (0..nearest.len())
             .max_by(|&i, &j| nearest[i].total_cmp(&nearest[j]).then(j.cmp(&i)))
@@ -476,7 +466,7 @@ fn local_centres(x: &[Vec<f64>]) -> Vec<usize> {
         }
         centres.push(j);
         for (closest, row) in nearest.iter_mut().zip(x) {
-            *closest = closest.min(shape_distance(row, &x[j]));
+            *closest = closest.min(squared_distance(row, &x[j]));
         }
     }
     centres
@@ -488,7 +478,7 @@ fn centre_uses(x: &[Vec<f64>], centres: &[(usize, OnceLock<LocalDesign>)], query
         let mut best = [(0, 0.0f64); 3];
         let mut count = 0;
         for (j, &(centre, _)) in centres.iter().enumerate() {
-            let distance = shape_distance(q, &x[centre]);
+            let distance = squared_distance(q, &x[centre]);
             let at = best[..count].partition_point(|&(_, d)| d.total_cmp(&distance).is_le());
             if at < best.len() {
                 let end = count.min(best.len() - 1);
@@ -511,7 +501,7 @@ fn centre_uses(x: &[Vec<f64>], centres: &[(usize, OnceLock<LocalDesign>)], query
 
 fn local_design(x: &[Vec<f64>], centre: usize) -> LocalDesign {
     let mut near: Vec<_> = x.iter().enumerate()
-        .map(|(i, row)| (i, shape_distance(row, &x[centre])))
+        .map(|(i, row)| (i, squared_distance(row, &x[centre])))
         .collect();
     let by_distance_and_row = |a: &(usize, f64), b: &(usize, f64)| {
         a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))

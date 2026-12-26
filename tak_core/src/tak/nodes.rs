@@ -113,7 +113,7 @@ pub(crate) fn py_str(v: &Value) -> String {
 }
 
 pub(crate) fn utf16(text: &str) -> Vec<u8> {
-    text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    super::container::utf16(text)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -389,6 +389,17 @@ pub(crate) struct DeviceNode {
     pub sampling: Option<super::DeviceSampling>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PlateDeviceMetadata {
+    pub uid: Uid,
+    pub geometry: ForcePlate,
+    pub order: Option<u32>,
+    pub sampling: Option<super::DeviceSampling>,
+    pub use_world_origin: bool,
+    pub electrical_origin: Option<[f64; 3]>,
+    pub descriptors: std::result::Result<ChannelDescriptors, String>,
+}
+
 /// A known class signature is required for selective device decoding. Independently inspect
 /// framed JSON so a new device class cannot silently disappear from that registry. Literal
 /// token coverage also catches malformed unknown device JSON that cannot be parsed safely.
@@ -422,6 +433,15 @@ fn validate_device_node_coverage(nodes: &[u8], records: &[PropRecord]) -> Result
 }
 
 pub(crate) fn analog_device_nodes(nodes: &[u8]) -> Result<Vec<DeviceNode>> {
+    device_nodes::<false>(nodes).map(|(devices, _)| devices)
+}
+
+/// Use the same structural parse as the reader, retaining the plate trailer only on demand.
+pub(crate) fn biomech_device_nodes(nodes: &[u8]) -> Result<Vec<PlateDeviceMetadata>> {
+    device_nodes::<true>(nodes).map(|(_, plates)| plates)
+}
+
+fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode>, Vec<PlateDeviceMetadata>)> {
     let generic = b"class MoCapCore::cDeviceNode<float,16>";
     let mut signatures: Vec<Vec<u8>> =
         vec![b"\x0a\x00ForcePlate".to_vec(), b"\x0a\x00F\x00o\x00r\x00c\x00e\x00P\x00l\x00a\x00t\x00e\x00".to_vec()];
@@ -436,7 +456,8 @@ pub(crate) fn analog_device_nodes(nodes: &[u8]) -> Result<Vec<DeviceNode>> {
     let mut plate = 0;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for record in records {
+    let mut plate_metadata = Vec::new();
+    for (i, record) in records.iter().enumerate() {
         if record.uid == [0; 16] || !seen.insert(record.uid) {
             return err("missing or duplicate structural analog device UID");
         }
@@ -450,15 +471,6 @@ pub(crate) fn analog_device_nodes(nodes: &[u8]) -> Result<Vec<DeviceNode>> {
         if forceplate != has_corners {
             return err("analog device type and plate geometry disagree");
         }
-        let geometry = if forceplate {
-            let validated = plate_from_properties(&record.props, plate)?;
-            if !plate_names.insert(validated.name) { return err("duplicate plate identities"); }
-            let i = plate;
-            plate += 1;
-            Some(i)
-        } else {
-            None
-        };
         let channel_count = record.props.get("DeviceNode_ChannelCount")
             .and_then(|v| super::metadata::python_int(&py_str(v)).ok())
             .and_then(|v| usize::try_from(v).ok());
@@ -469,9 +481,83 @@ pub(crate) fn analog_device_nodes(nodes: &[u8]) -> Result<Vec<DeviceNode>> {
                 || multiple < 1.0 || multiple.fract() != 0.0 || multiple > 16.0 { return None; }
             Some(super::DeviceSampling { rate_hz: rate, samples_per_frame: multiple as usize })
         })();
-        out.push(DeviceNode { uid: record.uid, name: record.props.get("NodeName").map(py_str).filter(|s| !s.trim().is_empty()), forceplate, channel_count, plate: geometry, sampling });
+        let geometry = if forceplate {
+            let validated = plate_from_properties(&record.props, plate)?;
+            let name = if WITH_PLATES {
+                let limit = records.get(i + 1).map_or(nodes.len(), |next| next.start);
+                let tail = nodes.get(record.end..limit).unwrap_or_default();
+                let name = validated.name.clone();
+                plate_metadata.push(plate_device_metadata(record, tail, validated, sampling));
+                name
+            } else {
+                validated.name
+            };
+            if !plate_names.insert(name) { return err("duplicate plate identities"); }
+            let index = plate;
+            plate += 1;
+            Some(index)
+        } else {
+            None
+        };
+        if !WITH_PLATES {
+            out.push(DeviceNode { uid: record.uid, name: record.props.get("NodeName").map(py_str).filter(|s| !s.trim().is_empty()), forceplate, channel_count, plate: geometry, sampling });
+        }
     }
-    Ok(out)
+    Ok((out, plate_metadata))
+}
+
+fn plate_device_metadata(record: &PropRecord, tail: &[u8], geometry: ForcePlate, sampling: Option<super::DeviceSampling>) -> PlateDeviceMetadata {
+    let order = record.props.get("DeviceNode_Order")
+        .and_then(|value| super::metadata::python_int(&py_str(value)).ok())
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value > 0);
+    let text = |key| record.props.get(key).and_then(Value::as_str);
+    let electrical_origin = text("DeviceNode_ElectricalOriginOffset").and_then(|value| {
+        let offsets = value.split(',').map(python_float).collect::<Result<Vec<_>>>().ok()?;
+        offsets.try_into().ok()
+    });
+    PlateDeviceMetadata {
+        uid: record.uid,
+        geometry,
+        order,
+        sampling,
+        use_world_origin: text("DeviceNode_UseWorldOrigin").is_some_and(|value| value.eq_ignore_ascii_case("true")),
+        electrical_origin,
+        descriptors: plate_descriptors(record, tail).map_err(|err| err.0),
+    }
+}
+
+type ChannelDescriptors = (usize, Vec<(String, String)>);
+
+fn plate_descriptors(record: &PropRecord, tail: &[u8]) -> Result<ChannelDescriptors> {
+    let Some(header) = tail.get(..44) else { return err("Truncated forceplate descriptor header"); };
+    if header[..19] != MARKER_PREFIX || header[35] != 5 {
+        return err("Unknown forceplate descriptor layout");
+    }
+    let multiple = u32_at(header, 36)? as usize;
+    let count = u32_at(header, 40)?;
+    let declared = record.props.get("DeviceNode_ChannelCount")
+        .and_then(|value| super::metadata::python_int(&py_str(value)).ok());
+    if count != 6 || declared != Some(6) {
+        return err("Forceplate must declare six channel descriptors");
+    }
+    let mut reader = Reader::new(tail, 44)?;
+    let descriptors = (|| {
+        let mut descriptors = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            if reader.u32()? != index { return err("Forceplate descriptor indices are not consecutive"); }
+            descriptors.push((reader.text()?, reader.text()?));
+            reader.read(20)?;
+        }
+        Ok(descriptors)
+    })().map_err(|err: TakError| {
+        if err.0 == "Truncated skeleton definition" {
+            TakError("Truncated forceplate channel descriptors".into())
+        } else {
+            err
+        }
+    })?;
+    Ok((multiple, descriptors))
 }
 
 fn plate_from_properties(properties: &Props, index: usize) -> Result<ForcePlate> {

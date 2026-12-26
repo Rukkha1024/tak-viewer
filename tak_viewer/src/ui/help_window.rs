@@ -177,5 +177,4 @@ const SECTIONS: &[(&str, Rows)] = &[
 ];
 
 #[cfg(test)]
-#[path = "help_window_tests.rs"]
 mod tests;

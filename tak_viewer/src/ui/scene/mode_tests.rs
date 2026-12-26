@@ -1,5 +1,5 @@
 use super::*;
-use crate::camera::Preset;
+use crate::model::camera::Preset;
 
 #[test]
 fn orthographic_picking_and_box_selection_use_projected_points_and_depth() {
@@ -47,7 +47,7 @@ fn scene_modes_bound_trails_and_hide_selected_names_unless_hovered() {
 
 #[test]
 fn scene_modes_full_trail_geometry_stays_bounded_on_a_long_take() {
-    let mut take = crate::views::sample_take("in-memory", &["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
+    let mut take = crate::model::views::sample_take("in-memory", &["a", "b", "c", "d", "e", "f", "g", "h", "i"]);
     take.end_frame = 1_000;
     for (m, trajectory) in take.trajectories.iter_mut().enumerate() {
         trajectory.frames = (0..=1_000).collect();

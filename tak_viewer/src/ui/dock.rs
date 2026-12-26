@@ -1,18 +1,18 @@
 //! Pane layout, arranged like VS Code: Explorer on the left (primary side bar), the 3D views in
 //! the middle (editor), Labeling / Edit Tools and below them the selected marker on the right
-//! (secondary side bar). GRAPH is a tab beside Explorer (`dock_graph.rs`); while it is not in
-//! front, the selected marker's graph floats over its 3D view (`graph_float.rs`). Nothing is
+//! (secondary side bar). GRAPH is a tab beside Explorer (`dock/graph_home.rs`); while it is not in
+//! front, the selected marker's graph floats over its 3D view (`ui/graph/float.rs`). Nothing is
 //! below the views at first. That is only the first arrangement: each pane has a title that
 //! can be dragged with the mouse to any side, stacked with other panes as tabs, or pulled out
 //! into a floating window (`egui_dock`). The layout is saved with the settings.
 //! Toggles (`Side`): everything docked left of / below / right of the 3D views is hidden as a
-//! whole and comes back where it was, split as it was (`dock_sides.rs`, `Hidden`).
+//! whole and comes back where it was, split as it was (`dock/sides.rs`, `Hidden`).
 //! 3D views: up to `MAX_VIEWS` (`views.rs`), always in the main window. A new view splits the
 //! biggest view: 1 → 2 side by side → 3 → 2×2 (VS Code "open to the side").
-//! Drawing of each pane is in `app.rs` (`Tabs`); this file only knows the layout and tab look.
+//! Drawing of each pane is in `app/mod.rs` (`Tabs`); this file only knows the layout and tab look.
 
 use super::theme;
-use crate::views::MAX_VIEWS;
+use crate::model::views::MAX_VIEWS;
 use eframe::egui::{self, pos2, Color32, Pos2, Rect, Rounding, Stroke};
 use egui_dock::{DockState, Node, NodeIndex, OverlayType, Style, SurfaceIndex, TabIndex, TabInteractionStyle, TabStyle, Translations, Tree};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ pub enum Pane {
     Devices,
     /// The Comments of the active view's file (v0.17.0, `ui/comment_list.rs`).
     Comments,
+    Anatomy,
 }
 
 /// Panes as read from the settings. Before v0.6.0 there was one 3D view, saved as `Scene`.
@@ -71,6 +72,7 @@ enum SavedPane {
     Graph,
     Devices,
     Comments,
+    Anatomy,
 }
 
 impl From<SavedPane> for Pane {
@@ -89,6 +91,7 @@ impl From<SavedPane> for Pane {
             SavedPane::Graph => Pane::Graph,
             SavedPane::Devices => Pane::Devices,
             SavedPane::Comments => Pane::Comments,
+            SavedPane::Anatomy => Pane::Anatomy,
         }
     }
 }
@@ -104,9 +107,9 @@ pub enum Side {
 
 impl Pane {
     /// Panes other than the 3D views (each at most once, can be closed from the "보기" menu).
-    pub const PANELS: [Pane; 7] = [Pane::Explorer, Pane::Labeling, Pane::Markersets, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments];
+    pub const PANELS: [Pane; 8] = [Pane::Explorer, Pane::Labeling, Pane::Markersets, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments, Pane::Anatomy];
 
-    /// Title on the pane's tab (a 3D view's tab shows its file name instead, `app.rs`).
+    /// Title on the pane's tab (a 3D view's tab shows its file name instead, `app/mod.rs`).
     pub fn title(self) -> &'static str {
         match self {
             Pane::Empty => "",
@@ -120,6 +123,7 @@ impl Pane {
             Pane::Graph => "GRAPH",
             Pane::Devices => "Devices",
             Pane::Comments => "COMMENTS",
+            Pane::Anatomy => "Anatomy",
         }
     }
 
@@ -128,7 +132,7 @@ impl Pane {
         match self {
             Pane::View(_) | Pane::Empty | Pane::LayoutTabs => None,
             Pane::Explorer | Pane::Graph => Some(Side::Left),
-            Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools | Pane::Selected | Pane::Devices | Pane::Comments => Some(Side::Right),
+            Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools | Pane::Selected | Pane::Devices | Pane::Comments | Pane::Anatomy => Some(Side::Right),
         }
     }
 
@@ -141,6 +145,7 @@ impl Pane {
             Pane::Devices => Some(Pane::Selected),
             // Not in the first arrangement (v0.17.0): opened, it joins the selected marker.
             Pane::Comments => Some(Pane::Selected),
+            Pane::Anatomy => Some(Pane::EditTools),
             _ => None,
         }
     }
@@ -602,18 +607,14 @@ pub struct Stash {
     pub arrangement: Option<Place>,
 }
 
-#[path = "dock_sides.rs"]
 mod sides;
 pub use sides::{toggle_side, Place};
 use sides::arranged;
-#[path = "dock_graph.rs"]
 mod graph_home;
 pub use graph_home::{graph_in_front, put_graph_behind, widen_first_look};
-#[path = "dock_places.rs"]
 mod places;
 pub use places::{PanelPlace, Places};
 use graph_home::{explorer_beside_graph, START_LEFT};
-#[path = "dock_devices.rs"]
 mod devices;
 pub use devices::merge_devices;
 
@@ -950,7 +951,7 @@ pub struct ViewTag {
 }
 
 /// A number that changes when the pane layout a person sees changes (v0.16.0 undo,
-/// `app_undo.rs`): which panes are where, the tab shown in each place, the split shares and
+/// `app/history/undo.rs`): which panes are where, the tab shown in each place, the split shares and
 /// where floating pane windows are. Not the focus, tab-bar scroll or the rects egui_dock works
 /// out every frame (those change with the window size). No allocation, so it can run every frame.
 pub fn shape(dock: &DockState<Pane>) -> u64 {
@@ -1248,7 +1249,7 @@ mod tests {
 
     /// Comments and Markersets open on demand.
     fn all(views: &[u8]) -> Vec<Pane> {
-        views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Comments | Pane::Markersets | Pane::Labels)).collect()
+        views.iter().map(|&k| Pane::View(k)).chain(Pane::PANELS).filter(|p| !matches!(p, Pane::Comments | Pane::Markersets | Pane::Labels | Pane::Anatomy)).collect()
     }
 
     #[test]

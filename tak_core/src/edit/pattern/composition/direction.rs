@@ -39,18 +39,11 @@ fn unit(point: Point) -> Point {
 }
 
 fn centered(mut points: Vec<Point>) -> Vec<Point> {
-    let mid = mean(&points);
+    let mid = mean_point(&points);
     for point in &mut points {
         *point = sub(*point, mid);
     }
     points
-}
-
-fn mean(points: &[Point]) -> Point {
-    scale(
-        points.iter().copied().fold([0.0; 3], add),
-        1.0 / points.len() as f64,
-    )
 }
 
 fn shape_match(a: &[Point], b: &[Point]) -> f64 {
@@ -423,8 +416,8 @@ pub(super) fn check(
                 let (direction, why) = if shape_match(&old, &known) >= 0.5 {
                     (old, 1)
                 } else {
-                    let center = mean(&new);
-                    let reference = mean(&known);
+                    let center = mean_point(&new);
+                    let reference = mean_point(&known);
                     (
                         known
                             .into_iter()

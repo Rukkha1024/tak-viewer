@@ -265,7 +265,7 @@ pub struct Edit {
     pub list: Rect,
     pub anchor: Rect,
     /// The view's selection when the edit began (a cancelled marker edit puts it back).
-    pub before: crate::views::Selection,
+    pub before: crate::model::views::Selection,
     /// The boxes are not drawn yet (the first one takes the keyboard when it is).
     pub fresh: bool,
     /// Frames edit (v0.17.3): the view's frame when a drag on a box first moved it. From then
@@ -275,7 +275,7 @@ pub struct Edit {
 }
 
 impl Edit {
-    pub fn new(slot: usize, file_id: usize, c: &Comment, number: usize, field: Field, before: crate::views::Selection) -> Edit {
+    pub fn new(slot: usize, file_id: usize, c: &Comment, number: usize, field: Field, before: crate::model::views::Selection) -> Edit {
         Edit { slot, file_id, id: c.id, number, field, base: c.clone(), start: c.start.to_string(), end: c.end.to_string(), text: c.text.clone(), choice: c.comment_type.clone(), list: Rect::NOTHING, anchor: Rect::NOTHING, before, fresh: true, frame_before: None }
     }
 }
@@ -393,7 +393,7 @@ pub struct ListIn<'a> {
     pub scroll_to: Option<u64>,
     /// The selected comment (`View::picked`).
     pub picked: Option<u64>,
-    pub selection: &'a crate::comment_selection::CommentSelection,
+    pub selection: &'a crate::model::comment_selection::CommentSelection,
     /// During a marker edit: the names now selected in the view (shown in its Markers cell).
     pub live_markers: Option<String>,
     /// The file's first and last frame (a dragged frame box stays inside).
@@ -1017,7 +1017,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let input = ListIn { list: &list, types: &TypeList::default(), file_id: 1, frame: 0,
                         sort: Sort::default(), write: Ok(()), scroll_to: None, picked: Some(1),
-                        selection: &crate::comment_selection::CommentSelection::default(), live_markers: None, first: 0, last: 100 };
+                        selection: &crate::model::comment_selection::CommentSelection::default(), live_markers: None, first: 0, last: 100 };
                     let out = show(ui, input, &mut order, &mut edit);
                     assert!((2..12).contains(&out.rows.len()), "visible rows: {}", out.rows.len());
                     assert!(out.rows[0].1.height() > ROW_H);
@@ -1135,7 +1135,7 @@ mod tests {
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 400.0))), time: Some(t), events, ..Default::default() };
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let input = ListIn { types: &TypeList::default(), list, file_id: 1, frame: 0, sort: Sort::default(), write: write.clone(), scroll_to: None, picked: None, selection: &crate::comment_selection::CommentSelection::default(), live_markers: None, first: 0, last: 100 };
+                let input = ListIn { types: &TypeList::default(), list, file_id: 1, frame: 0, sort: Sort::default(), write: write.clone(), scroll_to: None, picked: None, selection: &crate::model::comment_selection::CommentSelection::default(), live_markers: None, first: 0, last: 100 };
                 out = show(ui, input, &mut order, &mut edit);
             });
         });

@@ -187,7 +187,6 @@ impl Playback {
 }
 
 #[cfg(test)]
-#[path = "playback_range_tests.rs"]
 mod range_tests;
 
 #[cfg(test)]

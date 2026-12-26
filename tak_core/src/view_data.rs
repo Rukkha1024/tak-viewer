@@ -1373,5 +1373,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "view_data_tracks_tests.rs"]
 mod tracks_tests;

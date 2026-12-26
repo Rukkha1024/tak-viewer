@@ -145,11 +145,7 @@ impl Transport {
     ) -> Result<Self, String> {
         // Avoid opening a console for either SSH or test-only Python on Windows.
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        super::hide_console(&mut command);
         let connect_deadline = Instant::now() + connect_timeout;
         let mut child = command
             .stdin(Stdio::piped())

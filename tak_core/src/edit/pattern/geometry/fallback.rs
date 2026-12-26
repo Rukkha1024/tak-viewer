@@ -37,8 +37,7 @@ fn offset_samples(cal: &Frames, track: usize, donor: usize) -> (Vec<usize>, Vec<
 
 fn offset_stats(delta: &[Point]) -> Option<OffsetStats> {
     if delta.is_empty() { return None; }
-    let centre = center(delta);
-    let error = quantile(delta.iter().map(|&d| norm(sub(d, centre))).collect(), 0.5);
+    let (centre, error) = center_residual(delta, 0.5);
     Some(OffsetStats { centre, error, count: delta.len() })
 }
 
@@ -69,9 +68,8 @@ fn borrow(
             .iter()
             .map(|&k| fit[k].local(model.calibration.at(k, track)))
             .collect();
-        let median = center(&local);
-        let error = quantile(local.iter().map(|&o| norm(sub(o, median))).collect(), 0.8)
-            + 0.022 * norm(median);
+        let (median, residual) = center_residual(&local, 0.8);
+        let error = residual + 0.022 * norm(median);
         options.push((error, i, common));
     }
     options.sort_by(|a, b| a.0.total_cmp(&b.0));

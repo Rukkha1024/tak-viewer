@@ -1,5 +1,5 @@
 //! Frozen F2B position geometry on the F2C structural set projection.
-use super::math::{add, det, dot, eye, matmul, norm, scale, sub, svd3, transpose};
+use super::math::{add, center_residual, det, dot, eye, matmul, mean_with_count, norm, scale, sub, svd3, transpose};
 use super::{finite, measured, Gap, Mat3, Packet, Point, Prediction, Profile, MISSING};
 
 mod calibration;
@@ -71,12 +71,12 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     lo + (hi - lo) * index.fract()
 }
 
-fn quantile(mut values: Vec<f64>, q: f64) -> f64 {
+pub(super) fn quantile(mut values: Vec<f64>, q: f64) -> f64 {
     values.sort_unstable_by(f64::total_cmp);
     quantile_sorted(&values, q)
 }
 
-fn center(points: &[Point]) -> Point {
+pub(super) fn center(points: &[Point]) -> Point {
     std::array::from_fn(|c| quantile(points.iter().map(|p| p[c]).collect(), 0.5))
 }
 

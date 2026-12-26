@@ -1,38 +1,24 @@
-//! Small linear systems used by the same-take fits.
+//! Point statistics, feature distances and small linear systems for same-take fits.
 use super::{Mat3, Point};
 
-#[inline]
-pub(super) fn dot(a: Point, b: Point) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+pub(super) use crate::geom::vec3d::{add, cross, dot, norm, scale, sub};
+
+pub(super) fn mean_with_count(points: impl Iterator<Item = Point>, count: usize) -> Point {
+    scale(points.fold([0.0; 3], add), 1.0 / count as f64)
 }
 
-#[inline]
-pub(super) fn add(a: Point, b: Point) -> Point {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+pub(super) fn mean_point(points: &[Point]) -> Point {
+    mean_with_count(points.iter().copied(), points.len())
 }
 
-#[inline]
-pub(super) fn sub(a: Point, b: Point) -> Point {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+pub(super) fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
 }
 
-#[inline]
-pub(super) fn scale(a: Point, factor: f64) -> Point {
-    [a[0] * factor, a[1] * factor, a[2] * factor]
-}
-
-#[inline]
-pub(super) fn cross(a: Point, b: Point) -> Point {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-pub(super) fn norm(a: Point) -> f64 {
-    dot(a, a).sqrt()
+pub(super) fn center_residual(points: &[Point], q: f64) -> (Point, f64) {
+    let median = super::geometry::center(points);
+    let distances = points.iter().map(|&p| norm(sub(p, median))).collect();
+    (median, super::geometry::quantile(distances, q))
 }
 
 pub(super) fn eye() -> Mat3 {
@@ -181,6 +167,20 @@ pub(super) fn ridge(x: &[Vec<f64>], y: &[Point], penalty: f64) -> Option<Vec<Poi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pattern_statistics_preserve_order_and_shorter_feature_width() {
+        let points = [[1e16, 5.0, -0.0], [1.0, 0.0, -0.0], [-1e16, 0.0, -0.0]];
+        let mean = mean_point(&points);
+        assert_eq!(mean.map(f64::to_bits), [0.0, 5.0 * (1.0 / 3.0), 0.0].map(f64::to_bits));
+        assert!(mean_point(&[]).iter().all(|x| x.is_nan()));
+        assert_eq!(squared_distance(&[2.0, 7.0], &[5.0]), 9.0);
+        assert_eq!(squared_distance(&[], &[5.0]).to_bits(), std::iter::empty::<f64>().sum::<f64>().to_bits());
+        let line = [[0.0; 3], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+        assert_eq!(center_residual(&line, 0.5), (line[1], 1.0));
+        assert_eq!(center_residual(&line, 0.75), (line[1], 2.0));
+        assert_eq!(center_residual(&line, 0.8), (line[1], 2.2));
+    }
 
     #[test]
     fn contiguous_cholesky_accumulates_each_cell_in_original_order() {

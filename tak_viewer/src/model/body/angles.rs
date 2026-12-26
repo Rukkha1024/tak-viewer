@@ -1,0 +1,320 @@
+//! Joint angles for the GRAPH cells: finds the static, keeps its calibration, follows the legs.
+//! An edit repeats only the last part.
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant, SystemTime},
+};
+
+use eframe::egui;
+use tak_core::{
+    biomech::{
+        display_angles::{self, Calibration, Unavailable},
+        static_find::{session_key, validate_capture_days, StaticLookup, StaticUnavailable},
+    },
+    edit::Revision,
+    tak::{fast_read, Take, Uid},
+    view_data::ViewData,
+};
+
+use crate::{
+    body_curves::{Curves, Joints, Source},
+    body_worker::{BodyWorker, SLOTS},
+};
+
+const KEPT_STATICS: usize = 4;
+/// `--static`: the static of every take that has no pick of its own.
+static COMMAND: OnceLock<Arc<PathBuf>> = OnceLock::new();
+
+pub fn parse_command(args: &mut Vec<String>) -> Result<(), &'static str> {
+    if let Some(path) = static_argument(args)? {
+        let _ = COMMAND.set(path.into());
+    }
+    Ok(())
+}
+
+/// Takes `--static FILE` out of the arguments.
+fn static_argument(args: &mut Vec<String>) -> Result<Option<PathBuf>, &'static str> {
+    let Some(at) = args.iter().position(|arg| arg == "--static") else { return Ok(None) };
+    if !args.iter().any(|arg| arg == "--screenshot" || arg.starts_with("--bench")) {
+        return Err("--static은 화면을 찍거나 속도를 잴 때 써 주세요.");
+    }
+    let path = args.get(at + 1).map(|arg| crate::storage::workspace::resolve_path(arg))
+        .filter(|path| tak_core::tak::is_take_path(path) || tak_core::takm::is_takm_path(path))
+        .ok_or("--static 뒤에 .tak 또는 .takm 파일을 써 주세요.")?;
+    args.drain(at..at + 2);
+    if args.iter().any(|arg| arg == "--static") {
+        return Err("--static을 한 번만 써 주세요.");
+    }
+    Ok(Some(path))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Reason {
+    NoStatic,
+    /// The file name does not tell the person and day, so none can be looked for.
+    UnnamedTake,
+    /// Its folder is on another computer.
+    RemoteTake,
+    StaticUnreadable,
+    CaptureDayMismatch(String),
+    Angles(Unavailable),
+    Stopped,
+}
+
+impl Reason {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::NoStatic => "같은 날 static 파일이 없어 각도를 계산할 수 없어요.",
+            Self::UnnamedTake => "파일 이름에 날짜와 사람이 없어 static 파일을 찾지 못했어요.",
+            Self::RemoteTake => "원격 파일은 static 파일을 직접 골라야 각도를 계산할 수 있어요.",
+            Self::StaticUnreadable => "static 파일을 읽지 못했어요.",
+            Self::CaptureDayMismatch(text) => text,
+            Self::Angles(Unavailable::NoSkeleton) => "쓸 수 있는 뼈대가 없어요",
+            Self::Angles(Unavailable::MultipleSkeletons) => "뼈대가 여러 개예요. Labeling에서 하나를 골라 주세요",
+            Self::Angles(Unavailable::StaticSkeleton) => "static 파일에 이 파일과 맞는 뼈대가 없어요.",
+            Self::Angles(Unavailable::StaticMismatch) => "static 파일의 사람이나 날짜가 이 파일과 달라요.",
+            Self::Angles(Unavailable::StaticMarkers) => "static 파일에 이 각도에 필요한 마커가 없어요.",
+            Self::Angles(Unavailable::NeverComplete) => "이 각도에 필요한 마커가 모두 보이는 프레임이 없어요.",
+            Self::Angles(Unavailable::Markers) | Self::Stopped => "이 파일의 각도를 계산하지 못했어요.",
+        }
+    }
+
+    /// Another static may help.
+    fn asks_for_a_static(&self) -> bool {
+        match self {
+            Self::NoStatic | Self::UnnamedTake | Self::RemoteTake | Self::StaticUnreadable | Self::CaptureDayMismatch(_) => true,
+            Self::Angles(reason) => matches!(
+                reason,
+                Unavailable::StaticSkeleton | Unavailable::StaticMismatch | Unavailable::StaticMarkers
+            ),
+            Self::Stopped => false,
+        }
+    }
+
+    fn source(&self) -> Source<'_> {
+        if self.asks_for_a_static() { Source::NoStatic(self.text()) } else { Source::Missing(self.text()) }
+    }
+}
+
+impl From<StaticUnavailable> for Reason {
+    fn from(reason: StaticUnavailable) -> Self {
+        match reason {
+            StaticUnavailable::NoStatic => Self::NoStatic,
+            StaticUnavailable::UnnamedTake => Self::UnnamedTake,
+            StaticUnavailable::RemoteTake => Self::RemoteTake,
+            StaticUnavailable::CaptureDayMismatch(dates) => Self::CaptureDayMismatch(dates.to_string()),
+        }
+    }
+}
+
+struct Output {
+    joints: [[Result<Arc<Curves>, Reason>; 3]; 2],
+    elapsed: Duration,
+}
+
+type Answer = Result<Arc<Output>, Reason>;
+
+#[derive(Clone, PartialEq)]
+struct Request {
+    file: usize,
+    path: PathBuf,
+    revision: Option<Revision>,
+    selected: Option<Uid>,
+    lookup: StaticLookup,
+    /// Counts saves of static files.
+    statics: u32,
+}
+
+pub struct Input<'a> {
+    pub file: usize,
+    pub data: &'a Arc<ViewData>,
+    pub selected: Option<Uid>,
+    pub remote: bool,
+}
+
+pub struct Worker {
+    work: BodyWorker<Request, Answer, Statics>,
+    /// By `person`, so one pick serves all takes of a person and day in a folder.
+    picked: HashMap<PathBuf, Arc<PathBuf>>,
+    lookups: RefCell<HashMap<PathBuf, StaticLookup>>,
+    statics: u32,
+}
+
+impl Default for Worker {
+    fn default() -> Self {
+        Self {
+            work: BodyWorker::new("viewer-angles", Err(Reason::Stopped)),
+            picked: HashMap::new(),
+            lookups: RefCell::new(HashMap::new()),
+            statics: 0,
+        }
+    }
+}
+
+/// Folder, day and person of a take. A name without them stands for itself.
+fn person(take: &Path) -> PathBuf {
+    session_key(take).map_or_else(|| take.to_path_buf(), |(day, code)| take.with_file_name(format!("{day}_{code}")))
+}
+
+impl Worker {
+    pub fn choose_static(&mut self, take: &Path, still: PathBuf) {
+        self.picked.insert(person(take), still.into());
+    }
+
+    pub fn picked_static(&self, take: &Path) -> Option<Arc<PathBuf>> {
+        self.picked.get(&person(take)).or(COMMAND.get()).cloned()
+            .or_else(|| crate::anatomy::driver::static_override().cloned().map(Arc::new))
+    }
+
+    pub fn static_lookup(&self, take: &Take, remote: bool) -> StaticLookup {
+        let picked = self.picked_static(&take.path);
+        let mut lookups = self.lookups.borrow_mut();
+        if let Some(lookup) = lookups.get(&take.path).filter(|l| l.matches(picked.as_ref(), remote)) {
+            return lookup.clone();
+        }
+        let lookup = StaticLookup::new(picked, remote);
+        lookups.insert(take.path.clone(), lookup.clone());
+        lookup
+    }
+
+    /// A file was written here. Angles that rest on it are out of date.
+    pub fn saved(&mut self, path: &Path) {
+        let named = path.file_stem().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().contains("static"));
+        if named || self.picked.values().any(|still| **still == *path) {
+            self.statics += 1;
+        }
+    }
+
+    fn request(&self, input: &Input<'_>) -> Request {
+        Request {
+            file: input.file,
+            path: input.data.take.path.clone(),
+            revision: input.data.edit_revision,
+            selected: input.selected,
+            lookup: self.static_lookup(&input.data.take, input.remote),
+            statics: self.statics,
+        }
+    }
+
+    pub fn ready(&self, slot: usize, input: &Input<'_>) -> bool {
+        self.work.ready(slot, &self.request(input))
+    }
+
+    pub fn elapsed(&self, slot: usize) -> Option<Duration> {
+        self.work.accepted(slot)?.1.as_ref().ok().map(|output| output.elapsed)
+    }
+
+    pub fn joints(&self, slot: usize, file: usize) -> Joints<'_> {
+        match self.work.accepted(slot).filter(|(key, _)| key.file == file) {
+            None => [[Source::Waiting; 3]; 2],
+            Some((_, Err(reason))) => [[reason.source(); 3]; 2],
+            Some((_, Ok(output))) => output.joints.each_ref().map(|side| side.each_ref().map(|joint| match joint {
+                Ok(curves) => Source::Ready(curves),
+                Err(reason) => reason.source(),
+            })),
+        }
+    }
+
+    /// `None` = no angle cell of that view is on screen.
+    pub fn update(&mut self, ctx: &egui::Context, inputs: [Option<Input<'_>>; SLOTS]) {
+        let requests = std::array::from_fn(|slot| inputs[slot].as_ref().map(|input| self.request(input)));
+        self.work.update(ctx, requests, |slot, request, results| {
+            let data = inputs[slot].as_ref().expect("requested angle input").data.clone();
+            let request = request.clone();
+            let earlier = results.iter().find(|(old, _)| old.file == request.file).and_then(|(_, answer)| answer.as_ref().ok().cloned());
+            move |statics: &mut Statics, cancelled: &dyn Fn() -> bool| calculate(&data, &request, earlier, statics, cancelled)
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        self.work.idle()
+    }
+}
+
+/// Calibrations of the last statics. They stay with the worker thread's memory.
+#[derive(Default)]
+struct Statics {
+    kept: VecDeque<Kept>,
+    /// Static files read so far.
+    reads: usize,
+}
+
+struct Kept {
+    take: PathBuf,
+    selected: Option<Uid>,
+    still: PathBuf,
+    stamp: Stamp,
+    calibration: Result<Calibration, Unavailable>,
+}
+
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+impl Statics {
+    fn calibration(&mut self, data: &ViewData, request: &Request) -> Result<&Calibration, Reason> {
+        let still = request.lookup.resolve(&data.take).map_err(Reason::from)?;
+        let stamp = stamp(&still).ok_or(Reason::StaticUnreadable)?;
+        let kept = self.kept.iter().position(|kept| {
+            (&kept.take, kept.selected, &kept.still, kept.stamp) == (&request.path, request.selected, &still, stamp)
+        });
+        if let Some(kept) = kept.and_then(|at| self.kept.remove(at)) {
+            self.kept.push_front(kept);
+        } else {
+            self.reads += 1;
+            let take = fast_read::read_take_fast(&still, false).map_err(|_| Reason::StaticUnreadable)?.take;
+            validate_capture_days(&data.take, &take).map_err(|dates| Reason::CaptureDayMismatch(dates.to_string()))?;
+            let calibration = display_angles::calibrate(&data.take, request.selected, data.unit_scale, &take);
+            self.kept.push_front(Kept { take: request.path.clone(), selected: request.selected, still, stamp, calibration });
+            self.kept.truncate(KEPT_STATICS);
+        }
+        self.kept[0].calibration.as_ref().map_err(|reason| Reason::Angles(*reason))
+    }
+}
+
+fn calculate(
+    data: &ViewData,
+    request: &Request,
+    earlier: Option<Arc<Output>>,
+    statics: &mut Statics,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Answer> {
+    let start = Instant::now();
+    let calibration = match statics.calibration(data, request) {
+        Ok(calibration) => calibration,
+        // A file without a Skeleton says that. No static would help it.
+        Err(reason) => {
+            let own = display_angles::usable(&data.take, request.selected).err().map(Reason::Angles);
+            return Some(Err(own.unwrap_or(reason)));
+        }
+    };
+    let found = match display_angles::display_angles(&data.take, request.selected, data.unit_scale, calibration, cancelled)? {
+        Ok(found) => found,
+        Err(reason) => return Some(Err(Reason::Angles(reason))),
+    };
+    let mut joints = found.joints.map(|side| side.map(|joint| match joint {
+        Ok(series) => Ok(Arc::new(Curves::angles(&series))),
+        Err(reason) => Err(Reason::Angles(reason)),
+    }));
+    // A joint the edit did not touch keeps its curves, so GRAPH keeps its picture.
+    if let Some(earlier) = earlier {
+        for (now, before) in joints.iter_mut().flatten().zip(earlier.joints.iter().flatten()) {
+            if let (Ok(now), Ok(before)) = (now, before) {
+                if now == before {
+                    *now = before.clone();
+                }
+            }
+        }
+    }
+    (!cancelled()).then(|| Ok(Arc::new(Output { joints, elapsed: start.elapsed() })))
+}
+
+#[cfg(test)]
+mod tests;

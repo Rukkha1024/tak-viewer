@@ -1,14 +1,16 @@
+pub(crate) mod menu;
+pub mod open_editors;
+pub mod ssh;
 
-use crate::views::MAX_VIEWS;
-use super::explorer_menu::{self as menu, Command, Section};
-use crate::app::key_focus;
-use crate::workspace::{ancestors_between, folder_name, to_wsl_path, Listing, WsFile, Workspace, MAX_ROOTS};
+use crate::model::views::MAX_VIEWS;
+use self::menu::{Command, Section};
+use crate::app::input::key_focus;
+use crate::storage::workspace::{ancestors_between, folder_name, to_wsl_path, Listing, WsFile, Workspace, MAX_ROOTS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[path = "explorer_interaction.rs"]
 mod interaction;
 pub use interaction::{Clipboard, EditKind, Selection};
 
@@ -36,7 +38,7 @@ const TWISTIE: f32 = 16.0;
 pub struct FileDrag(pub PathBuf);
 
 pub enum WsAction {
-    Progress(crate::take_progress::Pick),
+    Progress(crate::storage::take_progress::Pick),
     /// Open in the active 3D view (click).
     Open(PathBuf),
     /// Open in a new 3D view next to the others (Ctrl+click, right-click menu).
@@ -55,14 +57,14 @@ pub enum WsAction {
     ToTakm(PathBuf),
     Select { path: PathBuf, ctrl: bool, shift: bool, open: bool, plain: bool },
     Command(Command, Vec<PathBuf>),
-    CommitName(crate::file_ops::Op),
+    CommitName(crate::storage::file_ops::Op),
     Scope(Option<PathBuf>),
     Search(PathBuf, String),
 }
 
 #[derive(Default)]
 pub struct ExplorerState {
-    pub progress: crate::take_progress::Cache,
+    pub progress: crate::storage::take_progress::Cache,
     pub filter: String,
     pub selection: Selection,
     pub clipboard: Option<Clipboard>,
@@ -85,7 +87,7 @@ pub struct ExplorerState {
     rename_started: bool,
     /// Last frame (egui pass number) the edit box was drawn.
     rename_drawn: u64,
-    /// The OPEN EDITORS section above is folded (`open_editors.rs`; undo keeps it with the
+    /// The OPEN EDITORS section above is folded (`explorer/open_editors.rs`; undo keeps it with the
     /// folders, like `section_collapsed`).
     pub editors_collapsed: bool,
     /// Goes up whenever `expanded` changes (`keep_watch`).
@@ -112,7 +114,7 @@ fn expanded_dirs(ws: &Workspace, st: &ExplorerState, include_remote: bool) -> Ve
     }
     let mut out = Vec::new();
     for r in ws.roots() {
-        if st.expanded.contains(r) && !ws.is_missing(r) && (include_remote || !crate::workspace::is_remote_root_key(r)) {
+        if st.expanded.contains(r) && !ws.is_missing(r) && (include_remote || !crate::storage::workspace::is_remote_root_key(r)) {
             walk(ws, st, r, &mut out);
         }
     }
@@ -279,7 +281,7 @@ pub struct MenuOptions<'a> {
 fn root_label(ws: &Workspace, root: &Path) -> (String, bool) {
     match ws.name_of(root) {
         Some(n) => (n.to_owned(), true),
-        None => (if crate::workspace::is_remote_root_key(root) { folder_name(root) } else { folder_name(root).to_uppercase() }, false),
+        None => (if crate::storage::workspace::is_remote_root_key(root) { folder_name(root) } else { folder_name(root).to_uppercase() }, false),
     }
 }
 
@@ -361,8 +363,8 @@ fn cached_rows(ctx: &egui::Context, ws: &Workspace, st: &mut ExplorerState, need
     if let Some(rx) = &st.row_job {
         match rx.try_recv() {
             Ok(rows) => {
-                if rows.key == key { crate::views::drop_later(st.rows.replace(rows)); }
-                else { crate::views::drop_later(Some(rows)); }
+                if rows.key == key { crate::model::views::drop_later(st.rows.replace(rows)); }
+                else { crate::model::views::drop_later(Some(rows)); }
                 st.row_job = None;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => st.row_job = None,
@@ -387,7 +389,7 @@ fn cached_rows(ctx: &egui::Context, ws: &Workspace, st: &mut ExplorerState, need
             rows: vec![], files: vec![], positions: HashMap::new(), indices: HashMap::new() }));
     }
     let rows = build_rows(key, ws, &st.expanded, scope, edit);
-    crate::views::drop_later(st.rows.replace(rows.clone()).filter(|old| old.rows.len() > 512));
+    crate::model::views::drop_later(st.rows.replace(rows.clone()).filter(|old| old.rows.len() > 512));
     rows
 }
 
@@ -398,7 +400,7 @@ fn build_rows(key: RowsKey, ws: &Workspace, expanded: &HashSet<PathBuf>, scope: 
         let mut rows: Vec<_> = scope.into_iter().flat_map(|scope| scope.found).map(|path| {
             let folder = path.parent().and_then(|parent| parent.strip_prefix(dir).ok())
                 .filter(|relative| !relative.as_os_str().is_empty()).map(|relative| relative.display().to_string());
-            Row::File { depth: 0, file: WsFile { path: path.clone(), name: crate::file_ops::name_of(path), size: 0, modified: None }, folder }
+            Row::File { depth: 0, file: WsFile { path: path.clone(), name: crate::storage::file_ops::name_of(path), size: 0, modified: None }, folder }
         }).collect();
         if rows.is_empty() || scope.is_some_and(|scope| scope.capped) {
             let text = match scope {
@@ -433,15 +435,15 @@ fn build_rows(key: RowsKey, ws: &Workspace, expanded: &HashSet<PathBuf>, scope: 
 }
 
 pub fn can_change_file(path: &Path, open: &[PathBuf]) -> bool {
-    menu::takm(path) && !crate::workspace::is_remote_root_key(path) && menu::may_write(path) && !open.contains(&path.to_path_buf())
+    menu::takm(path) && !crate::storage::workspace::is_remote_root_key(path) && menu::may_write(path) && !open.contains(&path.to_path_buf())
 }
 
 fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOptions<'_>) -> menu::Menu {
     if st.selection.selected.contains(path) {
         let paths = st.picked_paths();
         if paths.len() > 1 {
-            let local = |p: &Path| !crate::workspace::is_remote_root_key(p);
-            let connected = |p: &Path| crate::workspace::remote_address(p).is_some_and(|(root, _)| ws.remote_connected(&root.alias));
+            let local = |p: &Path| !crate::storage::workspace::is_remote_root_key(p);
+            let connected = |p: &Path| crate::storage::workspace::remote_address(p).is_some_and(|(root, _)| ws.remote_connected(&root.alias));
             return menu::batch(paths.len(),
                 paths.iter().filter(|p| menu::take(p) && (if local(p) { menu::may_write(p) } else { connected(p) })).count(),
                 paths.iter().any(|p| menu::takm(p) && (local(p) || connected(p))),
@@ -449,7 +451,7 @@ fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOpti
                 paths.iter().filter(|p| local(p)).count(), options.beside, false);
         }
     }
-    if let Some((root, location)) = crate::workspace::remote_address(path) {
+    if let Some((root, location)) = crate::storage::workspace::remote_address(path) {
         return menu::remote_file(menu::take(Path::new(&location.path)), ws.remote_connected(&root.alias), options.beside);
     }
     let tak = menu::take(path);
@@ -588,9 +590,9 @@ fn mb(size: u64) -> String {
 /// `current` = file of the active 3D view (blue row), `others` = files of the other views and the
 /// files laid over views (grey rows).
 pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[PathBuf], st: &mut ExplorerState,
-    ssh: &mut crate::ssh::SshManager, options: MenuOptions<'_>) -> Option<WsAction> {
+    ssh: &mut crate::storage::ssh::SshManager, options: MenuOptions<'_>) -> Option<WsAction> {
     let mut action = None;
-    // The pane below the OPEN EDITORS section (drawn first, `open_editors.rs`).
+    // The pane below the OPEN EDITORS section (drawn first, `explorer/open_editors.rs`).
     let full = ui.available_rect_before_wrap();
     ui.painter().rect_filled(full, 0.0, SIDEBAR_BG);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -705,8 +707,8 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
             let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Find Files").frame(false).desired_width(w - 12.0));
             if std::mem::take(&mut st.focus_search) { response.request_focus(); }
             if response.lost_focus() {
-                crate::app::action_log::ui_action(ui.ctx(), "search", "Committed file search", ||
-                    serde_json::json!({"query": st.filter, "folder": st.scope.as_deref().map(crate::app::action_log::path_text)}));
+                crate::app::history::action_log::ui_action(ui.ctx(), "search", "Committed file search", ||
+                    serde_json::json!({"query": st.filter, "folder": st.scope.as_deref().map(crate::app::history::action_log::path_text)}));
             }
         });
     });
@@ -786,7 +788,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
             }
             match row {
                 Row::Root { path, name, open, named, missing } => {
-                    let remote = crate::workspace::remote_address(path);
+                    let remote = crate::storage::workspace::remote_address(path);
                     let disconnected = remote.as_ref().is_some_and(|(r, _)| !ws.remote_connected(&r.alias));
                     // A folder gone from disk cannot be opened: no chevron.
                     if !*missing {
@@ -892,7 +894,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                     if resp.clicked() || resp.secondary_clicked() { st.focused_folder = Some(path.clone()); }
                     if let Some(command) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, name), || {
                         let can_add = !full_list && !ws.roots().contains(path);
-                        if crate::workspace::is_remote_root_key(path) {
+                        if crate::storage::workspace::is_remote_root_key(path) {
                             menu::remote_folder(can_add, false, None)
                         } else {
                             menu::workspace_folder(false, None, true, menu::may_write(path), st.clipboard.is_some(), can_add)
@@ -902,8 +904,8 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                     }
                 }
                 Row::File { file, folder, .. } => {
-                    let remote = crate::workspace::is_remote_root_key(&file.path);
-                    let icon_x = label_x + crate::take_progress::SLOT;
+                    let remote = crate::storage::workspace::is_remote_root_key(&file.path);
+                    let icon_x = label_x + crate::storage::take_progress::SLOT;
                     file_icon(p, pos2(icon_x + 6.0, rect.center().y), TAK_ICON);
                     let color = if is_current || is_other || selected { Color32::WHITE } else { FG };
                     let name_left = icon_x + 17.0;
@@ -925,23 +927,23 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                         p.with_clip_rect(clip).text(pos2(name_rect.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, f, FontId::proportional(11.5), FG_DIM);
                     }
                     if ui.is_rect_visible(rect) {
-                        let (target, progress, stamp, connected) = if let Some((_, location)) = crate::workspace::remote_address(&file.path) {
+                        let (target, progress, stamp, connected) = if let Some((_, location)) = crate::storage::workspace::remote_address(&file.path) {
                             let connected = ssh.is_connected(&location.host);
                             let progress = ssh.visible_progress(&location);
-                            (crate::take_progress::Target::Remote(location), progress, None, connected)
+                            (crate::storage::take_progress::Target::Remote(location), progress, None, connected)
                         } else {
                             let cached = file.modified.and_then(|modified| st.progress.visible_row(
-                                &file.path, crate::take_progress::Stamp { size: file.size, modified }
+                                &file.path, crate::storage::take_progress::Stamp { size: file.size, modified }
                             ));
-                            (crate::take_progress::Target::Local(file.path.clone()),
+                            (crate::storage::take_progress::Target::Local(file.path.clone()),
                              cached.map(|(_, value)| value), cached.map(|(stamp, _)| stamp), true)
                         };
-                        if let Some(pick) = crate::take_progress::row_mark(ui, rect, label_x, resp.id.with("progress"),
+                        if let Some(pick) = crate::storage::take_progress::row_mark(ui, rect, label_x, resp.id.with("progress"),
                             target, progress, stamp, connected) {
                             action = Some(WsAction::Progress(pick));
                         }
                     }
-                    let tip = if let Some((_, location)) = crate::workspace::remote_address(&file.path) {
+                    let tip = if let Some((_, location)) = crate::storage::workspace::remote_address(&file.path) {
                         format!("{}:{}\n\nClick to open. Ctrl+Enter to open beside.\n원격 파일은 끌어 놓거나 얹을 수 없어요.", location.host, location.path)
                     } else { format!(
                         "{}\n{}\n{}\n\nClick to open. Ctrl+Enter to open beside (max {MAX_VIEWS}).\nDrop in the middle to replace or at an edge to add a view.",
@@ -1096,7 +1098,7 @@ mod tests {
 
     #[test]
     fn a_tak_and_its_takm_are_two_rows_with_full_names_in_the_tree_and_in_search() {
-        use crate::workspace::{split_entries, RawEntry};
+        use crate::storage::workspace::{split_entries, RawEntry};
         let root = PathBuf::from("/t");
         let raw = |name: &str| RawEntry { name: name.into(), is_dir: false, size: 1, modified: None };
         let (dirs, files) = split_entries(&root, vec![raw("b.tak"), raw("a.takm"), raw("a.tak"), raw("a.json"), raw("B.TAKM")]);
@@ -1280,7 +1282,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 400.0));
         let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
-                show(ui, ws, None, &[], st, &mut crate::ssh::SshManager::new(ctx, Default::default()), MenuOptions::default());
+                show(ui, ws, None, &[], st, &mut crate::storage::ssh::SshManager::new(ctx, Default::default()), MenuOptions::default());
             });
         });
         fn walk(shape: &Shape, found: &mut Vec<String>) {

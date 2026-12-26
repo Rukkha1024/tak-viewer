@@ -3,7 +3,7 @@
 use super::EditError;
 use super::source_check::NativeLayout;
 use crate::{tak, takm};
-use tak::container::{Container, u16_at, u32_at, END};
+use tak::container::{follow, sparse_fat, u32_at, words, Container};
 use tak::fast_read::{StreamMap, read_exact_at};
 use std::{fs::File, path::Path};
 use sha2::{Digest, Sha256};
@@ -27,11 +27,6 @@ pub(super) struct Source {
     pub tail_start: u64,
     pub v2_tail: Option<Vec<u8>>,
     pub len: u64,
-}
-fn chain(fat: &[u32], start: u32) -> Vec<u32> {
-    let mut out = Vec::new(); let mut seen = std::collections::HashSet::new(); let mut cur = start;
-    while cur != END && (cur as usize) < fat.len() && seen.insert(cur) { out.push(cur); cur = fat[cur as usize]; }
-    out
 }
 fn fill(file: &File, img: &mut [u8], unit: u64, sectors: &[u32]) -> Result<(),EditError> {
     for &sector in sectors {
@@ -109,21 +104,17 @@ impl Source {
             if len < 512 { return Err(EditError::UnsupportedLayout); }
             let mut img=vec![0;usize::try_from(len).map_err(error)?];
             read_exact_at(&file,&mut img[..512],0).map_err(error)?;
-            if u32_at(&img,72).map_err(error)? != 0 { return Err(EditError::UnsupportedLayout); }
-            let unit = match u16_at(&img,30).map_err(error)? {9=>512,12=>4096,15=>32768,_=>return Err(EditError::UnsupportedLayout)};
-            let count=u32_at(&img,44).map_err(error)? as usize;
-            if count>109 {return Err(EditError::UnsupportedLayout);}
-            let sectors=(0..count).map(|i|u32_at(&img,76+4*i).map_err(error)).collect::<Result<Vec<_>,_>>()?;
+            let (unit, sectors) = sparse_fat(&img).map_err(|_| EditError::UnsupportedLayout)?;
             fill(&file,&mut img,unit,&sectors)?;
             let mut fat=Vec::new();
             for &sector in &sectors {
                 let off=(sector as u64+1)*unit;
                 let bytes=img.get(off as usize..(off+unit) as usize).ok_or(EditError::UnsupportedLayout)?;
-                fat.extend(bytes.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())));
+                fat.extend(words(bytes));
             }
-            let dir=chain(&fat,u32_at(&img,48).map_err(error)?);
+            let dir=follow(&fat,u32_at(&img,48).map_err(error)?);
             fill(&file,&mut img,unit,&dir)?;
-            let mini=chain(&fat,u32_at(&img,60).map_err(error)?);
+            let mini=follow(&fat,u32_at(&img,60).map_err(error)?);
             fill(&file,&mut img,unit,&mini)?;
             let c=Container::parse(&img).map_err(error)?;
             for (index,(name,entry)) in c.streams().map_err(error)?.into_iter().enumerate() {

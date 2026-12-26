@@ -53,6 +53,65 @@ fn every_order_and_phase_matches_committed_scipy_numbers() {
 }
 
 #[test]
+fn full_mirror_matches_python() {
+    // Reference: first-order Butterworth function in src/trajectory.py, line 75.
+    let cases: &[(f64, f64, &[f64], &[f64])] = &[
+        (60., 0.05, &[-0., 1., -2.], &[-0., -0.9999862922474269, -2.]),
+        (100., 6., &[3., 0., 4., 1.], &[3., 2.305369618857164, 1.6946303811428356, 1.]),
+        (
+            1000., 6., &[0., 1., 0., -1., 2.],
+            &[0., 0.49875960102342504, 0.997517438118712, 1.497693809984309, 2.],
+        ),
+        (
+            60., 29.999, &[1., -2., 3., 1.],
+            &[1., -1.999999978981398, 2.99999997989525, 1.],
+        ),
+        (
+            1000., 499.999, &[3., 1., -4., 2., 1.],
+            &[3., 0.9999999999062392, -3.999999999842087, 1.9999999998865001, 1.],
+        ),
+        (
+            100., 6.,
+            &[1., 3., -2., 7., 2., 9., -1., 5., 3., 8., -4., 0., 3., -1., 8., -5., 2., 1., 9., 4.],
+            &[
+                1., 1.4769713402246167, 1.988227748646025, 2.5732332112049714,
+                3.0182462741732285, 3.1639062929554824, 3.069979538981724,
+                2.9866235172598614, 2.9012469161004155, 2.5366076313889483,
+                1.9886798307524025, 1.7411512944082341, 1.7943953483450996,
+                1.9298728315138534, 2.0169936288017754, 2.0311540851073175,
+                2.3521297378036468, 3.028405440226487, 3.67120826194838, 4.,
+            ],
+        ),
+    ];
+    for &(fs, cutoff, input, expected) in cases {
+        let actual = lowpass_full_mirror(input, cutoff, fs).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&got, &want)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-12 * want.abs(),
+                "fs={fs} cutoff={cutoff} sample {i}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn full_mirror_matches_first_order_graph_filter_on_repeated_reflections() {
+    let run = [2., 5., -1., 4., 2.];
+    // Both ends are 2. Reflect the interior in reverse order about 2,
+    // then repeat this period for at least 128 samples on either side.
+    let period = [2., 5., -1., 4., 2., 0., 5., -1.];
+    let extended = period.repeat(33);
+    let start = 16 * period.len();
+    let filter = butterworth(6., 100., 1, false).unwrap();
+    let graph = apply_filter(&extended, &filter, true).unwrap().unwrap();
+    let smooth = lowpass_full_mirror(&run, 6., 100.).unwrap();
+    for (i, &value) in smooth.iter().enumerate() {
+        assert!((value - graph[start + i]).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn gaps_keep_their_bits_and_filter_runs_independently() {
     let mut values: Vec<_> = (0..100).map(|i| (i as f64 * 0.2).sin()).collect();
     values.extend([f64::from_bits(0x7ff8_0000_0000_1234), f64::INFINITY]);
@@ -80,6 +139,14 @@ fn gaps_keep_their_bits_and_filter_runs_independently() {
 #[test]
 fn short_run_retains_entire_chain_and_reports_once_per_run() {
     let mut x = vec![2., -1., 3., f64::NAN];
+    for n in 0..3 {
+        assert_eq!(
+            lowpass_full_mirror(&x[..n], 6., 100.).unwrap_err(),
+            "fewer than three contiguous samples"
+        );
+    }
+    let smooth = lowpass_full_mirror(&x[..3], 6., 100.).unwrap();
+    assert_ne!(smooth[1], x[1]);
     x.extend((0..50).map(|i| i as f64));
     let out = process(
         &x,
@@ -99,21 +166,21 @@ fn short_run_retains_entire_chain_and_reports_once_per_run() {
     assert_eq!(&out.values[..3], &x[..3]);
     assert!(out.values[3].is_nan());
     assert_ne!(out.values[4], x[4]);
-    let boundary = vec![1.; 12];
-    assert_eq!(
-        process(
-            &boundary,
+    for order in [1, 4] {
+        let boundary = &x[4..4 + 3 * order];
+        let short = process(
+            boundary,
             100.,
             &[Step::LowPass {
                 cutoff_hz: 6.,
-                order: 4,
-                zero_phase: true
-            }]
+                order,
+                zero_phase: true,
+            }],
         )
-        .unwrap()
-        .skipped_runs,
-        1
-    );
+        .unwrap();
+        assert_eq!(short.skipped_runs, 1);
+        assert_eq!(short.values, boundary);
+    }
     assert_eq!(
         process(
             &vec![1.; 13],

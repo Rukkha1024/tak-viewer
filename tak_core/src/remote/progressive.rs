@@ -191,23 +191,18 @@ fn decode_pco(src: &[u8], mut output: &mut [f32]) -> Result<()> {
 }
 
 pub(super) fn expand_zstd(frame: Frame, limit: usize) -> Result<Vec<u8>> {
+    use crate::takm::v2::{expand_frame, FrameError};
     let (header, blocks) = frame;
     if blocks.len() != 1 {
         return Err("Wrong number of SSH Zstandard blocks".into());
     }
     let size = expanded_sizes(&header, 1, limit)?[0];
-    let input = &blocks[0];
-    if zstd::zstd_safe::find_frame_compressed_size(input).ok() != Some(input.len()) {
-        return Err("Invalid SSH Zstandard frame length".into());
-    }
-    let mut decoder = zstd::bulk::Decompressor::new().map_err(|e| e.to_string())?;
-    // Level-3 helper emits a normal window (at most 2 MiB), including large takes.
-    decoder.window_log_max(23).map_err(|e| e.to_string())?;
-    let output = decoder.decompress(input, size).map_err(|e| format!("Invalid SSH Zstandard block: {e}"))?;
-    if output.len() != size {
-        return Err("Wrong expanded SSH Zstandard block length".into());
-    }
-    Ok(output)
+    expand_frame(&blocks[0], size).map_err(|e| match e {
+        FrameError::FrameLength => "Invalid SSH Zstandard frame length".into(),
+        FrameError::Setup(e) => e.to_string(),
+        FrameError::Decode(e) => format!("Invalid SSH Zstandard block: {e}"),
+        FrameError::OutputLength => "Wrong expanded SSH Zstandard block length".into(),
+    })
 }
 
 pub(super) fn inventory(data: &[u8]) -> Result<Vec<ChannelRecord>> {

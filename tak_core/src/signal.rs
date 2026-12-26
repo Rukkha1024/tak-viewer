@@ -1,6 +1,6 @@
-//! Read-only display signal processing, independent of the viewer and file storage.
+//! Signal processing for device graphs and marker smoothing.
 //!
-//! Cutoffs are the one-pass design cutoffs: no forward/backward correction. Zero-phase
+//! Cutoffs are the one-pass design cutoffs: no forward/backward correction. Graph zero-phase
 //! filtering uses odd reflection, padlen = 3 * actual transfer-function order, and
 //! steady-state section initial conditions (the same convention as scipy sosfilt_zi).
 //! See docs/device-filter.md for the chain, gap and display contracts.
@@ -366,7 +366,55 @@ fn filter_pass(
     Ok(())
 }
 
-/// Filter one finite run. Returns None for runs too short for the requested odd padding.
+// Both two-way filters extend a run by turning the curve around each end point.
+// The graph's short mirror stops after 3 × the filter order in samples. Smooth's
+// full mirror keeps repeating the reflection until it no longer affects the run.
+
+/// First-order low-pass in both directions with a full mirror. Solve for the
+/// interior directly since this low-pass leaves both end samples unchanged.
+pub fn lowpass_full_mirror(
+    values: &[f64],
+    cutoff_hz: f64,
+    fs: f64,
+) -> Result<Vec<f64>, String> {
+    if values.len() < 3 {
+        return Err("fewer than three contiguous samples".into());
+    }
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err("non-finite input".into());
+    }
+    let section = butterworth(cutoff_hz, fs, 1, false)?.sections[0];
+    let (b0, a) = (section.b[0], section.a[1]);
+    let (diag, scale) = (1.0 + a * a, b0 * b0);
+    let n = values.len();
+    let mut rhs: Vec<_> = (1..n - 1)
+        .map(|i| scale * (values[i - 1] + 2.0 * values[i] + values[i + 1]))
+        .collect();
+    rhs[0] -= a * values[0];
+    let last = rhs.len() - 1;
+    rhs[last] -= a * values[n - 1];
+    let mut upper: Vec<f64> = Vec::with_capacity(rhs.len());
+    let mut solved: Vec<f64> = Vec::with_capacity(rhs.len());
+    for r in rhs {
+        let d = diag - a * upper.last().copied().unwrap_or(0.0);
+        upper.push(a / d);
+        solved.push((r - a * solved.last().copied().unwrap_or(0.0)) / d);
+    }
+    for i in (0..solved.len().saturating_sub(1)).rev() {
+        solved[i] -= upper[i] * solved[i + 1];
+    }
+    let mut result = Vec::with_capacity(n);
+    result.push(values[0]);
+    result.extend(solved);
+    result.push(values[n - 1]);
+    if !result.iter().all(|v| v.is_finite()) {
+        return Err("non-finite filtering result".into());
+    }
+    Ok(result)
+}
+
+/// Filter one finite run. In zero-phase mode, return None if the run is too short
+/// for the short mirror. A one-way pass uses no mirror.
 pub fn apply_filter(
     values: &[f64],
     filter: &Filter,

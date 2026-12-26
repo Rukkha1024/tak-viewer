@@ -1,0 +1,5 @@
+//! Render, save and check PNG screenshots and captures.
+pub(crate) mod capture;
+pub(crate) mod shot;
+pub(crate) mod shot_output;
+pub(crate) mod soft_render;

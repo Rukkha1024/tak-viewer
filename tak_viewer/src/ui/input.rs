@@ -69,7 +69,7 @@ pub(super) fn zoom_scroll(ui: &Ui) -> f32 {
                 .iter()
                 .filter_map(|event| match event {
                     Event::Zoom(factor) if factor.is_finite() && *factor > 0.0 => {
-                        Some(factor.ln() / crate::camera::ZOOM_SPEED)
+                        Some(factor.ln() / crate::model::camera::ZOOM_SPEED)
                     }
                     _ => None,
                 })

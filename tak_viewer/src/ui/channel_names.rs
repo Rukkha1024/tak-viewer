@@ -1,5 +1,5 @@
 //! Settings-only names. Draft text stays outside Settings until Enter/blur.
-use crate::graph_cells::ChannelNames;
+use crate::model::graph_cells::ChannelNames;
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ struct Editor {
 }
 
 pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: &mut ChannelNames) {
-    let _timing = crate::bench_timing::enabled().then(|| crate::bench_timing::span("settings.channel_names"));
+    let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("settings.channel_names"));
     for (device, channels) in names.iter() {
         let count = channels.keys().max().map_or(0, |n| n + 1);
         let entry = catalog.entry(device.clone()).or_insert_with(|| (device.clone(), 0));

@@ -1,6 +1,6 @@
 # Device filters
 
-Standalone processing contract; cell arrangement → [GRAPH cells](device-grid.md). Applies to device graphs only; marker Smooth algorithm unchanged.
+Device graphs and marker Smooth share Butterworth coefficients. Cell layout → [GRAPH cells](device-grid.md).
 
 ## Chain and input
 
@@ -15,6 +15,7 @@ Standalone processing contract; cell arrangement → [GRAPH cells](device-grid.m
 
 - Pure Rust f64 Butterworth, order1–8, bilinear transform/prewarp, SOS cascade. LP/HP design N; BP concatenates HP(low)→LP(high); BS transforms lowpass prototype, digital order2N. Core also offers IIR notch(f0,Q). Input Hz is design cutoff, no forward/backward frequency correction.
 - Zero-lag splits finite runs, odd-reflects boundaries and filters forward/backward. padlen=3×actual transfer order: LP/HP3N, BP/BS6N. Initialize each direction with steady-state SOS values, cumulative section DC gain as `sosfilt_zi`. Disabled Zero-lag = zero-state causal single pass.
+- Graph Zero-lag uses the short mirror above. Marker Smooth uses a full mirror for its first-order two-way low-pass. It solves the interior directly, keeps both end samples and skips runs shorter than three frames.
 - Compare scipy `sosfiltfilt` with explicit padlen; its current default differs with SOS count/odd-order correction. References: [sosfiltfilt](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.sosfiltfilt.html), [iirnotch](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.iirnotch.html). Required relative-scaled absolute error ≤1e-9: abs(Rust−scipy)/(1+abs(scipy)).
 - Demean subtracts finite full-record mean; Rectify takes absolute value. RMS window=round(fs×ms/1000), minimum1; centered, even length includes one extra left neighbor. Edge divisor = actual sample count within same finite run.
 - NaN/Inf separate runs; never join across gaps. Any run too short for any stage's padding remains raw for entire chain; report skipped count. Require 0<cutoff<fs/2, low<high, 1≤N≤8.

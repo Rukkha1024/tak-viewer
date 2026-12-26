@@ -2,7 +2,7 @@
 
 use super::panels::{label_cell, label_columns, label_row_pairs, LinkedLabelPick, LABELS_TWO_COL_MIN};
 use super::theme;
-use crate::label_increment::IncrementMode;
+use crate::model::label_increment::IncrementMode;
 pub use super::panels::{MarkerList, SelectionGesture};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
 use tak_core::edit::LabelKey;
@@ -338,7 +338,7 @@ const PAIRS: [&str; 39] = [
 ];
 
 fn conventional(group: &LabelGroup) -> bool {
-    group.order_scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(crate::marker_order::CONVENTIONAL))
+    group.order_scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(crate::model::marker_order::CONVENTIONAL))
 }
 
 impl LabelingState {
@@ -350,7 +350,7 @@ impl LabelingState {
         let group = &self.groups[g];
         let row = &group.labels[i];
         let name = row.name.as_str();
-        let side = crate::marker_order::side(name);
+        let side = crate::model::marker_order::side(name);
         if let Some(columns) = &self.saved_columns {
             for (col, names) in columns.iter().enumerate() {
                 if let Some(rank) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
@@ -801,7 +801,7 @@ fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<La
     ui.painter().circle_stroke(center, 2.5, stroke);
     ui.painter().line_segment([center + vec2(2.0, 2.0), center + vec2(4.0, 4.0)], stroke);
     if response.lost_focus() {
-        crate::app::action_log::ui_action(ui.ctx(), "search", "Committed marker search", ||
+        crate::app::history::action_log::ui_action(ui.ctx(), "search", "Committed marker search", ||
             serde_json::json!({"query": filter}));
     }
     if response.changed() {
@@ -928,7 +928,7 @@ fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action:
         let present = state.groups.iter().flat_map(|group| &group.labels)
             .filter(|row| row.track_uid.is_some() && row.present).count();
         let heading = ui.label(RichText::new("Labeled").family(theme::title_family(ui.ctx())).size(14.0));
-        crate::app::key_focus::region(ui, heading.rect, crate::app::key_focus::Target::Blocked);
+        crate::app::input::key_focus::region(ui, heading.rect, crate::app::input::key_focus::Target::Blocked);
         let coverage = format!("{present} / {total} at frame {}", reorder.frame);
         ui.label(RichText::new(coverage).color(theme::TEXT_DIM).size(11.0));
     });
@@ -1188,7 +1188,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                     }
                 }
             });
-            use crate::app::key_focus::{region, Target};
+            use crate::app::input::key_focus::{region, Target};
             region(ui, list.inner_rect, if reorder.enabled { Target::Blocked } else { Target::NamedMarkers(state.view_slot) });
             draw_headers(
                 ui,
@@ -1613,10 +1613,10 @@ mod tests {
         let Some(dir) = std::env::var_os("TAK_W2_2D_SNAPSHOT_DIR") else {
             return;
         };
-        let mut textures = crate::soft_render::Textures::default();
+        let mut textures = crate::pictures::soft_render::Textures::default();
         textures.set(&output.textures_delta);
         let prims = ctx.tessellate(output.shapes, output.pixels_per_point);
-        let image = crate::soft_render::paint(
+        let image = crate::pictures::soft_render::paint(
             &prims,
             &textures,
             [440, 900],
@@ -1628,7 +1628,7 @@ mod tests {
             .iter()
             .flat_map(|pixel| pixel.to_array())
             .collect();
-        crate::shot::save_png(
+        crate::pictures::shot::save_png(
             &std::path::PathBuf::from(dir).join("labeling.png"),
             440,
             900,
@@ -1651,7 +1651,7 @@ mod tests {
                 row.has_samples = true;
             }
             st.definition_order = false;
-            if conventional { st.groups[0].order_scope = Some(crate::marker_order::CONVENTIONAL.into()); }
+            if conventional { st.groups[0].order_scope = Some(crate::model::marker_order::CONVENTIONAL.into()); }
             if saved { st.saved_columns = Some([["LKNE", "RFHD", "LFHD", "LBHD"], ["RKNE", "LSHO", "RBHD", "RSHO"]].map(|c| c.map(String::from).to_vec())); }
             if sorted { st.coverage_sort = [Some(false), Some(true)]; }
             if search { st.filter = "h".into(); }
@@ -1676,7 +1676,7 @@ mod tests {
     fn conventional_pointer_crosses_columns_and_appends() {
         let ctx = egui::Context::default();
         let mut st = state(4);
-        st.groups[0].order_scope = Some(crate::marker_order::CONVENTIONAL.into());
+        st.groups[0].order_scope = Some(crate::model::marker_order::CONVENTIONAL.into());
         for (row, name) in st.groups[0].labels.iter_mut().zip(["LFHD","LBHD","RBHD","RFHD"]) {
             row.name = name.into();
         }
@@ -1709,7 +1709,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut st = state(5);
         st.groups[0].labels.swap(0, 1);
-        crate::marker_order::mark_moved(&mut st.groups[0].labels);
+        crate::model::marker_order::mark_moved(&mut st.groups[0].labels);
         st.groups.push(LabelGroup {
             id: 2,
             asset_uid: None,
@@ -2390,5 +2390,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "labeling_labels_tests.rs"]
 mod labels_tests;

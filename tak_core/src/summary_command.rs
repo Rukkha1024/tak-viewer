@@ -3,7 +3,8 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::cli_json::{replace_file, Envelope};
+use crate::cli_args::{self, CommandError, ValuePolicy};
+use crate::cli_json::{pretty_line, replace_file, Envelope};
 use crate::summary::{
     self, Coordinates, Coverage, FrameRange, MarkerGaps, SummaryError, SummaryOptions, TakeSummary,
 };
@@ -54,32 +55,15 @@ fn parse(args: &[String]) -> Result<Command<'_>, SummaryError> {
     let mut frames = None;
     while let Some(flag) = args.next() {
         let mut value = || {
-            args.next_if(|s| !s.starts_with("--"))
-                .ok_or_else(|| SummaryError::Argument(format!("{flag} 뒤에 값을 써 주세요.")))
+            cli_args::next_value(&mut args, flag, ValuePolicy::AllowEmpty)
+                .map_err(SummaryError::Argument)
         };
         match flag {
             "--markers" if options.markers.is_empty() => {
-                options.markers = value()?
-                    .split(',')
-                    .map(|name| name.trim().to_owned())
-                    .collect();
-                if options.markers.iter().any(String::is_empty) {
-                    return Err(SummaryError::Argument(
-                        "--markers에 마커 이름을 쉼표로 나눠 써 주세요.".into(),
-                    ));
-                }
+                options.markers = cli_args::names(value()?, flag).map_err(SummaryError::Argument)?;
             }
             "--xyz" if xyz.is_none() => {
-                let names: Vec<_> = value()?
-                    .split(',')
-                    .map(str::trim)
-                    .map(str::to_owned)
-                    .collect();
-                if names.iter().any(String::is_empty) {
-                    return Err(SummaryError::Argument(
-                        "--xyz에 마커 이름을 쉼표로 나눠 써 주세요.".into(),
-                    ));
-                }
+                let names = cli_args::names(value()?, flag).map_err(SummaryError::Argument)?;
                 if names.len() > MAX_NAMES {
                     return Err(SummaryError::Argument(
                         "좌표는 한 번에 마커 이름 8개까지 볼 수 있어요. --dump 또는 --capture를 써 주세요.".into(),
@@ -244,13 +228,12 @@ fn execute(
         .collect::<Result<Vec<_>, _>>()?;
 
     let write = if command.json.is_some() {
-        let mut json = if command.envelope {
-            serde_json::to_vec_pretty(&Envelope::new(1, summaries))
+        let json = if command.envelope {
+            pretty_line(&Envelope::new(1, summaries))
         } else {
-            serde_json::to_vec_pretty(&summaries)
+            pretty_line(&summaries)
         }
         .map_err(|e| SummaryError::Read(format!("요약을 JSON으로 만들지 못했어요. ({e})")))?;
-        json.push(b'\n');
         match destination {
             Some(path) => replace_file(&path, &json),
             None => stdout.write_all(&json),
@@ -268,22 +251,14 @@ fn execute(
 
 /// Run before any window or settings setup. `args` excludes the `--summary` flag.
 pub fn run(args: &[String], resolve: impl Fn(&str) -> PathBuf) -> i32 {
-    if matches!(args, [help] if help == "--help" || help == "-h") {
-        println!("{USAGE}");
-        return 0;
-    }
-    let mut stdout = io::stdout().lock();
-    match execute(args, resolve, &mut stdout) {
-        Ok(()) => 0,
-        Err(SummaryError::Argument(message)) => {
-            eprintln!("{message}\n{USAGE}");
-            2
-        }
-        Err(SummaryError::Read(message)) => {
-            eprintln!("{message}");
-            1
-        }
-    }
+    cli_args::run_with_help(args, USAGE, || {
+        execute(args, resolve, &mut io::stdout().lock())
+            .map(|()| 0)
+            .map_err(|error| match error {
+                SummaryError::Argument(message) => CommandError::Argument(message),
+                SummaryError::Read(message) => CommandError::Failure(message),
+            })
+    })
 }
 
 fn value_or_unknown<T: ToString>(value: Option<T>) -> String {
@@ -514,6 +489,10 @@ mod tests {
 
     #[test]
     fn rejects_bad_option_syntax() {
+        for flag in ["--markers", "--xyz"] {
+            let error = parse(&args(&["a.takm", flag, ""])).unwrap_err();
+            assert_eq!(error.to_string(), format!("{flag}에 마커 이름을 쉼표로 나눠 써 주세요."));
+        }
         for words in [
             &[][..],
             &["--json"],

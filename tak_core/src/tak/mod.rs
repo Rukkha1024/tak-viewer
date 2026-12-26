@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 pub type Uid = [u8; 16];
 
 pub fn uid_hex(uid: &Uid) -> String {
-    uid.iter().map(|b| format!("{b:02x}")).collect()
+    container::hex(uid)
 }
 
 #[derive(Debug)]

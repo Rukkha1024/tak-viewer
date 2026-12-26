@@ -1,14 +1,6 @@
 //! Rigid and two-reference geometry from the released 0.82.1 fill.
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
-}
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+use crate::geom::vec3d::{add, cross, dot_sum as dot, finite, sub};
+
 fn unit(v: [f64; 3], reason: &'static str) -> Result<[f64; 3], &'static str> {
     let size = dot(v, v).sqrt();
     if !size.is_finite() || size <= 1e-12 {
@@ -17,11 +9,11 @@ fn unit(v: [f64; 3], reason: &'static str) -> Result<[f64; 3], &'static str> {
     Ok(v.map(|x| x / size))
 }
 fn pair_center(pair: &[[f64; 3]]) -> [f64; 3] {
-    std::array::from_fn(|i| (pair[0][i] + pair[1][i]) / 2.0)
+    add(pair[0], pair[1]).map(|value| value / 2.0)
 }
 fn pair_axis(pair: &[[f64; 3]]) -> Result<[f64; 3], &'static str> {
     unit(
-        std::array::from_fn(|i| pair[1][i] - pair[0][i]),
+        sub(pair[1], pair[0]),
         "coincident references: two-reference line has no direction",
     )
 }
@@ -49,7 +41,7 @@ fn minimal_pair_predict(
     let sin_angle = dot(normal, normal).sqrt();
     let cos_angle = dot(a, b).clamp(-1.0, 1.0);
     let ca = pair_center(reference);
-    let offset = std::array::from_fn(|i| target[i] - ca[i]);
+    let offset = sub(target, ca);
     let rotated = if sin_angle <= 1e-12 {
         if cos_angle < 0.0 {
             return Err("antiparallel references: shortest arc has no unique axis");
@@ -63,7 +55,7 @@ fn minimal_pair_predict(
         )?
     };
     let cb = pair_center(observed);
-    Ok(std::array::from_fn(|i| cb[i] + rotated[i]))
+    Ok(add(cb, rotated))
 }
 /// Exact two-reference policy from methods/candidates.py::predict_gap(twist_blend).
 /// Both endpoint offsets use direct shortest arcs, then axial position, radius and
@@ -80,8 +72,8 @@ pub(super) fn twist_predict(
     let rpred = minimal_pair_predict(right, current, rtarget)?;
     let center = pair_center(current);
     let axis = pair_axis(current)?;
-    let loff = std::array::from_fn(|i| lpred[i] - center[i]);
-    let roff = std::array::from_fn(|i| rpred[i] - center[i]);
+    let loff = sub(lpred, center);
+    let roff = sub(rpred, center);
     let (lz, rz) = (dot(loff, axis), dot(roff, axis));
     let lr = std::array::from_fn(|i| loff[i] - lz * axis[i]);
     let rr = std::array::from_fn(|i| roff[i] - rz * axis[i]);
@@ -114,7 +106,7 @@ pub(super) fn rigid_predict(
         let mean = std::array::from_fn(|i| p.iter().map(|v| v[i]).sum::<f64>() / p.len() as f64);
         let mut points = [[0.0; 3]; 4];
         for (point, value) in points.iter_mut().zip(p) {
-            *point = std::array::from_fn(|i| value[i] - mean[i]);
+            *point = sub(*value, mean);
         }
         (mean, points)
     };
@@ -124,17 +116,13 @@ pub(super) fn rigid_predict(
     for cloud in [a, b] {
         let scale = cloud
             .iter()
-            .map(|p| p.iter().map(|v| v * v).sum::<f64>())
+            .map(|&p| dot(p, p))
             .fold(0.0_f64, f64::max);
         let mut best = 0.0_f64;
         for p in cloud.iter() {
             for q in cloud.iter() {
-                let cross = [
-                    p[1] * q[2] - p[2] * q[1],
-                    p[2] * q[0] - p[0] * q[2],
-                    p[0] * q[1] - p[1] * q[0],
-                ];
-                best = best.max(cross.iter().map(|v| v * v).sum());
+                let normal = cross(*p, *q);
+                best = best.max(dot(normal, normal));
             }
         }
         if scale == 0.0 || best <= scale * scale * 1e-12 || !scale.is_finite() || !best.is_finite()
@@ -211,10 +199,9 @@ pub(super) fn rigid_predict(
             1.0 - 2.0 * (x * x + y * y),
         ],
     ];
-    let out = std::array::from_fn(|i| {
-        cb[i] + (0..3).map(|j| rot[i][j] * (target[j] - ca[j])).sum::<f64>()
-    });
-    if out.iter().all(|v| v.is_finite()) {
+    let offset = sub(target, ca);
+    let out = add(cb, rot.map(|row| dot(row, offset)));
+    if finite(out) {
         Ok(out)
     } else {
         Err("non-finite rigid result")

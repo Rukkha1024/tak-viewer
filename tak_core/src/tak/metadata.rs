@@ -7,7 +7,7 @@ use super::{err, Result, TakError};
 
 fn encode(text: &str, utf16: bool) -> Vec<u8> {
     if utf16 {
-        text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+        super::container::utf16(text)
     } else {
         text.as_bytes().to_vec()
     }

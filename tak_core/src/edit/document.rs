@@ -1,5 +1,4 @@
 use crate::tak::{Take, Uid};
-#[path = "definitions.rs"]
 mod definitions;
 pub use definitions::DefinitionEdit;
 use std::collections::{BTreeSet, HashMap, HashSet};

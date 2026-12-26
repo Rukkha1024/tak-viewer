@@ -13,6 +13,11 @@
 //! - [`takm`]: `.takm` = a TAK without its camera record + a Comment tail (`docs/takm.md`):
 //!   conversion (`--to-takm`), reading (same `Take` as the TAK), tail read / append / verify.
 //! - [`edit`]: revision-checked marker documents and atomic patches, separate from view data.
+//! - [`biomech`]: secondary variables computed on demand from validated inputs.
+pub mod anatomy;
+pub mod biomech;
+pub mod biomech_command;
+pub mod cli_args;
 pub mod cli_json;
 pub mod comment_command;
 pub mod comment_types;
@@ -24,7 +29,7 @@ pub mod geom;
 pub mod marker_sets;
 pub(crate) mod par;
 pub mod playback;
-/// Read-only per-device signal processing for display graphs.
+/// Signal processing for device graphs and marker smoothing.
 pub mod signal;
 pub mod shared_vec;
 pub mod summary;
@@ -34,6 +39,7 @@ pub mod remote;
 #[doc(hidden)]
 pub mod sample_tak;
 pub mod tak;
+pub mod take_paths;
 pub mod takm;
 pub mod view_data;
 #[cfg(any(test, feature = "test-support"))]

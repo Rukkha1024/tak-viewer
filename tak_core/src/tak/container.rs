@@ -101,8 +101,19 @@ pub(crate) fn utf16le_ignore(bytes: &[u8]) -> String {
     char::decode_utf16(units).filter_map(|r| r.ok()).collect()
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+pub(crate) fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Lowercase, two digits per byte, including leading zeros in saved keys.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -195,8 +206,77 @@ pub struct Container<'a> {
     mini_fat: Vec<u32>,
 }
 
-fn words(raw: &[u8]) -> Vec<u32> {
-    raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+pub(crate) fn words(raw: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    raw.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes)
+}
+
+enum GeometryMode {
+    Full,
+    Progress,
+    Sparse,
+}
+
+pub(super) struct Geometry {
+    pub sector_size: usize,
+    pub mini_size: usize,
+    pub cutoff: u32,
+    pub fat_count: usize,
+}
+
+impl Geometry {
+    fn read(head: &[u8], mode: GeometryMode) -> Result<Self> {
+        let shift = u16_at(head, 30)?;
+        // Sparse readers validate mini streams later, after filling the directory.
+        let mini = if matches!(mode, GeometryMode::Sparse) { 0 } else { u16_at(head, 32)? };
+        let cutoff = u32_at(head, 56)?;
+        let progress = matches!(mode, GeometryMode::Progress);
+        if !matches!(shift, 9 | 12 | 15) || mini > shift {
+            return err(if progress { "Unsupported progress sector geometry" } else { "Unsupported sector geometry" });
+        }
+        if u32_at(head, 72)? != 0 {
+            return err(if progress { "Unsupported progress sector geometry" } else { "Extended DIFAT not implemented" });
+        }
+        let fat_count = u32_at(head, 44)? as usize;
+        if fat_count > 109 {
+            return err(if progress { "Too many progress FAT sectors" } else { "Too many FAT sectors" });
+        }
+        Ok(Self { sector_size: 1 << shift, mini_size: 1 << mini, cutoff, fat_count })
+    }
+
+    pub(super) fn progress(head: &[u8]) -> Result<Self> {
+        Self::read(head, GeometryMode::Progress)
+    }
+}
+
+/// Only for a complete 512-byte header. Display and edit own their magic and refusal rules.
+pub(crate) fn sparse_fat(head: &[u8]) -> Result<(u64, Vec<u32>)> {
+    let geometry = Geometry::read(head, GeometryMode::Sparse)?;
+    let sectors = (0..geometry.fat_count).map(|i| u32_at(head, 76 + i * 4)).collect::<Result<_>>()?;
+    Ok((geometry.sector_size as u64, sectors))
+}
+
+/// Yield an invalid link only when reached. Earlier extent and I/O errors take priority.
+fn links(fat: &[u32], mut id: u32) -> impl Iterator<Item = Result<u32>> + '_ {
+    let mut seen = vec![false; fat.len()];
+    std::iter::from_fn(move || {
+        if id == END {
+            return None;
+        }
+        let index = id as usize;
+        if index >= fat.len() || seen[index] {
+            id = END;
+            return Some(err("Invalid/cyclic sector chain"));
+        }
+        seen[index] = true;
+        let current = id;
+        id = fat[index];
+        Some(Ok(current))
+    })
+}
+
+/// Sparse fills stop before a bad link. Container validation reports it afterwards.
+pub(crate) fn follow(fat: &[u32], start: u32) -> Vec<u32> {
+    links(fat, start).map_while(Result::ok).collect()
 }
 
 pub(super) fn directory_entries(raw: &[u8]) -> Result<Vec<DirEntry>> {
@@ -236,15 +316,8 @@ fn read_chain<B: AsRef<[u8]>>(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut seen = vec![false; table.len()];
-    let mut nchunks: u64 = 0;
-    let mut current = start;
-    while current != END {
-        let idx = current as usize;
-        if idx >= table.len() || seen[idx] {
-            return err("Invalid/cyclic sector chain");
-        }
-        seen[idx] = true;
+    for (nchunks, link) in links(table, start).enumerate() {
+        let current = link?;
         let chunk = reader(current)?;
         let chunk = chunk.as_ref();
         let expected: i128 = match size {
@@ -255,8 +328,6 @@ fn read_chain<B: AsRef<[u8]>>(
             return err("Stream size and sector chain disagree");
         }
         out.extend_from_slice(&chunk[..expected as usize]);
-        nchunks += 1;
-        current = table[idx];
     }
     if let Some(s) = size {
         if out.len() as u64 != s {
@@ -285,27 +356,7 @@ impl<'a> Container<'a> {
         if head.len() < 8 || head[..8] != MAGIC {
             return err("Not the observed compound container");
         }
-        let sector_shift = u16_at(head, 30)? as u32;
-        let mini_shift = u16_at(head, 32)? as u32;
-        let cutoff = u32_at(head, 56)?;
-        let sector_size: usize = match sector_shift {
-            9 => 512,
-            12 => 4096,
-            15 => 32768,
-            _ => return err("Unsupported sector geometry"),
-        };
-        // mini_size > sector_size  <=>  mini_shift > sector_shift (both powers of two).
-        if mini_shift > sector_shift {
-            return err("Unsupported sector geometry");
-        }
-        let mini_size = 1usize << mini_shift;
-        if u32_at(head, 72)? != 0 {
-            return err("Extended DIFAT not implemented");
-        }
-        let count = u32_at(head, 44)?;
-        if count > 109 {
-            return err("Too many FAT sectors");
-        }
+        let Geometry { sector_size, mini_size, cutoff, fat_count } = Geometry::read(head, GeometryMode::Full)?;
         let mut sector = |index: u32| {
             let offset = (index as u64 + 1) * sector_size as u64;
             if offset >= file_len {
@@ -314,7 +365,7 @@ impl<'a> Container<'a> {
             read(offset, (file_len - offset).min(sector_size as u64) as usize)
         };
         let mut fat = Vec::new();
-        for i in 0..count as usize {
+        for i in 0..fat_count {
             let s = sector(u32_at(head, 76 + i * 4)?)?;
             fat.extend(words(&s));
         }
@@ -325,7 +376,7 @@ impl<'a> Container<'a> {
         }
         let mini_fat_size = u32_at(head, 64)? as u64 * sector_size as u64;
         let mini_fat_raw = read_chain(u32_at(head, 60)?, &fat, sector_size, sector, Some(mini_fat_size))?;
-        let mini_fat = words(&mini_fat_raw);
+        let mini_fat = words(&mini_fat_raw).collect();
         Ok(Container { data: &[], file_len, sector_size, mini_size, cutoff, fat, entries, mini_stream: Vec::new(), mini_fat })
     }
 
@@ -433,14 +484,8 @@ impl<'a> Container<'a> {
         }
         let unit = self.sector_size as u64;
         let mut out = Vec::new();
-        let mut seen = vec![false; self.fat.len()];
-        let mut current = entry.start;
-        while current != END {
-            let idx = current as usize;
-            if idx >= self.fat.len() || seen[idx] {
-                return err("Invalid/cyclic sector chain");
-            }
-            seen[idx] = true;
+        for link in links(&self.fat, entry.start) {
+            let current = link?;
             let offset = (current as u64 + 1) * unit;
             if offset >= self.file_len {
                 return err("Sector outside file");
@@ -450,7 +495,6 @@ impl<'a> Container<'a> {
                 return err("Stream size and sector chain disagree");
             }
             out.push(current);
-            current = self.fat[idx];
         }
         if (out.len() as u64 * unit) < entry.size {
             return err("Stream shorter than declared size");
@@ -479,11 +523,8 @@ impl<'a> Container<'a> {
             return Ok((unit, Vec::new()));
         }
         let mut out = Vec::new();
-        let mut current = entry.start;
-        let mut seen = vec![false; fat.len()];
-        while current != END {
-            if current as usize >= fat.len() || seen[current as usize] { return err("invalid stream chain"); }
-            seen[current as usize] = true;
+        for link in links(fat, entry.start) {
+            let current = link.map_err(|_| TakError("invalid stream chain".into()))?;
             let done = out.len() as u64 * unit;
             if done >= entry.size { return err("stream extent exceeds declared size"); }
             let size = unit.min(entry.size - done);
@@ -498,7 +539,6 @@ impl<'a> Container<'a> {
                 return err("stream extent outside file");
             }
             out.push(off);
-            current = fat[current as usize];
         }
         if out.len() as u64 * unit < entry.size { return err("short stream extent"); }
         Ok((unit, out))

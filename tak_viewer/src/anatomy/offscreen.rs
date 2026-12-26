@@ -1,0 +1,365 @@
+//! Private CGL or never-shown WGL context for the renderer tests. No swap.
+use super::gpu::Target;
+use eframe::{
+    egui, egui_glow,
+    glow::{self, HasContext},
+};
+use std::{
+    ffi::{c_void, CString},
+    ptr,
+    sync::Arc,
+};
+
+#[cfg(target_os = "macos")]
+#[link(name = "OpenGL", kind = "framework")]
+extern "C" {
+    fn CGLChoosePixelFormat(
+        attributes: *const i32,
+        format: *mut *mut c_void,
+        count: *mut i32,
+    ) -> i32;
+    fn CGLCreateContext(format: *mut c_void, share: *mut c_void, context: *mut *mut c_void) -> i32;
+    fn CGLReleasePixelFormat(format: *mut c_void);
+    fn CGLSetCurrentContext(context: *mut c_void) -> i32;
+    fn CGLReleaseContext(context: *mut c_void);
+}
+
+pub(crate) struct Context {
+    #[cfg(windows)]
+    _native: wgl::Native,
+    #[cfg(target_os = "macos")]
+    native: *mut c_void,
+    pub gl: Arc<glow::Context>,
+    painter: egui_glow::Painter,
+    target: Target,
+    size: [usize; 2],
+}
+
+impl Context {
+    #[cfg(target_os = "macos")]
+    unsafe fn create() -> Result<(*mut c_void, glow::Context), String> {
+        unsafe {
+            let mut native = ptr::null_mut();
+            let mut format = ptr::null_mut();
+            let mut count = 0;
+            // kCGLPFAOpenGLProfile = 99, kCGLOGLPVersion_3_2_Core = 0x3200.
+            let error = CGLChoosePixelFormat([99, 0x3200, 0].as_ptr(), &mut format, &mut count);
+            if error != 0 || format.is_null() {
+                return Err(format!("CGL pixel format {error}"));
+            }
+            let error = CGLCreateContext(format, ptr::null_mut(), &mut native);
+            CGLReleasePixelFormat(format);
+            if error != 0 || native.is_null() {
+                return Err(format!("CGL context {error}"));
+            }
+            let error = CGLSetCurrentContext(native);
+            if error != 0 {
+                CGLReleaseContext(native);
+                return Err(format!("CGL current {error}"));
+            }
+            let gl = glow::Context::from_loader_function(|name| {
+                let name = CString::new(name).unwrap();
+                libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()).cast()
+            });
+            Ok((native, gl))
+        }
+    }
+    pub fn new(size: [usize; 2]) -> Result<Self, String> {
+        Self::sharing(size, None)
+    }
+    pub(super) fn sharing(size: [usize; 2], _share: Option<Share>) -> Result<Self, String> {
+        unsafe {
+            #[cfg(target_os = "macos")]
+            let (native, gl) = Self::create()?;
+            #[cfg(windows)]
+            let (native, gl) = wgl::Native::new(_share)?;
+            let gl = Arc::new(gl);
+            let painter =
+                egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| e.to_string())?;
+            let mut target = Target::new(&gl)?;
+            if !target.bind(&gl, size.map(|v| v as i32)) {
+                return Err("Offscreen framebuffer incomplete".into());
+            }
+            println!(
+                "OpenGL {} / {}",
+                gl.get_parameter_string(glow::VERSION),
+                gl.get_parameter_string(glow::RENDERER)
+            );
+            Ok(Self {
+                #[cfg(windows)]
+                _native: native,
+                #[cfg(target_os = "macos")]
+                native,
+                gl,
+                painter,
+                target,
+                size,
+            })
+        }
+    }
+    pub fn draw(&mut self, ctx: &egui::Context, output: egui::FullOutput) {
+        unsafe {
+            self.target.bind(&self.gl, self.size.map(|v| v as i32));
+            self.gl.disable(glow::SCISSOR_TEST);
+            self.gl.clear_color(0., 0., 0., 1.);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        self.painter.paint_and_update_textures(
+            self.size.map(|v| v as u32),
+            output.pixels_per_point,
+            &primitives,
+            &output.textures_delta,
+        );
+        unsafe {
+            self.gl.finish();
+        }
+    }
+    pub fn image(&self) -> egui::ColorImage {
+        let [w, h] = self.size;
+        let mut bytes = vec![0; w * h * 4];
+        unsafe {
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.target.fbo));
+            self.gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut bytes),
+            );
+        }
+        let mut flipped = Vec::with_capacity(bytes.len());
+        for row in bytes.chunks_exact(w * 4).rev() {
+            flipped.extend_from_slice(row);
+        }
+        egui::ColorImage::from_rgba_premultiplied(self.size, &flipped)
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.painter.destroy();
+        #[cfg(windows)]
+        unsafe {
+            // The share group can outlive this scratch framebuffer.
+            self.gl.delete_texture(self.target.color);
+            self.gl.delete_renderbuffer(self.target.depth);
+            self.gl.delete_framebuffer(self.target.fbo);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            // Target and other GL objects are reclaimed when the context is released.
+            CGLSetCurrentContext(ptr::null_mut());
+            CGLReleaseContext(self.native);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) use wgl::{current, Connection, Share};
+#[cfg(windows)]
+pub(super) fn enter_driver() {
+    // This is the first WGL call on this thread. Keep no window or context
+    // and allocate no model data until an actual request passes the timer test.
+    unsafe { drop(wgl::Native::new(None)); }
+}
+#[cfg(not(windows))]
+type Share = ();
+
+#[cfg(windows)]
+mod wgl {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    #[test]
+    fn sharing_never_waits_for_the_prepare_thread_or_for_shutdown() {
+        let (link, worker) = connection(1, 1, egui::Context::default());
+        for _ in 0..300 {
+            assert!(!link.poll());
+        }
+        drop(link);
+        assert!(worker.done.recv().is_err());
+    }
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetDC, ReleaseDC},
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, UnregisterClassW,
+            CS_OWNDC, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        },
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> *const c_void;
+    }
+    #[link(name = "opengl32")]
+    extern "system" {
+        fn wglGetCurrentContext() -> isize;
+        fn wglGetCurrentDC() -> isize;
+        fn wglShareLists(source: isize, empty: isize) -> i32;
+        fn wglCreateContext(dc: isize) -> isize;
+        fn wglMakeCurrent(dc: isize, rc: isize) -> i32;
+        fn wglDeleteContext(rc: isize) -> i32;
+        fn wglGetProcAddress(name: *const u8) -> *const c_void;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn ChoosePixelFormat(dc: isize, format: *const PixelFormat) -> i32;
+        fn GetPixelFormat(dc: isize) -> i32;
+        fn SetPixelFormat(dc: isize, index: i32, format: *const PixelFormat) -> i32;
+    }
+
+    pub(crate) struct Connection {
+        context: isize,
+        ready: Receiver<isize>,
+        done: Sender<bool>,
+    }
+
+    pub(crate) struct Share {
+        format: i32,
+        ready: Sender<isize>,
+        done: Receiver<bool>,
+        wake: egui::Context,
+    }
+
+    fn connection(context: isize, format: i32, wake: egui::Context) -> (Connection, Share) {
+        let (send, ready) = mpsc::channel();
+        let (reply, done) = mpsc::channel();
+        (Connection { context, ready, done: reply }, Share { format, ready: send, done, wake })
+    }
+
+    impl Connection {
+        // WGL refuses sharing from a thread other than the one owning the
+        // current source. The worker retains the unused RC until our reply.
+        pub(crate) fn poll(&self) -> bool {
+            match self.ready.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => false,
+                Err(mpsc::TryRecvError::Disconnected) => true,
+                Ok(empty) => {
+                    let ok = unsafe {
+                        wglGetCurrentContext() == self.context && wglShareLists(self.context, empty) != 0
+                    };
+                    let _ = self.done.send(ok);
+                    true
+                }
+            }
+        }
+    }
+
+    pub(crate) fn current(wake: egui::Context) -> Option<(Connection, Share)> {
+        unsafe {
+            let context = wglGetCurrentContext();
+            let format = GetPixelFormat(wglGetCurrentDC());
+            (context != 0 && format > 0).then(|| connection(context, format, wake))
+        }
+    }
+
+    // PIXELFORMATDESCRIPTOR. The window itself never receives a frame.
+    #[repr(C)]
+    struct PixelFormat {
+        size: u16,
+        version: u16,
+        flags: u32,
+        rgba: u8,
+        color_bits: u8,
+        channels: [u8; 18],
+        masks: [u32; 3],
+    }
+
+    pub(super) struct Native {
+        class: u16,
+        window: isize,
+        dc: isize,
+        rc: isize,
+    }
+
+    impl Native {
+        pub unsafe fn new(share: Option<Share>) -> Result<(Self, glow::Context), String> {
+            // WGL picks a display from the private DC. Never change display preferences.
+            let (x, y) = match std::env::var("TAK_ANATOMY_PROBE_ORIGIN") {
+                Ok(s) => s.split_once(',')
+                    .and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)))
+                    .ok_or("Expected TAK_ANATOMY_PROBE_ORIGIN=x,y")?,
+                Err(_) => (0, 0),
+            };
+            let module = GetModuleHandleW(ptr::null());
+            let name: Vec<u16> = format!("AtlasOffscreen{:?}\0", std::thread::current().id()).encode_utf16().collect();
+            let class = RegisterClassW(&WNDCLASSW {
+                style: CS_OWNDC,
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: module,
+                lpszClassName: name.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            if class == 0 {
+                return Err(format!("WGL class: {}", std::io::Error::last_os_error()));
+            }
+            // No WS_VISIBLE, ShowWindow, activation, event loop, swap or screen DC.
+            let mut native = Self { class, window: 0, dc: 0, rc: 0 };
+            native.window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, name.as_ptr(), ptr::null(), WS_POPUP,
+                x, y, 1, 1, 0, 0, module, ptr::null(),
+            );
+            if native.window == 0 {
+                return Err(format!("WGL window: {}", std::io::Error::last_os_error()));
+            }
+            let dc = GetDC(native.window);
+            native.dc = dc;
+            if dc == 0 {
+                return Err("No private WGL device context".into());
+            }
+            let format = PixelFormat {
+                size: std::mem::size_of::<PixelFormat>() as u16, version: 1,
+                flags: 0x04 | 0x20 | 1, // draw to window, OpenGL, double buffer
+                rgba: 0, color_bits: 32, channels: [0; 18], masks: [0; 3],
+            };
+            let index = share.as_ref().map_or_else(|| ChoosePixelFormat(dc, &format), |s| s.format);
+            if index == 0 || SetPixelFormat(dc, index, &format) == 0 {
+                return Err("WGL pixel format unavailable".into());
+            }
+            native.rc = wglCreateContext(dc);
+            if native.rc == 0 {
+                return Err(format!("No private WGL context: {}", std::io::Error::last_os_error()));
+            }
+            if let Some(link) = share {
+                link.ready.send(native.rc).map_err(|_| "View retired")?;
+                link.wake.request_repaint();
+                if link.done.recv() != Ok(true) {
+                    return Err("View retired or WGL object sharing unavailable".into());
+                }
+            }
+            if wglMakeCurrent(dc, native.rc) == 0 {
+                return Err(format!("No current WGL context: {}", std::io::Error::last_os_error()));
+            }
+            let library: Vec<u16> = "opengl32.dll\0".encode_utf16().collect();
+            let library = GetModuleHandleW(library.as_ptr());
+            let gl = glow::Context::from_loader_function(|name| {
+                let name = CString::new(name).unwrap();
+                let address = wglGetProcAddress(name.as_ptr().cast());
+                if matches!(address as isize, -1..=3) {
+                    GetProcAddress(library, name.as_ptr().cast())
+                } else {
+                    address
+                }
+            });
+            Ok((native, gl))
+        }
+    }
+
+    impl Drop for Native {
+        fn drop(&mut self) {
+            unsafe {
+                if self.rc != 0 {
+                    wglMakeCurrent(0, 0);
+                    wglDeleteContext(self.rc);
+                }
+                if self.dc != 0 { ReleaseDC(self.window, self.dc); }
+                if self.window != 0 { DestroyWindow(self.window); }
+                UnregisterClassW(self.class as usize as *const u16, GetModuleHandleW(ptr::null()));
+            }
+        }
+    }
+}

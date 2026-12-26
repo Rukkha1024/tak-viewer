@@ -1,0 +1,381 @@
+{
+  "ASI": {
+    "motive": "LIAS / RIAS",
+    "structure": "hip_bone_r",
+    "words": "front tip of the hip crest",
+    "point": [
+      -0.1303,
+      0.8968,
+      0.1389
+    ],
+    "out": [
+      -0.33035,
+      0,
+      0.943858
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.0071,
+    "joints": {
+      "pelvis": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "PSI": {
+    "motive": "LIPS / RIPS",
+    "structure": "hip_bone_r",
+    "words": "back tip of the hip crest, the dimple",
+    "point": [
+      -0.0451,
+      0.907,
+      0.0009
+    ],
+    "out": [
+      0,
+      0,
+      -1
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.00241,
+    "joints": {
+      "pelvis": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "C7": {
+    "motive": "CV7",
+    "structure": "cervical_vertebrae",
+    "words": "tip of the seventh neck vertebra",
+    "point": [
+      0,
+      1.3742,
+      0.0219
+    ],
+    "out": [
+      0,
+      0.287348,
+      -0.957826
+    ],
+    "along": [
+      0,
+      0.957826,
+      0.287348
+    ],
+    "cover": 0.00635,
+    "joints": {
+      "neck_01": 0.952,
+      "spine_05": 0.048
+    },
+    "bone_vertex_mm": 4
+  },
+  "T10": {
+    "motive": "(TV7)",
+    "structure": "thoracic_vertebrae",
+    "words": "tip of the tenth chest vertebra",
+    "point": [
+      0,
+      1.1058,
+      0.0077
+    ],
+    "out": [
+      0,
+      0,
+      -1
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.00514,
+    "joints": {
+      "spine_03": 0.5592,
+      "spine_04": 0.4408
+    },
+    "bone_vertex_mm": 4.5
+  },
+  "CLAV": {
+    "motive": "SJN",
+    "structure": "sternum",
+    "words": "notch at the top of the breastbone",
+    "point": [
+      0,
+      1.3223,
+      0.1407
+    ],
+    "out": [
+      0,
+      0.242536,
+      0.970143
+    ],
+    "along": [
+      0,
+      0.970143,
+      -0.242536
+    ],
+    "cover": 0.00754,
+    "joints": {
+      "spine_05": 0.7841,
+      "spine_04": 0.2159
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "STRN": {
+    "motive": "SXS",
+    "structure": "sternum",
+    "words": "lower end of the breastbone",
+    "point": [
+      0,
+      1.1831,
+      0.2135
+    ],
+    "out": [
+      0,
+      0,
+      1
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0,
+    "joints": {
+      "spine_05": 0.6661,
+      "spine_04": 0.3339
+    },
+    "bone_vertex_mm": 2.1
+  },
+  "SHO": {
+    "motive": "LCAJ / RCAJ",
+    "structure": "scapula_r",
+    "words": "top of the shoulder where collarbone and blade meet",
+    "point": [
+      -0.1558,
+      1.3499,
+      0.0742
+    ],
+    "out": [
+      -0.242536,
+      0.970143,
+      0
+    ],
+    "along": [
+      -0.970143,
+      -0.242536,
+      0
+    ],
+    "cover": 0.00001,
+    "joints": {
+      "scapula_r": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "ELB": {
+    "motive": "LHLE / RHLE",
+    "structure": "humerus_r",
+    "words": "outer knob of the upper arm bone",
+    "point": [
+      -0.2408,
+      1.054,
+      0.0604
+    ],
+    "out": [
+      -0.943858,
+      0,
+      -0.33035
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.01036,
+    "joints": {
+      "upper_arm_r": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "WRA": {
+    "motive": "LRSP / RRSP",
+    "structure": "radius_r",
+    "words": "thumb-side knob of the wrist",
+    "point": [
+      -0.2788,
+      0.8075,
+      0.1176
+    ],
+    "out": [
+      -0.974555,
+      0,
+      0.224148
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.00567,
+    "joints": {
+      "radius_r": 1
+    },
+    "bone_vertex_mm": 0
+  },
+  "WRB": {
+    "motive": "LUSP / RUSP",
+    "structure": "ulna_r",
+    "words": "little-finger-side knob of the wrist",
+    "point": [
+      -0.2344,
+      0.8096,
+      0.1082
+    ],
+    "out": [
+      0.974555,
+      0,
+      -0.224148
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.00248,
+    "joints": {
+      "radius_r": 1
+    },
+    "bone_vertex_mm": 0
+  },
+  "FIN": {
+    "motive": "LHM2 / RHM2",
+    "structure": "hand_bones_r",
+    "words": "back of the second hand bone below the knuckle",
+    "point": [
+      -0.2882,
+      0.7347,
+      0.1276
+    ],
+    "out": [
+      -0.19245,
+      0.19245,
+      -0.96225
+    ],
+    "along": [
+      0.037743,
+      0.981307,
+      0.188713
+    ],
+    "cover": 0.00362,
+    "joints": {
+      "hand_r": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "KNE": {
+    "motive": "LFLE / RFLE",
+    "structure": "femur_r",
+    "words": "outer knob of the thigh bone",
+    "point": [
+      -0.1128,
+      0.398,
+      0.0748
+    ],
+    "out": [
+      -1,
+      0,
+      0
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.00325,
+    "joints": {
+      "thigh_r": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "ANK": {
+    "motive": "LFAL / RFAL",
+    "structure": "fibula_r",
+    "words": "outer ankle knob",
+    "point": [
+      -0.1046,
+      -0.0078,
+      0.0603
+    ],
+    "out": [
+      -1,
+      0,
+      0
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0,
+    "joints": {
+      "shin_r": 1
+    },
+    "bone_vertex_mm": 0.1
+  },
+  "HEE": {
+    "motive": "LFCC / RFCC",
+    "structure": "foot_bones_r",
+    "words": "back of the heel bone",
+    "point": [
+      -0.0659,
+      -0.052,
+      0.0243
+    ],
+    "out": [
+      0.224148,
+      0,
+      -0.974555
+    ],
+    "along": [
+      0,
+      1,
+      0
+    ],
+    "cover": 0.00002,
+    "joints": {
+      "foot_r": 1
+    },
+    "bone_vertex_mm": 0
+  },
+  "TOE": {
+    "motive": "LFM2 / RFM2",
+    "structure": "foot_bones_r",
+    "words": "back of the second foot bone behind its head",
+    "point": [
+      -0.1151,
+      -0.0512,
+      0.1798
+    ],
+    "out": [
+      0,
+      0.898384,
+      0.43921
+    ],
+    "along": [
+      -0.232698,
+      -0.427153,
+      0.873723
+    ],
+    "cover": 0.00716,
+    "joints": {
+      "foot_r": 1
+    },
+    "bone_vertex_mm": 6.1
+  }
+}

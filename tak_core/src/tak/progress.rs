@@ -1,6 +1,6 @@
 //! Bounded read of the saved Progress property. No marker, analog, or comment streams.
 
-use super::container::{directory_entries, u16_at, u32_at, Container, END, MAGIC};
+use super::container::{directory_entries, u32_at, Container, Geometry, END, MAGIC};
 use super::fast_read::read_exact_at;
 use super::metadata::{parse_properties, python_int};
 use super::{err, Result, TakError};
@@ -28,10 +28,30 @@ pub fn read(file: &File, size: u64, can_read: impl Fn() -> bool) -> Result<(Opti
     })
 }
 
+/// Read just MetaData.dat for another worker that needs the same small stream.
+pub(crate) fn read_metadata(file: &File, size: u64) -> Result<Vec<u8>> {
+    metadata_with(size, |buf, offset| read_exact_at(file, buf, offset)).map(|(raw, _)| raw)
+}
+
 fn read_with(
     size: u64,
-    mut read: impl FnMut(&mut [u8], u64) -> Result<()>,
+    read: impl FnMut(&mut [u8], u64) -> Result<()>,
 ) -> Result<(Option<i64>, usize)> {
+    let (raw, bytes) = metadata_with(size, read)?;
+    if raw.is_empty() {
+        return Ok((None, bytes));
+    }
+    let properties = parse_properties(&raw)?;
+    let progress = properties.iter().find(|(key, _)| key == "Progress");
+    let value = progress.map(|(_, value)| number(value)
+        .ok_or_else(|| TakError("Invalid Progress value".into()))).transpose()?;
+    Ok((value, bytes))
+}
+
+fn metadata_with(
+    size: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<()>,
+) -> Result<(Vec<u8>, usize)> {
     let mut bytes = 0;
     let mut calls = 0;
     let mut bounded_read = |buf: &mut [u8], offset: u64| {
@@ -71,14 +91,7 @@ fn read_with(
     } else {
         return err("Unknown take format");
     };
-    if raw.is_empty() {
-        return Ok((None, bytes));
-    }
-    let properties = parse_properties(&raw)?;
-    let progress = properties.iter().find(|(key, _)| key == "Progress");
-    let value = progress.map(|(_, value)| number(value)
-        .ok_or_else(|| TakError("Invalid Progress value".into()))).transpose()?;
-    Ok((value, bytes))
+    Ok((raw, bytes))
 }
 
 fn metadata_buffer(size: u64) -> Result<Vec<u8>> {
@@ -124,21 +137,7 @@ fn compound_metadata(
     header: &[u8],
     mut read: impl FnMut(&mut [u8], u64) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let unit = match u16_at(header, 30)? {
-        9 => 512,
-        12 => 4096,
-        15 => 32768,
-        _ => return err("Unsupported progress sector geometry"),
-    };
-    let mini_shift = u16_at(header, 32)?;
-    if mini_shift > u16_at(header, 30)? || u32_at(header, 72)? != 0 {
-        return err("Unsupported progress sector geometry");
-    }
-    let mini_unit = 1usize << mini_shift;
-    let fat_count = u32_at(header, 44)? as usize;
-    if fat_count > 109 {
-        return err("Too many progress FAT sectors");
-    }
+    let Geometry { sector_size: unit, mini_size: mini_unit, fat_count, cutoff } = Geometry::progress(header)?;
 
     // Keep the most recently used FAT page. Successive chains usually share this page.
     let mut fat_page = vec![0; unit];
@@ -182,7 +181,7 @@ fn compound_metadata(
         return Ok(output);
     }
 
-    if entry.size >= u64::from(u32_at(header, 56)?) {
+    if entry.size >= u64::from(cutoff) {
         let ids = chain(entry.start, Some(output.len().div_ceil(unit)), |id| {
             fat_next(id, &mut read)
         })?;
@@ -224,5 +223,4 @@ fn compound_metadata(
 }
 
 #[cfg(test)]
-#[path = "progress_tests.rs"]
 mod tests;

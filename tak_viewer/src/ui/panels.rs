@@ -2,7 +2,7 @@
 //! styled after Motive 3 (Labels pane, Graph View pane, Edit-mode control deck).
 
 use super::graph::{self, Lane};
-use super::graph_float::{LaneSet, PLATE_LANES};
+use crate::ui::graph::float::{LaneSet, PLATE_LANES};
 use super::theme;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Id, Rect, RichText, Sense, Stroke, Ui};
 use std::collections::{BTreeSet, HashSet};
@@ -12,7 +12,7 @@ use tak_core::comments::Comments;
 use tak_core::playback::Playback;
 use tak_core::tak::{uid_hex, MarkerKind};
 use tak_core::view_data::{DeviceView, GroupKind, ViewData, FZ_CHANNEL};
-use crate::device_filter::{self, Display};
+use crate::model::device_filter::{self, Display};
 
 /// User action produced by a pane.
 pub enum Action {
@@ -409,21 +409,21 @@ impl LaneCache {
         if self.built > 0 && self.async_job.is_none() && self.same_curves(&key, data) {
             // Another marker was edited. This file's data stands in for the one before.
             self.async_key = Some(key.clone());
-            crate::views::drop_later(self.async_source.replace(data.clone()));
+            crate::model::views::drop_later(self.async_source.replace(data.clone()));
         }
         if self.async_key.as_ref() != Some(&key) || (self.async_job.is_none() && self.built == 0) {
             if let Some(job) = self.async_job.take() {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::views::drop_later(Some(job));
+                crate::model::views::drop_later(Some(job));
             }
             self.async_key = Some(key.clone());
-            crate::views::drop_later(Some((self.async_source.replace(data.clone()),
+            crate::model::views::drop_later(Some((self.async_source.replace(data.clone()),
                 std::mem::replace(&mut self.async_overlay, over.map(|source| source.map(|(_, source)| source.clone()))))));
             self.key = Some((file_id, markers.to_vec()));
             self.pair_key = key.overlays.iter().flatten().next().map(|(path, _)| path.clone());
             self.built = 0;
             self.pairs_built = 0;
-            crate::views::drop_later(Some((
+            crate::model::views::drop_later(Some((
                 std::mem::take(&mut self.lanes),
                 std::mem::take(&mut self.gaps),
                 std::mem::take(&mut self.drawn),
@@ -878,7 +878,7 @@ impl PlateCache {
         let processing_key=(display.output.as_ref().map_or(0,|v|std::sync::Arc::as_ptr(v) as usize),display.show_raw);
         let previous_drawn = (self.key.is_some() && self.processing_key != processing_key && (self.processing_key.0!=0 || processing_key.0!=0)).then(||std::mem::take(&mut self.drawn));
         if self.processing_key != processing_key {
-            crate::views::drop_later(Some(std::mem::take(self)));
+            crate::model::views::drop_later(Some(std::mem::take(self)));
             self.processing_key=processing_key;
         }
         if self.key != Some((file_id, pi)) {
@@ -990,7 +990,7 @@ fn runs_and_gaps(per_frame: &[f32], start: i64, end: i64) -> (Vec<Vec<[f64; 2]>>
 }
 
 fn marker_lanes(data: &ViewData, mi: usize, axes: [bool; 3]) -> Vec<Lane> {
-    let mut span=crate::bench_timing::span("marker.topology");span.counts(||(data.markers[mi].n_samples*3,0));
+    let mut span=crate::platform::bench_timing::span("marker.topology");span.counts(||(data.markers[mi].n_samples*3,0));
     let m = &data.markers[mi];
     let t = &data.take.trajectories[m.traj];
     // Motive Graph View shows millimetres; file units assumed metres (unverified).
@@ -1010,7 +1010,7 @@ fn marker_lanes(data: &ViewData, mi: usize, axes: [bool; 3]) -> Vec<Lane> {
 }
 
 /// Facts about the selected marker (its graph is `graph_pane`).
-pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeSet<usize>, primary: Option<usize>, measurement: Option<super::scene_measurement::Measurement>) -> Option<Action> {
+pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeSet<usize>, primary: Option<usize>, measurement: Option<crate::ui::scene::measurement::Measurement>) -> Option<Action> {
     let Some(mi) = primary.filter(|m| *m < data.markers.len()) else {
         ui.add_space(4.0);
         ui.label(RichText::new("Pick a marker in 3D or Labeling.").color(theme::TEXT_DIM));
@@ -1062,7 +1062,7 @@ pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeS
         }
         match m.position(frame) {
             Some(p) => {
-                let scale = super::scene_measurement::DISPLAY_MM_PER_UNIT as f32;
+                let scale = crate::ui::scene::measurement::DISPLAY_MM_PER_UNIT as f32;
                 row(ui, "X Y Z (mm)", format!("{:.2}  {:.2}  {:.2}", p.x * scale, p.y * scale, p.z * scale));
             }
             None => row(ui, "X Y Z", "No point at this frame".into()),
@@ -1071,7 +1071,7 @@ pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeS
     None
 }
 
-/// GRAPH pane button: put the graph back over the 3D views (`graph_float.rs`).
+/// GRAPH pane button: put the graph back over the 3D views (`ui/graph/float.rs`).
 pub(super) fn over_3d_button(ui: &mut Ui) -> bool {
     ui.add(egui::Button::new(RichText::new("Float Graph").small()).small()).on_hover_text("Move Graph over 3D.").clicked()
 }
@@ -1536,7 +1536,7 @@ fn timeline(
         if let Some(pos) = resp.interact_pointer_pos() {
             let before = pb.frame;
             pb.set_frame(frame_at(pos.x), now);
-            crate::app::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Timeline", resp.dragged());
+            crate::app::history::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Timeline", resp.dragged());
         }
     }
     // Band strip: its own shade, the comment blocks, the range as a yellow dashed box with a
@@ -1743,7 +1743,7 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
             if let Ok(f) = text.trim().parse::<i64>() {
                 let before = pb.frame;
                 pb.set_frame(f, now);
-                crate::app::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", false);
+                crate::app::history::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", false);
             }
         }
         ui.data_mut(|d| d.insert_temp(id, text));
@@ -1770,7 +1770,7 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
             let before = pb.frame;
             pb.playing = false;
             pb.set_frame(f, now);
-            crate::app::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", true);
+            crate::app::history::action_log::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", true);
         }
     }
     ui.label(RichText::new(format!("/ {}", pb.last)).color(theme::TEXT_DIM));
@@ -1883,7 +1883,7 @@ mod lane_tests {
 
     #[test]
     fn missing_forceplate_channels_never_borrow_fz_samples() {
-        let mut data = crate::views::sample_with_plates("a.tak", &["M"]);
+        let mut data = crate::model::views::sample_with_plates("a.tak", &["M"]);
         data.devices.clear();
         let mut cache = PlateCache::default();
         let (lanes, _, _) = cache.get(&data, 1, 0, LaneSet::first(3));
@@ -1893,7 +1893,7 @@ mod lane_tests {
 
     #[test]
     fn plate_lanes_are_fx_fy_fz_first_from_channels_0_to_2_and_each_is_built_once() {
-        let d = crate::views::sample_with_plates("a.tak", &["M"]);
+        let d = crate::model::views::sample_with_plates("a.tak", &["M"]);
         assert_eq!(plate_offer(&d, 0), LaneSet::first(6), "P1's device has six channels");
         let mut cache = PlateCache::default();
         let (lanes, gaps, _) = cache.get(&d, 7, 0, LaneSet::default());
@@ -1944,7 +1944,7 @@ mod lane_tests {
 
     #[test]
     fn a_plate_device_with_fewer_channels_offers_fewer_lanes_and_no_device_offers_fz() {
-        let mut d = crate::views::sample_with_plates("a.tak", &["M"]);
+        let mut d = crate::model::views::sample_with_plates("a.tak", &["M"]);
         assert_eq!(plate_offer(&d, 1), LaneSet::first(3), "P2's device has three channels: Fx Fy Fz, no moments");
         let wanted = LaneSet(0b001_111);
         let mut cache = PlateCache::default();
@@ -2200,7 +2200,7 @@ mod deck_tests {
     /// v0.27.0: a file with markers `names` (frames 0–9, marker k at x = k · 100 mm), LABELS
     /// order reversed against the marker numbers (so the order is not just the numbers).
     fn graph_data(names: &[&str]) -> ViewData {
-        let mut d = ViewData::build(crate::views::sample_take("g.tak", names));
+        let mut d = ViewData::build(crate::model::views::sample_take("g.tak", names));
         for g in &mut d.groups {
             g.members.reverse();
         }
@@ -2267,7 +2267,7 @@ mod deck_tests {
     fn labeled_data(names: &[&str]) -> ViewData {
         use tak_core::tak::{MarkerKind, SkeletonAsset};
         let asset = [9u8; 16];
-        let mut t = crate::views::sample_take("g.tak", names);
+        let mut t = crate::model::views::sample_take("g.tak", names);
         t.assets = vec![SkeletonAsset { uid: asset, name: "S".into(), markerset_name: None, model: None, slot_comparison_model: None, sticks: vec![], marker_colors: vec![] }];
         for (k, tr) in t.trajectories.iter_mut().enumerate() {
             (tr.kind, tr.parent_uid, tr.asset_uid, tr.slot) = (MarkerKind::Template, Some(asset), Some(asset), Some(k as i32 + 1));
@@ -2291,7 +2291,7 @@ mod deck_tests {
         let mut actual = LaneCache::default();
         actual.prepare_arc(&data, 7, &order[..1], [Some((path, &other)), None], [true, true, true], &ctx, false);
         actual.prepare_arc(&data, 7, &order, [Some((path, &other)), None], [true, false, true], &ctx, false);
-        let watchdog = crate::work_queue::TestWatchdog::new();
+        let watchdog = crate::platform::work_queue::TestWatchdog::new();
         while actual.built() != (3, 3) {
             watchdog.pause(|| format!("marker worker must publish. {}", actual.marker_graph_state()));
             actual.prepare_arc(&data, 7, &order, [Some((path, &other)), None], [true, false, true], &ctx, false);
@@ -2317,7 +2317,7 @@ mod deck_tests {
         let mut cache = LaneCache::default();
         let mut build = |axes, combined| {
             cache.set_axes(axes);
-            let watchdog = crate::work_queue::TestWatchdog::new();
+            let watchdog = crate::platform::work_queue::TestWatchdog::new();
             loop {
                 cache.prepare_arc(&data, 7, &[0, 1], [Some((Path::new("b.tak"), &data)), None], [true; 3], &ctx, combined);
                 if cache.built() == (2, 2) { break; }

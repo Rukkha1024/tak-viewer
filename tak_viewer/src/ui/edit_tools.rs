@@ -500,10 +500,10 @@ mod tests {
         let Some(dir) = std::env::var_os("TAK_W2_2D_SNAPSHOT_DIR") else {
             return;
         };
-        let mut textures = crate::soft_render::Textures::default();
+        let mut textures = crate::pictures::soft_render::Textures::default();
         textures.set(&output.textures_delta);
         let prims = ctx.tessellate(output.shapes, output.pixels_per_point);
-        let image = crate::soft_render::paint(
+        let image = crate::pictures::soft_render::paint(
             &prims,
             &textures,
             [440, 900],
@@ -515,7 +515,7 @@ mod tests {
             .iter()
             .flat_map(|pixel| pixel.to_array())
             .collect();
-        crate::shot::save_png(
+        crate::pictures::shot::save_png(
             &std::path::PathBuf::from(dir).join("edit_tools.png"),
             440,
             900,

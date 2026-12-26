@@ -1,8 +1,6 @@
 use super::super::{math::*, Mat3, Point, MISSING};
 
-pub(super) fn f32_point(p: Point) -> Point {
-    p.map(|x| f64::from(x as f32))
-}
+pub(super) use crate::geom::vec3d::stored as f32_point;
 
 // NumPy operates in input dtype for the triangle's query basis and guard distances.
 pub(super) fn sub32(a: Point, b: Point) -> Point {

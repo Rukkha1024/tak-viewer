@@ -55,6 +55,71 @@ impl ChannelRecord {
     }
 }
 
+pub(super) struct Header {
+    pub kind: String,
+    pub dim: usize,
+    pub name: String,
+    pub uid: Uid,
+    pub samples: usize,
+    pub default_start: usize,
+    pub len: usize,
+}
+
+impl Header {
+    pub fn data_len(&self, frames_only: bool) -> u64 {
+        let stride = if frames_only && self.kind == "Vector3fChannel" && self.name == "Translation" {
+            4
+        } else {
+            4 + 4 * self.dim
+        };
+        self.samples as u64 * stride as u64
+    }
+}
+
+pub(super) enum HeaderError {
+    Need(usize, &'static str),
+    Invalid(String),
+}
+
+impl HeaderError {
+    fn inventory_error(self) -> TakError {
+        match self {
+            Self::Need(_, reason) => TakError(reason.into()),
+            Self::Invalid(reason) => TakError(reason),
+        }
+    }
+}
+
+/// Parse one record at offset zero. Need gives the next exact header boundary.
+pub(super) fn decode_header(bytes: &[u8]) -> std::result::Result<Header, HeaderError> {
+    use HeaderError::{Invalid, Need};
+    if bytes.len() < 2 {
+        return Err(Need(2, "Truncated channel type length"));
+    }
+    let cur = 2 + u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if bytes.len() < cur + 3 {
+        return Err(Need(cur + 3, "Truncated channel type/version"));
+    }
+    let kind = std::str::from_utf8(&bytes[2..cur]).ok().filter(|s| s.is_ascii())
+        .ok_or_else(|| Invalid("Invalid channel type encoding".into()))?;
+    let dim = channel_dim(kind)
+        .ok_or_else(|| Invalid(format!("Unsupported structural channel type: {kind}")))?;
+    if bytes[cur] != 4 {
+        return Err(Invalid("Unknown channel record version".into()));
+    }
+    let chars = u16::from_le_bytes([bytes[cur + 1], bytes[cur + 2]]) as usize;
+    let uid_at = cur + 3 + chars * 2;
+    let count = uid_at + 16 + 4 * dim;
+    if bytes.len() < count + 4 {
+        return Err(Need(count + 4, "Truncated channel property/UID/default/count"));
+    }
+    let name = super::container::utf16le_strict(&bytes[cur + 3..uid_at])
+        .map_err(|_| Invalid("Invalid channel property encoding".into()))?;
+    let uid = uid_from(&bytes[uid_at..uid_at + 16]);
+    let samples = u32::from_le_bytes(bytes[count..count + 4].try_into().unwrap()) as usize;
+    Ok(Header { kind: kind.to_owned(), dim, name, uid, samples, default_start: uid_at + 16, len: count + 4 })
+}
+
 /// `iter_channel_inventory`: walk declared records by lengths; whole stream must be consumed.
 pub fn iter_channel_inventory(channels: &[u8]) -> Result<Vec<ChannelRecord>> {
     channel_inventory(channels, false)
@@ -71,37 +136,9 @@ pub(crate) fn channel_inventory(channels: &[u8], frames_only: bool) -> Result<Ve
     let mut out = Vec::new();
     for _ in 0..count {
         let start = pos;
-        if pos + 2 > len {
-            return err("Truncated channel type length");
-        }
-        let length = u16::from_le_bytes([channels[pos], channels[pos + 1]]) as usize;
-        let cur = pos + 2 + length;
-        if cur + 3 > len {
-            return err("Truncated channel type/version");
-        }
-        let kind_bytes = &channels[pos + 2..cur];
-        if !kind_bytes.is_ascii() {
-            return err("Invalid channel type encoding");
-        }
-        let kind = String::from_utf8(kind_bytes.to_vec()).map_err(|_| TakError("Invalid channel type encoding".into()))?;
-        let Some(dim) = channel_dim(&kind) else {
-            return err(format!("Unsupported structural channel type: {kind}"));
-        };
-        if channels[cur] != 4 {
-            return err("Unknown channel record version");
-        }
-        let chars = u16::from_le_bytes([channels[cur + 1], channels[cur + 2]]) as usize;
-        let uid_offset = cur + 3 + chars * 2;
-        let count_offset = uid_offset + 16 + 4 * dim;
-        if count_offset + 4 > len {
-            return err("Truncated channel property/UID/default/count");
-        }
-        let name = super::container::utf16le_strict(&channels[cur + 3..uid_offset])
-            .map_err(|_| TakError("Invalid channel property encoding".into()))?;
-        let n = u32_at(channels, count_offset)? as u64;
-        let data_start = count_offset + 4;
-        let stride = if frames_only && kind == "Vector3fChannel" && name == "Translation" { 4 } else { 4 + 4 * dim as u64 };
-        let end = data_start as u64 + n * stride;
+        let header = decode_header(&channels[start..]).map_err(HeaderError::inventory_error)?;
+        let data_start = start + header.len;
+        let end = data_start as u64 + header.data_len(frames_only);
         if end > len as u64 {
             return err("Truncated channel samples");
         }
@@ -109,11 +146,11 @@ pub(crate) fn channel_inventory(channels: &[u8], frames_only: bool) -> Result<Ve
         out.push(ChannelRecord {
             start,
             end,
-            kind,
-            name,
-            uid: uid_from(&channels[uid_offset..uid_offset + 16]),
-            default_start: uid_offset + 16,
-            n_samples: n as usize,
+            kind: header.kind,
+            name: header.name,
+            uid: header.uid,
+            default_start: start + header.default_start,
+            n_samples: header.samples,
             data_start,
             data_end: end,
         });
@@ -394,20 +431,25 @@ pub fn analog_devices(channels: &[u8], inventory: &[ChannelRecord]) -> Result<Ve
         let Some(device) = devices.last_mut() else {
             return err("analog channel before AnalogChannel0");
         };
-        let dim = record.dim();
-        let stride = 4 + 4 * dim;
-        let mut frames = Vec::with_capacity(record.n_samples);
-        let mut values = Vec::with_capacity(record.n_samples * dim);
-        for i in 0..record.n_samples {
-            let at = record.data_start + i * stride;
-            frames.push(u32_at(channels, at)?);
-            for d in 0..dim {
-                values.push(f32_at(channels, at + 4 + 4 * d)?);
-            }
-        }
-        device.channels.push(AnalogChannel { name: record.name.clone(), kind: record.kind.clone(), dim, frames: frames.into(), values: values.into() });
+        device.channels.push(decode_analog_channel(channels, record)?);
     }
     Ok(devices)
+}
+
+/// Decode one channel from a validated inventory without visiting unrelated payloads.
+pub(crate) fn decode_analog_channel(channels: &[u8], record: &ChannelRecord) -> Result<AnalogChannel> {
+    let dim = record.dim();
+    let stride = 4 + 4 * dim;
+    let mut frames = Vec::with_capacity(record.n_samples);
+    let mut values = Vec::with_capacity(record.n_samples * dim);
+    for i in 0..record.n_samples {
+        let at = record.data_start + i * stride;
+        frames.push(u32_at(channels, at)?);
+        for d in 0..dim {
+            values.push(f32_at(channels, at + 4 + 4 * d)?);
+        }
+    }
+    Ok(AnalogChannel { name: record.name.clone(), kind: record.kind.clone(), dim, frames: frames.into(), values: values.into() })
 }
 
 #[cfg(test)]

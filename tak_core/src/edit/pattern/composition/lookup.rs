@@ -206,10 +206,7 @@ fn setup(p: &Packet, cols: &Columns<'_>, chain: &Chain) -> Vec<Frame> {
                 }
             }
             let [root, opposite] = roots.each_ref().map(|indices| {
-                scale(
-                    indices.iter().map(|&i| p.at(f, i)).fold([0.0; 3], add),
-                    1.0 / indices.len() as f64,
-                )
+                mean_with_count(indices.iter().map(|&i| p.at(f, i)), indices.len())
             });
             Frame {
                 axes,

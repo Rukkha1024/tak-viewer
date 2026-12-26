@@ -5,6 +5,7 @@
 use crate::tak::channels::{CHANNELS_HEADER, TRANSLATION};
 use crate::tak::container::{END, FREE, MAGIC as CFB_MAGIC};
 use crate::tak::nodes::{MARKER_MIDDLE, MARKER_PREFIX};
+use crate::tak::Uid;
 
 fn chain(data: &[u8], unit: usize, sectors: &mut Vec<Vec<u8>>, fat: &mut Vec<u32>) -> u32 {
     if data.is_empty() {
@@ -146,7 +147,7 @@ fn utf16(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
-fn marker_node(name: &str, uid: u8) -> Vec<u8> {
+pub(crate) fn marker_node(name: &str, uid: u8) -> Vec<u8> {
     let mut r = b"\x06\x00Marker".to_vec();
     let text = format!(r#"{{"properties":[{{"name":"NodeName","value":"{name}"}}]}}"#);
     r.extend((text.encode_utf16().count() as u16).to_le_bytes());
@@ -172,6 +173,11 @@ fn translation(uid: u8, frames: impl Iterator<Item = u32>) -> Vec<u8> {
         }
     }
     r
+}
+
+#[cfg(test)]
+pub(crate) fn marker_records(frames: std::ops::Range<u32>) -> (Vec<u8>, Vec<u8>) {
+    (marker_node("LKNE", 66), translation(66, frames))
 }
 
 fn analog(n: usize, frames: u32) -> Vec<u8> {
@@ -363,6 +369,183 @@ fn sample_label_tracks(labels: &[(&str, u8, Option<u32>)], unlabeled: Option<(&s
          <property><name>EndFrame</name><value>12</value></property>\
          <property><name>FrameRate</name><value>100</value></property></properties>",
     ));
+    cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", meta)])
+}
+
+/// Node of a Skeleton with its joints, constraints and no sticks.
+pub(crate) fn skeleton_node(asset: &crate::tak::SkeletonAsset) -> Vec<u8> {
+    use crate::tak::skeleton::{SKELETON_SIGNATURE, STICK_MARKER, STICK_TAIL_GAP};
+    use std::collections::BTreeMap;
+
+    fn push_text(nodes: &mut Vec<u8>, text: &str) {
+        nodes.extend((text.encode_utf16().count() as u16).to_le_bytes());
+        nodes.extend(utf16(text));
+    }
+    let mut out = Vec::new();
+    let nodes = &mut out;
+    let mut properties = vec![serde_json::json!({"name":"NodeName", "value":asset.name})];
+    if let Some(name) = &asset.markerset_name {
+        properties.push(serde_json::json!({"name":"SkeletonMarkersetName", "value":name}));
+    }
+    nodes.extend(SKELETON_SIGNATURE);
+    push_text(
+        nodes,
+        &serde_json::json!({"properties": properties}).to_string(),
+    );
+    nodes.extend([0; 19]);
+    nodes.extend(asset.uid);
+    let model = asset.model.as_ref().unwrap();
+    nodes.extend(b"SKL");
+    nodes.extend(model.serialization_version.to_le_bytes());
+    nodes.extend(model.template_code.to_le_bytes());
+    push_text(nodes, &asset.name);
+    nodes.extend(0u16.to_le_bytes());
+    nodes.extend(1.7f32.to_le_bytes());
+    nodes.extend(asset.uid);
+    let mut joints: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for constraint in &model.constraints {
+        joints
+            .entry(constraint.joint_id)
+            .or_default()
+            .push(constraint);
+    }
+    nodes.extend((joints.len() as u32).to_le_bytes());
+    for (joint, constraints) in joints {
+        nodes.extend(1u32.to_le_bytes());
+        nodes.extend(joint.to_le_bytes());
+        nodes.extend([0; 24]);
+        nodes.extend(u32::from(joint != 1).to_le_bytes());
+        nodes.extend((constraints.len() as u32).to_le_bytes());
+        nodes.extend([0; 8]);
+        for constraint in constraints {
+            nodes.extend(asset.uid);
+            nodes.extend(constraint.slot_raw.to_le_bytes());
+            push_text(nodes, &constraint.name);
+            nodes.extend([0; 28]);
+            nodes.push(1);
+            nodes.extend([0; 16]);
+        }
+        nodes.extend(0u32.to_le_bytes());
+    }
+    let count = (model.constraints.len() as u32).to_le_bytes();
+    nodes.extend(count);
+    for point in &model.constraints {
+        nodes.extend(asset.uid);
+        nodes.extend(point.slot_raw.to_le_bytes());
+    }
+    nodes.extend([0; STICK_TAIL_GAP]);
+    nodes.extend(STICK_MARKER);
+    nodes.extend(0u32.to_le_bytes());
+    nodes.extend(count);
+    for point in &model.constraints {
+        nodes.extend(asset.uid);
+        nodes.extend(point.slot_raw.to_le_bytes());
+        nodes.extend([0; 12]);
+    }
+    nodes.extend(b"ENDS");
+    out
+}
+
+const FULL_BODY: Uid = [39; 16];
+/// Left, up and front of each marker, in centimetres. The right side mirrors the left.
+const STANDING: [(&str, [i16; 3]); 24] = [
+    ("C7", [0, 148, -6]), ("T10", [0, 126, -10]), ("CLAV", [0, 142, 8]), ("STRN", [0, 126, 11]),
+    ("LFHD", [8, 172, 10]), ("LBHD", [8, 172, -8]), ("LSHO", [18, 146, 0]), ("LUPA", [24, 132, 0]),
+    ("LELB", [28, 116, -2]), ("LFRM", [30, 104, 2]), ("LWRA", [30, 92, 6]), ("LWRB", [34, 92, 2]),
+    ("LFIN", [32, 84, 6]), ("LASI", [12, 100, 9]), ("LPSI", [5, 102, -9]), ("LTHI", [18, 76, 2]),
+    ("LKNE", [14, 50, 1]), ("LTIB", [15, 30, 0]), ("LANK", [13, 9, 0]), ("LHEE", [9, 4, -6]),
+    ("LTOE", [9, 4, 14]), ("RBAK", [-9, 128, -8]), ("LKNE inner", [5, 50, 1]), ("LANK inner", [6, 9, 0]),
+];
+/// Inner markers. A static has them, a walking take may.
+const INNER: [&str; 4] = ["LKNE inner", "RKNE inner", "LANK inner", "RANK inner"];
+
+/// Where a marker of a person standing at the origin is, in metres and file axes (Y up).
+/// `heading`: degrees from file +Z towards +X that the person faces.
+pub fn standing_marker(name: &str, heading: f32) -> [f32; 3] {
+    let find = |name: &str| STANDING.iter().find(|(n, _)| *n == name).map(|(_, at)| at.map(|v| f32::from(v) * 0.01));
+    let [left, up, front] = find(name)
+        .or_else(|| find(&name.replacen('R', "L", 1)).map(|[left, up, front]| [-left, up, front]))
+        .unwrap_or_else(|| panic!("no such marker: {name}"));
+    let (sin, cos) = heading.to_radians().sin_cos();
+    [left * cos + front * sin, up, front * cos - left * sin]
+}
+
+/// One person of the Conventional Full Body set at 100 Hz: a Skeleton, its 39 labeled tracks and
+/// one free track, all in a layout every reader and edit accepts. `at` = place of a marker in a
+/// frame, `None` = not seen.
+pub fn sample_full_body_tak(frames: u32, at: impl Fn(&str, u32) -> Option<[f32; 3]>) -> Vec<u8> {
+    full_body(frames, &[], at)
+}
+
+/// The same with the inner knee and ankle markers left on: `LKNE inner`, `RANK inner` and so on.
+pub fn sample_full_body_tak_with_inner(frames: u32, at: impl Fn(&str, u32) -> Option<[f32; 3]>) -> Vec<u8> {
+    full_body(frames, &INNER, at)
+}
+
+/// The same person standing still, with the inner knee and ankle markers as extra Skeleton markers.
+pub fn sample_full_body_static() -> Vec<u8> {
+    full_body(20, &INNER, |name, _| Some(standing_marker(name, 0.0)))
+}
+
+fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Option<[f32; 3]>) -> Vec<u8> {
+    use crate::tak::{Constraint, SkeletonAsset, SkeletonModel};
+    let profile = &crate::biomech::profile::PROFILES[0];
+    let asset = SkeletonAsset {
+        uid: FULL_BODY,
+        name: "Sample person".into(),
+        markerset_name: Some(profile.name.into()),
+        model: Some(SkeletonModel {
+            serialization_version: 123,
+            template_code: 2039,
+            joints: vec![],
+            inventory: vec![],
+            constraints: profile.slots.iter().map(|&(slot, joint_id, role)| Constraint {
+                joint_id, slot_raw: slot as u32, slot, name: role.spec().id.into(),
+                local: [0.0; 3], enabled: true, primary: true,
+            }).collect(),
+        }),
+        slot_comparison_model: None,
+        sticks: vec![],
+        marker_colors: vec![],
+    };
+    let count = (profile.slots.len() + extra.len() + 1) as u32;
+    let mut nodes = vec![2];
+    nodes.extend((count + 1).to_le_bytes());
+    nodes.extend(skeleton_node(&asset));
+    let mut channels = CHANNELS_HEADER.to_vec();
+    channels.extend(count.to_le_bytes());
+    // Name, slot, and whether the Skeleton owns it. An owned marker without a slot is an extra one.
+    let tracks = profile.slots.iter().map(|&(slot, _, role)| (role.spec().id, slot as u32, true))
+        .chain(extra.iter().map(|&name| (name, 0, true)))
+        .chain([("Unlabeled 001", 0, false)]);
+    for (index, (name, slot, owned)) in tracks.enumerate() {
+        let uid = index as u8 + 100;
+        let mut node = marker_node(name, uid);
+        let end = node.len();
+        if owned {
+            node[end - 20..end - 4].copy_from_slice(&FULL_BODY);
+            node[end - 4..].copy_from_slice(&slot.to_le_bytes());
+        }
+        nodes.extend(node);
+        let samples: Vec<_> = (0..frames)
+            .filter_map(|f| Some((f, if owned { at(name, f)? } else { [1.5, 0.5, 1.5] })))
+            .collect();
+        channels.extend(TRANSLATION);
+        channels.extend([uid; 16]);
+        channels.extend([0; 12]);
+        channels.extend((samples.len() as u32).to_le_bytes());
+        for (f, xyz) in samples {
+            channels.extend(f.to_le_bytes());
+            channels.extend(xyz.iter().flat_map(|v| v.to_le_bytes()));
+        }
+    }
+    let mut meta = vec![0; 6];
+    meta.extend(utf16(&format!(
+        "<properties><property><name>StartFrame</name><value>0</value></property>\
+         <property><name>EndFrame</name><value>{}</value></property>\
+         <property><name>FrameRate</name><value>100</value></property></properties>",
+        frames - 1
+    )));
     cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", meta)])
 }
 

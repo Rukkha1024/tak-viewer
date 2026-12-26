@@ -1,6 +1,7 @@
 //! N12 one-sided reconstruction and named opposite-side fallback.
 use super::{guard, quantile, Metadata};
 use crate::edit::pattern::{finite, math::*, rows::Rows, Gap, Kind, Mat3, Packet, Point, MISSING};
+use crate::geom::vec3d::stored as decimal_point;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -92,10 +93,7 @@ fn route(p: &Packet, g: Gap) -> Method {
 
 fn grid(p: &Packet, f: usize, donors: &[usize]) -> (Point, Vec<Point>) {
     let points = donors.iter().map(|&t| p.at(f, t)).collect::<Vec<_>>();
-    let center = scale(
-        points.iter().copied().fold([0.0; 3], add),
-        1.0 / donors.len() as f64,
-    );
+    let center = mean_point(&points);
     (
         center,
         points.into_iter().map(|point| sub(point, center)).collect(),
@@ -145,7 +143,7 @@ impl<'a> Fits<'a> {
         let xm: Vec<_> = (0..x[0].len())
             .map(|k| x.iter().map(|r| r[k]).sum::<f64>() / n)
             .collect();
-        let ym = scale(y.iter().copied().fold([0.0; 3], add), n.recip());
+        let ym = mean_with_count(y.iter().copied(), x.len());
         let delta: Vec<Vec<_>> = x
             .iter()
             .map(|row| row.iter().zip(&xm).map(|(a, b)| a - b).collect())
@@ -172,7 +170,7 @@ impl<'a> Fits<'a> {
             .fold([0.0; 3], |sum, ((a, b), &c)| add(sum, scale(c, a - b)));
         let mut nearest = [(f64::INFINITY, usize::MAX); 5];
         for (i, x) in self.x.iter().enumerate() {
-            let distance = x.iter().zip(z).map(|(a, b)| (a - b).powi(2)).sum::<f64>();
+            let distance = squared_distance(x, z);
             let at = nearest.partition_point(|&(d, _)| d <= distance);
             let count = nearest.len();
             if at < count {
@@ -235,10 +233,6 @@ fn dominant_donors(
     }
     donors.sort_by(|&(a, i), &(b, j)| a.total_cmp(&b).then(m.uids[i].cmp(&m.uids[j])));
     donors.into_iter().map(|(_, track)| track).collect()
-}
-
-fn decimal_point(point: Point) -> Point {
-    point.map(|v| v as f32 as f64)
 }
 
 fn models(

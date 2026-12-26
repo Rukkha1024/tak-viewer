@@ -1,6 +1,6 @@
 # CLI outputs
 
-App-tagged JSON carries `producer` with `name: "tak_viewer"` and the app `version`. `schema` is an integer scoped to the output kind. Array commands keep their default shape. `--envelope` gives `{producer, schema, items}` on the supported array commands. Additive fields can appear within a schema version.
+App-tagged JSON carries `producer` with `name: "tak_viewer"` and the app `version`. `schema` is an integer scoped to the output kind or the string `biomech/1`. Array commands keep their default shape. `--envelope` gives `{producer, schema, items}` on the supported array commands. Additive fields can appear within a schema version.
 
 Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 
@@ -9,9 +9,13 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
 | `--dump`, `--dump-fast`, `tak_dump` | Reader object in requested file | 1 | 0 exported, 1 read/write failure, 2 arguments or protected extension |
 | `--summary` | English text or `--json` array in input order, optional envelope | 1 in envelope | 0 exported, 1 read/write failure, 2 arguments |
+| `--biomech`, `tak_biomech` | One JSON object to stdout or an explicit file | `biomech/1` | 0 completed, 1 read/calculation/output failure, 2 arguments or protected destination |
 | `--check` | English text, `check.json` object, optional per-file capture folders | 1 | 0 complete, 1 incomplete or I/O failure, 2 arguments |
 | `--capture` | Shot PNGs, optional sheet, `captures.json` object and printed location | 1 | 0 completed run, 1 load/render/write failure, 2 arguments. Inspect notes and files for per-shot evidence |
 | `--screenshot` | Full PNG, optional crop PNG and `--regions` object | Unversioned | 0 verified, 1 load/render/write failure, 2 arguments |
+| `--anatomy-probe` | CPU and available macOS GL PNGs, `timing.json` with physical pixels, atlas counts, load time and per-case frame statistics. `motion` on macOS: three-view PNG per second frame and `motion.json` with visibility counts. | Unversioned | 0 complete, 1 read/render/output failure |
+| `--anatomy-window` | Native diagnostic window, `window.png` and `window_timing.json` with frame count/mean/p95/max ms (frames 10–129), plus every completed frame from startup. Pose copy, UI submission, graphics initialization, target allocation, uploads and draw submission are timed on the CPU. The interval from final paint callback to next update includes remaining rendering, swap and event processing. | Unversioned | 0 closed, 1 runtime failure, 2 invalid arguments |
+| `--headless --screenshot … --anatomy` | Ordinary PNG, optional `anatomy pose` JSON line on stderr with requested frame, calibration and pose times, model joint positions and pose matrices. Missing static → short Korean reason | Unversioned | Same as screenshot |
 | `--action-log-demo` | Action JSON Lines file, menu PNG and capture folder. Prints the log path | Unversioned | 0 finished, 1 load, edit, render or write failure, 2 arguments |
 | `checks/compare_png.py` | Text or `--json` object to stdout, optional diff PNG | Unversioned | 0 equal outside ignored regions, 1 size mismatch or differing pixels outside ignores, 2 invalid args/file |
 | `--to-takm` | Per-file line and TAKM output. `--verify` adds verdict to the line | — | 0 complete, 1 conversion or verification failure, 2 arguments |
@@ -78,6 +82,65 @@ Dump geometry = stored float values, coordinate unit unverified. Nonfinite vecto
 Coverage denominator = recorded template trajectories in that file. Empty template set gives present 0 and complete frames 0. Extra includes `skeleton_extra` and `other_parent`. Summary Progress mapping: 1 = Recorded, 4 = Labeled, other values = Unknown. Explorer's six-state menu applies to viewer rows. Static files can already contain labels at Progress 1. Analog samples per frame = 1 for scalar or verified device sampling for packed channels. Unverified packed sampling → null.
 
 XYZ order = requested names, source trajectory order within each name, ascending unique frames. A frame list applies to XYZ only. A frame range also drives window coverage and gap search. Missing name, out-of-range frame or cap refusal → exit 2.
+
+## Biomechanics
+
+| Field | Meaning |
+|---|---|
+| `source` | Take `file` and inclusive recorded `frames` with `first` and `last` |
+| `frames`, `marker_rate_hz`, `rate` | Inclusive emitted window, marker Hz (null if unknown), requested grid (`point` or `analog`) |
+| `inputs` | `static_trial`, `knee_width_l_mm`, `knee_width_r_mm`, `ankle_width_l_mm`, `ankle_width_r_mm`, `mass_kg`, `height_m`. Each has `value`, `source` (`typed`, `from_static`, `missing`) and nullable `reason`. `static_candidates[]` gives ranked paths, or the typed path alone. A selected static can have a read-error reason |
+| `inputs.skeleton`, `inputs.static_skeleton` | Selection `value` (asset UID or null), `source`, `candidates[]` and nullable `reason`. Walking source is `user` for an explicit request, `only_match` for a unique default, or null. Static source is `same_name`, `only_match` or null. `static_skeleton` is null until a static take is checked |
+| `skeleton_candidates[]` | Walking Skeletons that match a supported profile. Same list as `inputs.skeleton.candidates`. Each row gives `asset_name`, hex `asset_uid`, `set_name`, `declared_positive_slots`, `observed_positive_slots`, `observed_positive_tracks` and `frames_with_any_set_track` (full-take frames with at least one finite XYZ in a positive-slot track owned by that asset) |
+| `markers` | `role_table[]` (`id`, nullable `default_display_name`, nullable `side`, `used_by`), and `bindings` keyed by role ID. Each binding gives `source`, `static_source`, selected `static_display_name` and `walking_display_name`, hex IDs `static_uid` and `walking_uid`, counts `static_frames_present` and `frames_present`, and nullable `static_reason`, `walking_reason` and `warning` |
+| `variables[]` | Selected registry rows in registry order. `id`, `group`, `label`, `unit`, `components`, `requires` (`forceplate`, `static_trial`, `model`, `body_mass` flags), `available`, nullable `missing_reason`. Pose rows add `component_units` in component order. Angle rows add `definition` |
+| `series[]` | One row per selected variable and result owner. `id`, `owner` (`trial`, `plate`, `combined_plates`, `segment`, `medial`, or `joint_center`), nullable `plate_order`, `method`, `plates[]` (`uid`, `order`, `name`), nullable `missing_reason`, `reference`, `tak`. Segment rows add `segment`. Medial rows add `side` (`left` or `right`) and `joint` (`knee` or `ankle`). Joint-center rows add `joint_center_id` |
+| `segment_to_joint` | Map from segment IDs to angle variable IDs. Each leg segment maps to its proximal angle. `pelvis` maps to both hip angles. Present when an angle or angle geometry is selected |
+| `reference`, `tak` | Nullable grid objects with `rate_hz`, `samples_per_point_frame` and `samples[]`. Reference coordinates follow the registered calculation. TAK coordinates appear when the calculation supplies them |
+| `raw` | Point grid on angle rows when available. Intrinsic XYZ degrees before applying public signs. `reference` carries the signed joint-local degrees |
+| `samples[]` | Absolute point `frame`, zero-based `subsample` and `values` in registry component order. Missing row → `values: null`. Order = frame, then subsample |
+| `warnings[]` | `code`, `message` and nullable `variable_id` |
+
+A variable is available when at least one owner supplies a grid at the requested rate. A grid can contain missing rows. Unavailable inputs or a missing rate can still yield a completed report. Missing grids and reasons stay visible. Point-only calculations have no analog grid. A file export leaves stdout empty.
+
+If any of a forceplate's six channel blocks is absent for a frame, all of that plate's rows for the frame are missing on both grids. Nonfinite values in a present block affect only their own subsample and its point row, if any. Each affected plate emits one `forceplate_missing_blocks` warning with `plate_order`, `plate_name`, `missing_frame_count` and up to five `first_missing_frames` in the requested window. A missing contributor leaves the combined sample missing. Combined products require exactly two plates. With more than two, the unavailable reason lists every detected plate by order and name.
+
+Model calculations use the full recorded point grid before output slicing. Select one Skeleton asset with a supported set name and exact primary positive-slot and joint-ID declaration. Supported sets are Conventional Full Body (39) and Conventional Lower Body (16). Observed track counts can be lower than declared slot counts. Use `--skeleton` with an exact asset name or its hex UID (case-insensitive). A matching UID takes precedence over a name. Duplicate names require a UID. With no option, a single supported asset is selected automatically. With several, model series are unavailable until the user picks one. The Lower Body profile supports pelvis and leg outputs. Whole-body COM and its derivatives are unavailable with reason `upper body markers not in this marker set`.
+
+Compare recorded dates in Korea time (`CaptureStart`, then `CaptureStartTime`). Skip a known mismatch and try the next ranked candidate. With `--static`, check only the typed path. If either date is unknown, keep the usual filename and Skeleton checks. Check dates again before calibration.
+
+If no date matches, set `inputs.static_trial.value` to null and give both dates of the first mismatch in `reason`. Automatic search keeps all ranked paths in `static_candidates` and sets `source` to `missing`. An explicit choice keeps only the typed path and sets `source` to `typed`. Dependent angles stay unavailable. Plate results remain independent.
+
+Discover the same-subject, same-day static only in the walking file's own folder unless a path is typed (`--static`). `.tak` and `.takm` both count, and of two with one name the `.takm` is read. Among static assets with the walking profile, choose a unique same-name asset. With no same-name asset, use a single profile match. With multiple same-name assets or multiple profile matches and no same-name asset, refuse the pairing and list static candidates. Require matching filename subject/day when both filenames carry a session key. With an unavailable filename key, require matching nonempty Skeleton asset names. `markers.walking_profile`, `markers.static_profile` and `markers.static_match` record the profile checks and subject/day decision. Model failures leave available plate rows in the report. `--internal` adds the four virtual medial point paths to the selected variables. Request the optional `segment_centroid` group explicitly.
+
+Repeat `--marker ROLE=NAME[,ROLE=NAME...]` to set roles for a calculation. Both files bind each designation by exact display name among named tracks eligible for the chosen Skeleton. Tracks parented to other Skeletons are excluded. Missing or duplicate matches leave the role unavailable in that file. Undesignated set roles bind by the selected Skeleton UID and positive slot. Binding rows retain the requested `designated_display_name`, `static_slot_default` and `walking_slot_default` alongside the used trajectory. The display names in `role_table` describe the conventional labels.
+
+Body measurements are the normal input for knee and ankle widths. With no typed width, use the static medial point selected from geometry or designated by the user. A missing point leaves an unavailable width with a reason. The report warns when a designated point yields a width outside 20–250 mm.
+
+`markers.static_extras` and `markers.extras` list named non-set trajectories in the static and walking files. Suggestions use static segment line distances and the pelvis local frame for side. Walking associations use distance to tracked static locations, with a 50 mm median limit and a 3 mm separation from alternatives. The report gives the suggestion and runner-up, the chosen segment, and the number of walking frames using the point in a fit. Repeat `--extra-segment NAME=SEGMENT` to use an extra in the selected segment. A choice requires a unique walking extra and a usable matched static position. Suggestions alone leave points out of tracking. Segment IDs are `head`, `thorax`, `pelvis`, `left_thigh`, `right_thigh`, `left_shank`, `right_shank`, `left_foot` and `right_foot`. Each fit still requires at least three noncollinear points. A refit uses the original parent landmarks and affects that segment's COM pose. Joint angles, joint centers and exported poses use no extra.
+
+Marker sources are `default`, `designated`, `static_geometry`, `virtual` and `typed_width`. `frames_present` counts finite frames of the used walking track or virtual point over the recording. Two sets of leg axes exist. COM and segment centroids use the approved gait template, where the thigh and tibia markers set the side axes and the static's inner points or typed widths set the joint radii. Joint angles, joint centers and exported poses use the official set only (below). Both share the static input, the pelvis and the CODA hip landmarks.
+
+Joint angles use the official Motive set only. No inner marker counts, in the static or while walking, moved, renamed or missing. Widths, THI and TIB have no part either. Read X (bend). Y and Z follow the assumption about the side axis. Thigh relative to pelvis gives hip, shank relative to thigh gives knee, virtual foot relative to shank gives ankle.
+
+1. Static: average each marker over its finite frames. Pelvis line = pelvis X axis, LASI→RASI. Knee center = KNE moved 70 mm inward along it, ankle center = ANK moved 50 mm. Shank Z runs from ankle to knee center, its X is the pelvis line made square to Z. The virtual foot has the shank's axes and holds ANK, HEE, TOE, so the static ankle reads zero.
+1. Each frame: fit pelvis (three of its four markers are enough) and foot (all three). Side axis of thigh and shank = unit sum of the static pelvis line carried by the pelvis and the same line carried by the foot.
+1. Foot line over 60° from the pelvis line → a wrong foot marker, no leg turns that far. The foot counts as hidden for the side axis on that frame. The ankle angle keeps the foot as it is, so it still shows the mistake.
+1. Same 70 and 50 mm along the side axis give knee and ankle center. Thigh Z = knee center to hip, shank Z = ankle to knee center, X = side axis made square to Z.
+1. Pelvis or foot hidden → side axis keeps its direction in the one that is seen, on a straight line from the last to the next frame with both, over any length. Before the first and after the last it stays. Never both → direction of the static. No step, no mark.
+1. Needs per frame: hip = pelvis, KNE. Knee = pelvis, KNE, ANK. Ankle = KNE, ANK, HEE, TOE. Static needs the four pelvis markers and KNE, ANK, HEE, TOE of the leg.
+
+Known in lab takes: ANK on the inner ankle. The ankle angle is useless there. Hip stays right, knee X is some degrees off, because the ankle center comes from ANK. A foot marker that is wrong by less than the 60° still pulls hip and knee along. A static with the pelvis turned from the knees shifts hip and knee X by a constant for that person and day. Measured on all takes
+
+Reference coordinates from TAK XYZ are `(X, -Z, Y)`. Form reference transpose times moving, with pose axes as columns. Decompose intrinsic X-Y-Z (`Rx·Ry·Rz`). At gimbal lock set Z to zero. Static zeroing and angle unwrapping are disabled. No lab template or CLI_anything result matches these angles by design. The check compares COM and COP with CLI_anything and the angles with a second version in numpy.
+
+`definition` gives the moving and reference segment IDs, joint center ID, decomposition order and `component_signs` in X/Y/Z order. Both sides give positive X for hip and knee flexion and ankle dorsiflexion. Multiply raw knee X by −1 on both sides and raw Y and Z by −1 on the left. Components are degrees.
+
+`model.joint.center` (`joint_center` group) and `model.segment.pose` (`segment_pose` group) are public and included by default. Both use the tracked model poses on the point grid at double precision. `--internal` adds virtual medial point diagnostics.
+
+Joint centers come from the angle poses. The pelvis carries each CODA hip landmark. Knee and ankle centers lie 70 and 50 mm inward of KNE and ANK. Pose rows cover the pelvis and both thighs, shanks and virtual feet. `left_foot` and `right_foot` rows are the virtual feet. Their origin is the static knee center and their distal point the static ankle center, both carried by the foot markers. In `model.segment.centroid` the same IDs mean the COM feet. Component order is origin XYZ, X-axis XYZ, Y-axis XYZ, Z-axis XYZ, proximal XYZ and distal XYZ. The proximal point is the pose origin. Positions use metres and axis directions are dimensionless.
+
+A center sample follows its angle's validity. A pose sample is present while at least one available angle uses that segment as its moving or reference segment. Missing frame samples use `values: null`, as on angle rows. Input failures give the angle reason on dependent geometry rows.
 
 ## Take check
 

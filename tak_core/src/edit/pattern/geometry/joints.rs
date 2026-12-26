@@ -200,11 +200,7 @@ fn fit(
         return None;
     }
     let relative: Vec<_> = check.iter().map(|(a, b)| a.local(b.shift)).collect();
-    let median = center(&relative);
-    let baseline = quantile(
-        relative.iter().map(|&r| norm(sub(r, median))).collect(),
-        0.8,
-    );
+    let (_, baseline) = center_residual(&relative, 0.8);
     (error <= 0.82 * baseline + 0.0007).then_some(([ca, cb], error, separation))
 }
 
