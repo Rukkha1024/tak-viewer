@@ -252,7 +252,7 @@ fn settings(ui: &mut Ui, area: Rect, window: &mut Window) {
     let row = line(1);
     name(ui, left, row, "Frame Rate");
     // Other rates come once Motive's own result has been compared.
-    let rate = window.open.map_or("Current Frame Rate".into(), |open| format!("{} Hz", (open.rate * 100.0).round() / 100.0));
+    let rate = window.open.map_or("Current Frame Rate".into(), |open| format!("{} Hz", tak_core::summary::rate_text(open.rate)));
     words(ui.painter(), pos2(left, row.center().y), rate, theme::TEXT_DIM);
     name(ui, right, row, "Zero Based");
     let options = &mut window.options;

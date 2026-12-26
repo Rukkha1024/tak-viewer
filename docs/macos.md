@@ -14,7 +14,7 @@ bash scripts/01_build_macos.sh "$HOME/Documents/TAK Viewer.app"
 ```
 
 - Builds for this Mac's processor. Apple Silicon → arm64. The script signs the app for local use and validates the bundle before replacement. A recognized older bundle moves to a hidden backup folder next to the new copy. Keep the build log for its path.
-- Open `TAK Viewer.app` in Finder. Use `File → Open File` or drop a `.tak` or `.takm` into the window. Use a `.takm` to save comments and marker edits.
+- Open `TAK Viewer.app` in Finder. Use `File → Open File` or drop a `.tak`, `.takm` or Motive `.c3d` into the window. Save marker edits in TAKM or C3D. Use TAKM for comments.
 - Command+Z undoes. Command+Y redoes. Command+Shift+S saves captures. `Open Folder` shows them in Finder. Outside a recognized repo, default captures go under `tak_viewer/captures` in the Mac temporary folder.
 - Explorer sends eligible TAKM files to the Mac Trash. Command+Z moves the recorded Trash item back when its old name is free.
 - 3D orbit → Option+drag or right-button drag. Pan → Option+Shift+drag or middle-button drag. Zoom → scroll or pinch. Graph pan → Option+drag or middle-button drag.

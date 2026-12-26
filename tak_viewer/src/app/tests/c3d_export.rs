@@ -42,6 +42,75 @@ fn export(ctx: &egui::Context, app: &mut TakViewerApp, files: Vec<PathBuf>, fold
 }
 
 #[test]
+#[cfg(unix)]
+fn explorer_refuses_the_real_path_of_an_open_link() {
+    use crate::storage::file_ops::Op;
+    let ctx = egui::Context::default();
+    let (dir, seed, mut app) = opened(&ctx);
+    let real = dir.join("real.c3d");
+    let link = dir.join("link.c3d");
+    tak_core::c3d::Source::read(&seed).unwrap().save(&Options::default(), &real, tak_core::c3d::Taken::Refuse).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    app.open_in(&ctx, 0, link.clone());
+    wait(&ctx, &mut app, |a| a.views[0].path() == Some(link.as_path()) && !a.views[0].busy());
+    let dest = dir.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    for op in [Op::Rename { from: real.clone(), name: "new".into() },
+               Op::Paste { sources: vec![real.clone()], dest, cut: true },
+               Op::Trash { paths: vec![real.clone()] }] {
+        assert!(!app.file_op(&ctx, op));
+        assert!(link.is_file() && real.is_file());
+    }
+}
+
+#[test]
+fn save_as_exports_the_old_file_without_shared_tab_edits() {
+    for ext in ["c3d", "takm"] {
+        let ctx = egui::Context::default();
+        let (dir, seed, mut app) = opened(&ctx);
+        let old = if ext == "c3d" {
+            let file = dir.join("original.c3d");
+            tak_core::c3d::Source::read(&seed).unwrap().save(&Options::default(), &file, tak_core::c3d::Taken::Refuse).unwrap();
+            app.open_in(&ctx, 0, file.clone());
+            wait(&ctx, &mut app, |a| a.views[0].path() == Some(file.as_path()) && !a.views[0].busy());
+            file
+        } else { seed };
+        let id = app.views[0].document_id();
+        assert!(id.is_some());
+        let new = dir.join(format!("saved.{ext}"));
+        let output = dir.join("exports");
+        std::fs::create_dir(&output).unwrap();
+        app.new_layout_tab();
+        app.open(&ctx, old.clone());
+        wait(&ctx, &mut app, |a| a.views[0].document_id() == id && !a.views[0].busy());
+        let (i, frame) = app.views[0].data.as_ref().unwrap().markers.iter().enumerate()
+            .find_map(|(i, m)| m.segments.first().map(|s| (i, s.0))).unwrap();
+        app.views[0].select(i, false);
+        app.views[0].pb.frame = frame;
+        app.views[0].range = Some((frame, frame));
+        // A shared open can finish without a frame. Send the first edit through
+        // the normal input frame so the new slot is bound before Delete runs.
+        key_focus::give(&ctx, key_focus::Target::Scene(0));
+        key_down(&ctx, &mut app, Key::Delete);
+        key_up(&ctx, &mut app, Key::Delete);
+        assert!(app.marker_job_running(0) || app.views[0].marker_dirty(), "{ext}: {:?}", app.takm_note);
+        wait(&ctx, &mut app, |a| a.views[0].marker_dirty() && !a.marker_job_running(0) && a.views[0].edit_refresh.is_none());
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(new.clone())), false);
+        wait(&ctx, &mut app, |a| !a.marker_saving(0));
+        // A saved TAKM keeps the resolved path, on Windows with `\\?\` in front.
+        let resolved = |path: &Path| tak_core::takm::canonical_target(path).unwrap();
+        assert_eq!(app.views[0].path().map(resolved), Some(resolved(&new)));
+        let note = export(&ctx, &mut app, vec![old.clone()], &output);
+        let result = output.join(old.file_name().unwrap()).with_extension("c3d");
+        let count = |path: &Path| tak_core::c3d::Source::read(path).unwrap().take().trajectories.iter()
+            .map(|t| t.frames.len()).sum::<usize>();
+        assert!(result.exists(), "{note}");
+        assert_eq!(count(&result), count(&old));
+        assert_eq!(count(&new) + 1, count(&old));
+    }
+}
+
+#[test]
 fn unsaved_edits_are_exported_as_they_would_be_after_saving() {
     let ctx = egui::Context::default();
     let (dir, path, mut app) = opened(&ctx);

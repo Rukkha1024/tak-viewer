@@ -216,6 +216,7 @@ pub struct DeviceView {
 
 #[derive(Clone)]
 pub struct ViewData {
+    pub c3d: Option<Arc<std::sync::Mutex<crate::c3d::Opened>>>,
     pub take: Take,
     pub markers: Vec<MarkerView>,
     pub groups: Vec<Group>,
@@ -598,6 +599,38 @@ fn analog_views(analog: &[AnalogDevice], plates: &[ForcePlate], start: i64, end:
     (devices, plates)
 }
 
+fn c3d_sticks(markers: &[MarkerView]) -> Vec<StickView> {
+    use crate::marker_sets::{standard_sticks, FULL_BODY_39};
+    let Some(profile) = crate::biomech::profile::PROFILES.iter().find(|p| p.name == FULL_BODY_39)
+        else { return Vec::new() };
+    // A complete common asset name suffices even when SUBJECTS is empty.
+    // Never combine bare names with prefixed ones or borrow from another asset.
+    let mut assets = std::collections::BTreeMap::new();
+    for (index, marker) in markers.iter().enumerate() {
+        let (asset, name) = match marker.name.rsplit_once(['_', ':']) {
+            Some(("", _)) => continue,
+            Some(pair) => pair,
+            None => ("", marker.name.as_str()),
+        };
+        let Some(&(slot, _, _)) = profile.slots.iter()
+            .find(|(_, _, role)| role.spec().default_display_name == Some(name)) else { continue };
+        let slots = assets.entry(asset).or_insert_with(HashMap::new);
+        slots.entry(slot as u32).and_modify(|i| *i = None).or_insert(Some(index));
+    }
+    let table = standard_sticks(Some(FULL_BODY_39)).unwrap_or_default();
+    let mut sticks = Vec::new();
+    for slots in assets.values() {
+        if slots.len() != profile.slots.len() || slots.values().any(Option::is_none) { continue; }
+        for s in &table {
+            sticks.push(StickView {
+                a: vec![slots[&s.slot_a].unwrap()], b: vec![slots[&s.slot_b].unwrap()],
+                color: ColorSource::File(s.rgb), standard: true,
+            });
+        }
+    }
+    sticks
+}
+
 impl ViewData {
     pub fn build(take: Take) -> ViewData {
         Self::build_with_plate_devices(take, None)
@@ -832,6 +865,9 @@ impl ViewData {
 
         // Marker sticks: asset slot pairs -> marker indices.
         let mut sticks = Vec::new();
+        if crate::c3d::command::is_c3d(&take.path) {
+            sticks = c3d_sticks(&markers);
+        }
         for a in &take.assets {
             let mut by_slot: HashMap<i32, Vec<usize>> = HashMap::new();
             for (i, m) in markers.iter().enumerate() {
@@ -922,6 +958,7 @@ impl ViewData {
         ViewData {
             markers,
             groups,
+            c3d: None,
             sticks,
             plates,
             devices,
@@ -979,6 +1016,7 @@ impl ViewData {
         let mut view = Self::rebuild_edited_with_layout(
             self.take.clone(), snapshot, self.plate_devices.clone(), Some(self), before, verified_hides,
         )?;
+        view.c3d = self.c3d.clone();
         view.analog_pending = self.analog_pending;
         view.emg_pending = self.emg_pending;
         view.analog_generation = self.analog_generation;

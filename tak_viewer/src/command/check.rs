@@ -19,7 +19,7 @@ use crate::pictures::capture::{self, FrameSpec, ViewPreset, MAX_FRAMES, MAX_SHOT
 use crate::storage::workspace;
 
 pub const USAGE: &str = "\
-Usage: tak_viewer --check <file.tak|file.takm> [<file2> … up to 4 files] --out <folder>
+Usage: tak_viewer --check <file.tak|file.takm|file.c3d> [<file2> … up to 4 files] --out <folder>
   [--roles raw,copy,agent,…] [--frames <frames>|auto[:N]] [--views persp,top,side,front]
   [--select A,B] [--top N] [--no-pictures]
   [--size WxH] [--fit frame|take|selected] [--trail N] [--no-names] [--no-sheet] [--ui]
@@ -61,8 +61,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut paths = Vec::new();
     while let Some(path) = args.next_if(|p| !p.starts_with("--")) {
         let resolved = workspace::resolve_path(path);
-        if !tak::is_take_path(&resolved) && !takm::is_takm_path(&resolved) {
-            return Err(format!(".tak 또는 .takm 파일을 지정해 주세요. ({path})"));
+        if !tak::is_take_path(&resolved) && !takm::is_takm_path(&resolved) && !tak_core::c3d::command::is_c3d(&resolved) {
+            return Err(format!(".tak, .takm 또는 .c3d 파일을 지정해 주세요. ({path})"));
         }
         paths.push(resolved);
     }
@@ -214,10 +214,10 @@ fn validate_output(path: &Path) -> Result<PathBuf, Error> {
         .map_err(|e| Error::Failure(format!("저장할 경로를 확인하지 못했어요. ({e})")))?;
     if [path, &actual]
         .iter()
-        .any(|p| tak::is_take_path(p) || takm::is_takm_path(p))
+        .any(|p| tak::is_take_path(p) || takm::is_takm_path(p) || tak_core::c3d::command::is_c3d(p))
     {
         return Err(Error::Argument(
-            "출력 폴더 이름에 .tak나 .takm 확장자를 쓸 수 없어요.".into(),
+            "출력 폴더 이름에 .tak, .takm 또는 .c3d 확장자를 쓸 수 없어요.".into(),
         ));
     }
     if takm::in_input(path) || takm::in_input(&actual) {
@@ -483,7 +483,7 @@ fn execute(
         .map(|input| {
             if input.path.is_dir() {
                 return Err(summary::SummaryError::Read(
-                    "폴더 대신 .tak 또는 .takm 파일을 지정해 주세요.".into(),
+                    "폴더 대신 .tak, .takm 또는 .c3d 파일을 지정해 주세요.".into(),
                 ));
             }
             summary::read_summary_with_take(&input.path, &summary_options)
@@ -745,7 +745,7 @@ fn text(out: &Path, report: &Report) {
         if let Some(summary) = &file.summary {
             let f = &summary.file;
             let k = &summary.markers;
-            let rate = f.frame_rate.map_or("—".into(), |v| v.to_string());
+            let rate = f.frame_rate.map_or("—".into(), tak_core::summary::rate_text);
             let progress = match f.progress.value {
                 Some(1) => "Recorded",
                 Some(4) => "Labeled",

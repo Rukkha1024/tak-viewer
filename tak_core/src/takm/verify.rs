@@ -671,9 +671,9 @@ fn check_output(path: &Path) -> std::result::Result<(), String> {
         canonical_target(path).map_err(|e| format!("JSON 저장 경로를 확인하지 못했어요. ({e})"))?;
     if [path, &actual]
         .into_iter()
-        .any(|p| is_take_path(p) || is_takm_path(p))
+        .any(|p| is_take_path(p) || is_takm_path(p) || crate::c3d::command::is_c3d(p))
     {
-        return Err("JSON을 .tak이나 .takm 파일에 저장할 수 없어요.".into());
+        return Err("JSON을 .tak, .takm 또는 .c3d 파일에 저장할 수 없어요.".into());
     }
     if in_input(path) {
         return Err("input/ 폴더에는 JSON을 저장하지 않아요.".into());

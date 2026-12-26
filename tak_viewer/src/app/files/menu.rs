@@ -67,7 +67,7 @@ impl TakViewerApp {
         let local = |p: &Path| !workspace::is_remote_root_key(p);
         let remote = |p: &Path| workspace::remote_address(p).map(|(_, location)| location);
         let mutable_paths = |app: &Self| {
-            let open: Vec<_> = app.editor_rows().into_iter().map(|row| row.path).collect();
+            let open = app.open_file_paths();
             paths.iter().filter(|p| explorer::can_change_file(p, &open)).cloned().collect::<Vec<_>>()
         };
         match command {
@@ -85,7 +85,7 @@ impl TakViewerApp {
                 else { self.save_takm(ctx, path.clone()); }
             }
             Convert => {
-                let local_paths = paths.iter().filter(|p| local(p)).cloned().collect();
+                let local_paths = paths.iter().filter(|p| local(p) && !tak_core::c3d::command::is_c3d(p)).cloned().collect();
                 let remote_paths = paths.iter().filter(|p| menu::take(p)).filter_map(|p| remote(p)).collect();
                 self.convert_explorer_batch(ctx, local_paths, remote_paths);
             }

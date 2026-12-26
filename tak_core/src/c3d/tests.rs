@@ -1,13 +1,387 @@
 use super::*;
 use crate::tak::{AnalogChannel, AnalogDevice, SkeletonAsset};
 
+#[test]
+fn c3d_lab_axes_round_trip() {
+    let dir = crate::test_support::TempDir::new("axes");
+    let src = source(vec![device(1, true, 1.)]);
+    for (i, axes) in [MOTION_BUILDER, VISUAL_3D].into_iter().enumerate() {
+        let path = dir.join(format!("{i}.c3d"));
+        src.save(&Options { axes, ..Options::default() }, &path, Taken::Refuse).unwrap();
+        let mut file = open(&path).unwrap();
+        assert_eq!(file.axes(), axes);
+        assert_eq!(std::fs::read(file.save(None).unwrap()).unwrap(), std::fs::read(&path).unwrap());
+        for target in [MOTION_BUILDER, VISUAL_3D] {
+            let opts = Options { axes: target, ..Options::default() };
+            let a = export(&src, &opts);
+            let b = export(&Source::read(&path).unwrap(), &opts);
+            assert_eq!(a.data, b.data);
+            assert_eq!(a.parameters["FORCE_PLATFORM.CORNERS"], b.parameters["FORCE_PLATFORM.CORNERS"]);
+        }
+    }
+}
+
+#[test]
+fn c3d_clean_save_does_not_replace_and_missing_save_refuses() {
+    let dir = crate::test_support::TempDir::new("clean_c3d");
+    let path = dir.join("walk.c3d");
+    source(vec![]).save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let mut file = open(&path).unwrap();
+    let link = dir.join("link.c3d");
+    std::fs::hard_link(&path, &link).unwrap();
+    assert_eq!(file.save(None).unwrap(), path);
+    assert!(same_file::is_same_file(&path, &link).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    assert!(file.save(None).unwrap_err().to_string().contains("Save As"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn c3d_output_becomes_independent() {
+    let dir = crate::test_support::TempDir::new("independent");
+    let path = dir.join("walk.c3d");
+    source(vec![]).save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let mut file = open(&path).unwrap();
+    let out = file.save_to(None, Some(&dir.join("copy.c3d"))).unwrap();
+    std::fs::rename(&path, dir.join("moved.c3d")).unwrap();
+    assert_eq!(file.save(None).unwrap(), out);
+    std::fs::write(&out, b"changed").unwrap();
+    assert!(file.save(None).unwrap_err().to_string().contains("Save As"));
+    assert_eq!(std::fs::read(out).unwrap(), b"changed");
+    file.save_to(None, Some(&dir.join("rescue.c3d"))).unwrap();
+}
+
+#[test]
+fn c3d_reexport_two_device_names() {
+    let dir = crate::test_support::TempDir::new("channels");
+    let path = dir.join("walk.c3d");
+    source(vec![device(1, false, 1.), device(2, false, 2.)])
+        .save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let file = export(&Source::read(&path).unwrap(), &Options::default());
+    assert_eq!(labels(&file, "ANALOG"), ["Dev1/ai01", "Dev1/ai02"]);
+}
+
+#[test]
+fn c3d_empty_original_column_keeps_definition_edits() {
+    use crate::edit::{delete::{delete_samples, DeleteRequest}, DefinitionEdit, EditDocument, EditSelection};
+    let dir = crate::test_support::TempDir::new("empty_column");
+    let path = dir.join("walk.c3d");
+    source(vec![]).save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let mut file = open(&path).unwrap();
+    let mut doc = EditDocument::unloaded(path);
+    doc.install_prepared(doc.revision(), file.prepare().unwrap().0).unwrap();
+    let snap = doc.snapshot();
+    let uid = snap.track_order()[0];
+    let key = snap.track(&uid).unwrap().label.unwrap();
+    let delete = delete_samples(&snap, &DeleteRequest {
+        selection: EditSelection { selected: [uid].into(), ..Default::default() },
+        range: Some((0, 2)), current_frame: 0,
+    }).unwrap().patch.unwrap();
+    doc.apply(&delete, true).unwrap();
+    for (action, expected) in [(DefinitionEdit::Rename("Empty".into()), "Empty"),
+                               (DefinitionEdit::Delete, "Unlabeled 1")] {
+        let patch = doc.snapshot().edit_definition(key, action, Default::default()).unwrap();
+        doc.apply(&patch, true).unwrap();
+        let out = file.save(Some(&doc.snapshot())).unwrap();
+        let take = super::read(&out).unwrap();
+        assert_eq!(take.trajectories[0].name, expected);
+        assert!(take.trajectories[0].frames.is_empty());
+    }
+}
+
+fn rejected_definition(action: crate::edit::DefinitionEdit) {
+    let dir = crate::test_support::TempDir::new("definitions");
+    let path = dir.join("walk.c3d");
+    let mut src = source(vec![]);
+    src.take.trajectories[1] = marker(2, "Other", true, &[(11, [1., 2., 3.])]);
+    src.save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let mut opened = open(&path).unwrap();
+    let mut doc = crate::edit::EditDocument::unloaded(path);
+    doc.install_prepared(doc.revision(), opened.prepare().unwrap().0).unwrap();
+    let snap = doc.snapshot();
+    let key = snap.track(&snap.track_order()[0]).unwrap().label.unwrap();
+    let patch = snap.edit_definition(key, action, Default::default()).unwrap();
+    doc.apply(&patch, true).unwrap();
+    assert!(opened.save(Some(&doc.snapshot())).is_err());
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+}
+
+#[test]
+fn c3d_order_guard() { rejected_definition(crate::edit::DefinitionEdit::MoveTo(1)); }
+
+#[test]
+fn c3d_padding_guard() { rejected_definition(crate::edit::DefinitionEdit::Rename("New ".into())); }
+
+#[test]
+fn exact_rates_survive_edit_save_and_undo() {
+    use crate::edit::{delete::*, EditDocument, EditSelection};
+    let dir = crate::test_support::TempDir::new("c3d_rate");
+    let rates = [199.99_f32, 59.94, 99.9, 119.88, 333.33, 50., 120., 150.5, 240., 250.25, 360.,
+        23.976, 29.97, 1000. / 3., 200.01];
+    let mut failures = Vec::new();
+    for (i, rate) in rates.into_iter().enumerate() {
+        let path = dir.join(format!("rate_{i}.c3d"));
+        let mut src = source(vec![device(1, true, 3.)]);
+        let fps = f64::from(rate);
+        src.take.frame_rate = fps;
+        src.devices[0].rate_hz = 2. * fps;
+        let units = Units::ALL[i % 3];
+        let factor = [1_f32, 100., 1000.][i % 3];
+        let options = Options { units, zero_based: i % 2 == 0, ..Options::default() };
+        src.save(&options, &path, Taken::Refuse).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut opened = open(&path).unwrap();
+        let first = u32::from(!options.zero_based);
+        let check = |file: &Opened| {
+            let take = file.take();
+            assert_eq!(take.frame_rate.to_bits(), fps.to_bits());
+            assert_eq!(take.start_frame, i64::from(first));
+            assert_eq!(take.end_frame, i64::from(first + 2));
+            assert_eq!(file.units().per_meter(), factor);
+            let sampling = take.device_sampling[0].unwrap();
+            assert_eq!(sampling.rate_hz.to_bits(), (2. * fps).to_bits());
+            assert_eq!(sampling.samples_per_frame, 2);
+            assert_eq!(take.plates[0].corners, src.devices[0].corners.unwrap());
+            assert_eq!(take.analog[0].channels[3].values[0], 33.);
+            assert_eq!(*take.trajectories[0].xyz.last().unwrap(), [4., 5., 6.]);
+        };
+        check(&opened);
+        let parsed = opened.take().meta("FrameRate").unwrap().parse::<f64>().unwrap();
+        let (prepared, _) = match opened.prepare() {
+            Ok(pair) => pair,
+            Err(e) => {
+                failures.push(format!("{rate}: shown {fps:?}, parsed {parsed:?}, {e}"));
+                continue;
+            }
+        };
+        assert_eq!(parsed.to_bits(), fps.to_bits());
+        let mut doc = EditDocument::unloaded(path);
+        doc.install_prepared(doc.revision(), prepared).unwrap();
+        let snap = doc.snapshot();
+        let patch = delete_samples(&snap, &DeleteRequest {
+            selection: EditSelection { selected: [snap.track_order()[0]].into(), ..Default::default() },
+            range: None, current_frame: first,
+        }).unwrap().patch.unwrap();
+        doc.apply(&patch, true).unwrap();
+        let out = opened.save(Some(&doc.snapshot())).unwrap();
+        let mut expected = original.clone();
+        let at = (u16::from_le_bytes([expected[16], expected[17]]) as usize - 1) * 512;
+        expected[at..at + 12].fill(0);
+        expected[at + 12..at + 16].copy_from_slice(&(-1_f32).to_le_bytes());
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+        let reopened = open(&out).unwrap();
+        check(&reopened);
+        reopened.prepare().unwrap();
+        doc.apply(&patch, false).unwrap();
+        opened.save(Some(&doc.snapshot())).unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), original);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn split_tracks_continue_labels_and_keep_original_columns() {
+    use crate::edit::{delete::*, label::*, EditDocument, EditSelection};
+    let dir = crate::test_support::TempDir::new("c3d_split");
+    let path = dir.join("split.c3d");
+    let mut src = source(vec![device(1, true, 1.)]);
+    src.take.trajectories = (0..254).map(|i| marker(1, &format!("P{i}"), true,
+        &[(10, [0.01234567, i as f32, 2.])])).collect();
+    src.take.trajectories.push(marker(2, "Unlabeled_1", false, &[(11, [1.; 3])]));
+    src.save(&Options { units: Units::Millimeters, zero_based: true, ..Default::default() },
+        &path, Taken::Refuse).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut opened = open(&path).unwrap();
+    let (input, streams) = opened.prepare().unwrap();
+    let mut doc = EditDocument::unloaded(path.clone());
+    doc.install_prepared(doc.revision(), input).unwrap();
+    let snap = doc.snapshot();
+    let patch = LabelEditor::with_creation_streams(&streams).unlabel_with_outcome(&snap, &UnlabelRequest {
+        tracks: vec![snap.track_order()[0]], current_frame: 0,
+        scope: LabelScope::SelectedOrAll { range: Some((0, 0)) },
+        backward: true, forward: true, selection: Default::default(),
+    }).unwrap().patch.unwrap();
+    doc.apply(&patch, true).unwrap();
+    let split = doc.snapshot();
+    let out = opened.save(Some(&split)).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    let decoded = super::read(&out).unwrap();
+    assert_eq!(decoded.trajectories.len(), 256);
+    assert_eq!(decoded.trajectories[255].name, "Unlabeled_2");
+    assert_eq!(decoded.trajectories[255].xyz, opened.take().trajectories[0].xyz);
+    assert_eq!(decoded.trajectories[0].name, "P0");
+    assert!(decoded.trajectories[0].frames.is_empty());
+    assert!(read(&bytes).parameters.contains_key("POINT.LABELS2"));
+    let uid = split.track_order()[255];
+    let deletion = delete_samples(&split, &DeleteRequest {
+        selection: EditSelection { selected: [uid].into(), ..Default::default() },
+        range: None, current_frame: 0,
+    }).unwrap().patch.unwrap();
+    doc.apply(&deletion, true).unwrap();
+    opened.save(Some(&doc.snapshot())).unwrap();
+    assert_eq!(super::read(&out).unwrap().trajectories.len(), 255);
+    doc.apply(&deletion, false).unwrap();
+    doc.apply(&patch, false).unwrap();
+    opened.save(Some(&doc.snapshot())).unwrap();
+    assert_eq!(std::fs::read(out).unwrap(), original);
+}
+
+#[test]
+fn save_command_dry_run_and_in_place_conflict() {
+    let dir = crate::test_support::TempDir::new("motive_save_command");
+    let path = dir.join("changed.c3d");
+    source(vec![]).save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let mut opened = open(&path).unwrap();
+    assert_eq!(opened.save(None).unwrap(), path);
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+    std::fs::write(&path, b"changed").unwrap();
+    assert!(opened.save(None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"changed");
+    let source_path = dir.join("file.c3d");
+    source(vec![]).save(&Options::default(), &source_path, Taken::Refuse).unwrap();
+    let file = source_path.to_string_lossy().into_owned();
+    let resolve = |s: &str| PathBuf::from(s);
+    let out = dir.join("new.c3d");
+    let name = out.to_string_lossy().into_owned();
+    let before = std::fs::read(&source_path).unwrap();
+    assert_eq!(command::run_save(&[file.clone()], resolve), 2);
+    assert_eq!(command::run_save(&[name.clone(), file.clone(), "--dry-run".into()], resolve), 0);
+    assert!(!out.exists());
+    assert_ne!(command::run_save(&[file.clone(), file.clone()], resolve), 0);
+    assert_eq!(command::run_save(&[name.clone(), file.clone()], resolve), 0);
+    assert_eq!(std::fs::read(&out).unwrap(), before);
+    assert_ne!(command::run_save(&[name, file], resolve), 0);
+    assert_eq!(std::fs::read(&source_path).unwrap(), before);
+}
+
+#[test]
+fn motive_edit_roundtrip_and_conflict() {
+    use crate::edit::{DefinitionEdit, EditDocument};
+    let dir = crate::test_support::TempDir::new("motive_c3d_save");
+    let path = dir.join("a.c3d");
+    let mut src = source(vec![device(1, false, 2.), device(1, true, 3.)]);
+    src.take.trajectories[0].xyz[0][0] = 0.01234567;
+    let options = Options {
+        units: Units::Millimeters,
+        zero_based: false,
+        ..Options::default()
+    };
+    src.save(&options, &path, Taken::Refuse).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut opened = open(&path).unwrap();
+    assert_eq!(opened.subjects, ["Subject"]);
+    assert_eq!(opened.take().start_frame, 1);
+    assert_eq!(opened.take().analog[0].channels[3].values[0], 33.);
+    assert_eq!(opened.take().plates[0].corners[1], [0.5, 0., 0.2]);
+    assert_eq!(opened.take().trajectories[1].kind, MarkerKind::Unlabeled);
+    let mut doc = EditDocument::unloaded(path.clone());
+    doc.install_prepared(doc.revision(), opened.prepare().unwrap().0)
+        .unwrap();
+    let snap = doc.snapshot();
+    let output = opened.save(Some(&snap)).unwrap();
+    assert_eq!(output, path);
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    let key = snap.track(&snap.track_order()[0]).unwrap().label.unwrap();
+    let name = "Marker".repeat(9);
+    let patch = snap
+        .edit_definition(key, DefinitionEdit::Rename(name.clone()), Default::default())
+        .unwrap();
+    doc.apply(&patch, true).unwrap();
+    assert_eq!(opened.save(Some(&doc.snapshot())).unwrap(), output);
+    assert_eq!(super::read(&output).unwrap().trajectories[0].name, name);
+    let saved = std::fs::read(&output).unwrap();
+    opened.save(None).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), saved);
+    doc.apply(&patch, false).unwrap();
+    opened.save(Some(&doc.snapshot())).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::write(&path, b"changed").unwrap();
+    assert!(opened.save(None).unwrap_err().to_string().contains("Save As"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"changed");
+}
+
+#[test]
+fn c3d_sticks_require_a_complete_unique_unprefixed_set() {
+    let mut take = source(vec![]).take;
+    take.path = "walk.c3d".into();
+    take.assets.clear();
+    let profile = crate::biomech::profile::PROFILES.iter()
+        .find(|p| p.name == crate::marker_sets::FULL_BODY_39).unwrap();
+    take.trajectories = profile.slots.iter().map(|&(slot, _, role)|
+        marker(slot as u8, role.spec().default_display_name.unwrap(), true, &[(10, [1., 2., 3.])])).collect();
+    let lines = |take: &Take| crate::view_data::ViewData::build(take.clone()).sticks.len();
+    assert_eq!(lines(&take), 41);
+    for sep in ["_", ":"] {
+        let mut prefixed = take.clone();
+        for t in &mut prefixed.trajectories { t.name = format!("Test_Asset{sep}{}", t.name); }
+        assert_eq!(lines(&prefixed), 41);
+        prefixed.trajectories[0].name = "Other:LASI".into();
+        assert_eq!(lines(&prefixed), 0);
+    }
+    take.trajectories[0].name = "Asset:LASI".into();
+    assert_eq!(lines(&take), 0);
+    take.trajectories[0].name = "RASI".into();
+    assert_eq!(lines(&take), 0);
+}
+
+#[test]
+fn c3d_save_as_uses_a_fresh_name_and_follows_it() {
+    let dir = crate::test_support::TempDir::new("c3d_save_as");
+    let input = dir.join("original.c3d");
+    source(vec![]).save(&Options::default(), &input, Taken::Refuse).unwrap();
+    let mut opened = open(&input).unwrap();
+    let new = dir.join("copy.c3d");
+    assert!(opened.save_to(None, Some(&input)).is_err());
+    assert!(opened.save_to(None, Some(&dir.join("wrong.takm"))).is_err());
+    std::fs::write(&input, b"external change").unwrap();
+    assert!(opened.save(None).is_err());
+    assert_eq!(opened.save_to(None, Some(&new)).unwrap(), new);
+    assert_eq!(opened.save(None).unwrap(), new);
+    assert!(opened.save_to(None, Some(&new)).is_err());
+}
+
+#[test]
+fn damaged_motive_is_refused_before_allocation() {
+    let mut b = vec![];
+    source(vec![]).write(&Options::default(), &mut b).unwrap();
+    let path = Path::new("file.c3d");
+    for end in [0, 1, 511, 515, 516, b.len() - 1] {
+        assert!(import::decode(path, b[..end].to_vec()).is_err());
+    }
+    for (i, value) in [(1, 0), (515, 85), (15, 63), (2, 255), (7, 255), (16, 255), (517, 0)] {
+        let mut damaged = b.clone();
+        damaged[i] = value;
+        assert!(import::decode(path, damaged).is_err(), "{i}");
+    }
+}
+
+#[test]
+fn extended_lists_and_long_trial() {
+    let mut src = source(vec![]);
+    src.take.end_frame = 65550;
+    let mut b = vec![];
+    src.write(&Options::default(), &mut b).unwrap();
+    let path = Path::new("long.c3d");
+    assert_eq!(import::decode(path, b).unwrap().take().frame_count(), 65541);
+    src.take.end_frame = 12;
+    src.take.trajectories = (0..260)
+        .map(|i| marker(1, &format!("p{i}"), true, &[(11, [1.; 3])]))
+        .collect();
+    let mut b = vec![];
+    src.write(&Options::default(), &mut b).unwrap();
+    let file = import::decode(path, b).unwrap();
+    assert_eq!(file.take().trajectories[259].name, "p259");
+    file.prepare().unwrap();
+}
+
 const ASSET: Uid = [4; 16];
 const OTHER: Uid = [5; 16];
 
 /// What Motive's own form starts with. Its three files in `checks/` were made so.
 fn motive() -> Options { Options { unlabeled: false, axes: MOTION_BUILDER, names: NameSyntax::Marker, ..Options::default() } }
 
-fn marker(uid: u8, name: &str, named: bool, samples: &[(u32, [f32; 3])]) -> Trajectory {
+pub(super) fn marker(uid: u8, name: &str, named: bool, samples: &[(u32, [f32; 3])]) -> Trajectory {
     Trajectory { uid: [uid; 16], name: name.into(), parent_uid: Some(if named { ASSET } else { [0; 16] }), slot_raw: None, slot: None,
         kind: if named { MarkerKind::Template } else { MarkerKind::Unlabeled }, asset_uid: named.then_some(ASSET),
         frames: samples.iter().map(|s| s.0).collect::<Vec<_>>().into(), xyz: samples.iter().map(|s| s.1).collect::<Vec<_>>().into(),
@@ -15,7 +389,7 @@ fn marker(uid: u8, name: &str, named: bool, samples: &[(u32, [f32; 3])]) -> Traj
 }
 
 /// Two channels per device kind, two samples per frame, frames 10 to 12 with frame 11 missing.
-fn device(order: u32, plate: bool, first: f32) -> (AnalogDevice, Device) {
+pub(super) fn device(order: u32, plate: bool, first: f32) -> (AnalogDevice, Device) {
     let names: &[(&str, &str)] = if plate { &[("Fx", "N"), ("Fy", "N"), ("Fz", "N"), ("Mx", "N m"), ("My", "N m"), ("Mz", "N m")] } else { &[("Dev1/ai0", "V")] };
     let channels = names.iter().enumerate().map(|(i, _)| AnalogChannel { name: format!("AnalogChannel{i}"), kind: "Float16".into(), dim: 4,
         frames: vec![10, 12].into(), values: (0..8).map(|k| first + i as f32 * 10.0 + k as f32).collect::<Vec<_>>().into() }).collect();
@@ -28,9 +402,9 @@ fn asset(uid: Uid, name: &str) -> SkeletonAsset {
     SkeletonAsset { uid, name: name.into(), markerset_name: None, model: None, slot_comparison_model: None, sticks: vec![], marker_colors: vec![] }
 }
 
-fn source(devices: Vec<(AnalogDevice, Device)>) -> Source {
+pub(super) fn source(devices: Vec<(AnalogDevice, Device)>) -> Source {
     let (analog, devices): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
-    Source { devices, assets: HashMap::from([(ASSET, "Subject".into())]), take: Take { path: "a.tak".into(), file_size: 0, metadata: vec![], frame_rate: 100.0, start_frame: 10, end_frame: 12,
+    Source { devices, subjects: vec![], assets: HashMap::from([(ASSET, "Subject".into())]), take: Take { path: "a.tak".into(), file_size: 0, metadata: vec![], frame_rate: 100.0, start_frame: 10, end_frame: 12,
         trajectories: vec![marker(1, "LASI", true, &[(10, [1.0, 2.0, 3.0]), (12, [4.0, 5.0, 6.0])]), marker(2, "Unlabeled_7", false, &[(11, [7.0, 8.0, 9.0])]), marker(3, "Never", true, &[])],
         assets: vec![asset(ASSET, "Subject")], label_groups: vec![], plates: vec![], analog,
         device_sampling: vec![], device_names: vec![], warnings: vec![] } }
@@ -263,6 +637,45 @@ fn an_unlabeled_marker_has_no_blank_in_its_name() {
     for names in [NameSyntax::Unique, NameSyntax::Marker] {
         assert_eq!(labels(&export(&take, &Options { names, ..Options::default() }), "POINT"), ["Big toe", "Unlabeled_5034", "Active_256"], "{names:?}");
     }
+}
+
+#[test]
+fn c3d_reexport_subjects_follow_requested_syntax() {
+    use NameSyntax::*;
+    let dir = crate::test_support::TempDir::new("subjects");
+    let forms = [Unique, Marker, AssetUnderscoreMarker, AssetColonMarker];
+    for (i, input) in forms.into_iter().enumerate() {
+        let take = source(vec![]);
+        let path = dir.join(format!("{i}.c3d"));
+        take.save(&Options { names: input, ..Default::default() }, &path, Taken::Refuse).unwrap();
+        let opened = open(&path).unwrap();
+        assert!(opened.take().assets.is_empty());
+        for src in [Source::read(&path).unwrap(), opened.export_source()] {
+            for names in forms {
+                let options = Options { names, ..Default::default() };
+                let actual = export(&src, &options);
+                let expected = export(&take, &options);
+                for key in ["SUBJECTS.NAMES", "SUBJECTS.LABEL_PREFIXES", "POINT.LABELS"] {
+                    assert_eq!(actual.parameters[key], expected.parameters[key], "{input:?} → {names:?} {key}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reexport_uses_declared_subjects_without_guessing_ambiguous_labels() {
+    let mut src = source(vec![]);
+    src.subjects = vec![("Test_A".into(), "Test_A:".into()), ("Other".into(), "Other:".into())];
+    for input in ["Test_A:LASI", "Test:A_LASI"] {
+        assert_eq!(src.subject_name(input), ("LASI".into(), Some("Test_A".into())));
+    }
+    assert_eq!(src.subject_name("Bare"), ("Bare".into(), None));
+    src.take.trajectories[0].name = "Test:A_LASI".into();
+    let file = export(&src, &Options { names: NameSyntax::AssetUnderscoreMarker, ..Default::default() });
+    assert_eq!(labels(&file, "POINT"), ["Test_A_LASI", "Unlabeled_7"]);
+    assert_eq!(file.parameters["SUBJECTS.NAMES"].1, b"Test_A Other  ");
+    assert_eq!(file.parameters["SUBJECTS.LABEL_PREFIXES"].1, b"Test_A_Other_ ");
 }
 
 #[test]

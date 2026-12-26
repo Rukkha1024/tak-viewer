@@ -128,7 +128,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
                     .collect();
                 others.extend(self.open.iter().flat_map(|&k| app.views[k].overlay_paths().map(Path::to_path_buf).collect::<Vec<_>>()));
                 let revealing = app.explorer.reveal.is_some().then(|| app.explorer.folds().0.clone());
-                let open_files: Vec<_> = groups.iter().flat_map(|g| &g.entries).map(|e| e.path.clone()).collect();
+                let open_files = app.open_file_paths();
                 let scoped = app.folder_find.as_ref().map(|f| explorer::ScopedRows { dir: &f.dir,
                     needle: &f.needle, found: &f.found, running: app.folder_find_running(), capped: f.cut });
                 let options = explorer::MenuOptions {

@@ -272,6 +272,7 @@ pub fn in_repo_input(p: &Path, root: &Path) -> bool {
 /// Read a `.tak` read-only. Fails if the file changes (size / mtime) while reading.
 /// A `.takm` path goes to `crate::takm::read_take` (same `Take` as the TAK it was made from).
 pub fn read_take(path: &Path) -> Result<Take> {
+    if crate::c3d::command::is_c3d(path) { return crate::c3d::read(path); }
     with_streams(path, |size, nodes, channels, meta| decode_streams(path, size, nodes, channels, meta))
 }
 

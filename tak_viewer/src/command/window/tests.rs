@@ -2,6 +2,15 @@ use super::*;
 use tak_core::test_support::args;
 
 #[test]
+fn c3d_primary_and_overlay_accept_view_options_but_not_comment_selection() {
+    let Some(Command::Only(tabs)) = parse(&args(&["--only", "--frame", "7", "a.C3D",
+        "--overlay", "b.c3d"])).unwrap() else { panic!("only") };
+    assert_eq!(tabs[0].frame, Some(7));
+    assert_eq!(tabs[0].overlays[0], PathBuf::from("b.c3d"));
+    assert!(parse(&args(&["--only", "--pick-comment", "1", "a.c3d"])).err().unwrap().contains("C3D"));
+}
+
+#[test]
 fn parses_only_options_and_four_files_in_order() {
     let values = [
         "--only",

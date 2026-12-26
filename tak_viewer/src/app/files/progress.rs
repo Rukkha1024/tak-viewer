@@ -131,6 +131,8 @@ impl TakViewerApp {
         let open = self.progress_open_file(&pick.target);
         let refused = if self.no_persist {
             Some("명령 실행에서는 진행 상태를 저장할 수 없어요.")
+        } else if tak_core::c3d::command::is_c3d(pick.target.path()) {
+            Some("C3D에는 진행 상태를 저장할 수 없어요.")
         } else if !tak_core::takm::is_takm_path(pick.target.path()) {
             Some("진행 상태는 TAKM에서만 바꿀 수 있어요.")
         } else if self.progress_job.is_some()

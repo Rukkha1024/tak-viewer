@@ -130,6 +130,9 @@ pub struct ListResult {
 }
 
 fn target(path: &Path, writing: bool) -> Result<PathBuf, String> {
+    if crate::c3d::command::is_c3d(path) {
+        return Err("C3D에는 Comment가 없어요. 같은 촬영의 TAKM을 열어 주세요.".into());
+    }
     if !takm::is_takm_path(path) {
         return Err("기존 .takm 파일을 지정해 주세요.".into());
     }
@@ -582,9 +585,9 @@ pub fn check_output(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("JSON을 저장할 경로를 확인하지 못했어요. ({e})"))?;
     if [path, &actual]
         .iter()
-        .any(|p| is_take_path(p) || takm::is_takm_path(p))
+        .any(|p| is_take_path(p) || takm::is_takm_path(p) || crate::c3d::command::is_c3d(p))
     {
-        return Err("JSON을 .tak나 .takm 파일에 저장할 수 없어요.".into());
+        return Err("JSON을 .tak, .takm 또는 .c3d 파일에 저장할 수 없어요.".into());
     }
     if takm::in_input(path) || takm::in_input(&actual) {
         return Err("input/ 폴더에는 JSON을 저장하지 않아요.".into());
@@ -737,6 +740,11 @@ pub fn run_with_types(
         Ok(command) => command,
         Err(reason) => return cli_args::finish(Err(CommandError::Argument(reason)), USAGE),
     };
+    if let Command::List(list) = &command {
+        if list.files.iter().any(|file| crate::c3d::command::is_c3d(&resolve(file))) {
+            return cli_args::finish(Err(CommandError::Argument("C3D에는 Comment가 없어요. 같은 촬영의 TAKM을 열어 주세요.".into())), USAGE);
+        }
+    }
     let result = match command {
         Command::Write {
             kind,

@@ -77,7 +77,7 @@ impl TakViewerApp {
     pub(super) fn pick_static(&mut self, slot: usize) {
         let Some(take) = self.views[slot].data.as_ref().map(|data| data.take.path.clone()) else { return };
         let mut dialog = rfd::FileDialog::new();
-        for (name, exts) in OPEN_FILTERS {
+        for (name, exts) in crate::app::files::open::STATIC_FILTERS {
             dialog = dialog.add_filter(name, exts);
         }
         if let Some(folder) = take.parent().filter(|_| self.views[slot].remote.is_none()) {

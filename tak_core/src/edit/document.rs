@@ -292,6 +292,8 @@ impl std::error::Error for EditError {}
 
 #[derive(Clone, Debug)]
 struct State {
+    // Sparse C3D lineage travels with the immutable undo state. No map for TAK/TAKM.
+    origins: Option<Arc<HashMap<(Uid, u32), Uid>>>,
     definition_prefix: Option<Arc<[u8]>>,
     revision: Revision,
     input: Option<Arc<DocumentInput>>,
@@ -305,6 +307,9 @@ struct State {
 #[derive(Clone, Debug)]
 pub struct DocumentSnapshot { id: DocumentId, state: Arc<State> }
 impl DocumentSnapshot {
+    pub(crate) fn point_origin(&self, uid: Uid, frame: u32) -> Uid {
+        self.state.origins.as_ref().and_then(|map| map.get(&(uid, frame))).copied().unwrap_or(uid)
+    }
     pub fn document_id(&self) -> DocumentId { self.id }
     pub fn revision(&self) -> Revision { self.state.revision }
     pub fn is_loaded(&self) -> bool { self.state.input.is_some() }
@@ -334,6 +339,8 @@ impl DocumentSnapshot {
 /// An open document, independent of `ViewData` and its analog attachment. Cloning is O(1).
 #[derive(Clone, Debug)]
 pub struct EditDocument {
+    /// Native input and last output must follow the document through undo and reopen.
+    pub c3d: Option<Arc<std::sync::Mutex<crate::c3d::Opened>>>,
     id: DocumentId,
     source_path: PathBuf,
     save_path: Option<PathBuf>,
@@ -343,8 +350,8 @@ pub struct EditDocument {
 impl EditDocument {
     /// Does not read or copy a file. Install verified records later on a worker.
     pub fn unloaded(source_path: PathBuf) -> Self {
-        let state = Arc::new(State { definition_prefix: None, revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
-        Self { id: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)), source_path, save_path: None, current: state.clone(), saved: state }
+        let state = Arc::new(State { origins: None, definition_prefix: None, revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
+        Self { c3d: None, id: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)), source_path, save_path: None, current: state.clone(), saved: state }
     }
     pub fn id(&self) -> DocumentId { self.id }
     pub fn source_path(&self) -> &Path { &self.source_path }
@@ -364,7 +371,7 @@ impl EditDocument {
         if self.revision() != expected { return Err(EditError::StaleRevision); }
         if self.current.input.is_some() { return Err(EditError::AlreadyLoaded); }
         if prepared.source_path.as_ref().is_some_and(|path| path != &self.source_path) { return Err(EditError::WrongDocument); }
-        let state = Arc::new(State { definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
+        let state = Arc::new(State { origins: crate::c3d::command::is_c3d(&self.source_path).then(Default::default), definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
         self.current = state.clone();
         self.saved = state;
         Ok(())
@@ -380,7 +387,11 @@ impl EditDocument {
     /// Record the snapshot actually written, even if a newer edit exists. The newer edit remains dirty.
     pub fn mark_saved(&mut self, written: &DocumentSnapshot, path: PathBuf) -> Result<(), EditError> {
         if written.id != self.id { return Err(EditError::WrongDocument); }
-        if !written.is_loaded() { return Err(EditError::NotLoaded); }
+        // A C3D can copy the retained source bytes before any marker edit.
+        if !written.is_loaded() && !(crate::c3d::command::is_c3d(&self.source_path)
+            && crate::c3d::command::is_c3d(&path) && Arc::ptr_eq(&written.state, &self.current)) {
+            return Err(EditError::NotLoaded);
+        }
         self.saved = written.state.clone();
         self.save_path = Some(path);
         Ok(())
@@ -485,11 +496,33 @@ impl EditPatch {
         }
         if !changed { return Err(EditError::NoChange); }
         let label_tracks = index_label_tracks(&tracks);
-        let after = Arc::new(State { definition_prefix: snapshot.state.definition_prefix.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
+        let mut origins = snapshot.state.origins.clone();
+        if let Some(map) = origins.as_mut().filter(|m| !m.is_empty()) {
+            Arc::make_mut(map).retain(|(uid, frame), _| {
+                if !touched.contains(uid) || *frame < affected.first || *frame > affected.last { return true; }
+                let sample = |t: &Arc<RawTrack>| t.samples.binary_search_by_key(frame, |s| s.frame()).ok().map(|i| t.samples[i]);
+                tracks.get(uid).and_then(sample).is_some_and(|s| snapshot.track(uid).and_then(sample) == Some(s))
+            });
+        }
+        let after = Arc::new(State { origins: origins, definition_prefix: snapshot.state.definition_prefix.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
         Ok(Self { id: snapshot.id, before: snapshot.state.clone(), after, changes: changes.into(), selection_before, selection_after, affected, result })
     }
     pub fn document_id(&self) -> DocumentId { self.id }
     pub fn before_revision(&self) -> Revision { self.before.revision }
+
+    /// Record actual operations, including ties where XYZ cannot identify a donor.
+    pub(crate) fn with_transfers(mut self, moves: impl FnOnce(&[TrackChange]) -> Vec<(Uid, Uid, u32)>) -> Self {
+        if let Some(before) = &self.before.origins {
+            let after = Arc::make_mut(&mut self.after);
+            let map = Arc::make_mut(after.origins.as_mut().expect("same document"));
+            for (from, to, frame) in moves(&self.changes) {
+                let origin = before.get(&(from, frame)).copied().unwrap_or(from);
+                if origin == to { map.remove(&(to, frame)); }
+                else { map.insert((to, frame), origin); }
+            }
+        }
+        self
+    }
     pub fn after_revision(&self) -> Revision { self.after.revision }
     pub fn before_snapshot(&self) -> DocumentSnapshot { DocumentSnapshot { id: self.id, state: self.before.clone() } }
     pub fn after_snapshot(&self) -> DocumentSnapshot { DocumentSnapshot { id: self.id, state: self.after.clone() } }

@@ -151,6 +151,12 @@ impl TakViewerApp {
         key: LabelKey,
         action: DefinitionEdit,
     ) {
+        if self.views[slot].data.as_ref().is_some_and(|v| v.c3d.is_some()) {
+            if let Some(reason) = tak_core::c3d::definition_error(&action) {
+                self.takm_note = Some((reason.into(), ctx.input(|i| i.time)));
+                return;
+            }
+        }
         let selection = self.views[slot].edit_selection_state();
         self.start_marker_command(ctx, slot, MarkerCommand::Definition { key, action, selection });
     }

@@ -63,6 +63,21 @@ impl TakViewerApp {
         self.file_job.is_some()
     }
 
+    /// Include both the displayed path and its admission-time identity. No disk I/O.
+    pub(in crate::app) fn open_file_paths(&self) -> Vec<PathBuf> {
+        let hidden = self.layout_tabs.tabs().iter().filter_map(|t| t.layout.as_ref())
+            .flat_map(|layout| layout.views.iter());
+        let mut paths = Vec::new();
+        for view in self.views.iter().chain(hidden)
+            .flat_map(|v| std::iter::once(v).chain(v.overlay_owners())).filter(|v| v.remote.is_none()) {
+            for p in view.target().into_iter().chain(view.path()) {
+                paths.push(p.to_owned());
+                paths.extend(view.bound_identity(p));
+            }
+        }
+        paths
+    }
+
     /// Why `files` cannot change now (plain Korean), or None.
     fn file_busy_reason(&self, files: &[PathBuf]) -> Option<String> {
         if self.no_persist {
@@ -72,7 +87,7 @@ impl TakViewerApp {
             return Some("진행 중인 작업이 끝난 뒤 다시 해 주세요.".into());
         }
         let key = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-        let open: HashSet<String> = self.editor_rows().into_iter().map(|row| key(&row.path)).collect();
+        let open: HashSet<String> = self.open_file_paths().iter().map(|p| key(p)).collect();
         files.iter().find(|f| open.contains(&key(f)))
             .map(|f| format!("열려 있는 파일은 닫은 뒤 해 주세요: {}", crate::storage::file_ops::name_of(f)))
     }
@@ -84,9 +99,18 @@ impl TakViewerApp {
             return false;
         }
         let record = match &work { Work::Undo(done) => Some(done.clone()), Work::Run(_) => None };
+        let open = self.open_file_paths();
+        let files = files.to_vec();
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = ctx.clone();
         let started = std::thread::Builder::new().name("explorer-files".into()).spawn(move || {
+            if let Some(path) = files.iter().find(|p| open.iter().any(|q|
+                TakViewerApp::same_local_path(p, q) || same_file::is_same_file(p, q).unwrap_or(false))) {
+                let why = format!("열려 있는 파일은 닫은 뒤 해 주세요: {}", crate::storage::file_ops::name_of(path));
+                let _ = tx.send(Outcome { done: None, skipped: vec![why] });
+                wake.request_repaint();
+                return;
+            }
             let out = match work {
                 Work::Run(op) => crate::storage::file_ops::run(&op),
                 Work::Undo(change) => crate::storage::file_ops::undo(&change.done),

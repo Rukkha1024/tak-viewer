@@ -29,10 +29,10 @@ pub struct RawEntry {
     pub modified: Option<std::time::SystemTime>,
 }
 
-/// File the viewer opens: `.tak` or `.takm` (any case; `tak_core::takm`).
+/// File the viewer opens: `.tak`, `.takm` or `.c3d` (any case; `tak_core::takm`).
 pub fn is_take_file(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.ends_with(".tak") || n.ends_with(".takm")
+    n.ends_with(".tak") || n.ends_with(".takm") || n.ends_with(".c3d")
 }
 
 /// VS Code-like listing: folders (except `.git`) and `.tak` / `.takm` files side by side,

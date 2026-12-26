@@ -132,12 +132,14 @@ pub fn to_json(take: &Take) -> Value {
     // A `.takm` (`crate::takm`): same numbers as its TAK; this field says what was read.
     if crate::takm::is_takm_path(&take.path) {
         out["file_kind"] = json!("takm");
+    } else if crate::c3d::command::is_c3d(&take.path) {
+        out["file_kind"] = json!("c3d");
     }
     out
 }
 
-pub const USAGE: &str = "usage: tak_viewer --dump <file.tak|file.takm> <out.json>
-       tak_viewer --dump-fast <file.tak|file.takm> <out.json>   (same output through the viewer's markers-first read)";
+pub const USAGE: &str = "usage: tak_viewer --dump <file.tak|file.takm|file.c3d> <out.json>
+       tak_viewer --dump-fast <file.tak|file.takm|file.c3d> <out.json>   (same output through the viewer's markers-first read)";
 
 /// `args` = `["--dump", "<file.tak>", "<out.json>"]`. Returns the process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -149,7 +151,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     if crate::take_paths::is_take_output(output) {
-        eprintln!("refusing to write dump output to a .tak/.takm path: {}", output.display());
+        eprintln!("refusing to write dump output to a .tak/.takm/.c3d path: {}", output.display());
         return 2;
     }
     let read = if args[0] == "--dump-fast" { read_fast } else { read_take };

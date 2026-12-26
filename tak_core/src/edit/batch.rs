@@ -132,6 +132,16 @@ pub fn apply_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::Creatio
         let s = staged.snapshot();
         let mut report = Report::default();
         let op = row["op"].as_str().ok_or_else(|| format!("{number}행에 작업 이름(op)을 입력해 주세요."))?.to_owned();
+        if crate::c3d::command::is_c3d(staged.source_path()) {
+            let action = match op.as_str() {
+                "move" => Some(crate::edit::DefinitionEdit::MoveTo(0)),
+                "rename" => row["name"].as_str().map(|name| crate::edit::DefinitionEdit::Rename(name.into())),
+                _ => None,
+            };
+            if let Some(reason) = action.as_ref().and_then(crate::c3d::definition_error) {
+                return Err(format!("{number}행({op})을 적용할 수 없어요. {reason}"));
+            }
+        }
         let patch = match op.as_str() {
             "delete" | "fill" | "smooth" => samples::prepare(&s, row, &mut report),
             _ => labels::prepare(&s, row, &mut report, streams, unit_scale),

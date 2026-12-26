@@ -14,7 +14,7 @@ mod local_first;
 mod overlay;
 mod selection;
 
-pub use self::load::{ms_since, CommentState, CommentsLoad, FirstPaint, LoadMsg, TAK_NO_COMMENTS};
+pub use self::load::{ms_since, CommentState, CommentsLoad, FirstPaint, LoadMsg, C3D_NO_COMMENTS, TAK_NO_COMMENTS};
 pub use self::overlay::{overlay_mismatch, Overlay, OverlayLoad, FILE_SLOTS, OVERLAY_LIMIT};
 pub use self::selection::{recall, remember, Range, Selection, Spot};
 

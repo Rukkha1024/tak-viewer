@@ -34,7 +34,7 @@ use tak_core::edit::delete::{delete_samples, DeleteRequest};
 use tak_core::edit::fill::{FillMethod, FillScope as CoreFillScope, PreparedPattern};
 use tak_core::edit::label::{CreationStreams, LabelRequest, UnlabelRequest};
 use tak_core::edit::rescue::Rescue;
-use tak_core::edit::save::{FileVersion, SaveOutcome, SaveRequest, TakmSave};
+use tak_core::edit::save::{FileVersion, SaveRequest, TakmSave};
 use tak_core::edit::smooth::SmoothScope as CoreSmoothScope;
 use tak_core::edit::{
     DefinitionEdit, DocumentId, DocumentSnapshot, EditError, LabelKey, NativeContentCheck, PreparedInput, Revision,

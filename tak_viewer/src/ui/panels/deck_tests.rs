@@ -335,6 +335,11 @@ fn async_marker_topology_matches_exact_sync_sources_and_rejects_stale_selection(
     }
     assert!(actual.pending_arc(), "pixel-column thinning remains on its worker until the graph is drawn");
 
+    // The first request may finish before the second one replaces it. Count from here.
+    let first = (actual.builds, actual.pair_builds);
+    assert!([(1, 1), (2, 2)].contains(&first), "{first:?}");
+    (actual.builds, actual.pair_builds) = (1, 1);
+
     // Built once per file and selection, whatever is asked for between.
     let mut settle = |file_id, markers: &[usize]| {
         let watchdog = crate::platform::work_queue::TestWatchdog::new();

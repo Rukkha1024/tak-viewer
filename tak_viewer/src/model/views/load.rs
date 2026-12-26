@@ -15,6 +15,7 @@ pub enum LoadMsg {
 }
 
 pub const TAK_NO_COMMENTS: &str = "TAK에는 Comment를 달 수 없어요. .takm으로 저장하면 달 수 있어요.";
+pub const C3D_NO_COMMENTS: &str = "C3D에는 Comment를 달 수 없어요. 같은 촬영의 TAKM을 열면 달 수 있어요.";
 
 /// The Comments of a file being opened, read on the loading thread right after its markers
 /// were sent (so it never delays "markers on screen"): a `.takm`'s Comment tail. A TAK has none
@@ -34,7 +35,9 @@ impl CommentsLoad {
     /// Read the Comments of `path` (disk work: loading thread only).
     pub fn read(path: &Path) -> CommentsLoad {
         if !tak_core::takm::is_takm_path(path) {
-            return CommentsLoad { target: Err(TAK_NO_COMMENTS.to_owned()), parsed: None, label: None };
+            return CommentsLoad { target: Err(if tak_core::c3d::command::is_c3d(path) {
+                C3D_NO_COMMENTS
+            } else { TAK_NO_COMMENTS }.to_owned()), parsed: None, label: None };
         }
         let read = tak_core::takm::fixed_len(path).and_then(|len| Ok((len, tak_core::takm::read_comments(path)?)));
         match read {
@@ -205,6 +208,15 @@ impl View {
                             *initial = Some((identity, meta.len(), meta.modified().ok()));
                         }
                     }
+                }
+                if tak_core::c3d::command::is_c3d(&p) {
+                    let opened = tak_core::c3d::open(&p).map_err(|e| e.to_string())?;
+                    let read = ms_since(started);
+                    let t = Instant::now();
+                    let mut data = ViewData::build(opened.take().clone());
+                    data.c3d = Some(Arc::new(Mutex::new(opened)));
+                    let _ = lazy_tx.send((None, None));
+                    return Ok((data, vec![("C3D", read), ("view", ms_since(t))], None));
                 }
                 let fast = if let Some(tx) = early {
                     local_first::read(&p, &ctx2, &cancel, tx)
@@ -416,7 +428,7 @@ impl View {
         self.show_shared(Arc::new(data), rx, file_id, speed, now)
     }
 
-    pub fn show_shared(&mut self, data: Arc<ViewData>, rx: Receiver<LoadMsg>, file_id: usize, speed: f64, now: f64) -> Option<Arc<ViewData>> {
+    pub fn show_shared(&mut self, mut data: Arc<ViewData>, rx: Receiver<LoadMsg>, file_id: usize, speed: f64, now: f64) -> Option<Arc<ViewData>> {
         self.first_paint = if self.local_stages.is_some() && data.is_first_pose() {
             None
         } else {
@@ -477,12 +489,41 @@ impl View {
         drop_later(self.anatomy.take());
         self.file_id = file_id;
         self.graph_view = Default::default();
+        let mut rebuild = false;
+        let restored = self.restore_edit_document.take().filter(|session| {
+            let Ok(doc) = session.lock() else { return false };
+            let path = &data.take.path;
+            if !verified_restore && doc.source_path() != path && doc.save_path() != Some(path.as_path()) {
+                return false;
+            }
+            match (&doc.c3d, &data.c3d) {
+                (None, None) => true,
+                (Some(old), Some(fresh)) if Arc::ptr_eq(old, fresh) => true,
+                (Some(old), Some(fresh)) => {
+                    let digest = |handle: &Arc<Mutex<tak_core::c3d::Opened>>|
+                        handle.try_lock().ok().map(|o| o.disk_digest());
+                    if !digest(old).zip(digest(fresh)).is_some_and(|(a,b)| a == b) { return false; }
+                    let Some(view) = Arc::get_mut(&mut data) else { return false };
+                    drop_later(view.c3d.replace(old.clone()));
+                    // Added columns receive fresh UIDs on disk. Restore the editor's UIDs.
+                    rebuild = true;
+                    true
+                }
+                _ => false,
+            }
+        });
         let path = &data.take.path;
-        let restored = self.restore_edit_document.take().filter(|session| verified_restore || session.lock().ok().is_some_and(|doc| doc.source_path() == path || doc.save_path() == Some(path.as_path())));
         let restored_selection = if restored.is_some() { self.restore_edit_selection.take() } else { self.restore_edit_selection = None; None };
-        let session = restored.unwrap_or_else(|| Arc::new(Mutex::new(EditDocument::unloaded(path.clone()))));
+        let session = restored.unwrap_or_else(|| {
+            let mut doc = EditDocument::unloaded(path.clone());
+            doc.c3d = data.c3d.clone();
+            Arc::new(Mutex::new(doc))
+        });
         self.edit_refresh = session.lock().ok().and_then(|doc| {
-            (doc.snapshot().is_loaded() && (doc.is_dirty() || doc.save_path().is_some_and(|saved| saved != path))).then(|| doc.revision())
+            // A shared handle can arrive before its overlay owner has restored
+            // the editor's IDs for columns added by a split.
+            let pending = doc.c3d.is_some() && data.edit_revision != Some(doc.revision());
+            (doc.snapshot().is_loaded() && (pending || rebuild || doc.is_dirty() || doc.save_path().is_some_and(|saved| saved != path))).then(|| doc.revision())
         });
         drop_later(self.edit_document.replace(session));
         self.edit_selection = restored_selection;

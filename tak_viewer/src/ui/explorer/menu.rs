@@ -241,9 +241,9 @@ pub fn batch(total: usize, tak: usize, local: usize, progress: bool, mutable: us
         if editors {
             m.item(format!("Close {total}"), "", Close);
         } else {
-            if mutable > 0 { m.item(format!("Cut {mutable} .takm"), "", Cut); }
+            if mutable > 0 { m.item(format!("Cut {mutable}"), "", Cut); }
             if copy > 0 { m.item(format!("Copy {copy}"), "", Copy); }
-            if mutable > 0 { m.item(format!("Delete {mutable} .takm"), "", Delete); }
+            if mutable > 0 { m.item(format!("Delete {mutable}"), "", Delete); }
         }
     });
     menu
@@ -349,6 +349,20 @@ mod tests {
     }
 
     #[test]
+    fn c3d_actions_follow_takm_and_protect_open_files() {
+        let path = Path::new("walk.C3D");
+        let allowed = super::super::can_change_file;
+        assert!(allowed(path, &[]));
+        assert!(!allowed(path, &[path.to_owned()]));
+        assert!(!allowed(Path::new("input/walk.c3d"), &[]));
+        assert!(!allowed(Path::new("walk.tak"), &[]));
+        let items = labels(workspace_file(take(path), allowed(path, &[]), true, true, true));
+        for action in ["Cut", "Copy", "Paste", "Rename…", "Delete", EXPORT_C3D] {
+            assert!(items.iter().any(|label| label == action));
+        }
+    }
+
+    #[test]
     fn workspace_tak_and_takm_menu_order_and_paste_visibility() {
         assert_eq!(labels(workspace_file(true, true, false, true, true)), [
             "Open Here", "Open Beside", "Open in New Tab", "—", "Add Overlay", "—", "Save as .takm", "Export to C3D…",
@@ -410,7 +424,7 @@ mod tests {
     #[test]
     fn batch_menu_counts_match_mixed_file_actions() {
         assert_eq!(labels(batch(3, 2, 3, true, 1, 3, true, false)), [
-            "Open Beside", "Save 2 TAK as .takm", "Export 3 to C3D…", "Set Progress", "—", "Copy Paths", "—", "Cut 1 .takm", "Copy 3", "Delete 1 .takm",
+            "Open Beside", "Save 2 TAK as .takm", "Export 3 to C3D…", "Set Progress", "—", "Copy Paths", "—", "Cut 1", "Copy 3", "Delete 1",
         ]);
         assert_eq!(labels(batch(3, 2, 0, true, 0, 0, false, true)), [
             "Save 2 TAK as .takm", "Set Progress", "—", "Copy Paths", "—", "Close 3",

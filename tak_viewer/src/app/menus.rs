@@ -95,17 +95,19 @@ impl TakViewerApp {
                         self.save_markers(ctx, self.active, true, false);
                     }
                     // `.takm` step ③: the active view's TAK as `.takm` (dim, with the reason).
-                    let takm = self.takm_allowed(self.current_path());
-                    if ui.add_enabled(takm.is_ok(), egui::Button::new("Save as .takm")).clicked() {
-                        self.log_menu("File", "Save as .takm");
-                        ui.close_menu();
-                        if let Ok(t) = takm.clone() {
-                            self.save_takm(ctx, t);
+                    if !self.current_path().is_some_and(tak_core::c3d::command::is_c3d) {
+                        let takm = self.takm_allowed(self.current_path());
+                        if ui.add_enabled(takm.is_ok(), egui::Button::new("Save as .takm")).clicked() {
+                            self.log_menu("File", "Save as .takm");
+                            ui.close_menu();
+                            if let Ok(t) = takm.clone() {
+                                self.save_takm(ctx, t);
+                            }
                         }
-                    }
-                    if let Err(why) = &takm {
-                        self.log_notice("File menu", Some(why));
-                        ui.label(RichText::new(why).size(11.5).color(theme::TEXT_DIM));
+                        if let Err(why) = &takm {
+                            self.log_notice("File menu", Some(why));
+                            ui.label(RichText::new(why).size(11.5).color(theme::TEXT_DIM));
+                        }
                     }
                     let file = self.view().path().filter(|_| self.view().data.is_some() && self.view().remote.is_none()).map(Path::to_path_buf);
                     if ui.add_enabled(file.is_some(), egui::Button::new("Export to C3D…")).clicked() {
@@ -283,7 +285,7 @@ impl TakViewerApp {
                         if let Some(state) = self.view().take_progress() {
                             ui.label(text(state.label().into_owned()));
                         }
-                        ui.label(text(format!("{:.0} Hz", d.take.frame_rate)));
+                        ui.label(text(format!("{} Hz", tak_core::summary::rate_text(d.take.frame_rate))));
                         if (d.unit_scale - 1.0).abs() > f32::EPSILON {
                             ui.label(text("Scale: mm to m".to_owned()));
                         }

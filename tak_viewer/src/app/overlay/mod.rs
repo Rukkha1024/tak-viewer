@@ -540,6 +540,7 @@ impl TakViewerApp {
     /// Overlays whose markers arrived: shown when they fit the view's file (same frame count and
     /// frame rate), else refused with the reason. One put back by undo / redo is no action.
     pub(super) fn poll_overlays(&mut self, ctx: &egui::Context) {
+        let mut rebuild = Vec::new();
         let saving_documents = self.saving_documents();
         let mut notes = Vec::new();
         let mut arrived = Vec::new();
@@ -565,6 +566,9 @@ impl TakViewerApp {
                 quiet_layout |= quiet;
                 let status = match result {
                     Ok(overlay) => {
+                        if overlay.data.c3d.is_some() && overlay.owner().edit_refresh.is_some() {
+                            if let Some(id) = overlay.document_id() { rebuild.push(id); }
+                        }
                         if let Some(old) = v.overlays[index].replace(overlay) { retired.push(old); }
                         drop_later(Some(std::mem::take(&mut v.lanes)));
                         if !quiet { v.shown[index + 1] = true; }
@@ -591,6 +595,11 @@ impl TakViewerApp {
                 poll(Some(tab), slot, &mut runtime.views[slot]);
             }
             self.reindex_hidden_slot(tab, slot);
+        }
+        // The overlay worker polls only registered documents, including hidden tabs.
+        for id in rebuild {
+            self.overlay_marker_ui.entry(id).or_default();
+            ctx.request_repaint();
         }
         for (tab, slot, index, path, result) in launch_results {
             self.record_launch_overlay(tab, slot, index, &path, result);

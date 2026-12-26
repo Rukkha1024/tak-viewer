@@ -37,6 +37,7 @@ impl State {
 }
 
 pub fn saved(take: &tak_core::tak::Take) -> Option<State> {
+    if tak_core::c3d::command::is_c3d(&take.path) { return None; }
     match take.meta("Progress") {
         Some(value) => tak_core::tak::progress::number(value).map(|n| State(Some(n))),
         None => Some(State(None)),
@@ -131,6 +132,7 @@ impl Cache {
     }
 
     pub fn visible_row(&mut self, path: &Path, stamp: Stamp) -> Option<(Stamp, State)> {
+        if tak_core::c3d::command::is_c3d(path) { return None; }
         if let Some(&(cached_stamp, value, previous)) = self.entries.get(path) {
             if cached_stamp == stamp || previous == Some(stamp) {
                 return value.map(|value| (cached_stamp, value));
@@ -262,6 +264,7 @@ fn read_batch(
 }
 
 fn read_row(path: &Path, expected: Stamp, can_read: &dyn Fn() -> bool) -> Option<State> {
+    if tak_core::c3d::command::is_c3d(path) { return None; }
     let file = File::open(path).ok()?;
     if !can_read() || Stamp::of(file.metadata().ok()?)? != expected {
         return None;
@@ -290,6 +293,11 @@ pub fn bench(paths: &[String]) -> i32 {
     let mut failed = false;
     for path in paths {
         let path = crate::storage::workspace::resolve_path(path);
+        if tak_core::c3d::command::is_c3d(&path) {
+            eprintln!("C3D에는 진행 상태가 없어요.");
+            failed = true;
+            continue;
+        }
         let start = Instant::now();
         let result = (|| {
             let file = File::open(&path)?;

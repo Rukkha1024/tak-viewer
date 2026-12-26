@@ -15,6 +15,10 @@ impl PreparedInput {
     /// Device headers retain original offsets/counts, with unopened sample ranges represented
     /// by placeholders. Save must copy those ranges from the source, never serialize zeros.
     pub fn read_from_path(path: &Path) -> Result<(PreparedInput, Take), EditError> {
+        if crate::c3d::command::is_c3d(path) {
+            let opened = crate::c3d::open(path).map_err(error)?;
+            return Ok((opened.prepare().map_err(error)?.0, opened.take().clone()));
+        }
         let source = super::source::Source::read(path)?;
         Self::from_source(path, &source)
     }

@@ -673,7 +673,7 @@ pub(crate) fn ends_in_quote(text: &str) -> bool {
 pub fn append(path: &Path, events: &[Event]) -> io::Result<()> {
     check_target(path).map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
     let target = crate::takm::canonical_target(path)?;
-    if crate::tak::is_take_path(&target) || crate::takm::is_takm_path(&target) {
+    if crate::tak::is_take_path(&target) || crate::takm::is_takm_path(&target) || crate::c3d::command::is_c3d(&target) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Comment 대상이 원본 파일을 가리켜요"));
     }
     let _lock = crate::takm::lock_path(&target)?;

@@ -207,9 +207,12 @@ fn saved_views_and_spots_of_takm_files_come_back() {
 }
 
 #[test]
-fn the_open_dialog_shows_both_kinds_first_then_each_alone() {
-    assert_eq!(OPEN_FILTERS[0].1, &["tak", "takm"][..]);
-    assert_eq!((OPEN_FILTERS[1].1, OPEN_FILTERS[2].1, OPEN_FILTERS[3].1), (&["tak"][..], &["takm"][..], &["*"][..]));
+fn the_open_dialog_shows_three_kinds_first_then_each_alone() {
+    assert_eq!(OPEN_FILTERS[3].1, &["c3d"][..]);
+    assert!(crate::platform::desktop_drop::supported(Path::new("walk.C3D")));
+    assert!(!crate::platform::desktop_drop::supported(Path::new("walk.c3d.part")));
+    assert_eq!(OPEN_FILTERS[0].1, &["tak", "takm", "c3d"][..]);
+    assert_eq!((OPEN_FILTERS[1].1, OPEN_FILTERS[2].1, OPEN_FILTERS[4].1), (&["tak"][..], &["takm"][..], &["*"][..]));
     assert!(OPEN_FILTERS[0].0.contains(".tak") && OPEN_FILTERS[0].0.contains(".takm"), "the kinds are written in the filter name");
 }
 

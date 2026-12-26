@@ -113,7 +113,7 @@ pub fn overlay_mismatch(a: &ViewData, b: &ViewData) -> Option<String> {
         why.push(format!("프레임 수가 달라요 ({} {}개, {} {}개)", name(a), count(a), name(b), count(b)));
     }
     if (a.take.frame_rate - b.take.frame_rate).abs() > 1e-6 {
-        why.push(format!("프레임 속도가 달라요 ({} {} Hz, {} {} Hz)", name(a), a.take.frame_rate, name(b), b.take.frame_rate));
+        why.push(format!("프레임 속도가 달라요 ({} {} Hz, {} {} Hz)", name(a), tak_core::summary::rate_text(a.take.frame_rate), name(b), tak_core::summary::rate_text(b.take.frame_rate)));
     }
     (!why.is_empty()).then(|| format!("얹을 수 없어요: {}", why.join(", ")))
 }

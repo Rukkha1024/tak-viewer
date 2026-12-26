@@ -348,7 +348,7 @@ impl TakViewerApp {
         if data.take.file_size > PREPARE_FILE_LIMIT
             || !PreparedPattern::fits(frames, data.markers.len())
             || (!document.snapshot().is_loaded()
-                && (view.remote.is_some() || tak_core::takm::is_takm_path(document.source_path())))
+                && (view.remote.is_some() || data.c3d.is_some() || tak_core::takm::is_takm_path(document.source_path())))
         {
             self.pattern_cache.clear();
             self.pattern_cache.0 = Some((key, PatternState::Unavailable));

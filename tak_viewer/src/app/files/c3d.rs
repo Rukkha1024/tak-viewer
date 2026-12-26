@@ -19,7 +19,13 @@ pub(in crate::app) struct Window { files: Vec<PathBuf>, pub(in crate::app) view:
 /// Files being written on a worker. An export asked for meanwhile waits its turn.
 pub(in crate::app) struct Job { files: Vec<String>, rx: Receiver<Done>, line: String, waiting: VecDeque<(Vec<Work>, Options)>, done: Done }
 
-struct Work { source: PathBuf, edited: Option<DocumentSnapshot>, output: PathBuf, taken: Taken }
+struct Work {
+    source: PathBuf,
+    opened: Option<Arc<std::sync::Mutex<tak_core::c3d::Opened>>>,
+    edited: Option<DocumentSnapshot>,
+    output: PathBuf,
+    taken: Taken,
+}
 
 /// What came of the files so far: the new files, and the failed ones with the reason.
 #[derive(Default)]
@@ -43,7 +49,8 @@ fn name_of(path: &Path) -> String { path.file_name().map(|s| s.to_string_lossy()
 impl TakViewerApp {
     pub(in crate::app) fn open_c3d_export(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         let mut files: Vec<PathBuf> = files.into_iter()
-            .filter(|path| !workspace::is_remote_root_key(path) && (tak_core::tak::is_take_path(path) || tak_core::takm::is_takm_path(path))).collect();
+            .filter(|path| !workspace::is_remote_root_key(path) && (tak_core::tak::is_take_path(path) || tak_core::takm::is_takm_path(path)
+                || tak_core::c3d::command::is_c3d(path))).collect();
         files.dedup();
         let Some(first) = files.first() else { return };
         if self.dirty_prompt.is_some() { return; }
@@ -75,7 +82,12 @@ impl TakViewerApp {
     /// The open view of `file`, the active one first.
     fn c3d_view(&self, file: &Path) -> Option<&View> {
         std::iter::once(self.active).chain(self.open_views()).map(|slot| &self.views[slot])
-            .find(|view| view.remote.is_none() && view.data.is_some() && view.path() == Some(file))
+            .chain(self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|layout| layout.views.iter()))
+            .flat_map(|view| std::iter::once(view).chain(view.overlay_owners()))
+            .find(|view| view.remote.is_none() && view.path() == Some(file)
+                && view.shared_target().as_deref() == Some(file)
+                && view.edit_document.as_ref().is_none_or(|doc| doc.lock().is_ok_and(|doc|
+                    doc.save_path().unwrap_or(doc.source_path()) == file)))
     }
 
     fn c3d_take(&self, file: &Path) -> Option<OpenTake> {
@@ -123,10 +135,12 @@ impl TakViewerApp {
         self.settings.c3d_export = Some(options.clone());
         push_recent(&mut self.settings.c3d_folders, chosen.folder.to_string_lossy().into_owned());
         let work: Vec<Work> = window.files.iter().zip(&chosen.names).map(|(source, name)| {
-            let edited = self.c3d_view(source).and_then(|view| view.edit_document.as_ref())
+            let view = self.c3d_view(source);
+            let opened = view.and_then(|v| v.data.as_ref()?.c3d.clone());
+            let edited = view.and_then(|view| view.edit_document.as_ref())
                 .and_then(|session| session.lock().ok().map(|document| document.snapshot())).filter(DocumentSnapshot::is_loaded);
             // A name that was taken meanwhile gets the next number. No file is ever replaced (user).
-            Work { source: source.clone(), edited, output: chosen.folder.join(name), taken: Taken::Number }
+            Work { source: source.clone(), opened, edited, output: chosen.folder.join(name), taken: Taken::Number }
         }).collect();
         drop_later(Some(window));
         self.log_action("export_c3d", "Export to C3D", || serde_json::json!({
@@ -178,7 +192,10 @@ fn start(ctx: &egui::Context, work: Vec<Work>, options: Options) -> Job {
 }
 
 fn write(work: &Work, options: &Options) -> Result<(PathBuf, Report), String> {
-    let mut source = Source::read(&work.source).map_err(|e| read_error(&e.to_string()))?;
+    let mut source = match &work.opened {
+        Some(opened) => opened.lock().map_err(|_| "열린 C3D를 읽지 못했어요.".to_owned())?.export_source(),
+        None => Source::read(&work.source).map_err(|e| read_error(&e.to_string()))?,
+    };
     if let Some(edited) = &work.edited { source.apply(edited); }
     let mut options = options.clone();
     // The file may have become shorter after it was opened.
@@ -195,6 +212,32 @@ fn read_error(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reexport_uses_the_open_c3d_and_unsaved_edits() {
+        use tak_core::edit::{DefinitionEdit, EditDocument};
+        let dir = tak_core::test_support::TempDir::new("reexport");
+        let seed = dir.join("seed.bin");
+        let source = dir.join("walk.c3d");
+        let output = dir.join("other.c3d");
+        std::fs::write(&seed, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
+        Source::read(&seed).unwrap().save(&Options::default(), &source, Taken::Refuse).unwrap();
+        let opened = tak_core::c3d::open(&source).unwrap();
+        let mut doc = EditDocument::unloaded(source.clone());
+        doc.install_prepared(doc.revision(), opened.prepare().unwrap().0).unwrap();
+        let snap = doc.snapshot();
+        let key = snap.track(&snap.track_order()[0]).unwrap().label.unwrap();
+        let patch = snap.edit_definition(key, DefinitionEdit::Rename("Changed".into()), Default::default()).unwrap();
+        doc.apply(&patch, true).unwrap();
+        std::fs::write(&source, b"external").unwrap();
+        let work = Work {
+            source: source.clone(), opened: Some(Arc::new(std::sync::Mutex::new(opened))),
+            edited: Some(doc.snapshot()), output: output.clone(), taken: Taken::Number,
+        };
+        write(&work, &Options::default()).unwrap();
+        assert_eq!(tak_core::c3d::read(&output).unwrap().trajectories[0].name, "Changed");
+        assert_eq!(std::fs::read(source).unwrap(), b"external");
+    }
 
     #[test]
     fn the_note_names_every_file_that_failed() {

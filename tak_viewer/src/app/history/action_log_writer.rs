@@ -220,7 +220,8 @@ fn output_name(first: Option<&Path>, stamp: &str) -> String {
     }).collect();
     let stem = stem.trim_end_matches(['.', ' ']);
     let name = format!("{stamp}_{stem}");
-    if tak_core::tak::is_take_path(Path::new(&name)) || tak_core::takm::is_takm_path(Path::new(&name)) {
+    if tak_core::tak::is_take_path(Path::new(&name)) || tak_core::takm::is_takm_path(Path::new(&name))
+        || tak_core::c3d::command::is_c3d(Path::new(&name)) {
         format!("{name}_log")
     } else {
         name
@@ -242,9 +243,9 @@ fn checked_destination(path: &Path) -> Result<(), String> {
     for path in [path, canonical.as_path()] {
         if path
             .ancestors()
-            .any(|p| tak_core::tak::is_take_path(p) || tak_core::takm::is_takm_path(p))
+            .any(|p| tak_core::tak::is_take_path(p) || tak_core::takm::is_takm_path(p) || tak_core::c3d::command::is_c3d(p))
         {
-            return Err("TAK나 TAKM 경로에는 저장하지 않아요.".into());
+            return Err("TAK, TAKM, C3D 경로에는 저장하지 않아요.".into());
         }
         capture::check_out_dir(path, path)?;
     }

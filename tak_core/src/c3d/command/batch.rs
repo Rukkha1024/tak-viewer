@@ -35,8 +35,8 @@ fn export(args: &[String], resolve: fn(&str) -> PathBuf) -> Result<(Envelope<Vec
     let mut wanted = Vec::new();
     for arg in command.files {
         let source = resolve(arg);
-        if !tak::is_take_path(&source) && !takm::is_takm_path(&source) {
-            return Err(CommandError::Argument(format!(".tak 또는 .takm 파일을 지정해 주세요. ({arg})")));
+        if !tak::is_take_path(&source) && !takm::is_takm_path(&source) && !super::is_c3d(&source) {
+            return Err(CommandError::Argument(format!(".tak, .takm 또는 .c3d 파일을 지정해 주세요. ({arg})")));
         }
         wanted.push(source.with_extension("c3d").file_name().unwrap_or_default().to_string_lossy().into_owned());
         files.push(source);
@@ -108,6 +108,28 @@ mod tests {
         assert_eq!(fs::read_dir(dir.join("input")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 2);
         assert!(matches!(export(&values, resolve), Err(CommandError::Argument(_))));
+    }
+
+    #[test]
+    fn c3d_batch_uses_a_new_name_for_a_source_in_the_output_folder() {
+        let scratch = TempDir::new("c3d_batch_roundtrip");
+        let dir = scratch.canonicalize().unwrap();
+        let seed = dir.join("input.takm");
+        takm::write(&mut fs::File::create(&seed).unwrap(), &crate::sample_tak::sample_tak_with_devices(),
+            "walk.tak", "2026-11-18T12:00:00+09:00").unwrap();
+        let path = dir.join("walk.c3d");
+        Source::read(&seed).unwrap().save(&Default::default(), &path, Taken::Refuse).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut values = args(&[dir.to_str().unwrap(), path.to_str().unwrap(), "--dry-run"]);
+        let (plan, code) = export(&values, resolve).unwrap();
+        assert_eq!(code, 0);
+        let dest = dir.join("walk (1).c3d");
+        assert_eq!(plan.items[0]["output"], json!(dest));
+        assert!(!dest.exists());
+        values.pop();
+        assert_eq!(export(&values, resolve).unwrap().1, 0);
+        assert!(dest.is_file());
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     #[test]

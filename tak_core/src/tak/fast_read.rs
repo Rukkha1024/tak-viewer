@@ -144,6 +144,9 @@ pub(crate) fn read_take_fast_with_fallback(
     path: &Path, sha: bool, on_fallback: impl FnOnce(String),
 ) -> Result<FastRead> {
     let t0 = Instant::now();
+    if crate::c3d::command::is_c3d(path) {
+        return Ok(FastRead { take: crate::c3d::read(path)?, analog: None, times: vec![("C3D", ms(t0))] });
+    }
     let first = if crate::takm::is_takm_path(path) { markers_first_takm(path, sha) } else { markers_first(path, sha) };
     match first {
         Ok(Some(read)) => Ok(read),

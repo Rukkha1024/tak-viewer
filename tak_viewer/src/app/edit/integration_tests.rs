@@ -42,6 +42,263 @@ pub(super) fn settled(app: &TakViewerApp) -> bool {
 }
 
 #[test]
+fn c3d_failed_save_retains_edits() { c3d_return("changed"); }
+#[test]
+fn c3d_save_as_cannot_adopt_a_new_file_while_queued() { c3d_return("occupied"); }
+#[test]
+fn c3d_save_as_cannot_adopt_an_identical_replacement() { c3d_return("replaced"); }
+#[test]
+fn c3d_save_as_protects_a_dirty_hidden_tab() { c3d_return("busy"); }
+
+#[test]
+fn c3d_reopen_after_edit() { c3d_return("edit"); }
+
+#[test]
+fn c3d_reopen_after_copy() { c3d_return("copy"); }
+
+#[test]
+fn c3d_history_return() { c3d_return("undo"); }
+
+#[test]
+fn c3d_overlay_reopen_split() { c3d_return("overlay"); }
+
+#[test]
+fn c3d_shared_tabs() { c3d_return("tabs"); }
+
+#[test]
+fn c3d_restore_views() { c3d_return("restore"); }
+
+#[test]
+fn c3d_prepare_reports_wrong_document() { c3d_return("wrong"); }
+
+#[test]
+fn c3d_refuses_definition_loss_before_edit() { c3d_return("definition"); }
+
+fn c3d_return(mode: &str) {
+    use tak_core::c3d::{Options, Source, Taken};
+    let dir = tak_core::test_support::TempDir::new(mode);
+    let seed = dir.join("synthetic.bin");
+    let source = dir.join("walk.c3d");
+    let output = source.clone();
+    let host = dir.join("host.c3d");
+    std::fs::write(&seed, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
+    Source::read(&seed).unwrap().save(&Options::default(), &source, Taken::Refuse).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.open_in(&ctx, 0, source.clone());
+    wait_for(&ctx, &mut app, |a| a.views[0].data.is_some());
+    let delete = |app: &mut TakViewerApp, frame| {
+        app.views[0].select(0, false);
+        app.views[0].pb.frame = frame;
+        app.views[0].range = Some((frame, frame));
+        app.delete_selected(&ctx, 0);
+        wait_for(&ctx, app, settled);
+    };
+    let first_open = std::fs::read(&source).unwrap();
+    if mode == "wrong" {
+        let other = dir.join("other.c3d");
+        std::fs::copy(&source, &other).unwrap();
+        *app.views[0].data.as_ref().unwrap().c3d.as_ref().unwrap().lock().unwrap() =
+            tak_core::c3d::open(&other).unwrap();
+        delete(&mut app, 1);
+        assert!(app.takm_note.as_ref().unwrap().0.contains("적용할 수 없어요"));
+        return;
+    }
+    if mode == "definition" {
+        let key = LabelKey { parent: [90; 16], slot: 0 };
+        for action in [DefinitionEdit::MoveTo(1), DefinitionEdit::Rename("New ".into())] {
+            app.change_definition(&ctx, 0, key, action);
+            assert!(settled(&app) && app.takm_note.as_ref().unwrap().0.contains("C3D"));
+        }
+        return;
+    }
+    if mode == "overlay" {
+        app.views[0].select(0, false);
+        app.views[0].pb.frame = 1;
+        app.views[0].range = Some((1, 1));
+        app.refresh_marker_ui(0);
+        app.marker_ui[0].labeling.fragment = false;
+        app.unlabel_selected(&ctx, 0);
+        wait_for(&ctx, &mut app, settled);
+        assert!(app.views[0].marker_dirty());
+    } else if mode != "copy" { delete(&mut app, 1); assert!(app.views[0].marker_dirty()); }
+    if matches!(mode, "occupied" | "replaced") {
+        if mode == "replaced" { std::fs::copy(&source, &host).unwrap(); }
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(host.clone())), false);
+        assert!(app.marker_saving(0));
+        if mode == "replaced" { std::fs::rename(&host, dir.join("confirmed.c3d")).unwrap(); }
+        std::fs::copy(&source, &host).unwrap();
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert!(app.views[0].marker_dirty());
+        assert_eq!(app.views[0].path(), Some(source.as_path()));
+        assert_eq!(std::fs::read(&host).unwrap(), first_open);
+        return;
+    }
+    if mode == "busy" {
+        std::fs::copy(&source, &host).unwrap();
+        app.new_layout_tab();
+        app.open(&ctx, host.clone());
+        wait_for(&ctx, &mut app, |a| a.views[0].path() == Some(host.as_path()) && settled(a));
+        delete(&mut app, 2);
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(source.clone())), false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert_eq!(app.views[0].path(), Some(host.as_path()));
+        assert!(app.views[0].marker_dirty());
+        assert_eq!(std::fs::read(&source).unwrap(), first_open);
+        assert_eq!(std::fs::read(&host).unwrap(), first_open);
+        return;
+    }
+    if mode == "changed" {
+        std::fs::write(&source, b"external").unwrap();
+        app.save_markers(&ctx, 0, false, false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert!(app.views[0].marker_dirty());
+        assert!(app.takm_note.as_ref().unwrap().0.contains("Save As"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"external");
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(host.clone())), false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert_eq!(app.views[0].path(), Some(host.as_path()));
+        assert!(!app.views[0].marker_dirty());
+        assert!(!tak_core::c3d::read(&host).unwrap().trajectories[0].frames.contains(&1));
+        assert_eq!(std::fs::read(&source).unwrap(), b"external");
+        return;
+    }
+    app.save_markers(&ctx, 0, false, false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert_eq!(app.views[0].path(), Some(output.as_path()));
+    let session = app.views[0].document_id();
+    if mode == "overlay" {
+        let added = app.views[0].data.as_ref().unwrap().markers.last().unwrap().uid;
+        Source::read(&seed).unwrap().save(&Options::default(), &host, Taken::Refuse).unwrap();
+        app.close_layout_tab(app.layout_tabs.active_id().unwrap());
+        app.open(&ctx, host.clone());
+        wait_for(&ctx, &mut app, |a| a.views[0].path() == Some(host.as_path()) && !a.views[0].busy());
+        app.start_overlay(&ctx, 0, output.clone(), false);
+        wait_for(&ctx, &mut app, |a| a.views[0].has_overlays());
+        app.new_layout_tab();
+        app.open(&ctx, output.clone());
+        wait_for(&ctx, &mut app, |a| a.views[0].data.is_some() && settled(a));
+        let index = app.views[0].data.as_ref().unwrap().markers.iter().position(|m| m.uid == added).unwrap();
+        app.views[0].select(index, false);
+        app.views[0].range = Some((1, 1));
+        app.views[0].pb.frame = 1;
+        app.delete_selected(&ctx, 0);
+        wait_for(&ctx, &mut app, settled);
+        assert!(app.views[0].marker_dirty(), "{:?}", app.takm_note);
+        app.save_markers(&ctx, 0, false, false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert_eq!(tak_core::c3d::read(&output).unwrap().trajectories.len(),
+                   tak_core::c3d::read(&host).unwrap().trajectories.len());
+        return;
+    }
+    if mode == "tabs" {
+        app.new_layout_tab();
+        app.open(&ctx, output.clone());
+    } else if mode == "restore" {
+        app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.settings.views = vec![(0, output.to_string_lossy().into_owned())];
+        app.restore_views(&ctx);
+    } else if mode == "undo" {
+        let other = dir.join("other.c3d");
+        std::fs::copy(&source, &other).unwrap();
+        app.observe(false);
+        app.open_in(&ctx, 0, other.clone());
+        app.observe(true);
+        wait_for(&ctx, &mut app, |a| a.views[0].path() == Some(other.as_path()) && !a.views[0].busy());
+        // File replacement is not a content action (behavior_undo.md).
+        app.undo_redo(&ctx, false);
+        assert_eq!(app.views[0].target(), Some(other.as_path()));
+        assert!(!app.views[0].marker_dirty());
+        assert_eq!(std::fs::read(&other).unwrap(), std::fs::read(&source).unwrap());
+        app.open(&ctx, output.clone());
+    } else {
+        app.close_layout_tab(app.layout_tabs.active_id().unwrap());
+        let recent = PathBuf::from(&app.settings.recent[0]);
+        assert_eq!(recent, output);
+        app.open(&ctx, recent);
+    }
+    wait_for(&ctx, &mut app, |a| a.views[0].path() == Some(output.as_path()) && settled(a));
+    if mode == "tabs" { assert_eq!(session, app.views[0].document_id()); }
+    if mode == "edit" {
+        assert_eq!(session, app.views[0].document_id());
+        let saved = std::fs::read(&output).unwrap();
+        app.undo_redo(&ctx, false);
+        wait_for(&ctx, &mut app, settled);
+        assert!(app.views[0].marker_dirty());
+        assert!(app.views[0].data.as_ref().unwrap().markers[0].present(1));
+        assert_eq!(std::fs::read(&output).unwrap(), saved);
+        app.save_markers(&ctx, 0, false, false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert_eq!(std::fs::read(&output).unwrap(), first_open);
+        app.undo_redo(&ctx, true);
+        wait_for(&ctx, &mut app, settled);
+        assert!(app.views[0].marker_dirty());
+    }
+    delete(&mut app, 2);
+    assert!(app.views[0].marker_dirty(), "{:?}", app.takm_note);
+    app.save_markers(&ctx, 0, false, false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert!(!app.views[0].marker_dirty(), "{:?}", app.takm_note);
+    let data = tak_core::c3d::read(&output).unwrap();
+    assert!(!data.trajectories[0].frames.contains(&2));
+    assert_eq!(data.trajectories[0].frames.contains(&1), mode == "copy");
+    app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(dir.join("copy.c3d"))), false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert_eq!(std::fs::read(dir.join("copy.c3d")).unwrap(), std::fs::read(output).unwrap());
+}
+
+#[test]
+fn c3d_window_edit_save_and_undo() {
+    use tak_core::c3d::{Options, Source, Taken};
+    let dir = tak_core::test_support::TempDir::new("c3d_window");
+    let seed = dir.join("synthetic.bin");
+    let source = dir.join("walk.C3D");
+    let occupied = dir.join("other.c3d");
+    let output = source.clone();
+    std::fs::write(&seed, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
+    Source::read(&seed).unwrap().save(&Options::default(), &source, Taken::Refuse).unwrap();
+    std::fs::write(&occupied, b"taken").unwrap();
+    let original = std::fs::read(&source).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.open_in(&ctx, 0, source.clone());
+    wait_for(&ctx, &mut app, |a| a.views[0].data.is_some());
+    assert_eq!(app.comment_writable(0).unwrap_err(), "C3D에는 Comment를 달 수 없어요. 같은 촬영의 TAKM을 열면 달 수 있어요.");
+    assert!(app.views[0].analog_fallback.is_none());
+    app.save_markers(&ctx, 0, false, false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert_eq!(app.views[0].path(), Some(output.as_path()), "{:?}", app.takm_note);
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    let data = app.views[0].data.as_ref().unwrap();
+    let (index, frame) = data.markers.iter().enumerate().find_map(|(i, m)|
+        m.segments.first().map(|s| (i, s.0))).unwrap();
+    app.views[0].select(index, false);
+    app.views[0].pb.frame = frame;
+    app.views[0].range = Some((frame, frame));
+    app.delete_selected(&ctx, 0);
+    wait_for(&ctx, &mut app, settled);
+    assert!(app.views[0].marker_dirty(), "{:?}", app.takm_note);
+    app.save_markers(&ctx, 0, false, false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert_eq!(app.views[0].path(), Some(output.as_path()), "{:?}", app.takm_note);
+    let changed = std::fs::read(&output).unwrap();
+    assert_ne!(changed, original);
+    assert!(!app.views[0].marker_dirty());
+    app.undo_redo(&ctx, false);
+    wait_for(&ctx, &mut app, settled);
+    assert!(app.views[0].marker_dirty());
+    assert_eq!(std::fs::read(&output).unwrap(), changed);
+    app.save_markers(&ctx, 0, false, false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"taken");
+    app.undo_redo(&ctx, true);
+    wait_for(&ctx, &mut app, settled);
+    assert!(app.views[0].marker_dirty());
+}
+
+#[test]
 fn free_list_clicks_keep_scroll() {
     let ctx = egui::Context::default();
     let mut app = labeling_app(&ctx);
@@ -977,8 +1234,8 @@ fn shared_hidden_save_progresses_through_exit_prompt_and_returns_to_visible_tab(
     let mut saved_view = app.views[0].data.as_ref().unwrap().rebuild_markers(&snapshot).unwrap();
     saved_view.take.path = destination.clone();
     tx.send(SaveMessage::Done(Ok(Saved { rescue: None, progress: None,
-        outcome: SaveOutcome { destination: destination.clone(), written_revision: snapshot.revision(), fixed_len: 0,
-            version: FileVersion::capture(&destination).unwrap() },
+        destination: destination.clone(), fixed_len: 0,
+            version: Some(FileVersion::capture(&destination).unwrap()),
         snapshot, view: saved_view,
         comments: views::CommentsLoad { target: Ok(destination.clone()), parsed: None, label: None },
         source_stamp: (destination.clone(), 0, None),
@@ -1023,7 +1280,7 @@ fn shared_save_waits_for_sibling_analog_in_active_hidden_primary_and_overlay_own
             app.refresh_marker_ui(slot);
             assert!(!app.views[slot].analog_work_pending(), "the save view owns no analog worker");
             assert!(!app.views[slot].data.as_ref().unwrap().analog_pending, "only deferred EMG is running");
-            app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { destination: None, close_after: false }));
+            app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { destination: None, choice: None, close_after: false }));
             app.comment_registration = None;
             app.comment_registration_error = Some("passed analog barrier".into());
             app.poll_marker_saves(&ctx);
@@ -1889,7 +2146,7 @@ fn editor_batch_earlier_save_completion_cannot_resolve_the_next_prompt() {
     let mut saved_view = labeling_data(destination.to_str().unwrap());
     saved_view.edit_revision = Some(snapshot.revision());
     let saved = Saved { rescue: None, progress: None,
-        outcome: SaveOutcome { destination: destination.clone(), written_revision: snapshot.revision(), fixed_len: 0, version: FileVersion::capture(&destination).unwrap() },
+        destination: destination.clone(), fixed_len: 0, version: Some(FileVersion::capture(&destination).unwrap()),
         snapshot,
         view: saved_view,
         comments: views::CommentsLoad { target: Err("test completion".into()), parsed: None, label: None },

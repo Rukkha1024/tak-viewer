@@ -338,6 +338,15 @@ pub(super) fn read_marker_input(
             content: None,
         });
     }
+    if let Some(handle) = &data.c3d {
+        let opened = handle.lock().map_err(|e| e.to_string())?;
+        let (input, streams) = opened.prepare().map_err(|e| e.to_string())?;
+        return Ok(Prepared {
+            input, content: None,
+            session: PreparedSession { _original_version: None, current_version: None,
+                creation: Arc::new(streams), rescue: None },
+        });
+    }
     let prepared = read_local_marker_input(path, data, stamp, prepare_content)?;
     validate_initial_marker_source(path, stamp, prepared.session.current_version.as_ref())?;
     Ok(prepared)
@@ -428,6 +437,12 @@ impl TakViewerApp {
         }, || serde_json::json!({"view": slot + 1, "selection":
             crate::app::history::action_log::selection_json(&self.views[slot], &self.views[slot].selection())}));
         self.views[slot].sync_shared();
+        // A shared tab can become editable before the first panel paint. Bind
+        // its UI now so the next poll cannot retire the newly queued command.
+        if self.marker_ui[slot].file_id != self.views[slot].file_id
+            && self.views[slot].data.as_ref().is_some_and(|data| data.c3d.is_some()) {
+            self.refresh_marker_ui(slot);
+        }
         let now = ctx.input(|i| i.time);
         let is_label = matches!(command, MarkerCommand::Label { .. });
         let benchmark = self.edit_benchmark.as_ref().filter(|_| {
@@ -477,7 +492,7 @@ impl TakViewerApp {
             return;
         }
         let stamp = view.source_stamp.clone();
-        if command.is_pattern_fill() && remote.is_none() {
+        if command.is_pattern_fill() && remote.is_none() && data.c3d.is_none() {
             let selection = command.selection().clone();
             let benchmark = benchmark.cloned();
             if ready.is_none() {
@@ -717,14 +732,15 @@ impl TakViewerApp {
                             .as_ref()
                             .unwrap()
                             .lock()
-                            .ok()
-                            .and_then(|mut d| d.install_prepared(revision, prepared.input).ok())
-                            .is_some();
-                        if installed {
-                            mark(self.edit_bench_timing(slot), Stamp::PrepareInstalled);
-                            self.marker_sessions.insert(document, prepared.session);
-                            self.start_prepared_command(ctx, slot, document, command, None);
+                            .map_err(|_| "편집 문서를 열 수 없어요.".to_owned())
+                            .and_then(|mut d| d.install_prepared(revision, prepared.input).map_err(edit_error));
+                        if let Err(reason) = installed {
+                            self.takm_note = Some((reason, ctx.input(|i| i.time)));
+                            continue;
                         }
+                        mark(self.edit_bench_timing(slot), Stamp::PrepareInstalled);
+                        self.marker_sessions.insert(document, prepared.session);
+                        self.start_prepared_command(ctx, slot, document, command, None);
                     }
                 },
                 MarkerJob::Edit {

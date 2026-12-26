@@ -266,12 +266,15 @@ fn validate_tabs(mut tabs: Vec<TabSpec>) -> Result<Vec<TabSpec>, String> {
         if let Some(select) = &tab.select {
             validate_selection(select)?;
         }
+        if tab.pick_comment.is_some() && tab.files.iter().any(|p| tak_core::c3d::command::is_c3d(p)) {
+            return Err("C3D에는 선택할 Comment가 없어요. 같은 촬영의 TAKM을 열어 주세요.".into());
+        }
         for file in tab.files.iter().chain(&tab.overlays) {
             let file_text = file.to_string_lossy();
             let path = Path::new(file_text.trim().trim_matches(['"', '\'']).trim());
-            if !tak::is_take_path(path) && !takm::is_takm_path(path) {
+            if !tak::is_take_path(path) && !takm::is_takm_path(path) && !tak_core::c3d::command::is_c3d(path) {
                 return Err(format!(
-                    ".tak 또는 .takm 파일을 써 주세요. {}",
+                    ".tak, .takm 또는 .c3d 파일을 써 주세요. {}",
                     file.display()
                 ));
             }

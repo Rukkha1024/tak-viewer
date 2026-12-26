@@ -288,7 +288,7 @@ Set `VIEWER` to the exe, `SHOT` to a PNG path in an existing temp folder, and `T
 ### Capture several frames and views
 
 ~~~text
-tak_viewer.exe --capture <file.tak|file.takm> --headless [options]
+tak_viewer.exe --capture <file.tak|file.takm|file.c3d> --headless [options]
 tak_viewer.exe --capture file.takm --headless --frames 600,900 --views persp,top,side,front --select LKNE
 ~~~
 
@@ -350,7 +350,7 @@ tak_viewer.exe --edit FILE --from EDITS.json --out NEW.takm [--dry-run]
 tak_viewer.exe --edit walk.takm --from edits.json --out reviewed.takm --dry-run
 ```
 
-Read one TAK or TAKM. Put edits in a JSON array in execution order. Example for deleting two samples of A:
+Read one TAK or TAKM, or use `--edit FILE.c3d --from EDITS.json --out NEW.c3d` for Motive C3D. Put edits in a JSON array in execution order. Example for deleting two samples of A:
 
 ```json
 [{"op":"delete","tracks":["A"],"range":[1,2]}]
@@ -358,10 +358,22 @@ Read one TAK or TAKM. Put edits in a JSON array in execution order. Example for 
 
 Check the JSON receipt on stdout. Omit `--dry-run` to save once. Use a new name outside repo input. A bad row stops the whole list before save. [Operations, track names and IDs, receipt and exits](../docs/cli-outputs.md#marker-edits)
 
+### Save Motive C3D
+
+Use the viewer window to edit C3D markers. `--edit` with C3D input writes a new C3D. `--numbers` and both C3D export commands accept Motive C3D. Comment commands require TAKM.
+
+In Explorer, copy, cut, paste, rename, delete and undo work as for TAKM. Close the file before moving it or sending it to the trash. Export to C3D… uses the current marker edits, even before saving.
+
+In the window, Ctrl+S updates the open C3D. Save As switches to the chosen file. The command keeps the original settings and requires a fresh output. Dry run checks the paths without writing. Guards
+
+```text
+tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
+```
+
 ### Summarize takes
 
 ```text
-tak_viewer.exe --summary <file.tak|file.takm> [<file2> …] [--markers A,B,…] [--frames a:b] [--top N] [--json [out.json] [--envelope]]
+tak_viewer.exe --summary <file.tak|file.takm|file.c3d> [<file2> …] [--markers A,B,…] [--frames a:b] [--top N] [--json [out.json] [--envelope]]
 tak_viewer.exe --summary file.tak --markers LKNE,LTHI --frames 100:300 --json
 tak_viewer.exe --summary file.takm --xyz LFHD,C7 --frames 205:215 --json
 ```

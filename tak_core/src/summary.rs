@@ -263,6 +263,12 @@ pub struct AnalogChannelSummary {
     pub samples_per_frame: Option<usize>,
 }
 
+/// Shortest display text for a widened float32. Keep native float64 rates intact.
+pub fn rate_text(rate: f64) -> String {
+    let stored = rate as f32;
+    if f64::from(stored) == rate { stored.to_string() } else { rate.to_string() }
+}
+
 /// Read a single file and return the same facts used by the text and JSON formatters.
 /// Reads analog headers on the fast path. TAKM also verifies its fixed part and reads
 /// the live Comment count. No files, settings, or coordination state are written.
@@ -276,9 +282,9 @@ pub fn read_summary_with_take(
     options: &SummaryOptions,
 ) -> Result<(Take, TakeSummary), SummaryError> {
     let is_takm = takm::is_takm_path(path);
-    if !is_takm && !tak::is_take_path(path) {
+    if !is_takm && !tak::is_take_path(path) && !crate::c3d::command::is_c3d(path) {
         return Err(SummaryError::Argument(
-            ".tak 또는 .takm 파일을 지정해 주세요.".into(),
+            ".tak, .takm 또는 .c3d 파일을 지정해 주세요.".into(),
         ));
     }
 
@@ -399,7 +405,9 @@ fn summarize(take: &Take, options: &SummaryOptions) -> Result<TakeSummary, Summa
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            kind: if takm::is_takm_path(&take.path) {
+            kind: if crate::c3d::command::is_c3d(&take.path) {
+                "c3d"
+            } else if takm::is_takm_path(&take.path) {
                 "takm"
             } else {
                 "tak"

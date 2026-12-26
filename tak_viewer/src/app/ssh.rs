@@ -947,7 +947,7 @@ impl TakViewerApp {
             if let Some(state) = self.view().take_progress() {
                 ui.label(text(state.label().into_owned()));
             }
-            ui.label(text(format!("{:.0} Hz", data.take.frame_rate)));
+            ui.label(text(format!("{} Hz", tak_core::summary::rate_text(data.take.frame_rate))));
             let pending = self
                 .ssh_reads
                 .values()

@@ -65,6 +65,16 @@ mod tests {
     use tak_core::test_support::{args, touch, TempDir};
 
     #[test]
+    fn c3d_is_listed_and_searchable() {
+        let dir = TempDir::new("list_c3d");
+        let file = dir.join("walk.C3D");
+        touch(&file);
+        for find in [None, Some("walk")] {
+            assert_eq!(paths(&dir, find).unwrap(), [file.clone()]);
+        }
+    }
+
+    #[test]
     fn literal_folder_and_take_arguments() {
         let dir = TempDir::new("literal_takes");
         let sibling = dir.join("보행");
@@ -97,7 +107,15 @@ mod tests {
     fn unrepresentable_take_name_is_an_error_before_json() {
         use std::os::unix::ffi::OsStrExt;
         let dir = TempDir::new("byte_takes");
-        touch(&dir.join(std::ffi::OsStr::from_bytes(b"\xff.takm")));
+        let invalid = dir.join(std::ffi::OsStr::from_bytes(b"\xff.takm"));
+        if let Err(error) = std::fs::write(&invalid, b"x") {
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() == Some(libc::EILSEQ) {
+                eprintln!("Skipped because this volume rejects non-UTF-8 names.");
+                return;
+            }
+            panic!("Cannot create the non-UTF-8 test file: {error}");
+        }
         touch(&dir.join("�.takm"));
         let path = dir.to_str().unwrap();
         for input in [args(&[path]), args(&[path, "--find", "takm"])] {

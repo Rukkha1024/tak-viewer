@@ -11,7 +11,7 @@ use crate::summary::{
 use crate::{tak, takm};
 
 pub const USAGE: &str =
-    "Usage: tak_viewer --summary <file.tak|file.takm> [<file2> …] [--markers A,B,…] [--frames a:b] [--top N] [--json [out.json] [--envelope]]
+    "Usage: tak_viewer --summary <file.tak|file.takm|file.c3d> [<file2> …] [--markers A,B,…] [--frames a:b] [--top N] [--json [out.json] [--envelope]]
          Positions: tak_viewer --summary <file> --xyz A,B [--frames a:b|n,m,…] [--json [out.json] [--envelope]]";
 
 #[derive(Debug)]
@@ -44,7 +44,7 @@ fn parse(args: &[String]) -> Result<Command<'_>, SummaryError> {
     }
     if files.is_empty() {
         return Err(SummaryError::Argument(
-            "요약할 .tak 또는 .takm 파일을 먼저 지정해 주세요.".into(),
+            "요약할 .tak, .takm 또는 .c3d 파일을 먼저 지정해 주세요.".into(),
         ));
     }
     let mut options = SummaryOptions::default();
@@ -162,10 +162,10 @@ fn check_output(path: &Path) -> Result<PathBuf, SummaryError> {
     })?;
     if [path, &actual]
         .iter()
-        .any(|p| tak::is_take_path(p) || takm::is_takm_path(p))
+        .any(|p| tak::is_take_path(p) || takm::is_takm_path(p) || crate::c3d::command::is_c3d(p))
     {
         return Err(SummaryError::Argument(
-            "JSON을 .tak나 .takm 파일에 저장할 수 없어요.".into(),
+            "JSON을 .tak, .takm 또는 .c3d 파일에 저장할 수 없어요.".into(),
         ));
     }
     if takm::in_input(path) || takm::in_input(&actual) {
@@ -290,7 +290,7 @@ fn text(out: &mut impl Write, summary: &TakeSummary) -> io::Result<()> {
         "  Frames {} ({}) · {} Hz · {} s",
         file.frames,
         file.frame_count,
-        value_or_unknown(file.frame_rate),
+        value_or_unknown(file.frame_rate.map(summary::rate_text)),
         value_or_unknown(file.duration_seconds.map(|secs| format!("{secs:.3}")))
     )?;
     if let Some(takm) = &summary.takm {
@@ -589,6 +589,18 @@ mod tests {
         assert!(warnings.contains("TAKM seal check failed") && warnings.contains("cut-off Comment"));
         assert_eq!(fs::read(first).unwrap(), baseline);
         assert_eq!(fs::read(second).unwrap(), bytes);
+    }
+
+    #[test]
+    fn c3d_rate_text() {
+        let scratch = TempDir::new("rate_text");
+        let path = scratch.join("real.takm");
+        write_takm(&path, "source.tak");
+        let mut summary = summary::read_summary(&path, &SummaryOptions::default()).unwrap();
+        summary.file.frame_rate = Some(f64::from(199.99_f32));
+        let mut out = Vec::new();
+        text(&mut out, &summary).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("199.99 Hz"));
     }
 
     #[test]

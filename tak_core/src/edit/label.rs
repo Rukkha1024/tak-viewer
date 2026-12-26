@@ -748,7 +748,12 @@ pub fn merge_tracks(
             message: format!("Merge {} · {} points to {} · {} released",
                 if up { "Up" } else { "Down" }, moved.len() - released, dest.name, released),
             ..EditResult::default()
-        })
+        }).map(|patch| patch.with_transfers(|changes| {
+            moved.iter().map(|s| {
+                let overlap = dest.samples.binary_search_by_key(&s.frame(), |p| p.frame()).is_ok();
+                (source.uid, if overlap { changes[2].uid } else { dest.uid }, s.frame())
+            }).collect()
+        }))
 }
 
 fn source_change(input: &DocumentSnapshot, source: Arc<RawTrack>, retained: Vec<RawSample>) -> TrackChange {
@@ -1169,7 +1174,14 @@ impl<'a> LabelEditor<'a> {
             selection_after,
             affected,
             result,
-        )?;
+        )?.with_transfers(|changes| {
+            let mut moves: Vec<_> = moved.iter().map(|s| (source.uid, destination_uid, s.frame())).collect();
+            if displaced_count > 0 {
+                let free = changes[1].after.as_ref().expect("released overlap");
+                moves.extend(free.samples.iter().map(|s| (destination_uid, free.uid, s.frame())));
+            }
+            moves
+        });
         Ok(LabelOutcome {
             patch: Some(patch),
             increment,
@@ -1305,7 +1317,14 @@ impl<'a> LabelEditor<'a> {
             request.selection.clone(),
             AffectedFrames { first, last },
             result,
-        )?;
+        )?.with_transfers(|changes| {
+            let mut moves = Vec::new();
+            for pair in changes.chunks_exact(2) {
+                let free = pair[1].after.as_ref().expect("released track");
+                moves.extend(free.samples.iter().map(|s| (pair[0].uid, free.uid, s.frame())));
+            }
+            moves
+        });
         Ok(LabelOutcome {
             patch: Some(patch),
             increment: IncrementResult::NotApplied,

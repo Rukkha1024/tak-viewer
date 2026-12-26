@@ -235,8 +235,9 @@ impl Options {
         let path = args
             .get(1)
             .map(PathBuf::from)
-            .filter(|path| tak_core::tak::is_take_path(path))
-            .ok_or("로컬 TAK 또는 TAKM 파일 경로를 써 주세요.")?;
+            .filter(|path| tak_core::tak::is_take_path(path) || tak_core::takm::is_takm_path(path)
+                || tak_core::c3d::command::is_c3d(path))
+            .ok_or("로컬 TAK, TAKM 또는 C3D 파일 경로를 써 주세요.")?;
         let mut choose = None;
         let mut range = None;
         let mut max_gap = None;

@@ -216,6 +216,7 @@ fn is_take(path: &Path) -> bool {
 }
 
 fn output_is_take(path: &Path) -> bool {
+    if crate::take_paths::is_take_output(path) { return true; }
     if cfg!(windows) {
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             let base = name
@@ -231,7 +232,7 @@ fn output_is_take(path: &Path) -> bool {
 
 fn check_output(path: &Path) -> Result<PathBuf, CommandError> {
     let protected_take =
-        || CommandError::Argument("JSON을 .tak나 .takm 파일에 저장할 수 없어요.".into());
+        || CommandError::Argument("JSON을 .tak, .takm 또는 .c3d 파일에 저장할 수 없어요.".into());
     if output_is_take(path) {
         return Err(protected_take());
     }
@@ -638,6 +639,11 @@ fn execute(
     let mut command = parse(args)?;
     let file = resolve(command.file);
     command.inputs.static_path = command.static_file.map(&resolve);
+    if crate::c3d::command::is_c3d(&file)
+        || command.inputs.static_path.as_deref().is_some_and(crate::c3d::command::is_c3d)
+    {
+        return Err(CommandError::Argument("C3D에는 계산에 필요한 뼈대 정보가 없어요. TAK나 TAKM을 열어 주세요.".into()));
+    }
     if !is_take(&file)
         || command
             .inputs

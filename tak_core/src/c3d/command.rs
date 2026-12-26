@@ -9,7 +9,7 @@ use crate::{tak, takm};
 mod batch;
 pub use batch::{run_batch, BATCH_USAGE};
 
-pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTIONS] FILE.tak|FILE.takm
+pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTIONS] FILE.tak|FILE.takm|FILE.c3d
   --frames START:END            frames of the take, both included (default: all)
   --unlabeled | --no-unlabeled  with or without unlabeled markers (default: with)
   --rename-unlabeled            name them _0001, _0002 (default: their own names)
@@ -21,12 +21,44 @@ pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTI
   --scale N                     (default: 1)
   --zero-based | --one-based    number of the first frame (default: 0)";
 
+pub const SAVE_USAGE: &str = "Usage: tak_viewer --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]";
+
+pub fn run_save(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
+    cli_args::run_with_help(args, SAVE_USAGE, || {
+        let (out, file, dry) = match args {
+            [out, file] => (out, file, false),
+            [out, file, flag] if flag == "--dry-run" => (out, file, true),
+            [flag, out, file] if flag == "--dry-run" => (out, file, true),
+            _ => {
+                return Err(CommandError::Argument(format!(
+                    "파일과 옵션을 확인해 주세요. {}",
+                    args.join(" ")
+                )))
+            }
+        };
+        if file.starts_with("--") || out.starts_with("--") || !is_c3d(Path::new(file)) || !is_c3d(Path::new(out)) {
+            return Err(CommandError::Argument(format!("C3D 파일을 골라 주세요. {file}")));
+        }
+        let fail = |e: tak::TakError| CommandError::Failure(e.to_string());
+        let mut opened = super::open(&resolve(file)).map_err(fail)?;
+        let output = resolve(out);
+        super::Opened::check_copy_destination(&output).map_err(fail)?;
+        if !dry { opened.save_copy(None, &output).map_err(fail)?; }
+        println!(
+            "{}",
+            serde_json::json!({"producer":crate::cli_json::PRODUCER,"schema":1,"dry_run":dry,
+            "output":output.to_string_lossy(),"frames":opened.take().frame_count(),"markers":opened.take().trajectories.len()})
+        );
+        Ok(0)
+    })
+}
+
 pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
         let command = parse(args)?;
         let (source, output) = (resolve(command.file), resolve(command.output));
-        if !tak::is_take_path(&source) && !takm::is_takm_path(&source) {
-            return Err(CommandError::Argument("마지막에 .tak 또는 .takm 파일을 지정해 주세요.".into()));
+        if !tak::is_take_path(&source) && !takm::is_takm_path(&source) && !is_c3d(&source) {
+            return Err(CommandError::Argument("마지막에 .tak, .takm 또는 .c3d 파일을 지정해 주세요.".into()));
         }
         let fail = |e: tak::TakError| CommandError::Failure(format!("C3D로 내보내지 못했어요. {e}"));
         let (output, report) = Source::read(&source).and_then(|take| take.save(&command.options, &output, Taken::Refuse)).map_err(fail)?;
@@ -88,7 +120,7 @@ fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError
             _ => return Err(bad(format!("이 옵션을 알 수 없어요. ({arg})"))),
         }
     }
-    if files.is_empty() { return Err(bad("마지막에 .tak 또는 .takm 파일을 지정해 주세요.".into())); }
+    if files.is_empty() { return Err(bad("마지막에 .tak, .takm 또는 .c3d 파일을 지정해 주세요.".into())); }
     Ok(Inputs { files, output, options, dry_run })
 }
 

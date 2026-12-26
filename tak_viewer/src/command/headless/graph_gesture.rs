@@ -120,7 +120,8 @@ impl Options {
                 _ => return None,
             }
         }
-        let take = tak_core::tak::is_take_path(&opt.file) || tak_core::takm::is_takm_path(&opt.file);
+        let take = tak_core::tak::is_take_path(&opt.file) || tak_core::takm::is_takm_path(&opt.file)
+            || tak_core::c3d::command::is_c3d(&opt.file);
         if !opt.file.is_file() || !take {
             return None;
         }
@@ -130,7 +131,7 @@ impl Options {
 
 pub(crate) fn run(gesture: Gesture, args: &[String]) -> i32 {
     let Some(opt) = Options::parse(args) else {
-        eprintln!("GRAPH 검사에는 프레임 수(4~10000), 로컬 TAK 또는 TAKM 파일, Channels 또는 Combined 배치를 써요. 그림 경로는 .png여야 해요.");
+        eprintln!("GRAPH 검사에는 프레임 수(4~10000), 로컬 TAK, TAKM 또는 C3D 파일, Channels 또는 Combined 배치를 써요. 그림 경로는 .png여야 해요.");
         return 2;
     };
     match measure(gesture, opt) {

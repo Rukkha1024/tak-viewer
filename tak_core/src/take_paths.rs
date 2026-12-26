@@ -4,8 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-fn take_name(path: &Path, windows: bool) -> bool {
-    let is_take = |p: &Path| crate::tak::is_take_path(p) || crate::takm::is_takm_path(p);
+fn take_name(path: &Path, windows: bool, c3d_writer: bool) -> bool {
+    let is_take = |p: &Path| crate::tak::is_take_path(p) || crate::takm::is_takm_path(p)
+        || (!c3d_writer && crate::c3d::command::is_c3d(p));
     if is_take(path) {
         return true;
     }
@@ -27,16 +28,24 @@ pub enum Refused {
 }
 
 pub fn check_output(path: &Path) -> Result<PathBuf, Refused> {
+    check_destination(path, false)
+}
+
+pub(crate) fn protected_c3d_destination(path: &Path) -> bool {
+    matches!(check_destination(path, true), Err(Refused::Take))
+}
+
+fn check_destination(path: &Path, c3d_writer: bool) -> Result<PathBuf, Refused> {
     let mut target = path.to_owned();
     // canonical_target alone treats a dangling symlink as a new file. Follow the
     // final component explicitly so creating its target leaves the link intact.
     for _ in 0..40 {
-        if take_name(&target, cfg!(windows)) {
+        if take_name(&target, cfg!(windows), c3d_writer) {
             return Err(Refused::Take);
         }
         if !target.is_symlink() {
             let resolved = crate::takm::canonical_target(&target).map_err(Refused::Io)?;
-            return if take_name(&resolved, cfg!(windows)) {
+            return if take_name(&resolved, cfg!(windows), c3d_writer) {
                 Err(Refused::Take)
             } else {
                 Ok(resolved)
@@ -56,7 +65,15 @@ pub fn replace_output(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let target = check_output(path).map_err(|error| match error {
+    replace_checked(path, false, write)
+}
+
+pub(crate) fn replace_c3d(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    replace_checked(path, true, write)
+}
+
+fn replace_checked(path: &Path, c3d_writer: bool, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let target = check_destination(path, c3d_writer).map_err(|error| match error {
         Refused::Take => io::Error::new(io::ErrorKind::InvalidInput, "refusing to write a .tak path"),
         Refused::Io(error) => error,
     })?;
@@ -82,6 +99,8 @@ mod tests {
         for (name, unix, windows) in [
             ("a.TaK", true, true),
             ("a.taKM", true, true),
+            ("a.C3D", true, true),
+            ("a.c3d:stream.png", false, true),
             ("a.tak.", false, true),
             ("a.TAKm. . ", false, true),
             ("a.Tak ", false, true),
@@ -93,8 +112,8 @@ mod tests {
             ("a.takm/result.json", false, false),
             ("out.png", false, false),
         ] {
-            assert_eq!(take_name(Path::new(name), false), unix, "{name}");
-            assert_eq!(take_name(Path::new(name), true), windows, "{name}");
+            assert_eq!(take_name(Path::new(name), false, false), unix, "{name}");
+            assert_eq!(take_name(Path::new(name), true, false), windows, "{name}");
         }
     }
 }

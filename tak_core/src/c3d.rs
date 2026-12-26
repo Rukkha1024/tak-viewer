@@ -5,6 +5,8 @@
 //! of one sample before the next sample.
 
 pub mod command;
+mod import;
+pub use import::{definition_error, open, read, Opened, SaveChoice, SaveTarget};
 mod labels;
 mod place;
 mod read;
@@ -149,20 +151,24 @@ pub enum Taken {
 }
 
 /// A take with everything a C3D file needs.
+#[derive(Clone)]
 pub struct Source {
     take: Take,
     /// `take.analog[i]` belongs to `devices[i]`.
     devices: Vec<Device>,
     /// Names of everything a marker can belong to.
     assets: HashMap<Uid, String>,
+    /// C3D export metadata only. Never part of the structural Take.
+    subjects: Vec<(String, String)>,
 }
 
 impl Source {
-    /// Read a `.tak` or `.takm` (never written).
+    /// Read a local TAK, TAKM or Motive C3D.
     pub fn read(path: &Path) -> Result<Source> {
+        if command::is_c3d(path) {return Ok(open(path)?.source)}
         tak::with_streams(path, |size, nodes, channels, meta| {
             let read::Parts { take, devices, assets } = read::read(path, size, nodes, channels, meta)?;
-            Ok(Source { take, devices, assets })
+            Ok(Source { take, devices, assets, subjects: vec![] })
         })
     }
 
@@ -190,7 +196,7 @@ impl Source {
     /// Write a `.c3d` and return its name. Never a take, never inside the repository's `input/`.
     /// A failed export leaves the old file as it was.
     pub fn save(&self, options: &Options, path: &Path, taken: Taken) -> Result<(PathBuf, Report)> {
-        if !command::is_c3d(path) || crate::take_paths::is_take_output(path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
+        if !command::is_c3d(path) || crate::take_paths::protected_c3d_destination(path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
         if tak::repo_root(path).is_some_and(|root| tak::in_repo_input(path, &root)) { return err("input/ 폴더에는 저장하지 않아요. 다른 폴더를 골라 주세요."); }
         // Checked again at the end. Here it only saves the work.
         if taken == Taken::Refuse && path.exists() { return Err(write_error(std::io::ErrorKind::AlreadyExists.into())); }
@@ -200,7 +206,7 @@ impl Source {
             result.as_ref().map(|_| ()).map_err(|e| std::io::Error::other(e.to_string()))
         };
         let placed = match taken {
-            Taken::Replace => crate::take_paths::replace_output(path, fill).map(|()| path.to_owned()),
+            Taken::Replace => crate::take_paths::replace_c3d(path, fill).map(|()| path.to_owned()),
             _ => place::write_new(path, taken == Taken::Number, fill),
         };
         let report = report.transpose()?;
@@ -242,7 +248,12 @@ impl Source {
             for ((name, unit), channel) in device.channels.iter().zip(&self.take.analog[i].channels) {
                 let moment = device.corners.is_some() && unit == "N m";
                 analog.push(Analog {
-                    label: format!("{name}{}", device.order),
+                    // Imported C3D channels already include the exact device suffix.
+                    label: if command::is_c3d(&take.path) {
+                        channel.name.clone()
+                    } else {
+                        format!("{name}{}", device.order)
+                    },
                     unit: if moment { format!("N {}", options.units.short()) } else { unit.clone() },
                     // Motive writes the force on the person, the take holds the force on the plate.
                     factor: if device.corners.is_some() { -1.0 } else { 1.0 } * if moment { options.units.per_meter() } else { 1.0 },
@@ -298,7 +309,12 @@ impl Source {
             }
             p.group("MANUFACTURER");
             for (name, value) in [("COMPANY", "OptiTrack"), ("SOFTWARE", "Motive"), ("VERSION_LABEL", "2.2.0 Final")] { p.text(name, value.as_bytes()); }
-            let subjects = labels::distinct(take.assets.iter().map(|asset| asset.name.clone()).collect(), labels::LONGEST - 1, false);
+            let names = if self.subjects.is_empty() {
+                take.assets.iter().map(|asset| asset.name.clone()).collect()
+            } else {
+                self.subjects.iter().map(|(name, _)| name.clone()).collect()
+            };
+            let subjects = labels::distinct(names, labels::LONGEST - 1, false);
             if let Some(width) = subjects.iter().map(|name| name.len() + 1).max() {
                 p.group("SUBJECTS");
                 p.texts("NAMES", width, &subjects, "");
@@ -362,6 +378,33 @@ impl Source {
     }
 
     /// Markers with at least one sample in the range, in the order of the take.
+    fn subject_name(&self, label: &str) -> (String, Option<String>) {
+        let mut best = None;
+        for (name, prefix) in &self.subjects {
+            if prefix.is_empty() { continue; }
+            let bare = label.strip_prefix(prefix.as_str()).or_else(|| {
+                // Motive replaces the first underscore, even inside an asset name.
+                if prefix != &format!("{name}:") { return None; }
+                let legacy = format!("{name}_").replacen('_', ":", 1);
+                label.strip_prefix(legacy.as_str())
+            });
+            if let Some(bare) = bare.filter(|s| !s.is_empty()) {
+                if best.is_none_or(|(old, _): (&str, &String)| bare.len() < old.len()) {
+                    best = Some((bare, name));
+                }
+            }
+        }
+        if let Some((bare, name)) = best {
+            (bare.to_owned(), Some(name.clone()))
+        } else {
+            let single = match self.subjects.as_slice() {
+                [(name, _)] if !name.is_empty() => Some(name.clone()),
+                _ => None,
+            };
+            (label.to_owned(), single)
+        }
+    }
+
     fn points(&self, options: &Options, first: i64, last: i64) -> Vec<(Name, Point<'_>)> {
         let mut free = 0;
         let mut points = Vec::new();
@@ -376,7 +419,11 @@ impl Source {
                 // `Unlabeled 5034` in the take, `Unlabeled_5034` in Motive's file.
                 (false, false) => t.name.replace(' ', "_"),
             };
-            let asset = t.parent_uid.and_then(|parent| self.assets.get(&parent)).cloned();
+            let (own, asset) = if labeled && !self.subjects.is_empty() {
+                self.subject_name(&own)
+            } else {
+                (own, t.parent_uid.and_then(|parent| self.assets.get(&parent)).cloned())
+            };
             points.push((Name { own, asset, labeled }, Point { frames: &t.frames, xyz: &t.xyz, at: from }));
         }
         points

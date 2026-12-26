@@ -461,7 +461,7 @@ pub fn dump(args: &[String]) -> Result<(), String> {
     let input = crate::storage::workspace::resolve_path(&args[0]);
     let out = crate::storage::workspace::resolve_path(&args[4]);
     if tak_core::take_paths::is_take_output(&out) {
-        return Err("Output cannot be TAK/TAKM".into());
+        return Err("Output cannot be TAK/TAKM/C3D".into());
     }
     let data = ViewData::build(tak_core::tak::read_take(&input).map_err(|e| e.to_string())?);
     let di = find_device(&data, &args[1]).ok_or("Device not found")?;

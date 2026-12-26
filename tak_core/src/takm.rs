@@ -578,9 +578,9 @@ fn stat(p: &Path) -> io::Result<(u64, Option<SystemTime>)> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> { std::fs::hard_link(tmp, dest) }
+pub fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> { std::fs::hard_link(tmp, dest) }
 #[cfg(windows)]
-pub(crate) fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+pub fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     // MoveFileW is a same-volume move that fails if the destination exists. This supports
     // Windows filesystems without hard links while preserving create-if-absent semantics.
@@ -709,6 +709,7 @@ pub fn parse_args(args: &[String]) -> std::result::Result<(Vec<PathBuf>, Option<
                 verify = true;
             }
             s if s.starts_with("--") => return Err(format!("모르는 옵션: {s}")),
+            s if crate::c3d::command::is_c3d(Path::new(s)) => return Err("C3D는 TAKM으로 바꿀 수 없어요. 뷰어에서 바로 열어 주세요.".into()),
             s => files.push(PathBuf::from(s)),
         }
     }

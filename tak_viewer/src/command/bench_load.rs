@@ -15,7 +15,7 @@ use tak_core::view_data::{AnalogPart, AnalogTarget, ViewData};
 use crate::model::views::{MAX_OPEN_FILES, MAX_VIEWS};
 
 pub fn usage() -> String {
-    format!("tak_viewer --bench-load <a.tak|a.takm> [more files …] (1–{MAX_OPEN_FILES} files; load only, maximum {MAX_VIEWS} views per layout tab)")
+    format!("tak_viewer --bench-load <a.tak|a.takm|a.c3d> [more files …] (1–{MAX_OPEN_FILES} files; load only, maximum {MAX_VIEWS} views per layout tab)")
 }
 const TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -106,8 +106,8 @@ pub fn parse(args: &[String]) -> Result<Vec<PathBuf>, String> {
     if !seen || files.is_empty() || files.len() > MAX_OPEN_FILES {
         return Err(format!("--bench-load에는 파일을 1개부터 {MAX_OPEN_FILES}개까지 넣어요."));
     }
-    if let Some(path) = files.iter().find(|p| !tak_core::tak::is_take_path(p) && !tak_core::takm::is_takm_path(p)) {
-        return Err(format!("TAK 또는 TAKM 파일을 넣어요: {}", path.display()));
+    if let Some(path) = files.iter().find(|p| !tak_core::tak::is_take_path(p) && !tak_core::takm::is_takm_path(p) && !tak_core::c3d::command::is_c3d(p)) {
+        return Err(format!("TAK, TAKM 또는 C3D 파일을 넣어요: {}", path.display()));
     }
     Ok(files)
 }

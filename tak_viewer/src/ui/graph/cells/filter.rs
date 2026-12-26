@@ -12,7 +12,7 @@ pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, record
     ui.horizontal(|ui| {
         ui.checkbox(&mut device.settings.enabled, "Filter");
         ui.label(
-            RichText::new(fs.map_or("fs = ? Hz".into(), |v| format!("fs = {v} Hz")))
+            RichText::new(fs.map_or("fs = ? Hz".into(), |v| format!("fs = {} Hz", tak_core::summary::rate_text(v))))
                 .small()
                 .color(crate::ui::theme::TEXT_DIM),
         );

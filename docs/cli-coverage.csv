@@ -15,15 +15,16 @@ A13,Set working bounds,tak_viewer --headless --screenshot OUT.png --working-rang
 A14,Set edit interval,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Set an inclusive range per edit in the saved take.,MotionKind.Range
 A15,Undo,tak_viewer --bench-edit cubic FILE --markers NAME,partial,Only the automatic fill undo and fixed demo sequence.,Key.Undo
 A16,Redo,tak_viewer --action-log-demo FILE OUT_DIR,partial,Fixed demo sequence only.,Key.Redo
-A17,Save edited markers locally,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,partial,New verified TAKM only. No in-place Save.,Explorer.Save|Key.Save|Menu.Save
-A18,Save edited markers under a new name,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Save ordered edits to a fresh verified TAKM.,Menu.Save As…
+A17,Save edited markers locally,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,partial,New verified TAKM or NEW.c3d for Motive C3D. No in-place Save.,Explorer.Save|Key.Save|Menu.Save
+A18,Save edited markers under a new name,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Save ordered edits to a fresh verified TAKM or NEW.c3d for Motive C3D.,Menu.Save As…
 A19,Rescue edits after source change or loss,,gap,App retains records in session for core Save As. No persisted rescue session in commands.,manual
 A20,Discard unsaved edits,,gap,App must clear session work and pending changes.,manual
 A21,Convert named TAK files to new TAKM files,tak_viewer --to-takm FILE --out-dir DIR --verify,full,Multiple paths accepted. Existing output refused.,WsAction.ToTakm|Explorer.Convert|Menu.Save as .takm
 A22,Convert a folder of TAK files,tak_viewer --convert-folder DIR,full,Direct children only. Skips existing sibling TAKM files and reports each result.,Explorer.ConvertFolder
-A23,Export C3D,tak_viewer --headless --export-c3d OUT.c3d FILE,partial,Numbered unlabeled markers use Unlabeled_5034 format. Core supports all format and frame options. One disk input and fresh output only. GUI also applies pending edits and supports replacement.,Explorer.ExportC3d|Menu.Export to C3D…|Direct.names.Enter
-A48,Export several takes to C3D,tak_viewer --headless --export-c3d-batch DIR FILE FILE2,partial,Same numbered unlabeled names as single export. Saved inputs only. Numbers collisions instead of replacing files. No pending window edits.,manual
+A23,Export C3D,tak_viewer --headless --export-c3d OUT.c3d FILE,partial,Accept TAK or TAKM or Motive C3D. Numbered unlabeled markers use Unlabeled_5034 format. Core supports all format and frame options. One disk input and fresh output only. GUI also applies pending edits and supports replacement.,Explorer.ExportC3d|Menu.Export to C3D…|Direct.names.Enter
+A48,Export several takes to C3D,tak_viewer --headless --export-c3d-batch DIR FILE FILE2,partial,Accept saved Motive C3D too. Same numbered unlabeled names as single export. Saved inputs only. Numbers collisions instead of replacing files. No pending window edits.,manual
 A49,Edit markers in an open window,,gap,--edit works on disk. --send cannot change marker data.,manual
+A51,Save a Motive C3D with original settings,tak_viewer --headless --save-c3d OUT.c3d FILE,full,Write a fresh C3D. Never overwrite the input. Use --dry-run to preview.,manual
 A50,Save edits from an open window,,gap,--send cannot write pending changes or trigger Save As.,manual
 A24,Add local comments,tak_viewer --add-comments FILE.takm --from ROWS.json,full,Text markers interval and type. Omit file for batch JSON. Dry run and duplicate controls.,DeckAction.MakeComment|Key.Add Comment (Hold or Tap)|CommentCommand.Write|Direct.input_priority.M|Direct.draw_scene_marker_menu.M|Direct.handle_hold.Escape|Direct.handle_keys.M|Direct.handle_keys.M#2|Direct.scene_tab.M|Direct.frame.M
 A25,List stored comments,tak_viewer --list-comments FILE.takm,full,JSON. Also accepts multiple files or directory.,CommentCommand.List
@@ -65,7 +66,7 @@ B16,Find files by name under a folder,tak_viewer --list-takes DIR --find TEXT,fu
 B17,"Show the take progress letter (Recorded, Labeled ...)",tak_viewer --summary FILE --json,full,file.progress in the JSON. Several files per call.,manual
 B18,"Rename the shown name, reset it, remove a saved folder",,gap,User preference kept in app.ron. Tied to app state.,Explorer.RenameShown|Explorer.ResetShown|Explorer.RemoveRoot
 B19,"Copy path or name, show in File Explorer, open capture folder",,gesture,Clipboard and desktop handling. The agent already has the path.,Explorer.ShowWorkspace|Explorer.ShowFiles|Explorer.CopyPath|Explorer.CopyName|Key.Copy Path|Key.Show in File Explorer|Menu.Copy WSL Path
-B20,"File details: frames, rate, length, marker counts, sets, devices",tak_viewer --summary FILE --json OUT.json,full,,manual
+B20,"File details: frames, rate, length, marker counts, sets, devices",tak_viewer --summary FILE --json OUT.json,full,Includes Motive C3D. No stored Progress or Comments in C3D.,manual
 B21,Read warnings,tak_viewer --summary FILE --json,full,warnings in the JSON.,manual
 B22,"Marker tree: names, kinds, sets, slots, UIDs, sticks, colours",tak_viewer --dump FILE OUT.json,full,"Also bin tak_dump. No coordinates, only a hash per track.",manual
 B23,"Selected Marker / Marker Info: kind, UID, slot, gaps, XYZ at a frame",tak_viewer --summary FILE --markers A --xyz A --frames F,full,With --xyz a frame list or range applies.,Menu.Marker Info

@@ -3,10 +3,15 @@ use crate::app::*;
 
 const MAX_RECENT: usize = 10;
 
-/// Filters of the "파일 열기" dialog: the first (shown at start) holds both kinds the viewer
+/// Filters of the "파일 열기" dialog: the first (shown at start) holds the two static kinds the viewer
 /// opens, then each kind alone, then everything.
-pub(in crate::app) const OPEN_FILTERS: [(&str, &[&str]); 4] =
+pub(in crate::app) const STATIC_FILTERS: [(&str, &[&str]); 4] =
     [("TAK · TAKM (.tak, .takm)", &["tak", "takm"]), ("TAK (.tak)", &["tak"]), ("TAKM (.takm)", &["takm"]), ("All Files", &["*"])];
+
+pub(in crate::app) const OPEN_FILTERS: [(&str, &[&str]); 5] = [
+    ("TAK · TAKM · C3D (.tak, .takm, .c3d)", &["tak", "takm", "c3d"]),
+    STATIC_FILTERS[1], STATIC_FILTERS[2], ("C3D (.c3d)", &["c3d"]), STATIC_FILTERS[3],
+];
 
 pub(in crate::app) fn push_recent(list: &mut Vec<String>, s: String) {
     list.retain(|r| r != &s);

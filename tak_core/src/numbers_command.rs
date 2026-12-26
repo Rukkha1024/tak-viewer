@@ -133,8 +133,8 @@ pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
         let (file, options) = parse(args).map_err(Argument)?;
         let path = resolve(file);
-        if !tak::is_take_path(&path) && !crate::takm::is_takm_path(&path) {
-            return Err(Argument(format!(".tak 또는 .takm 파일을 지정해 주세요. ({file})")));
+        if !tak::is_take_path(&path) && !crate::takm::is_takm_path(&path) && !crate::c3d::command::is_c3d(&path) {
+            return Err(Argument(format!(".tak, .takm 또는 .c3d 파일을 지정해 주세요. ({file})")));
         }
         let take = tak::fast_read::read_take_fast(&path, false)
             .map_err(|e| Failure(format!("파일을 읽지 못했어요. ({file}, {e})")))?.take;
@@ -150,6 +150,23 @@ mod selector_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c3d_frame_numbers_match_the_summary_input() {
+        let dir = crate::test_support::TempDir::new("c3d_numbers");
+        let seed = dir.join("seed.bin");
+        std::fs::write(&seed, crate::sample_tak::sample_tak_for_label_walk()).unwrap();
+        let path = dir.join("walk.c3d");
+        crate::c3d::Source::read(&seed).unwrap()
+            .save(&Default::default(), &path, crate::c3d::Taken::Refuse).unwrap();
+        let take = tak::fast_read::read_take_fast(&path, false).unwrap().take;
+        let mut out = Vec::new();
+        export(&take, &Options { frames: Some((0, 0)), ..Default::default() }, &mut out).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(row["frame"], 0);
+        assert_eq!(row["markers"].as_array().unwrap().len(), take.trajectories.len());
+        assert_eq!(crate::summary::read_summary(&path, &Default::default()).unwrap().file.kind, "c3d");
+    }
 
     #[test]
     fn invalid_sample_is_missing_but_distinct_from_gap() {

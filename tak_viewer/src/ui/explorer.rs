@@ -426,7 +426,8 @@ fn build_rows(key: RowsKey, ws: &Workspace, expanded: &HashSet<PathBuf>, scope: 
 }
 
 pub fn can_change_file(path: &Path, open: &[PathBuf]) -> bool {
-    menu::takm(path) && !crate::storage::workspace::is_remote_root_key(path) && menu::may_write(path) && !open.contains(&path.to_path_buf())
+    (menu::takm(path) || tak_core::c3d::command::is_c3d(path))
+        && !crate::storage::workspace::is_remote_root_key(path) && menu::may_write(path) && !open.contains(&path.to_path_buf())
 }
 
 fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOptions<'_>) -> menu::Menu {

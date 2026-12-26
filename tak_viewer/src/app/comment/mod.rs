@@ -96,7 +96,7 @@ impl TakViewerApp {
         }
         // A TAK takes no Comments (`.takm` step ③), also in a command run.
         if self.shows_tak(slot) {
-            return Err(views::TAK_NO_COMMENTS.into());
+            return Err(self.no_comment_reason(slot).into());
         }
         if self.no_persist {
             return Err("명령 실행(--screenshot · --capture · --headless · --bench)은 Comment 파일을 쓰지 않아요.".into());
@@ -138,6 +138,12 @@ impl TakViewerApp {
     }
 
     /// `M`, the `Comment` button or `T` on a TAK: why nothing happens, in the status bar.
+    fn no_comment_reason(&self, slot: usize) -> &'static str {
+        if self.views[slot].path().is_some_and(tak_core::c3d::command::is_c3d) {
+            views::C3D_NO_COMMENTS
+        } else { views::TAK_NO_COMMENTS }
+    }
+
     fn say_no_comments(&mut self, ctx: &egui::Context, slot: usize) {
         if self.views[slot].remote.is_some() {
             let reason=self.comment_writable(slot).err().unwrap_or_else(||"진행 중인 작업을 마친 뒤 다시 눌러 주세요.".into());
@@ -145,7 +151,7 @@ impl TakViewerApp {
             return;
         }
         if self.shows_tak(slot) {
-            self.takm_note = Some((views::TAK_NO_COMMENTS.to_owned(), ctx.input(|i| i.time)));
+            self.takm_note = Some((self.no_comment_reason(slot).to_owned(), ctx.input(|i| i.time)));
         }
     }
 
@@ -927,7 +933,8 @@ impl TakViewerApp {
             });
         };
         ui.add_space(6.0);
-        line(ui, views::TAK_NO_COMMENTS.to_owned(), theme::WARN);
+        line(ui, self.no_comment_reason(slot).to_owned(), theme::WARN);
+        if tak.as_deref().is_some_and(tak_core::c3d::command::is_c3d) { return; }
         ui.add_space(4.0);
         let mut clicked = false;
         ui.horizontal(|ui| {

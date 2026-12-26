@@ -356,7 +356,7 @@ impl TakViewerApp {
                     if !entry.connected || entry.loading { continue; }
                     if let Some(location) = &entry.remote {
                         if menu::take(entry_path(entry)) && !remote.contains(location) { remote.push(location.clone()); }
-                    } else if !local.contains(&entry.path) {
+                    } else if !tak_core::c3d::command::is_c3d(&entry.path) && !local.contains(&entry.path) {
                         local.push(entry.path.clone());
                     }
                 }

@@ -223,6 +223,10 @@ fn exchange(s: &DocumentSnapshot, selection: EditSelection, span: AffectedFrames
         ..Default::default()
     };
     EditPatch::prepare(s, changes, selection.clone(), selection, span, result)
+        .map(|patch| patch.with_transfers(|_| {
+            a.samples[split(a)].iter().map(|p| (a.uid, b.uid, p.frame()))
+                .chain(b.samples[split(b)].iter().map(|p| (b.uid, a.uid, p.frame()))).collect()
+        }))
 }
 
 #[cfg(test)]

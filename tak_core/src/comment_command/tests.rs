@@ -6,6 +6,18 @@ use serde_json::json;
 mod guarded;
 mod identity;
 
+#[test]
+fn c3d_is_neither_a_comment_store_nor_a_json_destination() {
+    let dir = TempDir::new("comments_c3d");
+    let path = dir.join("source.C3D");
+    std::fs::write(&path, b"unchanged").unwrap();
+    for writing in [true, false] {
+        assert!(target(&path, writing).unwrap_err().contains("C3D"));
+    }
+    assert!(check_output(&path).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"unchanged");
+}
+
 const TIME: &str = "2026-11-18T12:00:00+09:00";
 const ROW: &[u8] =
     br#"[{"markers":["LKNE","RKNE"],"start":0,"end":299,"type":"rAnGe BaD","text":"check"}]"#;

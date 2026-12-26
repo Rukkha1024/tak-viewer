@@ -1,3 +1,15 @@
+//! EXPLORER file operations, backend only (no drawing): new folder, rename, copy / cut and paste,
+//! move to trash, find in folder. Disk work: run on a worker thread.
+//!
+//! - Rename, cut (move) and trash only `.takm` and `.c3d`. `.tak` can be copied, never moved or removed.
+//! - Never overwrite: a taken name gets ` copy`, ` copy 2`, … (VS Code).
+//! - Nothing inside a repository's `input/` (originals).
+//! - Trash only where a trash exists: Mac Trash, Windows Recycle Bin for drive paths, Linux home
+//!   trash for Linux paths and WSL paths under `/home/<user>` (read from Windows as
+//!   `\\wsl.localhost\<distro>\home\<user>\…`). Elsewhere nothing is removed.
+//!
+//! Every change returns a [`Done`] record. [`undo`] performs its inverse and returns the record
+//! that undoes that again (redo), so the app keeps one record per history step.
 
 use std::path::{Path, PathBuf};
 
@@ -6,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub enum Op {
     NewFolder { parent: PathBuf, name: String },
     Rename { from: PathBuf, name: String },
-    /// `cut` = move (`.takm` only); otherwise copy.
+    /// `cut` = move (`.takm` and `.c3d`); otherwise copy.
     Paste { sources: Vec<PathBuf>, dest: PathBuf, cut: bool },
     Trash { paths: Vec<PathBuf> },
 }
@@ -97,12 +109,12 @@ pub fn name_of(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-fn is_takm(p: &Path) -> bool {
-    tak_core::takm::is_takm_path(p)
+fn editable_file(p: &Path) -> bool {
+    tak_core::takm::is_takm_path(p) || tak_core::c3d::command::is_c3d(p)
 }
 
 fn is_take_file(p: &Path) -> bool {
-    tak_core::tak::is_take_path(p) || is_takm(p)
+    tak_core::tak::is_take_path(p) || editable_file(p)
 }
 
 const INPUT_REFUSED: &str = "원본 폴더(input) 안에서는 할 수 없어요.";
@@ -182,11 +194,16 @@ fn new_folder(parent: &Path, name: &str) -> Outcome {
 }
 
 fn rename(from: &Path, name: &str) -> Outcome {
-    if !is_takm(from) {
+    if !editable_file(from) {
         return Outcome::refused(TAK_REFUSED);
     }
     let name = match check_name(name) { Ok(n) => n, Err(why) => return Outcome::refused(why) };
-    let name = if tak_core::takm::is_takm_path(Path::new(name)) { name.to_owned() } else { format!("{name}.takm") };
+    let extension = if tak_core::c3d::command::is_c3d(from) { "c3d" } else { "takm" };
+    let name = if Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) {
+        name.to_owned()
+    } else {
+        format!("{name}.{extension}")
+    };
     if !from.is_file() {
         return Outcome::refused(format!("파일을 찾을 수 없어요: {}", from.display()));
     }
@@ -210,19 +227,21 @@ fn rename(from: &Path, name: &str) -> Outcome {
 /// carries the final name.
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     let tmp = to.with_file_name(format!(".{}.tak-viewer-copy", name_of(to)));
-    let result = std::fs::copy(from, &tmp).and_then(|n| {
-        let want = std::fs::metadata(from)?.len();
+    let mut source = std::fs::File::open(from)?;
+    let mut stage = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        let n = std::io::copy(&mut source, &mut stage)?;
+        let want = source.metadata()?.len();
         if n != want {
             return Err(std::io::Error::other(format!("복사한 크기가 달라요 ({n} / {want} 바이트)")));
         }
-        if to.exists() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "같은 이름이 생겼어요"));
-        }
-        std::fs::rename(&tmp, to)
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+        #[cfg(unix)]
+        stage.set_permissions(source.metadata()?.permissions())?;
+        stage.sync_all()?;
+        drop(stage);
+        tak_core::takm::place_new(&tmp, to)
+    })();
+    let _ = std::fs::remove_file(&tmp);
     result
 }
 
@@ -253,10 +272,10 @@ fn paste(sources: &[PathBuf], dest: &Path, cut: bool) -> Outcome {
     for src in sources {
         let name = name_of(src);
         if !src.is_file() || !is_take_file(src) {
-            skipped.push(format!("{name}: TAK·TAKM 파일만 붙여 넣어요."));
+            skipped.push(format!("{name}: TAK·TAKM·C3D 파일만 붙여 넣어요."));
             continue;
         }
-        if cut && !is_takm(src) {
+        if cut && !editable_file(src) {
             skipped.push(format!("{name}: {TAK_REFUSED}"));
             continue;
         }
@@ -284,7 +303,7 @@ fn trash_files(paths: &[PathBuf]) -> Outcome {
     let mut items = vec![];
     for p in paths {
         let name = name_of(p);
-        if !is_takm(p) {
+        if !editable_file(p) {
             skipped.push(format!("{name}: {TAK_REFUSED}"));
             continue;
         }
@@ -357,7 +376,7 @@ pub fn undo(done: &Done) -> Outcome {
     }
 }
 
-/// `.tak` / `.takm` files under `dir` (all subfolders) whose name holds `needle` (any case).
+/// `.tak` / `.takm` / `.c3d` files under `dir` (all subfolders) whose name holds `needle` (any case).
 /// Hidden folders and folder links are skipped. Stops at `cap` results (`true` = cut short).
 /// Disk work: call from a worker thread.
 pub fn find_in_folder(dir: &Path, needle: &str, cap: usize) -> (Vec<PathBuf>, bool) {
@@ -778,7 +797,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rename_only_takm_never_over_another_file_and_undo_redo_go_back_and_forth() {
+    #[cfg(unix)]
+    fn explorer_copy_never_follows_or_removes_an_existing_stage() {
+        let dir = Dir::new("copy_collision");
+        let original = dir.0.join("untouched.bin");
+        write(&original, b"keep");
+        for ext in ["c3d", "takm"] {
+            let from = dir.0.join(format!("from.{ext}"));
+            let to = dir.0.join(format!("to.{ext}"));
+            let tmp = dir.0.join(format!(".to.{ext}.tak-viewer-copy"));
+            write(&from, b"copy");
+            std::os::unix::fs::symlink(&original, &tmp).unwrap();
+            assert!(copy_file(&from, &to).is_err());
+            assert!(tmp.is_symlink() && !to.exists());
+            assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn c3d_rename_and_move_preserve_format_and_history() {
+        let d = Dir::new("rename_c3d");
+        let a = d.0.join("walk.C3D");
+        write(&a, b"one");
+        let changed = run(&Op::Rename { from: a.clone(), name: "trial".into() }).done.unwrap();
+        let b = d.0.join("trial.c3d");
+        assert!(b.is_file());
+        let back = undo(&changed).done.unwrap();
+        assert!(a.is_file());
+        assert!(undo(&back).done.is_some());
+        assert_eq!(std::fs::read(&b).unwrap(), b"one");
+        let dst = d.0.join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let tak = d.0.join("keep.tak");
+        write(&tak, b"fixture");
+        let moved = run(&Op::Paste { sources: vec![tak.clone(), b.clone()], dest: dst.clone(), cut: true });
+        assert!(tak.is_file() && !b.exists() && dst.join("trial.c3d").exists());
+        assert!(undo(&moved.done.unwrap()).skipped.is_empty());
+        let copy = run(&Op::Paste { sources: vec![b.clone()], dest: dst.clone(), cut: false });
+        assert!(copy.skipped.is_empty() && b.exists());
+        let trash = run(&Op::Trash { paths: vec![tak.clone(), b.clone()] });
+        assert!(tak.is_file() && !b.exists());
+        assert!(undo(&trash.done.unwrap()).skipped.is_empty());
+        assert_eq!(std::fs::read(b).unwrap(), b"one");
+    }
+
+    #[test]
+    fn rename_takm_never_over_another_file_and_undo_redo_go_back_and_forth() {
         let d = Dir::new("rename");
         let (a, tak) = (d.0.join("a.takm"), d.0.join("t.tak"));
         write(&a, b"takm");
@@ -802,7 +866,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn paste_copies_tak_and_takm_with_free_names_and_cut_moves_only_takm() {
+    fn paste_copies_tak_and_takm_with_free_names_and_cut_moves_takm() {
         let d = Dir::new("paste");
         let (src, dst) = (d.0.join("src"), d.0.join("dst"));
         std::fs::create_dir_all(&src).unwrap();
@@ -832,7 +896,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn trash_takes_only_takm_and_undo_brings_it_back_redo_sends_it_again() {
+    fn trash_takes_takm_and_undo_brings_it_back_redo_sends_it_again() {
         let d = Dir::new("trash");
         let (tak, takm) = (d.0.join("a.tak"), d.0.join("한글 a.takm"));
         write(&tak, b"tak");

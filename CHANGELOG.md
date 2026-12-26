@@ -1,5 +1,16 @@
 # 변경 사항
 
+## v0.124.0 — 2026-12-27
+
+- The viewer opens C3D files that Motive wrote: open window, Explorer, drop, recent files and commands. Markers, force plates and other devices show as for a TAKM.
+- Edit the markers of a C3D as in a TAKM: name, unname, delete, exchange, fill, smooth, undo. `Ctrl+S` writes into the open C3D. Save As makes a new one and goes on there.
+- Before a C3D is replaced, the new file is read back and compared as a whole with the old one and your edits. If anything else differs, the save stops and the old file stays.
+- Explorer cuts, copies, renames and deletes a C3D like a TAKM. A TAK is still never changed.
+- A C3D has no place for Comments, Progress, marker order or a skeleton, so the viewer says why these do not work. Lines between markers show when all 39 standard names are there.
+- A C3D exported with MotionBuilder axes stands the right way round. The viewer tells the two axis settings apart by where the force plates of our lab are.
+- For agents: `--save-c3d` writes a new C3D with its original settings, and `--summary`, `--numbers`, `--export-c3d` and `--edit` read a C3D.
+- Two tabs on one file: after Save As in one tab, exporting the old file no longer mixes in the new edits. This was also so for a TAKM.
+
 ## v0.123.0 — 2026-12-27
 
 - An agent can now read and move a viewer window that is already open, with `--send`: frame, chosen markers, yellow range, tab and view.

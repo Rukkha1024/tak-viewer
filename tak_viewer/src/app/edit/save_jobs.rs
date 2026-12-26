@@ -5,10 +5,20 @@ use tak_core::edit::save::{self, Records};
 
 pub(super) struct SaveIntent {
     pub(super) destination: Option<PathBuf>,
+    pub(super) choice: Option<Result<tak_core::c3d::SaveChoice, tak_core::tak::TakError>>,
     pub(super) close_after: bool,
 }
+impl SaveIntent {
+    fn new(destination: Option<PathBuf>, close_after: bool) -> Self {
+        let choice = destination.as_deref().filter(|path| tak_core::c3d::command::is_c3d(path))
+            .map(tak_core::c3d::SaveChoice::capture);
+        Self { destination, choice, close_after }
+    }
+}
 pub(super) struct Saved {
-    pub(super) outcome: SaveOutcome,
+    pub(super) destination: PathBuf,
+    pub(super) version: Option<FileVersion>,
+    pub(super) fixed_len: u64,
     pub(super) snapshot: DocumentSnapshot,
     pub(super) view: tak_core::view_data::ViewData,
     pub(super) comments: views::CommentsLoad,
@@ -164,6 +174,11 @@ impl TakViewerApp {
 
     fn choose_marker_save_path(&self, slot: usize) -> Option<PathBuf> {
         let path = self.views[slot].path()?;
+        if tak_core::c3d::command::is_c3d(path) {
+            return rfd::FileDialog::new().set_title("Save As")
+                .set_file_name(path.file_name()?.to_string_lossy().into_owned())
+                .add_filter("C3D", &["c3d"]).save_file();
+        }
         let name = path
             .file_stem()
             .map(|s| format!("{}.takm", s.to_string_lossy()))
@@ -203,6 +218,10 @@ impl TakViewerApp {
             }
         }
         self.views[slot].sync_shared();
+        if self.marker_ui[slot].file_id != self.views[slot].file_id
+            && self.views[slot].data.as_ref().is_some_and(|data| data.c3d.is_some()) {
+            self.refresh_marker_ui(slot);
+        }
         let view = &self.views[slot];
         if view.remote.is_some() { self.save_remote(ctx, slot, close_after); return; }
         if self.no_persist
@@ -232,7 +251,7 @@ impl TakViewerApp {
         let Some(session) = &view.edit_document else {
             return;
         };
-        if !session
+        if view.data.as_ref().is_none_or(|data| data.c3d.is_none()) && !session
             .lock()
             .ok()
             .is_some_and(|doc| doc.snapshot().is_loaded())
@@ -248,11 +267,9 @@ impl TakViewerApp {
         } else {
             None
         };
+        let intent = SaveIntent::new(destination, close_after);
         self.ensure_comment_writer(ctx);
-        self.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent {
-            destination,
-            close_after,
-        }));
+        self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
         self.marker_ui[slot].save_started = Some(Instant::now());
         if close_after {
             if let Some(prompt) = &mut self.dirty_prompt {
@@ -326,7 +343,8 @@ impl TakViewerApp {
                     else {
                         continue;
                     };
-                    let Some(session) = self.marker_sessions.get(&document).cloned() else {
+                    let session = self.marker_sessions.get(&document).cloned();
+                    if session.is_none() && data.c3d.is_none() {
                         continue;
                     };
                     let other_paths: Vec<_> = self
@@ -343,6 +361,7 @@ impl TakViewerApp {
                         })
                         .collect();
                     let destination = intent.destination;
+                    let choice = intent.choice;
                     let comments: Vec<Comment> = view.comments.list.list().to_vec();
                     let unwritten: Vec<Event> = self.comment_failed.iter()
                         .filter(|(tag, _, _)| *tag == view.file_id).map(|(_, _, event)| event.clone()).collect();
@@ -362,6 +381,42 @@ impl TakViewerApp {
                             if worker_cancelled.load(std::sync::atomic::Ordering::Acquire) {
                                 return Err(SaveFailure::Other("저장을 취소했어요.".into()));
                             }
+                            if let Some(handle) = &data.c3d {
+                                let fail = |e: tak_core::tak::TakError| SaveFailure::Other(e.to_string());
+                                let mut opened = handle.lock().map_err(|e| SaveFailure::Other(e.to_string()))?;
+                                if destination.is_none() && tak_core::takm::in_input(&source) {
+                                    return Err(SaveFailure::ChoosePath);
+                                }
+                                let plan = opened.chosen_target(destination.as_deref(), choice.transpose().map_err(fail)?)
+                                    .map_err(fail)?;
+                                let target = plan.path().to_owned();
+                                let (reply, wait) = mpsc::channel();
+                                tx.send(SaveMessage::Reserve(target, reply))
+                                    .map_err(|e| SaveFailure::Other(e.to_string()))?;
+                                wake.request_repaint();
+                                if !wait.recv_timeout(Duration::from_secs(30)).unwrap_or(false) {
+                                    return Err(SaveFailure::Other("저장할 파일이 다른 화면에 열려 있어요.".into()));
+                                }
+                                if worker_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                    return Err(SaveFailure::Other("저장을 취소했어요.".into()));
+                                }
+                                let edited = snapshot.is_loaded().then_some(&snapshot);
+                                let destination = opened.save_window(edited, plan, &worker_cancelled).map_err(fail)?;
+                                let mut view = (*data).clone();
+                                view.edit_revision = Some(snapshot.revision());
+                                view.take.path = destination.clone();
+                                let size = opened.saved_len();
+                                let modified = std::fs::metadata(&destination).and_then(|m| m.modified()).ok();
+                                view.take.file_size = size;
+                                let identity = tak_core::takm::canonical_target(&destination).unwrap_or_else(|_| destination.clone());
+                                return Ok(Saved {
+                                    source_stamp: (identity, size, modified),
+                                    comments: views::CommentsLoad::read(&destination),
+                                    destination, version: None, fixed_len: size, snapshot, view,
+                                    rescue: None, progress: None, deferred_emg: Ok(None),
+                                });
+                            }
+                            let session = session.expect("prepared TAK session");
                             let mut source = source;
                             let mut expected_source = session.current_version.clone().expect("local version");
                             let rescue = session.rescue.as_ref().filter(|rescue| *rescue.version() == expected_source);
@@ -442,7 +497,7 @@ impl TakViewerApp {
                             Ok(Saved {
                                 rescue,
                                 progress,
-                                outcome,
+                                destination: outcome.destination, version: Some(outcome.version), fixed_len: outcome.fixed_len,
                                 snapshot,
                                 view: updated,
                                 comments,
@@ -512,16 +567,13 @@ impl TakViewerApp {
                     }
                     Ok(SaveMessage::Done(Err(SaveFailure::ChoosePath))) => {
                         if let Some(path) = self.choose_marker_save_path(slot) {
-                            self.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent {
-                                destination: Some(path),
-                                close_after,
-                            }));
+                            self.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent::new(Some(path), close_after)));
                         } else if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
                             prompt.saving = false;
                         }
                     }
                     Ok(SaveMessage::Done(Ok(saved))) => {
-                        self.angles.saved(&saved.outcome.destination);
+                        self.angles.saved(&saved.destination);
                         let same = self.views[slot].edit_document.as_ref().is_some_and(|s| {
                             s.lock().ok().is_some_and(|d| {
                                 d.id() == document && d.revision() == saved.snapshot.revision()
@@ -539,14 +591,17 @@ impl TakViewerApp {
                             continue;
                         }
                         let old = self.views[slot].path().map(Path::to_path_buf);
-                        let destination = saved.outcome.destination.clone();
+                        let destination = saved.destination.clone();
+                        if saved.view.c3d.is_some() {
+                            push_recent(&mut self.settings.recent, destination.to_string_lossy().into_owned());
+                        }
                         if let Some(session) = self.views[slot].edit_document.as_ref() {
                             if let Ok(mut doc) = session.lock() {
                                 let _ = doc.mark_saved(&saved.snapshot, destination.clone());
                             }
                         }
                         if let Some(session) = self.marker_sessions.get_mut(&document) {
-                            session.current_version = Some(saved.outcome.version.clone());
+                            session.current_version = saved.version;
                             session.rescue = saved.rescue;
                         }
                         self.views[slot].edit_refresh = Some(saved.snapshot.revision());
@@ -566,7 +621,7 @@ impl TakViewerApp {
                             self.views[slot].source_stamp = Some(Arc::new(std::sync::Mutex::new(Some(saved.source_stamp))));
                         }
                         if let Some(progress) = saved.progress {
-                            self.views[slot].set_take_progress(progress, saved.outcome.fixed_len);
+                            self.views[slot].set_take_progress(progress, saved.fixed_len);
                         }
                         // Comments that could not be written before are in this file now.
                         let tag = self.views[slot].file_id;
@@ -576,6 +631,22 @@ impl TakViewerApp {
                         self.views[slot].comments.blocks = Default::default();
                         self.views[slot].comments.spans = Default::default();
                         self.views[slot].publish_shared_file();
+                        // Hidden tabs do not poll while idle. Rebind their primary and
+                        // overlay data before Explorer can resolve the old file again.
+                        if old.as_deref() != Some(destination.as_path()) {
+                            let sync = |view: &mut View| {
+                                if view.document_id() == Some(document)
+                                    || view.overlay_owners().any(|v| v.document_id() == Some(document)) {
+                                    view.sync_shared();
+                                }
+                            };
+                            for view in &mut self.views { sync(view); }
+                            for tab in self.layout_tabs.tabs_mut() {
+                                if let Some(layout) = &mut tab.layout {
+                                    for view in &mut layout.views { sync(view); }
+                                }
+                            }
+                        }
                         let emg_warning = self.install_saved_deferred_emg(slot, document, saved.deferred_emg);
                         if let Some(old) = old {
                             self.rebind_saved_history(&old, &destination, document);

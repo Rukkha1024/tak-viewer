@@ -13,8 +13,9 @@ use tak_core::{cli_json, tak, takm};
 
 pub(crate) const USAGE: &str = "\
 tak_viewer --edit FILE --from EDITS.json --out NEW.takm [--dry-run]
-Read a TAK or TAKM. Apply a JSON array in order. Print a JSON receipt.
-Use a new TAKM path. Dry run checks edits without saving.";
+tak_viewer --edit FILE.c3d --from EDITS.json --out NEW.c3d [--dry-run]
+Apply a JSON array in order. Print a JSON receipt.
+Use a new C3D for Motive C3D, a new TAKM for TAK or TAKM. Dry run checks edits without saving.";
 
 struct Options {
     source: PathBuf,
@@ -26,8 +27,9 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let source = workspace::resolve_path(cli_args::next_value(&mut args, "--edit", ValuePolicy::NonEmpty)?);
-    if source.to_string_lossy().contains("://") || (!tak::is_take_path(&source) && !takm::is_takm_path(&source)) {
-        return Err(format!("TAK 또는 TAKM 파일을 지정해 주세요. ({})", source.display()));
+    let c3d = tak_core::c3d::command::is_c3d(&source);
+    if source.to_string_lossy().contains("://") || (!c3d && !tak::is_take_path(&source) && !takm::is_takm_path(&source)) {
+        return Err(format!("TAK, TAKM 또는 C3D 파일을 지정해 주세요. ({})", source.display()));
     }
     let mut from = None;
     let mut out = None;
@@ -50,7 +52,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
         *slot = Some(path);
     }
     let from = from.ok_or("--from 뒤에 편집 목록 파일을 써 주세요.")?;
-    let out = out.ok_or("--out 뒤에 새 TAKM 이름을 써 주세요.")?;
+    let out = out.ok_or("--out 뒤에 새 파일 이름을 써 주세요.")?;
+    if c3d {
+        tak_core::c3d::Opened::check_copy_destination(&out)
+            .map_err(|e| format!("새 C3D 파일을 지정해 주세요. {e}"))?;
+        return Ok(Options { source, from, out, dry_run });
+    }
     if !takm::is_takm_path(&out)
         || out.file_name().is_some_and(|name| name.to_string_lossy().contains(':'))
         || takm::in_input(&out)
@@ -108,6 +115,23 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
         Ok(_) => return Err(occupied()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error(&out, e)),
+    }
+    if tak_core::c3d::command::is_c3d(&source) {
+        let mut opened = tak_core::c3d::open(&source).map_err(|e| e.to_string())?;
+        let (input, streams) = opened.prepare().map_err(|e| e.to_string())?;
+        let mut doc = EditDocument::unloaded(source.clone());
+        doc.install_prepared(doc.revision(), input).map_err(edit_error)?;
+        let bytes = fs::read(&from).map_err(|e| io_error(&from, e))?;
+        let rows = batch::apply_rows(&mut doc, &bytes, &streams, batch::unit_scale(opened.take()))?;
+        tak_core::c3d::Opened::check_copy_destination(&out).map_err(|e| e.to_string())?;
+        if !dry_run {
+            opened.save_copy(Some(&doc.snapshot()), &out).map_err(|e| e.to_string())?;
+        }
+        return Ok(json!({
+            "producer": cli_json::PRODUCER, "schema": 1,
+            "source": source, "out": out, "dry_run": dry_run, "rows": rows,
+            "source_unchanged": true, "saved": !dry_run, "verified": !dry_run,
+        }));
     }
     let destination = FileVersion::capture(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     if destination.exists() { return Err(occupied()); }
@@ -172,6 +196,30 @@ mod tests {
     use super::*;
     use tak_core::sample_tak::sample_tak_for_label_assignments;
     use tak_core::test_support::{args, TempDir};
+
+    #[test]
+    fn c3d_edits_are_published_to_a_new_path_only() {
+        let dir = TempDir::new("c3d_edits");
+        let seed = dir.join("seed.bin");
+        fs::write(&seed, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
+        let source = dir.join("walk.c3d");
+        let out = dir.join("out.c3d");
+        let from = dir.join("rows.json");
+        tak_core::c3d::Source::read(&seed).unwrap().save(&Default::default(), &source, tak_core::c3d::Taken::Refuse).unwrap();
+        let before = fs::read(&source).unwrap();
+        fs::write(&from, br#"[{"op":"delete","tracks":["A"],"range":[1,1]}]"#).unwrap();
+        let call = || execute(Options { source: source.clone(), from: from.clone(), out: out.clone(), dry_run: false });
+        call().unwrap();
+        assert!(!tak_core::c3d::read(&out).unwrap().trajectories[0].frames.contains(&1));
+        assert!(call().is_err());
+        assert_eq!(fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn c3d_edit_refuses_takm_output_before_opening_the_recipe() {
+        assert!(parse(&args(&["a.C3D", "--from", "absent.json", "--out", "copy.takm"]))
+            .err().unwrap().contains("C3D"));
+    }
 
     #[test]
     fn rejects_unsafe_and_ambiguous_arguments() {

@@ -110,10 +110,10 @@ fn explorer_workspace_multi_select_keys_match_the_batch_and_keep_3d_keys_separat
     click_with(&ctx, &mut app, ca, Modifiers::CTRL);
     click_with(&ctx, &mut app, cc, Modifiers::SHIFT);
     let menu = right_click_explorer(&ctx, &mut app, cb);
-    for label in ["3 selected", "Save 2 TAK as .takm", "Set Progress", "Copy Paths", "Cut 1 .takm", "Copy 3", "Delete 1 .takm"] {
+    for label in ["3 selected", "Save 2 TAK as .takm", "Set Progress", "Copy Paths", "Cut 1", "Copy 3", "Delete 1"] {
         assert!(!text_rects(&menu, label).is_empty(), "{label} absent");
     }
-    click_at(&ctx, &mut app, explorer_point(&menu, "Cut 1 .takm"));
+    click_at(&ctx, &mut app, explorer_point(&menu, "Cut 1"));
     assert_eq!(app.explorer.clipboard.as_ref().unwrap().paths, [c.clone()]);
     click_with(&ctx, &mut app, cb, Modifiers::CTRL);
     explorer_key(&ctx, &mut app, Key::A, Modifiers::CTRL);

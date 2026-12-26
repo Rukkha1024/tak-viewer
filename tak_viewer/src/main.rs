@@ -66,7 +66,7 @@ use tak_core::biomech_command;
 use tak_core::comment_command;
 use tak_core::summary_command;
 
-const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
+const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm|file.c3d> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
 
 fn main() -> eframe::Result<()> {
     let mut args: Vec<String> = std::env::args_os().map(|arg| arg.into_string()
@@ -157,6 +157,9 @@ fn main() -> eframe::Result<()> {
             tak_core::comment_types::TypeList::default()
         };
         std::process::exit(comment_command::run_with_types(&args[1..], workspace::resolve_path, capture::local_iso_time, &types));
+    }
+    if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--save-c3d") {
+        std::process::exit(tak_core::c3d::command::run_save(&args[3..], workspace::resolve_path));
     }
     if args.get(1).map(String::as_str) == Some("--summary") {
         std::process::exit(summary_command::run(&args[2..], workspace::resolve_path));
@@ -382,6 +385,10 @@ fn main() -> eframe::Result<()> {
         Some(c) => vec![c.tak.clone()],
         None => rest.iter().map(PathBuf::from).collect(),
     };
+    if auto.as_ref().is_some_and(|shot| shot.pick_comment.is_some() || shot.edit_comment.is_some())
+        && initial.iter().any(|path| tak_core::c3d::command::is_c3d(path)) {
+        cli_exit(2, "C3D에서는 Comment를 선택하거나 편집할 수 없어요.");
+    }
     if auto.as_ref().is_some_and(|shot| shot.output.overlay_picks)
         && (!headless || !(2..=views::MAX_VIEWS).contains(&initial.len()) || tab_shot.is_some()) {
         cli_exit(2, "--shot-overlay-picks는 --headless --screenshot에 파일을 2개부터 4개까지 넣어 써 주세요.");
@@ -389,7 +396,7 @@ fn main() -> eframe::Result<()> {
     if tab_shot.is_some() && (auto.is_none() || !(1..=MAX_OPEN_FILES).contains(&initial.len())
         || initial.iter().any(|p| !desktop_drop::supported(p))
         || auto.as_ref().is_some_and(|shot| !shot.overlays.is_empty())) {
-        cli_exit(2, &format!("--shot-tabs에는 TAK 또는 TAKM 파일을 1개부터 {MAX_OPEN_FILES}개까지 넣어요. --overlay는 함께 쓸 수 없어요."));
+        cli_exit(2, &format!("--shot-tabs에는 TAK, TAKM 또는 C3D 파일을 1개부터 {MAX_OPEN_FILES}개까지 넣어요. --overlay는 함께 쓸 수 없어요."));
     }
     if app::edit::label_shot::enabled() && (initial.len() != 1 || auto.is_none()) {
         eprintln!("--shot-label requires one local take and --screenshot");
@@ -422,7 +429,7 @@ fn main() -> eframe::Result<()> {
 fn usage() -> String {
     let bench_load_usage = bench_load::usage();
     [
-        "tak_viewer [file.tak|file.takm …]\ntak_viewer --help (-h)\ntak_viewer --version (-V)",
+        "tak_viewer [file.tak|file.takm|file.c3d …]\ntak_viewer --help (-h)\ntak_viewer --version (-V)",
         "Anatomy diagnostic: tak_viewer --headless --anatomy-probe OUT [REFERENCE_DIR]",
         "Anatomy motion (macOS): tak_viewer --headless --anatomy-probe OUT motion WALK STATIC FIRST:LAST [--control=A=B] [--exchange=NAME:A=B]",
         "Anatomy window diagnostic: tak_viewer --anatomy-window OUT 1|4 off|solid|xray",
@@ -434,7 +441,7 @@ fn usage() -> String {
         "Headless view-tag menu: --shot-overlay-picks with --headless --screenshot and 2–4 local files",
         "Headless 3D marker menu: --shot-marker-menu menu|info|label with --select and --frame",
         help_shot::USAGE,
-        "Headless layout tabs: --shot-tabs [N[:POINTS]] with --screenshot and 1–30 local TAK/TAKM files",
+        "Headless layout tabs: --shot-tabs [N[:POINTS]] with --screenshot and 1–30 local TAK/TAKM/C3D files",
         "Headless Labeling link: --labeling-link with --select NAME",
         "Headless 3D selection: --select-visible or --select A,B[,C]",
         "Headless 3D camera: --scene-view perspective|front|back|left|right|top|bottom and --scene-follow",
@@ -469,6 +476,7 @@ fn usage() -> String {
         tak_core::c3d::command::USAGE,
         tak_core::c3d::command::BATCH_USAGE,
         tak_core::takm::convert_folder::USAGE,
+        tak_core::c3d::command::SAVE_USAGE,
         comment_command::USAGE,
         window_command::USAGE,
         tak_core::numbers_command::USAGE,
