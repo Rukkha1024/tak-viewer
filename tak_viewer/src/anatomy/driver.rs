@@ -557,7 +557,7 @@ impl Driver {
 
     pub fn retain_takes(&mut self, open: &[usize]) {
         for (_, old) in self.saved.extract_if(|id, _| !open.contains(id)) {
-            crate::model::views::drop_later(Some(old));
+            crate::platform::work_queue::drop_later(Some(old));
         }
     }
 
@@ -620,19 +620,19 @@ impl Driver {
             .as_ref()
             .is_some_and(|a| a.file_id != view.file_id)
         {
-            crate::model::views::drop_later(view.anatomy.take());
+            crate::platform::work_queue::drop_later(view.anatomy.take());
         }
         if self.work.as_ref().is_some_and(|w| w.key != key) {
             self.cancel();
             self.error = None;
             self.published = None;
-            crate::model::views::drop_later(Some((std::mem::take(&mut self.frames), self.store.take())));
-            crate::model::views::drop_later(view.anatomy.take());
+            crate::platform::work_queue::drop_later(Some((std::mem::take(&mut self.frames), self.store.take())));
+            crate::platform::work_queue::drop_later(view.anatomy.take());
             if self.work.as_ref().is_some_and(|w| !w.thread.is_finished()) {
                 ctx.request_repaint_after(Duration::from_millis(5));
                 return;
             }
-            crate::model::views::drop_later(self.work.take());
+            crate::platform::work_queue::drop_later(self.work.take());
         }
         if let Some(w) = &self.work {
             w.request.store(frame, Ordering::Release);
@@ -645,7 +645,7 @@ impl Driver {
                     eprintln!("{reason}");
                     self.error = Some(reason);
                     self.failed = Some(key);
-                    crate::model::views::drop_later(view.anatomy.take());
+                    crate::platform::work_queue::drop_later(view.anatomy.take());
                 }
             }
             if let Ok(guard) = w.ready.try_lock() {
@@ -653,11 +653,11 @@ impl Driver {
                     if self.saved.get(&key.0).is_none_or(|person| {
                         !Arc::ptr_eq(&person.calibration, &ready.person.calibration)
                     }) {
-                        crate::model::views::drop_later(self.saved.insert(key.0, ready.person.clone()));
+                        crate::platform::work_queue::drop_later(self.saved.insert(key.0, ready.person.clone()));
                     }
                     if self.store.is_none() { self.store = Some(ready.store.clone()); }
                     if !Arc::ptr_eq(&self.frames, &ready.frames) {
-                        crate::model::views::drop_later(Some(std::mem::replace(&mut self.frames, ready.frames.clone())));
+                        crate::platform::work_queue::drop_later(Some(std::mem::replace(&mut self.frames, ready.frames.clone())));
                     }
                 }
             }
@@ -675,7 +675,7 @@ impl Driver {
                         decoration: None,
                         pick_name: None,
                     };
-                    crate::model::views::drop_later(view.anatomy.replace(scene));
+                    crate::platform::work_queue::drop_later(view.anatomy.replace(scene));
                     self.error = None;
                 }
             }

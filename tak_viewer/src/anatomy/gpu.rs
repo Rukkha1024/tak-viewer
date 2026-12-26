@@ -106,6 +106,41 @@ unsafe fn texture(gl: &glow::Context) -> Result<glow::Texture, String> {
     Ok(tex)
 }
 
+/// Room for a color picture of this size in the texture bound now.
+unsafe fn color_storage(gl: &glow::Context, [w, h]: [i32; 2]) {
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA,
+        glow::UNSIGNED_BYTE, None);
+}
+
+/// What the window had bound before a picture, to put back after it.
+struct Outside {
+    draw: Option<glow::Framebuffer>,
+    read: Option<glow::Framebuffer>,
+    srgb: bool,
+}
+
+impl Outside {
+    unsafe fn read(gl: &glow::Context) -> Self {
+        Self {
+            draw: gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+            read: gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+            srgb: gl.is_enabled(glow::FRAMEBUFFER_SRGB),
+        }
+    }
+
+    unsafe fn restore(&self, gl: &glow::Context) {
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.draw);
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.read);
+        self.restore_srgb(gl);
+    }
+
+    unsafe fn restore_srgb(&self, gl: &glow::Context) {
+        if self.srgb {
+            gl.enable(glow::FRAMEBUFFER_SRGB);
+        }
+    }
+}
+
 pub(super) struct Target {
     pub fbo: glow::Framebuffer,
     pub color: glow::Texture,
@@ -135,17 +170,7 @@ impl Target {
             self.picture = None;
             let [w, h] = size;
             gl.bind_texture(glow::TEXTURE_2D, Some(self.color));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                w,
-                h,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
+            color_storage(gl, size);
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
@@ -156,8 +181,7 @@ impl Target {
             gl.bind_renderbuffer(glow::RENDERBUFFER, Some(self.depth));
             for &layer in &self.soft {
                 gl.bind_texture(glow::TEXTURE_2D, Some(layer));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0,
-                    glow::RGBA, glow::UNSIGNED_BYTE, None);
+                color_storage(gl, size);
             }
             gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, w, h);
             gl.framebuffer_renderbuffer(
@@ -176,8 +200,7 @@ impl Target {
     unsafe fn layer(&mut self, gl: &glow::Context, index: usize) -> Result<(), String> {
         while self.soft.len() < index {
             let tex = color_texture(gl)?;
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, self.size[0], self.size[1],
-                0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+            color_storage(gl, self.size);
             self.soft.push(tex);
             gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0 + self.soft.len() as u32,
                 glow::TEXTURE_2D, Some(tex), 0);
@@ -536,6 +559,30 @@ unsafe fn attributes(gl: &glow::Context, first: u32, counts: &[i32]) {
     }
 }
 
+/// The vertex array of the skin pass over the vertices at rest. `fill` uploads them, before the layout.
+unsafe fn skin_layout(gl: &glow::Context, array: glow::VertexArray, rest: glow::Buffer, fill: impl FnOnce()) {
+    gl.bind_vertex_array(Some(array));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(rest));
+    fill();
+    attributes(gl, 0, &[3, 3, 1, 4, 4]);
+}
+
+/// The vertex array of the drawing: the moved vertices, how each one looks, and the triangle lists.
+/// The index buffer stays bound.
+unsafe fn draw_layout(
+    gl: &glow::Context, array: glow::VertexArray, [posed, look, index]: [glow::Buffer; 3],
+    fill_posed: impl FnOnce(), fill_look: impl FnOnce(),
+) {
+    gl.bind_vertex_array(Some(array));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(posed));
+    fill_posed();
+    attributes(gl, 0, &[3, 3, 2]);
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(look));
+    fill_look();
+    attributes(gl, 3, &[4]);
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index));
+}
+
 impl Gpu {
     #[cfg(windows)]
     unsafe fn prepare(
@@ -626,15 +673,9 @@ impl Gpu {
         let skin = gl.create_vertex_array()?;
         let draw = gl.create_vertex_array()?;
         let fbo = gl.create_framebuffer()?;
-        gl.bind_vertex_array(Some(skin));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(rest));
-        attributes(gl, 0, &[3, 3, 1, 4, 4]);
-        gl.bind_vertex_array(Some(draw));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.posed));
-        attributes(gl, 0, &[3, 3, 2]);
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(look));
-        attributes(gl, 3, &[4]);
-        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index));
+        // The buffers were filled in the context that prepared them.
+        skin_layout(gl, skin, rest, || ());
+        draw_layout(gl, draw, [self.posed, look, index], || (), || ());
         let target = &mut self.targets[0].1;
         let previous = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo));
@@ -704,8 +745,6 @@ impl Gpu {
         levels.reverse();
 
         let skin_vao = gl.create_vertex_array()?;
-        gl.bind_vertex_array(Some(skin_vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(rest));
         let mut data: Vec<f32> = Vec::with_capacity(order.len() * 15);
         for v in &order {
             data.extend(v.position);
@@ -714,22 +753,17 @@ impl Gpu {
             data.extend(v.joints.map(|i| i as f32));
             data.extend(v.weights);
         }
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&data), glow::STATIC_DRAW);
-        attributes(gl, 0, &[3, 3, 1, 4, 4]);
+        let fill = |data: &[f32]| gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(data), glow::STATIC_DRAW);
+        skin_layout(gl, skin_vao, rest, || fill(&data));
 
         let draw_vao = gl.create_vertex_array()?;
-        gl.bind_vertex_array(Some(draw_vao));
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(posed));
-        gl.buffer_data_size(glow::ARRAY_BUFFER, order.len() as i32 * POSED * 4, glow::DYNAMIC_COPY);
-        attributes(gl, 0, &[3, 3, 2]);
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(look));
         data.clear();
         for v in &order {
             data.extend([v.open, v.seam, v.firm, v.structure as f32]);
         }
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&data), glow::STATIC_DRAW);
-        attributes(gl, 3, &[4]);
-        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index));
+        let room = order.len() as i32 * POSED * 4;
+        draw_layout(gl, draw_vao, [posed, look, index],
+            || gl.buffer_data_size(glow::ARRAY_BUFFER, room, glow::DYNAMIC_COPY), || fill(&data));
         let mut indices: Vec<u32> = Vec::with_capacity(lists.iter().map(|(_, list)| list.len()).sum());
         for (level, (_, list)) in levels.iter_mut().zip(&lists) {
             for tri in list.chunks_exact(3) {
@@ -894,9 +928,7 @@ impl Gpu {
             }
             self.targets[0].0 = [viewport.left_px, viewport.from_bottom_px];
         }
-        let draw_fbo = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-        let read_fbo = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
-        let srgb = gl.is_enabled(glow::FRAMEBUFFER_SRGB);
+        let outside = Outside::read(gl);
         gl.disable(glow::FRAMEBUFFER_SRGB);
         gl.active_texture(glow::TEXTURE0);
         let origin = [viewport.left_px, viewport.from_bottom_px];
@@ -909,9 +941,7 @@ impl Gpu {
                 Ok(target) => target,
                 Err(error) => {
                     eprintln!("Anatomy framebuffer: {error}");
-                    if srgb {
-                        gl.enable(glow::FRAMEBUFFER_SRGB);
-                    }
+                    outside.restore_srgb(gl);
                     return;
                 }
             }
@@ -943,11 +973,7 @@ impl Gpu {
             size
         };
         if !reused && !target.bind(gl, size) {
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_fbo);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_fbo);
-            if srgb {
-                gl.enable(glow::FRAMEBUFFER_SRGB);
-            }
+            outside.restore(gl);
             target.destroy(gl);
             return;
         }
@@ -1055,11 +1081,7 @@ impl Gpu {
                     continue;
                 }
                 if target.layer(gl, index).is_err() {
-                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_fbo);
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_fbo);
-                    if srgb {
-                        gl.enable(glow::FRAMEBUFFER_SRGB);
-                    }
+                    outside.restore(gl);
                     target.destroy(gl);
                     return;
                 }
@@ -1128,7 +1150,7 @@ impl Gpu {
         let w = (origin[0] + x1).min(clip.left_px + clip.width_px) - x;
         let h = (origin[1] + y1).min(clip.from_bottom_px + clip.height_px) - y;
         if w > 0 && h > 0 && self.stage != Stage::NoBlend {
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_fbo);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, outside.draw);
             gl.viewport(viewport.left_px, viewport.from_bottom_px, size[0], size[1]);
             gl.scissor(x, y, w, h);
             gl.bind_vertex_array(Some(self.draw_vao));
@@ -1160,11 +1182,7 @@ impl Gpu {
                 }
             }
         }
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_fbo);
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_fbo);
-        if srgb {
-            gl.enable(glow::FRAMEBUFFER_SRGB);
-        }
+        outside.restore(gl);
         if !reused && detail == 0 {
             target.motion.record(now.elapsed());
         }

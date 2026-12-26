@@ -823,3 +823,209 @@ fn a_server_file_opened_again_after_a_break_is_not_framed_again() {
     assert!(!app.view().is_ssh_preview() && app.view().remote.is_some());
     assert_eq!(app.view().cam, quick);
 }
+
+/// The next server file is still being read when the view is closed. Brought back, it is a first
+/// visit, not the view of the file that was on screen.
+#[test]
+fn a_server_file_closed_while_it_is_read_does_not_take_the_view_before_it() {
+    let at = |path: &str| crate::storage::ssh::RemoteLocation { host: "CHO_workstation".into(), path: path.into() };
+    for before_is_local in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("server_closed");
+        let files = take_files(&dir, &["a.takm"]);
+        let mut app = empty_app(&ctx);
+        let server = app.ssh.fake_open_list();
+        let next = at("/data/b.takm");
+        let of_a = if before_is_local { look_at(&ctx, &mut app, &files[0], 0.4, 7) } else {
+            let first = at("/data/a.takm");
+            app.open_remote_in(&ctx, 0, first.clone(), false);
+            let key = first.memory_key();
+            app.ssh.fake_marker_reply(server.opened().0, first, full(key.to_str().unwrap()));
+            frame_with(&ctx, &mut app, vec![]);
+            let view = app.view_mut();
+            view.cam.yaw += 0.4;
+            view.pb.set_frame(7, 0.0);
+            view.select(1, false);
+            frame_with(&ctx, &mut app, vec![]);
+            looking(&app)
+        };
+        app.open_remote_in(&ctx, 0, next.clone(), false);
+        server.opened();
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(looking(&app), of_a, "the file before it is still on screen");
+        app.close_view(0);
+        frame_with(&ctx, &mut app, vec![]);
+        assert!(server.analog_released().is_some(), "the read is let go");
+        app.reopen_layout_item_with_context(&ctx);
+        assert_eq!(app.view().target(), Some(next.memory_key().as_path()));
+        frame_with(&ctx, &mut app, vec![]);
+        let key = next.memory_key();
+        app.ssh.fake_marker_reply(server.opened().0, next, full(key.to_str().unwrap()));
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(app.view().path(), Some(key.as_path()));
+        let name = format!("local file before it {before_is_local}");
+        assert_eq!((app.view().pb.frame, app.view().primary), (0, None), "{name}");
+        assert!(shows_the_whole_motion(&ctx, &mut app), "{name}");
+    }
+}
+
+/// A batch goes to another slot when its own is taken, and its file is read again or shared. The
+/// view of `a` in it had no camera of its own, but the file has an older view.
+#[test]
+fn a_batch_reopened_without_a_camera_takes_the_older_view_of_the_file() {
+    for open_elsewhere in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("batch_without_camera");
+        let files = take_files(&dir, &["a.takm", "b.takm", "c.takm"]);
+        let mut app = empty_app(&ctx);
+        let older = look_at(&ctx, &mut app, &files[0], 0.4, 7).0;
+        app.open(&ctx, files[1].clone());
+        arrive_in(&ctx, &mut app);
+        // Shift+F during the preview, then the full motion cannot be read.
+        app.open(&ctx, files[0].clone());
+        preview_in(&ctx, &mut app, still);
+        app.fit_all();
+        preview_in(&ctx, &mut app, sparse);
+        app.view().held.as_ref().unwrap().send(views::LoadMsg::Markers(Err("damaged".into()))).unwrap();
+        frame_with(&ctx, &mut app, vec![]);
+        app.view_mut().pb.set_frame(3, 0.0);
+        app.view_mut().select(0, false);
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(app.view().spot().unwrap().distance, 0.0);
+        let tab = app.layout_tabs.active_id().unwrap();
+        if open_elsewhere {
+            app.new_layout_tab();
+            app.open(&ctx, files[0].clone());
+            arrive_in(&ctx, &mut app);
+            assert_eq!(app.view().cam, older);
+            app.switch_layout_tab_internal(tab);
+        }
+        app.open_side(&ctx, files[1].clone());
+        arrive_in(&ctx, &mut app);
+        let row = app.editor_rows().into_iter().find(|row| row.tab_id == tab && row.slot == 0).unwrap();
+        app.begin_editor_batch(&ctx, BTreeSet::from([row]));
+        assert_eq!(app.open_views(), [1]);
+        app.open_side(&ctx, files[2].clone());
+        arrive_in(&ctx, &mut app);
+        assert_eq!(app.views[0].path(), Some(files[2].as_path()));
+        reopen_key(&ctx, &mut app);
+        assert_eq!(app.open_views(), [0, 1, 2]);
+        app.activate(2);
+        assert_eq!((app.view().target(), app.view().loading.is_none()), (Some(files[0].as_path()), open_elsewhere));
+        if !open_elsewhere { arrive_in(&ctx, &mut app); }
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(looking(&app), (older, 3), "open elsewhere {open_elsewhere}");
+        assert_eq!(app.view().primary, Some(0));
+    }
+}
+
+/// Turned during the preview, closed with the view or with its whole tab, then Ctrl+Shift+T.
+#[test]
+fn a_view_moved_during_the_preview_comes_back_after_it_was_closed() {
+    for whole_tab in [false, true] {
+        for moved in [true, false] {
+            let ctx = egui::Context::default();
+            let dir = comment_dir("moved_and_reopened");
+            let files = take_files(&dir, &["a.takm", "b.takm"]);
+            let mut app = first_still(&ctx, &files);
+            if moved {
+                let at = app.view().scene_rect.center();
+                drag_with(&ctx, &mut app, at, at + egui::vec2(60.0, 20.0), egui::PointerButton::Secondary);
+            }
+            preview_in(&ctx, &mut app, sparse);
+            app.view_mut().pb.set_frame(6, 0.0);
+            app.view_mut().select(1, false);
+            frame_with(&ctx, &mut app, vec![]);
+            let left = app.view().cam;
+            if !whole_tab {
+                app.open_side(&ctx, files[1].clone());
+                arrive_in(&ctx, &mut app);
+            }
+            app.close_view(0);
+            assert_eq!(app.layout_tabs.tabs().is_empty(), whole_tab);
+            frame_with(&ctx, &mut app, vec![]);
+            reopen_key(&ctx, &mut app);
+            app.activate(0);
+            app.promote_shared_waiter(&ctx, &files[0]);
+            frame_with(&ctx, &mut app, vec![]);
+            read_again(&ctx, &mut app, &files);
+            let name = format!("whole tab {whole_tab}, moved {moved}");
+            if moved { assert_eq!(app.view().cam, left, "{name}"); } else { assert!(shows_the_whole_motion(&ctx, &mut app), "{name}"); }
+            assert_eq!((app.view().pb.frame, app.view().primary), (6, Some(1)), "{name}");
+        }
+    }
+}
+
+/// Plate `P1` was chosen in the tab, `P2` in the file's older view, which gives only its camera.
+#[test]
+fn a_tab_without_a_camera_keeps_its_own_plate() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("own_plate");
+    let files = take_files(&dir, &["a.takm"]);
+    let mut app = empty_app(&ctx);
+    let older = look_at(&ctx, &mut app, &files[0], 0.4, 7).0;
+    app.sync_settings();
+    let mut settings = app.settings.clone();
+    settings.file_memory[0].plate = Some("P2".into());
+    let own = settings.layout_tabs.as_mut().unwrap()[0].views[0].spot.as_mut().unwrap();
+    (own.distance, own.frame, own.plate) = (0.0, 3, Some("P1".into()));
+    let mut storage = FileLike::default();
+    eframe::set_value(&mut storage, eframe::APP_KEY, &settings);
+    let mut again = TakViewerApp::build(&ctx, Some(&storage), vec![], None, None);
+    again.hold_loads = true;
+    read_by_the_test(again.view_mut());
+    let data = views::sample_with_plates(files[0].to_str().unwrap(), &["M", "N"]);
+    again.view().held.as_ref().unwrap().send(views::LoadMsg::Markers(Ok((data, vec![])))).unwrap();
+    frame_with(&ctx, &mut again, vec![]);
+    let view = again.view();
+    let plate = view.plate.map(|plate| view.data.as_ref().unwrap().plates[plate].name.as_str());
+    assert_eq!((plate, looking(&again)), (Some("P1"), (older, 3)));
+}
+
+/// Nothing to fit: Shift+F changes nothing, and the view turned by hand is remembered.
+#[test]
+fn shift_f_without_positions_keeps_a_view_turned_by_hand() {
+    let turn = |ctx: &egui::Context, app: &mut TakViewerApp| {
+        let at = app.view().scene_rect.center();
+        drag_with(ctx, app, at, at + egui::vec2(60.0, 20.0), egui::PointerButton::Secondary);
+        app.view().cam
+    };
+    for (seen_before, by_menu) in [(false, false), (true, false), (false, true)] {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("no_positions_shift_f");
+        let files = take_files(&dir, &["a.takm", "b.takm"]);
+        let mut app = empty_app(&ctx);
+        let read = |app: &mut TakViewerApp| {
+            app.open(&ctx, files[1].clone());
+            let empty = ViewData::build(walk(files[1].to_str().unwrap(), &[]));
+            app.view().held.as_ref().unwrap().send(views::LoadMsg::Markers(Ok((empty, vec![])))).unwrap();
+            frame_with(&ctx, app, vec![]);
+        };
+        read(&mut app);
+        if seen_before {
+            app.view_mut().cam.yaw += 0.2;
+            look_at(&ctx, &mut app, &files[0], 0.4, 7);
+            read(&mut app);
+        }
+        let turned = turn(&ctx, &mut app);
+        if by_menu { app.fit_all(); } else { graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::SHIFT); }
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(app.view().cam, turned, "nothing to fit");
+        app.open(&ctx, files[0].clone());
+        let spot = views::recall(&app.settings.file_memory, &files[1]).unwrap();
+        assert_eq!((spot.yaw, spot.distance), (turned.yaw, turned.distance), "seen before {seen_before}, by menu {by_menu}");
+    }
+    // A preview without positions: the full motion is still to come, and Shift+F asks for it.
+    let ctx = egui::Context::default();
+    let dir = comment_dir("no_positions_yet");
+    let files = take_files(&dir, &["a.takm"]);
+    let mut app = empty_app(&ctx);
+    app.open(&ctx, files[0].clone());
+    preview_in(&ctx, &mut app, |path| ViewData::build_local_preview(walk(path, &[]), 0, vec![vec![(0, 9)]; 2], true));
+    assert!(app.view().data.as_ref().unwrap().bounds.is_none());
+    turn(&ctx, &mut app);
+    graph_convenience_tap(&ctx, &mut app, Key::F, Modifiers::SHIFT);
+    frame_with(&ctx, &mut app, vec![]);
+    arrive_in(&ctx, &mut app);
+    assert!(shows_the_whole_motion(&ctx, &mut app));
+}

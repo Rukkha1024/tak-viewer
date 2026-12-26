@@ -45,6 +45,28 @@ fn an_edit_puts_another_cell_under_the_clicked_place() {
     }
 }
 
+/// Click and Delete arrive in one pass: the cell under this click decides, not the one before.
+#[test]
+fn click_and_delete_in_one_pass_act_on_the_clicked_cell() {
+    for (before, at, runs) in [(1, 0, true), (0, 1, false)] {
+        let ctx = egui::Context::default();
+        let mut app = cells_app(&ctx, false);
+        app.views[0].select(0, false);
+        app.views[0].graph.layout = Some(cells_markers(&app, &[0, 1]));
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+        let place = cells_plot(&ctx, &app, before).center();
+        click_at(&ctx, &mut app, place);
+        assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0, before));
+        app.takm_note = None;
+        let mut events = delete_focus_click(cells_plot(&ctx, &app, at).center());
+        events.push(delete_focus_event());
+        frame_with(&ctx, &mut app, events);
+        assert_eq!(key_focus::target(&ctx), key_focus::Target::Graph(0, at));
+        assert_eq!(app.marker_job_running(0), runs, "cell {at} clicked, marker 0 selected");
+        assert_eq!(app.takm_note.as_ref().is_some_and(|(note, _)| note.contains("누른 그래프의 마커와 달라서")), !runs);
+    }
+}
+
 /// × on the LHEE cell: RHEE's cell moves up to its place, without the click.
 #[test]
 fn closing_a_cell_gives_its_click_to_no_other() {

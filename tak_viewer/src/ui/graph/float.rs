@@ -195,7 +195,7 @@ pub struct Graph<'a> {
     /// v0.27.0, a marker graph of several markers: their names, shown in the name tag instead of
     /// `name` (`multi_tag`). Empty = one marker or a plate: the tag as before.
     pub keys: &'a [graph::Key<'a>],
-    /// How many selected markers the graph leaves out (`panels::GRAPH_MAX`): the tag ends with
+    /// How many selected markers the graph leaves out (`lanes::GRAPH_MAX`): the tag ends with
     /// "선택 N개 중 8개".
     pub left_out: usize,
 }
@@ -223,10 +223,10 @@ const KEY_SEP: f32 = 10.0;
 fn multi_tag(painter: &egui::Painter, keys: &[graph::Key<'_>], left_out: usize, max_w: f32) -> MultiTag {
     let font = FontId::proportional(12.0);
     let total = keys.len() + left_out;
-    let note = (left_out > 0).then(|| painter.layout_no_wrap(crate::ui::panels::left_out_text(keys.len(), total), font.clone(), theme::TEXT));
+    let note = (left_out > 0).then(|| painter.layout_no_wrap(graph::lanes::left_out_text(keys.len(), total), font.clone(), theme::TEXT));
     let note_w = note.as_ref().map_or(0.0, |g| KEY_SEP + g.size().x);
     let plus_w = |n: usize| painter.layout_no_wrap(format!("+{n}"), font.clone(), theme::TEXT).size().x + KEY_SEP;
-    let dot = painter.layout_no_wrap(crate::ui::panels::NAME_SEP.to_owned(), font.clone(), theme::TEXT_DIM);
+    let dot = painter.layout_no_wrap(graph::lanes::NAME_SEP.to_owned(), font.clone(), theme::TEXT_DIM);
     let sep_w = KEY_GAP + dot.size().x + KEY_GAP;
     let mut x = 8.0;
     let (mut names, mut seps) = (Vec::new(), Vec::new());
@@ -507,9 +507,9 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
 
     if open {
         if matches!(kind, Kind::Plate { .. }) {
-            crate::app::input::key_focus::region(ui, rect.intersect(clip), crate::app::input::key_focus::Target::Blocked);
+            crate::ui::key_focus::region(ui, rect.intersect(clip), crate::ui::key_focus::Target::Blocked);
         } else {
-            crate::app::input::key_focus::region(ui, hover_rect.intersect(clip), crate::app::input::key_focus::Target::Markers(slot));
+            crate::ui::key_focus::region(ui, hover_rect.intersect(clip), crate::ui::key_focus::Target::Markers(slot));
         }
         let plot_height = rect.height() - graph::NAV_H;
         let lane_h = plot_height / g.lanes.len().max(1) as f32;
@@ -529,7 +529,7 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
         out.goto = ui
             .allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(clip);
-                graph::show(ui, plot_id, lanes, first, last, frame, gaps, lane_h, &look, Some(drawn), spans)
+                graph::show(ui, plot_id, lanes, first, last, frame, gaps, lane_h, &look, drawn, spans)
             })
             .inner;
         painter.rect_stroke(rect, 2.0, edge);
@@ -537,7 +537,7 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
 
     // Name tag: the handle. The same tag on the open graph and when folded.
     let tag_rect = Rect::from_min_size(tag_min, vec2(if hot { full_w } else { plain_w }, TAG_H));
-    crate::app::input::key_focus::region(ui, tag_rect, crate::app::input::key_focus::Target::Blocked);
+    crate::ui::key_focus::region(ui, tag_rect, crate::ui::key_focus::Target::Blocked);
     let handle = Rect::from_min_size(tag_min, vec2(plain_w, TAG_H));
     let tag = ui.interact(handle, id.with("tag"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Grab);
     // The corner keeps its distance to the mouse from where the tag was pressed.
@@ -625,7 +625,7 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
 
     if open {
         for (name, r, edges, cursor) in handles {
-            crate::app::input::key_focus::region(ui, clear_of(r, view_tag).intersect(clip), crate::app::input::key_focus::Target::Blocked);
+            crate::ui::key_focus::region(ui, clear_of(r, view_tag).intersect(clip), crate::ui::key_focus::Target::Blocked);
             let resp = ui.interact(clear_of(r, view_tag), id.with(name), Sense::drag()).on_hover_cursor(cursor);
             if resp.dragged() {
                 ui.ctx().set_cursor_icon(cursor);

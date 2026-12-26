@@ -192,8 +192,8 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     let (mut loading, mut playing): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     // The app UI part of each playing frame (the rest is tessellation).
     let mut playing_ui: Vec<f64> = Vec::new();
-    // Playing frames until every graph was complete (v0.27.0 speed fix: the markers past a
-    // frame's graph work come in the next frames, `graph::spend`).
+    // Playing frames until every graph was complete (v0.27.0 speed fix: the pictures past a
+    // frame's graph work come in the next frames, `ui/graph/curves.rs`).
     let mut complete: Option<usize> = None;
     let mut trace = BenchTrace::new(BENCH_TRACE.load(std::sync::atomic::Ordering::Relaxed), frames);
     let mut pattern_results = None;

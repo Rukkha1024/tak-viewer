@@ -1,7 +1,8 @@
 //! Everything drawn on screen. Data comes from `tak_core`; these files only draw and handle input.
 //!
 //! - `scene`: 3D viewport (floor, markers, sticks, plates, selection, HUD) and click picking.
-//! - `panels`: Labels, selected marker, its graph pane, devices, timeline, transport bar.
+//! - `panels`: rows, folds and selection of the marker lists, and the selected marker.
+//! - `playback`: timeline, Comment band and buttons under each 3D view.
 //! - `graph`: Motive Graph View lanes (X/Y/Z).
 //! - `graph_float`: the selected marker's graph floating over its 3D view (name tag handle,
 //!   move, resize, fold, back to the pane).
@@ -13,8 +14,11 @@
 //! - `c3d_export` and `folder_browser`: the export window, its lower and its folder part.
 //! - `dock`: pane layout (VS Code arrangement, side toggles, drag titles to move panes; saved
 //!   with the settings) and the tab look.
+//! - `key_focus`: the region clicked last, which owns Delete and the list keys, and open popups.
+//! - `action_queue`: widget events on their way to the action log.
 //! - `theme`: all colors and fonts (VS Code frame, Motive inside; `apps/docs/design.md`).
 pub(crate) mod c3d_export;
+pub(crate) mod action_queue;
 pub mod channel_names;
 pub mod comment_list;
 pub mod dock;
@@ -26,9 +30,11 @@ pub mod graph;
 use self::graph::float as graph_float;
 pub(crate) mod help_window;
 mod input;
+pub(crate) mod key_focus;
 pub mod labeling;
 pub mod marker_order;
 pub mod panels;
+pub mod playback;
 pub mod scene;
 pub mod scrub;
 pub mod theme;

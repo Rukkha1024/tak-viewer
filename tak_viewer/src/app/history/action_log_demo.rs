@@ -143,7 +143,7 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
 
     demo.key(Key::Space, Modifiers::NONE)?;
     let scene = demo.app.view().scene_rect;
-    let seek = Pos2::new(scene.left() + scene.width() * 0.25, scene.bottom() + 4.0 + panels::SEEK_H / 2.0);
+    let seek = Pos2::new(scene.left() + scene.width() * 0.25, scene.bottom() + 4.0 + playback::SEEK_H / 2.0);
     demo.click(seek)?;
     if !demo.app.view().pb.playing {
         return Err("Timeline click interrupted playback".into());

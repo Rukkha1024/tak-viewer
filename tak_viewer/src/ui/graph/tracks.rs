@@ -1,6 +1,8 @@
 //! Tracks shows sample presence using the display model's prepared marker runs.
 use super::{paint_selection, paint_spans, select_drag, theme, RangeDragAxis, ViewRange};
-use crate::ui::panels::{self, ListSelectionState, SelectionGesture, SpanCache};
+use super::lanes::SpanCache;
+use crate::ui::panels::{ListSelectionState, SelectionGesture};
+use crate::ui::playback::ordered_range;
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Id, Rect, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -70,7 +72,7 @@ impl State {
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, handle))
         {
-            crate::model::views::drop_later(self.order.replace(handle.clone()));
+            crate::platform::work_queue::drop_later(self.order.replace(handle.clone()));
             self.last_primary = None;
             if handle.get().is_none() {
                 let data = data.clone();
@@ -335,7 +337,7 @@ pub(crate) fn input(
     vr.navigate(full, plot, None, pan);
     for response in [&rows, &range_strip] {
         if response.dragged_by(egui::PointerButton::Secondary) && ui.is_enabled()
-            && ui.input(|i| i.modifiers.is_none()) && !crate::app::input::key_focus::keys_blocked(ui.ctx()) {
+            && ui.input(|i| i.modifiers.is_none()) && !crate::ui::key_focus::keys_blocked(ui.ctx()) {
             if let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|p| plot.contains(*p) || band.contains(*p)) {
                 if super::time_drag(ui, id.with("tracks"), origin, response) {
                     zoom_time(&mut vr, origin.x, response.drag_delta().x * 6.0);
@@ -569,7 +571,7 @@ pub(crate) fn parse_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
 }
 
 pub(crate) fn set_zoom(ctx: &egui::Context, file_id: usize, (a, b): (i64, i64), data: &ViewData) {
-    let (a, b) = panels::ordered_range(a, b, data.start_frame, data.end_frame);
+    let (a, b) = ordered_range(a, b, data.start_frame, data.end_frame);
     ctx.data_mut(|d| d.insert_temp(graph_id(file_id), ViewRange::full(a, b)));
 }
 

@@ -21,6 +21,7 @@ pub const REMOTE_DRAG_NOTE: &str =
     "원격 파일은 끌어 놓을 수 없어요. 눌러서 열거나 Ctrl+클릭으로 옆 화면에 열어 주세요.";
 pub const LOST_NOTE: &str = "연결이 끊겼어요. 받은 마커는 계속 볼 수 있어요.";
 pub const CHANGED_NOTE: &str = "서버의 파일이 바뀌었어요. 다시 열면 처음부터 읽어요.";
+const ENDED_NOTE: &str = "SSH 연결이 끝났어요. 다시 연결해 주세요.";
 
 static DEMO_STATE: OnceLock<String> = OnceLock::new();
 pub fn set_demo_state(state: &str) {
@@ -300,6 +301,26 @@ struct Operation {
 struct WorkerHandle {
     tx: Sender<Command>,
     operations: HashMap<u64, Operation>,
+}
+
+impl WorkerHandle {
+    /// Send one request and keep the token that cancels it. An ended worker registers nothing.
+    fn submit(&mut self, id: u64, kind: OperationKind, command: impl FnOnce(CancelToken) -> Command) -> Result<(), &'static str> {
+        let cancel = CancelToken::default();
+        self.tx.send(command(cancel.clone())).map_err(|_| ENDED_NOTE)?;
+        self.operations.insert(id, Operation { cancel, kind });
+        Ok(())
+    }
+
+    /// Cancel every request and report the opens among them. Only `disconnect` also sends `Stop`.
+    fn cancel_operations(&mut self, emitted: &mut Vec<SshEvent>) {
+        for (id, op) in self.operations.drain() {
+            op.cancel.cancel();
+            if op.kind == OperationKind::Open {
+                emitted.push(SshEvent::Cancelled { request_id: id });
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -638,13 +659,8 @@ impl SshManager {
     pub fn disconnect(&mut self, alias: &str) {
         if let Some(host) = self.hosts.iter_mut().find(|h| h.alias == alias) {
             host.generation = host.generation.wrapping_add(1);
-            if let Some(worker) = host.worker.take() {
-                for (id, op) in worker.operations {
-                    op.cancel.cancel();
-                    if op.kind == OperationKind::Open {
-                        self.emitted.push(SshEvent::Cancelled { request_id: id });
-                    }
-                }
+            if let Some(mut worker) = host.worker.take() {
+                worker.cancel_operations(&mut self.emitted);
                 let _ = worker.tx.send(Command::Stop);
             }
             host.state = HostState::Off;
@@ -667,25 +683,8 @@ impl SshManager {
         let worker = host
             .worker
             .as_mut()
-            .ok_or("SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        let cancel = CancelToken::default();
-        worker
-            .tx
-            .send(Command::Open {
-                id,
-                location,
-                cancel: cancel.clone(),
-                full,
-                frame,
-            })
-            .map_err(|_| "SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        worker.operations.insert(
-            id,
-            Operation {
-                cancel,
-                kind: OperationKind::Open,
-            },
-        );
+            .ok_or(ENDED_NOTE)?;
+        worker.submit(id, OperationKind::Open, |cancel| Command::Open { id, location, cancel, full, frame })?;
         Ok(id)
     }
 
@@ -694,10 +693,7 @@ impl SshManager {
         let id = self.id();
         let worker = self.hosts.iter_mut().find(|h| h.alias == location.host && h.state == HostState::Connected)
             .and_then(|h| h.worker.as_mut()).ok_or("연결이 끊겼어요. EMG를 읽으려면 다시 연결해 주세요.")?;
-        let cancel = CancelToken::default();
-        worker.tx.send(Command::Analog { id, location, target, cancel: cancel.clone() })
-            .map_err(|_| "SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        worker.operations.insert(id, Operation { cancel, kind: OperationKind::Open });
+        worker.submit(id, OperationKind::Open, |cancel| Command::Analog { id, location, target, cancel })?;
         Ok(id)
     }
 
@@ -717,10 +713,8 @@ impl SshManager {
             if host.state != HostState::Connected || !worker.operations.is_empty() || host.progress_visible.is_empty() { continue; }
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            let cancel = CancelToken::default();
-            if worker.tx.send(Command::ProgressRead { id, paths: std::mem::take(&mut host.progress_visible), cancel: cancel.clone() }).is_ok() {
-                worker.operations.insert(id, Operation { cancel, kind: OperationKind::Progress });
-            }
+            let paths = std::mem::take(&mut host.progress_visible);
+            let _ = worker.submit(id, OperationKind::Progress, |cancel| Command::ProgressRead { id, paths, cancel });
             // At most one new batch per frame, even with many hosts.
             break;
         }
@@ -751,11 +745,9 @@ impl SshManager {
         if worker.operations.values().any(|op| op.kind != OperationKind::Progress) {
             return Err("서버 작업이 끝난 뒤 진행 상태를 바꿔 주세요.".into());
         }
-        let cancel = CancelToken::default();
         let (reply, rx) = mpsc::channel();
-        worker.tx.send(Command::ProgressWrite { id, location, source, use_open, before, after, reply, cancel: cancel.clone() })
-            .map_err(|_| "SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        worker.operations.insert(id, Operation { cancel, kind: OperationKind::ProgressWrite });
+        worker.submit(id, OperationKind::ProgressWrite, |cancel|
+            Command::ProgressWrite { id, location, source, use_open, before, after, reply, cancel })?;
         Ok(rx)
     }
 
@@ -766,11 +758,8 @@ impl SshManager {
         let id = self.id();
         let worker = self.hosts.iter_mut().find(|h| h.alias == location.host && h.state == HostState::Connected)
             .and_then(|h| h.worker.as_mut()).ok_or("SSH를 다시 연결한 뒤 .takm으로 저장해 주세요.")?;
-        let cancel = CancelToken::default();
         let (reply, rx) = mpsc::channel();
-        worker.tx.send(Command::Convert { id, location, reply, cancel: cancel.clone() })
-            .map_err(|_| "SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        worker.operations.insert(id, Operation { cancel, kind: OperationKind::Open });
+        worker.submit(id, OperationKind::Open, |cancel| Command::Convert { id, location, reply, cancel })?;
         Ok(rx)
     }
 
@@ -786,11 +775,9 @@ impl SshManager {
         let document=self.documents.get(&location).cloned().ok_or("원격 편집 자료가 없어요. 파일을 다시 열어 주세요.")?;
         let worker = self.hosts.iter_mut().find(|h| h.alias == location.host && h.state == HostState::Connected)
             .and_then(|h| h.worker.as_mut()).ok_or("서버에 저장하려면 다시 연결해 주세요.")?;
-        let cancel = CancelToken::default();
         let (reply, rx) = mpsc::channel();
-        worker.tx.send(Command::Write { id, location, snapshot, events, data, document, reply, cancel: cancel.clone() })
-            .map_err(|_| "SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        worker.operations.insert(id, Operation { cancel, kind: OperationKind::Open });
+        worker.submit(id, OperationKind::Open, |cancel|
+            Command::Write { id, location, snapshot, events, data, document, reply, cancel })?;
         Ok(rx)
     }
 
@@ -824,24 +811,8 @@ impl SshManager {
         let worker = host
             .worker
             .as_mut()
-            .ok_or("SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        let cancel = CancelToken::default();
-        worker
-            .tx
-            .send(Command::List {
-                id,
-                path: path.clone(),
-                navigate,
-                cancel: cancel.clone(),
-            })
-            .map_err(|_| "SSH 연결이 끝났어요. 다시 연결해 주세요.")?;
-        worker.operations.insert(
-            id,
-            Operation {
-                cancel,
-                kind: OperationKind::List,
-            },
-        );
+            .ok_or(ENDED_NOTE)?;
+        worker.submit(id, OperationKind::List, |cancel| Command::List { id, path: path.clone(), navigate, cancel })?;
         if navigate {
             host.path = path.clone();
             host.path_input = path.clone();
@@ -1095,13 +1066,8 @@ impl SshManager {
                     if !cancelled {
                         host.note = Some(LOST_NOTE.into());
                     }
-                    if let Some(worker) = host.worker.take() {
-                        for (id, op) in worker.operations {
-                            op.cancel.cancel();
-                            if op.kind == OperationKind::Open {
-                                self.emitted.push(SshEvent::Cancelled { request_id: id });
-                            }
-                        }
+                    if let Some(mut worker) = host.worker.take() {
+                        worker.cancel_operations(&mut self.emitted);
                     }
                 }
                 WorkerEvent::Aliases(_) => unreachable!(),
@@ -1371,6 +1337,44 @@ fn classify_error(error: &str) -> (SshErrorKind, String) {
     }
 }
 
+/// Answer one folder request. `false` ends the worker: cancelled, lost, or nobody listens.
+fn answer_listing(emit: &impl Fn(WorkerEvent) -> bool, id: u64, requested: String, navigate: bool,
+    cancel: &CancelToken, result: Result<DirectoryListing, String>, received: u64) -> bool {
+    emit(WorkerEvent::Metrics(received));
+    if cancel.is_cancelled() {
+        emit(WorkerEvent::Stopped { cancelled: true });
+        return false;
+    }
+    let lost = result
+        .as_ref()
+        .err()
+        .is_some_and(|error| classify_error(error).0 == SshErrorKind::Lost);
+    let result = result.map_err(|error| classify_error(&error).1);
+    if !emit(WorkerEvent::Listed { id, requested, navigate, result }) {
+        return false;
+    }
+    if lost {
+        emit(WorkerEvent::Error { id: None, message: LOST_NOTE.into(), kind: SshErrorKind::Lost });
+        emit(WorkerEvent::Stopped { cancelled: false });
+    }
+    !lost
+}
+
+/// End one failed read. `false` ends the worker: cancelled, connection lost, or file changed.
+fn finish_error(emit: &impl Fn(WorkerEvent) -> bool, id: u64, cancel: &CancelToken, error: &str) -> bool {
+    if cancel.is_cancelled() {
+        emit(WorkerEvent::Stopped { cancelled: true });
+        return false;
+    }
+    let (kind, message) = classify_error(error);
+    emit(WorkerEvent::Error { id: Some(id), message, kind });
+    let ended = matches!(kind, SshErrorKind::Lost | SshErrorKind::Changed);
+    if ended {
+        emit(WorkerEvent::Stopped { cancelled: false });
+    }
+    !ended
+}
+
 fn host_worker(
     alias: String,
     platform: String,
@@ -1419,31 +1423,7 @@ fn host_worker(
         return;
     }
     let result = session.list(&initial_path, &connect_cancel).and_then(parse_listing);
-    emit(WorkerEvent::Metrics(session.received_bytes()));
-    if connect_cancel.is_cancelled() {
-        emit(WorkerEvent::Stopped { cancelled: true });
-        return;
-    }
-    let lost = result
-        .as_ref()
-        .err()
-        .is_some_and(|error| classify_error(error).0 == SshErrorKind::Lost);
-    let result = result.map_err(|error| classify_error(&error).1);
-    if !emit(WorkerEvent::Listed {
-        id: connect_id,
-        requested: initial_path,
-        navigate: true,
-        result,
-    }) {
-        return;
-    }
-    if lost {
-        emit(WorkerEvent::Error {
-            id: None,
-            message: LOST_NOTE.into(),
-            kind: SshErrorKind::Lost,
-        });
-        emit(WorkerEvent::Stopped { cancelled: false });
+    if !answer_listing(&emit, connect_id, initial_path, true, &connect_cancel, result, session.received_bytes()) {
         return;
     }
     let mut analog: VecDeque<(u64, RemoteLocation, RemoteTake, AnalogTarget, CancelToken, AnalogStage)> =
@@ -1555,31 +1535,7 @@ fn host_worker(
                     return;
                 }
                 let result = session.list(&path, &cancel).and_then(parse_listing);
-                emit(WorkerEvent::Metrics(session.received_bytes()));
-                if cancel.is_cancelled() {
-                    emit(WorkerEvent::Stopped { cancelled: true });
-                    return;
-                }
-                let lost = result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| classify_error(error).0 == SshErrorKind::Lost);
-                let result = result.map_err(|error| classify_error(&error).1);
-                if !emit(WorkerEvent::Listed {
-                    id,
-                    requested: path,
-                    navigate,
-                    result,
-                }) {
-                    return;
-                }
-                if lost {
-                    emit(WorkerEvent::Error {
-                        id: None,
-                        message: LOST_NOTE.into(),
-                        kind: SshErrorKind::Lost,
-                    });
-                    emit(WorkerEvent::Stopped { cancelled: false });
+                if !answer_listing(&emit, id, path, navigate, &cancel, result, session.received_bytes()) {
                     return;
                 }
             }
@@ -1691,18 +1647,7 @@ fn host_worker(
                         }
                     }
                     Err(error) => {
-                        if cancel.is_cancelled() {
-                            emit(WorkerEvent::Stopped { cancelled: true });
-                            return;
-                        }
-                        let (kind, message) = classify_error(&error);
-                        emit(WorkerEvent::Error {
-                            id: Some(id),
-                            message,
-                            kind,
-                        });
-                        if matches!(kind, SshErrorKind::Lost | SshErrorKind::Changed) {
-                            emit(WorkerEvent::Stopped { cancelled: false });
+                        if !finish_error(&emit, id, &cancel, &error) {
                             return;
                         }
                     }
@@ -1825,18 +1770,7 @@ fn host_worker(
                         emit(WorkerEvent::Done(id));
                     }
                     Err(error) => {
-                        if cancel.is_cancelled() {
-                            emit(WorkerEvent::Stopped { cancelled: true });
-                            return;
-                        }
-                        let (kind, message) = classify_error(&error);
-                        emit(WorkerEvent::Error {
-                            id: Some(id),
-                            message,
-                            kind,
-                        });
-                        if matches!(kind, SshErrorKind::Lost | SshErrorKind::Changed) {
-                            emit(WorkerEvent::Stopped { cancelled: false });
+                        if !finish_error(&emit, id, &cancel, &error) {
                             return;
                         }
                     }
@@ -2304,6 +2238,156 @@ mod tests {
             [SshEvent::Cancelled { request_id: 7 }]
         ));
         assert_eq!(manager.hosts[0].state, HostState::Off);
+    }
+
+    /// A connected host whose worker is this receiver.
+    fn manager_with_worker() -> (SshManager, Receiver<Command>) {
+        let mut manager = SshManager::new(&egui::Context::default(), HashMap::new());
+        let mut host = Host::new("lab".into());
+        let (tx, rx) = mpsc::channel();
+        host.state = HostState::Connected;
+        host.worker = Some(WorkerHandle { tx, operations: HashMap::new() });
+        manager.hosts.push(host);
+        (manager, rx)
+    }
+
+    #[test]
+    fn requests_share_their_token_and_an_ended_worker_registers_nothing() {
+        type Request<'a> = &'a dyn Fn(&mut SshManager) -> Result<(), String>;
+        let location = RemoteLocation { host: "lab".into(), path: "/data/a.takm".into() };
+        let target = crate::model::views::sample_data("test.tak", &["marker"]).analog_target();
+        let requests: [(OperationKind, Request); 6] = [
+            (OperationKind::Open, &|m| m.open_at(location.clone(), None).map(drop)),
+            (OperationKind::Open, &|m| m.request_analog(location.clone(), target.clone()).map(drop)),
+            (OperationKind::Open, &|m| m.convert(location.clone()).map(drop)),
+            (OperationKind::ProgressWrite, &|m| m.write_progress(location.clone(), None, Some(2), false).map(drop)),
+            (OperationKind::List, &|m| m.navigate("lab", "/data".into())),
+            // The badge reader has nobody to tell. It only forgets the batch.
+            (OperationKind::Progress, &|m| {
+                m.hosts[0].progress_visible.push("/data/a.takm".into());
+                m.finish_progress_frame(false);
+                Ok(())
+            }),
+        ];
+        for (at, (kind, request)) in requests.iter().enumerate() {
+            let (mut manager, rx) = manager_with_worker();
+            request(&mut manager).unwrap();
+            let (id, cancel) = match rx.try_recv().unwrap() {
+                Command::Open { id, cancel, .. } | Command::Analog { id, cancel, .. }
+                | Command::Convert { id, cancel, .. } | Command::ProgressWrite { id, cancel, .. }
+                | Command::List { id, cancel, .. } | Command::ProgressRead { id, cancel, .. } => (id, cancel),
+                _ => panic!("request {at} sent another command"),
+            };
+            let operations = &manager.hosts[0].worker.as_ref().unwrap().operations;
+            assert!(operations.len() == 1 && operations[&id].kind == *kind, "request {at}");
+            assert!(!cancel.is_cancelled());
+            manager.cancel_request(id);
+            assert!(cancel.is_cancelled() && !manager.is_busy(), "request {at}");
+
+            let (mut manager, rx) = manager_with_worker();
+            drop(rx);
+            let refused = request(&mut manager).err();
+            assert_eq!(refused.as_deref(), (*kind != OperationKind::Progress).then_some(ENDED_NOTE), "request {at}");
+            assert!(!manager.is_busy() && manager.hosts[0].listings.is_empty(), "request {at}");
+            assert!(manager.drain_events().is_empty(), "request {at}");
+        }
+    }
+
+    #[test]
+    fn loss_and_disconnect_cancel_the_same_requests_but_only_disconnect_sends_stop() {
+        let location = RemoteLocation { host: "lab".into(), path: "/data/a.takm".into() };
+        for lost in [true, false] {
+            let (mut manager, rx) = manager_with_worker();
+            let opens = [manager.open_at(location.clone(), None).unwrap(), manager.open_at(location.clone(), None).unwrap()];
+            manager.navigate("lab", "/data".into()).unwrap();
+            let end = |manager: &SshManager| manager.tx.send(Envelope {
+                host: "lab".into(), generation: 0, event: WorkerEvent::Stopped { cancelled: false },
+            }).unwrap();
+            if lost { end(&manager); } else { manager.disconnect("lab"); }
+            let mut cancelled: Vec<_> = manager.drain_events().into_iter().map(|event| match event {
+                SshEvent::Cancelled { request_id } => request_id,
+                _ => panic!("only cancelled opens are reported"),
+            }).collect();
+            cancelled.sort_unstable();
+            assert_eq!(cancelled, opens);
+            let mut stops = 0;
+            for command in rx.try_iter() {
+                match command {
+                    Command::Open { cancel, .. } | Command::List { cancel, .. } => assert!(cancel.is_cancelled()),
+                    Command::Stop => stops += 1,
+                    _ => panic!("unexpected command"),
+                }
+            }
+            assert_eq!(stops, usize::from(!lost));
+            // The end of a worker that was already disconnected belongs to an old generation.
+            if !lost { end(&manager); }
+            assert!(manager.drain_events().is_empty());
+            let host = &manager.hosts[0];
+            let after = (host.state, host.note.as_deref(), host.generation, host.worker.is_none());
+            assert_eq!(after, if lost { (HostState::Lost, Some(LOST_NOTE), 0, true) } else { (HostState::Off, None, 1, true) });
+        }
+    }
+
+    /// Run one worker answer on a local channel. Returns whether the worker goes on and what it sent.
+    fn answers(listening: bool, answer: impl Fn(&dyn Fn(WorkerEvent) -> bool) -> bool) -> (bool, Vec<String>) {
+        let (tx, rx) = mpsc::channel();
+        if !listening { drop(rx); }
+        let ctx = egui::Context::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let goes_on = answer(&|event| {
+            sent.borrow_mut().push(match &event {
+                WorkerEvent::Metrics(bytes) => format!("metrics {bytes}"),
+                WorkerEvent::Listed { id, result, .. } => format!("listed {id} {}", result.as_ref().map_or_else(Clone::clone, |list| list.path.clone())),
+                WorkerEvent::Error { id, message, .. } => format!("error {id:?} {message}"),
+                WorkerEvent::Stopped { cancelled } => format!("stopped {cancelled}"),
+                _ => panic!("unexpected worker event"),
+            });
+            send(&tx, &ctx, "lab", 0, event)
+        });
+        (goes_on, sent.into_inner())
+    }
+
+    #[test]
+    fn a_folder_answer_keeps_its_order_on_loss_cancel_and_a_closed_receiver() {
+        let list = |error: Option<&str>, cancelled: bool, listening: bool| {
+            let cancel = CancelToken::default();
+            if cancelled { cancel.cancel(); }
+            answers(listening, |emit| {
+                let result = error.map_or_else(|| parse_listing(serde_json::json!({"path":"/data","entries":[]})), |e| Err(e.into()));
+                answer_listing(&emit, 3, "/data".into(), true, &cancel, result, 12)
+            })
+        };
+        let sent = |rows: &[&str]| rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let failed = format!("listed 3 {}", classify_error("io_error: denied").1);
+        let lost = format!("listed 3 {LOST_NOTE}");
+        let note = format!("error None {LOST_NOTE}");
+        assert_eq!(list(None, false, true), (true, sent(&["metrics 12", "listed 3 /data"])));
+        assert_eq!(list(Some("io_error: denied"), false, true), (true, sent(&["metrics 12", &failed])));
+        assert_eq!(list(Some("EOF"), false, true), (false, sent(&["metrics 12", &lost, &note, "stopped false"])));
+        assert_eq!(list(Some("EOF"), true, true), (false, sent(&["metrics 12", "stopped true"])));
+        assert_eq!(list(None, true, true), (false, sent(&["metrics 12", "stopped true"])));
+        assert_eq!(list(None, false, false), (false, sent(&["metrics 12", "listed 3 /data"])));
+        assert_eq!(list(Some("EOF"), false, false), (false, sent(&["metrics 12", &lost])));
+    }
+
+    #[test]
+    fn a_failed_read_ends_the_worker_only_on_cancel_loss_or_a_changed_file() {
+        for listening in [true, false] {
+            for (error, cancelled, goes_on, end) in [
+                ("io_error: denied", false, true, None),
+                ("invalid TAK", false, true, None),
+                ("SSH request timed out", false, false, Some("stopped false")),
+                ("source_changed: changed", false, false, Some("stopped false")),
+                ("SSH request cancelled", true, false, Some("stopped true")),
+                ("io_error: denied", true, false, Some("stopped true")),
+            ] {
+                let cancel = CancelToken::default();
+                if cancelled { cancel.cancel(); }
+                let expected: Vec<_> = (!cancelled).then(|| format!("error Some(5) {}", classify_error(error).1))
+                    .into_iter().chain(end.map(str::to_owned)).collect();
+                assert_eq!(answers(listening, |emit| finish_error(&emit, 5, &cancel, error)), (goes_on, expected), "{error}");
+            }
+        }
     }
 
     #[test]

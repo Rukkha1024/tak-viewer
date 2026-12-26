@@ -6,6 +6,12 @@
 use serde::Serialize;
 use std::{cell::RefCell, sync::mpsc, time::Instant};
 
+/// Nearest-rank percentile of sorted values. The rank rounds up: p95 of 60 values is the 57th.
+/// None for an empty series.
+pub(crate) fn nearest_rank(sorted: &[f64], percent: usize) -> Option<f64> {
+    sorted.get((sorted.len() * percent).div_ceil(100).saturating_sub(1)).copied()
+}
+
 #[derive(Serialize)]
 pub(crate) struct PatternPhase {
     name: &'static str,
@@ -370,6 +376,15 @@ fn thread_cpu_ns() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nearest_rank_rounds_up_and_handles_empty_and_single() {
+        let sixty: Vec<f64> = (1..=60).map(f64::from).collect();
+        let ranks = [1, 50, 95, 99, 100].map(|p| nearest_rank(&sixty, p));
+        assert_eq!(ranks, [1., 30., 57., 60., 60.].map(Some));
+        assert_eq!(nearest_rank(&sixty[..59], 95), Some(57.));
+        assert_eq!(nearest_rank(&sixty[..1], 95), Some(1.));
+        assert_eq!(nearest_rank(&[], 95), None);
+    }
     #[test]
     fn detailed_trace_is_disabled_by_default_and_nested_times_do_not_double_count() {
         begin_details(false);

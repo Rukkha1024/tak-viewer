@@ -39,7 +39,7 @@ fn overlay_review_recent_batch_refuses_a_duplicate_in_another_slot() {
         overlay_arrive_at(&ctx, &mut app, 0, index, overlay_take(path, 9, 100.0));
     }
     let row = app.editor_rows().into_iter().find(|row| row.file_slot == 2).unwrap();
-    app.begin_editor_batch(&ctx, [row].into(), None);
+    app.begin_editor_batch(&ctx, [row].into());
     app.name_tag_click(0, 1, true);
     lay_over(&ctx, &mut app, &paths[2]);
     overlay_arrive(&ctx, &mut app, 0);

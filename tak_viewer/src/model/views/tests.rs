@@ -126,6 +126,8 @@ fn local_stage_failure_keeps_its_last_pose_unshareable() {
     assert!(view.pending_first_paint().is_none());
 }
 use super::*;
+use super::selection::MAX_SPOTS;
+use std::sync::atomic::Ordering;
 
 fn selection_view() -> View {
     let mut view = View::default();

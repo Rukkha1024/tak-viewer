@@ -22,7 +22,7 @@ fn overlay_review_fragmented_curves_have_a_pixel_bound_without_bridging_gaps() {
 use super::{
     conveniences, covered, end_frame, follow, input, nice_step, paint, show_select, start_frame,
     theme, thin, Drawn, Flow, Lane, LaneShapes, Look, Pair, Picture, Place, ShapesKey, ViewRange,
-    FRAME_WORK, GUTTER_W, NAV_H, PICTURE_MEMORY,
+    GUTTER_W, NAV_H, PICTURE_MEMORY,
 };
 use eframe::egui::Color32;
 
@@ -69,14 +69,14 @@ impl DecorationGraph {
     }
 
     fn render(&mut self, events: Vec<eframe::egui::Event>) -> (Vec<(eframe::egui::Rect, eframe::egui::Mesh)>, eframe::egui::ColorImage) {
-        use crate::app::input::key_focus::{self, Target};
+        use crate::ui::key_focus::{self, Target};
         use eframe::egui;
         let ctx = self.ctx.clone();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             time: Some(self.pass as f64), events, focused: true, ..Default::default()
         };
-        super::start_frame(self.pass, None);
+        super::start_frame(self.pass);
         self.pass += 1;
         let out = ctx.run(input, |ctx| {
             key_focus::begin_frame(ctx, false, Target::Markers(0));
@@ -100,7 +100,7 @@ impl DecorationGraph {
                 let before = cache_state(&self.drawn);
                 let atlas = self.drawn.decorations.atlas.clone();
                 self.goto = super::show(&mut child, egui::Id::new("decoration_graph"), &self.lanes, 0, 3999,
-                    self.frame, &self.gaps, self.lane_h, &self.look, Some(&mut self.drawn), &self.spans);
+                    self.frame, &self.gaps, self.lane_h, &self.look, &mut self.drawn, &self.spans);
                 self.allocated = child.min_rect().size();
                 if skip {
                     self.skipped_passes += 1;
@@ -125,7 +125,7 @@ impl DecorationGraph {
 
 fn promotion_graph(immediate: bool) -> DecorationGraph {
     let mut graph = DecorationGraph::new(false);
-    graph.drawn = super::Drawn::default();
+    graph.drawn = super::Drawn::inline();
     graph.drawn.force_immediate_mesh = immediate;
     graph.drawn.set_names(vec!["M".into()]);
     graph.lanes = (0..3).map(|axis| {
@@ -170,6 +170,43 @@ fn worker_geometry_and_owned_frame_copies_match_reference_pixels() {
     }
 }
 
+/// Eight markers and a second file, one of them missing there.
+#[test]
+fn eight_markers_from_the_workers_end_as_the_picture_drawn_at_once() {
+    let graph = |mut drawn: super::Drawn| {
+        let mut graph = promotion_graph(true);
+        drawn.set_pair(graph.drawn.pair.take());
+        for k in 1..8 {
+            let tint = |lanes: Vec<Lane>| lanes.into_iter()
+                .map(|lane| Lane { color: lane.color.gamma_multiply(1.0 - 0.1 * k as f32), ..lane }).collect::<Vec<_>>();
+            drawn.push_more(tint(graph.lanes.clone()));
+            drawn.push_more_pair(if k == 3 { vec![] } else { tint(flat(Color32::GREEN, 0.4 * k as f64)) });
+        }
+        drawn.set_names((0..8).map(|k| format!("M{k}")).collect());
+        graph.drawn = drawn;
+        graph
+    };
+    let whole = || super::Drawn { force_immediate_mesh: true, ..super::Drawn::inline() };
+    let mut at_once = graph(whole());
+    let mut workers = graph(whole());
+    // The same texts, in the same order in the font atlas, as the graph drawn at once.
+    workers.render(vec![]);
+    workers.drawn = graph(super::Drawn { force_worker_mesh: true, ..Default::default() }).drawn;
+    workers.pass = 1_000_000;
+    let watchdog = crate::platform::work_queue::TestWatchdog::new();
+    let (a, b) = loop {
+        let a = at_once.render(vec![]);
+        assert_eq!(at_once.drawn.complete_pass, Some(at_once.ctx.cumulative_pass_nr() - 1), "whole in every frame");
+        let b = workers.render(vec![]);
+        if workers.drawn.complete_pass == Some(workers.ctx.cumulative_pass_nr() - 1) { break (a, b); }
+        watchdog.pause(|| workers.drawn.background_state());
+    };
+    assert_eq!((at_once.drawn.drew.colors[0].len(), at_once.drawn.drew.dash_colors[0].len()), (8, 7));
+    assert!(a.0 == b.0, "every vertex and index");
+    assert!(a.1.pixels == b.1.pixels, "every pixel");
+    assert_eq!(super::Drew { remade: 0, ..at_once.drawn.drew.clone() }, workers.drawn.drew);
+}
+
 #[test]
 fn painter_clipping_matches_coarse_culling_for_graph_pixels() {
     let mut culled = promotion_graph(true);
@@ -188,12 +225,12 @@ fn painter_clipping_matches_coarse_culling_for_graph_pixels() {
 #[test]
 fn geometry_publication_obeys_wall_clock_budget_across_views() {
     let frame=0x123456;
-    super::start_frame(frame,Some(100));
+    super::start_frame(frame);
     super::WORK.with(|w| {let mut state=w.get();state.started=Some(std::time::Instant::now()-std::time::Duration::from_millis(5));w.set(state);});
     assert!(!super::claim_geometry_publication((0, 0), 0.0, false));
-    super::start_frame(frame,Some(100));
+    super::start_frame(frame);
     assert!(!super::claim_geometry_publication((0, 0), 0.0, false),"a second layout pass cannot reset the wall budget");
-    super::start_frame(frame+1,Some(100));
+    super::start_frame(frame+1);
     assert!(super::claim_geometry_publication((0, 0), 0.0, false));super::end_frame();
 }
 
@@ -204,7 +241,7 @@ fn every_lane_gets_its_turn_and_one_without_a_curve_goes_first() {
     let mut turns = vec![0; 48];
     for frame in 0..490u64 {
         let now = frame as f64;
-        super::start_frame(now.to_bits(), Some(100));
+        super::start_frame(now.to_bits());
         let mut published = 0;
         for li in 0..48 {
             if super::claim_geometry_publication((7, li), since[li], false) {
@@ -220,7 +257,7 @@ fn every_lane_gets_its_turn_and_one_without_a_curve_goes_first() {
     assert!(turns.iter().all(|&n| n >= 9), "{turns:?}");
     // The newest wait, but nothing on screen: next.
     let ask = |frame: f64| {
-        super::start_frame(frame.to_bits(), Some(100));
+        super::start_frame(frame.to_bits());
         let got: Vec<_> = (0..3).filter(|&li| {
             let ok = super::claim_geometry_publication((8, li), 600.0 + li as f64 * 0.1, li == 2);
             if ok { super::mark_geometry_published(); }
@@ -280,7 +317,7 @@ fn wide_curves_last_until_every_lane_had_a_turn() {
 #[test]
 fn worker_publication_is_shared_across_views_and_layout_passes() {
     let frame = 0x654321;
-    super::start_frame(frame, Some(100));
+    super::start_frame(frame);
     assert!(super::claim_geometry_publication((0, 0), 0.0, false));
     // A pending receiver does not consume the slot until a mesh actually arrives.
     assert!(super::claim_geometry_publication((0, 0), 0.0, false));
@@ -288,9 +325,9 @@ fn worker_publication_is_shared_across_views_and_layout_passes() {
     assert!(!super::claim_geometry_publication((0, 0), 0.0, false));
     super::end_frame();
     assert!(super::claim_geometry_publication((0, 0), 0.0, false), "standalone graph render is unlimited");
-    super::start_frame(frame, Some(100));
+    super::start_frame(frame);
     assert!(!super::claim_geometry_publication((0, 0), 0.0, false), "another sizing pass shares the slot");
-    super::start_frame(frame + 1, Some(100));
+    super::start_frame(frame + 1);
     assert!(super::claim_geometry_publication((0, 0), 0.0, false), "next frame gets a new slot");
     super::end_frame();
 }
@@ -298,12 +335,12 @@ fn worker_publication_is_shared_across_views_and_layout_passes() {
 #[test]
 fn pending_mesh_keeps_screenshot_waiting_until_a_later_frame() {
     let frame = 0x765432;
-    super::start_frame(frame, None);
+    super::start_frame(frame);
     super::mark_geometry_pending();
     super::end_frame();
-    assert!(super::start_frame(frame + 1, None));
+    assert!(super::start_frame(frame + 1));
     super::end_frame();
-    assert!(!super::start_frame(frame + 2, None));
+    assert!(!super::start_frame(frame + 2));
     super::end_frame();
 }
 
@@ -527,11 +564,11 @@ fn sizing_and_invisible_graph_passes_keep_layout_and_range_without_building_cach
         let range = measured.ctx.data(|data| data.get_temp::<ViewRange>(egui::Id::new("decoration_graph"))).unwrap();
         assert_eq!((range.lo, range.hi), (15.25, 3200.75));
         let allocated = measured.allocated;
-        // The same guard must also avoid launching device-graph thinning workers.
-        measured.drawn.background = true;
+        // The same guard must also avoid launching thinning workers.
+        measured.drawn.inline = false;
         measured.render(vec![]);
         assert!(measured.drawn.background_rx.is_none());
-        measured.drawn.background = false;
+        measured.drawn.inline = true;
         measured.invisible = false;
         measured.sizing = false;
         let a = measured.render(vec![]);
@@ -560,7 +597,7 @@ fn known_discarded_graph_pass_builds_only_in_retained_pass_and_preserves_pixels(
 
 #[test]
 fn cached_decorations_keep_legend_focus_regions_and_hidden_legend_does_not_leak() {
-    use crate::app::input::key_focus::{self, Target};
+    use crate::ui::key_focus::{self, Target};
     use eframe::egui::{self, pos2};
     let mut graph = DecorationGraph::new(false);
     graph.render(vec![]); graph.render(vec![]);
@@ -677,45 +714,6 @@ fn hybrid_solid_cache_matches_frozen_meshes_in_geometry_and_pixels() {
 }
 
 #[test]
-fn initial_marker_and_plate_thinning_share_budget_across_sizing_passes_and_finish() {
-    use super::{Drawn, start_frame, end_frame};
-    let lanes: Vec<Lane> = ["X", "Y", "Z"].into_iter().map(|letter| Lane {
-        letter: letter.into(), color: Color32::RED,
-        runs: vec![(0..1000).map(|f| [f as f64, f as f64 * 0.01]).collect()].into(), unit: "",
-    }).collect();
-    let vr = ViewRange { lo: -0.5, hi: 999.5 };
-    let key = (vr.lo.to_bits(), vr.hi.to_bits(), 200);
-    let mut graphs = [Drawn::default(), Drawn::default(), Drawn::default()];
-    start_frame(20_001, Some(3000));
-    for graph in &mut graphs { graph.prepare_primary(&lanes, vr, 200, key); }
-    assert_eq!(graphs.iter().filter(|g| g.key == Some(key)).count(), 1);
-    end_frame();
-    // egui may size and then draw the same floating areas in one application frame.
-    start_frame(20_001, Some(3000));
-    for graph in &mut graphs { graph.prepare_primary(&lanes, vr, 200, key); }
-    assert_eq!(graphs.iter().filter(|g| g.key == Some(key)).count(), 1, "second pass must not reset the budget");
-    end_frame();
-    assert!(start_frame(20_002, Some(3000)), "deferred primary work must request the following frame");
-    for graph in &mut graphs { graph.prepare_primary(&lanes, vr, 200, key); }
-    end_frame();
-    start_frame(20_003, Some(3000));
-    for graph in &mut graphs { graph.prepare_primary(&lanes, vr, 200, key); }
-    end_frame();
-    assert!(graphs.iter().all(|g| g.key == Some(key)));
-    // Capture/screenshot mode is unlimited: exactly the original thin data in one pass.
-    start_frame(20_004, None);
-    let mut capture = Drawn::default();
-    capture.prepare_primary(&lanes, vr, 200, key);
-    end_frame();
-    for graph in &graphs {
-        for (actual, expected) in graph.lanes.iter().zip(&capture.lanes) {
-            assert_eq!(actual.runs, expected.runs);
-            assert_eq!((actual.lo.to_bits(), actual.hi.to_bits()), (expected.lo.to_bits(), expected.hi.to_bits()));
-        }
-    }
-}
-
-#[test]
 fn thinned_lines_keep_spikes_gaps_and_both_ends_whatever_the_file_length() {
     // Two runs with a gap between them: frames 0..=9999 and 12000..=12999, value = frame,
     // one spike at frame 5000.
@@ -793,7 +791,7 @@ fn painted_with(pair: Option<super::Pair>, more: Vec<Vec<Lane>>, more_pairs: Vec
     use eframe::egui;
     let lane = |k: f64| Lane { letter: "X".into(), color: Color32::RED, runs: (vec![(0..4000).map(|f| [f as f64, (f as f64 * 0.01).sin() * k]).collect()]).into(), unit: "mm" };
     let lanes = [lane(1.0), lane(2.0), lane(3.0)];
-    let mut drawn = Drawn::default();
+    let mut drawn = Drawn::inline();
     drawn.set_pair(pair);
     drawn.set_more(more);
     drawn.set_more_pairs(more_pairs);
@@ -801,7 +799,7 @@ fn painted_with(pair: Option<super::Pair>, more: Vec<Vec<Lane>>, more_pairs: Vec
     let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0))), ..Default::default() };
     let out = ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            show(ui, egui::Id::new("g"), &lanes, 0, 3999, 100, &[], 100.0, &Look::pane(), Some(&mut drawn), &[]);
+            show(ui, egui::Id::new("g"), &lanes, 0, 3999, 100, &[], 100.0, &Look::pane(), &mut drawn, &[]);
         });
     });
     (out.shapes, drawn.drew.clone())
@@ -873,35 +871,32 @@ fn several_markers_share_the_lanes_each_in_its_color_on_one_range_and_dash_with_
 }
 
 #[test]
-fn the_frames_graph_work_is_shared_by_its_passes_and_what_was_put_off_is_told_the_next_frame() {
-    use super::{end_frame, spend, start_frame};
-    assert!(!start_frame(1, Some(100)), "nothing put off before");
-    assert!(spend(500, true), "the first marker of a graph: always, counted");
-    assert!(spend(500, false), "the first work that may wait in a frame: always, even past the budget");
-    assert!(!spend(1, false), "then nothing more in this frame");
+fn what_was_put_off_is_told_to_every_pass_of_the_next_frame() {
+    use super::{end_frame, mark_geometry_pending, start_frame};
+    assert!(!start_frame(1), "nothing put off before");
+    mark_geometry_pending();
     end_frame();
-    assert!(spend(1_000_000, false), "outside the app's frame: no limit");
-    // A frame of two passes (egui throws the first picture away): one budget for both.
-    assert!(start_frame(2, Some(100)), "frame 1 put work off");
-    assert!(spend(60, false) && spend(30, false));
-    assert!(!spend(30, false), "past the budget");
+    // A frame of two passes (egui throws the first picture away).
+    assert!(start_frame(2), "frame 1 put work off");
     end_frame();
-    assert!(start_frame(2, Some(100)), "the second pass: still about frame 1");
-    assert!(spend(10, false), "what was left: 10");
-    assert!(!spend(1, false));
+    assert!(start_frame(2), "the second pass: still about frame 1");
+    mark_geometry_pending();
     end_frame();
-    assert!(start_frame(3, Some(100)), "frame 2 put work off");
-    assert!(spend(100, false));
+    assert!(start_frame(3), "frame 2 put work off in its second pass");
+    mark_geometry_pending();
     end_frame();
-    assert!(!start_frame(4, None), "frame 3 put nothing off");
-    assert!(spend(usize::MAX, false) && spend(usize::MAX, false), "no budget: no limit");
+    start_frame(3);
+    end_frame();
+    assert!(start_frame(4), "frame 3 in its first pass only");
+    end_frame();
+    mark_geometry_pending();
+    assert!(!start_frame(5), "frame 4 put nothing off, and outside a frame nobody waits");
     end_frame();
 }
 
-/// Draws the three sine lanes of `painted_with` with `drawn` in `n` frames of one context,
-/// each frame with `budget` samples of graph work (None = no limit, `super::spend`): what each
-/// frame painted and whether something was not drawn as it will be yet.
-fn frames(drawn: &mut super::Drawn, n: usize, budget: Option<usize>) -> Vec<(Vec<eframe::egui::epaint::ClippedShape>, super::Drew, bool)> {
+/// Draws the three sine lanes of `painted_with` with `drawn` in `n` frames of one context: what
+/// each frame painted.
+fn frames(drawn: &mut super::Drawn, n: usize) -> Vec<(Vec<eframe::egui::epaint::ClippedShape>, super::Drew)> {
     use super::{end_frame, show, start_frame, Look};
     use eframe::egui;
     let lane = |k: f64| Lane { letter: "X".into(), color: Color32::RED, runs: (vec![(0..4000).map(|f| [f as f64, (f as f64 * 0.01).sin() * k]).collect()]).into(), unit: "mm" };
@@ -911,7 +906,7 @@ fn frames(drawn: &mut super::Drawn, n: usize, budget: Option<usize>) -> Vec<(Vec
         .map(|k| {
             // These tests isolate thinning/painter reuse; promotion has pixel tests above.
             for lane in drawn.shapes.iter_mut().flatten() {lane.promote_after=None;}
-            start_frame(k as u64, budget);
+            start_frame(k as u64);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0))),
                 time: Some(k as f64),
@@ -919,11 +914,11 @@ fn frames(drawn: &mut super::Drawn, n: usize, budget: Option<usize>) -> Vec<(Vec
             };
             let out = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    show(ui, egui::Id::new("g"), &lanes, 0, 3999, 100, &[], 100.0, &Look::pane(), Some(&mut *drawn), &[]);
+                    show(ui, egui::Id::new("g"), &lanes, 0, 3999, 100, &[], 100.0, &Look::pane(), &mut *drawn, &[]);
                 });
             });
             end_frame();
-            (out.shapes, drawn.drew.clone(), drawn.pending())
+            (out.shapes, drawn.drew.clone())
         })
         .collect()
 }
@@ -932,7 +927,7 @@ fn frames(drawn: &mut super::Drawn, n: usize, budget: Option<usize>) -> Vec<(Vec
 /// dashed lanes for the first marker and two of the others.
 fn four_markers() -> super::Drawn {
     let (blue, gold, green) = (Color32::from_rgb(0, 0, 255), Color32::from_rgb(255, 200, 0), Color32::from_rgb(0, 200, 0));
-    let mut drawn = super::Drawn::default();
+    let mut drawn = super::Drawn::inline();
     drawn.set_pair(Some(super::Pair { lanes: flat(Color32::RED, 0.5), shown: [true, true] }));
     drawn.set_more(vec![flat(blue, 50.0), flat(gold, -40.0), flat(green, 10.0)]);
     drawn.set_more_pairs(vec![flat(blue, 80.0), vec![], flat(green, 20.0)]);
@@ -940,47 +935,19 @@ fn four_markers() -> super::Drawn {
 }
 
 #[test]
-fn markers_past_the_frames_work_are_thinned_in_the_next_frames_and_end_as_drawn_at_once() {
-    // No budget (a picture run, tests): every curve in the first frame.
-    let mut at_once = four_markers();
-    let all = frames(&mut at_once, 6, None);
-    assert_eq!((all[0].1.colors[0].len(), all[0].1.dash_colors[0].len(), all[0].2), (4, 3, false));
-    // A budget of one marker's samples (4000) a frame: the first solid/dashed pair also
-    // spends the shared allowance. Then one more solid or dashed curve can finish per
-    // frame (an empty one costs nothing); the last frame matches unlimited capture.
-    let mut spread = four_markers();
-    let few = frames(&mut spread, 6, Some(4000));
-    let solid: Vec<usize> = few.iter().map(|f| f.1.colors[0].len()).collect();
-    let dashed: Vec<usize> = few.iter().map(|f| f.1.dash_colors[0].len()).collect();
-    assert_eq!((solid, dashed), (vec![1, 2, 2, 3, 4, 4], vec![1, 1, 2, 2, 2, 3]));
-    assert_eq!(few.iter().map(|f| f.2).collect::<Vec<_>>(), [true, true, true, true, true, false], "not complete until the last one");
-    // Then the very same picture as at once (the texts' glyphs aside: other value texts
-    // were laid out on the way, so they sit elsewhere in the font atlas).
-    use eframe::egui::{epaint::ClippedShape, Shape};
-    let shapes = |s: &[ClippedShape]| s.iter().filter(|c| !matches!(c.shape, Shape::Text(_))).cloned().collect::<Vec<_>>();
-    let texts = |s: &[ClippedShape]| {
-        s.iter().filter_map(|c| if let Shape::Text(t) = &c.shape { Some((t.pos, t.galley.job.text.clone())) } else { None }).collect::<Vec<_>>()
-    };
-    assert_eq!(shapes(&few[5].0), shapes(&all[5].0));
-    assert_eq!(texts(&few[5].0), texts(&all[5].0));
-    assert_eq!((few[5].1.remade, all[5].1.remade), (3, 0), "made again in the last frame, kept at once");
-    assert_eq!(super::Drew { remade: 0, ..few[5].1.clone() }, all[5].1);
-}
-
-#[test]
 fn curves_and_dashes_are_made_once_and_painted_again_while_nothing_changes() {
     let mut drawn = four_markers();
-    let f = frames(&mut drawn, 3, None);
+    let f = frames(&mut drawn, 3);
     assert_eq!(f.iter().map(|x| x.1.remade).collect::<Vec<_>>(), [3, 0, 0], "every lane made in the first frame only");
     assert_eq!(f[1].0, f[2].0, "and painted the same");
     assert!(f[2].1.dashes > 10 && f[2].1.dashes == f[0].1.dashes, "{}", f[2].1.dashes);
     // Hiding the second file (name tag 2): made again once, without the dashes.
     drawn.set_shown([true, false]);
-    let g = frames(&mut drawn, 2, None);
+    let g = frames(&mut drawn, 2);
     assert_eq!(g.iter().map(|x| (x.1.remade, x.1.dashes)).collect::<Vec<_>>(), [(3, 0), (0, 0)]);
     // Shown again: made again, as at first.
     drawn.set_shown([true, true]);
-    let h = frames(&mut drawn, 1, None);
+    let h = frames(&mut drawn, 1);
     assert_eq!((h[0].1.remade, &h[0].0), (3, &f[0].0));
 }
 
@@ -993,7 +960,7 @@ fn changing_playback_frame_reuses_compact_solids_and_dashed_meshes() {
     let ctx = egui::Context::default();
     let mut original = None;
     for (iteration, frame) in [100, 101, 2000, 3999].into_iter().enumerate() {
-        start_frame(0, None); // keep first-frame representation; promotion parity tested separately
+        start_frame(0); // keep first-frame representation; promotion parity tested separately
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0))),
             time: Some(iteration as f64),
@@ -1001,11 +968,11 @@ fn changing_playback_frame_reuses_compact_solids_and_dashed_meshes() {
         };
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, egui::Id::new("playback_cache"), &lanes, 0, 3999, frame, &[], 100.0, &Look::pane(), Some(&mut drawn), &[]);
+                show(ui, egui::Id::new("playback_cache"), &lanes, 0, 3999, frame, &[], 100.0, &Look::pane(), &mut drawn, &[]);
             });
         });
         end_frame();
-        assert!(!drawn.pending());
+        assert!(!drawn.background_pending());
         assert_eq!(drawn.drew.remade, if iteration == 0 { 3 } else { 0 },
             "the moving current-frame line must not rebuild any cached curve");
         let cached: Vec<_> = drawn.shapes.iter().map(|lane| lane.as_ref().unwrap().shapes.clone()).collect();
@@ -1016,12 +983,12 @@ fn changing_playback_frame_reuses_compact_solids_and_dashed_meshes() {
 
 #[test]
 fn background_curves_include_raw_extrema_and_overlays_without_ui_sample_work() {
-    use super::{Drawn, Look, Pair, WORK, end_frame, show, start_frame};
+    use super::{Drawn, Look, Pair, end_frame, samples_read, show, start_frame};
     use eframe::egui;
     let source = Lane { letter: "EMG".into(), color: Color32::LIGHT_BLUE, unit: "",
         runs: vec![(0..100_000).map(|i| [i as f64, (i as f64 * 0.05).sin()]).collect()].into() };
     let lanes = vec![source.clone()];
-    let mut drawn = Drawn::background();
+    let mut drawn = Drawn::default();
     drawn.set_pair(Some(Pair { lanes: lanes.clone(), shown: [true, true] }));
     drawn.push_more(lanes.clone()); // Raw minimum.
     drawn.push_more(lanes.clone()); // Raw maximum / processed overlay.
@@ -1034,15 +1001,13 @@ fn background_curves_include_raw_extrema_and_overlays_without_ui_sample_work() {
             time: Some(iteration as f64 / 100.0), ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
-            start_frame(iteration as u64, Some(1));
+            start_frame(iteration as u64);
+            samples_read::take();
             egui::CentralPanel::default().show(ctx, |ui| {
                 show(ui, egui::Id::new("background_all_curves"), &lanes, 0, 99_999, 100,
-                    &[], 110.0, &Look::pane(), Some(&mut drawn), &[]);
+                    &[], 110.0, &Look::pane(), &mut drawn, &[]);
             });
-            WORK.with(|work| {
-                assert_eq!(work.get().left, Some(1), "background extras must not spend UI samples");
-                assert!(!work.get().some_done, "no primary, pair, extrema or overlay may thin on UI");
-            });
+            assert_eq!(samples_read::take(), 0, "no primary, pair, extrema or overlay may thin on UI");
             end_frame();
         });
         if drawn.complete_pass == Some(ctx.cumulative_pass_nr() - 1) { break; }
@@ -1053,6 +1018,7 @@ fn background_curves_include_raw_extrema_and_overlays_without_ui_sample_work() {
     let key = drawn.key.unwrap();
     let vr = ViewRange { lo: f64::from_bits(key.0), hi: f64::from_bits(key.1) };
     let expected = thin(&source, &vr, key.2);
+    assert_eq!(samples_read::take(), 100_000, "the counter sees what is thinned on this thread");
     let same = |actual: &super::DrawnLane| {
         assert_eq!((actual.lo, actual.hi), (expected.lo, expected.hi));
         assert_eq!(actual.runs, expected.runs, "worker and ordinary thinning must match exactly");
@@ -1060,9 +1026,9 @@ fn background_curves_include_raw_extrema_and_overlays_without_ui_sample_work() {
     same(&drawn.lanes[0]); same(&drawn.pair_lanes[0]);
     assert_eq!(drawn.more_lanes.len(), 2);
     for extra in drawn.more_lanes.iter().chain(&drawn.more_pair_lanes) {
-        assert_eq!(extra.key, Some(key)); same(&extra.lanes[0]);
+        same(&extra.lanes[0]);
     }
-    assert!(!drawn.pending());
+    assert!(!drawn.background_pending());
 }
 
 #[test]
@@ -1072,7 +1038,7 @@ fn background_source_changes_reject_old_jobs_and_zoom_keeps_previous_curves() {
         runs: vec![(0..4000).map(|i| [i as f64, (i as f64 * 0.01).sin()]).collect()].into() };
     let lanes = vec![source.clone()];
     let ctx = eframe::egui::Context::default();
-    let mut drawn = Drawn::background();
+    let mut drawn = Drawn::default();
     let range = ViewRange { lo: 0.0, hi: 3999.0 };
     let key = (range.lo.to_bits(), range.hi.to_bits(), 200);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1106,7 +1072,6 @@ fn background_source_changes_reject_old_jobs_and_zoom_keeps_previous_curves() {
     let expected = thin(&source, &zoom, 300);
     assert_eq!(drawn.lanes[0].runs, expected.runs);
     assert_eq!(drawn.more_lanes[0].lanes[0].runs, expected.runs);
-    assert_eq!(drawn.more_lanes[0].key, Some(zoom_key));
 }
 
 /// The old curves go in the same call: nothing of them is painted under the new filter's name.
@@ -1122,7 +1087,7 @@ fn retargeted_curves_leave_nothing_of_the_old_ones() {
     let draw = |drawn: &mut Drawn, lanes: &[Lane]| {
         ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0))), ..Default::default() }, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, egui::Id::new("retarget"), lanes, 0, 3999, 100, &[], 110.0, &Look::pane(), Some(&mut *drawn), &[]);
+                show(ui, egui::Id::new("retarget"), lanes, 0, 3999, 100, &[], 110.0, &Look::pane(), &mut *drawn, &[]);
             });
         })
     };
@@ -1131,13 +1096,12 @@ fn retargeted_curves_leave_nothing_of_the_old_ones() {
         while { draw(drawn, lanes); drawn.key.is_none() || drawn.background_pending() } { watchdog.pause(|| drawn.background_state()); }
     };
     for worker in [false, true] {
-        let mut drawn = Drawn::background();
-        drawn.force_worker_mesh = worker;
+        let mut drawn = Drawn { force_worker_mesh: worker, ..Default::default() };
         drawn.push_more(vec![lane(Color32::GREEN, 1.0)]);
         settle(&mut drawn, &old);
         draw(&mut drawn, &old);
         assert_eq!(drawn.drew.colors[0], [Color32::RED, Color32::GREEN]);
-        let mut replacement = Drawn::background();
+        let mut replacement = Drawn::default();
         replacement.push_more(vec![lane(Color32::WHITE, 6.0)]);
         drawn.retarget_background(replacement);
         let out = draw(&mut drawn, &new);
@@ -1257,8 +1221,8 @@ fn markers_not_built_or_thinned_yet_and_hidden_files_have_no_curve_to_hover() {
     d.set_names(vec!["A".into(), "B".into(), "C".into()]);
     d.lanes = vec![drawn_lane(vec![flat_run(0, 9, 1.0)])];
     d.pair_lanes = vec![drawn_lane(vec![flat_run(0, 9, 2.0)])];
-    // B thinned, C pushed but not thinned yet (put off to a later frame).
-    d.more_lanes = vec![Thinned { key: Some((0, 0, 1)), lanes: vec![drawn_lane(vec![flat_run(0, 9, 3.0)])] }, Thinned::default()];
+    // B thinned, C pushed but not thinned yet.
+    d.more_lanes = vec![Thinned { lanes: vec![drawn_lane(vec![flat_run(0, 9, 3.0)])] }, Thinned::default()];
     let got = |shown| curves_in(&d, 0, shown).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
     let c = |marker, laid_over| Curve { marker, file_slot: usize::from(laid_over) };
     assert_eq!(got([true, true, false]), vec![c(0, false), c(0, true), c(1, false)]);
@@ -1318,7 +1282,7 @@ impl HoverGraph {
         let lanes = (0..3)
             .map(|k| Lane { letter: ["X", "Y", "Z"][k].into(), color: colors[k], runs: (vec![(0..4000).map(|f| [f as f64, (f as f64 * 0.01).sin() * (k + 1) as f64]).collect()]).into(), unit: "mm" })
             .collect();
-        let mut drawn = super::Drawn::default();
+        let mut drawn = super::Drawn::inline();
         if laid_over {
             drawn.set_pair(Some(super::Pair { lanes: axis_flat(-10.0), shown: [true, true] }));
         }
@@ -1340,7 +1304,7 @@ impl HoverGraph {
         let mut goto = None;
         let out = self.ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                goto = show(ui, egui::Id::new("g"), lanes, 0, 3999, 2000, &[], 100.0, &Look::pane(), Some(&mut *drawn), &[]);
+                goto = show(ui, egui::Id::new("g"), lanes, 0, 3999, 2000, &[], 100.0, &Look::pane(), &mut *drawn, &[]);
             });
         });
         (out.shapes, self.drawn.drew.clone(), goto)
@@ -1503,7 +1467,7 @@ fn one_marker_graphs_show_the_name_too_and_graphs_without_names_never_hover() {
     use super::{Curve, Drawn};
     // One marker (no others): the same hover.
     let mut g = HoverGraph::new(true, false);
-    g.drawn = Drawn::default();
+    g.drawn = Drawn::inline();
     g.drawn.set_names(vec!["LASI".into()]);
     g.frame(vec![]);
     let v = (2000.0_f64 * 0.01).sin() * 2.0;

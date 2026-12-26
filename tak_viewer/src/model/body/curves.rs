@@ -3,12 +3,15 @@
 use crate::model::graph_cells::Axes;
 use std::sync::Arc;
 use tak_core::biomech::{
-    direction::{com_lanes, Facing, Horizontal},
+    direction::{com_lanes, ComLane, Facing, Horizontal},
     display_com::{DisplayFrame, DisplaySeries},
     inputs::Series,
 };
 
-/// One lane: its letter, and (frame, value) runs without gaps.
+/// (frame, value) points of a lane, one list for each stretch without a gap.
+type Runs = Vec<Vec<[f64; 2]>>;
+
+/// One lane: its letter and its runs.
 #[derive(PartialEq)]
 pub struct Curve {
     pub letter: &'static str,
@@ -16,7 +19,7 @@ pub struct Curve {
     pub axis: usize,
     /// Which axis that is, for hover text. Empty when the letter says it all.
     pub about: &'static str,
-    pub runs: Arc<Vec<Vec<[f64; 2]>>>,
+    pub runs: Arc<Runs>,
 }
 
 /// The lanes of a whole cell, top to bottom.
@@ -32,26 +35,43 @@ pub struct Curves {
     pub turned: bool,
 }
 
+/// Cuts frames into runs, at the same places in every lane. A frame without values ends a run,
+/// and so does another pass. Also the pass of each run.
+fn cut<P: PartialEq, const N: usize>(frames: impl Iterator<Item = (i64, Option<(P, [f64; N])>)>) -> ([Runs; N], Vec<P>) {
+    let mut lanes = std::array::from_fn(|_| Runs::new());
+    let mut passes = Vec::new();
+    let mut open = false;
+    for (frame, row) in frames {
+        let Some((pass, values)) = row else {
+            open = false;
+            continue;
+        };
+        if !open || passes.last() != Some(&pass) {
+            lanes.iter_mut().for_each(|runs| runs.push(Vec::new()));
+            passes.push(pass);
+        }
+        for (runs, value) in lanes.iter_mut().zip(values) {
+            runs.last_mut().expect("an open run").push([frame as f64, value]);
+        }
+        open = true;
+    }
+    (lanes, passes)
+}
+
+/// Runs of some COM lanes in millimetres. `pass` names the pass of a frame, by its place in the
+/// take. `None`: no line there, as where the center is missing.
+fn com_runs<P: PartialEq, const N: usize>(series: &DisplaySeries, lanes: &[ComLane; N], pass: impl Fn(usize) -> Option<P>) -> ([Runs; N], Vec<P>) {
+    cut((series.first_frame..).zip(&series.frames).enumerate().map(|(at, (frame, value))| {
+        let DisplayFrame::Position(xyz) = *value else { return (frame, None) };
+        (frame, pass(at).map(|pass| (pass, lanes.each_ref().map(|lane| f64::from(lane.value(xyz)) * 1000.0))))
+    }))
+}
+
 impl Curves {
     /// COM in millimetres, as the marker graphs show it. A missing frame ends a run.
     pub fn com(series: &DisplaySeries) -> Self {
         let lanes = com_lanes(series.front_back);
-        let mut runs: [Vec<Vec<[f64; 2]>>; 3] = Default::default();
-        let mut open = false;
-        for (frame, value) in (series.first_frame..).zip(&series.frames) {
-            let DisplayFrame::Position(xyz) = *value else {
-                open = false;
-                continue;
-            };
-            for (runs, lane) in runs.iter_mut().zip(&lanes) {
-                if !open {
-                    runs.push(Vec::new());
-                }
-                let run = runs.last_mut().expect("an open run");
-                run.push([frame as f64, f64::from(lane.value(xyz)) * 1000.0]);
-            }
-            open = true;
-        }
+        let (runs, _) = com_runs(series, &lanes, |_| Some(()));
         let mut runs = runs.into_iter();
         Self {
             lanes: lanes.map(|lane| Curve {
@@ -74,40 +94,28 @@ impl Curves {
     /// keeps the C3D signs, whichever way the person faces.
     pub fn com_walking(series: &DisplaySeries) -> Option<Self> {
         let front = series.front_back?;
+        let [ap, ml, _] = com_lanes(series.front_back);
+        let (lanes, passes) = com_runs(series, &[ap, ml], |at| series.facing.get(at).copied().filter(|&facing| facing != Facing::Turning));
+        if !(passes.contains(&Facing::Back) && passes.contains(&Facing::Along)) {
+            return None;
+        }
         let mut curves = Self::com(series);
-        let names = com_lanes(series.front_back);
-        let mut lanes: [Vec<Vec<[f64; 2]>>; 2] = Default::default();
-        let mut back = Vec::new();
-        let mut last = None;
+        let mut turning = false;
         for ((frame, value), &facing) in (series.first_frame..).zip(&series.frames).zip(&series.facing) {
-            let DisplayFrame::Position(xyz) = *value else {
-                // Frames without a center inside a turn do not cut its band.
-                last = last.filter(|&last| last == Facing::Turning && facing == last);
-                continue;
-            };
-            if facing == Facing::Turning {
-                match curves.turns.last_mut().filter(|_| last == Some(facing)) {
+            let seen = matches!(value, DisplayFrame::Position(_));
+            if facing == Facing::Turning && seen {
+                match curves.turns.last_mut().filter(|_| turning) {
                     Some(turn) => turn.1 = frame,
                     None => curves.turns.push((frame, frame)),
                 }
-            } else {
-                if last != Some(facing) {
-                    lanes.iter_mut().for_each(|runs| runs.push(Vec::new()));
-                    back.push(facing == Facing::Back);
-                }
-                for (runs, lane) in lanes.iter_mut().zip(&names) {
-                    runs.last_mut().expect("an open run").push([frame as f64, f64::from(lane.value(xyz)) * 1000.0]);
-                }
             }
-            last = Some(facing);
-        }
-        if !(back.contains(&true) && back.contains(&false)) {
-            return None;
+            // Frames without a center inside a turn do not cut its band.
+            turning = facing == Facing::Turning && (seen || turning);
         }
         curves.turned = true;
         for (lane, mut runs) in curves.lanes.iter_mut().zip(lanes) {
             let (low, high) = runs.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &[_, v]| (low.min(v), high.max(v)));
-            for point in runs.iter_mut().zip(&back).filter(|(_, &back)| back).flat_map(|(run, _)| run) {
+            for point in runs.iter_mut().zip(&passes).filter(|(_, &pass)| pass == Facing::Back).flat_map(|(run, _)| run) {
                 point[1] = low + high - point[1];
             }
             lane.runs = runs.into();
@@ -123,17 +131,8 @@ impl Curves {
 
     /// Joint angles in degrees, as the calculation gives them. The letters say nothing about the body.
     pub fn angles(series: &Series) -> Self {
-        let mut runs: [Vec<Vec<[f64; 2]>>; 3] = Default::default();
-        let mut open = false;
-        for ((frame, row), &valid) in (series.clock.first_frame..).zip(series.values.as_chunks::<3>().0).zip(&series.valid) {
-            for (runs, &value) in runs.iter_mut().zip(row).filter(|_| valid) {
-                if !open {
-                    runs.push(Vec::new());
-                }
-                runs.last_mut().expect("an open run").push([frame as f64, f64::from(value)]);
-            }
-            open = valid;
-        }
+        let frames = (series.clock.first_frame..).zip(series.values.as_chunks::<3>().0).zip(&series.valid);
+        let (runs, _) = cut(frames.map(|((frame, row), &valid)| (frame, valid.then(|| ((), row.map(f64::from))))));
         let mut runs = runs.into_iter().enumerate();
         Self {
             lanes: ["X", "Y", "Z"].map(|letter| {

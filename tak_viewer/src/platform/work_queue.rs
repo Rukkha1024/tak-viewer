@@ -27,6 +27,14 @@ pub fn retire<T: Send + 'static>(value: T) {
         .send(Box::new(move || drop(value)));
 }
 
+/// Free a file's view data on another thread (big files take a moment).
+pub fn drop_later<T: Send + 'static>(old: Option<T>) {
+    let _span = crate::platform::bench_timing::span("retire.enqueue");
+    if let Some(old) = old {
+        retire(old);
+    }
+}
+
 /// Bounds a test's wait for a specific worker result. Report the last state on timeout.
 #[cfg(test)]
 pub(crate) struct TestWatchdog(std::time::Instant);

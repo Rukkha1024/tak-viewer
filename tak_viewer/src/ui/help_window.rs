@@ -53,7 +53,7 @@ fn draw_sections(ui: &mut egui::Ui) {
             let description = if input == OVERLAY_INPUT {
                 RichText::new(format!(
                     "{action} Up to {} different files across all tabs.",
-                    crate::MAX_OPEN_FILES
+                    crate::model::views::MAX_OPEN_FILES
                 ))
             } else {
                 RichText::new(action)

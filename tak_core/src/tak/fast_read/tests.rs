@@ -139,6 +139,9 @@ fn recorded_device_name_is_metadata_only_and_never_changes_structural_kind() {
     assert!(!parsed[0].forceplate);
 }
 fn device_node(uid: Uid, kind: u32, name: &str) -> Vec<u8> {
+    device_node_with(uid, kind, name, &[])
+}
+fn device_node_with(uid: Uid, kind: u32, name: &str, more: &[(&str, &str)]) -> Vec<u8> {
     let mut props = vec![
         serde_json::json!({"name":"NodeName", "value":name}),
         serde_json::json!({"name":"DeviceNode_DeviceType", "value":kind.to_string()}),
@@ -148,6 +151,7 @@ fn device_node(uid: Uid, kind: u32, name: &str) -> Vec<u8> {
             props.push(serde_json::json!({"name":format!("DeviceNode_Corner {i}"), "value":format!("{}, 0, {}", i % 2, i / 2)}));
         }
     }
+    props.extend(more.iter().map(|(name, value)| serde_json::json!({"name":name, "value":value})));
     let text = format!("{{\n    \"properties\": {}\n}}", serde_json::to_string(&props).unwrap());
     let text = super::super::nodes::utf16(&text);
     let kind_name = if kind == 2 { "ForcePlate" } else { "class MoCapCore::cDeviceNode<float,16>" };
@@ -159,6 +163,56 @@ fn device_node(uid: Uid, kind: u32, name: &str) -> Vec<u8> {
     out.extend(uid);
     out.extend([0u8; 33]);
     out
+}
+
+/// The full read and the quick read test device headers by different rules (`Numbering`,
+/// `selective_layout_for_nodes`). Pins where they agree and what each says about a damaged file.
+#[test]
+fn quick_and_full_reads_describe_devices_alike_unless_headers_are_damaged() {
+    let (plate, emg): (Uid, Uid) = ([1; 16], [2; 16]);
+    let node = |uid, kind, name, count: &str, samples| device_node_with(uid, kind, name, &[
+        ("DeviceNode_ChannelCount", count), ("DeviceNode_Rate", "1000"), ("DeviceNode_Multiple", samples)]);
+    let channel = |uid, n: usize| with_uid(record("Float16Channel", &format!("AnalogChannel{n}"), 16, 2), uid);
+    let (names, two) = (vec![Some("Plate"), Some("EMG")], vec![Some(10), Some(2)]);
+    let sound = [(plate, 0), (plate, 1), (emg, 0), (emg, 1)];
+    let reused = [(plate, 0), (plate, 1), (emg, 0), (emg, 1), (emg, 0), (emg, 1)];
+    let three = vec![Some("Plate"), Some("EMG"), Some("EMG")];
+    let skipped = [(plate, 0), (plate, 1), (emg, 0), (emg, 2)];
+    // case, declared EMG channels, channels, full (names, samples per frame), quick (same), quick plate devices
+    for (case, count, rows, full, quick, plates) in [
+        ("sound", "2", &sound[..], (names.clone(), two.clone()), (names.clone(), two), Some(vec![0])),
+        ("declared count differs", "3", &sound[..], (names.clone(), vec![Some(10), None]), (names.clone(), vec![None; 2]), None),
+        ("device UID used twice", "2", &reused[..], (three.clone(), vec![]), (three, vec![None; 3]), None),
+        ("channel number skipped", "2", &skipped[..], (names, vec![Some(10), None]), (vec![], vec![]), None),
+    ] {
+        let (marker_node, marker) = crate::sample_tak::marker_records(0..3);
+        let nodes = [node(plate, 2, "Plate", "2", "10"), node(emg, 1, "EMG", count, "2"), marker_node].concat();
+        let mut channels = CHANNELS_HEADER.to_vec();
+        channels.extend((rows.len() as u32 + 2).to_le_bytes());
+        // The quick read takes only a stream above the small-stream limit of 4,096 bytes.
+        channels.extend(record("FloatChannel", "Padding", 1, 600));
+        channels.extend(rows.iter().flat_map(|&(uid, n)| channel(uid, n)).chain(marker));
+        let mut meta = vec![0; 6];
+        meta.extend(super::super::nodes::utf16("<properties><property><name>StartFrame</name><value>0</value></property>\
+            <property><name>EndFrame</name><value>9</value></property></properties>"));
+        let temp = crate::test_support::TempDir::new("tak_device_readers");
+        let path = temp.join("devices.tak");
+        std::fs::write(&path, crate::sample_tak::cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", meta)])).unwrap();
+        let described = |take: &Take| (
+            take.device_names.clone(),
+            take.device_sampling.iter().map(|s| s.map(|s| s.samples_per_frame)).collect::<Vec<_>>(),
+        );
+        let owned = |(names, samples): (Vec<Option<&str>>, Vec<Option<usize>>)| {
+            (names.into_iter().map(|name| name.map(str::to_owned)).collect::<Vec<_>>(), samples)
+        };
+        let complete = super::super::read_take(&path).unwrap();
+        assert_eq!(described(&complete), owned(full), "full read: {case}");
+        let read = read_take_fast(&path, false).unwrap();
+        assert_eq!(described(&read.take), owned(quick), "quick read: {case}");
+        let job = read.analog.unwrap();
+        assert_eq!(job.plate_devices().map(<[usize]>::to_vec), plates, "{case}");
+        assert_same_analog(&complete.analog, &job.run().unwrap().0);
+    }
 }
 
 fn with_uid(mut bytes: Vec<u8>, uid: Uid) -> Vec<u8> {

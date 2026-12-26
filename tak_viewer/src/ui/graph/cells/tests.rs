@@ -318,7 +318,8 @@ fn the_letter_has_the_color_of_the_signal_not_of_the_raw_curve() {
     });
     let watchdog = crate::platform::work_queue::TestWatchdog::new();
     while !texts(&bench.draw()).iter().any(|t| t == "Rect") { watchdog.pause(|| "filter".into()); }
-    for _ in 0..200 { bench.draw(); std::thread::sleep(std::time::Duration::from_millis(1)); }
+    // The name comes first. A worker still makes the curve, and the letter comes with it.
+    while { bench.draw(); bench.st.preparing() } { watchdog.pause(|| "curve of the filter".into()); }
     assert_eq!(letter(&mut bench).map(|c| c.a()), Some(255));
 }
 
@@ -434,7 +435,7 @@ fn an_edit_of_one_marker_and_the_cells_of_others() {
     let mut frame = |b: &mut Bench| {
         for r in b.st.runtimes.iter_mut().flatten() { match &mut r.body { Body::Markers(c) => c.probe().probe_worker(), Body::Device(Some(g)) => g.drawn.probe_worker(), _ => {} } }
         time += 1.0 / 60.0;
-        graph::start_frame(time.to_bits(), Some(graph::FRAME_WORK));
+        graph::start_frame(time.to_bits());
         b.draw();
         graph::end_frame();
         std::thread::sleep(std::time::Duration::from_millis(16));
@@ -495,7 +496,7 @@ fn hidden_cells_keep_only_their_share_of_the_pictures() {
     let mut frame = |b: &mut Bench| {
         for r in b.st.runtimes.iter_mut().flatten() { if let Body::Markers(c) = &mut r.body { c.probe().probe_worker(); } }
         time += 1.0 / 60.0;
-        graph::start_frame(time.to_bits(), Some(graph::FRAME_WORK));
+        graph::start_frame(time.to_bits());
         b.draw();
         graph::end_frame();
         std::thread::sleep(std::time::Duration::from_millis(4));

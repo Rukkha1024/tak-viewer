@@ -300,7 +300,9 @@ fn com_lanes_are_picked_by_name_and_share_seek_range_and_zoom() {
     assert_eq!((curves.lanes[0].letter, &drew.colors), ("AP", &vec![vec![theme::AXIS_Z]]));
     assert_eq!(app.history.actions, ["GraphCells", "GraphCells"]);
 
-    // Click seeks, drag sets the one yellow range, a wheel moves every cell.
+    // Click seeks, drag sets the one yellow range, a wheel moves every cell. Not within 0.3 s of the click in
+    // the list, which would make it a double click: 20 frames of 1/60 s, however soon the curves came.
+    for _ in 0..20 { frame_with(&ctx, &mut app, vec![]); }
     let plot = cells_plot(&ctx, &app, 1);
     let x = |frame: f32| plot.left() + plot.width() * (frame + 0.5) / 120.0;
     click_at(&ctx, &mut app, egui::pos2(x(80.0), plot.center().y));

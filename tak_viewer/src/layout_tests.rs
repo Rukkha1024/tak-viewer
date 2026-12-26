@@ -972,16 +972,8 @@ const PATHS: (usize, &str) = (line!() as usize + 1, "\
 const SIZES: (usize, &str) = (line!() as usize + 1, "\
 anatomy/probe.rs, anatomy command and measurements
 app/edit/integration_tests.rs, editor integration tests
-app/edit/mod.rs, T10
-app/history/undo.rs, T11
 app/input/hotkeys.rs, keyboard and keypad handling
-app/mod.rs, T9
-model/views.rs, T11
-storage/ssh.rs, remote workspace and transfers
-ui/graph.rs, T12
-ui/graph/cells.rs, T12
-ui/graph/tests.rs, inherited graph rendering tests
-ui/panels.rs, T12");
+storage/ssh.rs, remote workspace and transfers");
 
 const DIRECTIONS: (usize, &str) = (line!() as usize + 1, "\
 anatomy/probe.rs, app, TakViewerApp, flag-only anatomy probe
@@ -990,25 +982,22 @@ anatomy/probe.rs, command::check, diagnostic_output_dir, flag-only anatomy probe
 anatomy/probe.rs, pictures::shot, save_png, flag-only anatomy probe
 anatomy/probe.rs, pictures::soft_render, paint, flag-only anatomy probe
 anatomy/probe.rs, pictures::soft_render::Textures, default, flag-only anatomy probe
-app/edit/bench.rs, command::bench_load::ProcessMemory, sample, T13
-app/edit/bench.rs, command::headless, CLEAR, T13
-app/edit/bench.rs, command::headless, frame_input, T13
-app/history/action_log_demo.rs, command, headless, T13
-app/history/action_log_demo.rs, command::headless, CLEAR, T13
-app/history/action_log_demo.rs, command::headless, frame_input, T13
+app/bench.rs, command::headless, BENCH_SELECT, benchmark selection switch
+app/edit/bench.rs, command::bench_load::ProcessMemory, sample, flag-only edit benchmark
+app/edit/bench.rs, command::headless, CLEAR, flag-only edit benchmark
+app/edit/bench.rs, command::headless, frame_input, flag-only edit benchmark
+app/history/action_log_demo.rs, command, headless, flag-only action log demo
+app/history/action_log_demo.rs, command::headless, CLEAR, flag-only action log demo
+app/history/action_log_demo.rs, command::headless, frame_input, flag-only action log demo
 app/layout/window_launch.rs, command::window, StartupFile, window startup options
 app/layout/window_launch.rs, command::window, StartupView, window startup options
 app/layout/window_launch.rs, command::window, overlay_slots, window startup options
 app/mod.rs, command, window, window startup options
-app/mod.rs, command::headless, BENCH_SELECT, T13
 app/mod.rs, command::window, StartupTab, window startup options
-app/mod.rs, command::window, select_markers, T13
 app/overlay/mod.rs, command::window, overlay_slots, window startup options
-app/ssh.rs, command::ssh_probe, Probe, T13
-app/ssh.rs, command::ssh_probe, State, T13
-model/device_filter.rs, app::history::action_log, ui_action, T13
-model/device_filter.rs, ui::theme, TEXT, T13
-model/device_filter.rs, ui::theme, TEXT_DIM, T13
+app/pictures.rs, command::window, select_markers, window startup options
+app/ssh.rs, command::ssh_probe, Probe, flag-only SSH probe
+app/ssh.rs, command::ssh_probe, State, flag-only SSH probe
 model/graph_cells.rs, ui::graph::float, LaneSet, graph state on the view
 model/graph_cells.rs, ui::graph::float::LaneSet, default, graph state on the view
 model/graph_cells.rs, ui::graph::float::LaneSet, first, graph state on the view
@@ -1017,77 +1006,40 @@ model/graph_cells.rs, ui::graph::tracks, Layout, graph state on the view
 model/graph_cells.rs, ui::graph::tracks::Layout, Channels, graph state on the view
 model/graph_cells.rs, ui::graph::tracks::Layout, Combined, graph state on the view
 model/graph_cells.rs, ui::graph::tracks::Layout, Tracks, graph state on the view
-model/marker_order.rs, app, Settings, saved app settings
-model/marker_order.rs, ui::labeling, LabelGroup, T13
-model/marker_order.rs, ui::labeling, LabelRow, T13
-model/views.rs, command::headless, BENCH_TRACE, benchmark trace switch
-model/views.rs, ui, panels, T13
+model/marker_order.rs, app::settings, Settings, saved app settings
+model/marker_order.rs, ui::labeling, LabelGroup, ranks the label rows of the pane
+model/marker_order.rs, ui::labeling, LabelRow, ranks the label rows of the pane
+model/views.rs, ui, panels, list state on the view
 model/views.rs, ui::graph::cells, State, graph state on the view
 model/views.rs, ui::graph::conveniences, State, graph state on the view
+model/views.rs, ui::graph::lanes, LaneCache, graph state on the view
+model/views.rs, ui::graph::lanes, PlateCache, graph state on the view
+model/views.rs, ui::graph::lanes::LaneCache, default, graph state on the view
+model/views.rs, ui::graph::lanes::PlateCache, default, graph state on the view
 model/views.rs, ui::graph::tracks, State, graph state on the view
-model/views.rs, ui::panels, BlockCache, T13
-model/views.rs, ui::panels, HeatCache, T13
-model/views.rs, ui::panels, LabelsState, T13
-model/views.rs, ui::panels, LaneCache, T13
-model/views.rs, ui::panels, LinkedLabelPick, T13
-model/views.rs, ui::panels, ListSelectionState, T13
-model/views.rs, ui::panels, PlateCache, T13
-model/views.rs, ui::panels, SpanCache, T13
-model/views.rs, ui::panels, fold_indices, T13
-model/views.rs, ui::panels, fold_keys, T13
-model/views.rs, ui::panels, ordered_range, T13
-model/views.rs, ui::panels::FoldKey, group, T13
-model/views.rs, ui::panels::HeatCache, default, T13
-model/views.rs, ui::panels::LabelsState, default, T13
-model/views.rs, ui::panels::LaneCache, default, T13
-model/views.rs, ui::panels::LinkedLabelPick, default, T13
-model/views.rs, ui::panels::PlateCache, default, T13
-pictures/shot_output.rs, app, Settings, saved app settings
-platform/desktop_drop.rs, storage::workspace, is_take_file, T13
-platform/desktop_drop.rs, storage::workspace, resolve_path, T13
-platform/desktop_drop.rs, ui, dock, T13
-platform/desktop_drop.rs, ui::dock, DropZone, T13
-platform/desktop_drop.rs, ui::dock, drop_zone, T13
+model/views.rs, ui::panels, LabelsState, list state on the view
+model/views.rs, ui::panels, LinkedLabelPick, list state on the view
+model/views.rs, ui::panels, ListSelectionState, list state on the view
+model/views.rs, ui::panels, fold_indices, list state on the view
+model/views.rs, ui::panels, fold_keys, list state on the view
+model/views.rs, ui::panels::FoldKey, group, list state on the view
+model/views.rs, ui::panels::LabelsState, default, list state on the view
+model/views.rs, ui::playback, HeatCache, playback bar state on the view
+model/views.rs, ui::playback, ordered_range, playback bar state on the view
+model/views.rs, ui::playback::HeatCache, default, playback bar state on the view
+model/views/load.rs, command::headless, BENCH_TRACE, benchmark trace switch
+model/views/load.rs, ui::graph::lanes, SpanCache, graph state on the view
+model/views/load.rs, ui::playback, BlockCache, playback bar state on the view
+model/views/selection.rs, ui::panels, LinkedLabelPick, list state on the view
+model/views/selection.rs, ui::panels, ListSelectionState, list state on the view
+model/views/selection.rs, ui::panels::LinkedLabelPick, default, list state on the view
+pictures/shot_output.rs, app::settings, Settings, saved app settings
+platform/desktop_drop.rs, storage::workspace, is_take_file, file drop target
+platform/desktop_drop.rs, storage::workspace, resolve_path, file drop target
+platform/desktop_drop.rs, ui, dock, file drop target
+platform/desktop_drop.rs, ui::dock, DropZone, file drop target
+platform/desktop_drop.rs, ui::dock, drop_zone, file drop target
 platform/update.rs, app::history::action_log, ui_action, T13
 storage/ssh.rs, command::ssh_timeline, Timeline, SSH timing shared with probe
-storage/ssh.rs, ui::explorer::menu, Command, T13
-ui/explorer.rs, app::history::action_log, path_text, T13
-ui/explorer.rs, app::history::action_log, ui_action, T13
-ui/explorer.rs, app::input, key_focus, T13
-ui/explorer.rs, app::input::key_focus, region, T13
-ui/explorer.rs, app::input::key_focus::Target, Workspace, T13
-ui/explorer/menu.rs, app::input, key_focus, T13
-ui/explorer/menu.rs, app::input::key_focus, Target, T13
-ui/explorer/menu.rs, app::input::key_focus, region, T13
-ui/explorer/menu.rs, app::input::key_focus::Target, Blocked, T13
-ui/explorer/menu.rs, app::input::key_focus::Target, Editors, T13
-ui/explorer/menu.rs, app::input::key_focus::Target, Workspace, T13
-ui/explorer/open_editors.rs, app::input::key_focus, region, T13
-ui/explorer/open_editors.rs, app::input::key_focus::Target, Editors, T13
-ui/explorer/ssh.rs, app::history::action_log, ui_action, T13
-ui/graph.rs, app::input::key_focus, keys_blocked, T13
-ui/graph.rs, app::input::key_focus, region, T13
-ui/graph.rs, app::input::key_focus::Target, Blocked, T13
-ui/graph/cells.rs, app::input, key_focus, T13
-ui/graph/cells.rs, app::input::escape, other_popup_open, T13
-ui/graph/cells.rs, app::input::key_focus, Target, T13
-ui/graph/cells.rs, app::input::key_focus, give, T13
-ui/graph/cells.rs, app::input::key_focus, region, T13
-ui/graph/cells.rs, app::input::key_focus, text_input_focused, T13
-ui/graph/cells.rs, app::input::key_focus::Target, Graph, T13
-ui/graph/cells.rs, app::input::key_focus::Target, GraphCell, T13
-ui/graph/cells.rs, app::input::key_focus::Target, GraphStrip, T13
-ui/graph/cells.rs, app::input::key_focus::Target, GraphTools, T13
-ui/graph/conveniences.rs, app::history::action_log, ui_action, T13
-ui/graph/float.rs, app::input::key_focus, region, T13
-ui/graph/float.rs, app::input::key_focus::Target, Blocked, T13
-ui/graph/float.rs, app::input::key_focus::Target, Markers, T13
-ui/graph/tracks.rs, app::input::key_focus, keys_blocked, T13
-ui/graph/tracks.rs, pictures::shot, parse_range, T13
-ui/labeling.rs, app::history::action_log, ui_action, T13
-ui/labeling.rs, app::input::key_focus, Target, T13
-ui/labeling.rs, app::input::key_focus, region, T13
-ui/labeling.rs, app::input::key_focus::Target, Blocked, T13
-ui/labeling.rs, app::input::key_focus::Target, NamedMarkers, T13
-ui/labeling.rs, app::input::key_focus::Target, UnlabeledMarkers, T13
-ui/panels.rs, app::history::action_log, ui_seek, T13");
+storage/ssh.rs, ui::explorer::menu, Command, menu command kept with its server answer
+ui/graph/tracks.rs, pictures::shot, parse_range, graph startup options");

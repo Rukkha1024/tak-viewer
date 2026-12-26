@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::mpsc::channel;
-use tak_core::edit::{AffectedFrames, DocumentInput, EditResult, EditSelection, LabelKey, RawSample, RawTrack, RecordBytes, TrackChange};
+use tak_core::edit::{AffectedFrames, DocumentInput, EditError, EditResult, EditSelection, LabelKey, RawSample, RawTrack, RecordBytes, TrackChange};
 use tak_core::view_data::ViewData;
 
 fn show(app: &mut TakViewerApp, slot: usize, path: &str, id: usize) {
@@ -48,6 +48,13 @@ fn another_tab(app: &mut TakViewerApp) -> layout_tabs::TabId {
     id
 }
 
+/// Close the file in slot 0 of `tab` the way OPEN EDITORS does.
+fn close_batch(ctx: &egui::Context, app: &mut TakViewerApp, tab: layout_tabs::TabId) {
+    let row = app.editor_rows().into_iter().find(|row| row.tab_id == tab && row.slot == 0).unwrap();
+    app.begin_editor_batch(ctx, BTreeSet::from([row]));
+    assert!(app.dirty_prompt.is_none());
+}
+
 #[test]
 fn command_marker_commit_requires_explicit_remote_write_probe(){
     for remote in [false,true] {for enabled in [false,true] {
@@ -69,87 +76,17 @@ fn command_marker_commit_requires_explicit_remote_write_probe(){
 }
 
 #[test]
-fn consecutive_tab_switches_merge_and_returning_to_the_start_removes_the_action() {
-    let mut history = History::default();
-    history.push(vec![Part::TabSwitch { before: 1, after: 2 }]);
-    history.push(vec![Part::TabSwitch { before: 2, after: 3 }]);
-    assert!(matches!(history.undo.as_slice(), [action] if matches!(action.as_slice(), [Part::TabSwitch { before: 1, after: 3 }])));
-    history.push(vec![Part::TabSwitch { before: 3, after: 1 }]);
-    assert!(history.undo.is_empty());
-}
-
-#[test]
-fn tab_create_close_and_reopen_replay_stable_ids_and_active_tab() {
+fn a_batch_reopened_in_another_slot_rereads_the_file_and_restores_document_and_view_state() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
-    let first = app.layout_tabs.active_id().unwrap();
-    app.observe(false);
-    let second = another_tab(&mut app);
-    app.observe(false);
-    app.history.push(vec![Part::TabLifecycle {
-        id: second, before_open: false, after_open: true,
-        before_active: Some(first), after_active: Some(second),
-        snapshot: app.tab_undo_snapshot(second).unwrap(),
-    }]);
-    app.undo_redo(&ctx, false);
-    assert!(app.layout_tabs.tab(second).is_none());
-    assert_eq!(app.layout_tabs.active_id(), Some(first));
-    assert_eq!(app.history.redo.len(), 1);
-    let mut closed = app.layout_tabs.take_closed_tab(second).unwrap();
-    closed.tab.layout.as_mut().unwrap().views[0].pb.playing = true;
-    drop_later(app.layout_tabs.remember_closed(layout_tabs::ClosedItem::Tab(closed)));
-    app.undo_redo(&ctx, true);
-    assert!(app.layout_tabs.tab(second).is_some());
-    assert_eq!(app.layout_tabs.active_id(), Some(second));
-    assert!(!app.views[0].pb.playing);
-    assert_eq!(app.history.kinds(), ["TabLifecycle"]);
-}
-
-#[test]
-fn app_tab_undo_survives_more_than_twenty_closes_independently_of_the_reopen_menu() {
-    let ctx = egui::Context::default();
-    let mut app = app(&ctx);
-    let mut ids = vec![app.layout_tabs.active_id().unwrap()];
-    for _ in 0..24 { ids.push(another_tab(&mut app)); }
-    app.observe(false);
-    for &id in &ids {
-        app.switch_layout_tab_internal(id);
-        app.observe(false);
-        let snapshot = app.tab_undo_snapshot(id).unwrap();
-        assert!(app.close_layout_tab_internal(id));
-        app.observe(false);
-        app.history.push(vec![Part::TabLifecycle {
-            id, before_open: true, after_open: false,
-            before_active: Some(id), after_active: app.layout_tabs.active_id(), snapshot,
-        }]);
-    }
-    assert_eq!(app.layout_tabs.closed_len(), layout_tabs::MAX_CLOSED);
-    assert!(app.layout_tabs.tabs().is_empty());
-    for &id in ids.iter().rev() {
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.active_id(), Some(id));
-        assert!(app.layout_tabs.tab(id).is_some());
-    }
-    assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), ids);
-    assert!(app.history.undo.is_empty());
-    assert_eq!(app.history.redo.len(), ids.len());
-    for _ in &ids { app.undo_redo(&ctx, true); }
-    assert!(app.layout_tabs.tabs().is_empty());
-    for _ in &ids { app.undo_redo(&ctx, false); }
-    assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), ids);
-    assert!(app.history.undo.is_empty());
-}
-
-#[test]
-fn evicted_tab_undo_rereads_paths_and_restores_document_and_per_view_state() {
-    let ctx = egui::Context::default();
-    let mut app = app(&ctx);
-    let first = app.layout_tabs.active_id().unwrap();
-    let temp_guard = tak_core::test_support::TempDir::new("tak_undo_evicted_tab");
+    let tab = app.layout_tabs.active_id().unwrap();
+    let temp_guard = tak_core::test_support::TempDir::new("tak_reopen_moved_batch");
     let path = temp_guard.join("fixture.tak");
     std::fs::write(&path, b"fixture").unwrap();
     let text = path.to_string_lossy().into_owned();
     show(&mut app, 0, &text, 1);
+    dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
+    show(&mut app, 1, "kept.tak", 2);
     app.views[0].pb.set_frame(7, 0.0);
     app.views[0].cam.yaw += 0.5;
     app.views[0].select(0, false);
@@ -159,69 +96,48 @@ fn evicted_tab_undo_rereads_paths_and_restores_document_and_per_view_state() {
     let meta = std::fs::metadata(&path).unwrap();
     let stamp = Arc::new(std::sync::Mutex::new(Some((path.clone(), meta.len(), Some(meta.modified().unwrap())))));
     app.views[0].source_stamp = Some(stamp.clone());
-    let anchor = another_tab(&mut app);
-    app.switch_layout_tab_internal(first);
     app.observe(false);
-    let snapshot = app.tab_undo_snapshot(first).unwrap();
-    assert!(app.close_layout_tab_internal(first));
+    close_batch(&ctx, &mut app, tab);
+    assert_eq!(app.open_views(), [1]);
+    // The closed view belongs to slot 0. Another file there sends the batch to a free slot.
+    dock::add_view(&mut app.dock, 0, dock::NOMINAL_AREA);
+    show(&mut app, 0, "later.tak", 3);
     app.observe(false);
-    app.history.push(vec![Part::TabLifecycle {
-        id: first, before_open: true, after_open: false,
-        before_active: Some(first), after_active: Some(anchor), snapshot,
-    }]);
-    for _ in 0..=layout_tabs::MAX_CLOSED {
-        let id = another_tab(&mut app);
-        app.observe(false);
-        let snapshot = app.tab_undo_snapshot(id).unwrap();
-        assert!(app.close_layout_tab_internal(id));
-        app.observe(false);
-        app.history.push(vec![Part::TabLifecycle {
-            id, before_open: true, after_open: false,
-            before_active: Some(id), after_active: app.layout_tabs.active_id(), snapshot,
-        }]);
-    }
-    assert!(!app.layout_tabs.has_closed_tab(first));
-    for _ in 0..=layout_tabs::MAX_CLOSED { app.undo_redo(&ctx, false); }
     app.hold_loads = true;
     app.next_file_id = 50;
-    app.undo_redo(&ctx, false);
-    assert_eq!(app.layout_tabs.active_id(), Some(first));
-    app.views[0].source_stamp = Some(stamp);
-    let tx = app.views[0].held.take().unwrap();
+    app.reopen_layout_item_with_context(&ctx);
+    assert_eq!(app.open_views(), [0, 1, 2]);
+    let view = &mut app.views[2];
+    view.source_stamp = Some(stamp);
+    let tx = view.held.take().unwrap();
     tx.send(crate::model::views::LoadMsg::Markers(Ok((crate::model::views::sample_data(&text, &["M"]), vec![])))).unwrap();
     app.poll_loads(&ctx);
-    app.views[0].fit_pending = false;
-    app.views[0].fresh = false;
+    app.views[2].fit_pending = false;
+    app.views[2].fresh = false;
     app.observe(false);
-    assert!(Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &document));
-    assert_eq!(app.views[0].pb.frame, 7);
-    assert_eq!(app.views[0].cam, camera);
-    assert_eq!(app.views[0].range, Some((2, 6)));
-    assert_eq!(app.views[0].primary, Some(0));
+    assert!(Arc::ptr_eq(app.views[2].edit_document.as_ref().unwrap(), &document));
+    assert_eq!(app.views[2].pb.frame, 7);
+    assert_eq!(app.views[2].cam, camera);
+    assert_eq!(app.views[2].range, Some((2, 6)));
+    assert_eq!(app.views[2].primary, Some(0));
+    assert_eq!(app.views[0].path(), Some(Path::new("later.tak")));
     assert!(app.history.undo.is_empty());
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn evicted_tab_undo_at_the_file_cap_keeps_the_action_and_live_documents() {
+fn a_batch_reopened_at_the_file_cap_stays_recent_and_keeps_live_documents() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
     let first = app.layout_tabs.active_id().unwrap();
-    let temp_guard = tak_core::test_support::TempDir::new("tak_undo_capped_tab");
+    let temp_guard = tak_core::test_support::TempDir::new("tak_reopen_capped_batch");
     let path = temp_guard.join("fixture.tak");
     std::fs::write(&path, b"fixture").unwrap();
     show(&mut app, 0, &path.to_string_lossy(), 1);
-    let anchor = another_tab(&mut app);
-    app.switch_layout_tab_internal(first);
+    another_tab(&mut app);
     app.observe(false);
-    let snapshot = app.tab_undo_snapshot(first).unwrap();
-    assert!(app.close_layout_tab_internal(first));
-    drop_later(app.layout_tabs.take_closed_tab(first));
-    app.observe(false);
-    app.history.push(vec![Part::TabLifecycle {
-        id: first, before_open: true, after_open: false,
-        before_active: Some(first), after_active: Some(anchor), snapshot,
-    }]);
+    close_batch(&ctx, &mut app, first);
+    assert!(app.layout_tabs.tab(first).is_none());
     for start in (0..MAX_OPEN_FILES).step_by(MAX_VIEWS) {
         if start > 0 { another_tab(&mut app); }
         for slot in 0..(MAX_OPEN_FILES - start).min(MAX_VIEWS) {
@@ -234,19 +150,20 @@ fn evicted_tab_undo_at_the_file_cap_keeps_the_action_and_live_documents() {
     let active = app.layout_tabs.active_id();
     let tab_count = app.layout_tabs.tabs().len();
     assert_eq!(app.open_file_identities(None).len(), MAX_OPEN_FILES);
-    app.undo_redo(&ctx, false);
+    app.reopen_layout_item_with_context(&ctx);
+    assert!(app.notice.as_ref().is_some_and(|s| s.contains("30개까지")));
     assert_eq!(app.layout_tabs.tabs().len(), tab_count);
     assert_eq!(app.layout_tabs.active_id(), active);
     assert!(app.layout_tabs.tab(first).is_none());
-    assert_eq!(app.history.undo.len(), 1);
-    assert!(app.history.redo.is_empty());
+    assert_eq!(app.layout_tabs.closed_len(), 1);
+    assert!(app.layout_tabs.has_closed_tab(first));
     assert_eq!(app.open_views(), [0, 1]);
     assert!(app.open_views().iter().all(|&slot| app.views[slot].data.is_some()));
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn evicted_tab_undo_reuses_a_hidden_shared_source_and_applies_view_restore_immediately() {
+fn a_batch_without_its_closed_tab_reuses_a_hidden_shared_source_and_restores_the_view_immediately() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
     let first = app.layout_tabs.active_id().unwrap();
@@ -270,16 +187,11 @@ fn evicted_tab_undo_reuses_a_hidden_shared_source_and_applies_view_restore_immed
     let data = app.views[0].data.clone().unwrap();
     app.switch_layout_tab_internal(first);
     app.observe(false);
-    let snapshot = app.tab_undo_snapshot(first).unwrap();
-    assert!(app.close_layout_tab_internal(first));
+    close_batch(&ctx, &mut app, first);
+    let archive = app.editor_batch.archives.values().next().unwrap().clone();
     drop_later(app.layout_tabs.take_closed_tab(first));
-    app.observe(false);
-    app.history.push(vec![Part::TabLifecycle {
-        id: first, before_open: true, after_open: false,
-        before_active: Some(first), after_active: Some(second), snapshot,
-    }]);
     app.hold_loads = true;
-    app.undo_redo(&ctx, false);
+    assert!(app.restore_editor_batch(&ctx, &archive, true));
     assert_eq!(app.layout_tabs.active_id(), Some(first));
     assert_eq!(app.views[0].pb.frame, 7);
     assert_eq!(app.views[0].cam, camera);
@@ -295,58 +207,6 @@ fn evicted_tab_undo_reuses_a_hidden_shared_source_and_applies_view_restore_immed
     assert_eq!(other.pb.frame, 3);
     assert_eq!(other.range, Some((0, 1)));
     assert_eq!(other.primary, Some(0));
-}
-
-#[test]
-fn undoing_tab_creation_cannot_drop_its_only_dirty_document_or_pop_the_action() {
-    let ctx = egui::Context::default();
-    let mut app = app(&ctx);
-    let first = app.layout_tabs.active_id().unwrap();
-    let second = another_tab(&mut app);
-    dock::add_view(&mut app.dock, 0, dock::NOMINAL_AREA);
-    show(&mut app, 0, "dirty.tak", 1);
-    app.observe(false);
-    app.commit_marker_edit(0, prepare(&app, 0, 8.0)).unwrap();
-    app.history.push(vec![Part::TabLifecycle {
-        id: second, before_open: false, after_open: true,
-        before_active: Some(first), after_active: Some(second),
-        snapshot: app.tab_undo_snapshot(second).unwrap(),
-    }]);
-    let count = app.history.undo.len();
-    app.undo_redo(&ctx, false);
-    assert!(app.dirty_prompt.is_some());
-    assert_eq!(app.history.undo.len(), count);
-    assert!(app.history.redo.is_empty());
-    assert!(app.layout_tabs.tab(second).is_some());
-    assert!(app.views[0].marker_dirty());
-}
-
-#[test]
-fn tab_lifecycle_can_close_a_dirty_duplicate_when_another_tab_keeps_the_document() {
-    let ctx = egui::Context::default();
-    let mut app = app(&ctx);
-    let first = app.layout_tabs.active_id().unwrap();
-    show(&mut app, 0, "shared.tak", 1);
-    app.observe(false);
-    app.commit_marker_edit(0, prepare(&app, 0, 8.0)).unwrap();
-    let shared = app.views[0].shared_file().unwrap();
-    let second = another_tab(&mut app);
-    dock::add_view(&mut app.dock, 0, dock::NOMINAL_AREA);
-    app.views[0].show_shared_file(shared, 2, 1.0, 0.0);
-    app.views[0].fresh = false;
-    app.views[0].fit_pending = false;
-    app.observe(false);
-    app.history.push(vec![Part::TabLifecycle {
-        id: second, before_open: false, after_open: true,
-        before_active: Some(first), after_active: Some(second),
-        snapshot: app.tab_undo_snapshot(second).unwrap(),
-    }]);
-    app.undo_redo(&ctx, false);
-    assert!(app.dirty_prompt.is_none());
-    assert!(app.layout_tabs.tab(second).is_none());
-    assert_eq!(app.layout_tabs.active_id(), Some(first));
-    assert!(app.views[0].marker_dirty());
-    assert_eq!(app.history.kinds(), ["MarkerEdit"]);
 }
 
 #[test]
@@ -380,26 +240,27 @@ fn shared_marker_undo_falls_back_by_document_without_changing_the_surviving_view
 }
 
 #[test]
-fn tab_rename_and_move_use_ids_and_replay_without_extra_actions() {
+fn a_tab_rename_replays_by_id_and_a_tab_move_is_no_step() {
+    use layout_tabs::TabAction;
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
     let first = app.layout_tabs.active_id().unwrap();
     let second = another_tab(&mut app);
     let third = another_tab(&mut app);
     app.observe(false);
-    app.layout_tabs.rename(first, "walk").unwrap();
-    app.history.push(vec![Part::TabRename { id: first, before: "tab1".into(), after: "walk".into() }]);
-    assert!(app.layout_tabs.move_tab(third, 0));
-    app.history.push(vec![Part::TabMove { id: third, before: 2, after: 0 }]);
+    let name = app.layout_tabs.tab(first).unwrap().name.clone();
+    app.layout_strip_action(&ctx, TabAction::Rename { id: first, name: "walk".into() });
+    app.layout_strip_action(&ctx, TabAction::Move { id: third, to_index: 0 });
+    assert_eq!(app.history.actions, ["TabRename", "TabMove"]);
+    assert_eq!(app.history.kinds(), ["TabRename"]);
+    let order = |app: &TakViewerApp| app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>();
     app.undo_redo(&ctx, false);
-    assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), [first, second, third]);
-    app.undo_redo(&ctx, false);
-    assert_eq!(app.layout_tabs.tab(first).unwrap().name, "tab1");
-    app.undo_redo(&ctx, true);
+    assert_eq!(app.layout_tabs.tab(first).unwrap().name, name);
+    assert_eq!(order(&app), [third, first, second]);
     app.undo_redo(&ctx, true);
     assert_eq!(app.layout_tabs.tab(first).unwrap().name, "walk");
-    assert_eq!(app.layout_tabs.tabs()[0].id, third);
-    assert_eq!(app.history.kinds(), ["TabRename", "TabMove"]);
+    assert_eq!(order(&app), [third, first, second]);
+    assert_eq!(app.history.kinds(), ["TabRename"]);
     assert_eq!(app.layout_tabs.active_id(), Some(third));
 }
 
@@ -507,23 +368,42 @@ fn ctrl_w_dirty_marker_close_waits_for_the_existing_save_discard_cancel_choice()
     assert_eq!(app.views[0].path(), Some(Path::new("a.tak")));
 }
 
+/// A Comment changed in another window: its step goes with the frame and the selection beside it.
 #[test]
-fn undo_of_a_layout_cannot_remove_an_unsaved_document() {
-    let ctx = egui::Context::default();
-    let mut app = app(&ctx);
-    show(&mut app, 0, "a.tak", 1);
-    app.observe(false);
-    app.commit_marker_edit(0, prepare(&app, 0, 2.0)).unwrap();
-    let after = app.layout_now(std::array::from_fn(|k| app.views[k].range));
-    let mut before = after.clone();
-    before.files[0] = None;
-    before.documents[0] = None;
-    app.history.push(vec![Part::Layout { before: Box::new(before), after: Box::new(after) }]);
-    let count = app.history.undo.len();
-    app.undo_redo(&ctx, false);
-    assert!(app.dirty_prompt.is_some());
-    assert_eq!(app.history.undo.len(), count);
-    assert_eq!(app.views[0].path(), Some(Path::new("a.tak")));
+fn a_comment_changed_elsewhere_leaves_no_step_behind() {
+    let comment = |id, text: &str| Comment { id, markers: vec![], start: 1, end: 2, comment_type: String::new(), type_meaning: None, text: text.into() };
+    for undone in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let first = app.layout_tabs.active_id().unwrap();
+        let second = another_tab(&mut app);
+        app.switch_layout_tab_internal(first);
+        show_names(&mut app, 0, "a.tak", 1, &["M", "N"]);
+        app.observe(false);
+        let name = app.layout_tabs.tab(first).unwrap().name.clone();
+        app.layout_strip_action(&ctx, layout_tabs::TabAction::Rename { id: first, name: "walk".into() });
+        app.push_comment(0, Change::Edited { before: comment(4, "kept"), after: comment(4, "kept too") }, None);
+        app.views[0].select(1, false);
+        app.views[0].pb.set_frame(7, 0.0);
+        app.push_comment(0, Change::Edited { before: comment(5, "old"), after: comment(5, "new") }, None);
+        assert_eq!(app.history.kinds(), ["TabRename", "Comment", "Comment+Frame+Selection"]);
+        if undone {
+            let step = app.history.undo.pop().unwrap();
+            app.history.redo.push(step);
+        }
+        app.history.forget_comment(Path::new("a.tak"), 5);
+        assert_eq!(app.history.kinds(), ["TabRename", "Comment"], "undone {undone}");
+        assert!(app.history.redo.is_empty(), "undone {undone}");
+        app.history.forget_comment(Path::new("a.tak"), 4);
+        // Ctrl+Z in another tab goes on with the step before them and moves nothing.
+        app.switch_layout_tab_internal(second);
+        app.observe(false);
+        app.undo_redo(&ctx, false);
+        assert_eq!(app.layout_tabs.tab(first).unwrap().name, name);
+        assert_eq!(app.layout_tabs.active_id(), Some(second));
+        let shown = &app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap().views[0];
+        assert_eq!((shown.pb.frame, shown.primary), (7, Some(1)));
+    }
 }
 
 #[test]

@@ -1,4 +1,9 @@
 use super::*;
+use super::actions::{increment_order, visible_labels};
+#[cfg(windows)]
+use super::pattern::{guard_pattern_source, is_wsl_share, PatternState};
+use super::run::EditDone;
+use super::save_jobs::{SaveFailure, SaveIntent, SaveMessage, Saved};
 use crate::app::tests::next_empty_tab;
 use std::time::{Duration, Instant};
 

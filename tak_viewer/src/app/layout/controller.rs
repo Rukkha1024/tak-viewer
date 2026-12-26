@@ -652,7 +652,7 @@ impl TakViewerApp {
         false
     }
 
-    /// Rebuild an evicted closed tab for the independent 500-action undo history.
+    /// Rebuild a tab of a closed batch whose runtime is gone from the recently closed list.
     pub(in crate::app) fn create_layout_tab_for_undo(&mut self, id: TabId, name: &str, index: usize, paths: &[PathBuf]) -> bool {
         if self.layout_tabs.tab(id).is_some() { return false; }
         let mut files = self.open_file_identities(None);
@@ -704,13 +704,8 @@ impl TakViewerApp {
                 let path = PathBuf::from(item.path);
                 if !open.contains(&slot) || remote_ui::is_remote_key(&path) || !path.is_file() { continue; }
                 self.open_in(ctx, slot, path);
-                // Without a camera of its own the tab takes the one of the file's older view.
                 let older = self.views[slot].restore.take();
-                self.views[slot].restore = match (own, older) {
-                    (Some(own), Some(older)) if own.distance <= 0.0 =>
-                        Some(Spot { frame: own.frame, selected: own.selected, primary: own.primary, plate: own.plate, ..older }),
-                    (own, older) => own.or(older),
-                };
+                self.views[slot].restore = match own { Some(own) => Some(own.with_camera_of(older)), None => older };
             }
             // Missing files do not create phantom 3D views.
             for slot in self.open_views() {
@@ -847,33 +842,31 @@ impl TakViewerApp {
         true
     }
 
+    fn layout_tab_name(&self, id: TabId) -> Option<String> { self.layout_tabs.tab(id).map(|tab| tab.name.clone()) }
+
     /// Create an empty top tab. Its predecessor keeps its whole live layout.
     pub(in crate::app) fn new_layout_tab(&mut self) -> TabId {
         self.finish_layout_playback();
-        let before_active = self.layout_tabs.active_id();
         self.stash_layout_runtime();
         let id = self.layout_tabs.add(None);
         self.install_layout_runtime(LayoutRuntime::default());
         self.observe(false);
         if !self.no_persist {
-            if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                self.push_history(vec![undo::Part::TabLifecycle { id, before_open: false, after_open: true, before_active, after_active: Some(id), snapshot }]);
+            if let Some(name) = self.layout_tab_name(id) {
+                self.push_history(vec![undo::Part::TabLifecycle { id, before_open: false, after_open: true, name }]);
             }
         }
         id
     }
 
-    /// Opening from zero tabs creates its tab and file as one undoable action.
+    /// Opening from zero tabs creates its tab and file as one recorded action.
     pub(in crate::app) fn record_implicit_file_open(&mut self, created: bool) {
         if !created { return; }
         self.observe(false);
         if self.no_persist { return; }
         let Some(id) = self.layout_tabs.active_id() else { return };
-        if let Some(snapshot) = self.tab_undo_snapshot(id) {
-            self.push_history(vec![undo::Part::TabLifecycle {
-                id, before_open: false, after_open: true,
-                before_active: None, after_active: Some(id), snapshot,
-            }]);
+        if let Some(name) = self.layout_tab_name(id) {
+            self.push_history(vec![undo::Part::TabLifecycle { id, before_open: false, after_open: true, name }]);
         }
     }
 
@@ -924,7 +917,7 @@ impl TakViewerApp {
                 self.prepare_close_remote_view(slot);
                 if let Some(path) = remote { self.pending_shared_promotions.push(path); }
                 if let Some(path) = self.views[slot].loading.as_ref().map(|(path, _)| path.clone()) {
-                    let restore = self.views[slot].restore.clone();
+                    let restore = self.views[slot].target_spot();
                     let identity = Self::bound_primary_identity(&self.views[slot], &path);
                     self.views[slot].wait_for_shared(path.clone(), restore);
                     self.views[slot].set_pending_identity(identity);
@@ -963,31 +956,16 @@ impl TakViewerApp {
             return;
         }
         self.finish_layout_playback();
-        let before_active = original;
-        let snapshot = self.tab_undo_snapshot(id);
+        let name = self.layout_tab_name(id);
         if self.close_layout_tab_internal(id) {
             self.restore_tab_close_origin();
             self.observe(false);
             if !self.no_persist {
-                if let Some(snapshot) = snapshot {
-                    self.push_history(vec![undo::Part::TabLifecycle { id, before_open: true, after_open: false, before_active, after_active: self.layout_tabs.active_id(), snapshot }]);
+                if let Some(name) = name {
+                    self.push_history(vec![undo::Part::TabLifecycle { id, before_open: true, after_open: false, name }]);
                 }
             }
         }
-    }
-
-    /// Undo must leave its history entry in place until all last-reference prompts finish.
-    pub(in crate::app) fn guard_layout_tab_undo(&mut self, id: TabId, redo: bool) -> bool {
-        if self.layout_tabs.tab(id).is_none() { return false; }
-        if self.layout_tabs.active_id() != Some(id) {
-            self.switch_layout_tab_internal(id);
-            self.observe(false);
-        }
-        if self.guard_tab_removal(marker_edit::PendingTransition::Undo { redo }) {
-            if self.dirty_prompt.is_none() { self.restore_tab_close_origin(); }
-            return true;
-        }
-        false
     }
 
     pub(in crate::app) fn path_in_other_tab(&self, id: TabId, path: &Path) -> bool {
@@ -1048,16 +1026,12 @@ impl TakViewerApp {
         }) else { return };
         match item {
             Item::Tab(id) => {
-                let before_active = self.layout_tabs.active_id();
                 self.observe(true);
                 if self.restore_closed_tab_internal(ctx, id) {
                     self.observe(false);
                     if !self.no_persist {
-                        if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                            self.push_history(vec![undo::Part::TabLifecycle {
-                                id, before_open: false, after_open: true,
-                                before_active, after_active: self.layout_tabs.active_id(), snapshot,
-                            }]);
+                        if let Some(name) = self.layout_tab_name(id) {
+                            self.push_history(vec![undo::Part::TabLifecycle { id, before_open: false, after_open: true, name }]);
                         }
                     }
                 }

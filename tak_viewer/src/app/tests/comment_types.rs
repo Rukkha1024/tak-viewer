@@ -137,8 +137,8 @@ fn post_create_type_buttons_wrap_and_fit_the_narrow_playback_bar() {
         let font = egui::FontId::proportional(13.0);
         for (width, wraps) in [(220.0, true), (362.0, false)] {
             let deck = egui::Rect::from_min_size(egui::pos2(20.0, 400.0), egui::vec2(width, 60.0));
-            let buttons = panels::type_strip_rects(ctx, deck, &tak_core::comment_types::TypeList::default());
-            let strip = panels::type_strip_rect(&buttons);
+            let buttons = playback::type_strip_rects(ctx, deck, &tak_core::comment_types::TypeList::default());
+            let strip = playback::type_strip_rect(&buttons);
             assert_eq!(buttons.len(), comments::TYPES.len());
             assert!(strip.left() >= deck.left() && strip.right() <= deck.right());
             assert!(strip.bottom() <= deck.top());

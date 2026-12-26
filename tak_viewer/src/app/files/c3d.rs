@@ -130,8 +130,8 @@ impl TakViewerApp {
         }).collect();
         drop_later(Some(window));
         self.log_action("export_c3d", "Export to C3D", || serde_json::json!({
-            "files": work.iter().map(|w| action_log::path_text(&w.source)).collect::<Vec<_>>(),
-            "outputs": work.iter().map(|w| action_log::path_text(&w.output)).collect::<Vec<_>>(), "options": options}));
+            "files": work.iter().map(|w| action_queue::path_text(&w.source)).collect::<Vec<_>>(),
+            "outputs": work.iter().map(|w| action_queue::path_text(&w.output)).collect::<Vec<_>>(), "options": options}));
         match &mut self.c3d_job {
             Some(job) => job.waiting.push_back((work, options)),
             None => self.c3d_job = Some(start(ctx, work, options)),
@@ -153,7 +153,7 @@ impl TakViewerApp {
         }
         let note = job.done.note();
         self.log_action("export_c3d_done", note.clone(), || serde_json::json!({"saved": job.done.saved.len(), "files": job.done.saved.len() + job.done.failed.len(),
-            "outputs": job.done.saved.iter().map(|(path, _)| action_log::path_text(path)).collect::<Vec<_>>()}));
+            "outputs": job.done.saved.iter().map(|(path, _)| action_queue::path_text(path)).collect::<Vec<_>>()}));
         self.takm_note = Some((note, ctx.input(|i| i.time)));
     }
 }

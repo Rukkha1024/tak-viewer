@@ -155,7 +155,7 @@ fn a_row_click_selects_without_moving_or_pausing_and_only_a_double_click_on_the_
     assert_eq!(app.history.actions[n..], ["Frame"]);
     // The band block still goes there with one click (not part of the change).
     let bar = Bar::of(&app, 0);
-    let at = egui::pos2(panels::x_of_frame(1100, 0, 2999, bar.left, bar.width), bar.band_y);
+    let at = egui::pos2(playback::x_of_frame(1100, 0, 2999, bar.left, bar.width), bar.band_y);
     tap(&ctx, &mut app, at);
     assert_eq!((app.views[0].pb.frame, state(&app)), (1000, (Some(1), (vec![0], Some(0)))));
     assert_eq!(app.history.actions[n + 1..], ["Frame+Selection"]);

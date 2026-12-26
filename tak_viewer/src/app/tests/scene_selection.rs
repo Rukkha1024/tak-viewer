@@ -101,17 +101,17 @@ fn scene_ctrl_a_checks_current_frame_projection_and_layer_visibility() {
     view.fit_pending = false;
     view.overlays[0] = Some(views::Overlay::from_data("overlay.tak".into(), views::sample_data("overlay.tak", &["Other"])));
     view.select(1, false);
-    key_focus::select_visible(view, &app.settings.scene);
+    input::key_focus::select_visible(view, &app.settings.scene);
     let names = |view: &View| -> Vec<String> {
         view.ordered_selection().into_iter().map(|index| view.data.as_ref().unwrap().markers[index].name.clone()).collect()
     };
     assert_eq!(names(view), ["Named", "Loose"]);
     assert_eq!(view.primary, Some(1));
     app.settings.scene.unlabeled = false;
-    key_focus::select_visible(view, &app.settings.scene);
+    input::key_focus::select_visible(view, &app.settings.scene);
     assert_eq!(names(view), ["Named"]);
     view.shown[0] = false;
-    key_focus::select_visible(view, &app.settings.scene);
+    input::key_focus::select_visible(view, &app.settings.scene);
     assert!(view.selected.is_empty());
 }
 

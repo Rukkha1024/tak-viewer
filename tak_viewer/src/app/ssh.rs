@@ -374,7 +374,8 @@ impl TakViewerApp {
             .or_else(|| self.views[slot].remote.as_ref().filter(|_| self.views[slot].data.as_ref()
                 .is_some_and(|data| data.is_preview() || data.analog_pending || (data.emg_pending && self.views[slot].emg_requested)))
                 .map(RemoteLocation::memory_key));
-        let restore = self.views[slot].restore.clone().or_else(|| self.views[slot].spot());
+        // The file before it can still be on screen: its position is not the one of this file.
+        let restore = self.views[slot].target_spot();
         self.cancel_remote_load(slot);
         if let Some(key) = unfinished { self.views[slot].wait_for_shared(key, restore); }
     }

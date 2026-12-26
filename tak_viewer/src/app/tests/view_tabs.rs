@@ -15,8 +15,8 @@ fn a_views_own_bar_moves_only_that_view_and_its_name_tag_closes_it() {
     frame_with(&ctx, &mut app, vec![]);
     // Two views side by side: narrow bars, the rightmost button is ⋯.
     let r = app.views[1].scene_rect;
-    assert!(!panels::deck_is_wide(r.width()), "{r:?}");
-    let dots = egui::pos2(r.right() - 6.0 - 15.0, r.bottom() + panels::TRANSPORT_TOP + 12.0);
+    assert!(!playback::deck_is_wide(r.width()), "{r:?}");
+    let dots = egui::pos2(r.right() - 6.0 - 15.0, r.bottom() + playback::TRANSPORT_TOP + 12.0);
     let out = click_at(&ctx, &mut app, dots);
     assert_eq!(app.active, 1, "pressing a view's bar chooses that view");
     let end = text_rects(&out, "⏭  Last Frame");
@@ -102,4 +102,27 @@ fn a_tab_s_only_view_or_a_side_panel_dropped_on_the_tab_row_stays_where_it_was()
     assert_eq!(app.layout_tabs.tabs().len(), tabs_before);
     let (s, n, _) = app.dock.find_tab(&Pane::LayoutTabs).unwrap();
     assert_eq!(app.dock[s][n].tabs().unwrap(), &[Pane::LayoutTabs]);
+}
+
+/// View > Record my actions reads the active view for every line, also while that view closes.
+#[test]
+fn closing_the_active_view_is_recorded_and_the_other_view_takes_over() {
+    for (closed, left) in [(1, 0), (0, 1)] {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("record_close");
+        let mut app = two_views(&ctx);
+        app.activate(closed);
+        app.start_test_action_log(&ctx, dir.join("record"));
+        app.close_view(closed);
+        assert_eq!((app.active, app.open_views()), (left, vec![left]));
+        let file = ["a.tak", "b.tak"][left];
+        assert_eq!(app.view().target(), Some(Path::new(file)));
+        let saved = app.finish_action_log().unwrap().unwrap();
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(saved).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let changes: Vec<_> = lines.iter().filter(|line| line["kind"] == "active_view").collect();
+        assert_eq!(changes.len(), 1, "{lines:?}");
+        assert_eq!(changes[0]["details"]["data"], serde_json::json!({ "before": closed + 1, "after": left + 1, "file": file }));
+        assert_eq!(changes[0]["details"]["context"]["view"], closed + 1);
+    }
 }

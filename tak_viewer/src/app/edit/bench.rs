@@ -3,6 +3,7 @@ use super::*;
 use crate::app::history::undo::MAX_UNDO;
 use crate::command::headless::{frame_input, CLEAR};
 use crate::pictures::soft_render::{self, Textures};
+use crate::platform::bench_timing::nearest_rank;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -687,15 +688,10 @@ fn summary(cold: &Value, warm: &[Value], fields: impl Iterator<Item = &'static s
     for key in fields {
         let mut values: Vec<f64> = warm.iter().filter_map(|row| row[key].as_f64()).collect();
         values.sort_by(f64::total_cmp);
-        let percentile = |p: usize| {
-            values
-                .get((values.len() * p).div_ceil(100).saturating_sub(1))
-                .copied()
-        };
         result.insert(
             key.into(),
             json!({"cold": cold[key], "warm_n": values.len(),
-            "p50": percentile(50), "p95": percentile(95), "max": values.last()}),
+            "p50": nearest_rank(&values, 50), "p95": nearest_rank(&values, 95), "max": values.last()}),
         );
     }
     result.into()

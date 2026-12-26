@@ -2,6 +2,7 @@
 pub(in crate::app) mod controller;
 pub(in crate::app) mod hidden_work;
 pub(in crate::app) mod panel_bar;
+pub(in crate::app) mod panes;
 pub(crate) mod tab_shot;
 pub(in crate::app) mod tabs;
 pub(in crate::app) mod window_launch;

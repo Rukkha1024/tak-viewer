@@ -12,7 +12,7 @@ fn playback_working_range_handle_drag_sorts_and_clamps_as_one_action() {
     app.quiet();
     frame_with(&ctx, &mut app, vec![]);
     let bar = Bar::of(&app, 0);
-    let handle = |frame| bar.band(frame) + egui::vec2(0.0, panels::BAND_H / 2.0 + 4.5);
+    let handle = |frame| bar.band(frame) + egui::vec2(0.0, playback::BAND_H / 2.0 + 4.5);
 
     drag(&ctx, &mut app, handle(2.0), handle(12.0));
     assert_eq!(app.views[0].pb.working_range(), (6, 9));
@@ -118,7 +118,7 @@ fn playback_working_range_controls_commit_and_cancel() {
         text_rects(&out, text)
             .into_iter()
             .find(|r| {
-                r.center().y > screen.bottom() + panels::TRANSPORT_TOP
+                r.center().y > screen.bottom() + playback::TRANSPORT_TOP
                     && screen.left() < r.center().x
                     && r.center().x < screen.right()
             })

@@ -26,7 +26,7 @@ fn action_log_records_headless_camera_playback_seeks_held_key_and_search() {
     assert_eq!(app.view().pb.frame, 4);
     drag(&ctx, &mut app, bar.seek(1.0), bar.seek(5.0));
     assert_eq!(app.view().pb.frame, 5);
-    let field = ctx.read_response(panels::frame_box_id(0).with("hot")).unwrap().rect;
+    let field = ctx.read_response(playback::frame_box_id(0).with("hot")).unwrap().rect;
     click_at(&ctx, &mut app, field.center());
     frame_with(&ctx, &mut app, vec![egui::Event::Text("3".into())]);
     key_down(&ctx, &mut app, Key::Enter);

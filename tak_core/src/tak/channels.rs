@@ -407,10 +407,49 @@ pub fn decode_samples(raw16: &[u8]) -> (Vec<u32>, Vec<[f32; 3]>) {
     (frames, xyz)
 }
 
+/// What a reader asks of the number in `AnalogChannelN` when it groups channels by device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Numbering {
+    /// Exactly `AnalogChannel0` starts a device; other numbers are not read.
+    FirstOnly,
+    /// Every number must be a Python integer, 0 starts a device; numbers may skip or repeat.
+    Parsed,
+    /// As `Parsed`, and the channels of a device count 0, 1, 2, ...
+    Consecutive,
+}
+
+/// Indices of each device's channels, in stream order. `channels` = (index, channel name).
+pub(super) fn device_groups<'a>(
+    channels: impl Iterator<Item = (usize, &'a str)>,
+    numbering: Numbering,
+) -> Result<Vec<Vec<usize>>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (index, name) in channels {
+        let number = match numbering {
+            Numbering::FirstOnly => i64::from(name != "AnalogChannel0"),
+            Numbering::Parsed | Numbering::Consecutive => python_int(name.strip_prefix("AnalogChannel").unwrap_or(""))?,
+        };
+        if number == 0 {
+            groups.push(Vec::new());
+        }
+        let Some(group) = groups.last_mut() else { return err("analog channel before AnalogChannel0") };
+        if numbering == Numbering::Consecutive && number != group.len() as i64 {
+            return err("ambiguous analog channel numbering");
+        }
+        group.push(index);
+    }
+    Ok(groups)
+}
+
+/// `device_groups` of a whole inventory: the channels named `AnalogChannel...`.
+pub(super) fn inventory_groups(inventory: &[ChannelRecord], numbering: Numbering) -> Result<Vec<Vec<usize>>> {
+    let analog = inventory.iter().enumerate().filter(|(_, record)| record.name.starts_with("AnalogChannel"));
+    device_groups(analog.map(|(index, record)| (index, record.name.as_str())), numbering)
+}
+
 /// `analog_devices`: `AnalogChannelN`, N == 0 starts a device; sample = u32 frame + dim f32.
 /// Like `src/trim.py` `channel_records`, any channel with non-increasing frames fails.
 pub fn analog_devices(channels: &[u8], inventory: &[ChannelRecord]) -> Result<Vec<AnalogDevice>> {
-    let mut devices: Vec<AnalogDevice> = Vec::new();
     for record in inventory {
         let stride = 4 + 4 * record.dim();
         let mut previous: Option<u32> = None;
@@ -422,18 +461,10 @@ pub fn analog_devices(channels: &[u8], inventory: &[ChannelRecord]) -> Result<Ve
             previous = Some(frame);
         }
     }
-    for record in inventory {
-        let Some(suffix) = record.name.strip_prefix("AnalogChannel") else { continue };
-        let index = python_int(suffix)?;
-        if index == 0 {
-            devices.push(AnalogDevice { channels: Vec::new() });
-        }
-        let Some(device) = devices.last_mut() else {
-            return err("analog channel before AnalogChannel0");
-        };
-        device.channels.push(decode_analog_channel(channels, record)?);
-    }
-    Ok(devices)
+    inventory_groups(inventory, Numbering::Parsed)?.iter().map(|group| {
+        let channels = group.iter().map(|&index| decode_analog_channel(channels, &inventory[index])).collect::<Result<_>>()?;
+        Ok(AnalogDevice { channels })
+    }).collect()
 }
 
 /// Decode one channel from a validated inventory without visiting unrelated payloads.
@@ -492,6 +523,31 @@ mod tests {
             out.extend_from_slice(r);
         }
         out
+    }
+
+    #[test]
+    fn each_numbering_rule_groups_channels_as_its_reader_needs() {
+        let groups = |names: &[&str], rule| {
+            let names: Vec<_> = names.iter().map(|number| format!("AnalogChannel{number}")).collect();
+            device_groups(names.iter().map(String::as_str).enumerate(), rule).map_err(|e| e.0)
+        };
+        let before = Err("analog channel before AnalogChannel0".to_owned());
+        let numbering = Err("ambiguous analog channel numbering".to_owned());
+        let literal = Err("invalid literal for int() with base 10: \"X\"".to_owned());
+        // names after "AnalogChannel", first only, parsed, consecutive
+        for (names, first, parsed, consecutive) in [
+            (&[][..], Ok(vec![]), Ok(vec![]), Ok(vec![])),
+            (&["0", "1", "0"][..], Ok(vec![vec![0, 1], vec![2]]), Ok(vec![vec![0, 1], vec![2]]), Ok(vec![vec![0, 1], vec![2]])),
+            (&["0", "2"][..], Ok(vec![vec![0, 1]]), Ok(vec![vec![0, 1]]), numbering.clone()),
+            (&["0", "1", "1"][..], Ok(vec![vec![0, 1, 2]]), Ok(vec![vec![0, 1, 2]]), numbering),
+            (&["0", "00"][..], Ok(vec![vec![0, 1]]), Ok(vec![vec![0], vec![1]]), Ok(vec![vec![0], vec![1]])),
+            (&["0", "X"][..], Ok(vec![vec![0, 1]]), literal.clone(), literal),
+            (&["1", "0"][..], before.clone(), before.clone(), before),
+        ] {
+            assert_eq!(groups(names, Numbering::FirstOnly), first, "{names:?}");
+            assert_eq!(groups(names, Numbering::Parsed), parsed, "{names:?}");
+            assert_eq!(groups(names, Numbering::Consecutive), consecutive, "{names:?}");
+        }
     }
 
     #[test]

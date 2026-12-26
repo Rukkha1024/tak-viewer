@@ -389,6 +389,25 @@ pub(crate) struct DeviceNode {
     pub sampling: Option<super::DeviceSampling>,
 }
 
+impl DeviceNode {
+    /// Declared sampling, only when every channel is wide enough for the samples of one frame.
+    pub(super) fn sampling_within(&self, mut widths: impl Iterator<Item = usize>) -> Option<super::DeviceSampling> {
+        self.sampling.filter(|sampling| widths.all(|width| sampling.samples_per_frame <= width))
+    }
+}
+
+/// The UID all channels of one device carry; None when they differ.
+pub(super) fn shared_uid(mut uids: impl Iterator<Item = Uid>) -> Option<Uid> {
+    let uid = uids.next()?;
+    uids.all(|other| other == uid).then_some(uid)
+}
+
+/// The node of the device whose channels carry `uids`.
+pub(super) fn device_of_channels(devices: &[DeviceNode], uids: impl Iterator<Item = Uid>) -> Option<&DeviceNode> {
+    let uid = shared_uid(uids)?;
+    devices.iter().find(|device| device.uid == uid)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PlateDeviceMetadata {
     pub uid: Uid,

@@ -36,7 +36,7 @@ impl Selection {
         } else {
             self.anchor = Some(path.clone());
             let old = std::mem::replace(&mut self.selected, BTreeSet::from([path]));
-            if old.len() > 512 { crate::model::views::drop_later(Some(old)); }
+            if old.len() > 512 { crate::platform::work_queue::drop_later(Some(old)); }
         }
     }
 

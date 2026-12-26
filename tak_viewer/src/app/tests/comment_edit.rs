@@ -70,7 +70,7 @@ fn a_dragged_frame_box_moves_its_number_and_the_view_and_enter_saves_it_as_one_a
     assert_eq!(boxes_text(&app), ("1040".to_owned(), "1200".to_owned()));
     assert_eq!((app.views[0].pb.frame, app.views[0].pb.playing), (1040, false), "the view follows, paused");
     let bar = Bar::of(&app, 0);
-    let x = |f: i64| panels::x_of_frame(f, 0, 2999, bar.left, bar.width);
+    let x = |f: i64| playback::x_of_frame(f, 0, 2999, bar.left, bar.width);
     let block = |out: &egui::FullOutput, a: i64, b: i64| filled(out, theme::COMMENT).iter().any(|r| (r.left() - x(a)).abs() < 0.6 && (r.right() - x(b)).abs() < 0.6);
     assert!(block(&out, 1040, 1200), "the band shows the dragged start: {:?}", filled(&out, theme::COMMENT));
     // Back down past the press: 10 pt below it = −10 from where it started.
@@ -168,7 +168,7 @@ fn the_playback_bars_frame_box_drags_the_frame_as_one_action_and_still_types() {
     let dir = _dir_guard.to_path_buf();
     let mut app = long_tab_app(&ctx, &dir);
     let (up, right) = (egui::vec2(0.0, -1.0), egui::vec2(1.0, 0.0));
-    let hot = || ctx.read_response(panels::frame_box_id(0).with("hot")).expect("the frame box is drawn").rect;
+    let hot = || ctx.read_response(playback::frame_box_id(0).with("hot")).expect("the frame box is drawn").rect;
     let n = app.history.actions.len();
     let back = |app: &mut TakViewerApp| { app.views[0].pb.set_frame(1500, ctx.input(|i| i.time)); app.quiet(); };
     // 40 pt up = 40 frames later, while the button is down.

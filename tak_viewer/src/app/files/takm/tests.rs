@@ -46,6 +46,36 @@ fn fixture(name: &str) -> tak_core::test_support::TempDir {
     tak_core::test_support::TempDir::new(&format!("takm_batch_{name}"))
 }
 
+/// A TAK read behind another tab has no camera of its own yet. Its TAKM must not store one.
+#[test]
+fn a_tak_never_drawn_is_still_to_be_fitted_after_the_switch() {
+    let ctx = egui::Context::default();
+    let source = Path::new("hidden_source.tak");
+    let output = Path::new("hidden_source.takm");
+    let mut app = app(&ctx, source);
+    shown(&mut app, 1, source);
+    app.views[0].fit_pending = true;
+    app.views[0].pb.set_frame(4, 0.0);
+    // Drawn, but without a position to fit: the camera is the one of the file before it.
+    app.views[1].preview_fit = Some(app.views[1].cam);
+    let first = app.layout_tabs.active_id().unwrap();
+    app.new_layout_tab();
+    shown(&mut app, 0, source);
+    app.views[0].cam.yaw = 2.3;
+    shown(&mut app, 1, output);
+    app.observe(false);
+    assert!(app.switch_to_takm(&ctx, source, output));
+    finish(&ctx, &mut app);
+    let hidden = &app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap().views;
+    let spot = |view: &View| view.spot().map(|spot| (spot.path, spot.frame, spot.distance));
+    assert_eq!(spot(&hidden[0]), Some(("hidden_source.takm".into(), 4, 0.0)), "never drawn");
+    assert!(hidden[0].fit_pending, "fitted when its tab is opened");
+    assert_eq!(spot(&hidden[1]), Some(("hidden_source.takm".into(), 0, 0.0)), "nothing to fit");
+    let drawn = &app.views[0];
+    assert_eq!((drawn.path(), drawn.cam.yaw, drawn.fit_pending), (Some(output), 2.3, false), "a view that was drawn keeps its camera");
+    assert_eq!(drawn.spot().unwrap().distance, drawn.cam.distance);
+}
+
 #[test]
 fn all_primary_occurrences_switch_once_preserving_hidden_state_and_real_overlay_loads() {
     let ctx = egui::Context::default();

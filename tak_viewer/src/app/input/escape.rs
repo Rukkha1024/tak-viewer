@@ -52,17 +52,8 @@ fn take(ctx: &egui::Context) -> Vec<egui::Event> {
     })
 }
 
-/// egui menus, popups and small popovers all draw in the foreground. The layout tabs live there
-/// too, and a Comment's type list follows the cell-edit rules.
 fn popup_open(ctx: &egui::Context) -> bool {
-    other_popup_open(ctx, egui::Id::NULL)
-}
-
-/// The same without the popover `own`, which asks whether something opened over it.
-pub(crate) fn other_popup_open(ctx: &egui::Context, own: egui::Id) -> bool {
-    let fixed = [egui::Id::new("whole_layout_strip"), egui::Id::new("comment_type_list"), own];
-    ctx.memory(|m| m.any_popup_open() || m.areas().visible_layer_ids().iter()
-        .any(|layer| layer.order == egui::Order::Foreground && !fixed.contains(&layer.id)))
+    key_focus::other_popup_open(ctx, egui::Id::NULL)
 }
 
 impl TakViewerApp {

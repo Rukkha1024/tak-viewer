@@ -134,6 +134,6 @@ fn a_box_of_twelve_markers_draws_the_first_eight_in_labels_order() {
         assert!(lo.abs() < 1e-3 && (hi - 700.0).abs() < 1e-3, "P0 … P7 (x = 0 … 700 mm), not P8 … P11: {lo} {hi}");
     }
     let v = &app.views[0];
-    let (graphed, total) = panels::graphed(v.data.as_ref().unwrap(), &v.selected, 11);
+    let (graphed, total) = graph::lanes::graphed(v.data.as_ref().unwrap(), &v.selected, 11);
     assert_eq!((graphed, total), ((0..8).collect::<Vec<_>>(), 12));
 }

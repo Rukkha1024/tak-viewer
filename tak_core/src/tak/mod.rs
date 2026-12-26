@@ -316,50 +316,60 @@ pub(crate) fn decode_streams(path: &Path, file_size: usize, nodes: &[u8], channe
     let mut take = decode_markers(path, file_size, nodes, channels, meta, true)?;
     let (analog, warning) = decode_analog(channels);
     take.analog = analog;
-    take.device_sampling = sampling_from_streams(nodes, channels).unwrap_or_default();
-    take.device_names = names_from_streams(nodes, channels).unwrap_or_default();
+    if let Ok(devices) = DeviceHeaders::read(nodes, channels) {
+        take.device_sampling = devices.sampling().unwrap_or_default();
+        take.device_names = devices.names();
+    }
     take.warnings.extend(warning);
     Ok(take)
 }
 
 /// Header-only display identity; values and marker/device classification unchanged.
 pub(crate) fn names_from_streams(nodes: &[u8], channels: &[u8]) -> Result<Vec<Option<String>>> {
-    let typed = nodes::analog_device_nodes(nodes)?;
-    let inventory = channels::iter_channel_inventory(channels)?;
-    let mut groups: Vec<Vec<&channels::ChannelRecord>> = Vec::new();
-    for record in inventory.iter().filter(|r| r.name.starts_with("AnalogChannel")) {
-        if record.name == "AnalogChannel0" { groups.push(Vec::new()); }
-        let Some(group) = groups.last_mut() else { return err("analog channel before AnalogChannel0") };
-        group.push(record);
-    }
-    Ok(groups.into_iter().map(|group| {
-        let uid = group[0].uid;
-        if group.iter().any(|r| r.uid != uid) { return None; }
-        typed.iter().find(|n| n.uid == uid).and_then(|n| n.name.clone())
-    }).collect())
+    Ok(DeviceHeaders::read(nodes, channels)?.names())
 }
 
 /// Header-only sampling lookup shared by full and SSH reads. Unknown, duplicated or
 /// inconsistent device identities leave the descriptor unproven; never inspect values to
 /// guess which of a Float16 row's sixteen slots happen to be meaningful.
 pub(crate) fn sampling_from_streams(nodes: &[u8], channels: &[u8]) -> Result<Vec<Option<DeviceSampling>>> {
-    let typed = nodes::analog_device_nodes(nodes)?;
-    let inventory = channels::iter_channel_inventory(channels)?;
-    let mut groups: Vec<Vec<&channels::ChannelRecord>> = Vec::new();
-    for record in inventory.iter().filter(|r| r.name.starts_with("AnalogChannel")) {
-        if record.name == "AnalogChannel0" { groups.push(Vec::new()); }
-        let Some(group) = groups.last_mut() else { return err("analog channel before AnalogChannel0") };
-        group.push(record);
+    DeviceHeaders::read(nodes, channels)?.sampling()
+}
+
+/// Devices as channel headers and nodes describe them. No sample is read.
+struct DeviceHeaders {
+    nodes: Vec<nodes::DeviceNode>,
+    inventory: Vec<channels::ChannelRecord>,
+    /// Inventory indices of each device's channels.
+    groups: Vec<Vec<usize>>,
+}
+
+impl DeviceHeaders {
+    fn read(nodes: &[u8], channels: &[u8]) -> Result<Self> {
+        let nodes = nodes::analog_device_nodes(nodes)?;
+        let inventory = channels::iter_channel_inventory(channels)?;
+        let groups = channels::inventory_groups(&inventory, channels::Numbering::FirstOnly)?;
+        Ok(Self { nodes, inventory, groups })
     }
-    let unique: HashSet<_> = groups.iter().map(|group| group[0].uid).collect();
-    if unique.len() != groups.len() { return err("reused analog channel device UID"); }
-    Ok(groups.into_iter().map(|group| {
-        let uid = group[0].uid;
-        if group.iter().enumerate().any(|(i, r)| r.uid != uid || r.name != format!("AnalogChannel{i}")) { return None; }
-        let node = typed.iter().find(|n| n.uid == uid)?;
-        if node.channel_count.is_some_and(|n| n != group.len()) { return None; }
-        node.sampling.filter(|sampling| group.iter().all(|r| sampling.samples_per_frame <= r.dim()))
-    }).collect())
+
+    fn node(&self, group: &[usize]) -> Option<&nodes::DeviceNode> {
+        nodes::device_of_channels(&self.nodes, group.iter().map(|&i| self.inventory[i].uid))
+    }
+
+    fn names(&self) -> Vec<Option<String>> {
+        self.groups.iter().map(|group| self.node(group)?.name.clone()).collect()
+    }
+
+    fn sampling(&self) -> Result<Vec<Option<DeviceSampling>>> {
+        let unique: HashSet<_> = self.groups.iter().map(|group| self.inventory[group[0]].uid).collect();
+        if unique.len() != self.groups.len() { return err("reused analog channel device UID"); }
+        Ok(self.groups.iter().map(|group| {
+            let node = self.node(group)?;
+            let numbered = group.iter().enumerate().all(|(n, &i)| self.inventory[i].name == format!("AnalogChannel{n}"));
+            if !numbered || node.channel_count.is_some_and(|n| n != group.len()) { return None; }
+            node.sampling_within(group.iter().map(|&i| self.inventory[i].dim()))
+        }).collect())
+    }
 }
 
 /// Everything except the analog devices (`analog` empty). `channels` may hold only the

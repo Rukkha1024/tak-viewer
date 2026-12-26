@@ -9,17 +9,25 @@
 //! mouse asked for (`Edit`) changes the arrangement once, after the drawing.
 //!
 //! Only a visible cell asks for EMG samples or prepares curves. The list reads metadata only.
+mod content;
+mod controls;
+mod filter;
+
+pub(super) use self::content::CellGraph;
+
+use self::content::{cell_name, chip_text, device_title, display_badge, Content, CurveGraph, Shown};
+use self::controls::{elided, filter_box, list, toolbar, triangle};
 use crate::ui::{
-    graph::{self, conveniences::ValueZoom, tracks, Lane, Look},
-    graph_float::{LaneSet, PLATE_LANES},
-    panels::{self, Action, LaneCache, SpanCache},
-    theme,
+    graph::{self, conveniences::ValueZoom, lanes::{LaneCache, SpanCache}, tracks},
+    graph_float::LaneSet,
+    key_focus::{self, Target},
+    panels::Action,
+    playback, theme,
 };
 use crate::{
-    app::input::key_focus::{self, Target},
     body_curves::{Curves, Joints, Source},
-    device_filter::{self, Display, SharedFilters},
-    graph_cells::{self as model, Axes, Cell, ChannelNames, Clicked, Joint, Layout, MarkerLookup, Open, Side},
+    device_filter::{Display, SharedFilters},
+    graph_cells::{self as model, Cell, ChannelNames, Clicked, Joint, Layout, MarkerLookup, Open, Side},
 };
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke, Ui,
@@ -29,7 +37,11 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use tak_core::{biomech::direction::Horizontal, comments::Comments, view_data::{SignalView, ViewData}};
+use tak_core::{biomech::direction::Horizontal, comments::Comments, view_data::ViewData};
+
+// For the tests below this module.
+#[cfg(test)]
+use crate::{device_filter, graph_cells::Axes};
 
 /// Name row above each plot.
 const CHIP_H: f32 = 18.0;
@@ -38,17 +50,12 @@ const LIST_W: f32 = 190.0;
 /// A button beside a cell name without its word, and the least a name keeps.
 const MARK_W: f32 = 16.0;
 const MIN_NAME_W: f32 = 14.0;
-/// Holds a whole Band-pass row with its ×.
-const FILTER_W: f32 = 356.0;
-const ROW_H: f32 = 17.0;
 /// Between toolbar buttons.
 const TOOL_GAP: f32 = 4.0;
 const MARKER_DOT: Color32 = Color32::from_rgb(0x66, 0xd0, 0xf0);
 const EMG_DOT: Color32 = Color32::from_rgb(192, 128, 192);
 /// The COM ball of the 3D view.
 const BODY_DOT: Color32 = Color32::from_rgb(255, 154, 60);
-/// Left and right stick colors of the 3D view.
-const SIDE_COLORS: [Color32; 2] = [Color32::from_rgb(110, 210, 240), Color32::from_rgb(60, 210, 60)];
 const AXES: [(&str, Color32); 3] = [("X", theme::AXIS_X), ("Y", theme::AXIS_Y), ("Z", theme::AXIS_Z)];
 /// The button and the tag that says it turned something: AP and ML of the COM cell follow the walk.
 const AUTO_DIR: &str = "auto dir";
@@ -267,7 +274,7 @@ impl State {
     /// Another file in the view. An open list stays open.
     pub fn reset(&mut self) {
         let next = Self { list_open: self.list_open, ..Self::default() };
-        crate::model::views::drop_later(Some(std::mem::replace(self, next)));
+        crate::platform::work_queue::drop_later(Some(std::mem::replace(self, next)));
     }
 
     /// The cell last drawn at this place. The arrangement may be another one by now.
@@ -436,7 +443,7 @@ impl State {
             }
             Some(runtime)
         }).collect();
-        crate::model::views::drop_later(Some(old));
+        crate::platform::work_queue::drop_later(Some(old));
         #[cfg(test)]
         if let Some(gate) = self.topology_gate.take() { self.gate_first(gate); }
     }
@@ -482,44 +489,6 @@ impl State {
         let (release, gate) = std::sync::mpsc::channel();
         self.gate_first(gate);
         release
-    }
-}
-
-/// What stands in a visible cell.
-enum Content<'a> {
-    /// Markers in graph order.
-    Markers(Vec<usize>),
-    Device { di: usize, channels: Vec<usize>, display: Display },
-    /// Lanes `places` of a computed value.
-    Curves { curves: Arc<Curves>, places: Vec<usize> },
-    Tracks,
-    Text(&'a str),
-    /// Why there are no angles, with a way to pick the static.
-    NoStatic(&'a str),
-}
-impl<'a> Content<'a> {
-    fn body(source: Source<'a>, waiting: &'static str, places: impl FnOnce(&Curves) -> Vec<usize>) -> Self {
-        match source {
-            Source::Waiting => Self::Text(waiting),
-            Source::Missing(why) => Self::Text(why),
-            Source::NoStatic(why) => Self::NoStatic(why),
-            Source::Ready(curves) => Self::Curves { curves: curves.clone(), places: places(curves) },
-        }
-    }
-}
-
-struct Shown<'a> {
-    at: usize,
-    cell: Cell,
-    rect: Rect,
-    content: Content<'a>,
-}
-impl Shown<'_> {
-    fn chip_row(&self) -> Rect {
-        Rect::from_min_size(self.rect.min, vec2(self.rect.width(), CHIP_H))
-    }
-    fn body(&self) -> Rect {
-        Rect::from_min_max(self.rect.min + vec2(0.0, CHIP_H), self.rect.max)
     }
 }
 
@@ -605,560 +574,6 @@ pub fn show(ui: &mut Ui, st: &mut State, p: Pane<'_>) -> Out {
         out.edit = Some(edit);
     }
     out
-}
-
-// ───────────────────────────── Toolbar ─────────────────────────────
-
-fn triangle(painter: &egui::Painter, center: egui::Pos2, right: bool, color: Color32) {
-    let points = if right { [vec2(-2.5, -4.0), vec2(3.0, 0.0), vec2(-2.5, 4.0)] } else { [vec2(-4.0, -2.5), vec2(4.0, -2.5), vec2(0.0, 3.0)] };
-    painter.add(egui::Shape::convex_polygon(points.map(|v| center + v).to_vec(), color, Stroke::NONE));
-}
-
-fn text_color(ui: &Ui) -> Color32 {
-    ui.visuals().widgets.inactive.fg_stroke.color
-}
-
-/// Cells of a shape, small.
-fn shape_icon(painter: &egui::Painter, rect: Rect, rows: usize, cols: usize, color: Color32) {
-    let gap = if rows.max(cols) > 2 { 1.0 } else { 1.5 };
-    let size = vec2((rect.width() - gap * (cols - 1) as f32) / cols as f32, (rect.height() - gap * (rows - 1) as f32) / rows as f32);
-    for row in 0..rows {
-        for col in 0..cols {
-            let min = rect.min + vec2(col as f32 * (size.x + gap), row as f32 * (size.y + gap));
-            painter.rect_filled(Rect::from_min_size(min, size), 0.0, color);
-        }
-    }
-}
-
-fn toolbar(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: &mut Option<Edit>, out: &mut Out) {
-    let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("graph_cells.toolbar"));
-    let row = ui.horizontal(|ui| {
-        let open = st.list_open;
-        let arrow = ui.add(egui::Button::new(if open { "◀" } else { "▶" }).small().min_size(vec2(20.0, 18.0)))
-            .on_hover_text(if open { "Close the list" } else { "Markers, body, force plates and EMG to show" });
-        if arrow.clicked() { *edit = Some(Edit::List(!open)); }
-        shape_button(ui, st, p, layout, edit, out);
-        // The rest from the right; what has no room goes to the menu, the right one first.
-        let lockable = layout.cells.iter().flatten().any(|c| matches!(c, Cell::Selected { .. } | Cell::Combined));
-        let zoomed = st.zoomed();
-        let scales = || serde_json::json!(st.zoom_scales().iter().zip(&layout.cells).filter_map(|(scales, cell)| cell.as_ref().map(|_| scales)).collect::<Vec<_>>());
-        let names = ["Float Graph", "Zoom Fit", "Auto Extents", "Lock Selection"];
-        let mut auto = false;
-        let mut item = |ui: &mut Ui, i: usize| {
-            let clicked = match i {
-                0 => { let c = panels::over_3d_button(ui); if c { out.action = Some(Action::GraphOver3d); } c }
-                1 => { let c = graph::conveniences::fit_button(ui, p.range.is_some()); out.fit |= c; c }
-                2 => { let c = graph::conveniences::auto_button(ui, zoomed, scales); auto |= c; c }
-                _ => {
-                    let c = graph::conveniences::lock_button(ui, p.locked, lockable && !p.graphed.0.is_empty());
-                    out.toggle_lock |= c;
-                    c
-                }
-            };
-            if clicked { ui.close_menu(); }
-        };
-        let pad = 2.0 * ui.spacing().button_padding.x;
-        let font = egui::TextStyle::Small.resolve(ui.style());
-        let width = |name: &str| ui.painter().layout_no_wrap(name.to_owned(), if name == names[0] { font.clone() } else { egui::TextStyle::Body.resolve(ui.style()) }, Color32::WHITE).size().x + pad + TOOL_GAP;
-        let widths = names.map(width);
-        let room = ui.available_width();
-        let fit = if widths.iter().sum::<f32>() <= room { names.len() } else {
-            (0..names.len()).rev().find(|&n| widths[..n].iter().sum::<f32>() + 30.0 <= room).unwrap_or(0)
-        };
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if fit < names.len() {
-                ui.menu_button("···", |ui| for i in fit..names.len() { item(ui, i); });
-            }
-            for i in (0..fit).rev() { item(ui, i); }
-        });
-        auto
-    });
-    if row.inner { st.reset_zoom(); }
-}
-
-fn shape_button(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: &mut Option<Edit>, out: &mut Out) {
-    let id = Id::new(("graph_shape_menu", p.slot));
-    st.menus.push(id);
-    if matches!(st.open, Some(Open::Shape | Open::Save)) {
-        ui.memory_mut(|m| m.open_popup(id));
-        if st.open == Some(Open::Save) { st.save_name = Some("Heel TA".into()); }
-    }
-    let open = ui.memory(|m| m.is_popup_open(id));
-    let text = format!("{}×{}", layout.rows, layout.cols);
-    let color = if open { Color32::WHITE } else { text_color(ui) };
-    let galley = ui.painter().layout_no_wrap(text, egui::TextStyle::Body.resolve(ui.style()), color);
-    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 40.0, 18.0), Sense::click());
-    let response = response.on_hover_text("Rows × columns, ready and saved layouts");
-    let fill = if open { theme::ACTIVE_VIEW } else { ui.style().interact(&response).weak_bg_fill };
-    ui.painter().rect_filled(rect, 2.0, fill);
-    shape_icon(ui.painter(), Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(12.0, 11.0)), layout.rows, layout.cols, color);
-    ui.painter().galley(pos2(rect.left() + 21.0, rect.center().y - galley.size().y / 2.0), galley, color);
-    triangle(ui.painter(), pos2(rect.right() - 8.0, rect.center().y), false, color);
-    if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
-    let shown = egui::popup::popup_below_widget(ui, id, &response, egui::popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-        shape_menu(ui, st, p, layout, edit, out)
-    });
-    match shown {
-        Some(true) => ui.memory_mut(|m| m.close_popup()),
-        Some(false) => {}
-        None => st.save_name = None,
-    }
-}
-
-/// Returns whether something was chosen: the menu closes.
-fn shape_menu(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: &mut Option<Edit>, out: &mut Out) -> bool {
-    const CELL: egui::Vec2 = vec2(21.0, 15.0);
-    const STEP: egui::Vec2 = vec2(25.0, 18.0);
-    ui.set_width(150.0);
-    let mut chosen = false;
-    let (area, _) = ui.allocate_exact_size(STEP * model::SIDE as f32, Sense::hover());
-    let square = |row: usize, col: usize| Rect::from_min_size(area.min + vec2(col as f32 * STEP.x, row as f32 * STEP.y), CELL);
-    let mut pointed = None;
-    for row in 0..model::SIDE {
-        for col in 0..model::SIDE {
-            let response = ui.interact(square(row, col).expand2((STEP - CELL) / 2.0), ui.id().with(("shape", row, col)), Sense::click());
-            if response.hovered() { pointed = Some((row + 1, col + 1)); }
-            if response.clicked() {
-                *edit = Some(Edit::Reshape(row + 1, col + 1));
-                chosen = true;
-            }
-        }
-    }
-    let (rows, cols) = pointed.unwrap_or((layout.rows, layout.cols));
-    for row in 0..model::SIDE {
-        for col in 0..model::SIDE {
-            let on = row < rows && col < cols;
-            ui.painter().rect_filled(square(row, col), 2.0, if on { theme::ACTIVE_VIEW } else { BUTTON_BG });
-        }
-    }
-    let s = |n: usize| if n == 1 { "" } else { "s" };
-    ui.label(RichText::new(format!("{rows} row{} × {cols} column{}", s(rows), s(cols))).size(11.0));
-    ui.separator();
-    let devices = &p.data.devices;
-    let plates = devices.iter().any(|d| d.plate.is_some() && !d.channels.is_empty());
-    let other = devices.iter().position(|d| d.plate.is_none() && !d.channels.is_empty());
-    let mut ready = |ui: &mut Ui, on: bool, name: &str, make: &dyn Fn() -> Option<Edit>| {
-        if ui.add_enabled(on, egui::SelectableLabel::new(false, name)).clicked() {
-            *edit = make();
-            chosen = true;
-        }
-    };
-    ready(ui, true, "Channels", &|| Some(Edit::Load(Layout::channels())));
-    ready(ui, true, "Combined", &|| Some(Edit::Load(Layout::stacked(vec![Cell::Combined]))));
-    ready(ui, true, "Tracks", &|| Some(Edit::Load(Layout::stacked(vec![Cell::Tracks]))));
-    ready(ui, plates, "Force plates", &|| Some(Edit::Load(Layout::plates(p.data))));
-    ready(ui, other.is_some(), "EMG", &|| other.map(Edit::Fill));
-    ui.separator();
-    for (i, preset) in (p.presets)().iter().enumerate() {
-        let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::click());
-        let cross = Rect::from_min_max(pos2(row.right() - 18.0, row.top()), row.max);
-        let delete = ui.interact(cross, ui.id().with(("delete_layout", i)), Sense::click()).on_hover_text("Delete this layout");
-        if response.hovered() || delete.hovered() { ui.painter().rect_filled(row, 2.0, BADGE_BG); }
-        let name = elided(ui.painter(), &[(preset.name.clone(), text_color(ui))], 11.0 + 1.5, row.width() - 24.0);
-        ui.painter().galley(pos2(row.left() + 4.0, row.center().y - name.size().y / 2.0), name, theme::TEXT);
-        ui.painter().text(cross.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), if delete.hovered() { theme::TEXT } else { theme::TEXT_DIM });
-        if delete.clicked() {
-            out.preset = Some(Preset::Delete(i));
-        } else if response.clicked() {
-            *edit = Some(Edit::Load(preset.loaded(p.data)));
-            chosen = true;
-        }
-    }
-    if ui.add_enabled(st.save_name.is_none(), egui::SelectableLabel::new(false, "+ Save layout")).clicked() {
-        st.save_name = Some(String::new());
-        st.focus_name = true;
-    }
-    if let Some(name) = &mut st.save_name {
-        ui.horizontal(|ui| {
-            let field = ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(88.0).char_limit(64));
-            if std::mem::take(&mut st.focus_name) { field.request_focus(); }
-            let named = !name.trim().is_empty();
-            let save = ui.add_enabled(named, egui::Button::new("Save").fill(theme::ACTIVE_VIEW)).clicked();
-            if named && (save || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                let mut layout = layout.clone();
-                layout.name = name.trim().to_owned();
-                out.preset = Some(Preset::Save(layout.remembered(p.data, st.front)));
-                chosen = true;
-            }
-        });
-    }
-    // A click in the menu leaves the keys with GRAPH.
-    key_focus::region(ui, ui.min_rect().expand(8.0), Target::GraphTools(p.slot));
-    chosen
-}
-
-// ───────────────────────────── List ─────────────────────────────
-
-/// Colored texts on one line, cut with `…` at `width`.
-fn elided(painter: &egui::Painter, parts: &[(String, Color32)], size: f32, width: f32) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    for (text, color) in parts {
-        job.append(text, 0.0, egui::TextFormat::simple(FontId::proportional(size), *color));
-    }
-    job.wrap = egui::text::TextWrapping { max_width: width.max(1.0), max_rows: 1, break_anywhere: true, ..Default::default() };
-    painter.layout_job(job)
-}
-
-/// Rows of the list, drawn by hand so a row of 190 pt holds a name and four buttons.
-struct Rows<'a, 'b> {
-    ui: &'a mut Ui,
-    layout: &'b Layout,
-    edit: &'b mut Option<Edit>,
-    /// Lit cell under the pointer.
-    outlined: Option<usize>,
-}
-
-/// A row being filled from the right.
-struct Row {
-    rect: Rect,
-    right: f32,
-}
-
-impl Rows<'_, '_> {
-    fn row(&mut self, id: Id) -> Row {
-        let (rect, _) = self.ui.allocate_exact_size(vec2(self.ui.available_width(), ROW_H), Sense::hover());
-        let hovered = self.ui.rect_contains_pointer(rect) && !self.ui.ctx().is_being_dragged(id);
-        if hovered { self.ui.painter().rect_filled(rect, 2.0, theme::ROW_ALT); }
-        // The list's scroll bar floats over the last points.
-        Row { rect, right: rect.right() - 9.0 }
-    }
-
-    fn point(&mut self, response: &egui::Response, control: &Cell) {
-        if response.hovered() { self.outlined = self.layout.lit(control).or(self.outlined); }
-    }
-
-    /// A small button at the right end of the row.
-    fn button(&mut self, row: &mut Row, id: Id, text: &str, width: f32, on: Option<Color32>) -> egui::Response {
-        self.button_with(row, id, text, width, on.map(|fill| (fill, Color32::WHITE)))
-    }
-
-    /// `on`: fill and text color of a lit one.
-    fn button_with(&mut self, row: &mut Row, id: Id, text: &str, width: f32, on: Option<(Color32, Color32)>) -> egui::Response {
-        let rect = Rect::from_min_size(pos2(row.right - width, row.rect.center().y - 6.5), vec2(width, 13.0));
-        row.right = rect.left() - 2.0;
-        let response = self.ui.interact(rect, id, Sense::click());
-        let (fill, color) = match on {
-            Some(lit) => lit,
-            None if response.hovered() => (Color32::from_gray(70), theme::TEXT),
-            None => (Color32::from_gray(48), theme::TEXT_DIM),
-        };
-        self.ui.painter().rect_filled(rect, 2.0, fill);
-        self.ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(9.5), color);
-        response
-    }
-
-    /// Letter that adds or removes a one-line cell, or switches a line of `Selected`.
-    fn letter(&mut self, row: &mut Row, id: Id, text: &str, width: f32, color: Color32, control: Cell) {
-        self.letter_about(row, id, text, width, (color, Color32::WHITE), control, "");
-    }
-
-    /// `about`: what the letter stands for, said first.
-    #[allow(clippy::too_many_arguments)]
-    fn letter_about(&mut self, row: &mut Row, id: Id, text: &str, width: f32, lit: (Color32, Color32), control: Cell, about: &str) {
-        let on = self.layout.lit(&control).is_some();
-        let response = self.button_with(row, id, text, width, on.then_some(lit)).on_hover_text(match (&control, on) {
-            (Cell::Selected { .. }, _) => format!("Show or hide {text}"),
-            (_, on) if !about.is_empty() => format!("{about}\n{} this cell", if on { "Close" } else { "Add" }),
-            (_, true) => format!("Close the {text} cell"),
-            (_, false) => format!("Add a {text} cell"),
-        });
-        if !matches!(control, Cell::Selected { .. }) { self.point(&response, &control); }
-        if response.clicked() { *self.edit = Some(Edit::Click(control)); }
-    }
-
-    /// The name of a row: a click adds or closes `control`, a drag carries `items` to a cell.
-    fn name(&mut self, row: &Row, id: Id, left: f32, text: &str, control: Option<Cell>, items: impl FnOnce() -> Vec<Cell>) -> egui::Response {
-        let on = control.as_ref().is_some_and(|c| self.layout.lit(c).is_some());
-        let response = self.title(row, id, left, text, on, items);
-        if let Some(control) = control {
-            self.point(&response, &control);
-            if response.clicked() { *self.edit = Some(Edit::Click(control)); }
-        }
-        response
-    }
-
-    /// A name that carries `items` when dragged.
-    fn title(&mut self, row: &Row, id: Id, left: f32, text: &str, on: bool, items: impl FnOnce() -> Vec<Cell>) -> egui::Response {
-        let rect = Rect::from_min_max(pos2(row.rect.left() + left, row.rect.top()), pos2(row.right, row.rect.bottom()));
-        let response = self.ui.interact(rect, id, Sense::click_and_drag());
-        let color = if on { Color32::WHITE } else if response.hovered() { theme::TEXT } else { theme::TEXT_DIM.gamma_multiply(1.25) };
-        let galley = elided(self.ui.painter(), &[(text.to_owned(), color)], 11.0, rect.width());
-        self.ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, color);
-        if response.drag_started() {
-            response.dnd_set_drag_payload(Payload { label: text.to_owned(), items: items(), from: None });
-        }
-        response
-    }
-
-    /// ▶ / ▼ in front of a row. Returns whether it was clicked.
-    fn fold(&mut self, row: &Row, id: Id, left: f32, open: bool) -> bool {
-        let rect = Rect::from_min_size(row.rect.min + vec2(left, 0.0), vec2(13.0, ROW_H));
-        let response = self.ui.interact(rect, id, Sense::click());
-        triangle(self.ui.painter(), rect.center(), !open, if response.hovered() { theme::TEXT } else { theme::TEXT_DIM });
-        response.clicked()
-    }
-
-    /// The filter badge of `devices`, or `Filter`, right of `left`. Clicked: where the box opens.
-    fn filter(&mut self, row: &mut Row, id: Id, left: f32, badge: Option<&str>, same: bool) -> Option<egui::Pos2> {
-        let text = if same { badge.unwrap_or("Filter") } else { "Mixed" };
-        let galley = elided(self.ui.painter(), &[(text.to_owned(), if badge.is_some() { Color32::WHITE } else { theme::TEXT_DIM })], 9.5, (row.right - row.rect.left() - left - 6.0).max(24.0));
-        let rect = Rect::from_min_size(pos2(row.right - galley.size().x - 6.0, row.rect.center().y - 7.0), vec2(galley.size().x + 6.0, 14.0));
-        row.right = rect.left() - 3.0;
-        let response = self.ui.interact(rect, id, Sense::click()).on_hover_text(match badge { Some(badge) => format!("{badge} · Filter these signals"), None => "Filter these signals".into() });
-        if badge.is_some() { self.ui.painter().rect_filled(rect, 2.0, BADGE_BG); }
-        else if response.hovered() { self.ui.painter().rect_filled(rect, 2.0, BUTTON_BG); }
-        self.ui.painter().galley(rect.min + vec2(3.0, (rect.height() - galley.size().y) / 2.0), galley, theme::TEXT);
-        response.clicked().then(|| rect.left_bottom())
-    }
-
-    fn checkbox(&mut self, id: Id, left: f32, text: &str, control: Cell) -> egui::Response {
-        let row = self.row(id);
-        let on = self.layout.lit(&control).is_some();
-        let tick = Rect::from_center_size(pos2(row.rect.left() + left + 6.0, row.rect.center().y), vec2(11.0, 11.0));
-        self.ui.painter().rect_filled(tick, 2.0, if on { theme::ACTIVE_VIEW } else { BUTTON_BG });
-        if on {
-            let c = tick.center();
-            self.ui.painter().add(egui::Shape::line(vec![c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, Color32::WHITE)));
-        }
-        let items = vec![control.clone()];
-        // The box is part of the name's click area.
-        let whole = Row { rect: row.rect.with_min_x(row.rect.left()), right: row.right };
-        let square = self.ui.interact(Rect::from_min_max(pos2(row.rect.left(), row.rect.top()), pos2(tick.right() + 4.0, row.rect.bottom())), id.with("tick"), Sense::click());
-        self.point(&square, &control);
-        if square.clicked() { *self.edit = Some(Edit::Click(control.clone())); }
-        self.name(&whole, id, left + 17.0, text, Some(control), || items)
-    }
-}
-
-fn display_of(filters: &SharedFilters, di: usize) -> Display {
-    filters.lock().unwrap().devices.get(&di).map(|f| f.display()).unwrap_or_default()
-}
-
-/// Returns the lit cell under the pointer.
-fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: &mut Option<Edit>, out: &mut Out) -> Option<usize> {
-    let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("graph_cells.list"));
-    let data = p.data;
-    ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().id_salt(("graph_list", p.file_id)).auto_shrink([false, false]).show(ui, |ui| {
-        let base = ui.id().with("graph_rows");
-        let mut rows = Rows { ui, layout, edit, outlined: None };
-
-        if header(&mut rows, st, base, 0, "Markers", None).0 {
-            let marker_row = |rows: &mut Rows<'_, '_>, key: usize, name: &str, cell: &dyn Fn(Axes) -> Cell| {
-                let id = base.with(("marker", key));
-                let mut row = rows.row(id);
-                for (k, (letter, color)) in AXES.into_iter().enumerate().rev() {
-                    rows.letter(&mut row, id.with(k), letter, 17.0, color, cell(Axes::only(k)));
-                }
-                rows.name(&row, id, 16.0, name, Some(cell(Axes::default())), || vec![cell(Axes::default())])
-            };
-            marker_row(&mut rows, 0, "Selected", &|axes| Cell::Selected { axes }).on_hover_text("Follows the selected markers");
-            // Selected markers, then those that only a cell still shows, so every lit row is here.
-            let mut offered = p.offered.clone();
-            for cell in layout.cells.iter().flatten() {
-                if let Some(marker) = st.lookup.find(data, p.file_id, cell).filter(|m| !offered.contains(m)) { offered.push(marker); }
-            }
-            for marker in offered {
-                marker_row(&mut rows, marker + 1, &data.markers[marker].name, &|axes| model::marker_cell(data, marker, axes).unwrap());
-            }
-            for (key, name, cell) in [("combined", "Combined", Cell::Combined), ("tracks", "Tracks", Cell::Tracks)] {
-                let id = base.with(key);
-                let row = rows.row(id);
-                let items = vec![cell.clone()];
-                rows.name(&row, id, 16.0, name, Some(cell), || items);
-            }
-        }
-
-        body_rows(&mut rows, st, p, base, out);
-
-        let plates: Vec<_> = (0..data.devices.len()).filter(|&di| data.devices[di].plate.is_some() && !data.devices[di].channels.is_empty()).collect();
-        let others: Vec<_> = (0..data.devices.len()).filter(|&di| data.devices[di].plate.is_none() && !data.devices[di].channels.is_empty()).collect();
-        if data.analog_pending {
-            rows.ui.label(RichText::new("Loading force plates…").small().weak());
-        }
-        if !plates.is_empty() {
-            let (open, mut row) = header(&mut rows, st, base, 1, "Force plates", None);
-            filter_button(&mut rows, &mut row, st, p, base.with("plate_filter"), &plates);
-            for &di in plates.iter().filter(|_| open) {
-                let device = &data.devices[di];
-                let id = base.with(("device", di));
-                let mut row = rows.row(id);
-                let unfolded = st.expanded.contains(&di);
-                for ci in (0..device.channels.len().min(3)).rev() {
-                    let (letter, color) = PLATE_LANES[ci];
-                    if let Some(cell) = model::channel(data, di, ci) { rows.letter(&mut row, id.with(ci), letter, 19.0, color, cell); }
-                }
-                if let Some(plate) = device.plate {
-                    let chosen = p.chosen_plate == Some(plate);
-                    row.right -= 2.0;
-                    if rows.button(&mut row, id.with("3d"), "3D", 21.0, chosen.then_some(theme::ACTIVE_VIEW)).on_hover_text("Graph over the 3D view").clicked() {
-                        out.action = Some(Action::ChoosePlate(plate));
-                    }
-                }
-                if rows.fold(&row, id.with("fold"), 4.0, unfolded) { toggle(&mut st.expanded, di); }
-                rows.name(&row, id, 18.0, &device_title(data, di), model::items(data, di).into_iter().next(), || model::items(data, di));
-                if unfolded {
-                    let id = id.with("filter");
-                    let mut row = rows.row(id);
-                    filter_button(&mut rows, &mut row, st, p, id, &[di]);
-                    for ci in 3..device.channels.len() {
-                        let name = if ci < 6 { PLATE_LANES[ci].0 } else { model::display_name(p.names, data, di, ci) };
-                        if let Some(cell) = model::channel(data, di, ci) { rows.checkbox(base.with(("channel", di, ci)), 18.0, name, cell); }
-                    }
-                }
-            }
-        }
-        if !others.is_empty() {
-            let one = (others.len() == 1).then(|| others[0]);
-            // One device has no row of its own: its title carries all its channels.
-            let all = one.map(|di| move || model::items(data, di));
-            let (open, mut row) = header(&mut rows, st, base, 2, "EMG", all.as_ref().map(|items| items as &dyn Fn() -> Vec<Cell>));
-            filter_button(&mut rows, &mut row, st, p, base.with("emg_filter"), &others);
-            if let Some(di) = one { fill_channels(&mut rows, base, row.rect.left() + 48.0, row.rect, di); }
-            for &di in others.iter().filter(|_| open) {
-                let id = base.with(("device", di));
-                if one.is_none() {
-                    let mut row = rows.row(id);
-                    row.right -= 48.0;
-                    let left = row.right + 2.0;
-                    fill_channels(&mut rows, id, left, row.rect, di);
-                    let unfolded = st.expanded.contains(&di);
-                    if rows.fold(&row, id.with("fold"), 4.0, unfolded) { toggle(&mut st.expanded, di); }
-                    if rows.name(&row, id, 18.0, &device_title(data, di), None, || model::items(data, di)).clicked() { toggle(&mut st.expanded, di); }
-                    if !unfolded { continue; }
-                    let id = id.with("filter");
-                    let mut row = rows.row(id);
-                    filter_button(&mut rows, &mut row, st, p, id, &[di]);
-                }
-                for ci in 0..data.devices[di].channels.len() {
-                    if let Some(cell) = model::channel(data, di, ci) {
-                        rows.checkbox(base.with(("channel", di, ci)), 16.0, model::display_name(p.names, data, di, ci), cell).on_hover_text(format!("ch {ci}"));
-                    }
-                }
-            }
-        }
-        rows.outlined
-    }).inner
-}
-
-/// `auto dir` of the COM cell, at the right end of `row`. Blue like its tag in the cell while on.
-fn auto_dir_button(rows: &mut Rows<'_, '_>, row: &mut Row, id: Id, on: bool, out: &mut Out) {
-    let response = rows.button(row, id, AUTO_DIR, 40.0, on.then_some(BADGE_BG));
-    if response.on_hover_text("Center of Mass follows the walking direction.\nWalk both ways: AP plus = forward, ML plus = one side of the body. Gray = turning.\nOne way only: nothing is turned.").clicked() {
-        out.auto_dir = Some(!on);
-    }
-}
-
-/// Values computed from the markers: center of mass, then the joint angles.
-fn body_rows(rows: &mut Rows<'_, '_>, st: &mut State, p: &Pane<'_>, base: Id, out: &mut Out) {
-    let (open, mut head) = header(rows, st, base, 3, "Body", None);
-    auto_dir_button(rows, &mut head, base.with("auto_dir"), p.auto_dir, out);
-    // `Fill grid` gives way in a narrow list.
-    let left = head.rect.left() + 48.0;
-    let fits = [("Fill grid", 44.0), ("Fill", 20.0)].into_iter().find(|(_, width)| left + width <= head.right);
-    if let Some((text, width)) = fits {
-        let fill = rows.button(&mut Row { rect: head.rect, right: left + width }, base.with("body").with("fill"), text, width, None);
-        if fill.on_hover_text("All cells become the six joint angles").clicked() { *rows.edit = Some(Edit::FillJoints); }
-    }
-    if !open { return; }
-    // Its lanes have their names once the result is there.
-    let named = if let Source::Ready(curves) = p.com { Some(&**curves) } else { None };
-    let front = named.and_then(|curves| curves.front);
-    let lanes = named.map_or([0, 1, 2].map(|k| (AXES[k].0, k, "")), |curves| curves.lanes.each_ref().map(|l| (l.letter, l.axis, l.about)));
-    let id = base.with("com");
-    let mut row = rows.row(id);
-    for (letter, axis, about) in lanes.into_iter().rev() {
-        let width = if front.is_some() { 19.0 } else { 17.0 };
-        rows.letter_about(&mut row, id.with(axis), letter, width, (AXES[axis].1, Color32::WHITE), Cell::com(Axes::only(axis), front), about);
-    }
-    let whole = Cell::com(Axes::default(), None);
-    rows.name(&row, id, 16.0, model::COM, Some(whole.clone()), || vec![whole]);
-    for joint in Joint::ALL {
-        let id = base.with(("joint", joint.name()));
-        let mut row = rows.row(id);
-        let sides = joint.sides();
-        for (side, color) in Side::ALL.into_iter().zip(SIDE_COLORS).rev() {
-            rows.letter_about(&mut row, id.with(side.letter()), side.letter(), 17.0, (color, Color32::BLACK),
-                Cell::Joint { joint, side }, &model::joint_about(joint, side));
-        }
-        let both = sides.iter().all(|cell| rows.layout.lit(cell).is_some());
-        if rows.title(&row, id, 16.0, joint.name(), both, || sides.to_vec()).clicked() { *rows.edit = Some(Edit::Joint(joint)); }
-    }
-}
-
-fn toggle(set: &mut HashSet<usize>, di: usize) {
-    if !set.remove(&di) { set.insert(di); }
-}
-
-/// Group title. Returns whether the group is open.
-/// `items`: what dragging the title carries.
-fn header(rows: &mut Rows<'_, '_>, st: &mut State, base: Id, group: usize, title: &str, items: Option<&dyn Fn() -> Vec<Cell>>) -> (bool, Row) {
-    let id = base.with(("group", group));
-    let row = rows.row(id);
-    let open = !st.closed_groups[group];
-    let clicked = rows.fold(&row, id.with("fold"), 2.0, open);
-    let rect = Rect::from_min_size(row.rect.min + vec2(16.0, 0.0), vec2(if group >= 2 { 30.0 } else { 80.0 }, ROW_H));
-    let response = rows.ui.interact(rect, id, if items.is_some() { Sense::click_and_drag() } else { Sense::click() });
-    rows.ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, title, FontId::proportional(11.5), theme::TEXT);
-    if let Some(items) = items.filter(|_| response.drag_started()) {
-        response.dnd_set_drag_payload(Payload { label: title.to_owned(), items: items(), from: None });
-    }
-    if clicked || response.clicked() { st.closed_groups[group] = open; }
-    (open, row)
-}
-
-fn fill_button(rows: &mut Rows<'_, '_>, id: Id, left: f32, row: Rect) -> egui::Response {
-    let mut place = Row { rect: row, right: left + 44.0 };
-    rows.button(&mut place, id.with("fill"), "Fill grid", 44.0, None)
-}
-
-fn fill_channels(rows: &mut Rows<'_, '_>, id: Id, left: f32, row: Rect, di: usize) {
-    let response = fill_button(rows, id, left, row).on_hover_text("All cells become these channels");
-    if response.clicked() { *rows.edit = Some(Edit::Fill(di)); }
-}
-
-fn filter_button(rows: &mut Rows<'_, '_>, row: &mut Row, st: &mut State, p: &Pane<'_>, id: Id, devices: &[usize]) {
-    let badges: Vec<_> = devices.iter().map(|&di| display_badge(&display_of(p.filters, di)).map(str::to_owned)).collect();
-    let same = badges.iter().all(|b| *b == badges[0]);
-    // Right of the title and, for EMG, of `Fill grid`.
-    if let Some(at) = rows.filter(row, id, 95.0, badges[0].as_deref().filter(|_| same), same) { st.toggle_filter(devices, at); }
-}
-
-impl State {
-    fn toggle_filter(&mut self, devices: &[usize], at: egui::Pos2) {
-        let open = self.filter.as_ref().is_some_and(|f| f.devices == devices);
-        self.filter = (!open).then(|| FilterBox { devices: devices.to_vec(), shown: devices[0], at, busy: false });
-    }
-}
-
-/// The chain of one device, over the pane. Esc first ends a field or list in it, then closes it.
-fn filter_box(ui: &Ui, st: &mut State, p: &Pane<'_>) {
-    let Some(mut open) = st.filter.take() else { return };
-    if open.devices.iter().any(|&di| di >= p.data.devices.len()) { return; }
-    let mut close = false;
-    let id = Id::new(("graph_filter", p.slot));
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(open.at).constrain(true).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            if !p.enabled { ui.disable(); }
-            ui.set_width(FILTER_W);
-            ui.horizontal(|ui| {
-                for &di in &open.devices {
-                    if open.devices.len() == 1 { ui.label(RichText::new(device_title(p.data, di)).strong()); }
-                    else { ui.selectable_value(&mut open.shown, di, device_title(p.data, di)); }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = ui.small_button("×").clicked());
-            });
-            let mut guard = p.filters.lock().unwrap();
-            let filter = guard.devices.entry(open.shown).or_default();
-            ui.push_id(open.shown, |ui| device_filter::controls(ui, filter, device_filter::sample_rate(p.data, open.shown), p.recording));
-            // A click in the box leaves the keys with GRAPH.
-            key_focus::region(ui, ui.min_rect().expand(8.0), Target::GraphTools(p.slot));
-        });
-    });
-    let busy = std::mem::replace(&mut open.busy, key_focus::text_input_focused(ui.ctx()) || crate::app::other_popup_open(ui.ctx(), id));
-    if !busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
-    // Also after a click in a list of the box, which lies on a layer of its own.
-    if close { key_focus::give(ui.ctx(), Target::GraphTools(p.slot)); } else { st.filter = Some(open); }
 }
 
 // ───────────────────────────── Cells ─────────────────────────────
@@ -1269,7 +684,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         inputs.push((input, rows));
     }
     let bottom_tracks = columns.iter().any(|c| c.bottom_tracks);
-    let bottom = area.bottom() - if grid.cols == 1 && bottom_tracks { panels::BAND_H } else { 0.0 };
+    let bottom = area.bottom() - if grid.cols == 1 && bottom_tracks { playback::BAND_H } else { 0.0 };
     let row = Rect::from_x_y_ranges(area.x_range(), bottom - graph::NAV_H..=bottom);
     let strip = graph::Place::strip(row.with_max_x(row.right() - columns[grid.cols - 1].inset), columns[0].gutter, row.width());
     // With Tracks above it, the whole strip rests during held M or Comment editing.
@@ -1373,11 +788,11 @@ fn columns(grid: &Grid, shown: &[Shown<'_>]) -> Vec<Column> {
 /// Rows and band of a Tracks cell.
 fn tracks_rects(s: &Shown<'_>, grid: &Grid) -> (Rect, Rect) {
     let body = s.body();
-    let split = pos2(body.right(), body.bottom() - panels::BAND_H);
+    let split = pos2(body.right(), body.bottom() - playback::BAND_H);
     let rows = Rect::from_min_max(body.min, split);
     // Only a single column can put its bottom band below the time strip.
     let bottom = if grid.cols == 1 && grid.spot(s.at).0 + 1 == grid.rows { grid.area.bottom() } else { body.bottom() };
-    let band = Rect::from_x_y_ranges(body.x_range(), bottom - panels::BAND_H..=bottom);
+    let band = Rect::from_x_y_ranges(body.x_range(), bottom - playback::BAND_H..=bottom);
     (rows, band)
 }
 
@@ -1429,170 +844,6 @@ fn no_static(ui: &Ui, rect: Rect, id: Id, text: &str) -> bool {
 fn mark(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.10));
     ui.painter().rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(1.5_f32, theme::ACCENT));
-}
-
-impl State {
-    /// Curves of a visible cell, prepared on workers.
-    fn prepare(&mut self, ui: &Ui, p: &Pane<'_>, at: usize, cell: &Cell, content: &Content<'_>) {
-        let Some(runtime) = &mut self.runtimes[at] else { return };
-        match (&mut runtime.body, content) {
-            (Body::Markers(cache), Content::Markers(markers)) => {
-                let combined = *cell == Cell::Combined;
-                if let Cell::Selected { axes } | Cell::Marker { axes, .. } = cell {
-                    cache.set_axes([0, 1, 2].map(|k| axes.has(k)));
-                }
-                cache.prepare_arc(p.data, p.file_id, markers, p.overlays, p.shown, ui.ctx(), combined);
-                cache.hover_at = self.hover.and_then(|m| markers.iter().position(|&k| k == m));
-            }
-            (Body::Device(graph), Content::Device { di, channels, display }) => {
-                let key = graph_key(p.data, cell, display, p.file_id);
-                if graph.as_ref().is_none_or(|g| g.key != key) {
-                    let mut next = CellGraph::new(p.data, cell, *di, channels, display, p.file_id);
-                    // Nothing of the old curves stays: the name beside them is the new filter's already.
-                    if let Some(old) = graph.as_mut().filter(|old| old.key.0 == key.0 && old.key.1 == key.1) {
-                        let mut drawn = std::mem::take(&mut old.drawn);
-                        drawn.retarget_background(std::mem::take(&mut next.drawn));
-                        next.drawn = drawn;
-                    }
-                    crate::model::views::drop_later(graph.replace(Box::new(next)));
-                }
-                let graph = graph.as_mut().unwrap();
-                let device = &p.data.devices[*di];
-                if device.plate.is_none() {
-                    let name = model::display_name(p.names, p.data, *di, channels[0]);
-                    if graph.lanes[0].letter != name { graph.lanes[0].letter = name.to_owned(); }
-                    graph.drawn.set_signal_name(name);
-                } else {
-                    graph.drawn.set_signal_name(&device_title(p.data, *di));
-                }
-            }
-            (Body::Curves(graph), Content::Curves { curves, places }) => {
-                if graph.as_ref().is_some_and(|g| Arc::ptr_eq(&g.curves, curves) && g.places == *places) { return; }
-                let mut next = CurveGraph::new(curves, places, cell.saved_name());
-                if let Some(old) = graph.as_mut() {
-                    let mut drawn = std::mem::take(&mut old.drawn);
-                    drawn.retarget_background(std::mem::take(&mut next.drawn));
-                    next.drawn = drawn;
-                }
-                crate::model::views::drop_later(graph.replace(Box::new(next)));
-            }
-            (Body::Curves(graph), Content::Text(_) | Content::NoStatic(_)) => crate::model::views::drop_later(graph.take()),
-            _ => {}
-        }
-    }
-
-    fn lane_count(&self, s: &Shown<'_>) -> usize {
-        match &s.content {
-            Content::Device { channels, .. } => channels.len(),
-            Content::Curves { places, .. } => places.len(),
-            Content::Markers(_) => if s.cell == Cell::Combined { 1 } else { s.cell.lines().len() },
-            _ => 0,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint(&mut self, ui: &mut Ui, s: &Shown<'_>, place: &graph::Place, input: &graph::Input, p: &Pane<'_>, extent: Id, spans: &[graph::Span]) -> graph::Parts {
-        let Some(runtime) = &mut self.runtimes[s.at] else { return Vec::new() };
-        let zoom = &runtime.zoom;
-        let mut nameless;
-        let (lanes, gaps, drawn) = match (&mut runtime.body, &s.content) {
-            (Body::Markers(cache), Content::Markers(markers)) => {
-                let (lanes, gaps, drawn) = cache.get(p.data, p.file_id, markers);
-                // A locked cell may not hold the picked marker: then the first one, named beside its value.
-                drawn.set_value_marker(p.primary.and_then(|m| markers.iter().position(|&k| k == m)).unwrap_or(0), s.cell == Cell::Combined);
-                (lanes, gaps, drawn)
-            }
-            (Body::Device(Some(graph)), Content::Device { .. }) => {
-                let graph = &mut **graph;
-                (&graph.lanes[..], &graph.signal.gaps[..], &mut graph.drawn)
-            }
-            // A missing frame is a gap in the line, without a mark.
-            (Body::Curves(Some(graph)), Content::Curves { .. }) => (&graph.lanes[..], &[][..], &mut graph.drawn),
-            _ => return Vec::new(),
-        };
-        // Without a gutter the letter would lie on the curve; a one-line cell has it in its chip.
-        let lanes = if place.gutter() == 0.0 && lanes.len() == 1 && !lanes[0].letter.is_empty() {
-            nameless = lanes.to_vec();
-            nameless[0].letter.clear();
-            &nameless
-        } else { lanes };
-        let turns = if let Content::Curves { curves, .. } = &s.content { &curves.turns[..] } else { &[] };
-        graph::paint(ui, place, input, Some(drawn), &graph::Picture {
-            extent, take: (p.data.start_frame, p.data.end_frame), frame: p.frame, lanes, gaps, turns, look: &Look::pane(),
-            spans, range: Some(*p.range), zoom: Some(zoom), value_outside: true, flow: Some(p.flow),
-        })
-    }
-}
-
-/// Head (may be cut) and tail (stays) of a cell's name, and what pointing at it says.
-fn chip_text(s: &Shown<'_>, p: &Pane<'_>) -> (Vec<(String, Color32)>, Vec<(String, Color32)>, String) {
-    let data = p.data;
-    let dim = |text: &str| (text.to_owned(), theme::TEXT_DIM);
-    let plain = |text: &str| (text.to_owned(), theme::TEXT);
-    let name = |marker: usize| {
-        let marker = &data.markers[marker];
-        (marker.name.clone(), if marker.present(p.frame) { theme::LABEL_TRACKED } else { theme::LABEL_UNTRACKED })
-    };
-    let lines = |axes: Axes| {
-        let letters: String = axes.iter().map(|k| ["X", "Y", "Z"][k]).collect();
-        if axes == Axes::default() { vec![] } else { vec![dim(" · "), plain(&letters)] }
-    };
-    let markers = |title: &str| {
-        let mut head = vec![plain(title)];
-        for &marker in &p.graphed.0 {
-            head.push(dim(" · "));
-            head.push(name(marker));
-        }
-        let all: Vec<_> = p.graphed.0.iter().map(|&m| data.markers[m].name.as_str()).collect();
-        (head, all.join(" · "))
-    };
-    let more = |tail: &mut Vec<_>| if p.graphed.1 > p.graphed.0.len() {
-        tail.push(dim(&format!("  {}", panels::left_out_text(p.graphed.0.len(), p.graphed.1))));
-    };
-    match (&s.cell, &s.content) {
-        (Cell::Selected { axes }, _) => {
-            let (head, all) = markers("Selected");
-            let mut tail = lines(*axes);
-            more(&mut tail);
-            (head, tail, all)
-        }
-        (Cell::Combined, _) => {
-            let (head, all) = markers("Combined");
-            let mut tail = vec![];
-            more(&mut tail);
-            (head, tail, all)
-        }
-        (Cell::Marker { axes, .. }, Content::Markers(marker)) => {
-            let group = &data.groups[data.markers[marker[0]].group].title;
-            (vec![name(marker[0])], lines(*axes), format!("{} · {group}", data.markers[marker[0]].name))
-        }
-        (Cell::Marker { axes, name, .. }, _) => (vec![plain(name)], lines(*axes), name.clone()),
-        (cell @ Cell::Com { axes, .. }, content) => {
-            let (letters, mut about): (Vec<_>, Vec<_>) = if let Content::Curves { curves, places } = content {
-                places.iter().map(|&at| (curves.lanes[at].letter, curves.lanes[at].about)).unzip()
-            } else { axes.iter().map(|k| (AXES[k].0, "")).unzip() };
-            about.insert(0, cell.saved_name());
-            about.retain(|line| !line.is_empty());
-            let tail = if letters.len() < 3 { vec![dim(" · "), plain(&letters.join(" "))] } else { vec![] };
-            (vec![plain(cell.saved_name())], tail, about.join("\n"))
-        }
-        (cell @ Cell::Joint { joint, side }, _) => (vec![plain(cell.saved_name())], vec![], model::joint_about(*joint, *side)),
-        (cell, _) => {
-            let Some((di, channels)) = cell.resolve(data) else {
-                let name = if let Cell::Channel { channel, .. } = cell { channel } else { cell.saved_name() };
-                return (vec![plain(name)], vec![], name.to_owned());
-            };
-            let title = cell_title(data, cell, di, &channels, p.names);
-            let about = match data.devices[di].plate.and_then(|plate| data.plates.get(plate)) {
-                Some(plate) => format!("{title} · max |Fz|: {:.1}", plate.fz_abs_max),
-                None => format!("{title} · ch {}", channels[0]),
-            };
-            match title.rsplit_once(" · ") {
-                Some((device, line)) if channels.len() == 1 && data.devices[di].plate.is_some() => (vec![plain(device)], vec![dim(" · "), plain(line)], about),
-                _ => (vec![plain(&title)], vec![], about),
-            }
-        }
-    }
 }
 
 /// The row above a plot: name chip with ×, enlarge, plate lines, filter; at the right end the
@@ -1847,208 +1098,6 @@ fn drag_preview(ui: &Ui, payload: &Payload, pointer: egui::Pos2, target: Option<
     let rect = Rect::from_min_size(pointer + vec2(14.0, 16.0), galley.size() + vec2(10.0, 6.0));
     painter.rect_filled(rect, 2.0, Color32::from_gray(18));
     painter.galley(rect.min + vec2(5.0, 3.0), galley, theme::TEXT);
-}
-
-fn cell_name(cell: &Cell, p: &Pane<'_>) -> String {
-    match cell.resolve(p.data) {
-        Some((di, channels)) => cell_title(p.data, cell, di, &channels, p.names),
-        None => cell.saved_name().to_owned(),
-    }
-}
-
-// ───────────────────────────── Body curves ─────────────────────────────
-
-/// Drawing state of a Body cell. Its curves come finished (`model/body/curves.rs`).
-struct CurveGraph {
-    curves: Arc<Curves>,
-    places: Vec<usize>,
-    lanes: Vec<Lane>,
-    drawn: graph::Drawn,
-}
-impl CurveGraph {
-    fn new(curves: &Arc<Curves>, places: &[usize], name: &str) -> Self {
-        let lanes = places.iter().map(|&at| {
-            let lane = &curves.lanes[at];
-            Lane { letter: lane.letter.to_owned(), color: AXES[lane.axis].1, runs: lane.runs.clone(), unit: curves.unit }
-        }).collect();
-        let mut drawn = graph::Drawn::background();
-        drawn.set_signal(0);
-        drawn.set_signal_name(name);
-        Self { curves: curves.clone(), places: places.to_vec(), lanes, drawn }
-    }
-}
-
-// ───────────────────────────── Device curves ─────────────────────────────
-
-pub(super) struct CellGraph {
-    pub(super) key: (usize, Cell, usize, bool, u64),
-    // Retain sources so pointer cache keys cannot be reused after a result is evicted.
-    pub(super) _display: Display,
-    pub(super) signal: Arc<SignalView>,
-    pub(super) lanes: Vec<Lane>,
-    pub(super) drawn: graph::Drawn,
-}
-impl CellGraph {
-    fn new(
-        data: &ViewData,
-        cell: &Cell,
-        di: usize,
-        channels: &[usize],
-        display: &Display,
-        file_id: usize,
-    ) -> Self {
-        let d = &data.devices[di];
-        let processed = display.output.is_some();
-        let raw = processed && display.show_raw;
-        let make = |ci: usize, signal: &Arc<SignalView>, shade: f32| {
-            let (letter, color) = if d.plate.is_some() && ci < 6 {
-                (PLATE_LANES[ci].0.to_owned(), PLATE_LANES[ci].1)
-            } else {
-                (
-                    d.channels[ci]
-                        .name
-                        .trim_start_matches("AnalogChannel")
-                        .to_owned(),
-                    Color32::from_rgb(200, 200, 200),
-                )
-            };
-            Lane {
-                letter,
-                color: color.gamma_multiply(shade),
-                runs: signal.runs.clone(),
-                unit: "",
-            }
-        };
-        let output = |ci: usize| {
-            display
-                .output
-                .as_ref()
-                .and_then(|o| o.channels.get(ci))
-                .unwrap_or(&d.channels[ci].signal)
-        };
-        let lanes = channels
-            .iter()
-            .map(|&ci| {
-                if raw {
-                    make(ci, &d.channels[ci].signal, 0.22)
-                } else {
-                    make(ci, output(ci), 1.0)
-                }
-            })
-            .collect();
-        let mut drawn = graph::Drawn::background();
-        if d.plate.is_none() && (!processed || raw) {
-            let shade = if raw { 0.14 } else { 0.35 };
-            drawn.push_more(
-                channels
-                    .iter()
-                    .map(|&ci| make(ci, &d.channels[ci].raw_min, shade))
-                    .collect(),
-            );
-            drawn.push_more(
-                channels
-                    .iter()
-                    .map(|&ci| make(ci, &d.channels[ci].raw_max, shade))
-                    .collect(),
-            );
-        }
-        if raw {
-            drawn.push_more(
-                channels
-                    .iter()
-                    .map(|&ci| make(ci, output(ci), 1.0))
-                    .collect(),
-            );
-        }
-        if d.plate.is_none() && processed {
-            for upper in [false, true] {
-                drawn.push_more(
-                    channels
-                        .iter()
-                        .map(|&ci| {
-                            let band = display
-                                .output
-                                .as_ref()
-                                .and_then(|o| o.bands.get(ci))
-                                .and_then(Option::as_ref);
-                            make(
-                                ci,
-                                band.map_or(output(ci), |b| if upper { &b.1 } else { &b.0 }),
-                                0.35,
-                            )
-                        })
-                        .collect(),
-                );
-            }
-        }
-        // Raw curves lie under the signal: one set, or with the raw envelope three.
-        drawn.set_signal(if !raw { 0 } else if d.plate.is_none() { 3 } else { 1 });
-        Self {
-            key: graph_key(data, cell, display, file_id),
-            _display: display.clone(),
-            signal: output(channels[0]).clone(),
-            lanes,
-            drawn,
-        }
-    }
-}
-fn graph_key(
-    data: &ViewData,
-    cell: &Cell,
-    display: &Display,
-    file: usize,
-) -> (usize, Cell, usize, bool, u64) {
-    (
-        file,
-        cell.clone(),
-        display
-            .output
-            .as_ref()
-            .map_or(0, |o| Arc::as_ptr(o) as usize),
-        display.show_raw,
-        data.analog_generation(),
-    )
-}
-
-fn device_title(data: &ViewData, di: usize) -> String {
-    let d = &data.devices[di];
-    d.plate
-        .and_then(|pi| data.plates.get(pi))
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| {
-            data.take
-                .device_names
-                .get(di)
-                .and_then(Option::as_ref)
-                .map_or_else(
-                    || format!("Analog device {} ({} ch)", di + 1, d.channels.len()),
-                    |name| format!("{name} ({} ch)", d.channels.len()),
-                )
-        })
-}
-fn cell_title(
-    data: &ViewData,
-    cell: &Cell,
-    di: usize,
-    channels: &[usize],
-    names: &ChannelNames,
-) -> String {
-    match cell {
-        Cell::Plate { .. } if channels.len() == 1 => format!(
-            "{} · {}",
-            device_title(data, di),
-            PLATE_LANES[channels[0]].0
-        ),
-        Cell::Plate { .. } => device_title(data, di),
-        _ => model::display_name(names, data, di, channels[0]).to_owned(),
-    }
-}
-fn display_badge(display: &Display) -> Option<&str> {
-    display
-        .output
-        .as_ref()
-        .map(|o| o.badge.as_str())
-        .filter(|s| !s.is_empty())
 }
 
 fn dashed(ui: &mut Ui, rect: Rect, color: Color32) {

@@ -1,5 +1,5 @@
 use crate::ui::graph::cells as graph_cells;
-use crate::app::{dock::Pane, exact_key, graph, key_focus, panels, undo, Action, Key, TakViewerApp, View};
+use crate::app::{dock::Pane, exact_key, graph, key_focus, undo, Action, Key, TakViewerApp, View};
 use eframe::egui::{self, Ui};
 use graph::{
     conveniences::{self, LockedSelection},
@@ -214,7 +214,7 @@ impl TakViewerApp {
         }));
         if let Some(slot) = slot {
             let view = &mut self.views[slot];
-            if whole { view.fit_pending = true; } else { view.focus_selected(); }
+            if whole { view.fit_all(); } else { view.focus_selected(); }
             ctx.request_repaint();
         }
     }
@@ -229,7 +229,7 @@ impl TakViewerApp {
         let selected: std::collections::BTreeSet<_> = names.split(',').map(str::trim)
             .filter_map(|name| data.markers.iter().position(|m| m.name == name)).collect();
         if let Some(&first) = selected.first() {
-            let (shown, total) = panels::graphed(data, &selected, first);
+            let (shown, total) = graph::lanes::graphed(data, &selected, first);
             view.graph_view.lock = Some(LockedSelection::new(data, &shown, total));
         } else {
             eprintln!("--graph-lock: 이 파일에서 지정한 마커를 찾지 못했어요.");
@@ -261,7 +261,7 @@ pub(in crate::app) fn remember(settings: &mut crate::app::Settings, source: &mut
 fn current_graph_selection(view: &View) -> (Vec<usize>, usize) {
     view.data.as_ref().zip(view.primary)
         .filter(|(data, marker)| *marker < data.markers.len())
-        .map_or_else(|| (Vec::new(), 0), |(data, marker)| panels::graphed(data, &view.selected, marker))
+        .map_or_else(|| (Vec::new(), 0), |(data, marker)| graph::lanes::graphed(data, &view.selected, marker))
 }
 
 /// Markers whose curves this cell shows. A cell that follows the selection stands for all of it,

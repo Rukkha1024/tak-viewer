@@ -21,7 +21,7 @@ impl PaneGraph {
         let lanes = [("X", 0.1), ("Y", 1.0), ("Z", -1.0)].into_iter()
             .map(|(letter, k)| Lane { letter: letter.into(), color: Color32::RED, runs: curve(k).into(), unit: "mm" })
             .collect();
-        let mut drawn = super::Drawn::default();
+        let mut drawn = super::Drawn::inline();
         drawn.set_names(vec!["LHEE".into()]);
         Self { ctx: Default::default(), drawn, lanes, frame: 2000, zoom: Default::default(), size: eframe::egui::vec2(800.0, 400.0) }
     }
@@ -35,7 +35,7 @@ impl PaneGraph {
         let out = self.ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 goto = super::show_select(ui, Self::id(), &self.lanes, 0, 3999, self.frame, &[(500, 599)], 100.0,
-                    &super::Look::pane(), Some(&mut self.drawn), &[], &mut None, Some(&mut self.zoom));
+                    &super::Look::pane(), &mut self.drawn, &[], &mut None, Some(&mut self.zoom));
             });
         });
         (out.shapes, goto)
@@ -173,7 +173,7 @@ fn two_plots_sharing_one_extent_paint_the_same_frame_x_in_one_pass() {
     let extent = Id::new("shared");
     let cells = [0, 1].map(|at| Rect::from_min_size(pos2(10.0, 10.0 + 160.0 * at as f32), vec2(600.0, 150.0)));
     let look = super::Look::pane();
-    let mut drawn = [super::Drawn::default(), super::Drawn::default()];
+    let mut drawn = [super::Drawn::inline(), super::Drawn::inline()];
     let mut zoom = [ValueZoom::default(), ValueZoom::default()];
     let mut pass = |frame: i64, events: Vec<Event>| {
         let input_events = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))), events, ..Default::default() };
@@ -184,7 +184,7 @@ fn two_plots_sharing_one_extent_paint_the_same_frame_x_in_one_pass() {
                     (0, 3999), Some(frame), None, Some(&mut zoom[at])));
                 follow(ui.ctx(), extent, (0, 3999), frame);
                 for at in [0, 1] {
-                    paint(ui, &places[at], &done[at], Some(&mut drawn[at]), &Picture {
+                    paint(ui, &places[at], &done[at], &mut drawn[at], &Picture {
                         value_outside: false, flow: None,
                         extent, take: (0, 3999), frame, lanes: &g.lanes[at..=at], gaps: &[], turns: &[], look: &look, spans: &[],
                         range: Some(None), zoom: Some(&zoom[at]),
@@ -217,7 +217,7 @@ fn several_markers_show_the_picked_ones_value_and_combined_shows_three() {
     let axes = std::mem::take(&mut g.lanes);
     let mut sets = super::conveniences::combine([axes]);
     g.lanes = sets.next().unwrap();
-    g.drawn = super::Drawn::default();
+    g.drawn = super::Drawn::inline();
     g.drawn.set_more(sets.collect());
     g.drawn.set_names(vec!["LHEE".into(); 3]);
     g.drawn.set_value_marker(0, true);
@@ -281,7 +281,7 @@ fn stale_curve_moves_with_the_time_axis() {
     use super::{ShapesKey, LaneShapes};
     let peak = 2500.0;
     let mut g = promotion_graph(true);
-    g.drawn = super::Drawn::default();
+    g.drawn = super::Drawn::inline();
     g.drawn.set_names(vec!["M".into()]);
     g.drawn.force_worker_mesh = true;
     for lane in &mut g.lanes {
@@ -321,7 +321,7 @@ fn stale_curve_moves_with_the_time_axis() {
 #[test]
 fn a_lane_without_values_in_view_waits_for_nothing() {
     let mut g = promotion_graph(true);
-    g.drawn = super::Drawn::default();
+    g.drawn = super::Drawn::inline();
     g.drawn.set_names(vec!["M".into()]);
     g.drawn.force_worker_mesh = true;
     for lane in &mut g.lanes { lane.runs = vec![(0..2000).map(|f| [f as f64, f as f64]).collect()].into(); }
@@ -343,7 +343,7 @@ fn a_flag_hides_the_frame_numbers_it_would_cut() {
         let mut range = range;
         texts(&g.ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                super::show_select(ui, PaneGraph::id(), &g.lanes, 0, 3999, 100, &[], 100.0, &super::Look::pane(), Some(&mut g.drawn), &[], &mut range, None);
+                super::show_select(ui, PaneGraph::id(), &g.lanes, 0, 3999, 100, &[], 100.0, &super::Look::pane(), &mut g.drawn, &[], &mut range, None);
             });
         }).shapes)
     };
@@ -364,8 +364,7 @@ struct Flowing {
 }
 impl Flowing {
     fn new(lanes: Vec<Lane>, last: i64) -> Self {
-        let mut drawn = super::Drawn::background();
-        drawn.force_worker_mesh = true;
+        let mut drawn = super::Drawn { force_worker_mesh: true, ..Default::default() };
         drawn.set_names(vec!["M".into()]);
         Self { ctx: Default::default(), drawn, lanes, frame: 0, last, flow: super::Flow { rate: 100.0, speed: 0.0 }, zoom: Default::default() }
     }
@@ -382,7 +381,7 @@ impl Flowing {
                 let take = (0, self.last);
                 let input = super::input(ui, Self::id(), Self::id(), &place, egui::Rect::NOTHING, take, Some(self.frame), None, Some(&mut self.zoom));
                 super::follow(ui.ctx(), Self::id(), take, self.frame);
-                super::paint(ui, &place, &input, Some(&mut self.drawn), &super::Picture {
+                super::paint(ui, &place, &input, &mut self.drawn, &super::Picture {
                     extent: Self::id(), take, frame: self.frame, lanes: &self.lanes, gaps: &[], turns: &[], look: &super::Look::pane(), spans: &[],
                     range: None, zoom: Some(&self.zoom), value_outside: true, flow: Some(self.flow),
                 });
@@ -392,6 +391,18 @@ impl Flowing {
     fn settle(&mut self) {
         let dog = crate::platform::work_queue::TestWatchdog::new();
         while { self.draw(); self.drawn.complete_pass != Some(self.ctx.cumulative_pass_nr() - 1) } { dog.pause(|| self.drawn.background_state()); }
+    }
+    /// Waits for what the workers make for this graph and leaves it for the next frame. So a test counts
+    /// frames, not how busy the machine is.
+    fn workers_done(&mut self) {
+        fn wait<T>(rx: &mut std::sync::mpsc::Receiver<T>) {
+            let made = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("a worker of the graph");
+            let (tx, ready) = std::sync::mpsc::channel();
+            tx.send(made).unwrap();
+            *rx = ready;
+        }
+        if let Some((_, _, rx)) = &mut self.drawn.background_rx { wait(rx); }
+        for (_, rx) in self.drawn.mesh_rx.iter_mut().flatten() { wait(rx); }
     }
     /// Curve vertices of that color, as frame and value on the axes shown now, inside the view.
     fn points(&self, shapes: &[eframe::egui::epaint::ClippedShape], li: usize, color: Color32) -> Vec<(f64, f64)> {
@@ -429,19 +440,18 @@ fn a_new_filter_result_shows_while_playing() {
         assert!((mean(&g, &shapes) - 50.0).abs() < 3.0, "{name}: filter A at 50, painted {}", mean(&g, &shapes));
         g.flow.speed = 100.0;
         // Playing for 2.6 s already: past a page turn of the 200-frame view.
-        for i in 0..156 { g.frame = from + i * 100 / 60; g.draw(); std::thread::sleep(std::time::Duration::from_millis(16)); }
-        let mut next = super::Drawn::background();
+        for i in 0..156 { g.frame = from + i * 100 / 60; g.draw(); g.workers_done(); }
+        let mut next = super::Drawn::default();
         next.push_more(vec![lane_of(Color32::YELLOW, last, |_| -50.0)]);
         g.drawn.retarget_background(next);
-        // Real playback at 60 Hz.
+        // Playback at 60 Hz. Each frame gets what the workers made for the one before it.
         let mut wrong = 0;
-        let start = std::time::Instant::now();
         let mut fixed = None;
         for i in 0..240 {
             g.frame = from + 260 + (i * 100 / 60) as i64;
             let shapes = g.draw();
             if (mean(&g, &shapes) + 50.0).abs() < 3.0 { fixed.get_or_insert(i); } else { wrong += 1; }
-            std::thread::sleep(std::time::Duration::from_millis(16).saturating_sub(start.elapsed().saturating_sub(std::time::Duration::from_millis(16 * i as u64))));
+            g.workers_done();
         }
         println!("{name}: old filter curve on screen in {wrong} of 240 playing frames, first right at {fixed:?}, view now {:?}", (g.extent().lo, g.extent().hi));
         g.flow.speed = 0.0;
@@ -571,7 +581,7 @@ fn lanes_that_always_want_a_new_picture_share_the_turns() {
     let mut had = vec![None; 12];
     for step in 0..400i64 {
         g.frame = step * 13;
-        super::start_frame((1000.0 + step as f64 / 60.0).to_bits(), Some(super::FRAME_WORK));
+        super::start_frame((1000.0 + step as f64 / 60.0).to_bits());
         g.draw();
         super::end_frame();
         let mut new = 0;
@@ -605,7 +615,7 @@ fn budget_and_turns_of_48_lanes_in_two_views() {
         let mut wait = 0i64;
         for step in 0..500i64 {
             let begin = std::time::Instant::now();
-            super::start_frame((1000.0 + step as f64 / 60.0).to_bits(), Some(super::FRAME_WORK));
+            super::start_frame((1000.0 + step as f64 / 60.0).to_bits());
             for (p, g) in panes.iter_mut().enumerate() {
                 g.frame = step * 13;
                 g.draw();
@@ -646,7 +656,7 @@ fn budget_of_cells_shown_alone_in_turn() {
         g.set(5000.0, 5010.0); g.frame = 5005;
         g.flow = super::Flow { rate: 800.0, speed: 800.0 };
         for step in 0..150 {
-            super::start_frame((2000.0 + n as f64 * 10.0 + step as f64 / 60.0).to_bits(), Some(super::FRAME_WORK));
+            super::start_frame((2000.0 + n as f64 * 10.0 + step as f64 / 60.0).to_bits());
             g.draw();
             for hidden in &mut kept { hidden.drawn.rest(); }
             super::end_frame();

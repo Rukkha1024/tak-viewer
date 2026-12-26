@@ -409,7 +409,7 @@ fn older_and_newer_versions_read_each_others_closed_places() {
     }
     #[derive(Default, serde::Deserialize)]
     #[serde(default)]
-    struct Old { layout_version: u32, workspace_roots: Vec<String>, #[serde(with = "crate::graph_cells::value_text")] graph_place: Option<OldPlace>, layout: Option<DockState<Pane>> }
+    struct Old { layout_version: u32, workspace_roots: Vec<String>, #[serde(with = "crate::model::graph_cells::value_text")] graph_place: Option<OldPlace>, layout: Option<DockState<Pane>> }
 
     // GRAPH closed by v0.101.0 beside the 3D opens there.
     let (ctx, mut app) = opened(GRAPH_BESIDE_3D, false);

@@ -57,7 +57,7 @@ use self::pictures::soft_render;
 use self::storage::take_progress;
 mod ui;
 use self::platform::version;
-use self::model::views;
+use self::model::views::{self, MAX_OPEN_FILES};
 use self::command::window as window_command;
 use self::storage::workspace;
 
@@ -66,7 +66,6 @@ use tak_core::biomech_command;
 use tak_core::comment_command;
 use tak_core::summary_command;
 
-const MAX_OPEN_FILES: usize = 30;
 const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
 
 fn main() -> eframe::Result<()> {
@@ -212,7 +211,7 @@ fn main() -> eframe::Result<()> {
     if let Some(gesture) = args.get(1).and_then(|a| command::headless::graph_gesture::Gesture::parse(a)) {
         std::process::exit(command::headless::graph_gesture::run(gesture, &args[2..]));
     }
-    if let Err(error) = take_progress::parse_demo(&mut args, headless) {
+    if let Err(error) = ui::explorer::progress_mark::parse_demo(&mut args, headless) {
         eprintln!("{error}");
         std::process::exit(2);
     }

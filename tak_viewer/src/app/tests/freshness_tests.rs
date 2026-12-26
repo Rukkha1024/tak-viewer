@@ -248,54 +248,49 @@ fn portable_parent_path_alias_keeps_source_stamp_after_own_comment() {
 }
 
 #[test]
-fn evicted_history_fallback_verifies_source_before_restoring_edit_document() {
+fn a_batch_reopened_in_another_slot_verifies_source_before_restoring_edit_document() {
     for mode in ["unchanged", "changed", "invalid"] {
         let _dir_guard = comment_dir(&format!("fresh_evicted_{mode}"));
         let dir = _dir_guard.to_path_buf();
-        let path = dir.join("evicted.takm");
-        make_takm(&path);
+        let [path, kept, later] = ["evicted.takm", "kept.takm", "later.takm"].map(|name| dir.join(name));
+        for path in [&path, &kept, &later] { make_takm(path); }
         let ctx = egui::Context::default();
         let mut app = opened(&ctx, &path);
         let (session, patch) = save_deleted_marker(&mut app.views[0], &path);
-        let first = app.layout_tabs.active_id().unwrap();
         app.views[0].pb.set_frame(17, 0.0);
-        let snapshot = app.tab_undo_snapshot(first).unwrap();
-        let anchor = app.new_layout_tab();
-        app.close_layout_tab(first);
-        app.history.push(vec![undo::Part::TabLifecycle {
-            id: first, before_open: true, after_open: false,
-            before_active: Some(first), after_active: Some(anchor), snapshot,
-        }]);
-        for _ in 0..=layout_tabs::MAX_CLOSED {
-            let filler = app.new_layout_tab();
-            app.close_layout_tab(filler);
-        }
-        assert!(!app.layout_tabs.has_closed_tab(first));
+        app.open_side(&ctx, kept);
+        wait(&ctx, &mut app, |app| app.views[1].data.is_some() && !app.views[1].busy());
+        let row = app.editor_rows().into_iter().find(|row| row.slot == 0).unwrap();
+        app.begin_editor_batch(&ctx, BTreeSet::from([row]));
+        assert_eq!(app.open_views(), [1]);
+        // The closed view belongs to slot 0. Another file there sends it to a free slot.
+        app.open_side(&ctx, later);
+        wait(&ctx, &mut app, |app| app.views[0].data.is_some() && !app.views[0].busy());
         if mode == "changed" { add_disk_comment(&path, 77, "external after eviction"); }
         if mode == "invalid" { std::fs::write(&path, b"invalid TAKM file").unwrap(); }
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.active_id(), Some(first));
-        assert!(app.views[0].loading.is_some(), "evicted runtime needs a fresh background read");
+        app.reopen_layout_item_with_context(&ctx);
+        assert_eq!(app.views[2].target(), Some(path.as_path()));
+        assert!(app.views[2].loading.is_some(), "a view in another slot needs a fresh background read");
         if mode == "invalid" {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while app.views[0].loading.is_some() {
+            while app.views[2].loading.is_some() {
                 app.poll_loads(&ctx);
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(app.error.is_some());
-            assert!(app.views[0].fresh_open_document().is_none());
-            assert!(app.views[0].restore_edit_document.is_none());
+            assert!(app.views[2].fresh_open_document().is_none());
+            assert!(app.views[2].restore_edit_document.is_none());
         } else {
-            wait(&ctx, &mut app, |app| !app.views[0].busy());
-            assert_eq!(app.views[0].pb.frame, 17);
+            wait(&ctx, &mut app, |app| !app.views[2].busy());
+            assert_eq!(app.views[2].pb.frame, 17);
             if mode == "unchanged" {
-                assert!(Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &session));
-                app.views[0].apply_marker_patch(&patch, false).unwrap();
+                assert!(Arc::ptr_eq(app.views[2].edit_document.as_ref().unwrap(), &session));
+                app.views[2].apply_marker_patch(&patch, false).unwrap();
             } else {
-                assert!(!Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &session));
-                assert_eq!(app.views[0].comments.list.get(77).unwrap().text, "external after eviction");
-                assert!(app.views[0].apply_marker_patch(&patch, false).is_err());
+                assert!(!Arc::ptr_eq(app.views[2].edit_document.as_ref().unwrap(), &session));
+                assert_eq!(app.views[2].comments.list.get(77).unwrap().text, "external after eviction");
+                assert!(app.views[2].apply_marker_patch(&patch, false).is_err());
             }
         }
         drop(app);

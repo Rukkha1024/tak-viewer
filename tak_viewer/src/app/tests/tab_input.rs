@@ -229,7 +229,7 @@ fn tab_input_actual_text_fields_keep_focus_and_block_switches() {
             }
             "numeric" => {
                 let rect = ctx
-                    .read_response(panels::frame_box_id(0).with("hot"))
+                    .read_response(playback::frame_box_id(0).with("hot"))
                     .unwrap()
                     .rect;
                 click_at(&ctx, &mut app, rect.center());

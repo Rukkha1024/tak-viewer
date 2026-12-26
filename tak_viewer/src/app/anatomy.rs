@@ -6,9 +6,9 @@ impl TakViewerApp {
         if !self.settings.scene.anatomy {
             if let Some(mut driver) = self.anatomy_driver.take() {
                 driver.cancel();
-                views::drop_later(Some(driver));
+                drop_later(Some(driver));
                 for view in &mut self.views {
-                    views::drop_later(view.anatomy.take());
+                    drop_later(view.anatomy.take());
                     view.graph.joint_focus = None;
                 }
                 self.set_anatomy_joint_focus(None);
@@ -34,7 +34,7 @@ impl TakViewerApp {
             self.set_anatomy_joint_focus(graph_focus.map(panel::JointFocus::from_graph));
         }
         for (slot, view) in self.views.iter_mut().enumerate() {
-            if slot != active { views::drop_later(view.anatomy.take()); }
+            if slot != active { drop_later(view.anatomy.take()); }
         }
         let open = self.views.each_ref().map(|view| view.file_id);
         let driver = self.anatomy_driver.get_or_insert_with(Default::default);
@@ -93,9 +93,9 @@ impl TakViewerApp {
         if slot == self.active && self.settings.scene.anatomy {
             if let Some(mut driver) = self.anatomy_driver.take() {
                 driver.cancel();
-                views::drop_later(Some(driver));
+                drop_later(Some(driver));
             }
-            views::drop_later(self.views[slot].anatomy.take());
+            drop_later(self.views[slot].anatomy.take());
             self.anatomy_panel.pick = None;
         }
     }

@@ -1,10 +1,11 @@
 pub(crate) mod menu;
 pub mod open_editors;
+pub(crate) mod progress_mark;
 pub mod ssh;
 
 use crate::model::views::MAX_VIEWS;
 use self::menu::{Command, Section};
-use crate::app::input::key_focus;
+use crate::ui::key_focus;
 use crate::storage::workspace::{ancestors_between, folder_name, to_wsl_path, Listing, WsFile, Workspace, MAX_ROOTS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui};
 use std::collections::{HashMap, HashSet};
@@ -353,8 +354,8 @@ fn cached_rows(ctx: &egui::Context, ws: &Workspace, st: &mut ExplorerState, need
     if let Some(rx) = &st.row_job {
         match rx.try_recv() {
             Ok(rows) => {
-                if rows.key == key { crate::model::views::drop_later(st.rows.replace(rows)); }
-                else { crate::model::views::drop_later(Some(rows)); }
+                if rows.key == key { crate::platform::work_queue::drop_later(st.rows.replace(rows)); }
+                else { crate::platform::work_queue::drop_later(Some(rows)); }
                 st.row_job = None;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => st.row_job = None,
@@ -379,7 +380,7 @@ fn cached_rows(ctx: &egui::Context, ws: &Workspace, st: &mut ExplorerState, need
             rows: vec![], files: vec![], positions: HashMap::new(), indices: HashMap::new() }));
     }
     let rows = build_rows(key, ws, &st.expanded, scope, edit);
-    crate::model::views::drop_later(st.rows.replace(rows.clone()).filter(|old| old.rows.len() > 512));
+    crate::platform::work_queue::drop_later(st.rows.replace(rows.clone()).filter(|old| old.rows.len() > 512));
     rows
 }
 
@@ -698,8 +699,8 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
             let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Find Files").frame(false).desired_width(w - 12.0));
             if std::mem::take(&mut st.focus_search) { response.request_focus(); }
             if response.lost_focus() {
-                crate::app::history::action_log::ui_action(ui.ctx(), "search", "Committed file search", ||
-                    serde_json::json!({"query": st.filter, "folder": st.scope.as_deref().map(crate::app::history::action_log::path_text)}));
+                crate::ui::action_queue::ui_action(ui.ctx(), "search", "Committed file search", ||
+                    serde_json::json!({"query": st.filter, "folder": st.scope.as_deref().map(crate::ui::action_queue::path_text)}));
             }
         });
     });
@@ -892,7 +893,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                 }
                 Row::File { file, folder, .. } => {
                     let remote = crate::storage::workspace::is_remote_root_key(&file.path);
-                    let icon_x = label_x + crate::storage::take_progress::SLOT;
+                    let icon_x = label_x + crate::ui::explorer::progress_mark::SLOT;
                     file_icon(p, pos2(icon_x + 6.0, rect.center().y), TAK_ICON);
                     let color = if is_current || is_other || selected { Color32::WHITE } else { FG };
                     let name_left = icon_x + 17.0;
@@ -925,7 +926,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             (crate::storage::take_progress::Target::Local(file.path.clone()),
                              cached.map(|(_, value)| value), cached.map(|(stamp, _)| stamp), true)
                         };
-                        if let Some(pick) = crate::storage::take_progress::row_mark(ui, rect, label_x, resp.id.with("progress"),
+                        if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, label_x, resp.id.with("progress"),
                             target, progress, stamp, connected) {
                             action = Some(WsAction::Progress(pick));
                         }

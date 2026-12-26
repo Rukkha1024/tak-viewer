@@ -375,12 +375,12 @@ impl TakViewerApp {
             CopyPath => ctx.copy_text(selection().map(copy_path).collect::<Vec<_>>().join("\n")),
             CopyName => ctx.copy_text(entry.remote.as_ref().map_or_else(|| file_ops::name_of(&entry.path),
                 |loc| crate::app::files::menu::remote_name(&loc.path).to_owned())),
-            Close => self.begin_editor_batch(ctx, selected, None),
+            Close => self.begin_editor_batch(ctx, selected),
             RemoveAllOverlays => {
                 let overlays = self.editor_rows().into_iter().filter(|other| {
                     other.tab_id == row.tab_id && other.slot == row.slot && other.file_slot > 0
                 }).collect();
-                self.begin_editor_batch(ctx, overlays, None);
+                self.begin_editor_batch(ctx, overlays);
             }
             CloseOthers => self.close_other_editors(ctx, row.tab_id, row.slot),
             CloseSaved => self.close_saved_editors(ctx),
@@ -406,7 +406,7 @@ impl TakViewerApp {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn close_other_editors(&mut self, ctx: &egui::Context, tab: u64, slot: usize) {
         let rows = self.editor_rows().into_iter().filter(|row| (row.tab_id, row.slot) != (tab, slot)).collect();
-        self.begin_editor_batch(ctx, rows, None);
+        self.begin_editor_batch(ctx, rows);
     }
 
     /// Close every view without unsaved edits (with its laid-over file).
@@ -416,13 +416,13 @@ impl TakViewerApp {
         let rows = self.editor_groups(&order).iter()
             .filter(|group| group.entries.iter().all(|entry| !entry.dirty))
             .flat_map(|group| (0..group.entries.len()).map(|k| group.row_id(k))).collect();
-        self.begin_editor_batch(ctx, rows, None);
+        self.begin_editor_batch(ctx, rows);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn close_all_editors(&mut self, ctx: &egui::Context) {
         let rows = self.editor_rows().into_iter().collect();
-        self.begin_editor_batch(ctx, rows, None);
+        self.begin_editor_batch(ctx, rows);
     }
 
     /// Save one OPEN EDITORS row's view (same as Ctrl+S with that view active).

@@ -80,7 +80,7 @@ where
                     if let Some(value) = &value {
                         self.results.push_front((running.key.clone(), value.clone()));
                         if self.results.len() > KEPT {
-                            crate::model::views::drop_later(self.results.pop_back());
+                            crate::platform::work_queue::drop_later(self.results.pop_back());
                         }
                     }
                     value

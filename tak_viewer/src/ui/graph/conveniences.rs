@@ -110,7 +110,7 @@ pub(crate) fn fit_button(ui: &mut Ui, has_range: bool) -> bool {
         .on_hover_text("Fit yellow range (F) · Full take (Shift+F)")
         .clicked();
     if clicked {
-        crate::app::history::action_log::ui_action(ui.ctx(), "graph_time", "Zoom Fit", || serde_json::Value::Null);
+        crate::ui::action_queue::ui_action(ui.ctx(), "graph_time", "Zoom Fit", || serde_json::Value::Null);
     }
     clicked
 }
@@ -120,7 +120,7 @@ pub(crate) fn auto_button(ui: &mut Ui, zoomed: bool, before: impl FnOnce() -> se
         .on_hover_text("Reset value zoom")
         .clicked();
     if clicked {
-        crate::app::history::action_log::ui_action(ui.ctx(), "graph_value", "Auto Extents", || serde_json::json!({"before": before()}));
+        crate::ui::action_queue::ui_action(ui.ctx(), "graph_value", "Auto Extents", || serde_json::json!({"before": before()}));
     }
     clicked
 }

@@ -126,7 +126,7 @@ impl TakViewerApp {
     /// Save `tak` as `.takm` (COMMENTS pane button, `파일` menu, Explorer menu): starts the
     /// background conversion, or says why not in the status bar.
     pub(in crate::app) fn save_takm(&mut self, ctx: &egui::Context, tak: PathBuf) {
-        self.log_action("convert_request", "Save as .takm", || serde_json::json!({"file": action_log::path_text(&tak)}));
+        self.log_action("convert_request", "Save as .takm", || serde_json::json!({"file": action_queue::path_text(&tak)}));
         if self.progress_job.is_some() {
             self.takm_note = Some(("진행 상태를 저장 중이에요. 저장이 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
             return;
@@ -472,7 +472,9 @@ impl TakViewerApp {
             incoming.plate = old.plate.filter(|&plate| incoming.data.as_ref()
                 .is_some_and(|data| data.analog_pending || plate < data.plates.len()));
             incoming.fresh = false;
-            incoming.fit_pending = false;
+            // Never drawn, or nothing in it to fit: the camera is not one of this file yet.
+            incoming.fit_pending = old.fit_pending;
+            incoming.preview_fit = old.preview_fit;
             incoming.overlays = std::mem::take(&mut old.overlays);
             incoming.overlay_loads = std::mem::take(&mut old.overlay_loads);
             incoming.shown = old.shown;

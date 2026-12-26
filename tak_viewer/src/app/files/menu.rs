@@ -61,7 +61,7 @@ impl TakViewerApp {
     pub(in crate::app) fn workspace_menu_command(&mut self, ctx: &egui::Context, command: Command, paths: Vec<PathBuf>) {
         self.log_action("explorer_menu", "Chose workspace menu item",
             || serde_json::json!({"menu": "Workspace", "command": format!("{command:?}"),
-                "files": paths.iter().map(|p| action_log::path_text(p)).collect::<Vec<_>>()}));
+                "files": paths.iter().map(|p| action_queue::path_text(p)).collect::<Vec<_>>()}));
         use Command::*;
         let Some(path) = paths.first() else { return };
         let local = |p: &Path| !workspace::is_remote_root_key(p);

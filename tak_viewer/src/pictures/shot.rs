@@ -53,7 +53,7 @@ pub struct AutoShot {
     /// (1 = the view's own file, 2 = the laid-over one); stored from 0.
     pub hide: Vec<usize>,
     /// `--hover <NAME>` (v0.29.0): the marker graph drawn as if the mouse were on that graphed
-    /// marker's curve (`panels::LaneCache::hover_at`).
+    /// marker's curve (`ui::graph::lanes::LaneCache::hover_at`).
     pub hover: Option<String>,
     pub scene_view: Option<Preset>,
     pub scene_follow: bool,

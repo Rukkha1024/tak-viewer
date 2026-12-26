@@ -274,31 +274,6 @@ fn graphed_markers_are_the_selected_in_labels_order_at_most_eight_and_named_with
     assert_eq!(left_out_text(8, 12), "Showing 8 of 12");
 }
 
-#[test]
-fn lanes_of_several_markers_are_built_once_per_selection_in_the_lane_colors() {
-    let d = graph_data(&["A", "B", "C"]);
-    let mut cache = LaneCache::default();
-    // One marker: X red, Y green, Z blue, its own gaps.
-    let (lanes, gaps, _) = cache.get(&d, 1, &[0]);
-    assert_eq!(lanes.iter().map(|l| l.color).collect::<Vec<_>>(), vec![theme::AXIS_X, theme::AXIS_Y, theme::AXIS_Z]);
-    assert_eq!(gaps, &d.markers[0].gaps[..]);
-    for _ in 0..5 {
-        cache.get(&d, 1, &[0]);
-    }
-    assert_eq!(cache.builds, 1);
-    let (lanes, _, _) = cache.get(&d, 1, &[2, 1, 0]);
-    assert_eq!(lanes.len(), 3);
-    assert_eq!(lanes.iter().map(|l| l.color).collect::<Vec<_>>(), vec![theme::AXIS_X, theme::AXIS_Y, theme::AXIS_Z]);
-    assert_eq!(lanes.iter().map(|l| l.letter.as_str()).collect::<Vec<_>>(), ["X", "Y", "Z"], "the lane letters stay");
-    for _ in 0..5 {
-        cache.get(&d, 1, &[2, 1, 0]);
-    }
-    assert_eq!(cache.builds, 2, "made again only for other markers");
-    cache.get(&d, 1, &[2, 1]);
-    cache.get(&d, 2, &[2, 1]);
-    assert_eq!(cache.builds, 4, "and for another file");
-}
-
 /// `names` as markers of one marker set (labeled: a file laid over has its markers of the
 /// same names, `same_name`).
 fn labeled_data(names: &[&str]) -> ViewData {
@@ -314,16 +289,25 @@ fn labeled_data(names: &[&str]) -> ViewData {
 
 #[test]
 fn async_marker_topology_matches_exact_sync_sources_and_rejects_stale_selection() {
-    let data = std::sync::Arc::new(labeled_data(&["A", "B", "C"]));
-    let other = std::sync::Arc::new(labeled_data(&["A", "B", "C"]));
+    // A misses frames 3–4 and B frame 6; the second file starts ten frames later.
+    let mut take = labeled_data(&["A", "B", "C"]).take;
+    for (marker, gone) in [(0, 3..5_u32), (1, 6..7)] {
+        let track = &mut take.trajectories[marker];
+        track.xyz = (0..10).filter(|f| !gone.contains(f)).map(|f| [marker as f32, 1.0, f as f32 * 0.01]).collect();
+        track.frames = (0..10).filter(|f| !gone.contains(f)).collect();
+    }
+    let data = std::sync::Arc::new(ViewData::build(take));
+    let mut take = labeled_data(&["A", "B", "C"]).take;
+    (take.start_frame, take.end_frame) = (10, 19);
+    for track in &mut take.trajectories { track.frames = (10..20).collect(); }
+    let other = std::sync::Arc::new(ViewData::build(take));
     let path = Path::new("overlay.tak");
     let order = [2, 1, 0];
-    let mut expected = LaneCache::default();
-    expected.pair(&data, 7, &order, Some((path, &other)), [true, false]);
-    let (expected_lanes, expected_gaps, _) = expected.get(&data, 7, &order);
-    let expected_lanes = expected_lanes.to_vec();
-    let expected_gaps = expected_gaps.to_vec();
-    let expected_pair = expected.pair_now().unwrap().lanes.clone();
+    let expected_lanes = marker_lanes(&data, 2, [true; 3]);
+    let mut expected_pair = marker_lanes(&other, 2, [true; 3]);
+    for lane in &mut expected_pair {
+        lane.runs = lane.runs.iter().map(|run| run.iter().map(|p| [p[0] - 10.0, p[1]]).collect::<Vec<_>>()).collect::<Vec<_>>().into();
+    }
     let ctx = egui::Context::default();
     let mut actual = LaneCache::default();
     actual.prepare_arc(&data, 7, &order[..1], [Some((path, &other)), None], [true, true, true], &ctx, false);
@@ -333,18 +317,157 @@ fn async_marker_topology_matches_exact_sync_sources_and_rejects_stale_selection(
         watchdog.pause(|| format!("marker worker must publish. {}", actual.marker_graph_state()));
         actual.prepare_arc(&data, 7, &order, [Some((path, &other)), None], [true, false, true], &ctx, false);
     }
-    let (lanes, gaps, drawn) = actual.get(&data, 7, &order);
-    assert_eq!(gaps, expected_gaps);
+    let (lanes, gaps, drawn) = actual.get();
+    assert_eq!(gaps, [(3, 4), (6, 6)], "frames where one of the markers is missing");
+    assert_eq!((lanes.len(), expected_lanes.len()), (3, 3));
     for (a, b) in lanes.iter().zip(expected_lanes.iter()) {
         assert_eq!((a.letter.as_str(), a.color, a.runs.as_ref()), (b.letter.as_str(), b.color, b.runs.as_ref()));
     }
+    let look = |lanes: &[Lane]| lanes.iter().map(|lane| (lane.letter.clone(), lane.color)).collect::<Vec<_>>();
+    let axes = [("X", theme::AXIS_X), ("Y", theme::AXIS_Y), ("Z", theme::AXIS_Z)].map(|(letter, color)| (letter.to_owned(), color));
+    assert_eq!(look(lanes), axes);
     assert_eq!(drawn.more_len(), order.len() - 1);
     let pair = actual.pair_now().unwrap();
     assert_eq!(pair.shown, [true, false]);
+    assert_eq!(pair.lanes.len(), 3);
     for (a, b) in pair.lanes.iter().zip(expected_pair.iter()) {
         assert_eq!((a.letter.as_str(), a.color, a.runs.as_ref()), (b.letter.as_str(), b.color, b.runs.as_ref()));
     }
     assert!(actual.pending_arc(), "pixel-column thinning remains on its worker until the graph is drawn");
+
+    // Built once per file and selection, whatever is asked for between.
+    let mut settle = |file_id, markers: &[usize]| {
+        let watchdog = crate::platform::work_queue::TestWatchdog::new();
+        for asked in 0.. {
+            actual.prepare_arc(&data, file_id, markers, [Some((path, &other)), None], [true, false, true], &ctx, false);
+            if asked >= 5 && actual.built() == (markers.len(), markers.len()) { break; }
+            watchdog.pause(|| actual.marker_graph_state());
+        }
+        let (lanes, gaps, _) = actual.get();
+        let seen = (look(lanes), gaps.to_vec());
+        (seen, (actual.builds, actual.pair_builds))
+    };
+    assert_eq!(settle(7, &order).1, (1, 1), "nothing built again");
+    assert_eq!(settle(7, &order[1..]).1, (2, 2), "other markers");
+    assert_eq!(settle(8, &order[1..]).1, (3, 3), "another file");
+    assert_eq!(settle(8, &[0]), ((axes.to_vec(), data.markers[0].gaps.clone()), (4, 4)), "one marker: its own gaps");
+    assert_eq!(data.markers[0].gaps, [(3, 4)]);
+}
+
+/// A graph as the app has it: curves and pictures come from workers.
+fn live() -> graph::Drawn {
+    let mut drawn = graph::Drawn::default();
+    drawn.probe_worker();
+    drawn
+}
+
+/// One pass of the app's frame at `time` seconds; each of `draw` gets its own id and room. Also
+/// whether the frame before put something off.
+fn app_pass(ctx: &egui::Context, time: f64, draw: impl FnOnce(&mut Ui)) -> bool {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 800.0))),
+        time: Some(time), ..Default::default()
+    };
+    let put_off = graph::start_frame(time.to_bits());
+    let mut draw = Some(draw);
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| (draw.take().expect("one pass"))(ui));
+    });
+    graph::end_frame();
+    put_off
+}
+
+fn draw_graph(ui: &mut Ui, id: &str, (lanes, gaps, drawn): (&[Lane], &[(i64, i64)], &mut graph::Drawn)) {
+    graph::show(ui, Id::new(id), lanes, 0, 9, 4, gaps, 60.0, &graph::Look::pane(), drawn, &[]);
+}
+
+#[test]
+fn eight_markers_and_a_second_file_come_together_without_samples_on_the_window_thread() {
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    let (data, other) = (std::sync::Arc::new(labeled_data(&names)), std::sync::Arc::new(labeled_data(&names)));
+    let markers: Vec<usize> = (0..8).collect();
+    let ctx = egui::Context::default();
+    let mut cache = LaneCache::default();
+    let mut frame = {
+        let (ctx, mut at) = (ctx.clone(), 0);
+        move |cache: &mut LaneCache| {
+            at += 1;
+            graph::samples_read::take();
+            let put_off = app_pass(&ctx, at as f64 / 60.0, |ui| {
+                cache.prepare_arc(&data, 1, &markers, [Some((Path::new("b.tak"), &other)), None], [true; 3], ui.ctx(), false);
+                cache.probe().probe_worker();
+                draw_graph(ui, "eight", cache.get());
+            });
+            assert_eq!(graph::samples_read::take(), 0, "frame {at}: the workers go through the samples");
+            put_off
+        }
+    };
+    // The worker is busy: an empty graph that starts nothing and puts nothing off. Pictures of the
+    // screen wait for the worker (`pending_arc`).
+    let release = cache.hold_marker_topology();
+    for _ in 0..3 {
+        assert!(!frame(&mut cache), "nothing put off");
+        assert_eq!((cache.built(), cache.drew().solid, cache.probe().probe_pictures()), ((0, 0), 0, 0));
+        assert!(!cache.probe().background_pending(), "no work for an empty graph: {}", cache.marker_graph_state());
+        assert!(cache.pending_arc());
+    }
+    release.send(()).unwrap();
+    // None, then all sixteen curves of a lane, one lane in a frame.
+    let (mut pictures, mut told) = (0, false);
+    let watchdog = crate::platform::work_queue::TestWatchdog::new();
+    while !cache.painted_marker_graph(ctx.cumulative_pass_nr() - 1) {
+        told |= frame(&mut cache);
+        assert!(matches!(cache.built(), (0, 0) | (8, 8)), "{:?}", cache.built());
+        let now = cache.probe().probe_pictures();
+        assert!(now == pictures || now == pictures + 1, "{pictures} lane pictures, then {now}");
+        pictures = now;
+        let drew = cache.drew();
+        assert_eq!((drew.colors.len(), drew.dash_colors.len()), (now, now));
+        for (own, dashed) in drew.colors.iter().zip(&drew.dash_colors) {
+            assert!([theme::AXIS_X, theme::AXIS_Y, theme::AXIS_Z].contains(&own[0]), "{own:?}");
+            assert_eq!((own, dashed), (&vec![own[0]; 8], &vec![theme::OVERLAY_COLORS[0]; 8]));
+        }
+        watchdog.pause(|| cache.marker_graph_state());
+    }
+    assert_eq!((pictures, cache.builds, cache.pair_builds), (3, 1, 1));
+    assert!(told, "the frames that waited for a lane told so");
+    assert!(!cache.pending_arc() && !frame(&mut cache), "then nothing waits");
+}
+
+#[test]
+fn a_marker_graph_and_two_plate_graphs_opened_at_once_show_one_new_lane_per_frame() {
+    let data = std::sync::Arc::new(crate::model::views::sample_with_plates("a.tak", &["M"]));
+    let ctx = egui::Context::default();
+    let mut marker = LaneCache::default();
+    let mut plates = [PlateCache::default(), PlateCache::default()];
+    for (pi, plate) in plates.iter_mut().enumerate() {
+        plate.get(&data, 1, pi, LaneSet::default());
+        plate.drawn = live();
+    }
+    let (mut before, mut told) = (0, false);
+    let watchdog = crate::platform::work_queue::TestWatchdog::new();
+    for at in 1.. {
+        // egui may lay out one frame twice.
+        for pass in 0..2 {
+            graph::samples_read::take();
+            told |= app_pass(&ctx, at as f64 / 60.0, |ui| {
+                marker.prepare_arc(&data, 1, &[0], [None, None], [true; 3], ui.ctx(), false);
+                marker.probe().probe_worker();
+                draw_graph(ui, "marker", marker.get());
+                for (pi, plate) in plates.iter_mut().enumerate() {
+                    draw_graph(ui, ["plate 0", "plate 1"][pi], plate.get(&data, 1, pi, LaneSet::default()));
+                }
+            });
+            assert_eq!(graph::samples_read::take(), 0, "frame {at}, pass {pass}");
+        }
+        let now = marker.probe().probe_pictures() + plates.iter().map(|plate| plate.drawn.probe_pictures()).sum::<usize>();
+        assert!(now <= before + 1, "frame {at}: {before} lane pictures, then {now}");
+        before = now;
+        if now == 9 && !marker.pending_arc() && plates.iter().all(|plate| !plate.drawn.background_pending()) { break; }
+        watchdog.pause(|| format!("{now} of 9 lanes. {}", marker.marker_graph_state()));
+    }
+    assert!(told, "the frames that waited for a lane told so");
+    assert!(plates.iter().all(|plate| plate.drawn.drew.solid >= 3) && marker.drew().solid == 3);
 }
 
 #[test]
@@ -361,50 +484,13 @@ fn the_worker_builds_only_the_axes_asked_for_and_combined_keeps_all() {
             watchdog.pause(|| cache.marker_graph_state());
         }
         let pair = cache.pair_now().unwrap().lanes.len();
-        let (lanes, _, drawn) = cache.get(&data, 7, &[0, 1]);
+        let (lanes, _, drawn) = cache.get();
         (lanes.iter().map(|lane| lane.letter.as_str()).collect::<String>(), pair, drawn.more_len())
     };
     assert_eq!(build([false, true, false], false), ("Y".into(), 1, 1));
     assert_eq!(build([true, false, true], false), ("XZ".into(), 2, 1));
     assert_eq!(build([false; 3], false), ("XYZ".into(), 3, 1), "never an empty graph");
     assert_eq!(build([false, true, false], true).2, 5, "six curves in one lane");
-}
-
-#[test]
-fn lanes_of_several_markers_come_a_few_per_frame_within_the_frames_work() {
-    use crate::ui::graph;
-    let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
-    let (d, other) = (labeled_data(&names), labeled_data(&names));
-    assert!((0..8).all(|m| same_name(&d, m, &other) == Some(m)));
-    let markers: Vec<usize> = (0..8).collect();
-    let one = marker_cost(&d, 0);
-    assert!(one > 0 && markers.iter().all(|&m| marker_cost(&d, m) == one));
-    let over = Some((Path::new("b.tak"), &other));
-    // A budget of two markers a frame: the first marker's lanes and dashed lanes at once,
-    // then at most two more markers' (solid first, then dashed) in each frame.
-    let mut cache = LaneCache::default();
-    let mut seen = vec![(0, 0)];
-    for frame in 1..=10u64 {
-        graph::start_frame(frame, Some(2 * one));
-        cache.pair(&d, 1, &markers, over, [true, true]);
-        cache.get(&d, 1, &markers);
-        graph::end_frame();
-        seen.push(cache.built());
-    }
-    assert_eq!(&seen[..10], &[(0, 0), (2, 1), (4, 1), (6, 1), (8, 1), (8, 3), (8, 5), (8, 7), (8, 8), (8, 8)]);
-    assert!(!cache.pending());
-    assert_eq!((cache.builds, cache.pair_builds), (1, 1), "one selection, one file laid over");
-    let (lanes, _, drawn) = cache.get(&d, 1, &markers);
-    assert_eq!((lanes.len(), drawn.more_len()), (3, 7));
-    // Without a budget (outside the app's frame): all at once, as before.
-    let mut at_once = LaneCache::default();
-    at_once.pair(&d, 1, &markers, over, [true, true]);
-    assert_eq!((at_once.built(), at_once.pending()), ((8, 8), false));
-    // Another selection starts again from its first marker.
-    graph::start_frame(11, Some(2 * one));
-    cache.pair(&d, 1, &markers[..5], over, [true, true]);
-    graph::end_frame();
-    assert_eq!((cache.built(), cache.pending()), ((2, 1), true));
 }
 
 #[test]

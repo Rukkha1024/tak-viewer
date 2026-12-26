@@ -1,5 +1,16 @@
 # 변경 사항
 
+## v0.118.1 — 2026-12-26
+
+- You can close the 3D view you are in while `Record my actions` is on and another view is open. Before, the viewer stopped.
+- You turn, move or zoom a file on this computer while it still loads, close it and press `Ctrl+Shift+T`: the view comes back as you left it. Before, that view was gone.
+- A server file you close while it still loads comes back with its whole motion in view. Before, it came with the view, frame and markers of the file shown before it.
+- Two rarer cases keep the right view now, too: a TAK you save as TAKM before its tab was ever shown, and files you close together and open again.
+- `Shift+F` in a file without any marker position changes nothing. Before, the viewer forgot the view you had turned by hand.
+- You change a Comment, but another window changed the same one first: `Ctrl+Z` goes on with the step before it. Before, it could stop at a step that only moved the frame and the selection.
+- Force plate and EMG graphs with a `Zero-lag` filter look different at the start and end of a recording and beside gaps. The filter now carries the curve on past its end in the same way as Smooth for markers. Before, it did so for a few samples only. In two recordings the usual EMG envelope moved by up to 18 % of its height, and by more than 1 % only within 0.15 s of an end. A high-pass or band-pass alone starts and ends at 0. Smooth, saved files and pieces too short for the filter stay as they were.
+- Everything else looks and works the same. Inside, seven long program files are split by topic, and some work that was written several times is written once.
+
 ## v0.118.0 — 2026-12-26
 
 - `F` in a graph limits playback to the yellow range too, as in Motive. `Shift+F` gives the whole take back. `Zoom Fit` does the same as `F`. The frame you are looking at stays, and you can still go to frames outside the range.

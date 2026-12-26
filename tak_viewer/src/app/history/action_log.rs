@@ -2,48 +2,12 @@
 
 use super::action_log_writer::{io_reason, ResultMessage, Writer, CLOSE_WAIT};
 use crate::app::*;
+use crate::ui::action_queue::{clear_ui_queue, drain_ui_queue, path_text, start_ui_queue, UiAction};
 use serde_json::{json, Value};
 
-#[derive(Clone)]
-enum UiAction {
-    Event(&'static str, &'static str, Value),
-    Seek { slot: usize, before: i64, after: i64, control: &'static str, drag: bool },
-}
-
-fn ui_queue_id() -> egui::Id {
-    egui::Id::new("action_log_ui_events")
-}
-
-/// Only call at a semantic widget event (click, commit, etc.). The inactive window has no queue.
-pub(crate) fn ui_action(
-    ctx: &egui::Context,
-    kind: &'static str,
-    text: &'static str,
-    details: impl FnOnce() -> Value,
-) {
-    ctx.data_mut(|data| {
-        let id = ui_queue_id();
-        if let Some(mut queue) = data.remove_temp::<Vec<UiAction>>(id) {
-            queue.push(UiAction::Event(kind, text, details()));
-            data.insert_temp(id, queue);
-        }
-    });
-}
-
-pub(crate) fn ui_seek(ctx: &egui::Context, slot: usize, before: i64, after: i64, control: &'static str, drag: bool) {
-    if before != after {
-        ctx.data_mut(|data| {
-            let id = ui_queue_id();
-            if let Some(mut queue) = data.remove_temp::<Vec<UiAction>>(id) {
-                queue.push(UiAction::Seek { slot, before, after, control, drag });
-                data.insert_temp(id, queue);
-            }
-        });
-    }
-}
-
-pub(crate) fn path_text(path: &Path) -> std::borrow::Cow<'_, str> {
-    path.to_string_lossy()
+/// For `platform/update.rs` until its window moves to `ui/`. Everyone else calls `ui/action_queue.rs`.
+pub(crate) fn ui_action(ctx: &egui::Context, kind: &'static str, text: &'static str, details: impl FnOnce() -> Value) {
+    crate::ui::action_queue::ui_action(ctx, kind, text, details);
 }
 
 #[derive(Default)]
@@ -449,9 +413,7 @@ impl TakViewerApp {
             Ok(writer) => {
                 self.action_log.writer = Some(writer);
                 self.action_log.note = None;
-                ctx.data_mut(|data| {
-                    data.insert_temp(ui_queue_id(), Vec::<UiAction>::new());
-                });
+                start_ui_queue(ctx);
             }
             Err(error) => {
                 self.action_log.note = Some((
@@ -639,12 +601,8 @@ impl TakViewerApp {
         if !self.action_log.on() {
             return;
         }
-        let queue = ctx.data_mut(|data| {
-            let queue = data.get_temp_mut_or_default::<Vec<UiAction>>(ui_queue_id());
-            std::mem::take(queue)
-        });
         let tab = self.layout_tabs.active_id();
-        for action in queue {
+        for action in drain_ui_queue(ctx) {
             match action {
                 UiAction::Event(kind, text, details) => self.log_action(kind, text, || details),
                 UiAction::Seek { slot, before, after, control, drag } => {
@@ -865,12 +823,6 @@ impl TakViewerApp {
     }
 }
 
-fn clear_ui_queue(ctx: &egui::Context) {
-    ctx.data_mut(|data| {
-        data.remove::<Vec<UiAction>>(ui_queue_id());
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,9 +918,37 @@ mod tests {
         let app = TakViewerApp::build(&ctx, None, vec![], None, None);
         assert!(!app.action_log.on());
         app.log_action("off", "Off", || panic!("built details with recording off"));
-        ui_action(&ctx, "off", "Off", || {
+        crate::ui::action_queue::ui_action(&ctx, "off", "Off", || {
             panic!("built UI details with recording off")
         });
+    }
+
+    #[test]
+    fn a_seek_is_written_once_and_never_after_a_stop() {
+        let temp = tak_core::test_support::TempDir::new("action_seek_once");
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.views[0].show(views::sample_data("seek.tak", &["M"]), rx, 1, 1.0, 0.0);
+        let seek = |before, after| action_queue::ui_seek(&ctx, 0, before, after, "Timeline", false);
+        let frames = |path: PathBuf| -> Vec<(i64, i64)> {
+            std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|line| line["kind"] == "frame")
+                .map(|line| (line["details"]["before"].as_i64().unwrap(), line["details"]["after"].as_i64().unwrap())).collect()
+        };
+        seek(1, 2); // Not recording yet.
+        app.start_test_action_log(&ctx, temp.join("first"));
+        seek(2, 5);
+        app.log_frame_end(&ctx);
+        app.log_frame_end(&ctx);
+        seek(5, 7); // Still waiting when the recording stops.
+        app.toggle_action_log(&ctx);
+        assert_eq!(frames(app.action_log.finish().unwrap().unwrap()), [(2, 5)]);
+        seek(7, 9);
+        assert!(action_queue::drain_ui_queue(&ctx).is_empty(), "the stop empties and closes the queue");
+        app.start_test_action_log(&ctx, temp.join("second"));
+        app.log_frame_end(&ctx);
+        assert_eq!(frames(app.action_log.finish().unwrap().unwrap()), []);
     }
 
     #[test]

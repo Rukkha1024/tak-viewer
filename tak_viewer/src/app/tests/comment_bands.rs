@@ -99,7 +99,7 @@ fn comments_without_a_marker_are_made_shown_by_number_keep_the_selection_on_clic
     // shares the band with 1 since step 6, too low for text).
     let bar = Bar::of(&app, 0);
     let out = frame_with(&ctx, &mut app, vec![]);
-    let on_block = |t: &egui::Rect| (t.center().y - bar.band_y).abs() < panels::BAND_H && t.center().x > bar.band(6.0).x && t.center().x < bar.band(8.0).x;
+    let on_block = |t: &egui::Rect| (t.center().y - bar.band_y).abs() < playback::BAND_H && t.center().x > bar.band(6.0).x && t.center().x < bar.band(8.0).x;
     assert_eq!(text_rects(&out, "3").iter().filter(|t| on_block(t)).count(), 1, "block 3 reads \"3\"");
     // A click on block 2 (the upper row) goes to its first frame and keeps the selection:
     // one frame action and no undo step.
@@ -135,7 +135,7 @@ fn a_narrow_bar_has_comment_in_its_more_menu() {
     frame_with(&ctx, &mut app, vec![]);
     wait_comment_ids(&ctx, &mut app, 1);
     let r = app.views[1].scene_rect;
-    let dots = egui::pos2(r.right() - 6.0 - 15.0, r.bottom() + panels::TRANSPORT_TOP + 12.0);
+    let dots = egui::pos2(r.right() - 6.0 - 15.0, r.bottom() + playback::TRANSPORT_TOP + 12.0);
     let out = click_at(&ctx, &mut app, dots);
     let item = text_rects(&out, "Comment").into_iter().find(|t| t.top() > 0.0).expect("Comment in the ⋯ menu");
     click_at(&ctx, &mut app, item.center());
@@ -244,7 +244,7 @@ fn overlapping_blocks_have_rows_and_a_click_or_right_click_hits_the_one_in_its_r
     let bar = Bar::of(&app, 0);
     let row = |k: f32| bar.band(4.5) + egui::vec2(0.0, -5.0 + 10.0 / 3.0 * (k + 0.5));
     let out = frame_with(&ctx, &mut app, vec![]);
-    let blocks = filled(&out, theme::COMMENT).into_iter().filter(|r| (r.center().y - bar.band_y).abs() < panels::BAND_H / 2.0).collect::<Vec<_>>();
+    let blocks = filled(&out, theme::COMMENT).into_iter().filter(|r| (r.center().y - bar.band_y).abs() < playback::BAND_H / 2.0).collect::<Vec<_>>();
     assert_eq!(blocks.len(), 3, "{blocks:?}");
     assert!(blocks.iter().all(|r| (r.height() - 10.0 / 3.0).abs() < 0.01), "{blocks:?}");
     for (k, (id, frame)) in [(1, 1), (2, 2), (3, 3)].into_iter().enumerate() {
@@ -258,8 +258,8 @@ fn overlapping_blocks_have_rows_and_a_click_or_right_click_hits_the_one_in_its_r
     assert_eq!(ids(&app), vec![1], "the lower of two rows: 3");
     // Alone: the full height, as before.
     let out = frame_with(&ctx, &mut app, vec![]);
-    let blocks = filled(&out, theme::COMMENT).into_iter().filter(|r| (r.center().y - bar.band_y).abs() < panels::BAND_H / 2.0).collect::<Vec<_>>();
-    assert_eq!(blocks.iter().map(|r| r.height()).collect::<Vec<_>>(), vec![panels::BAND_H - 2.0]);
+    let blocks = filled(&out, theme::COMMENT).into_iter().filter(|r| (r.center().y - bar.band_y).abs() < playback::BAND_H / 2.0).collect::<Vec<_>>();
+    assert_eq!(blocks.iter().map(|r| r.height()).collect::<Vec<_>>(), vec![playback::BAND_H - 2.0]);
     right_click_at(&ctx, &mut app, bar.band(4.5));
     assert!(ids(&app).is_empty());
     until_saved(&ctx, &mut app);

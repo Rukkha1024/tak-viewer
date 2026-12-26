@@ -39,7 +39,7 @@ impl TakViewerApp {
             ui.menu_button("View Direction", |ui| {
                 for preset in Preset::ALL {
                     if ui.selectable_label(view.cam.preset == preset, preset.label()).clicked() {
-                        crate::app::history::action_log::ui_action(ui.ctx(), "menu", "View Direction",
+                        crate::ui::action_queue::ui_action(ui.ctx(), "menu", "View Direction",
                             || serde_json::json!({"menu": "View", "item": preset.label()}));
                         view.cam.preset = preset;
                         ui.close_menu();
@@ -48,7 +48,7 @@ impl TakViewerApp {
             });
             let mut follow = view.cam.follow;
             if ui.checkbox(&mut follow, "Follow Selected (G)").changed() {
-                crate::app::history::action_log::ui_action(ui.ctx(), "menu", "Follow Selected (G)",
+                crate::ui::action_queue::ui_action(ui.ctx(), "menu", "Follow Selected (G)",
                     || serde_json::json!({"menu": "View", "checked": follow}));
                 view.toggle_follow();
             }

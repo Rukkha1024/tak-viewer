@@ -780,7 +780,7 @@ fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<La
     ui.painter().circle_stroke(center, 2.5, stroke);
     ui.painter().line_segment([center + vec2(2.0, 2.0), center + vec2(4.0, 4.0)], stroke);
     if response.lost_focus() {
-        crate::app::history::action_log::ui_action(ui.ctx(), "search", "Committed marker search", ||
+        crate::ui::action_queue::ui_action(ui.ctx(), "search", "Committed marker search", ||
             serde_json::json!({"query": filter}));
     }
     if response.changed() {
@@ -950,7 +950,7 @@ fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action:
         let present = state.groups.iter().flat_map(|group| &group.labels)
             .filter(|row| row.track_uid.is_some() && row.present).count();
         let heading = ui.label(RichText::new("Labeled").family(theme::title_family(ui.ctx())).size(14.0));
-        crate::app::input::key_focus::region(ui, heading.rect, crate::app::input::key_focus::Target::Blocked);
+        crate::ui::key_focus::region(ui, heading.rect, crate::ui::key_focus::Target::Blocked);
         let coverage = format!("{present} / {total} at frame {}", reorder.frame);
         ui.label(RichText::new(coverage).color(theme::TEXT_DIM).size(11.0));
     });
@@ -1210,7 +1210,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                     }
                 }
             });
-            use crate::app::input::key_focus::{region, Target};
+            use crate::ui::key_focus::{region, Target};
             region(ui, list.inner_rect, if reorder.enabled { Target::Blocked } else { Target::NamedMarkers(state.view_slot) });
             draw_headers(
                 ui,

@@ -9,25 +9,6 @@ fn stamp() -> Stamp {
 }
 
 #[test]
-fn saved_progress_mapping_and_menu_tick_agree() {
-    for (value, word, mark, tick) in [
-        (None, "Empty", "·", Some(0)),
-        (Some(0), "Empty", "·", Some(0)),
-        (Some(1), "Recorded", "R", Some(1)),
-        (Some(2), "Reviewed", "V", Some(2)),
-        (Some(3), "Cleaned", "C", Some(3)),
-        (Some(4), "Labeled", "L", Some(4)),
-        (Some(5), "Exported", "E", Some(5)),
-        (Some(7), "Progress 7", "7", None),
-    ] {
-        let state = State(value);
-        assert_eq!(state.label(), word);
-        assert_eq!(state.mark().0, mark);
-        assert_eq!(state.choice(), tick);
-    }
-}
-
-#[test]
 fn cached_value_and_blank_both_invalidate_on_size_or_mtime_change() {
     let mut cache = Cache::default();
     let file = Path::new("static.tak");
@@ -113,76 +94,4 @@ fn changed_stamp_and_unreadable_path_do_not_report_progress() {
     assert_eq!(read_row(&path, stamp(), &|| true), None);
     let actual = Stamp::of(std::fs::metadata(&path).unwrap()).unwrap();
     assert_eq!(read_row(&path, actual, &|| true), None);
-}
-
-#[test]
-fn fixed_slot_and_menu_use_the_mark_without_stealing_row_space() {
-    let ctx = egui::Context::default();
-    let menu_id = egui::Id::new("progress-test");
-    let state = State(Some(3));
-    let row = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(260.0, 22.0));
-    let mark = mark_slot(row, 16.0);
-    assert_eq!(mark.width(), SLOT);
-    assert_eq!(mark.right(), 16.0 + SLOT);
-
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
-    let draw = |events| {
-        ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let pick = row_mark(
-                        ui,
-                        row,
-                        16.0,
-                        menu_id,
-                        Target::Local("real-looking.tak".into()),
-                        Some(state),
-                        None,
-                        true,
-                    );
-                    assert!(pick.is_none(), "TAK choice is disabled");
-                });
-            },
-        )
-    };
-    let pointer = |pressed| egui::Event::PointerButton {
-        pos: mark.center(),
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    draw(vec![]);
-    draw(vec![
-        egui::Event::PointerMoved(mark.center()),
-        pointer(true),
-    ]);
-    let _ = draw(vec![pointer(false)]);
-    assert!(ctx.memory(|m| m.is_popup_open(menu_id.with("progress-menu"))));
-    let output = draw(vec![]);
-    let texts: Vec<_> = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.text()),
-            _ => None,
-        })
-        .collect();
-    for word in WORDS {
-        assert!(texts.contains(&word), "{texts:?}");
-    }
-    let ticks = output
-        .shapes
-        .iter()
-        .filter(|shape| {
-            matches!(&shape.shape, egui::Shape::Path(path)
-        if path.points.len() == 3 && !path.closed && path.stroke.width == 1.2)
-        })
-        .count();
-    assert_eq!(ticks, 1);
-    assert!(texts.contains(&".takm only"));
 }

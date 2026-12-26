@@ -1,8 +1,9 @@
 
 use crate::takm::v2::{self, AnalogKind, Archive, Decoder};
 
-use super::channels::{decode_header, Header, HeaderError, CHANNELS_HEADER};
+use super::channels::{decode_header, device_groups, Header, HeaderError, Numbering, CHANNELS_HEADER};
 use super::container::{follow, sparse_fat, u16_at, u32_at, words, Container, MAGIC};
+use super::nodes::{device_of_channels, shared_uid};
 use super::{decode_analog, decode_markers, err, AnalogChannel, AnalogDevice, Result, Take, Uid};
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
@@ -602,17 +603,12 @@ fn fill_device_metadata(
     device_records: &[Vec<usize>],
     selective: bool,
 ) {
-    take.device_sampling = if selective { device_records.iter().map(|rows| {
-        let uid = records[rows[0]].uid;
-        if rows.iter().any(|&ri| records[ri].uid != uid) { return None; }
-        typed.iter().find(|node| node.uid == uid).and_then(|node| node.sampling)
-            .filter(|sampling| rows.iter().all(|&ri| sampling.samples_per_frame <= records[ri].dim))
-    }).collect() } else { vec![None; device_records.len()] };
-    take.device_names = device_records.iter().map(|rows| {
-        let uid = records[rows[0]].uid;
-        if rows.iter().any(|&ri| records[ri].uid != uid) { return None; }
-        typed.iter().find(|node| node.uid == uid).and_then(|node| node.name.clone())
+    let node = |rows: &[usize]| device_of_channels(typed, rows.iter().map(|&ri| records[ri].uid));
+    // The selective layout has already checked declared counts and unique UIDs.
+    take.device_sampling = device_records.iter().map(|rows| {
+        node(rows).filter(|_| selective)?.sampling_within(rows.iter().map(|&ri| records[ri].dim))
     }).collect();
+    take.device_names = device_records.iter().map(|rows| node(rows)?.name.clone()).collect();
 }
 
 fn packed_job(path: &Path, archive: &Archive<'_>, mut decoder: Decoder) -> Result<AnalogJob> {
@@ -715,29 +711,17 @@ struct Walked {
 }
 
 fn device_manifest(records: &[Record]) -> Result<(Vec<AnalogDevice>, Vec<Vec<usize>>)> {
-    let mut devices: Vec<AnalogDevice> = Vec::new();
-    let mut device_records: Vec<Vec<usize>> = Vec::new();
-    for (ri, r) in records.iter().enumerate().filter(|(_, r)| r.analog) {
-        let suffix = r.name.strip_prefix("AnalogChannel").unwrap_or("");
-        let index = super::metadata::python_int(suffix)?;
-        if index == 0 {
-            devices.push(AnalogDevice { channels: Vec::new() });
-            device_records.push(Vec::new());
-        }
-        let Some(d) = devices.last_mut() else { return err("analog channel before AnalogChannel0") };
-        // A single device's channels must have unambiguous consecutive structural indices.
-        if index != d.channels.len() as i64 {
-            return err("ambiguous analog channel numbering");
-        }
-        d.channels.push(AnalogChannel {
-            name: r.name.clone(),
-            kind: r.kind.clone(),
-            dim: r.dim,
-            frames: Vec::new().into(),
-            values: Vec::new().into(),
-        });
-        device_records.last_mut().unwrap().push(ri);
-    }
+    // A single device's channels must have unambiguous consecutive structural indices.
+    let analog = records.iter().enumerate().filter(|(_, r)| r.analog).map(|(ri, r)| (ri, r.name.as_str()));
+    let device_records = device_groups(analog, Numbering::Consecutive)?;
+    let empty = |&ri: &usize| AnalogChannel {
+        name: records[ri].name.clone(),
+        kind: records[ri].kind.clone(),
+        dim: records[ri].dim,
+        frames: Vec::new().into(),
+        values: Vec::new().into(),
+    };
+    let devices = device_records.iter().map(|rows| AnalogDevice { channels: rows.iter().map(empty).collect() }).collect();
     Ok((devices, device_records))
 }
 
@@ -756,10 +740,9 @@ fn selective_layout_for_nodes(typed: &[super::nodes::DeviceNode], records: &[Rec
     let mut plate_devices = vec![usize::MAX; typed.iter().filter(|n| n.forceplate).count()];
     let mut used = std::collections::HashSet::new();
     for (di, rows) in devices.iter().enumerate() {
-        let uid = records[rows[0]].uid;
-        if rows.iter().any(|&ri| records[ri].uid != uid) || !used.insert(uid) {
+        let Some(uid) = shared_uid(rows.iter().map(|&ri| records[ri].uid)).filter(|&uid| used.insert(uid)) else {
             return err("inconsistent or reused analog channel device UID");
-        }
+        };
         let Some(node) = typed.iter().find(|n| n.uid == uid) else {
             return err("analog channel UID has no recognized structural device node");
         };

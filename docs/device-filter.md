@@ -1,6 +1,6 @@
 # Device filters
 
-Device graphs and marker Smooth share Butterworth coefficients. Cell layout → [GRAPH cells](device-grid.md).
+Device graphs and marker Smooth share Butterworth coefficients and one end rule. Cell layout → [GRAPH cells](device-grid.md).
 
 ## Chain and input
 
@@ -14,11 +14,20 @@ Device graphs and marker Smooth share Butterworth coefficients. Cell layout → 
 ## Numeric definition
 
 - Pure Rust f64 Butterworth, order1–8, bilinear transform/prewarp, SOS cascade. LP/HP design N; BP concatenates HP(low)→LP(high); BS transforms lowpass prototype, digital order2N. Core also offers IIR notch(f0,Q). Input Hz is design cutoff, no forward/backward frequency correction.
-- Zero-lag splits finite runs, odd-reflects boundaries and filters forward/backward. padlen=3×actual transfer order: LP/HP3N, BP/BS6N. Initialize each direction with steady-state SOS values, cumulative section DC gain as `sosfilt_zi`. Disabled Zero-lag = zero-state causal single pass.
-- Graph Zero-lag uses the short mirror above. Marker Smooth uses a full mirror for its first-order two-way low-pass. It solves the interior directly, keeps both end samples and skips runs shorter than three frames.
-- Compare scipy `sosfiltfilt` with explicit padlen; its current default differs with SOS count/odd-order correction. References: [sosfiltfilt](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.sosfiltfilt.html), [iirnotch](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.iirnotch.html). Required relative-scaled absolute error ≤1e-9: abs(Rust−scipy)/(1+abs(scipy)).
+- Zero-lag splits finite runs and filters each forward/backward inside its endless odd continuation → [Ends of a run](#ends-of-a-run). Disabled Zero-lag = zero-state causal single pass, no continuation.
+- References: [sosfiltfilt](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.sosfiltfilt.html), [iirnotch](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.iirnotch.html). `sosfiltfilt` default padlen = short copy, not this rule. Required error ≤1e-9 of the input range against scipy with the endless copy. Below about 0.1 Hz at 2,000 Hz f64 coefficients themselves limit accuracy: about 1e-8 at 0.01 Hz.
 - Demean subtracts finite full-record mean; Rectify takes absolute value. RMS window=round(fs×ms/1000), minimum1; centered, even length includes one extra left neighbor. Edge divisor = actual sample count within same finite run.
-- NaN/Inf separate runs; never join across gaps. Any run too short for any stage's padding remains raw for entire chain; report skipped count. Require 0<cutoff<fs/2, low<high, 1≤N≤8.
+- NaN/Inf separate runs; never join across gaps. Runs up to 3×actual transfer order (LP/HP3N, BP/BS6N) of the largest Zero-lag stage stay raw for entire chain; report skipped count. Raw limit only, end rule works from 3 samples. Require 0<cutoff<fs/2, low<high, 1≤N≤8.
+
+### Ends of a run
+
+- One rule for graphs and marker Smooth: before the first sample x₀ stands 2x₀−xⱼ, behind the last the same around it, again and again. No padding length to choose.
+- Same thing as line through both end samples + rest that is 0 there and repeats every 2(n−1) samples. LP/BS/notch pass the line and keep both end samples exactly. HP/BP remove it: first and last sample exactly 0.
+- Solution: run longer than filter memory → literal copy as long as the memory (slowest pole faded by e⁻⁴⁰). Shorter run → steady state of one period, exact for every cutoff.
+- Continue once per chain, at the first Zero-lag stage. Later stages work on the continued curve. Never turn again after Rectify/RMS: BP ends at 0, a second turn would hold every EMG envelope at 0.
+- Rectify, Moving RMS or one-way stage behind the first Zero-lag stage: changed continuation goes along as far as later stages feel it, at most 4,194,304 samples per side (order4: cutoffs below about 0.008 Hz at 2,000 Hz). One-way stage starts from rest at the first recorded sample.
+- Demean mean = recorded samples only, raw short runs included, continuation never.
+- Marker Smooth = first-order LP of this rule, own solution `lowpass_full_mirror`: saved coordinates keep every bit. Skips runs shorter than three frames. Unit test holds both solutions together.
 
 ## Workers and validity
 

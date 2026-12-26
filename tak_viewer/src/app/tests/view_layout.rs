@@ -87,7 +87,7 @@ fn a_view_alone_covers_its_tab_row_and_has_its_own_bar() {
     for k in [0, 1] {
         let (place, r) = (place_of(&app, Pane::View(k as u8)), app.views[k].scene_rect);
         assert!((r.top() - place.top()).abs() < 0.5, "view {k}: 3D up to the top of its place (name tag, no tab row): {r:?} in {place:?}");
-        assert!((place.bottom() - r.bottom() - panels::DECK_H).abs() < 0.5, "view {k}: its playback bar under it: {r:?} in {place:?}");
+        assert!((place.bottom() - r.bottom() - playback::DECK_H).abs() < 0.5, "view {k}: its playback bar under it: {r:?} in {place:?}");
     }
     // A pane tabbed together with view 0: that place keeps its tab row.
     let loc = app.dock.find_tab(&Pane::Labeling).unwrap();

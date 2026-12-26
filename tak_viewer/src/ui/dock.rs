@@ -7,7 +7,7 @@
 //! whole and comes back where it was, split as it was (`dock/sides.rs`, `Hidden`).
 //! 3D views: up to `MAX_VIEWS` (`views.rs`), always in the main window. A new view splits the
 //! biggest view: 1 → 2 side by side → 3 → 2×2 (VS Code "open to the side").
-//! Drawing of each pane is in `app/mod.rs` (`Tabs`); this file only knows the layout and tab look.
+//! Drawing of each pane is in `app/frame.rs` (`Tabs`); this file only knows the layout and tab look.
 
 use super::theme;
 use crate::model::views::MAX_VIEWS;
@@ -108,7 +108,7 @@ impl Pane {
     /// Panes other than the 3D views (each at most once, can be closed from the "보기" menu).
     pub const PANELS: [Pane; 8] = [Pane::Explorer, Pane::Labeling, Pane::Markersets, Pane::EditTools, Pane::Selected, Pane::Graph, Pane::Comments, Pane::Anatomy];
 
-    /// Title on the pane's tab (a 3D view's tab shows its file name instead, `app/mod.rs`).
+    /// Title on the pane's tab (a 3D view's tab shows its file name instead, `app/frame.rs`).
     pub fn title(self) -> &'static str {
         match self {
             Pane::Empty => "",

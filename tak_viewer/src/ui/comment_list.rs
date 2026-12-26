@@ -89,11 +89,6 @@ impl Sort {
             Sort { key, desc: false }
         }
     }
-
-    /// Status bar words (`Sort Frames ▲`).
-    pub fn words(self) -> String {
-        format!("Sort {} {}", self.key.name(), if self.desc { "▼" } else { "▲" })
-    }
 }
 
 /// Text of the `Markers` cell (also its sort key).
@@ -701,7 +696,7 @@ fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<E
     ui.horizontal_wrapped(|ui| {
         for (index, kind) in input.types.names().enumerate() {
             let selected = picked.is_some_and(|c| c.comment_type == kind);
-            let button = ui.add_enabled(enabled, super::panels::type_button(kind, selected));
+            let button = ui.add_enabled(enabled, super::playback::type_button(kind, selected));
             if let Some(c) = picked.filter(|_| button.clicked()) {
                 out.action = Some(ListAction::SetType(c.id, index));
             }
@@ -1058,7 +1053,6 @@ mod tests {
         assert_eq!(s, up(SortKey::Frames));
         assert_eq!(s.clicked(SortKey::Frames), Sort { key: SortKey::Frames, desc: true });
         assert_eq!(s.clicked(SortKey::Frames).clicked(SortKey::Id), Sort::default());
-        assert_eq!(Sort { key: SortKey::Frames, desc: true }.words(), "Sort Frames ▼");
         assert_eq!((frames_text(&list[0]), frames_text(&list[3])), ("300–400".to_owned(), "50".to_owned()));
     }
 
@@ -1082,7 +1076,6 @@ mod tests {
         back.reverse();
         assert_eq!(ids(Sort { key: SortKey::Type, desc: true }), back);
         assert_eq!(SortKey::ALL.map(SortKey::name), ["#", "Markers", "Frames", "Type", "Comment"], "Type between Frames and Comment");
-        assert_eq!(Sort::default().clicked(SortKey::Type).words(), "Sort Type ▲");
         assert!(type_choices(&TypeList::default()).map(item_name).eq(comments::TYPES.iter().copied().chain(["None"])));
     }
 

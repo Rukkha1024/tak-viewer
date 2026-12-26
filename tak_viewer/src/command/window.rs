@@ -1,7 +1,6 @@
 //! Interactive launch arguments and startup view options.
 
-use crate::MAX_OPEN_FILES;
-use crate::model::views::{View, MAX_VIEWS, OVERLAY_LIMIT};
+use crate::model::views::{View, MAX_OPEN_FILES, MAX_VIEWS, OVERLAY_LIMIT};
 use crate::storage::workspace;
 use serde::Deserialize;
 use std::collections::HashSet;

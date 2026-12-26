@@ -257,7 +257,7 @@ impl Bar {
         // The bar is right under the 3D, as wide; frames run 6 + 6 pt in from its sides.
         let r = app.views[k].scene_rect;
         let top = r.bottom() + 4.0;
-        Bar { left: r.left() + 12.0, width: r.width() - 24.0, seek_y: top + panels::SEEK_H / 2.0, band_y: top + panels::SEEK_H + panels::BAND_H / 2.0 }
+        Bar { left: r.left() + 12.0, width: r.width() - 24.0, seek_y: top + playback::SEEK_H / 2.0, band_y: top + playback::SEEK_H + playback::BAND_H / 2.0 }
     }
     pub(super) fn seek(&self, f: f32) -> egui::Pos2 {
         egui::pos2(self.left + f / 9.0 * self.width, self.seek_y)
@@ -1073,7 +1073,7 @@ pub(super) fn pair_app_named(ctx: &egui::Context, dir: &Path, first: &str) -> (T
 }
 
 /// Curves of the marker graph on screen: the floating one, or the first cell of GRAPH.
-pub(super) fn marker_curves(app: &TakViewerApp, slot: usize) -> &panels::LaneCache {
+pub(super) fn marker_curves(app: &TakViewerApp, slot: usize) -> &graph::lanes::LaneCache {
     let view = &app.views[slot];
     if app.graph_floats() { &view.lanes } else { view.graph.markers(0).unwrap_or(&view.lanes) }
 }

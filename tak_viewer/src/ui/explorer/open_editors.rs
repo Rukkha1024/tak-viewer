@@ -343,7 +343,7 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     if !ui.is_rect_visible(rect) { return None; }
     let resp = ui.interact(rect, ui.id().with(("open-editor-row", g.tab_id, g.slot, j, &e.path)), Sense::click());
-    crate::app::input::key_focus::region(ui, rect.intersect(ui.clip_rect()), crate::app::input::key_focus::Target::Editors);
+    crate::ui::key_focus::region(ui, rect.intersect(ui.clip_rect()), crate::ui::key_focus::Target::Editors);
     let row_id = g.row_id(j);
     let selected = selection.selected.contains(&row_id);
     let cy = rect.center().y;
@@ -400,7 +400,7 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
     let target = e.remote.clone().map_or_else(|| crate::storage::take_progress::Target::Local(e.path.clone()),
         crate::storage::take_progress::Target::Remote);
     let mark_id = ui.id().with(("editor-progress", g.tab_id, g.slot, j));
-    if let Some(pick) = crate::storage::take_progress::row_mark(ui, rect, rect.left(), mark_id, target,
+    if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, rect.left(), mark_id, target,
         e.progress, None, e.connected) {
         return Some(EditorAction::Progress(pick));
     }

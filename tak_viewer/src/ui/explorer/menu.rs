@@ -299,7 +299,7 @@ pub fn popup(ui: &Ui, row: &Response, section: Section, preview: bool, contents:
         action = contents().paint(ui, false);
         let rect = egui::Rect::from_min_max(start, ui.min_rect().max);
         ui.painter().set(background, egui::Shape::rect_filled(rect, 0.0, SIDEBAR_BG));
-        use crate::app::input::key_focus::{self, Target};
+        use crate::ui::key_focus::{self, Target};
         let target = match section { Section::Workspace => Target::Workspace, Section::Editors => Target::Editors, Section::Ssh => Target::Blocked };
         key_focus::region(ui, rect, target);
     });

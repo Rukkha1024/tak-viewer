@@ -12,7 +12,7 @@ use tak_core::tak::fast_read::{read_take_fast, AnalogJob};
 use tak_core::tak::{AnalogDevice, Take};
 use tak_core::view_data::{AnalogPart, AnalogTarget, ViewData};
 
-use crate::{views::MAX_VIEWS, MAX_OPEN_FILES};
+use crate::model::views::{MAX_OPEN_FILES, MAX_VIEWS};
 
 pub fn usage() -> String {
     format!("tak_viewer --bench-load <a.tak|a.takm> [more files …] (1–{MAX_OPEN_FILES} files; load only, maximum {MAX_VIEWS} views per layout tab)")

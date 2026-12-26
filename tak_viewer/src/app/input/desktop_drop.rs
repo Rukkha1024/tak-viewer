@@ -21,7 +21,7 @@ impl TakViewerApp {
         self.open_views().into_iter().filter_map(|slot| {
             let mut r = self.views[slot].scene_rect;
             if !r.is_positive() { return None; }
-            r.max.y += panels::DECK_H;
+            r.max.y += playback::DECK_H;
             Some((slot, r))
         }).collect()
     }

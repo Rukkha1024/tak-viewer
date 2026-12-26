@@ -38,7 +38,6 @@ struct PendingBatch {
     next: usize,
     current: Option<Occurrence>,
     discards: BTreeSet<Occurrence>,
-    replay: Option<bool>,
 }
 
 #[derive(Default)]
@@ -90,10 +89,10 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn close_selected_editors(&mut self, ctx: &egui::Context) {
-        self.begin_editor_batch(ctx, self.editor_selection.selected.clone(), None);
+        self.begin_editor_batch(ctx, self.editor_selection.selected.clone());
     }
 
-    pub(in crate::app) fn begin_editor_batch(&mut self, ctx: &egui::Context, selected: BTreeSet<EditorRowId>, replay: Option<bool>) {
+    pub(in crate::app) fn begin_editor_batch(&mut self, ctx: &egui::Context, selected: BTreeSet<EditorRowId>) {
         if self.dirty_prompt.is_some() || self.editor_batch.pending.is_some() { return; }
         let displayed = self.editor_rows();
         let plan = ClosePlan::gather(&selected, &displayed);
@@ -144,7 +143,7 @@ impl TakViewerApp {
             prompts.push(removed[0]);
         }
         prompts.sort_by_key(|owner| displayed.iter().position(|row| Occurrence::of(row) == *owner).unwrap_or(usize::MAX));
-        self.editor_batch.pending = Some(PendingBatch { plan, origin: self.layout_tabs.active_id(), prompts, next: 0, current: None, discards: BTreeSet::new(), replay });
+        self.editor_batch.pending = Some(PendingBatch { plan, origin: self.layout_tabs.active_id(), prompts, next: 0, current: None, discards: BTreeSet::new() });
         self.advance_editor_batch(ctx);
     }
 
@@ -215,14 +214,12 @@ impl TakViewerApp {
         self.history.merge_open = false;
         self.editor_selection.clear();
         let after = self.editor_batch_snapshot(&tabs);
-        let after_active = self.layout_tabs.active_id();
-        let replay_id = pending.replay.and_then(|redo| self.editor_batch_replay_id(redo));
-        let id = replay_id.unwrap_or_else(|| { self.editor_batch.next_id += 1; self.editor_batch.next_id });
-        let archive = Arc::new(undo::EditorBatchArchive::new(id, before, after, selected_before, pending.origin, after_active, pending.plan.rows));
+        self.editor_batch.next_id += 1;
+        let id = self.editor_batch.next_id;
+        let archive = Arc::new(undo::EditorBatchArchive::new(id, before, after, selected_before, pending.origin, pending.plan.rows));
         self.editor_batch.archives.insert(id, archive.clone());
         drop_later(self.layout_tabs.remember_closed(layout_tabs::ClosedItem::Batch { id, items: generated }));
-        if let Some(redo) = pending.replay { self.finish_editor_batch_replay(redo); }
-        else if !self.no_persist { self.push_editor_batch_history(archive, true); }
+        if !self.no_persist { self.push_editor_batch_history(archive, true); }
         self.prune_editor_batch_archives();
         self.observe(false);
     }

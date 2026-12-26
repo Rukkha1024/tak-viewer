@@ -25,7 +25,7 @@ fn row_numbers(ctx: &egui::Context, app: &mut TakViewerApp) -> Vec<String> {
 
 /// `long | short` text of the timeline blocks, in ID order.
 fn block_texts(app: &TakViewerApp) -> Vec<String> {
-    panels::BlockCache::default().get(&app.views[0].comments.list, 1, 0, 9, 0.0, 900.0)
+    playback::BlockCache::default().get(&app.views[0].comments.list, 1, 0, 9, 0.0, 900.0)
         .iter().map(|b| format!("{} | {}", b.label, b.short)).collect()
 }
 

@@ -1,3 +1,4 @@
+use super::actions::{increment_order, label_marker_source, visible_labels};
 use super::integration_tests::{settled, step};
 use super::*;
 use crate::app::tests::{close_wait_until, wait_for_close_edit};

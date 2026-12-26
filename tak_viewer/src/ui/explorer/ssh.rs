@@ -178,7 +178,7 @@ pub fn show(
         .galley(title_pos + vec2(0.35, 0.0), title, FG_DIM);
     if response.clicked() {
         manager.collapsed = !manager.collapsed;
-        crate::app::history::action_log::ui_action(ui.ctx(), "ssh", "Toggled SSH section", ||
+        crate::ui::action_queue::ui_action(ui.ctx(), "ssh", "Toggled SSH section", ||
             serde_json::json!({"collapsed": manager.collapsed}));
     }
     if manager.collapsed {
@@ -233,7 +233,7 @@ pub fn show(
                     inputs.push(if matches!(host.state, HostState::Connected | HostState::Connecting) { Input::Disconnect(host.alias.clone()) } else { Input::Connect(host.alias.clone()) });
                 } else if response.clicked() {
                     host.expanded = !host.expanded;
-                    crate::app::history::action_log::ui_action(ui.ctx(), "ssh_host_fold",
+                    crate::ui::action_queue::ui_action(ui.ctx(), "ssh_host_fold",
                         if host.expanded { "Expanded SSH host" } else { "Collapsed SSH host" },
                         || serde_json::json!({"host": host.alias, "expanded": host.expanded}));
                 }
@@ -319,7 +319,7 @@ pub fn show(
                             TreeRow::File { path, name, .. } => {
                                 let preview = menu::matches_preview(Section::Ssh, name);
                                 let tak = menu::take(std::path::Path::new(path));
-                                let icon_x = x + crate::storage::take_progress::SLOT;
+                                let icon_x = x + crate::ui::explorer::progress_mark::SLOT;
                                 file_icon(ui.painter(), pos2(icon_x + 8.0, rect.center().y), TAK_ICON);
                                 let avail = (rect.right() - icon_x - 20.0).max(0.0);
                                 let (text, _) = super::open_editors::fit(name, "", 0.0, avail, |s| ui.fonts(|f| f.layout_no_wrap(s.into(), FontId::proportional(12.0), FG).size().x));
@@ -328,7 +328,7 @@ pub fn show(
                                 if ui.is_rect_visible(rect) {
                                     let state = host.visible_progress(&location.path);
                                     let id = ui.id().with(("ssh-progress", &location.path));
-                                    if let Some(pick) = crate::storage::take_progress::row_mark(ui, rect, x, id,
+                                    if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, x, id,
                                         crate::storage::take_progress::Target::Remote(location.clone()), state, None, connected) {
                                         actions.push(SshAction::Progress(pick));
                                     }
@@ -357,7 +357,7 @@ pub fn show(
     for input in inputs {
         // Record only explicit safe fields. Python commands, SSH config, keys and
         // subprocess output can contain credentials.
-        crate::app::history::action_log::ui_action(ui.ctx(), "ssh", "Used SSH control", || {
+        crate::ui::action_queue::ui_action(ui.ctx(), "ssh", "Used SSH control", || {
             use serde_json::json;
             match &input {
                 Input::Connect(host) => json!({"command": "Connect", "host": host}),

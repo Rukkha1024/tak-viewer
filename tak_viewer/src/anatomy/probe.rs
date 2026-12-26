@@ -1,6 +1,7 @@
 //! Off-screen atlas and app diagnostics. Only motion and app tests read takes.
 use super::*;
 use crate::model::camera::{Camera, Preset};
+use crate::platform::bench_timing::nearest_rank;
 use eframe::egui::{pos2, vec2, Color32, RawInput, Stroke};
 use serde::Deserialize;
 use std::{
@@ -173,18 +174,25 @@ fn frame_stats(times: &[f64]) -> serde_json::Value {
     let mut sorted = times.to_vec();
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
-    let rank = |p| sorted[(n * p + 99usize) / 100 - 1];
     let step = times.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f64::max);
     serde_json::json!({"frames": n, "mean_ms": times.iter().sum::<f64>() / n as f64,
-        "p95_ms": rank(95usize), "p99_ms": rank(99usize), "max_ms": sorted[n-1],
+        "p95_ms": nearest_rank(&sorted, 95), "p99_ms": nearest_rank(&sorted, 99), "max_ms": sorted[n-1],
         "neighbor_ms": step, "ms": times})
+}
+
+#[test]
+fn summary_p95_is_the_57th_of_60_frames() {
+    let falling: Vec<f64> = (1..=60).rev().map(f64::from).collect();
+    let stats = summary(&falling);
+    assert_eq!(stats["p95_ms"], 57.);
+    assert_eq!(stats["max_ms"], 60.);
 }
 
 fn summary(times: &[f64]) -> serde_json::Value {
     let mut sorted = times.to_vec();
     sorted.sort_by(f64::total_cmp);
     serde_json::json!({"frames":sorted.len(),"mean_ms":sorted.iter().sum::<f64>()/sorted.len() as f64,
-        "p95_ms":sorted[(sorted.len()*95/100).min(sorted.len()-1)],"max_ms":sorted[sorted.len()-1]})
+        "p95_ms":nearest_rank(&sorted, 95),"max_ms":sorted[sorted.len()-1]})
 }
 
 #[cfg(all(test, target_os = "macos"))]

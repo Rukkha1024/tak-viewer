@@ -29,7 +29,7 @@ impl Change {
     pub(in crate::app) fn log_label(&self) -> String { self.done.label() }
 
     pub(in crate::app) fn log_details(&self) -> serde_json::Value {
-        use crate::app::history::action_log::path_text;
+        use crate::ui::action_queue::path_text;
         use serde_json::json;
         match &self.done {
             Done::Folder(path) | Done::FolderGone(path) => json!({"folder": path_text(path)}),

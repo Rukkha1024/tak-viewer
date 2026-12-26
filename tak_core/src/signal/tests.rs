@@ -9,12 +9,41 @@ fn near(a: f64, b: f64) {
     );
 }
 
+/// Written by checks/check_device_filter.py --write-fixture.
+fn scipy_numbers() -> Value {
+    serde_json::from_str(include_str!("device_filter_scipy.json")).unwrap()
+}
+
+/// Gaps are null.
+fn samples(list: &Value) -> Vec<f64> {
+    let list = list.as_array().unwrap();
+    list.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect()
+}
+
+fn range(values: &[f64]) -> f64 {
+    let finite = || values.iter().copied().filter(|v| v.is_finite());
+    finite().fold(f64::MIN, f64::max) - finite().fold(f64::MAX, f64::min)
+}
+
+/// LP, HP, BP and BS inside 100 and 2,000 Hz.
+fn two_way_steps(fs: f64, order: usize) -> [Step; 4] {
+    let ((low, high), (stop_low, stop_high)) = if fs < 1000. {
+        ((5., 38.), (24., 26.))
+    } else {
+        ((20., 450.), (59., 61.))
+    };
+    let zero_phase = true;
+    [
+        Step::LowPass { cutoff_hz: 6., order, zero_phase },
+        Step::HighPass { cutoff_hz: 20., order, zero_phase },
+        Step::BandPass { low_hz: low, high_hz: high, order, zero_phase },
+        Step::BandStop { low_hz: stop_low, high_hz: stop_high, order, zero_phase },
+    ]
+}
+
 #[test]
 fn every_order_and_phase_matches_committed_scipy_numbers() {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "device_filter_scipy.json"
-    ))
-    .unwrap();
+    let fixture = scipy_numbers();
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 68);
     for case in cases {
@@ -32,12 +61,7 @@ fn every_order_and_phase_matches_committed_scipy_numbers() {
             _ => unreachable!(),
         }
         .unwrap();
-        let x: Vec<_> = case["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap())
-            .collect();
+        let x = samples(&case["input"]);
         let expected = case["output"].as_array().unwrap();
         let y = apply_filter(&x, &f, zero).unwrap().unwrap();
         assert_eq!(y.len(), expected.len(), "{}", case["id"]);
@@ -54,7 +78,7 @@ fn every_order_and_phase_matches_committed_scipy_numbers() {
 
 #[test]
 fn full_mirror_matches_python() {
-    // Reference: first-order Butterworth function in src/trajectory.py, line 75.
+    // Reference: butterworth1 in src/trajectory.py of the parent repository.
     let cases: &[(f64, f64, &[f64], &[f64])] = &[
         (60., 0.05, &[-0., 1., -2.], &[-0., -0.9999862922474269, -2.]),
         (100., 6., &[3., 0., 4., 1.], &[3., 2.305369618857164, 1.6946303811428356, 1.]),
@@ -108,6 +132,163 @@ fn full_mirror_matches_first_order_graph_filter_on_repeated_reflections() {
     let smooth = lowpass_full_mirror(&run, 6., 100.).unwrap();
     for (i, &value) in smooth.iter().enumerate() {
         assert!((value - graph[start + i]).abs() < 1e-12);
+    }
+    // Smooth keeps its own solution. The general one must give the same curve.
+    for (fs, cutoff) in [(60., 0.5), (100., 6.), (100., 25.), (1000., 1.), (2000., 980.)] {
+        let filter = butterworth(cutoff, fs, 1, false).unwrap();
+        for n in 3..=400 {
+            let run: Vec<_> = (0..n)
+                .map(|i| (i as f64 * 0.7).sin() + f64::from(i * i % 11))
+                .collect();
+            let graph = two_way_odd(&run, &filter, &|| false).unwrap();
+            let smooth = lowpass_full_mirror(&run, cutoff, fs).unwrap();
+            for (a, b) in graph.iter().zip(&smooth) {
+                assert!((a - b).abs() <= 1e-9 * range(&run), "{fs} Hz, {cutoff} Hz, n={n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn two_way_filters_keep_or_clear_the_end_samples() {
+    let wave = |n: usize| -> Vec<f64> {
+        (0..n).map(|i| 3. + (i as f64 * 0.9).sin() + 0.02 * i as f64).collect()
+    };
+    for fs in [100., 2000.] {
+        for order in 1..=8 {
+            for step in two_way_steps(fs, order) {
+                let clears = matches!(step, Step::HighPass { .. } | Step::BandPass { .. });
+                let (filter, _) = step.filter(fs).unwrap().unwrap();
+                let limit = 3 * filter.order;
+                // The single filter and the chain take and leave the same runs.
+                for n in [1, 2, 3, 4, limit - 1, limit] {
+                    let x = wave(n.min(limit));
+                    let chain = process(&x, fs, std::slice::from_ref(&step)).unwrap();
+                    assert!(apply_filter(&x, &filter, true).unwrap().is_none());
+                    assert_eq!((chain.values, chain.skipped_runs), (x, 1));
+                }
+                for n in [limit + 1, limit + 2, 401, 9000] {
+                    let x = wave(n);
+                    let y = apply_filter(&x, &filter, true).unwrap().unwrap();
+                    let ends = if clears { [0., 0.] } else { [x[0], x[n - 1]] };
+                    assert_eq!([y[0], y[n - 1]], ends, "{step:?}, {fs} Hz, n={n}");
+                    let chain = process(&x, fs, std::slice::from_ref(&step)).unwrap();
+                    assert_eq!((chain.values, chain.skipped_runs), (y, 0));
+                }
+            }
+        }
+        let x = wave(300);
+        let [low, high, band, _] = two_way_steps(fs, 4);
+        let hum = apply_filter(&x, &notch(fs / 5., 30., fs).unwrap(), true);
+        let hum = hum.unwrap().unwrap();
+        assert_eq!([hum[0], hum[299]], [x[0], x[299]]);
+        let ends = |steps: &[Step]| {
+            let y = process(&x, fs, steps).unwrap().values;
+            [y[0], y[299]]
+        };
+        assert_eq!(ends(&[low.clone(), Step::Demean, high, low.clone()]), [0., 0.]);
+        // The band-pass ends at 0. The envelope of the rectified curve must not.
+        assert!(ends(&[band, Step::Rectify, low]).iter().all(|v| *v > 1e-3));
+    }
+}
+
+#[test]
+fn short_and_gapped_chains_match_a_long_copy() {
+    // Whole chains with gaps against scipy on a literal copy, lengthened until nothing changes.
+    let fixture = scipy_numbers();
+    let chains = fixture["chains"].as_array().unwrap();
+    assert_eq!(chains.len(), 30);
+    for case in chains {
+        let number = |step: &Value, key: &str| step[key].as_f64().unwrap();
+        let steps: Vec<_> = case["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| {
+                let order = step["order"].as_u64().unwrap_or(0) as usize;
+                let zero_phase = step["zero_phase"].as_bool().unwrap_or(false);
+                match step["kind"].as_str().unwrap() {
+                    "demean" => Step::Demean,
+                    "rect" => Step::Rectify,
+                    "rms" => Step::MovingRms { window_ms: number(step, "window") },
+                    "lp" => Step::LowPass { cutoff_hz: number(step, "low"), order, zero_phase },
+                    "hp" => Step::HighPass { cutoff_hz: number(step, "low"), order, zero_phase },
+                    kind => {
+                        let (low_hz, high_hz) = (number(step, "low"), number(step, "high"));
+                        match kind {
+                            "bp" => Step::BandPass { low_hz, high_hz, order, zero_phase },
+                            "bs" => Step::BandStop { low_hz, high_hz, order, zero_phase },
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            })
+            .collect();
+        let x = samples(&case["input"]);
+        let done = process(&x, case["fs"].as_f64().unwrap(), &steps).unwrap();
+        assert_eq!(done.skipped_runs as u64, case["skipped_runs"].as_u64().unwrap());
+        let expected = samples(&case["output"]);
+        assert_eq!(done.values.len(), expected.len());
+        for (i, (v, want)) in done.values.iter().zip(&expected).enumerate() {
+            assert!(
+                v.is_nan() && want.is_nan() || (v - want).abs() <= 1e-9 * range(&x),
+                "{} sample {i}: {v:.17e} vs {want:.17e}",
+                case["id"]
+            );
+        }
+    }
+    // The end rule on its own, also below the length that the app filters.
+    for fs in [100., 2000.] {
+        for order in [1, 2, 4, 8] {
+            for step in two_way_steps(fs, order) {
+                let (filter, _) = step.filter(fs).unwrap().unwrap();
+                for n in [3, 4, 12, 13, 24, 25] {
+                    let x: Vec<_> = (0..n).map(|i| (i as f64 * 1.7).sin() + 0.1 * i as f64).collect();
+                    let y = two_way_odd(&x, &filter, &|| false).unwrap();
+                    let pad = 2 * memory(&filter);
+                    let mut long = continue_odd(&x, pad, pad, &|| false).unwrap();
+                    for _ in 0..2 {
+                        filter_pass(&mut long, &filter, true, &|| false).unwrap();
+                        long.reverse();
+                    }
+                    for (a, b) in y.iter().zip(&long[pad..]) {
+                        assert!((a - b).abs() <= 1e-9 * range(&x), "{step:?}, {fs} Hz, n={n}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_1024_samples_of_filter_work_can_be_cancelled() {
+    let low = |cutoff_hz| Step::LowPass { cutoff_hz, order: 4, zero_phase: true };
+    let high = Step::HighPass { cutoff_hz: 20., order: 4, zero_phase: true };
+    // Samples passed at least: a long run in its copy, a period that each of two sections passes
+    // five times in both directions for 0.01 Hz, and the copy behind Rectify, where 0.01 Hz
+    // reaches 1,664 s at order 4.
+    let cases: [(usize, Vec<Step>, usize); 3] = [
+        (50_000, vec![low(6.)], 2 * 50_000),
+        (50_000, vec![low(0.01)], 5 * 2 * 2 * 2 * 49_999),
+        (50_000, vec![high, Step::Rectify, low(0.01)], 4 * 2 * 1_600 * 200),
+    ];
+    for (n, steps, work) in cases {
+        let x: Vec<_> = (0..n).map(|i| (i as f64 * 0.7).sin() + 1e-5 * i as f64).collect();
+        let calls = std::cell::Cell::new(0usize);
+        let stop_at = |limit: usize| {
+            calls.set(0);
+            process_cancellable(&x, 200., &steps, || {
+                calls.set(calls.get() + 1);
+                calls.get() == limit
+            })
+        };
+        assert!(stop_at(0).is_ok());
+        let all = calls.get();
+        assert!(all >= work / 1024, "{steps:?}: {all} checks for {work} samples");
+        for limit in [1, 2, all / 3, all / 2, all] {
+            assert_eq!(stop_at(limit).unwrap_err(), "cancelled");
+            assert_eq!(calls.get(), limit, "work went on after the cancellation");
+        }
     }
 }
 
@@ -228,6 +409,17 @@ fn centered_rms_clips_edges_and_does_not_cross_gaps() {
     assert!(y[4].is_nan());
     let z = process(&[-2., 3.], 1000., &[Step::MovingRms { window_ms: 0.1 }]).unwrap();
     assert_eq!(z.values, [2., 3.]);
+    // The continuation in front of a run can grow to a million times its size. The means
+    // inside the run must not feel that.
+    let before = 100_000;
+    let value = |i: usize| 10. * (i as f64 - before as f64) + 0.5;
+    let mut steep: Vec<_> = (0..2 * before).map(value).collect();
+    let rms = Step::MovingRms { window_ms: 4. };
+    plain_step(&mut steep, before, &(&rms, None), 1000., 0., &|| false).unwrap();
+    for (i, &got) in steep.iter().enumerate().skip(before).take(5) {
+        let squares: f64 = (i - 2..=i + 1).map(|j| value(j).powi(2)).sum();
+        near(got, (squares / 4.).sqrt());
+    }
 }
 
 #[test]
