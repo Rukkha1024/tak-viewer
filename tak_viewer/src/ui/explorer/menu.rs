@@ -7,7 +7,7 @@ use crate::ui::explorer::{ACTIVE_SEL_BG, FG, FG_DIM, SIDEBAR_BG};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
-    Open, Beside, NewTab, Overlay, Convert, ShowWorkspace, ShowFiles, CopyPath, CopyName,
+    Open, Beside, NewTab, Overlay, Convert, ExportC3d, ShowWorkspace, ShowFiles, CopyPath, CopyName,
     Cut, Copy, Paste, Rename, Delete, NewFolder, Find, ConvertFolder, RenameShown, ResetShown,
     RemoveRoot, AddRoot, Save, Close, RemoveAllOverlays, CloseOthers, CloseSaved, CloseAll, Progress(i64),
 }
@@ -117,6 +117,8 @@ const CMD: [&str; 5] = ["Cmd+Enter", "Cmd+X", "Cmd+C", "Cmd+V", "Cmd+S"];
 #[cfg(not(target_os = "macos"))]
 const CMD: [&str; 5] = ["Ctrl+Enter", "Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+S"];
 
+const EXPORT_C3D: &str = "Export to C3D…";
+
 pub fn workspace_file(tak: bool, writable: bool, paste: bool, overlay: bool, beside: bool) -> Menu {
     use Command::*;
     let mut menu = Menu::new(282.0);
@@ -124,7 +126,10 @@ pub fn workspace_file(tak: bool, writable: bool, paste: bool, overlay: bool, bes
     if beside { menu.item("Open Beside", CMD[0], Beside); }
     menu.item("Open in New Tab", "", NewTab);
     if overlay { menu.group(|m| m.item("Add Overlay", "", Overlay)); }
-    if tak && writable { menu.group(|m| m.item("Save as .takm", "", Convert)); }
+    menu.group(|m| {
+        if tak && writable { m.item("Save as .takm", "", Convert); }
+        m.item(EXPORT_C3D, "", ExportC3d);
+    });
     menu.group(|m| {
         m.item("Show in File Explorer", "Shift+Alt+R", ShowFiles);
         m.item("Copy Path", "Shift+Alt+C", CopyPath);
@@ -177,6 +182,7 @@ pub fn editors_file(tak: bool, convertible: bool, dirty: bool, overlay: bool, in
     let mut menu = Menu::new(258.0);
     if dirty { menu.item("Save", CMD[4], Save); }
     if tak && convertible { menu.item("Save as .takm", "", Convert); }
+    if local { menu.item(EXPORT_C3D, "", ExportC3d); }
     menu.group(|m| {
         if in_workspace { m.item("Show in WORKSPACE", "", ShowWorkspace); }
         if local { m.item("Show in File Explorer", "", ShowFiles); }
@@ -223,11 +229,12 @@ pub fn remote_folder(can_add: bool, root: bool, named: Option<&str>) -> Menu {
     menu
 }
 
-pub fn batch(total: usize, tak: usize, progress: bool, mutable: usize, copy: usize, beside: bool, editors: bool) -> Menu {
+pub fn batch(total: usize, tak: usize, local: usize, progress: bool, mutable: usize, copy: usize, beside: bool, editors: bool) -> Menu {
     use Command::*;
     let mut menu = Menu::new(232.0);
     if beside && !editors { menu.item("Open Beside", "", Beside); }
     if tak > 0 { menu.item(format!("Save {tak} TAK as .takm"), "", Convert); }
+    if local > 0 { menu.item(format!("Export {local} to C3D…"), "", ExportC3d); }
     if progress { menu.0.push(Item::Progress); }
     menu.group(|m| m.item("Copy Paths", "", CopyPath));
     menu.group(|m| {
@@ -344,16 +351,16 @@ mod tests {
     #[test]
     fn workspace_tak_and_takm_menu_order_and_paste_visibility() {
         assert_eq!(labels(workspace_file(true, true, false, true, true)), [
-            "Open Here", "Open Beside", "Open in New Tab", "—", "Add Overlay", "—", "Save as .takm",
+            "Open Here", "Open Beside", "Open in New Tab", "—", "Add Overlay", "—", "Save as .takm", "Export to C3D…",
             "—", "Show in File Explorer", "Copy Path", "Copy Name", "—", "Copy",
         ]);
         assert_eq!(labels(workspace_file(false, true, true, true, true)), [
-            "Open Here", "Open Beside", "Open in New Tab", "—", "Add Overlay",
+            "Open Here", "Open Beside", "Open in New Tab", "—", "Add Overlay", "—", "Export to C3D…",
             "—", "Show in File Explorer", "Copy Path", "Copy Name", "—", "Cut", "Copy", "Paste",
             "—", "Rename…", "Delete",
         ]);
         assert_eq!(labels(workspace_file(false, false, true, false, false)), [
-            "Open Here", "Open in New Tab", "—", "Show in File Explorer", "Copy Path", "Copy Name", "—", "Copy", "Paste",
+            "Open Here", "Open in New Tab", "—", "Export to C3D…", "—", "Show in File Explorer", "Copy Path", "Copy Name", "—", "Copy", "Paste",
         ]);
     }
 
@@ -376,11 +383,11 @@ mod tests {
     #[test]
     fn open_editors_dirty_tak_saved_takm_and_overlay_menu_order() {
         assert_eq!(labels(editors_file(true, true, true, false, true, true, true, true, false)), [
-            "Save", "Save as .takm", "—", "Show in WORKSPACE", "Show in File Explorer",
+            "Save", "Save as .takm", "Export to C3D…", "—", "Show in WORKSPACE", "Show in File Explorer",
             "Copy Path", "Copy Name", "—", "Close", "Close Others", "Close Saved", "Close All",
         ]);
         assert_eq!(labels(editors_file(false, true, false, true, false, true, true, true, false)), [
-            "Show in File Explorer", "Copy Path", "Copy Name", "—", "Remove Overlay", "Close Others", "Close Saved", "Close All",
+            "Export to C3D…", "—", "Show in File Explorer", "Copy Path", "Copy Name", "—", "Remove Overlay", "Close Others", "Close Saved", "Close All",
         ]);
         assert_eq!(labels(editors_file(false, false, false, false, false, false, false, false, false)), [
             "Copy Path", "Copy Name", "—", "Close", "Close All",
@@ -402,14 +409,14 @@ mod tests {
 
     #[test]
     fn batch_menu_counts_match_mixed_file_actions() {
-        assert_eq!(labels(batch(3, 2, true, 1, 3, true, false)), [
-            "Open Beside", "Save 2 TAK as .takm", "Set Progress", "—", "Copy Paths", "—", "Cut 1 .takm", "Copy 3", "Delete 1 .takm",
+        assert_eq!(labels(batch(3, 2, 3, true, 1, 3, true, false)), [
+            "Open Beside", "Save 2 TAK as .takm", "Export 3 to C3D…", "Set Progress", "—", "Copy Paths", "—", "Cut 1 .takm", "Copy 3", "Delete 1 .takm",
         ]);
-        assert_eq!(labels(batch(3, 2, true, 0, 0, false, true)), [
+        assert_eq!(labels(batch(3, 2, 0, true, 0, 0, false, true)), [
             "Save 2 TAK as .takm", "Set Progress", "—", "Copy Paths", "—", "Close 3",
         ]);
-        assert_eq!(labels(batch(2, 2, false, 0, 2, true, false)), [
-            "Open Beside", "Save 2 TAK as .takm", "—", "Copy Paths", "—", "Copy 2",
+        assert_eq!(labels(batch(2, 2, 2, false, 0, 2, true, false)), [
+            "Open Beside", "Save 2 TAK as .takm", "Export 2 to C3D…", "—", "Copy Paths", "—", "Copy 2",
         ]);
     }
 }

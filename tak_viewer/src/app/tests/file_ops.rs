@@ -91,7 +91,7 @@ fn open_files_and_tak_files_are_refused_with_the_reason_and_nothing_changes() {
     app.open(&ctx, takm.clone());
     frame_with(&ctx, &mut app, vec![]);
     arrive(&ctx, &mut app, 0);
-    let before = app.history.kinds();
+    let before = app.history.actions.clone();
     app.file_op(&ctx, Op::Rename { from: takm.clone(), name: "b".into() });
     assert!(!app.file_working());
     assert_eq!(takm_note(&app), "열려 있는 파일은 닫은 뒤 해 주세요: a.takm");
@@ -99,7 +99,7 @@ fn open_files_and_tak_files_are_refused_with_the_reason_and_nothing_changes() {
     until_files_done(&ctx, &mut app);
     assert_eq!(takm_note(&app), "t.tak: TAK 파일은 옮기거나 이름을 바꾸거나 지울 수 없어요. 복사는 돼요.");
     assert!(takm.is_file() && tak.is_file());
-    assert_eq!(app.history.kinds(), before, "nothing changed: no undo step");
+    assert_eq!(app.history.actions, before, "nothing changed: no action");
     // Copying an open file only reads it: allowed.
     std::fs::create_dir(dir.join("out")).unwrap();
     app.file_op(&ctx, Op::Paste { sources: vec![takm.clone(), tak.clone()], dest: dir.join("out"), cut: false });
@@ -147,28 +147,28 @@ fn many_tak_files_are_saved_as_takm_one_after_another_skipping_ones_that_have_a_
 }
 
 #[test]
-fn open_editors_close_others_saved_and_all_are_one_undo_step_each_and_show_in_workspace_reveals() {
+fn open_editors_close_others_saved_and_all_are_one_action_each_and_show_in_workspace_reveals() {
     let ctx = egui::Context::default();
     let _d = comment_dir("editors_close_backend");
     let dir = _d.to_path_buf();
     let (mut app, f) = editors_app(&ctx, &dir);
     let names = |app: &TakViewerApp| app.editor_rows().into_iter().map(|r| crate::storage::file_ops::name_of(&r.path)).collect::<Vec<_>>();
     assert_eq!(names(&app), ["a.tak", "b.tak", "c.tak"]);
-    let before = app.history.kinds().len();
+    let before = app.history.actions.len();
     // Close Others on c.tak's view: a.tak's view (with b.tak laid over it) goes.
     let c = app.editor_rows().into_iter().find(|r| r.path == f[2]).unwrap();
     app.close_other_editors(&ctx, c.tab_id, c.slot);
     frame_with(&ctx, &mut app, vec![]);
     assert_eq!(names(&app), ["c.tak"]);
-    assert_eq!(app.history.kinds()[before..], ["EditorBatch"]);
-    undo_key(&ctx, &mut app);
+    assert_eq!(app.history.actions[before..], ["Layout", "EditorBatch"]);
+    reopen_key(&ctx, &mut app);
     frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(names(&app), ["a.tak", "b.tak", "c.tak"], "one Ctrl+Z brings both back");
+    assert_eq!(names(&app), ["a.tak", "b.tak", "c.tak"], "one Ctrl+Shift+T brings both back");
     // Nothing unsaved: Close Saved closes all; Close All too.
     app.close_saved_editors(&ctx);
     frame_with(&ctx, &mut app, vec![]);
     assert!(names(&app).is_empty());
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     frame_with(&ctx, &mut app, vec![]);
     assert_eq!(names(&app).len(), 3);
     app.close_all_editors(&ctx);

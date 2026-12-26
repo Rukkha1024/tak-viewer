@@ -33,11 +33,11 @@ fn multicomment_shift_ctrl_sort_and_one_undo_redo() {
     assert_eq!(multi_ids(&app), vec![2, 3, 4]);
     assert_eq!(picked(&app), Some(4));
     let prior = app.views[0].selection();
-    let old = app.history.undo.len();
+    let old = app.history.actions.len();
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Delete)]);
     assert_eq!(app.views[0].comments.list.len(), 2);
     assert!(multi_ids(&app).is_empty());
-    assert_eq!(app.history.undo.len(), old + 1);
+    assert_eq!((app.history.actions.len(), app.history.undo.len()), (old + 1, 1));
     assert!(!app.marker_job_running(0));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
     assert_eq!(app.views[0].comments.list.len(), 5);
@@ -69,7 +69,7 @@ fn multicomment_modifiers_win_over_cross_and_type_and_single_cross_keeps_others(
     assert_eq!(picked(&app), Some(3));
 }
 #[test]
-fn multicomment_all_focus_escape_keeps_range_and_marker_pick_clears_with_undo() {
+fn multicomment_all_focus_escape_keeps_range_and_marker_pick_clears() {
     let ctx = egui::Context::default();
     let (_dir, mut app) = multi_app(&ctx, "multi_focus");
     multi_click(&ctx, &mut app, 2, Modifiers::NONE, 2);
@@ -77,19 +77,21 @@ fn multicomment_all_focus_escape_keeps_range_and_marker_pick_clears_with_undo() 
     assert_eq!(multi_ids(&app), vec![1, 2, 3, 4, 5]);
     assert_eq!(picked(&app), Some(2));
     app.views[0].range = Some((1, 7));
+    let all = app.views[0].selection();
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
     assert!(multi_ids(&app).is_empty());
     assert!(app.views[0].selected.is_empty());
     assert_eq!(app.views[0].range, Some((1, 7)));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
+    assert!(multi_ids(&app).is_empty(), "it stays");
+    app.views[0].set_selection(all.clone());
+    app.observe_frame(&ctx);
     assert_eq!(multi_ids(&app).len(), 5);
-    let prior = app.views[0].selection();
     app.views[0].select(2, false);
     app.observe_frame(&ctx);
     assert!(multi_ids(&app).is_empty());
     assert_eq!(picked(&app), None);
-    run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
-    assert_eq!(app.views[0].selection(), prior);
+    app.views[0].set_selection(all);
     let at = place_of(&app, Pane::Explorer).center();
     tap(&ctx, &mut app, at);
     let previous = multi_ids(&app);
@@ -295,7 +297,7 @@ fn multi_real_labeling_and_dirty_batch(
     assert_eq!(before_rows.iter().filter(|row| row.tab_id == second_tab).count(), 3);
     app.select_all_editors();
     let selected_before = app.editor_selection.clone();
-    let count_before = app.history.undo.len();
+    let count_before = app.history.actions.len();
     app.close_selected_editors(ctx);
     assert!(app.dirty_prompt.is_some(), "real marker edit prompts before any batch close");
     assert_eq!(app.editor_rows(), before_rows);
@@ -306,7 +308,7 @@ fn multi_real_labeling_and_dirty_batch(
     assert_eq!(app.layout_tabs.active_id(), Some(second_tab));
     assert_eq!(app.editor_rows(), before_rows);
     assert_eq!(app.editor_selection, selected_before);
-    assert_eq!(app.history.undo.len(), count_before);
+    assert_eq!(app.history.actions.len(), count_before);
     assert!(document.lock().unwrap().is_dirty(), "Cancel preserves the real edit");
     assert_eq!(std::fs::read(path).unwrap(), interaction_bytes);
 
@@ -316,20 +318,19 @@ fn multi_real_labeling_and_dirty_batch(
     assert!(app.dirty_prompt.is_none(), "one shared dirty document receives one decision across all occurrences");
     assert!(app.layout_tabs.tabs().is_empty());
     assert!(!document.lock().unwrap().is_dirty());
-    assert!(matches!(app.history.undo.last().unwrap().as_slice(), [undo::Part::EditorBatch { .. }]));
-    let closed_count = app.history.undo.len();
+    assert_eq!(app.history.actions[count_before..], ["EditorBatch"]);
     assert!(matches!(app.layout_tabs.last_closed(), Some(layout_tabs::ClosedItem::Batch { .. })));
-    app.undo_redo(ctx, false);
-    assert_eq!(app.history.undo.len(), closed_count - 1, "one undo restores the real tab batch");
+    app.reopen_layout_item_with_context(ctx);
     assert_eq!(app.editor_rows(), before_rows);
     assert_eq!(app.editor_selection, selected_before);
     assert_eq!(app.layout_tabs.active_id(), Some(second_tab));
     assert_eq!(app.views[1].overlay_document_id(), document_id);
     assert_eq!(app.views[1].shown, [true, false, true]);
-    assert!(!document.lock().unwrap().is_dirty(), "undo never resurrects discarded real marker edits");
+    assert!(!document.lock().unwrap().is_dirty(), "reopening never resurrects discarded real marker edits");
     multi_real_wait(ctx, app, "discarded real view refresh", |app| app.open_views().iter().all(|&slot|
         !app.views[slot].busy() && !app.marker_job_running(slot) && !app.marker_saving(slot) && app.views[slot].edit_refresh.is_none()));
-    app.undo_redo(ctx, true);
+    app.select_all_editors();
+    app.close_selected_editors(ctx);
     assert!(app.dirty_prompt.is_none());
     assert!(app.layout_tabs.tabs().is_empty());
     let recent = app.layout_tabs.closed_len();
@@ -342,13 +343,13 @@ fn multi_real_labeling_and_dirty_batch(
     multi_real_wait(ctx, app, "real batch reopen", |app| app.open_views().iter().all(|&slot|
         !app.views[slot].busy() && !app.marker_job_running(slot) && app.views[slot].edit_refresh.is_none()));
     multi_capture(ctx, app, &artifacts.join("shots/open_editors_real_batch_reopened.png"));
-    let reopened_count = app.history.undo.len();
+    let reopened_count = app.history.actions.len();
     app.reopen_editor_batch(ctx);
-    assert_eq!(app.history.undo.len(), reopened_count, "the real batch occupied only one recent-history item");
+    assert_eq!(app.history.actions.len(), reopened_count, "the real batch occupied only one recent-history item");
     assert_eq!(std::fs::read(path).unwrap(), interaction_bytes);
     assert_eq!(std::fs::read(&host_path).unwrap(), interaction_bytes);
     let receipt = format!(
-        "fixture={}\nlabeling_input=real Shift pointer click plus named-list-focused Ctrl+A\nnamed_with_samples={}\nno_sample_named_rows_excluded={}\nrange_selected={}\nrange_hidden={}\nall_selected={}\nall_hidden={}\npattern_target={}\nquicklabel_armed_unchanged=true\nfirst_tab={}\nsecond_tab={}\nreal_file_occurrence_rows=5\nsource_document_occurrences=4\ndirty_edit=actual Delete worker on real marker sample\ncancel_keeps_all_views_and_dirty_edit=true\ndirty_document_decisions=1\ndiscard_keeps_document_clean_after_undo=true\nclose_undo_actions=1\nrecent_reopen_items=1\nreal_takm_and_comment_bytes_unchanged=true\nreal_host_copy_bytes_unchanged=true\n",
+        "fixture={}\nlabeling_input=real Shift pointer click plus named-list-focused Ctrl+A\nnamed_with_samples={}\nno_sample_named_rows_excluded={}\nrange_selected={}\nrange_hidden={}\nall_selected={}\nall_hidden={}\npattern_target={}\nquicklabel_armed_unchanged=true\nfirst_tab={}\nsecond_tab={}\nreal_file_occurrence_rows=5\nsource_document_occurrences=4\ndirty_edit=actual Delete worker on real marker sample\ncancel_keeps_all_views_and_dirty_edit=true\ndirty_document_decisions=1\ndiscard_keeps_document_clean_after_reopen=true\nclose_actions=1\nrecent_reopen_items=1\nreal_takm_and_comment_bytes_unchanged=true\nreal_host_copy_bytes_unchanged=true\n",
         path.display(), named.len(), empty_count, expected_range.len(), range_hidden,
         named.len(), all_hidden, endpoint_name, first_tab, second_tab,
     );

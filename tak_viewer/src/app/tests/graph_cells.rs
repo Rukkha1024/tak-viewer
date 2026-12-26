@@ -23,8 +23,7 @@ fn cells_app(ctx: &egui::Context, detached: bool) -> TakViewerApp {
     }
     for _ in 0..4 { frame_with(ctx, &mut app, vec![]); }
     app.quiet();
-    app.history.undo.clear();
-    app.history.redo.clear();
+    app.history.actions.clear();
     app
 }
 
@@ -99,7 +98,7 @@ fn graph_opens_with_one_cell_that_follows_the_selection_and_is_no_action() {
     assert_eq!(cells_layout(&app), cell_model::Layout::channels());
     let out = frame_with(&ctx, &mut app, vec![]);
     assert_eq!(cells_texts(&app, &out, "1×1").len(), 1);
-    assert_eq!(steps(&app, 0), (0, 0));
+    assert!(app.history.actions.is_empty());
     assert_eq!(cells_texts(&app, &out, "Selected · LHEE").len(), 1);
     app.views[0].select(1, true);
     let out = frame_with(&ctx, &mut app, vec![]);
@@ -107,44 +106,37 @@ fn graph_opens_with_one_cell_that_follows_the_selection_and_is_no_action() {
 }
 
 #[test]
-fn click_on_a_lit_control_equals_close_and_is_one_undo() {
+fn click_on_a_lit_control_equals_close_and_is_one_action() {
     let ctx = egui::Context::default();
     let mut app = cells_app(&ctx, false);
     cells_open_list(&ctx, &mut app);
     for (name, letter) in [("LHEE", None), ("LHEE", Some("Y")), ("P1", None), ("P1", Some("Fz")), ("AnalogChannel3", None), ("Combined", None), ("Tracks", None),
         ("Center of Mass", None), ("Center of Mass", Some("Z")), ("Hip", Some("L")), ("Ankle", Some("R"))] {
-        let n = app.history.undo.len();
+        let n = app.history.actions.len();
         let before = cells_layout(&app);
         cells_click(&ctx, &mut app, name, letter);
         let added = cells_layout(&app);
         assert_eq!(added.cells.iter().flatten().count(), 2, "{name} {letter:?} adds one cell");
-        assert_eq!(app.history.undo.len(), n + 1);
+        assert_eq!(app.history.actions.len(), n + 1);
         // The same click again: the cell goes, as with ×.
         cells_click(&ctx, &mut app, name, letter);
         let clicked = cells_layout(&app);
         assert_eq!(clicked, before, "{name} {letter:?}");
-        assert_eq!(app.history.undo.len(), n + 2);
-        undo_key(&ctx, &mut app);
+        assert_eq!(app.history.actions.len(), n + 2);
+        cells_click(&ctx, &mut app, name, letter);
         assert_eq!(cells_layout(&app), added);
         let out = frame_with(&ctx, &mut app, vec![]);
         let cross = *cells_texts(&app, &out, "×").iter().max_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
         click_at(&ctx, &mut app, cross.center());
         assert_eq!(cells_layout(&app), clicked, "× on {name} {letter:?}");
-        assert_eq!(app.history.undo.len(), n + 2);
-        for _ in 0..2 { undo_key(&ctx, &mut app); }
-        assert_eq!(cells_layout(&app), before);
-        app.quiet();
-        app.history.undo.clear();
+        assert_eq!(app.history.actions.len(), n + 4);
     }
-    // The name of a joint stands for both sides, and is one step too.
-    let before = cells_layout(&app);
-    for (left, steps) in [(3, 1), (1, 2)] {
+    // The name of a joint stands for both sides, and is one action too.
+    let n = app.history.actions.len();
+    for (left, acts) in [(3, 1), (1, 2)] {
         cells_click(&ctx, &mut app, "Knee", None);
-        assert_eq!((cells_filled(&app).len(), app.history.undo.len()), (left, steps));
+        assert_eq!((cells_filled(&app).len(), app.history.actions.len()), (left, n + acts));
     }
-    for _ in 0..2 { undo_key(&ctx, &mut app); }
-    assert_eq!(cells_layout(&app), before);
-    assert!(app.history.kinds().is_empty());
 }
 
 #[test]
@@ -166,14 +158,12 @@ fn letters_of_the_selected_row_switch_its_lines() {
     assert_eq!(cells_texts(&app, &out, "Click a name in the list (▶) or drag it here.").len(), 1);
     cells_click(&ctx, &mut app, "Selected", Some("Y"));
     assert_eq!(cells_filled(&app), [Cell::Selected { axes: Axes::only(1) }]);
-    let kinds: Vec<_> = app.history.kinds().into_iter().filter(|k| k == "GraphCells").collect();
+    let kinds: Vec<_> = app.history.actions.iter().filter(|k| *k == "GraphCells").collect();
     assert_eq!(kinds.len(), 5, "list, three letters off, one on");
-    undo_key(&ctx, &mut app);
-    assert!(cells_filled(&app).is_empty());
 }
 
 #[test]
-fn one_drag_in_an_emg_cell_sets_the_range_seen_in_every_cell_and_is_one_undo() {
+fn one_drag_in_an_emg_cell_sets_the_range_seen_in_every_cell_and_is_one_action() {
     for detached in [false, true] {
         let ctx = egui::Context::default();
         let mut app = cells_app(&ctx, detached);
@@ -188,13 +178,13 @@ fn one_drag_in_an_emg_cell_sets_the_range_seen_in_every_cell_and_is_one_undo() {
         let frame = app.views[0].pb.frame;
         drag(&ctx, &mut app, from, to);
         assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((2, 7)), frame), "detached {detached}: selects, does not seek");
-        assert_eq!(app.history.kinds(), ["Range"]);
+        assert_eq!(app.history.actions, ["Range"]);
         let out = frame_with(&ctx, &mut app, vec![]);
         let pane = cells_pane(&app);
         let fills = graph_selection_fill_rects(&out, theme::RANGE.gamma_multiply(0.12)).into_iter().filter(|r| pane.contains(r.center())).count();
         assert_eq!(fills, 4, "the one yellow range in every cell");
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].range, None);
+        app.views[0].range = None;
+        app.quiet();
         // A click there still seeks.
         click_at(&ctx, &mut app, egui::pos2(x(8.0), emg.center().y));
         assert_eq!((app.views[0].pb.frame, app.views[0].range), (8, None));
@@ -222,10 +212,10 @@ fn one_strip_seeks_scrubs_and_moves_flags_across_columns() {
     assert_eq!((app.views[0].pb.frame, app.views[0].range), (6, None));
     app.views[0].set_range(2, 8);
     frame_with(&ctx, &mut app, vec![]);
+    let n = app.history.actions.len();
     drag(&ctx, &mut app, at(2.0), at(5.0));
     assert_eq!((app.views[0].pb.frame, app.views[0].range), (6, Some((5, 8))));
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].range, Some((2, 8)));
+    assert_eq!(app.history.actions[n..], ["Range"]);
 }
 
 #[test]
@@ -578,7 +568,7 @@ fn closing_a_cell_keeps_curves_and_zoom_of_the_ones_below() {
 }
 
 #[test]
-fn every_arrangement_action_undoes_and_redoes_per_view() {
+fn every_arrangement_action_is_one_action_per_view_and_saved_layouts_go_back() {
     use crate::ui::graph::cells::Edit;
     let ctx = egui::Context::default();
     let mut app = views_with_plates(&ctx, 2);
@@ -593,7 +583,7 @@ fn every_arrangement_action_undoes_and_redoes_per_view() {
     let plate = cell_model::items(&data, 0)[0].clone();
     let lane = cell_model::channel(&data, 1, 2).unwrap();
     let state = |a: &TakViewerApp| a.views[0].graph.arrangement();
-    let mut one = |what: &str, edit: Edit| round_trip(&ctx, &mut app, what, |_, a| cells_edit(a, edit), state, "Undo · Graph cells");
+    let mut one = |what: &str, edit: Edit| view_action(&ctx, &mut app, what, |_, a| cells_edit(a, edit), state);
     one("name", Edit::Click(plate.clone()));
     one("letter", Edit::Click(lane.clone()));
     one("lines", Edit::Click(Cell::Selected { axes: Axes::only(0) }));
@@ -614,7 +604,10 @@ fn every_arrangement_action_undoes_and_redoes_per_view() {
     let mut named = cell_model::Layout::plates(&data);
     named.name = "Plates".into();
     round_trip(&ctx, &mut app, "save layout", |_, a| { a.settings.change_graph_layouts(crate::ui::graph::cells::Preset::Save(named)); }, presets, "Undo · Saved layouts");
-    round_trip(&ctx, &mut app, "load layout", |_, a| { let next = a.settings.graph_layouts()[0].loaded(&data); cells_edit(a, Edit::Load(next)); }, state, "Undo · Graph cells");
+    view_action(&ctx, &mut app, "load layout", |_, a| { let next = a.settings.graph_layouts()[0].loaded(&data); cells_edit(a, Edit::Load(next)); }, state);
+    // (The Ctrl+Z of that check took the saved layout back.)
+    redo_key(&ctx, &mut app);
+    assert_eq!(presets(&app).len(), 1);
     round_trip(&ctx, &mut app, "delete layout", |_, a| { a.settings.change_graph_layouts(crate::ui::graph::cells::Preset::Delete(0)); }, presets, "Undo · Saved layouts");
     assert_eq!(app.views[1].graph.arrangement(), other, "the other view has its own");
     assert_eq!(app.settings.graph_start.as_ref(), app.views[0].graph.layout.as_ref(), "the next file opens like this");
@@ -678,7 +671,7 @@ fn a_name_dragged_onto_a_cell_replaces_it_and_chips_swap() {
         layout.reshape(2, 2);
         app.views[0].graph.layout = Some(layout);
         app.quiet();
-        app.history.undo.clear();
+        app.history.actions.clear();
         for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
         let out = frame_with(&ctx, &mut app, vec![]);
         let from = cells_control(&app, &out, "AnalogChannel1", None);
@@ -700,7 +693,7 @@ fn a_name_dragged_onto_a_cell_replaces_it_and_chips_swap() {
         let emg = cell_model::channel(app.views[0].data.as_ref().unwrap(), 2, 1);
         assert_eq!(cells_layout(&app).cells, [emg.clone(), Some(cells[1].clone()), None, None]);
         assert_eq!((app.views[0].pb.frame, app.views[0].range), (frame, None), "a drop neither seeks nor selects");
-        assert_eq!(app.history.kinds(), ["GraphCells"]);
+        assert_eq!(app.history.actions, ["GraphCells"]);
         // Chip onto the other cell, then into an empty one.
         let chip = |app: &mut TakViewerApp, name: &str| {
             let out = frame_with(&ctx, app, vec![]);
@@ -713,8 +706,7 @@ fn a_name_dragged_onto_a_cell_replaces_it_and_chips_swap() {
         let (from, to) = (chip(&mut app, "AnalogChannel1"), cells_plot(&ctx, &app, 1).center() + egui::vec2(0.0, cells_plot(&ctx, &app, 1).height() + 30.0));
         carry(&mut app, from, to);
         assert_eq!(cells_layout(&app).cells, [Some(cells[1].clone()), None, None, emg]);
-        for _ in 0..3 { undo_key(&ctx, &mut app); }
-        assert_eq!(cells_layout(&app).cells, [Some(cells[0].clone()), Some(cells[1].clone()), None, None]);
+        assert_eq!(app.history.actions, ["GraphCells"; 3], "one action each");
     }
 }
 
@@ -840,17 +832,16 @@ fn dragging_the_emg_title_carries_every_channel() {
     layout.reshape(2, 2);
     app.views[0].graph.layout = Some(layout);
     app.quiet();
-    app.history.undo.clear();
     for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
     let out = frame_with(&ctx, &mut app, vec![]);
     let from = cells_control(&app, &out, "EMG", None);
     let to = cells_plot(&ctx, &app, 0).center();
-    let n = app.history.undo.len();
+    let n = app.history.actions.len();
     drag(&ctx, &mut app, from, to);
     for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
     let emg = |ci| cell_model::channel(app.views[0].data.as_ref().unwrap(), 2, ci);
     assert_eq!(cells_layout(&app).cells, [emg(0), Some(plate), emg(1), emg(2)], "the target, then empty cells only");
-    assert_eq!(app.history.undo.len(), n + 1);
+    assert_eq!(app.history.actions.len(), n + 1);
 }
 
 // From the data review of the merged GRAPH.
@@ -870,7 +861,7 @@ fn delete_in_a_fixed_cell_must_not_touch_another_marker() {
 }
 
 #[test]
-fn undo_of_a_list_toggle_keeps_the_remembered_arrangement() {
+fn a_list_toggle_keeps_the_remembered_arrangement() {
     let ctx = egui::Context::default();
     let mut app = cells_app(&ctx, false);
     let plate = cells_from(&app, |d| cell_model::items(d, 0))[0].clone();
@@ -884,8 +875,6 @@ fn undo_of_a_list_toggle_keeps_the_remembered_arrangement() {
     cells_edit(&mut app, crate::ui::graph::cells::Edit::List(true));
     frame_with(&ctx, &mut app, vec![]);
     assert_eq!(app.settings.graph_start.as_ref(), Some(&mine), "list toggle");
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.settings.graph_start.as_ref(), Some(&mine), "undo of the list toggle");
 }
 
 #[test]
@@ -917,7 +906,7 @@ impl Dice {
 }
 
 #[test]
-fn random_arrangement_edits_mixed_with_range_and_selection_undo_exactly() {
+fn random_arrangement_edits_mixed_with_range_and_selection_are_one_action_each() {
     use crate::ui::graph::cells::Edit;
     for seed in 1..=300u64 {
         let mut r = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -934,7 +923,7 @@ fn random_arrangement_edits_mixed_with_range_and_selection_undo_exactly() {
             _ => cell_model::channel(&data, 2, r.n(16)).unwrap(),
         };
         let state = |a: &TakViewerApp| (a.views[0].graph.arrangement(), a.views[0].range, a.views[0].selected.clone());
-        let mut trail = vec![state(&app)];
+        let mut last = state(&app);
         for step in 0..30 {
             match r.n(13) {
                 0..=2 => { let c = some(&mut r); cells_edit(&mut app, Edit::Click(c)); }
@@ -949,28 +938,18 @@ fn random_arrangement_edits_mixed_with_range_and_selection_undo_exactly() {
                 11 => { let a = r.n(9) as i64; app.views[0].set_range(a, a + 1); }
                 _ => { let m = r.n(4); app.views[0].select(m, false); }
             }
-            let n = app.history.undo.len();
+            let n = app.history.actions.len();
             let now = state(&app);
             for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
             assert_eq!(state(&app), now, "seed {seed} step {step}: drawing changes nothing");
             let layout = app.views[0].graph.layout.as_ref().unwrap();
             assert_eq!(layout.cells.len(), layout.rows * layout.cols);
             assert!(layout.cells.iter().flatten().filter(|c| **c == Cell::Tracks).count() < 2, "seed {seed}");
-            let changed = &now != trail.last().unwrap();
-            assert_eq!(app.history.undo.len(), n + usize::from(changed), "seed {seed} step {step}: {:?}", app.history.kinds());
-            if changed { trail.push(now); }
-        }
-        for want in trail.iter().rev().skip(1) {
-            undo_key(&ctx, &mut app);
-            frame_with(&ctx, &mut app, vec![]);
-            assert_eq!(&state(&app), want, "seed {seed} undo");
+            let changed = now != last;
+            assert_eq!(app.history.actions.len(), n + usize::from(changed), "seed {seed} step {step}: {:?}", app.history.actions);
+            last = now;
         }
         assert!(app.history.undo.is_empty());
-        for want in trail.iter().skip(1) {
-            redo_key(&ctx, &mut app);
-            frame_with(&ctx, &mut app, vec![]);
-            assert_eq!(&state(&app), want, "seed {seed} redo");
-        }
     }
 }
 
@@ -1291,11 +1270,10 @@ fn a_doubled_name_stays_unresolved_and_says_so() {
 }
 
 #[test]
-fn the_remembered_arrangement_follows_a_rename_and_undo_gives_back_the_one_before() {
+fn the_remembered_arrangement_follows_a_rename() {
     let ctx = egui::Context::default();
     let mut app = cells_app(&ctx, false);
-    let earlier = cell_model::Layout::of(graph::tracks::Layout::Combined);
-    app.settings.graph_start = Some(earlier.clone());
+    app.settings.graph_start = Some(cell_model::Layout::of(graph::tracks::Layout::Combined));
     let heel = cells_from(&app, |d| vec![cell_model::marker_cell(d, 0, Axes::default()).unwrap()])[0].clone();
     cells_edit(&mut app, crate::ui::graph::cells::Edit::Click(heel));
     frame_with(&ctx, &mut app, vec![]);
@@ -1314,10 +1292,6 @@ fn the_remembered_arrangement_follows_a_rename_and_undo_gives_back_the_one_befor
     assert_eq!(names(&app), ["Selected", "L_HEEL"]);
     let again: Settings = ron::from_str(&ron::to_string(&app.settings).unwrap()).unwrap();
     assert!(cell_model::Layout::first(&again.graph_start(), app.views[0].data.as_ref().unwrap()).unwrap().cells.len() == 2, "opens with both cells after a restart");
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.settings.graph_start.as_ref(), Some(&earlier));
-    redo_key(&ctx, &mut app);
-    assert_eq!(names(&app), ["Selected", "L_HEEL"]);
 }
 
 #[test]
@@ -1374,9 +1348,9 @@ fn cells_delete_runs(ctx: &egui::Context, app: &mut TakViewerApp) -> bool {
     app.marker_job_running(0)
 }
 
-/// Click LHEE's curve (RHEE selected), then the cell at that place becomes another one by undo.
+/// Click LHEE's curve (RHEE selected), then the cell at that place becomes another one.
 #[test]
-fn undo_puts_another_cell_under_the_clicked_place() {
+fn an_edit_puts_another_cell_under_the_clicked_place() {
     let ctx = egui::Context::default();
     let mut app = cells_app(&ctx, false);
     app.views[0].select(1, false);
@@ -1389,7 +1363,9 @@ fn undo_puts_another_cell_under_the_clicked_place() {
     click_at(&ctx, &mut app, at);
     assert!(!cells_delete_runs(&ctx, &mut app), "LHEE clicked, RHEE selected: refused");
     frame_with(&ctx, &mut app, vec![key_event(Key::Delete, false, Modifiers::NONE)]);
-    undo_key(&ctx, &mut app);
+    let rhee = cells_markers(&app, &[1]).cells[0].clone().unwrap();
+    cells_edit(&mut app, crate::ui::graph::cells::Edit::Drop(0, vec![rhee]));
+    frame_with(&ctx, &mut app, vec![]);
     frame_with(&ctx, &mut app, vec![]);
     assert!(!cells_delete_runs(&ctx, &mut app), "Delete ran on RHEE; the user's last click was on LHEE's curve");
 }
@@ -1438,7 +1414,6 @@ fn the_click_stays_with_its_cell_through_every_arrangement_change() {
         app.views[0].graph.layout = Some(cells_markers(&app, &[0, 1, 2]));
         app.views[0].select(1, false);
         app.quiet();
-        app.history.undo.clear();
         for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
         let plot = cells_plot(&ctx, &app, 1).center();
         click_at(&ctx, &mut app, plot);
@@ -1450,13 +1425,15 @@ fn the_click_stays_with_its_cell_through_every_arrangement_change() {
         assert!(!app.edit_key_refused(&ctx, "Fill"), "{name}: RHEE clicked and selected");
         // Back and forth: a cell that comes back is not clicked again by itself.
         let undone = if want == GraphTools(0) { want } else { Graph(0, 1) };
-        undo_key(&ctx, &mut app);
+        let edit = load(&app, &[0, 1, 2]);
+        cells_edit(&mut app, edit);
         for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
-        assert_eq!(key_focus::target(&ctx), undone, "{name}, undo");
-        redo_key(&ctx, &mut app);
+        assert_eq!(key_focus::target(&ctx), undone, "{name}, back");
+        let edit = change(&app);
+        cells_edit(&mut app, edit);
         for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
-        assert_eq!(key_focus::target(&ctx), want, "{name}, redo");
-        assert!(!app.edit_key_refused(&ctx, "Fill"), "{name}, redo");
+        assert_eq!(key_focus::target(&ctx), want, "{name}, again");
+        assert!(!app.edit_key_refused(&ctx, "Fill"), "{name}, again");
     }
 }
 
@@ -1654,7 +1631,7 @@ fn the_click_stays_with_its_cell_through_random_changes() {
     assert!(on_cell > 1000 && refusals > 500 && gone > 50, "{on_cell} {refusals} {gone}");
 }
 
-/// LHEE clicked, RHEE selected, the LHEE cell undone: what do the other edit keys do then?
+/// LHEE clicked, RHEE selected, the LHEE cell replaced: what do the other edit keys do then?
 #[test]
 fn other_keys_after_the_clicked_cell_is_gone() {
     let ctx = egui::Context::default();
@@ -1667,7 +1644,9 @@ fn other_keys_after_the_clicked_cell_is_gone() {
     for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
     let at = cells_plot(&ctx, &app, 0).center();
     click_at(&ctx, &mut app, at);
-    undo_key(&ctx, &mut app);
+    let rhee = cells_markers(&app, &[1]).cells[0].clone().unwrap();
+    cells_edit(&mut app, crate::ui::graph::cells::Edit::Drop(0, vec![rhee]));
+    for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
     assert_eq!(key_focus::target(&ctx), key_focus::Target::GraphTools(0));
     assert!(!app.edit_key_refused(&ctx, "Fill"));
     assert!(!cells_delete_runs(&ctx, &mut app));

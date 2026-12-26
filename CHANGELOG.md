@@ -1,5 +1,22 @@
 # 변경 사항
 
+## v0.111.0 — 2026-12-26
+
+- New `Export to C3D…` in the File menu and in Explorer's right click, for `.tak` and `.takm` files on this computer. The window has the rows of Motive's export window in the same order: frames, zero based frame index, unlabeled markers, units, axis convention, scale and marker name syntax. Your last choices are remembered.
+- An open file starts with its green working range. Edits you have not saved yet are exported as you see them, and the file itself stays unsaved.
+- Pick several files in Explorer to export them into one folder. A C3D file that is already there is kept.
+- Force plates and EMG go into the file with the markers. Gaps stay gaps.
+- Checked against Motive 2.2.0: three exports of one recording (meters with MotionBuilder axes, millimeters with Visual3D axes, frames 700 to 800) are the same byte for byte. Centimeters, custom axes, scale, unlabeled markers, frame index from 1 and names with the marker set are not compared with Motive yet.
+- Not in the window yet: timecode, finger tip markers and other frame rates.
+- New command `--headless --export-c3d`.
+
+## v0.110.0 — 2026-12-26
+
+- Ctrl+Z and Ctrl+Y now take back changes only: marker edits, Comments, Progress, files moved, renamed or deleted in Explorer, Comment types, saved folders and names you gave to tabs, channels or graph layouts.
+- Moving the frame, turning or zooming the 3D view, selecting, setting a range, opening or closing tabs and panels, arranging graphs and changing display options are no longer steps. They stay as they are when you press Ctrl+Z, and they no longer use up Ctrl+Y.
+- Undo shows you what it changed: it goes to that file and, when the change is on another frame, to that frame. The camera stays.
+- Edits of a file you closed are kept. Ctrl+Z tells you which file to open again (Ctrl+Shift+T) and goes on with the open files in the meantime.
+
 ## v0.109.0 — 2026-12-26
 
 - The deep muscles of the lower back have their textbook shape: erector spinae, multifidus (row `Deep spinal muscles`) and quadratus lumborum, both sides. The erector spinae now fills the hollow beside the spine from the pelvis to the ribs.

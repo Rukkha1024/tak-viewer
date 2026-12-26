@@ -263,7 +263,7 @@ impl TakViewerApp {
         let plain = matches!(&a, EditorAction::Activate(..) | EditorAction::ToggleShown(..));
         let before = self.editor_selection.clone();
         self.observe(true);
-        let pushed = self.history.pushed;
+        let seen = self.history.seen;
         match &a {
             EditorAction::Activate(tab, slot) | EditorAction::ToggleShown(tab, slot, _) => {
                 let rows = self.editor_rows();
@@ -314,7 +314,7 @@ impl TakViewerApp {
         self.editor_selection.retain(&self.editor_rows());
         self.observe(true);
         if plain { self.absorb_plain_editor_selection(); }
-        else { self.record_editor_selection(before, pushed); }
+        else { self.record_editor_selection(before, seen); }
     }
 
     fn editor_menu_command(&mut self, ctx: &egui::Context, command: crate::ui::explorer::menu::Command,
@@ -361,6 +361,10 @@ impl TakViewerApp {
                     }
                 }
                 self.convert_explorer_batch(ctx, local, remote);
+            }
+            ExportC3d => {
+                let paths = selection().filter(|entry| entry.remote.is_none()).map(|entry| entry.path.clone()).collect();
+                self.open_c3d_export(paths);
             }
             ShowWorkspace => {
                 let path = if let Some(location) = &entry.remote { self.workspace.key_for_remote(location) }
@@ -453,18 +457,18 @@ impl TakViewerApp {
 
     pub(in crate::app) fn select_all_editors(&mut self) {
         self.observe(true);
-        let pushed = self.history.pushed;
+        let seen = self.history.seen;
         let before = self.editor_selection.clone();
         self.editor_selection.all(&self.editor_rows());
-        self.record_editor_selection(before, pushed);
+        self.record_editor_selection(before, seen);
     }
 
     pub(in crate::app) fn clear_editor_selection(&mut self) {
         self.observe(true);
-        let pushed = self.history.pushed;
+        let seen = self.history.seen;
         let before = self.editor_selection.clone();
         self.editor_selection.clear();
-        self.record_editor_selection(before, pushed);
+        self.record_editor_selection(before, seen);
     }
 
     /// Dispatch only after every panel has registered this frame's click target.

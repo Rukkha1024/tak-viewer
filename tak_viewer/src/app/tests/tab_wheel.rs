@@ -84,7 +84,7 @@ fn vertical_horizontal_and_shift_wheel_scroll_clamp_and_preserve_active_view() {
     let active = test.app.layout_tabs.active_id();
     let cam = test.app.views[0].cam;
     let frame = test.app.views[0].pb.frame;
-    let history = test.app.history.kinds();
+    let history = test.app.history.actions.clone();
     test.notch(1.0);
     assert_eq!(test.offset(), 0.0);
     test.notch(-1.0);
@@ -122,7 +122,7 @@ fn vertical_horizontal_and_shift_wheel_scroll_clamp_and_preserve_active_view() {
     assert_eq!(test.app.layout_tabs.tabs().len(), 30);
     assert_eq!(test.app.views[0].cam, cam);
     assert_eq!(test.app.views[0].pb.frame, frame);
-    assert_eq!(test.app.history.kinds(), history);
+    assert_eq!(test.app.history.actions, history);
 }
 
 #[test]

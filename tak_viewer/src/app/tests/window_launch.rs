@@ -75,7 +75,7 @@ fn only_launch_overlays_wait_for_primary_and_keep_slots_and_load_results() {
     assert_eq!(failed.state, LoadState::Failed);
     assert!(failed.error.as_deref().unwrap().contains("fixture read failed"));
     assert_eq!(app.window_loads().tabs[1].views[0].overlay_loads[1], *failed);
-    assert!(app.history.kinds().is_empty());
+    assert!(app.history.actions.is_empty());
 }
 
 #[test]
@@ -472,7 +472,7 @@ fn only_stages_hidden_tabs_and_applies_their_startup_state_without_switching() {
     frame_with(&ctx, &mut app, vec![]);
     assert!(dock::has(&app.dock, Pane::Comments));
     assert!(
-        app.history.kinds().is_empty(),
+        app.history.actions.is_empty(),
         "startup state adds no undo action"
     );
 }

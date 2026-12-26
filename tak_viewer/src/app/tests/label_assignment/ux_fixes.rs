@@ -113,20 +113,16 @@ fn shift_range_with_a_search_stays_in_the_column_and_keeps_hidden_names_between(
 }
 
 #[test]
-fn d_toggles_quicklabel_like_q_as_one_undo_step() {
+fn d_toggles_quicklabel_like_q_as_one_action() {
     let ctx = egui::Context::default();
     let (_dir, mut app) = fixture_as_opened(&ctx, tak_core::sample_tak::sample_tak_for_label_assignments());
-    // Off and on again nets to nothing in the history, so each press starts from a clean one.
     for (key, before) in [(Key::D, LabelingMode::Select), (Key::D, LabelingMode::QuickLabel), (Key::Q, LabelingMode::Select), (Key::D, LabelingMode::QuickLabel)] {
         idle(&ctx, &mut app);
         app.quiet();
-        app.history.undo.clear();
+        app.history.actions.clear();
         assert_eq!(shown_mode(&mut app), before);
         press(&ctx, &mut app, key);
-        assert_eq!((shown_mode(&mut app), steps(&app, 0).0), (before.toggled(), 1), "{key:?} from {before:?}");
-        undo_key(&ctx, &mut app);
-        assert_eq!(shown_mode(&mut app), before);
-        redo_key(&ctx, &mut app);
+        assert_eq!((shown_mode(&mut app), app.history.actions.len()), (before.toggled(), 1), "{key:?} from {before:?}");
     }
 }
 

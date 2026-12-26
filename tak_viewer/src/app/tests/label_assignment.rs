@@ -183,26 +183,19 @@ mod label_assignment {
     }
 
     #[test]
-    fn same_label_click_advances_with_one_view_undo_and_no_document_edit() {
+    fn same_label_click_advances_as_one_action_and_no_document_edit() {
         let ctx = egui::Context::default();
         let (_dir, mut app) = fixture(&ctx);
         let before = app.views[0].edit_selection_state();
         let revision = snapshot(&app).revision();
-        let history = steps(&app, 0);
+        let acts = app.history.actions.len();
         let point = marker_on_screen(&app, 0);
         click_at(&ctx, &mut app, point);
         assert_eq!(app.takm_note.as_ref().unwrap().0, "Label · A · already set");
         let mut after = before.clone();
         after.armed_label = Some(KEY_B);
         assert_eq!(app.views[0].edit_selection_state(), after);
-        assert_eq!(steps(&app, 0), (history.0 + 1, 0));
-
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].edit_selection_state(), before);
-        assert_eq!(steps(&app, 0), (history.0, 1));
-        redo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].edit_selection_state(), after);
-        assert_eq!(steps(&app, 0), (history.0 + 1, 0));
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (acts + 1, (0, 0)));
         assert_eq!(snapshot(&app).revision(), revision);
         assert!(!snapshot(&app).is_loaded(), "confirmation needs no edit preparation");
         assert!(!app.views[0].marker_dirty());
@@ -239,12 +232,12 @@ mod label_assignment {
             app.settings.labeling_increment = mode;
             app.views[0].armed_label = Some(key);
             app.observe(false);
-            let history = steps(&app, 0);
+            let acts = app.history.actions.len();
             let point = marker_on_screen(&app, at);
             click_at(&ctx, &mut app, point);
             assert_eq!(app.takm_note.as_ref().unwrap().0, status);
             assert_eq!(app.views[0].armed_label, Some(key));
-            assert_eq!(steps(&app, 0), history);
+            assert_eq!(app.history.actions.len(), acts);
             assert!(!app.views[0].marker_dirty());
         }
     }
@@ -276,12 +269,12 @@ mod label_assignment {
             app.marker_ui[0].labeling.forward = forward;
             app.views[0].set_range(range.0, range.1);
             app.observe(false);
-            let count = steps(&app, 0).0;
+            let count = app.history.actions.len();
             let point = marker_on_screen(&app, 0);
             click_at(&ctx, &mut app, point);
             assert_eq!(app.takm_note.as_ref().unwrap().0, status);
             assert_eq!(app.views[0].armed_label, Some(expected));
-            assert_eq!(steps(&app, 0).0, count + usize::from(expected != KEY_A));
+            assert_eq!(app.history.actions.len(), count + usize::from(expected != KEY_A));
             assert!(!snapshot(&app).is_loaded());
             assert!(!app.views[0].marker_dirty());
         }
@@ -302,7 +295,7 @@ mod label_assignment {
         view.cam.frame_box(positions[0], positions[4], view.scene_rect.aspect_ratio());
         frame_with(&ctx, &mut app, vec![]);
         app.quiet();
-        let undo_count = steps(&app, 0).0;
+        let acts = app.history.actions.len();
         let edits = [false, true, true, false, true];
         let mut revisions = vec![snapshot(&app).revision()];
         for (index, position) in positions.into_iter().enumerate() {
@@ -317,22 +310,21 @@ mod label_assignment {
                 wait_for_close_edit(&ctx, &mut app, revisions[index]);
             }
             assert_eq!(app.views[0].armed_label, Some(key(index as i32 + 2)), "{:?}", app.takm_note);
-            assert_eq!(steps(&app, 0).0, undo_count + index + 1);
+            assert_eq!(app.history.actions.len(), acts + index + 1);
             revisions.push(snapshot(&app).revision());
         }
         for (pair, edited) in revisions.windows(2).zip(edits) {
             assert_eq!(pair[0] != pair[1], edited);
         }
-        // Undo all five steps. Each edit must be one history entry, with its armed row.
-        for index in (0..5).rev() {
+        assert_eq!(app.history.kinds(), ["MarkerEdit"; 3]);
+        // Undo the three edits. Each must be one history entry, with its armed row.
+        for index in (0..5).rev().filter(|&index| edits[index]) {
             undo_key(&ctx, &mut app);
-            if edits[index] {
-                close_wait_until(&ctx, &mut app, |app| {
-                    let view = &app.views[0];
-                    view.data.as_ref().unwrap().edit_revision == Some(revisions[index])
-                        && view.edit_refresh.is_none()
-                });
-            }
+            close_wait_until(&ctx, &mut app, |app| {
+                let view = &app.views[0];
+                view.data.as_ref().unwrap().edit_revision == Some(revisions[index])
+                    && view.edit_refresh.is_none()
+            });
             assert_eq!(app.views[0].armed_label, Some(key(index as i32 + 1)));
             assert_eq!(snapshot(&app).revision(), revisions[index]);
         }

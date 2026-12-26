@@ -98,16 +98,11 @@ fn a_panel_button_shows_a_closed_or_covered_panel_and_closes_the_one_in_front() 
         assert_eq!(covered, matches!(pane, Pane::EditTools | Pane::Graph), "{name}");
         assert_eq!(look(&mut app), if covered { BEHIND } else { CLOSED }, "{name}");
         app.quiet();
-        app.history.undo.clear();
-        let shape = dock::shape(&app.dock);
+        app.history.actions.clear();
         press_bar(&ctx, &mut app, name);
         assert!(front(&app, pane), "{name} comes to the front");
         assert_eq!(look(&mut app), IN_FRONT, "{name}");
-        undo_key(&ctx, &mut app);
-        settle(&ctx, &mut app);
-        assert_eq!(dock::shape(&app.dock), shape, "{name}: one undo takes the press back");
-        redo_key(&ctx, &mut app);
-        settle(&ctx, &mut app);
+        assert_eq!(app.history.actions.len(), 1, "{name}: {:?}", app.history.actions);
         // In front: a press closes it.
         press_bar(&ctx, &mut app, name);
         assert!(!dock::has(&app.dock, pane), "{name} closes");

@@ -85,8 +85,7 @@ fn empty_ui_file_shortcuts_and_panel_toggles_leave_the_editor_empty() {
     let ctx = egui::Context::default();
     let mut app = empty_ui_after_close(&ctx);
     app.quiet();
-    app.history.undo.clear();
-    app.history.redo.clear();
+    app.history.actions.clear();
     for (modifiers, key) in [
         (ctrl(), Key::S),
         (ctrl(), Key::W),
@@ -109,7 +108,7 @@ fn empty_ui_file_shortcuts_and_panel_toggles_leave_the_editor_empty() {
         assert!(app.comment_edit.is_none() && app.hold.is_none() && app.dirty_prompt.is_none());
     }
     assert!(
-        app.history.undo.is_empty(),
+        app.history.actions.is_empty(),
         "file shortcuts without a file do not create actions"
     );
     for (modifiers, key) in [

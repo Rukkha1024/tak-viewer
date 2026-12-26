@@ -319,6 +319,7 @@ fn entry_name(entry: &Entry) -> String {
 fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &EditorSelection) -> menu::Menu {
     if selected.selected.contains(row) && selected.selected.len() > 1 {
         let mut takes = std::collections::HashSet::new();
+        let mut local = std::collections::HashSet::new();
         let mut progress = false;
         for group in groups {
             for (index, entry) in group.entries.iter().enumerate() {
@@ -326,10 +327,11 @@ fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &Ed
                 if menu::take(entry_path(entry)) && entry.connected && !entry.loading && menu::may_write(entry_path(entry)) {
                     takes.insert(entry.path.clone());
                 }
+                if entry.remote.is_none() { local.insert(&entry.path); }
                 progress |= menu::takm(entry_path(entry)) && entry.connected && !entry.loading;
             }
         }
-        return menu::batch(selected.selected.len(), takes.len(), progress, 0, 0, false, true);
+        return menu::batch(selected.selected.len(), takes.len(), local.len(), progress, 0, 0, false, true);
     }
     menu::editors_file(menu::take(entry_path(entry)), entry.connected && !entry.loading && menu::may_write(entry_path(entry)),
         entry.dirty && entry.connected && !entry.loading, row.file_slot > 0, entry.add_folder.is_none(),

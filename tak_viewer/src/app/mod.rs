@@ -209,6 +209,9 @@ pub struct Settings {
     /// How dark the floating graph's background is, in percent: 0 = lines only, 100 = nothing
     /// shows through (menu "보기 → 설정…").
     pub graph_opacity: u8,
+    /// The choices of the last `Export to C3D…`.
+    #[serde(with = "crate::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
+    pub c3d_export: Option<tak_core::c3d::Options>,
     /// Place, size and folded state of each view's floating graph, by view slot.
     pub graph_boxes: Vec<GraphBox>,
     /// The same for each view's floating force plate graph (the chosen plate). Not in
@@ -270,6 +273,7 @@ impl Default for Settings {
             panel_places: None,
             graph_place: None,
             graph_opacity: graph_float::DEFAULT_OPACITY,
+            c3d_export: None,
             graph_boxes: vec![GraphBox::default(); MAX_VIEWS],
             plate_boxes: vec![GraphBox::default(); MAX_VIEWS],
             plate_channels: vec![LaneSet::default(); MAX_VIEWS],
@@ -717,10 +721,6 @@ pub struct TakViewerApp {
     comment_area: Option<(egui::Rect, egui::LayerId)>,
     comment_scroll: Option<(usize, u64)>,
     comment_out: comment_list::ListOut,
-    /// The last single click on a COMMENTS row (v0.27.3): (view slot, file id, comment id, the
-    /// number its selection action gets, `History::pushed`). A double click on `#` right after
-    /// it makes that selection and the go-to one action (`reopen_row_select`).
-    row_select: Option<(usize, usize, u64, u64)>,
     /// The type strip after a new comment: configured choices by the `Comment`
     /// button until the next action elsewhere; and the type clicked on it this frame (applied
     /// after drawing).
@@ -747,6 +747,9 @@ pub struct TakViewerApp {
     explorer_paste_seen: bool,
     /// Many TAK files saved as `.takm` one after another (`app/files/takm_batch.rs`).
     takm_batch: Option<takm_batch::Batch>,
+    /// `Export to C3D…`: its window and the files being written (`app/files/c3d.rs`).
+    c3d_window: Option<files::c3d::Window>,
+    c3d_job: Option<files::c3d::Job>,
     remote_convert: Option<takm_batch::RemoteConvert>,
     /// Progress set on many TAKM files as one undo step (`app/files/progress_batch.rs`).
     progress_batch: Option<progress_batch::Batch>,
@@ -1008,7 +1011,6 @@ impl TakViewerApp {
             comment_area: None,
             comment_scroll: None,
             comment_out: comment_list::ListOut::default(),
-            row_select: None,
             type_strip: None,
             strip_pick: None,
             overlay_note: None,
@@ -1027,6 +1029,8 @@ impl TakViewerApp {
             remote_convert: None,
             progress_batch: None,
             takm_note: None,
+            c3d_window: None,
+            c3d_job: None,
             pending_graph_refusal: None,
             note_detail: None,
             #[cfg(test)]
@@ -1702,6 +1706,7 @@ impl TakViewerApp {
         self.poll_remote_writes(ctx);
         self.poll_comment_writes(ctx);
         self.poll_takm(ctx);
+        self.poll_c3d(ctx);
         self.advance_takm_batch(ctx);
         self.poll_remote_convert(ctx);
         // Keep the same SSH stage through every sizing pass of one painted frame.
@@ -1801,6 +1806,9 @@ impl TakViewerApp {
                     // Agent picture: a wide GRAPH, so each complete filter sentence and graph
                     // can be inspected in one image.
                     self.graph_for_devices();
+                }
+                if auto.c3d_export {
+                    if let Some(path) = self.current_path().map(Path::to_path_buf) { self.open_c3d_export(vec![path]); }
                 }
                 // `--frame` / `--select` / `--plate` / `--range` apply to every view (several
                 // files compared side by side).
@@ -3219,12 +3227,6 @@ impl TakViewerApp {
                 self.select_row(slot, id);
             }
             Some(ListAction::Goto(id)) => {
-                let file_id = self.views[slot].file_id;
-                if let Some((s, f, i, number)) = self.row_select.take() {
-                    if (s, f, i) == (slot, file_id, id) {
-                        self.reopen_row_select(slot, id, number);
-                    }
-                }
                 self.views[slot].goto_comment(id, now);
             }
             Some(ListAction::Delete(id)) => self.delete_comment(ctx, slot, id),
@@ -3262,13 +3264,9 @@ impl TakViewerApp {
     }
 
     /// A single click on comment `id`'s row (or Type box) in view `slot` (v0.27.3): the comment
-    /// and its markers are selected, the frame and playback stay (`View::select_comment`). The
-    /// selection is recorded at the end of the frame as usual; which action number it gets is
-    /// kept for a double click on `#` right after (`row_select`).
+    /// and its markers are selected, the frame and playback stay (`View::select_comment`).
     fn select_row(&mut self, slot: usize, id: u64) {
-        let file_id = self.views[slot].file_id;
         self.views[slot].select_comment(id);
-        self.row_select = Some((slot, file_id, id, self.history.pushed + 1));
     }
 
     /// Motive Shift+F: zoom to fit all (applied when the 3D view size is known).
@@ -3512,6 +3510,12 @@ impl TakViewerApp {
                         self.log_notice("File menu", Some(why));
                         ui.label(RichText::new(why).size(11.5).color(theme::TEXT_DIM));
                     }
+                    let file = self.view().path().filter(|_| self.view().data.is_some() && self.view().remote.is_none()).map(Path::to_path_buf);
+                    if ui.add_enabled(file.is_some(), egui::Button::new("Export to C3D…")).clicked() {
+                        self.log_menu("File", "Export to C3D…");
+                        ui.close_menu();
+                        self.open_c3d_export(file.into_iter().collect());
+                    }
                     ui.separator();
                     ui.menu_button("Recent Folders", |ui| {
                         if self.settings.recent_workspaces.is_empty() {
@@ -3730,7 +3734,7 @@ impl TakViewerApp {
                     }
                 }
                 // "`.takm`으로 저장" running, then its result; or why a TAK takes no Comment.
-                if let Some(w) = self.takm_working() {
+                if let Some(w) = self.takm_working().or_else(|| self.c3d_working()) {
                     ui.label(text(w).strong());
                 } else if let Some((note, t)) = &self.takm_note {
                     if now - t < takm_save::NOTE_S {
@@ -3790,18 +3794,11 @@ impl TakViewerApp {
                     let side = matches!(a, WsAction::OpenSide(_));
                     let tab = if matches!(a, WsAction::OpenNewTab(_)) {
                         if !self.allow_open_file(&location.memory_key(), None) { return; }
-                        Some(self.new_layout_tab())
-                    } else { None };
+                        self.new_layout_tab();
+                        true
+                    } else { false };
                     self.remote_workspace_open(ctx, location, side);
-                    if let Some(id) = tab {
-                        self.observe(false);
-                        if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                            if let Some([undo::Part::TabLifecycle { id: action_id, snapshot: saved, .. }]) =
-                                self.history.undo.last_mut().map(Vec::as_mut_slice) {
-                                if *action_id == id { *saved = snapshot; }
-                            }
-                        }
-                    }
+                    if tab { self.observe(false); }
                 }
                 _ => { self.ssh_note = Some(("원격 파일은 눌러서 열어 주세요.".into(), ctx.input(|i| i.time))); }
             }
@@ -3812,18 +3809,11 @@ impl TakViewerApp {
             WsAction::OpenSide(p) => self.open_side(ctx, p),
             WsAction::OpenNewTab(p) => {
                 if self.allow_open_file(&p, None) {
-                    let id = self.new_layout_tab();
+                    self.new_layout_tab();
                     self.open(ctx, p);
-                    // The context-menu command creates the tab and opens its file as one
-                    // action; update that tab's lifecycle snapshot instead of recording a
-                    // second layout action when the view appears.
+                    // The context-menu command creates the tab and opens its file: one logged
+                    // action, no second one when the view appears.
                     self.observe(false);
-                    if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                        if let Some([undo::Part::TabLifecycle { id: action_id, snapshot: saved, .. }]) =
-                            self.history.undo.last_mut().map(Vec::as_mut_slice) {
-                            if *action_id == id { *saved = snapshot; }
-                        }
-                    }
                 }
             }
             WsAction::PickFolder => self.pick_folder(),
@@ -4653,7 +4643,7 @@ impl TakViewerApp {
         }
         key_focus::begin_frame(ctx, hotkey_open || self.capture.is_some() || self.dirty_prompt.is_some()
             || self.hold.is_some() || self.comment_edit.is_some() || self.typing(ctx) || self.layout_strip.is_renaming()
-            || self.scene_marker_menu.is_open(), initial_focus);
+            || self.c3d_window.is_some() || self.scene_marker_menu.is_open(), initial_focus);
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.remember_graph_press(ctx);
         }
@@ -5164,6 +5154,7 @@ impl TakViewerApp {
                     || serde_json::json!({"before": before, "after": self.settings.comment_hotkeys}));
             }
         }
+        self.show_c3d_export(ctx, area);
         if self.show_settings {
             let names_before = self.settings.channel_names.clone();
             let can_reset_order = !self.settings.marker_orders.is_empty() || !self.settings.marker_order.is_empty();
@@ -5723,6 +5714,7 @@ mod tests {
     use eframe::{App, Storage};
 
     include!("tests/key_focus.rs");
+    include!("tests/c3d_export.rs");
     include!("tests/scene_modes.rs");
     include!("tests/com.rs");
     include!("tests/merge.rs");
@@ -5844,7 +5836,7 @@ mod tests {
 
     #[test]
     fn command_line_runs_leave_the_settings_file_alone() {
-        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
+        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, c3d_export: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
         let mut app = TakViewerApp::build(&egui::Context::default(), None, vec![], Some(shot), None);
         let mut st = FileLike::default();
         app.save(&mut st);
@@ -6809,7 +6801,7 @@ mod tests {
         assert_eq!(copy.device_layouts[0].cells[0].as_ref().unwrap().resolve(&data),Some((0,vec![0])));
     }
     #[test]
-    fn actual_lazy_file_close_undo_redo_preserves_jobs_before_and_during_emg_read() {
+    fn actual_lazy_file_close_reopen_preserves_jobs_before_and_during_emg_read() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input/static/000000_S01_static.tak");
         if !path.exists() { return; }
         let ctx = egui::Context::default();
@@ -6831,24 +6823,24 @@ mod tests {
         let document = app.views[0].edit_document.clone().unwrap();
         app.close_view(0); frame_with(&ctx, &mut app, vec![]);
         assert!(app.open_views().is_empty() && app.views[0].data.is_none());
-        app.undo_redo(&ctx, false); ready(&mut app);
+        app.reopen_layout_item(); ready(&mut app);
         assert_eq!(app.views[0].file_id, first_id, "reopening retains the same view and reader");
         assert!(std::sync::Arc::ptr_eq(&first_data, app.views[0].data.as_ref().unwrap()),
-            "last-close undo keeps the loaded marker and forceplate data");
+            "reopening keeps the loaded marker and forceplate data");
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
         app.views[0].graph.request_emg = true;
         app.views[0].request_emg(&ctx);
         assert!(app.views[0].emg_requested && app.views[0].emg_rx.is_some());
         app.close_view(0); frame_with(&ctx, &mut app, vec![]);
-        app.undo_redo(&ctx, false);
+        app.reopen_layout_item();
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.views[0].file_id, first_id);
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
         assert!(app.views[0].emg_requested || !app.views[0].data.as_ref().unwrap().emg_pending,
             "the in-flight read must survive closing and reopening");
-        app.undo_redo(&ctx, true); frame_with(&ctx, &mut app, vec![]);
-        assert!(app.views[0].data.is_none(), "redo closes the same restored file");
-        app.undo_redo(&ctx, false);
+        app.close_view(0); frame_with(&ctx, &mut app, vec![]);
+        assert!(app.views[0].data.is_none(), "the same restored file closes again");
+        app.reopen_layout_item();
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.views[0].file_id, first_id);
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
@@ -6944,7 +6936,7 @@ mod tests {
     #[test]
     fn screenshot_plate_argument_chooses_that_plate_in_every_view() {
         let ctx = egui::Context::default();
-        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: Some("P2".into()), range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
+        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: Some("P2".into()), range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, c3d_export: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
         let mut app = TakViewerApp::build(&ctx, None, vec![], Some(shot), None);
         dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
         for (k, name) in [(0, "a.tak"), (1, "b.tak")] {
@@ -7082,7 +7074,7 @@ mod tests {
     }
 
     #[test]
-    fn marker_panel_migration_is_not_undoable_and_layout_undo_keeps_one_panel() {
+    fn marker_panel_migration_is_no_action_and_the_layout_keeps_one_panel() {
         let ctx = egui::Context::default();
         let mut layout = dock::default_layout();
         layout.add_window(vec![Pane::Labels]);
@@ -7091,7 +7083,7 @@ mod tests {
         eframe::set_value(&mut storage, eframe::APP_KEY, &settings);
         let mut app = TakViewerApp::build(&ctx, Some(&storage), vec![], None, None);
         frame_with(&ctx, &mut app, vec![]);
-        assert!(app.history.kinds().is_empty(), "startup migration adds no history action");
+        assert!(app.history.actions.is_empty(), "startup migration adds no history action");
         let check = |app: &TakViewerApp| {
             let visible = app.dock.iter_all_tabs().map(|(_, pane)| *pane);
             let hidden = [&app.hidden.left, &app.hidden.bottom, &app.hidden.right].into_iter().flatten()
@@ -7103,22 +7095,11 @@ mod tests {
         check(&app);
         app.toggle_side(Side::Right);
         app.observe(true);
-        assert_eq!(app.history.kinds(), vec!["Layout"]);
-        assert!(!dock::has(&app.dock, Pane::Labeling));
-        check(&app);
-        app.undo_redo(&ctx, false);
-        assert!(dock::has(&app.dock, Pane::Labeling));
-        check(&app);
-        app.undo_redo(&ctx, true);
+        assert_eq!(app.history.actions, vec!["Layout"]);
         assert!(!dock::has(&app.dock, Pane::Labeling));
         check(&app);
         app.show_pane(Pane::Labeling);
         app.observe(true);
-        check(&app);
-        app.undo_redo(&ctx, false);
-        assert!(!dock::has(&app.dock, Pane::Labeling));
-        check(&app);
-        app.undo_redo(&ctx, true);
         assert!(dock::has(&app.dock, Pane::Labeling));
         check(&app);
     }
@@ -7461,16 +7442,7 @@ mod tests {
         assert!(dock::layout_strip_rect(&app.dock).is_some_and(|r| r.height() < dock::TAB_H * 2.0), "the tab row keeps one row");
         let hidden = app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap();
         assert_eq!(hidden.views.iter().filter_map(View::target).collect::<Vec<_>>(), vec![Path::new("a.tak")], "the view moved out of the first tab");
-        // Nothing is lost: undo puts the view back in the first tab, then removes the new tab.
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.active_id(), Some(first));
-        assert_eq!(dock::views(&app.dock), vec![0, 1], "the view is back in its first tab");
-        assert_eq!(app.views[1].target(), Some(Path::new("b.tak")));
-        app.undo_redo(&ctx, false);
-        assert!(app.layout_tabs.tab(second).is_none(), "the second undo removes the new tab");
-        assert_eq!(app.layout_tabs.active_id(), Some(first));
-        assert_eq!(dock::views(&app.dock), vec![0, 1]);
-        assert!(std::sync::Arc::ptr_eq(&data, app.views[1].data.as_ref().unwrap()));
+        assert!(app.history.undo.is_empty(), "moving a view is no undo step");
     }
 
     #[test]
@@ -7539,7 +7511,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_close_and_undo_restore_the_view_spot_range_and_overlay_as_one_action() {
+    fn ctrl_w_close_and_reopen_restore_the_view_spot_range_and_overlay_and_close_is_one_action() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("ctrl_w_undo");
         let dir = _dir_guard.to_path_buf();
@@ -7557,20 +7529,19 @@ mod tests {
         let overlay_data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
         let overlay_document = app.views[0].overlay_owner().unwrap().edit_document.clone().unwrap();
         frame_with(&ctx, &mut app, vec![]);
-        let before = steps(&app, 0).0;
+        let before = app.history.actions.len();
         run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
         assert_eq!(app.open_views(), vec![1]);
         assert_eq!(app.file_count(), 1);
         assert!(app.views[0].target().is_none() && app.views[0].overlay_target().is_none());
-        assert_eq!(steps(&app, 0), (before + 1, 0));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Layout"));
-        undo_key(&ctx, &mut app);
+        assert_eq!(app.history.actions[before..], ["Layout"]);
+        reopen_key(&ctx, &mut app);
         assert_eq!(app.open_views(), vec![0, 1]);
         assert_eq!(app.active, 0);
         assert_eq!(app.views[0].target(), Some(files[0].as_path()));
         assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
         assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none(),
-            "undo restores both live files without starting another read");
+            "reopening restores both live files without starting another read");
         assert_eq!(app.views[0].file_id, file_id);
         assert!(std::sync::Arc::ptr_eq(&data, app.views[0].data.as_ref().unwrap()));
         assert!(std::sync::Arc::ptr_eq(&document, app.views[0].edit_document.as_ref().unwrap()));
@@ -7583,8 +7554,7 @@ mod tests {
         assert_eq!(app.views[0].primary, Some(1));
         assert_eq!(app.views[0].shown, [false, true, true]);
         assert_eq!(app.views[0].cam.yaw, yaw);
-        assert_eq!(steps(&app, 0), (before, 1));
-        redo_key(&ctx, &mut app);
+        run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
         assert_eq!(app.open_views(), vec![1]);
         assert_eq!(app.file_count(), 1);
     }
@@ -7658,12 +7628,12 @@ mod tests {
             app.activate(1);
             if pending { app.views[1].comments.pending = 1; }
             else { app.views[1].comments.failed = Some("write failed".into()); }
-            let before = steps(&app, 0);
+            let before = app.history.actions.len();
             run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
             assert!(app.dirty_prompt.is_some(), "pending={pending}");
             assert_eq!(app.open_views(), vec![0, 1]);
             assert_eq!(app.views[1].path(), Some(Path::new("b.tak")));
-            assert_eq!(steps(&app, 0), before, "a blocked close is not an action");
+            assert_eq!(app.history.actions.len(), before, "a blocked close is not an action");
         }
     }
 
@@ -7905,7 +7875,7 @@ mod tests {
         assert_eq!(state(&app), (5, Some((4, 7))));
         run_frame(&ctx, &mut app, &[(Modifiers::SHIFT, Key::Z)]);
         assert_eq!(state(&app), (1, Some((1, 2))));
-        undo_key(&ctx, &mut app);
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Z)]);
         assert_eq!(state(&app), (5, Some((4, 7))));
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Z)]);
         assert_eq!(state(&app), (5, None));
@@ -8447,17 +8417,12 @@ mod tests {
         let on_block = |t: &egui::Rect| (t.center().y - bar.band_y).abs() < panels::BAND_H && t.center().x > bar.band(6.0).x && t.center().x < bar.band(8.0).x;
         assert_eq!(text_rects(&out, "3").iter().filter(|t| on_block(t)).count(), 1, "block 3 reads \"3\"");
         // A click on block 2 (the upper row) goes to its first frame and keeps the selection:
-        // one frame action (v0.15.2 had no undo entry; since v0.16.0 a frame move is undone too).
+        // one frame action and no undo step.
         app.views[0].select(1, false);
         app.quiet();
-        let before = steps(&app, 0);
+        let before = (app.history.actions.len(), steps(&app, 0));
         click_at(&ctx, &mut app, bar.band(4.5) - egui::vec2(0.0, 2.5));
-        assert_eq!((app.views[0].pb.frame, sel(&app), steps(&app, 0)), (2, (vec![1], Some(1)), (before.0 + 1, 0)));
-        undo_key(&ctx, &mut app);
-        // The direct marker pick cleared the prior Comment selection. Undo the band click
-        // restores that marker-only selection together with its frame.
-        assert_eq!((app.views[0].pb.frame, note(&app).as_str()), (5, "Undo · Frame 5 · Comment deselected"));
-        assert_eq!(app.views[0].picked, None);
+        assert_eq!((app.views[0].pb.frame, sel(&app), (app.history.actions.len(), steps(&app, 0))), (2, (vec![1], Some(1)), (before.0 + 1, before.1)));
         // Undo / redo / right-click delete as for any comment.
         undo_key(&ctx, &mut app);
         assert_eq!((comment(&app, 3), app.views[0].range, note(&app)), (None, Some((6, 8)), "Undo · Comment 3 removed".to_owned()));
@@ -9075,6 +9040,7 @@ mod tests {
 
     #[test]
     fn one_history_for_the_app_kept_with_a_new_file_and_off_while_m_is_held_or_typing() {
+        // v0.15.x kept one history per view, emptied by a new file; v0.16.0 has one for the app.
         let ctx = egui::Context::default();
         let (_dir_a_guard, _dir_b_guard) = (comment_dir("undo_a"), comment_dir("undo_b"));
         let (dir_a, dir_b) = (_dir_a_guard.to_path_buf(), _dir_b_guard.to_path_buf());
@@ -9096,7 +9062,7 @@ mod tests {
             run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::M)]);
         }
         assert_eq!((app.views[0].comments.list.len(), app.views[1].comments.list.len()), (1, 1));
-        assert_eq!(steps(&app, 0), (2, 0), "two comments, nothing else (choosing a view is no action): {:?}", app.history.kinds());
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (2, (2, 0)), "two comments, nothing else (choosing a view is no action): {:?}", app.history.actions);
         // Ctrl+Z with view 0 active undoes the newest action of the app: view 1's comment.
         app.activate(0);
         run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
@@ -9124,7 +9090,7 @@ mod tests {
         assert!(!ctx.wants_keyboard_input(), "the field is gone");
         until_saved(&ctx, &mut app);
         // Another file shown in view 0 (set up directly): the history stays. Actions on a.tak,
-        // now on no view, are dropped when reached and the same key goes on.
+        // now on no view, wait until it is open again.
         let (_tx, rx) = std::sync::mpsc::channel();
         app.views[0].show(views::sample_data(dir_b.join("c.tak").to_str().unwrap(), &["M"]), rx, 41, 1.0, 0.0);
         app.quiet();
@@ -9132,8 +9098,8 @@ mod tests {
         app.quiet();
         assert_eq!(steps(&app, 0), (2, 0), "a new file does not empty the history");
         run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
-        assert_eq!(steps(&app, 0), (0, 0));
-        assert_eq!(note(&app), "Undo · 2 skipped");
+        assert_eq!(steps(&app, 0), (2, 0), "nothing is dropped");
+        assert_eq!(note(&app), "a.takm 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요.");
         assert_eq!(tail_read(&dir_a.join("a.takm")).unwrap().unwrap().comments().len(), 2, "a.tak's comments stay");
     }
 
@@ -9145,6 +9111,11 @@ mod tests {
 
     fn redo_key(ctx: &egui::Context, app: &mut TakViewerApp) {
         run_frame(ctx, app, &[(ctrl(), Key::Y)]);
+    }
+
+    /// Ctrl+Shift+T: the view or tab closed last comes back.
+    fn reopen_key(ctx: &egui::Context, app: &mut TakViewerApp) {
+        run_frame(ctx, app, &[(Modifiers { shift: true, ..ctrl() }, Key::T)]);
     }
 
     /// (undo actions, redo actions) of the app (one history since v0.16.0; `_k` is kept from
@@ -9184,70 +9155,47 @@ mod tests {
     }
 
     #[test]
-    fn a_band_drag_is_one_undo_step_v_and_b_are_two_and_clears_come_back() {
+    fn a_band_drag_is_one_action_v_and_b_are_two_and_each_clear_is_one() {
         let ctx = egui::Context::default();
         let mut app = one_view(&ctx);
-        assert!(app.views[0].comments.target.is_none(), "comment file not read: no comment can be written, the range still undoes");
+        assert!(app.views[0].comments.target.is_none(), "comment file not read: no comment can be written, the range still works");
         let bar = Bar::of(&app, 0);
         let range = |app: &TakViewerApp| app.views[0].range;
+        let acts = |app: &TakViewerApp| app.history.actions.len();
         app.views[0].pb.set_frame(5, 0.0);
         app.quiet(); // (setup: since v0.16.0 a frame move is an action too)
         drag(&ctx, &mut app, bar.band(2.0), bar.band(7.0));
-        assert_eq!((range(&app), steps(&app, 0)), (Some((2, 7)), (1, 0)), "a whole drag (14 frames) is one step");
+        assert_eq!((range(&app), acts(&app)), (Some((2, 7)), 1), "a whole drag (14 frames) is one action");
         drag(&ctx, &mut app, bar.band(8.0), bar.band(3.0));
-        assert_eq!((range(&app), steps(&app, 0)), (Some((3, 8)), (2, 0)));
+        assert_eq!((range(&app), acts(&app)), (Some((3, 8)), 2));
         undo_key(&ctx, &mut app);
-        assert_eq!((range(&app), note(&app).as_str()), (Some((2, 7)), "Undo · Range 2–7"), "back to the range before the drag");
-        undo_key(&ctx, &mut app);
-        assert_eq!((range(&app), note(&app).as_str()), (None, "Undo · Range cleared"));
-        undo_key(&ctx, &mut app);
-        assert_eq!((range(&app), steps(&app, 0)), (None, (0, 2)), "nothing more to undo: nothing happens");
-        redo_key(&ctx, &mut app);
-        assert_eq!((range(&app), note(&app).as_str()), (Some((2, 7)), "Redo · Range 2–7"));
-        redo_key(&ctx, &mut app);
-        assert_eq!(range(&app), Some((3, 8)));
+        assert_eq!((range(&app), steps(&app, 0)), (Some((3, 8)), (0, 0)), "nothing to undo: nothing happens");
         assert_eq!(app.views[0].pb.frame, 5, "the frame is not part of it");
-        // A plain click in the band clears the range: one step at once, undone.
+        // A plain click in the band clears the range: one action at once.
         click_at(&ctx, &mut app, bar.band(6.0));
-        assert_eq!((range(&app), steps(&app, 0)), (None, (3, 0)));
-        undo_key(&ctx, &mut app);
-        assert_eq!(range(&app), Some((3, 8)));
-        // Esc clears it: one step (the redo side goes), undone.
+        assert_eq!((range(&app), acts(&app)), (None, 3));
+        // Esc clears it: one action.
+        app.views[0].range = Some((3, 8));
+        app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
-        assert_eq!((range(&app), steps(&app, 0)), (None, (3, 0)));
-        // V then B: two steps.
+        assert_eq!((range(&app), acts(&app)), (None, 4));
+        // V then B: two actions.
         app.views[0].pb.set_frame(4, 0.0);
         app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::V)]);
         app.views[0].pb.set_frame(6, 0.0);
         app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
-        assert_eq!((range(&app), steps(&app, 0)), (Some((4, 6)), (5, 0)));
-        undo_key(&ctx, &mut app);
-        assert_eq!((range(&app), note(&app).as_str()), (Some((4, 4)), "Undo · Range 4"));
-        undo_key(&ctx, &mut app);
-        assert_eq!(range(&app), None);
-        undo_key(&ctx, &mut app);
-        assert_eq!(range(&app), Some((3, 8)), "the Esc clear undone");
-        for _ in 0..3 {
-            redo_key(&ctx, &mut app);
-        }
-        assert_eq!((range(&app), steps(&app, 0)), (Some((4, 6)), (5, 0)));
-        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
-        undo_key(&ctx, &mut app);
-        assert_eq!((range(&app), note(&app).as_str()), (Some((4, 6)), "Undo · Range 4–6"));
-        // The note is painted in the status bar.
-        let out = frame_with(&ctx, &mut app, vec![]);
-        assert_eq!(text_rects(&out, "Undo · Range 4–6").len(), 1);
+        assert_eq!((range(&app), acts(&app)), (Some((4, 6)), 6));
     }
 
     #[test]
-    fn selection_clicks_ctrl_clicks_boxes_labels_and_clears_are_undone_and_redone() {
+    fn selection_clicks_ctrl_clicks_boxes_labels_and_clears_are_one_action_each() {
         let ctx = egui::Context::default();
         let mut app = one_view(&ctx);
         let empty = egui::pos2(app.views[0].scene_rect.left() + 30.0, app.views[0].scene_rect.center().y);
         assert_eq!(markers_at(&app, 0, empty), None);
-        // 3D click, Ctrl+click, Labels click, box, click on empty space: five steps.
+        // 3D click, Ctrl+click, Labels click, box, click on empty space: five actions.
         let m = marker_on_screen(&app, 0);
         click_at(&ctx, &mut app, m);
         assert_eq!(sel(&app), (vec![0], Some(0)));
@@ -9262,43 +9210,17 @@ mod tests {
         let (lo, hi) = (m.min(n) - egui::vec2(25.0, 25.0), m.max(n) + egui::vec2(25.0, 25.0));
         drag(&ctx, &mut app, lo, hi);
         assert_eq!(sel(&app).0, vec![0, 1], "the box picked both");
-        let boxed = sel(&app);
         idle(&ctx, &mut app);
+        assert!(app.views[0].graph_rect.is_some(), "the floating graph is up");
         click_at(&ctx, &mut app, empty);
         assert_eq!(sel(&app), (vec![], None));
-        assert_eq!(steps(&app, 0), (5, 0));
-        // Back step by step; every place that shows the selection follows (as after a click).
-        undo_key(&ctx, &mut app);
-        assert_eq!(sel(&app), boxed);
-        assert!(note(&app).starts_with("Undo · Selection ") && note(&app).ends_with(" +1"), "{}", note(&app));
-        assert!(app.views[0].graph_rect.is_some(), "the floating graph is back");
-        undo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), note(&app).as_str()), ((vec![0], Some(0)), "Undo · Selection M"));
-        // (Called directly here: the Labels pane takes `scroll_to` when it is drawn.)
-        app.undo_redo(&ctx, false);
-        assert_eq!((sel(&app), note(&app).as_str()), ((vec![0, 1], Some(1)), "Undo · Selection N +1"));
-        assert_eq!(app.views[0].labels.scroll_to, Some(1), "Labels goes to it, as after a click");
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (5, (0, 0)));
         frame_with(&ctx, &mut app, vec![]);
-        assert_eq!(app.views[0].spot().unwrap().primary.as_deref(), Some("N"), "the remembered spot too");
-        undo_key(&ctx, &mut app);
-        assert_eq!(sel(&app), (vec![0], Some(0)));
-        undo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), note(&app).as_str()), ((vec![], None), "Undo · Selection cleared"));
         assert!(app.views[0].graph_rect.is_none(), "no marker, no graph");
-        undo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), steps(&app, 0)), ((vec![], None), (0, 5)));
-        // Forward again to the end.
-        for want in [(vec![0], Some(0)), (vec![0, 1], Some(1)), (vec![0], Some(0)), boxed.clone(), (vec![], None)] {
-            redo_key(&ctx, &mut app);
-            assert_eq!(sel(&app), want);
-        }
-        assert_eq!(note(&app), "Redo · Selection cleared");
-        redo_key(&ctx, &mut app);
-        assert_eq!(steps(&app, 0), (5, 0), "nothing more to redo");
     }
 
     #[test]
-    fn select_range_add_and_delete_go_back_and_forward_in_order_by_appending_lines() {
+    fn add_and_delete_go_back_and_forward_in_order_by_appending_lines() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("undo_mixed");
         let dir = _dir_guard.to_path_buf();
@@ -9311,22 +9233,18 @@ mod tests {
         assert_eq!(state(&app), (vec![1], None, vec![1]), "the comment took the range and cleared it");
         right_click_at(&ctx, &mut app, bar.band(4.5));
         assert_eq!(state(&app), (vec![1], None, vec![]));
-        assert_eq!(steps(&app, 0), (4, 0), "select, range, add, delete");
-        // Back: delete, add (its range comes back), range, selection.
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (4, (2, 0)), "select, range, add, delete");
+        // Back: delete, add (its range comes back).
         let back = [
             ((vec![1], None, vec![1]), "Undo · Comment 1 added"),
             ((vec![1], Some((2, 7)), vec![]), "Undo · Comment 1 removed"),
-            ((vec![1], None, vec![]), "Undo · Range cleared"),
-            ((vec![], None, vec![]), "Undo · Selection cleared"),
         ];
         for (want, words) in back {
             undo_key(&ctx, &mut app);
             assert_eq!((state(&app), note(&app)), (want, words.to_owned()));
         }
-        // Forward: selection, range, add (the range is cleared again), delete.
+        // Forward: add (the range is cleared again), delete.
         let forward = [
-            ((vec![1], None, vec![]), "Redo · Selection N"),
-            ((vec![1], Some((2, 7)), vec![]), "Redo · Range 2–7"),
             ((vec![1], None, vec![1]), "Redo · Comment 1 added"),
             ((vec![1], None, vec![]), "Redo · Comment 1 removed"),
         ];
@@ -9344,7 +9262,6 @@ mod tests {
 
     #[test]
     fn a_block_click_is_one_action_with_its_frame_move_and_selection() {
-        // v0.15.1 left the frame move out; since v0.16.0 every frame move is undone too.
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("undo_block");
         let dir = _dir_guard.to_path_buf();
@@ -9352,69 +9269,63 @@ mod tests {
         let mut app = comment_app(&ctx, &dir, false);
         let bar = Bar::of(&app, 0);
         click_at(&ctx, &mut app, bar.band(4.6));
-        assert_eq!((sel(&app), app.views[0].pb.frame, steps(&app, 0)), ((vec![0, 1], Some(1)), 3, (1, 0)));
-        undo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), app.views[0].pb.frame), ((vec![], None), 0), "the selection and the frame go back");
-        redo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), app.views[0].pb.frame, note(&app).as_str()), ((vec![0, 1], Some(1)), 3, "Redo · Frame 3 · Selection N +1"));
-        // The same block again selects the same markers: no new step.
+        assert_eq!((sel(&app), app.views[0].pb.frame), ((vec![0, 1], Some(1)), 3));
+        assert_eq!(app.history.actions, ["Frame+Selection"]);
+        // The same block again selects the same markers: no new action.
         click_at(&ctx, &mut app, bar.band(4.6));
-        assert_eq!(steps(&app, 0), (1, 0));
+        assert_eq!(app.history.actions.len(), 1);
         assert_eq!(file_events(&dir).len(), 2, "nothing written");
     }
 
     #[test]
-    fn actions_that_change_nothing_add_no_step_and_keep_the_redo_side() {
+    fn actions_that_change_nothing_are_no_action() {
         let ctx = egui::Context::default();
         let mut app = one_view(&ctx);
         let bar = Bar::of(&app, 0);
+        let acts = |app: &TakViewerApp| app.history.actions.len();
         // Nothing selected, no range: Esc and a plain band click change nothing.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
         click_at(&ctx, &mut app, bar.band(3.0));
-        assert_eq!(steps(&app, 0), (0, 0));
+        assert_eq!(acts(&app), 0);
         label_click(&mut app, 0, false);
         app.views[0].pb.set_frame(2, 0.0);
         app.quiet(); // (setup: since v0.16.0 a frame move is an action too)
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
-        undo_key(&ctx, &mut app);
-        assert_eq!(steps(&app, 0), (1, 1));
-        // The marker already selected alone, the same marker in Labels, Esc-less nothing: no step.
+        assert_eq!(acts(&app), 2);
+        // The marker already selected alone, the same marker in Labels, Esc-less nothing: no action.
         // (Idle first: a click soon after the band click would be a double click = focus.)
         idle(&ctx, &mut app);
         let m = marker_on_screen(&app, 0);
         click_at(&ctx, &mut app, m);
         idle(&ctx, &mut app);
         label_click(&mut app, 0, false);
-        assert_eq!(steps(&app, 0), (1, 1), "redo kept: {:?}", app.history.kinds());
-        // V / B that give the range it already has, a drag to the same range: no step.
-        redo_key(&ctx, &mut app);
+        assert_eq!(acts(&app), 2, "{:?}", app.history.actions);
+        // V / B that give the range it already has, a drag to the same range: no action.
         assert_eq!(app.views[0].range, Some((2, 2)));
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::V)]);
         drag(&ctx, &mut app, bar.band(2.0), bar.band(2.2));
-        assert_eq!((app.views[0].range, steps(&app, 0)), (Some((2, 2)), (2, 0)));
-        // A real change still clears the redo side.
-        undo_key(&ctx, &mut app);
+        assert_eq!((app.views[0].range, acts(&app)), (Some((2, 2)), 2));
+        // A real change is one.
         label_click(&mut app, 1, false);
-        assert_eq!(steps(&app, 0), (2, 0));
+        assert_eq!(acts(&app), 3);
     }
 
     #[test]
     fn the_history_keeps_the_newest_500_actions_and_a_new_file_does_not_empty_it() {
-        // v0.15.1 emptied a view's history with a new file; since v0.16.0 opening is an action.
         let ctx = egui::Context::default();
         let mut app = one_view(&ctx);
         for k in 0..510 {
-            label_click(&mut app, k % 2, false);
+            app.settings.marker_order = vec![k.to_string()];
+            app.observe(true);
         }
         assert_eq!(steps(&app, 0), (undo::MAX_UNDO, 0));
         for _ in 0..undo::MAX_UNDO + 5 {
             app.undo_redo(&ctx, false);
         }
-        // The 10 oldest actions were dropped: back to what action 10 started from (marker 1).
-        assert_eq!((sel(&app), steps(&app, 0)), ((vec![1], Some(1)), (0, undo::MAX_UNDO)));
-        // Another file shown directly in the view (setup): the history stays; redoing actions
-        // of a.tak, which no view shows, drops them.
+        // The 10 oldest actions were dropped: back to what action 10 started from.
+        assert_eq!((app.settings.marker_order.clone(), steps(&app, 0)), (vec!["9".to_owned()], (0, undo::MAX_UNDO)));
+        // Another file shown directly in the view (setup): the history stays.
         redo_key(&ctx, &mut app);
         let (_tx, rx) = std::sync::mpsc::channel();
         app.views[0].show(views::sample_data("b.tak", &["M", "N"]), rx, 11, 1.0, 0.0);
@@ -9423,12 +9334,11 @@ mod tests {
         app.quiet();
         assert_eq!(steps(&app, 0), (1, undo::MAX_UNDO - 1));
         redo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), steps(&app, 0)), ((vec![], None), (1, 0)), "all dropped, b.tak untouched");
-        assert_eq!(note(&app), format!("Redo · {} skipped", undo::MAX_UNDO - 1));
+        assert_eq!((app.settings.marker_order.clone(), steps(&app, 0)), (vec!["11".to_owned()], (2, undo::MAX_UNDO - 2)));
     }
 
     #[test]
-    fn selection_and_range_undo_work_where_comments_cannot_be_written() {
+    fn where_comments_cannot_be_written_m_is_no_action_and_a_comment_step_is_skipped() {
         let ctx = egui::Context::default();
         let _root_guard = comment_dir("undo_input_repo");
         let root = _root_guard.to_path_buf();
@@ -9442,19 +9352,17 @@ mod tests {
         let bar = Bar::of(&app, 0);
         drag(&ctx, &mut app, bar.band(1.0), bar.band(4.0));
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::M)]);
-        assert_eq!(steps(&app, 0), (2, 0), "M made no comment and no step");
-        undo_key(&ctx, &mut app);
-        undo_key(&ctx, &mut app);
-        assert_eq!((sel(&app), app.views[0].range), ((vec![], None), None));
-        redo_key(&ctx, &mut app);
-        redo_key(&ctx, &mut app);
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (2, (0, 0)), "M made no comment and no action");
         assert_eq!((sel(&app), app.views[0].range), ((vec![0], Some(0)), Some((1, 4))));
         assert!(app.comment_writer.is_none() && no_events(&root.join("input").join("raw").join("a.takm")), "nothing written");
         // A comment step that cannot be done now is dropped and the next one is taken.
+        app.settings.marker_order = vec!["M".into()];
+        app.observe(true);
         let file = app.views[0].path().unwrap().to_path_buf();
         app.history.push(vec![undo::Part::Comment { file, change: Change::Deleted(Comment { id: 9, markers: vec![], start: 0, end: 0, comment_type: String::new(), type_meaning: None, text: String::new() }), cleared: None }]);
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].range, steps(&app, 0)), (None, (1, 1)), "the comment step went, the range step was undone");
+        assert_eq!((app.settings.marker_order.len(), steps(&app, 0)), (0, (0, 1)), "the comment step went, the order step was undone");
+        assert!(note(&app).ends_with(" · 1 skipped"), "{}", note(&app));
         assert!(app.views[0].comments.list.is_empty());
     }
 
@@ -9477,8 +9385,7 @@ mod tests {
         app.views[0].comments.id_pool = reserved_ids;
         frame_with(&ctx, &mut app, vec![]);
         label_click(&mut app, 0, false);
-        // Shift+Z goes to the gap (so a Ctrl+Shift+Z falling through would show); since v0.16.0
-        // that jump is an action too (the direct `set_frame`s are setup).
+        // Shift+Z goes to the gap (so a Ctrl+Shift+Z falling through would show).
         app.views[0].pb.set_frame(8, 0.0);
         app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::SHIFT, Key::Z)]);
@@ -9487,33 +9394,35 @@ mod tests {
         app.views[0].pb.set_frame(8, 0.0);
         app.quiet();
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
-        app.views[0].pb.set_frame(2, 0.0);
-        app.quiet();
-        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
+        let order = |app: &TakViewerApp| app.settings.marker_order.concat();
+        for name in ["M", "N"] {
+            app.settings.marker_order = vec![name.into()];
+            app.observe(true);
+        }
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].range, steps(&app, 0)), (Some((8, 8)), (3, 1)));
-        // Probe 22 and live2 §9. Ctrl+Shift+Z redoes B without a gap jump.
+        assert_eq!((order(&app).as_str(), app.views[0].range, steps(&app, 0)), ("M", Some((8, 8)), (1, 1)));
+        // Probe 22 and live2 §9. Ctrl+Shift+Z redoes the order without a gap jump.
         app.views[0].pb.set_frame(8, 0.0);
         app.quiet();
         app.history.note = None;
         run_frame(&ctx, &mut app, &[(Modifiers { shift: true, ..ctrl() }, Key::Z)]);
-        assert_eq!((steps(&app, 0), app.views[0].pb.frame), ((4, 0), 8));
+        assert_eq!((order(&app).as_str(), steps(&app, 0), app.views[0].pb.frame), ("N", (2, 0), 8));
         undo_key(&ctx, &mut app);
         // While M is held: Ctrl+Z / Ctrl+Y do nothing.
         key_down(&ctx, &mut app, Key::M);
         assert!(app.hold.is_some());
         undo_key(&ctx, &mut app);
         redo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].range, steps(&app, 0)), (Some((8, 8)), (3, 1)));
+        assert_eq!((order(&app).as_str(), app.views[0].range, steps(&app, 0)), ("M", Some((8, 8)), (1, 1)));
         key_up(&ctx, &mut app, Key::M);
-        assert_eq!((ids(&app), app.views[0].range, steps(&app, 0)), (vec![1], None, (4, 0)), "the short press saved, with the range");
+        assert_eq!((ids(&app), app.views[0].range, steps(&app, 0)), (vec![1], None, (2, 0)), "the short press saved, with the range");
         // A text field has the keys: its own Ctrl+Z.
         app.open_path_dialog();
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
         assert!(ctx.wants_keyboard_input());
         undo_key(&ctx, &mut app);
-        assert_eq!((ids(&app), steps(&app, 0)), (vec![1], (4, 0)));
+        assert_eq!((ids(&app), steps(&app, 0)), (vec![1], (2, 0)));
         app.path_input = None;
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
@@ -9522,6 +9431,7 @@ mod tests {
         until_saved(&ctx, &mut app);
     }
 
+    // ───────────── Every action, and which of them Ctrl+Z / Ctrl+Y take back ─────────────
 
     /// Do `change`, end the frame, then Ctrl+Z (state back, `undo_note`) and Ctrl+Y (state as
     /// after the change). The change must be exactly one new action.
@@ -9549,74 +9459,81 @@ mod tests {
         assert!(note(app).starts_with("Redo · "), "{}", note(app));
     }
 
+    /// `round_trip` for what only changes the view: exactly one action, and Ctrl+Z leaves it.
+    fn view_action<T: PartialEq + std::fmt::Debug>(
+        ctx: &egui::Context,
+        app: &mut TakViewerApp,
+        what: &str,
+        change: impl FnOnce(&egui::Context, &mut TakViewerApp),
+        state: impl Fn(&TakViewerApp) -> T,
+    ) {
+        frame_with(ctx, app, vec![]);
+        let before = state(app);
+        let (n, step) = (app.history.actions.len(), steps(app, 0));
+        change(ctx, app);
+        frame_with(ctx, app, vec![]);
+        let after = state(app);
+        assert_ne!(before, after, "{what}: something changed");
+        assert_eq!((app.history.actions.len(), steps(app, 0)), (n + 1, step), "{what}: one action, no step {:?}", app.history.actions);
+        undo_key(ctx, app);
+        assert_eq!(state(app), after, "{what}: stays");
+    }
+
     #[test]
-    fn every_kind_of_action_is_undone_and_redone() {
+    fn every_kind_of_view_action_is_one_action_and_stays_and_a_saved_folder_goes_back() {
         let ctx = egui::Context::default();
         let mut app = views_with_plates(&ctx, 1);
         idle(&ctx, &mut app);
         // (Setup moved the camera directly: that was recorded; start counting here.)
-        let n0 = steps(&app, 0).0;
+        let n0 = app.history.actions.len();
         fn v0(app: &TakViewerApp) -> &View {
             &app.views[0]
         }
-        round_trip(&ctx, &mut app, "frame", |c, a| run_frame(c, a, &[(Modifiers::NONE, Key::ArrowRight)]), |a| v0(a).pb.frame, "Undo · Frame 0");
+        view_action(&ctx, &mut app, "frame", |c, a| run_frame(c, a, &[(Modifiers::NONE, Key::ArrowRight)]), |a| v0(a).pb.frame);
         let mid = app.views[0].scene_rect.center();
-        round_trip(
+        view_action(
             &ctx,
             &mut app,
             "camera (right drag = orbit)",
             |c, a| drag_with(c, a, mid, mid + egui::vec2(80.0, 30.0), egui::PointerButton::Secondary),
             |a| v0(a).cam,
-            "Undo · Camera",
         );
-        round_trip(&ctx, &mut app, "selection", |_, a| label_click(a, 1, false), |a| sel(a), "Undo · Selection M");
-        round_trip(&ctx, &mut app, "range", |c, a| run_frame(c, a, &[(Modifiers::NONE, Key::V)]), |a| v0(a).range, "Undo · Range cleared");
+        view_action(&ctx, &mut app, "selection", |_, a| label_click(a, 1, false), |a| sel(a));
+        view_action(&ctx, &mut app, "range", |c, a| run_frame(c, a, &[(Modifiers::NONE, Key::V)]), |a| v0(a).range);
         idle(&ctx, &mut app);
         let p = plate_middle(&app, 0, 0);
-        round_trip(&ctx, &mut app, "plate", |c, a| { click_at(c, a, p); }, |a| v0(a).plate, "Undo · Plate none");
-        round_trip(&ctx, &mut app, "speed", |_, a| a.views[0].pb.speed = 2.0, |a| v0(a).pb.speed, "Undo · Speed 1x");
-        round_trip(&ctx, &mut app, "Labeling folds", |_, a| {
+        view_action(&ctx, &mut app, "plate", |c, a| { click_at(c, a, p); }, |a| v0(a).plate);
+        view_action(&ctx, &mut app, "speed", |_, a| a.views[0].pb.speed = 2.0, |a| v0(a).pb.speed);
+        view_action(&ctx, &mut app, "Labeling folds", |_, a| {
             // (A group's fold arrow: open ↔ folded.)
             let c = &mut a.views[0].labels.collapsed;
             if !c.remove(&0) {
                 c.insert(0);
             }
-        }, |a| v0(a).labels.collapsed.clone().into_iter().collect::<Vec<_>>(), "Undo · Labeling");
-        round_trip(&ctx, &mut app, "display option", |_, a| a.settings.scene.grid = !a.settings.scene.grid, |a| a.settings.scene.grid, "Undo · Display");
-        let opacity = app.settings.graph_opacity;
-        round_trip(&ctx, &mut app, "graph opacity", |_, a| a.settings.graph_opacity = 40, |a| a.settings.graph_opacity, &format!("Undo · Opacity {opacity}%"));
-        round_trip(&ctx, &mut app, "layout (Ctrl+B)", |c, a| run_frame(c, a, &[(ctrl(), Key::B)]), |a| (dock::shape(&a.dock), a.hidden.clone()), "Undo · Layout");
+        }, |a| v0(a).labels.collapsed.clone().into_iter().collect::<Vec<_>>());
+        view_action(&ctx, &mut app, "display option", |_, a| a.settings.scene.grid = !a.settings.scene.grid, |a| a.settings.scene.grid);
+        view_action(&ctx, &mut app, "graph opacity", |_, a| a.settings.graph_opacity = 40, |a| a.settings.graph_opacity);
+        view_action(&ctx, &mut app, "layout (Ctrl+B)", |c, a| run_frame(c, a, &[(ctrl(), Key::B)]), |a| (dock::shape(&a.dock), a.hidden.clone()));
         let _dir_guard = comment_dir("undo_folder");
         let dir = _dir_guard.to_path_buf();
         round_trip(&ctx, &mut app, "saved folder", |_, a| { a.open_workspace(dir.clone()); }, |a| a.workspace.roots().to_vec(), "Undo · ");
         assert!(note(&app).ends_with("Folders"), "{}", note(&app));
         // Each was one action of its own: these 11 and nothing else.
-        assert_eq!(steps(&app, 0), (n0 + 11, 0), "{:?}", app.history.kinds());
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (n0 + 11, (1, 0)), "{:?}", app.history.actions);
     }
 
     #[test]
-    fn moves_in_a_row_are_one_action_arrows_a_seek_drag_and_a_play_run() {
+    fn a_seek_drag_and_a_play_run_are_one_action_each_and_ctrl_z_stops_playback() {
         let ctx = egui::Context::default();
         let mut app = one_view(&ctx);
         app.quiet();
         let frame = |app: &TakViewerApp| app.views[0].pb.frame;
-        // 30 arrow presses (frames 0–9: right 9, left 7, right 14): one action.
-        for (key, n) in [(Key::ArrowRight, 9), (Key::ArrowLeft, 7), (Key::ArrowRight, 14)] {
-            for _ in 0..n {
-                run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
-            }
-        }
-        assert_eq!((frame(&app), steps(&app, 0)), (9, (1, 0)));
-        undo_key(&ctx, &mut app);
-        assert_eq!((frame(&app), note(&app).as_str()), (0, "Undo · Frame 0"));
-        redo_key(&ctx, &mut app);
-        assert_eq!((frame(&app), note(&app).as_str()), (9, "Redo · Frame 9"));
-        // A seek drag: one action (after a redo nothing merges into the old one).
+        // A seek drag: one action.
         let bar = Bar::of(&app, 0);
         drag(&ctx, &mut app, bar.seek(2.0), bar.seek(6.0));
-        assert_eq!((frame(&app), steps(&app, 0)), (6, (2, 0)));
-        undo_key(&ctx, &mut app);
-        assert_eq!(frame(&app), 9);
+        assert_eq!((frame(&app), app.history.actions.len()), (6, 1));
+        app.views[0].pb.set_frame(9, 0.0);
+        app.quiet();
         // Something else in between, then a play run (Space … Space): one action.
         label_click(&mut app, 1, false);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Space)]);
@@ -9627,27 +9544,25 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Space)]);
         let stopped = frame(&app);
         assert!(!app.views[0].pb.playing && stopped != 9, "it played: {stopped}");
-        assert_eq!(app.history.kinds(), vec!["Frame", "Selection", "Frame"]);
-        undo_key(&ctx, &mut app);
-        assert_eq!((frame(&app), note(&app).as_str()), (9, "Undo · Frame 9"));
-        // Ctrl+Z while playing stops playback; the run so far is the action it undoes.
+        assert_eq!(app.history.actions, vec!["Frame", "Selection", "Frame"]);
+        // Ctrl+Z while playing stops playback; the frame it reached stays.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Space)]);
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.playing, frame(&app), steps(&app, 0)), (false, 9, (2, 1)));
-        // A move that changes nothing (End at the last frame) adds nothing and keeps the redo side.
+        let reached = frame(&app);
+        assert!(!app.views[0].pb.playing && reached != stopped, "it played on: {reached}");
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!((frame(&app), steps(&app, 0)), (reached, (0, 0)));
+        // A move that changes nothing (End at the last frame) adds nothing.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::End)]);
-        assert_eq!(steps(&app, 0), (2, 1));
-        // Moving away and back again (merged) is no action either; the redo side went with the
-        // first move, as with any new action.
-        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowLeft)]);
-        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowRight)]);
-        assert_eq!((frame(&app), steps(&app, 0)), (9, (2, 0)));
+        let n = app.history.actions.len();
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::End)]);
+        assert_eq!((frame(&app), app.history.actions.len()), (9, n));
     }
 
     #[test]
-    fn actions_of_two_views_and_the_app_go_back_and_forward_in_the_order_done() {
+    fn actions_of_two_views_and_the_app_are_seen_in_the_order_done() {
         let ctx = egui::Context::default();
         let mut app = two_views(&ctx);
         app.quiet();
@@ -9658,24 +9573,11 @@ mod tests {
         label_click(&mut app, 0, false);
         app.activate(0);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
-        let opacity = app.settings.graph_opacity;
         app.settings.graph_opacity = 30;
         frame_with(&ctx, &mut app, vec![]);
-        assert_eq!(app.history.kinds(), vec!["Frame", "Selection", "Range", "Options"]);
+        assert_eq!(app.history.actions, vec!["Frame", "Frame", "Selection", "Range", "Options"]);
         let state = |app: &TakViewerApp| (app.views[0].pb.frame, app.views[1].selected.len(), app.views[0].range, app.settings.graph_opacity);
-        let all = state(&app);
-        assert_eq!(all, (2, 1, Some((2, 2)), 30));
-        let back = [(2, 1, Some((2, 2)), opacity), (2, 1, None, opacity), (2, 0, None, opacity), (0, 0, None, opacity)];
-        for want in back {
-            undo_key(&ctx, &mut app);
-            assert_eq!(state(&app), want, "{}", note(&app));
-        }
-        assert_eq!(note(&app), "Undo · Frame 0");
-        for want in back.iter().rev().skip(1).chain([&all]) {
-            redo_key(&ctx, &mut app);
-            assert_eq!(&state(&app), want, "{}", note(&app));
-        }
-        assert_eq!(note(&app), "Redo · Opacity 30%");
+        assert_eq!(state(&app), (2, 1, Some((2, 2)), 30));
     }
 
     /// The file view `k` is reading arrives (a small sample with its path, markers M and N)
@@ -9765,7 +9667,7 @@ mod tests {
     }
 
     #[test]
-    fn undoing_an_open_shows_the_file_before_again_and_its_actions_come_back_once_it_is_read() {
+    fn a_step_of_a_file_waits_until_the_file_is_open_and_read_again() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("undo_open");
         let dir = _dir_guard.to_path_buf();
@@ -9793,73 +9695,36 @@ mod tests {
         arrive(&ctx, &mut app, 0);
         assert_eq!((app.views[0].path(), ids(&app)), (Some(b.as_path()), vec![]));
         // (Since v0.17.1 a new comment is selected in the same action: Comment+Selection.)
-        assert_eq!(app.history.kinds(), vec!["Layout", "Frame", "Selection", "Comment+Selection", "Layout"]);
-        // Ctrl+Z: a.tak is read again; while it comes, Ctrl+Z waits and drops nothing.
+        assert_eq!(app.history.actions, vec!["Layout", "Frame", "Frame", "Frame", "Selection", "Comment+Selection", "Layout"]);
+        assert_eq!(app.history.kinds(), vec!["Comment+Selection"]);
+        // No view shows a.takm: Ctrl+Z says so and drops nothing.
         undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].target(), note(&app).as_str()), (Some(a.as_path()), "Undo · Open a.takm"));
+        assert_eq!((app.views[0].path(), steps(&app, 0)), (Some(b.as_path()), (1, 0)));
+        assert_eq!(note(&app), "a.takm 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요.");
+        // Open again: while it is read, Ctrl+Z waits and drops nothing.
+        app.open(&ctx, a.clone());
         undo_key(&ctx, &mut app);
-        assert_eq!((note(&app).as_str(), steps(&app, 0)), ("a.takm 파일을 다 읽은 뒤 다시 해 주세요.", (4, 1)));
+        assert_eq!((note(&app).as_str(), steps(&app, 0)), ("a.takm 파일을 다 읽은 뒤 다시 해 주세요.", (1, 0)));
         arrive(&ctx, &mut app, 0);
         // Back at its remembered spot, its comments read again from the file (same ids).
         assert_eq!((app.views[0].pb.frame, sel(&app), ids(&app)), (3, (vec![0], Some(0)), vec![1, 2, 3]));
-        assert_eq!(steps(&app, 0), (4, 1), "showing it again is no action");
+        assert_eq!(steps(&app, 0), (1, 0), "showing it again is no step");
         undo_key(&ctx, &mut app);
         assert_eq!((ids(&app), note(&app).as_str()), (vec![1, 2], "Undo · Comment 3 removed"));
         until_saved(&ctx, &mut app);
-        assert!(app.comment_failed.is_empty(), "the undo event must be saved before closing the file");
-        undo_key(&ctx, &mut app);
-        assert_eq!(sel(&app), (vec![], None));
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.frame, note(&app).as_str()), (0, "Undo · Frame 0"));
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].target(), note(&app).as_str()), (None, "Undo · Close a.takm"));
-        // And all forward again.
+        assert!(app.comment_failed.is_empty(), "the undo event must be saved");
+        // And forward again.
         redo_key(&ctx, &mut app);
-        assert_eq!(note(&app), "Redo · Open a.takm");
-        redo_key(&ctx, &mut app);
-        assert_eq!(note(&app), "a.takm 파일을 다 읽은 뒤 다시 해 주세요.");
-        arrive(&ctx, &mut app, 0);
-        for _ in 0..3 {
-            redo_key(&ctx, &mut app);
-        }
+        assert_eq!(steps(&app, 0), (1, 0));
         assert_eq!((app.views[0].pb.frame, sel(&app), ids(&app)), (3, (vec![0], Some(0)), vec![1, 2, 3]));
         until_saved(&ctx, &mut app);
-        assert!(app.comment_failed.is_empty(), "the redo event must be saved before switching files");
-        redo_key(&ctx, &mut app);
-        arrive(&ctx, &mut app, 0);
-        assert_eq!((app.views[0].path(), steps(&app, 0)), (Some(b.as_path()), (5, 0)));
-        until_saved(&ctx, &mut app);
+        assert!(app.comment_failed.is_empty(), "the redo event must be saved");
         let kinds: Vec<String> = file_events(&dir).iter().map(|e| format!("{} {}", e.kind.as_str(), e.id)).collect();
         assert_eq!(kinds, vec!["add 1", "add 2", "add 3", "delete 3", "add 3"]);
     }
 
     #[test]
-    fn an_action_on_a_file_that_is_gone_is_dropped_and_the_same_key_goes_on() {
-        let ctx = egui::Context::default();
-        let _dir_guard = comment_dir("undo_gone");
-        let dir = _dir_guard.to_path_buf();
-        let f = take_files(&dir, &["a.tak", "b.tak"]);
-        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-        app.hold_loads = true;
-        frame_with(&ctx, &mut app, vec![]);
-        app.open(&ctx, f[0].clone());
-        frame_with(&ctx, &mut app, vec![]);
-        arrive(&ctx, &mut app, 0);
-        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowRight)]);
-        app.open(&ctx, f[1].clone());
-        frame_with(&ctx, &mut app, vec![]);
-        arrive(&ctx, &mut app, 0);
-        assert_eq!(app.history.kinds(), vec!["Layout", "Frame", "Layout"]);
-        std::fs::remove_file(&f[0]).unwrap();
-        // Showing a.tak again cannot be done, nor its frame move: both dropped, and the same
-        // Ctrl+Z takes the next one (the first open: the view had no file).
-        undo_key(&ctx, &mut app);
-        assert_eq!((note(&app).as_str(), steps(&app, 0)), ("Undo · Close b.tak · 2 skipped", (0, 1)));
-        assert_eq!(app.views[0].target(), None);
-    }
-
-    #[test]
-    fn undo_and_redo_keep_four_views_at_most_and_share_repeated_files() {
+    fn opens_and_closes_are_one_action_each_keep_four_views_at_most_and_share_repeated_files() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("undo_views");
         let dir = _dir_guard.to_path_buf();
@@ -9897,23 +9762,8 @@ mod tests {
         arrive_all(&ctx, &mut app);
         let end: Vec<Option<PathBuf>> = (0..MAX_VIEWS).map(|k| app.views[k].target().map(Path::to_path_buf)).collect();
         assert_eq!(end, vec![Some(f[3].clone()), Some(f[1].clone()), Some(f[2].clone()), Some(f[4].clone())]);
-        let n = steps(&app, 0).0;
-        assert_eq!(n, 7, "{:?}", app.history.kinds());
-        for _ in 0..n {
-            undo_key(&ctx, &mut app);
-            check(&app);
-            arrive_all(&ctx, &mut app);
-            check(&app);
-        }
-        assert_eq!((app.open_views(), app.views[0].target(), steps(&app, 0)), (vec![0], None, (0, n)));
-        for _ in 0..n {
-            redo_key(&ctx, &mut app);
-            check(&app);
-            arrive_all(&ctx, &mut app);
-            check(&app);
-        }
-        let again: Vec<Option<PathBuf>> = (0..MAX_VIEWS).map(|k| app.views[k].target().map(Path::to_path_buf)).collect();
-        assert_eq!((again, steps(&app, 0)), (end, (n, 0)));
+        check(&app);
+        assert_eq!((app.history.actions.len(), steps(&app, 0)), (7, (0, 0)), "{:?}", app.history.actions);
     }
 
     #[test]
@@ -9929,49 +9779,9 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::V)]);
         app.settings.scene.grid = !app.settings.scene.grid;
         run_frame(&ctx, &mut app, &[(ctrl(), Key::B)]);
-        assert_eq!(steps(&app, 0), (0, 0));
+        assert!(app.history.actions.is_empty());
         undo_key(&ctx, &mut app);
         assert_eq!((app.views[0].pb.frame, sel(&app).0, app.views[0].range), (3, vec![1], Some((3, 3))), "nothing undone");
-    }
-
-    #[test]
-    fn the_settings_after_undo_equal_what_putting_things_back_by_hand_saves() {
-        let ctx = egui::Context::default();
-        let saved = |app: &mut TakViewerApp| {
-            app.sync_settings();
-            let mut settings = app.settings.clone();
-            let layout = dock::shape(settings.layout.as_ref().unwrap());
-            settings.layout = None;
-            (ron::to_string(&settings).unwrap(), layout)
-        };
-        let mut by_hand = one_view(&ctx);
-        let mut undone = one_view(&ctx);
-        let grid = by_hand.settings.scene.grid;
-        let opacity = by_hand.settings.graph_opacity;
-        let start = saved(&mut by_hand);
-        for app in [&mut by_hand, &mut undone] {
-            app.quiet();
-            run_frame(&ctx, app, &[(ctrl(), Key::B)]);
-            app.settings.scene.grid = !grid;
-            frame_with(&ctx, app, vec![]);
-            app.settings.graph_opacity = 40;
-            frame_with(&ctx, app, vec![]);
-            run_frame(&ctx, app, &[(Modifiers::NONE, Key::ArrowRight)]);
-        }
-        assert_ne!(saved(&mut by_hand), start);
-        run_frame(&ctx, &mut by_hand, &[(Modifiers::NONE, Key::ArrowLeft)]);
-        by_hand.settings.graph_opacity = opacity;
-        frame_with(&ctx, &mut by_hand, vec![]);
-        by_hand.settings.scene.grid = grid;
-        frame_with(&ctx, &mut by_hand, vec![]);
-        run_frame(&ctx, &mut by_hand, &[(ctrl(), Key::B)]);
-        for _ in 0..4 {
-            undo_key(&ctx, &mut undone);
-        }
-        frame_with(&ctx, &mut by_hand, vec![]);
-        frame_with(&ctx, &mut undone, vec![]);
-        assert_eq!(saved(&mut undone), saved(&mut by_hand));
-        assert_eq!(saved(&mut undone), start);
     }
 
     // ───────────── COMMENTS pane (v0.17.0, Comment plan step 4; v0.17.1 select · edit) ─────────────
@@ -10156,30 +9966,22 @@ mod tests {
         two_comments_on_disk(&dir);
         let mut app = comments_tab_app(&ctx, &dir, false);
         assert_eq!(shown_ids(&ctx, &mut app), vec![1, 2], "first: # from the small end");
-        // Frames ▲, then ▼: each click one action, undone one by one.
+        // Frames ▲, then ▼: each click one action.
         let h = header(&ctx, &mut app, "Frames");
         tap(&ctx, &mut app, h);
         let h = header(&ctx, &mut app, "Frames ▲");
         tap(&ctx, &mut app, h);
         assert_eq!(app.comment_sort, comment_list::Sort { key: comment_list::SortKey::Frames, desc: true });
         assert_eq!(shown_ids(&ctx, &mut app), vec![2, 1]);
-        assert_eq!(app.history.kinds(), vec!["Sort", "Sort"]);
-        undo_key(&ctx, &mut app);
-        assert_eq!(note(&app), "Undo · Sort Frames ▲");
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.comment_sort, note(&app).as_str()), (comment_list::Sort::default(), "Undo · Sort # ▲"));
-        redo_key(&ctx, &mut app);
+        assert_eq!(app.history.actions, vec!["Sort", "Sort"]);
         // A single row click (v0.27.3): the comment and its markers selected, the frame stays;
         // one action.
         let [_, row, _, _] = cells_of(&ctx, &mut app, 1);
         tap(&ctx, &mut app, row);
         assert_eq!((app.views[0].pb.frame, sel(&app), picked(&app)), (0, (vec![0, 1], Some(1)), Some(1)));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Selection"));
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.frame, sel(&app), picked(&app)), (0, (vec![], None), None));
+        assert_eq!(app.history.actions[2..], ["Selection"]);
         // A double click on its `#` = the band block's click: the comment selected, first
-        // frame + its markers, one action (with the selection its first click made).
-        let n = app.history.undo.len();
+        // frame + its markers (here selected already, so only the frame moves).
         let number = comment_list::id_point(row_of(&ctx, &mut app, 1));
         double_click(&ctx, &mut app, number);
         let _band_guard = comment_dir("tab_list_band");
@@ -10190,11 +9992,9 @@ mod tests {
         tap(&ctx, &mut band, bar.band(4.6));
         assert_eq!((app.views[0].pb.frame, sel(&app), picked(&app)), (band.views[0].pb.frame, sel(&band), picked(&band)), "same as the band");
         assert_eq!((app.views[0].pb.frame, sel(&app), picked(&app)), (3, (vec![0, 1], Some(1)), Some(1)));
-        assert_eq!(app.history.undo.len(), n + 1, "one action: {:?}", app.history.kinds());
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Frame+Selection"));
-        assert_eq!(band.history.kinds(), vec!["Frame+Selection"]);
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.frame, sel(&app), picked(&app)), (0, (vec![], None), None));
+        assert_eq!(app.history.actions[3..], ["Frame"], "one action");
+        assert_eq!(band.history.actions, vec!["Frame+Selection"]);
+        assert_eq!((steps(&app, 0), steps(&band, 0)), ((0, 0), (0, 0)));
         // ✕ = the band's right click: a delete line, the same note, undone. Deleting the
         // selected comment lets go of it in the same action; Ctrl+Z brings both back.
         let [_, row, _, del] = cells_of(&ctx, &mut app, 2);
@@ -10202,7 +10002,7 @@ mod tests {
         assert_eq!(picked(&app), Some(2));
         tap(&ctx, &mut app, del);
         assert_eq!((ids(&app), note(&app).as_str(), picked(&app)), (vec![1], "Comment 2 deleted · Ctrl+Z", None));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Comment+Selection"));
+        assert_eq!(app.history.kinds(), vec!["Comment+Selection"]);
         undo_key(&ctx, &mut app);
         assert_eq!((ids(&app), picked(&app)), (vec![1, 2], Some(2)));
         until_saved(&ctx, &mut app);
@@ -10229,7 +10029,7 @@ mod tests {
         let f = app.views[0].pb.frame;
         assert!(app.views[0].pb.playing && (1500..2400).contains(&f), "still playing: {f}");
         assert_eq!(state(&app), (Some(2), (vec![1], Some(1))));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Selection"));
+        assert_eq!(app.history.actions.last().map(String::as_str), Some("Selection"));
         // A double click on Markers / Frames / Comment: the edit, still playing, no move.
         let [m1, f1, t1, _] = cells_of(&ctx, &mut app, 1);
         for (at, field) in [(m1, Field::Markers), (f1, Field::Frames), (t1, Field::Text)] {
@@ -10242,42 +10042,36 @@ mod tests {
         }
         assert_eq!(state(&app), (Some(1), (vec![0], Some(0))), "the first click selected it");
         // A double click on `#` of row 2 while playing: playback stops at its first frame,
-        // comment 2 and N selected; with the selection of its first click one action.
-        let n = app.history.undo.len();
-        let before = (app.history.kinds(), state(&app));
+        // comment 2 and N selected: its first click selects, the second moves.
+        let n = app.history.actions.len();
         let number = comment_list::id_point(row_of(&ctx, &mut app, 2));
         double_click(&ctx, &mut app, number);
         assert_eq!((app.views[0].pb.frame, app.views[0].pb.playing), (2500, false));
         assert_eq!(state(&app), (Some(2), (vec![1], Some(1))));
-        assert_eq!(app.history.undo.len(), n + 1, "one action: {:?} after {:?}", app.history.kinds(), before.0);
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Frame+Selection"));
-        // One Ctrl+Z: the frame from before the playing, comment 1 selected again; Ctrl+Y again.
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.frame, state(&app)), (1500, before.1.clone()));
-        assert!(note(&app).starts_with("Undo · Frame 1500"), "{}", note(&app));
-        redo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.frame, state(&app)), (2500, (Some(2), (vec![1], Some(1)))));
-        // Paused: a single click is one selection action; Ctrl+Z puts the selection back only.
+        assert_eq!(app.history.actions[n..], ["Selection", "Frame"]);
+        // Paused: a single click is one selection action.
         let [_, row1, _, _] = cells_of(&ctx, &mut app, 1);
         tap(&ctx, &mut app, row1);
         assert_eq!((app.views[0].pb.frame, state(&app)), (2500, (Some(1), (vec![0], Some(0)))));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Selection"));
-        undo_key(&ctx, &mut app);
+        assert_eq!(app.history.actions[n + 2..], ["Selection"]);
+        let [_, row2, _, _] = cells_of(&ctx, &mut app, 2);
+        tap(&ctx, &mut app, row2);
         assert_eq!((app.views[0].pb.frame, state(&app)), (2500, (Some(2), (vec![1], Some(1)))));
         // The `#` of the comment already selected: only the frame moves, one action.
         app.views[0].pb.set_frame(2700, 0.0);
         app.quiet();
-        let n = app.history.undo.len();
+        let n = app.history.actions.len();
         let number = comment_list::id_point(row_of(&ctx, &mut app, 2));
         double_click(&ctx, &mut app, number);
-        assert_eq!((app.views[0].pb.frame, app.history.undo.len()), (2500, n + 1));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Frame"));
+        assert_eq!(app.views[0].pb.frame, 2500);
+        assert_eq!(app.history.actions[n..], ["Frame"]);
         // The band block still goes there with one click (not part of the change).
         let bar = Bar::of(&app, 0);
         let at = egui::pos2(panels::x_of_frame(1100, 0, 2999, bar.left, bar.width), bar.band_y);
         tap(&ctx, &mut app, at);
         assert_eq!((app.views[0].pb.frame, state(&app)), (1000, (Some(1), (vec![0], Some(0)))));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Frame+Selection"));
+        assert_eq!(app.history.actions[n + 1..], ["Frame+Selection"]);
+        assert_eq!(steps(&app, 0), (0, 0));
         // The line at the top says what `#` does.
         let out = frame_with(&ctx, &mut app, vec![]);
         assert_eq!(text_rects(&out, "Comment 1 · Double-click # to jump · Double-click to edit").len(), 1);
@@ -10348,7 +10142,7 @@ mod tests {
         double_click(&ctx, &mut app, markers);
         assert_eq!(app.comment_edit.as_ref().map(|e| (e.id, e.field)), Some((1, Field::Markers)));
         assert_eq!((sel(&app), picked(&app)), ((vec![0, 1, 2], Some(0)), Some(1)), "the first click selected it and its markers");
-        let before_edit = app.history.kinds();
+        let before_edit = app.history.actions.clone();
         assert_eq!(before_edit, vec!["Selection"], "the first click selected; nothing moved (v0.27.3)");
         assert_eq!(app.views[0].pb.frame, 0, "a double click on a cell does not go to the comment");
         let out = frame_with(&ctx, &mut app, vec![]);
@@ -10369,13 +10163,13 @@ mod tests {
         let bar = Bar::of(&app, 0);
         tap(&ctx, &mut app, egui::pos2(bar.band(6.0).x, bar.seek_y));
         assert!(app.comment_edit.is_some());
-        assert_eq!(app.history.kinds().len(), before_edit.len() + 1, "only the frame move is an action");
+        assert_eq!(app.history.actions.len(), before_edit.len() + 1, "only the frame move is an action");
         assert_eq!(line_count(&dir), 2, "nothing written yet");
         // Enter: the comment has O only; one edit line; one action with the selection.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
         assert!(app.comment_edit.is_none());
         assert_eq!(comment(&app, 1).markers, vec!["O".to_owned()]);
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Comment+Selection"));
+        assert_eq!(app.history.kinds(), vec!["Comment+Selection"]);
         file_matches_memory(&ctx, &mut app, &dir);
         let ev = file_events(&dir);
         assert_eq!((ev.len(), ev[2].kind, ev[2].id, ev[2].markers.clone(), (ev[2].start, ev[2].end)), (3, comments::Kind::Edit, 1, vec!["O".to_owned()], (2, 5)));
@@ -10393,14 +10187,14 @@ mod tests {
         assert_eq!(comment(&app, 1).markers, vec!["M".to_owned(), "O".to_owned()]);
         // No change = no line, no action.
         until_saved(&ctx, &mut app);
-        let (lines, steps_now) = (line_count(&dir), steps(&app, 0));
+        let (lines, acts_now) = (line_count(&dir), app.history.actions.len());
         let [markers, ..] = cells_of(&ctx, &mut app, 1);
         double_click(&ctx, &mut app, markers);
-        let steps_edit = steps(&app, 0);
+        let acts_edit = (app.history.actions.len(), steps(&app, 0));
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
         until_saved(&ctx, &mut app);
-        assert_eq!((line_count(&dir), steps(&app, 0)), (lines, steps_edit));
-        assert!(steps_edit.0 <= steps_now.0 + 1, "at most the first click's selection");
+        assert_eq!((line_count(&dir), (app.history.actions.len(), steps(&app, 0))), (lines, acts_edit));
+        assert!(acts_edit.0 <= acts_now + 1, "at most the first click's selection");
         // Enter with nothing selected: a comment without markers (on purpose).
         let [markers, ..] = cells_of(&ctx, &mut app, 2);
         double_click(&ctx, &mut app, markers);
@@ -10438,7 +10232,7 @@ mod tests {
         app.quiet();
         let [markers, ..] = cells_of(&ctx, &mut app, 1);
         double_click(&ctx, &mut app, markers);
-        let (kinds, sel_start) = (app.history.kinds(), sel(&app));
+        let (kinds, sel_start) = (app.history.actions.clone(), sel(&app));
         label_click(&mut app, 0, true);
         label_click(&mut app, 2, true);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowRight)]);
@@ -10447,17 +10241,18 @@ mod tests {
         assert_eq!((sel(&app), picked(&app), app.views[0].range), (sel_start, Some(1), Some((1, 2))));
         let mut want = kinds;
         want.push("Frame".into());
-        assert_eq!(app.history.kinds(), want, "only the frame key is an action");
+        assert_eq!(app.history.actions, want, "only the frame key is an action");
+        assert_eq!(steps(&app, 0), (0, 0), "nothing to undo");
         assert_eq!(line_count(&dir), 2);
         // M, Ctrl+Z and Ctrl+Y do nothing during an edit; frame keys still work.
         double_click(&ctx, &mut app, markers);
-        let (ids_now, steps_now) = (ids(&app), steps(&app, 0));
+        let (ids_now, acts_now) = (ids(&app), app.history.actions.len());
         assert!(app.comment_ready(0).is_err(), "the Comment button is greyed out");
         let f = app.views[0].pb.frame;
         for k in [(Modifiers::NONE, Key::M), (ctrl(), Key::Z), (ctrl(), Key::Y)] {
             run_frame(&ctx, &mut app, &[k]);
         }
-        assert_eq!((ids(&app), steps(&app, 0), app.hold.is_none()), (ids_now, steps_now, true));
+        assert_eq!((ids(&app), app.history.actions.len(), app.hold.is_none()), (ids_now, acts_now, true));
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowRight)]);
         assert_eq!(app.views[0].pb.frame, f + 1);
         assert!(app.comment_edit.is_some());
@@ -10486,12 +10281,12 @@ mod tests {
         // Another row: the edit is stored (one action), then that row is clicked as usual.
         double_click(&ctx, &mut app, markers);
         label_click(&mut app, 0, true);
-        let kinds = app.history.kinds();
+        let n = app.history.actions.len();
         let [_, row2, _, _] = cells_of(&ctx, &mut app, 2);
         tap(&ctx, &mut app, row2);
         assert!(app.comment_edit.is_none());
         assert_eq!((sel(&app), picked(&app), comment(&app, 1).markers.len()), ((vec![1], Some(1)), Some(2), 2));
-        assert_eq!(app.history.kinds().len(), kinds.len() + 2);
+        assert_eq!((app.history.actions.len(), app.history.kinds().len()), (n + 2, 1));
         until_saved(&ctx, &mut app);
         assert_eq!(line_count(&dir), 3);
         // A click on the edited row itself keeps the edit.
@@ -10658,7 +10453,7 @@ mod tests {
         double_click(&ctx, &mut app, frames);
         assert_eq!(app.comment_edit.as_ref().map(|e| e.field), Some(Field::Frames));
         assert_eq!(app.views[0].pb.frame, 1500);
-        let kinds = app.history.kinds();
+        let kinds = app.history.actions.clone();
         let (s, e) = frame_boxes_of(&ctx, &mut app, 1);
         // Start box 40 pt up: +40, the view is at that frame while the button is still down,
         // and the band block of comment 1 is drawn from 1040.
@@ -10674,7 +10469,7 @@ mod tests {
         assert_eq!((boxes_text(&app).0.as_str(), app.views[0].pb.frame), ("990", 990));
         let_go(&ctx, &mut app, s.center() - up * 10.0);
         assert!(app.comment_edit.is_some(), "letting go does not end the edit");
-        assert_eq!(app.history.kinds(), kinds, "nothing recorded while the edit is on");
+        assert_eq!(app.history.actions, kinds, "nothing recorded while the edit is on");
         // End box with Shift: 8 pt up = +80; 3 pt right = +30.
         press_and_move(&ctx, &mut app, e.center(), e.center() + up * 8.0 + egui::vec2(3.0, 0.0), true);
         let out = frame_with(&ctx, &mut app, vec![]);
@@ -10682,7 +10477,7 @@ mod tests {
         assert_eq!(app.views[0].pb.frame, 1310, "the view follows the end box too");
         assert!(block(&out, 990, 1310));
         let_go(&ctx, &mut app, e.center() + up * 8.0 + egui::vec2(3.0, 0.0));
-        assert_eq!(app.history.kinds(), kinds);
+        assert_eq!(app.history.actions, kinds);
         // A plain click still puts the caret in the box for typing.
         tap(&ctx, &mut app, e.center());
         assert!(ctx.wants_keyboard_input(), "a click without a drag types");
@@ -10695,16 +10490,16 @@ mod tests {
         assert_eq!((comment(&app, 1).start, comment(&app, 1).end, app.views[0].pb.frame), (990, 1305, 1310));
         let mut want = kinds.clone();
         want.push("Comment+Frame".into());
-        assert_eq!(app.history.kinds(), want);
+        assert_eq!(app.history.actions, want);
         until_saved(&ctx, &mut app);
         let last = file_events(&dir).pop().unwrap();
         assert_eq!((last.kind, last.id, last.start, last.end), (comments::Kind::Edit, 1, 990, 1305));
         file_matches_memory(&ctx, &mut app, &dir);
-        // One Ctrl+Z: the comment and the frame as before the edit; Ctrl+Y: both again.
+        // One Ctrl+Z: the comment and the frame as before the edit; Ctrl+Y: again.
         undo_key(&ctx, &mut app);
         assert_eq!((comment(&app, 1).start, comment(&app, 1).end, app.views[0].pb.frame), (1000, 1200, 1500));
         assert!(note(&app).contains("Comment 1 edited") && note(&app).contains("Frame 1500"), "{}", note(&app));
-        assert_eq!(app.history.kinds(), kinds);
+        assert_eq!(steps(&app, 0), (0, 1));
         redo_key(&ctx, &mut app);
         assert_eq!((comment(&app, 1).start, comment(&app, 1).end, app.views[0].pb.frame), (990, 1305, 1310));
         until_saved(&ctx, &mut app);
@@ -10721,7 +10516,7 @@ mod tests {
         let [_, frames, _, _] = cells_of(&ctx, &mut app, 1);
         double_click(&ctx, &mut app, frames);
         assert_eq!(app.views[0].pb.frame, 1500, "a double click on a cell does not move (v0.27.3)");
-        let kinds = app.history.kinds();
+        let kinds = app.history.actions.clone();
         until_saved(&ctx, &mut app);
         let lines = line_count(&dir);
         let (s, e) = frame_boxes_of(&ctx, &mut app, 1);
@@ -10744,20 +10539,17 @@ mod tests {
         press_and_move(&ctx, &mut app, e.center(), e.center() + up * 200.0, true);
         assert_eq!((boxes_text(&app).1.as_str(), app.views[0].pb.frame), ("2999", 2999));
         let_go(&ctx, &mut app, e.center() + up * 200.0);
-        assert_eq!(app.history.kinds(), kinds);
+        assert_eq!(app.history.actions, kinds);
         // Esc: the numbers and the frame as before the dragging, no line, nothing to undo.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![]);
         assert!(app.comment_edit.is_none());
         assert_eq!((comment(&app, 1).start, comment(&app, 1).end, app.views[0].pb.frame), (1000, 1200, 1500));
-        assert_eq!(app.history.kinds(), kinds, "a cancelled edit leaves nothing to undo");
+        assert_eq!((&app.history.actions, steps(&app, 0)), (&kinds, (0, 0)), "a cancelled edit leaves nothing to undo");
         until_saved(&ctx, &mut app);
         assert_eq!(line_count(&dir), lines);
-        // The next Ctrl+Z is the action before the edit (the first click: comment 1 selected).
         assert_eq!((picked(&app), sel(&app)), (Some(1), (vec![0], Some(0))));
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].pb.frame, picked(&app), sel(&app)), (1500, None, (vec![], None)));
     }
 
     #[test]
@@ -10768,7 +10560,8 @@ mod tests {
         let mut app = long_tab_app(&ctx, &dir);
         let (up, right) = (egui::vec2(0.0, -1.0), egui::vec2(1.0, 0.0));
         let hot = || ctx.read_response(panels::frame_box_id(0).with("hot")).expect("the frame box is drawn").rect;
-        let n = app.history.undo.len();
+        let n = app.history.actions.len();
+        let back = |app: &mut TakViewerApp| { app.views[0].pb.set_frame(1500, ctx.input(|i| i.time)); app.quiet(); };
         // 40 pt up = 40 frames later, while the button is down.
         let b = hot();
         press_and_move(&ctx, &mut app, b.center(), b.center() + up * 40.0, false);
@@ -10776,9 +10569,8 @@ mod tests {
         move_to(&ctx, &mut app, b.center() + up * 40.0, b.center() + up * 40.0 - right * 15.0, false);
         assert_eq!(app.views[0].pb.frame, 1525, "left = earlier");
         let_go(&ctx, &mut app, b.center() + up * 40.0 - right * 15.0);
-        assert_eq!(app.history.undo.len(), n + 1, "one drag = one action: {:?}", app.history.kinds());
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].pb.frame, 1500, "Ctrl+Z: the frame before the drag");
+        assert_eq!(app.history.actions[n..], ["Frame"], "one drag = one action");
+        back(&mut app);
         // A playing view pauses when the drag starts (from the frame it had reached then).
         idle(&ctx, &mut app);
         app.views[0].pb.play(ctx.input(|i| i.time));
@@ -10790,8 +10582,8 @@ mod tests {
         }
         assert_eq!(app.views[0].pb.frame, f, "still paused");
         let_go(&ctx, &mut app, b.center() + up * 40.0);
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].pb.frame, 1500, "Ctrl+Z: the frame before playing and dragging");
+        assert_eq!(app.history.actions[n..], ["Frame", "Frame"], "playing and dragging = one action");
+        back(&mut app);
         // Shift: 10 frames a point; the ends hold.
         let b = hot();
         press_and_move(&ctx, &mut app, b.center(), b.center() - up * 8.0, true);
@@ -10835,11 +10627,11 @@ mod tests {
         // App keys do nothing while it does (M, Space, →, V, Ctrl+Z, Ctrl+Y).
         app.views[0].range = Some((1, 2));
         app.quiet();
-        let before = (app.views[0].pb.frame, app.views[0].pb.playing, app.views[0].range, ids(&app), steps(&app, 0));
+        let before = (app.views[0].pb.frame, app.views[0].pb.playing, app.views[0].range, ids(&app), app.history.actions.len());
         for (m, k) in [(Modifiers::NONE, Key::M), (Modifiers::NONE, Key::Space), (Modifiers::NONE, Key::ArrowRight), (Modifiers::NONE, Key::V), (ctrl(), Key::Z), (ctrl(), Key::Y)] {
             run_frame(&ctx, &mut app, &[(m, k)]);
         }
-        assert_eq!((app.views[0].pb.frame, app.views[0].pb.playing, app.views[0].range, ids(&app), steps(&app, 0)), before, "no app key fired");
+        assert_eq!((app.views[0].pb.frame, app.views[0].pb.playing, app.views[0].range, ids(&app), app.history.actions.len()), before, "no app key fired");
         assert!(app.hold.is_none());
         // Type (pasted line break, comma, quotes, Korean), Enter: saved as one line.
         frame_with(&ctx, &mut app, vec![egui::Event::Text("교정, \"swap\"\nnext".into())]);
@@ -10852,13 +10644,13 @@ mod tests {
         // Esc in the box only cancels it: no line, no action, the range stays.
         let [_, _, cell2, _] = cells_of(&ctx, &mut app, 2);
         double_click(&ctx, &mut app, cell2);
-        let kinds_after_click = app.history.kinds();
+        let kinds_after_click = app.history.actions.clone();
         frame_with(&ctx, &mut app, vec![egui::Event::Text("drop me".into())]);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
         frame_with(&ctx, &mut app, vec![]);
         assert!(app.comment_edit.is_none());
         assert_eq!((text(&app, 2), app.views[0].range), (String::new(), Some((1, 2))), "cancelled, and Esc did not clear the range");
-        assert_eq!(app.history.kinds(), kinds_after_click, "the cancelled note is no action");
+        assert_eq!(app.history.actions, kinds_after_click, "the cancelled note is no action");
         // Undo / redo of the note: an edit line each (old text / new text).
         for _ in 0..10 {
             if text(&app, 1).is_empty() {
@@ -11555,7 +11347,7 @@ mod tests {
         // Nothing selected: T does nothing.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::T)]);
         assert_eq!((type_of(&app, 1), type_of(&app, 2), line_count(&dir)), ("Keep this only".into(), String::new(), 2));
-        assert!(app.history.kinds().is_empty());
+        assert!(app.history.actions.is_empty());
         // Comment 2 selected (a row click): T goes round; back at none the presses cancel out.
         let [_, at, _, _] = cells_of(&ctx, &mut app, 2);
         tap(&ctx, &mut app, at);
@@ -11585,8 +11377,9 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowRight)]);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::T)]);
         assert_eq!(type_of(&app, 2), "Range bad");
-        let k = app.history.kinds();
-        assert_eq!(k[k.len() - 2..].to_vec(), vec!["Frame".to_owned(), "Comment".to_owned()]);
+        let k = &app.history.actions;
+        assert_eq!(k[k.len() - 2..], ["Frame", "Comment"]);
+        assert_eq!(app.history.kinds().len(), kinds.len() + 2, "a step of its own");
         // A held T repeats (egui marks the presses while it is down): only the real press counts.
         key_down(&ctx, &mut app, Key::T);
         assert_eq!(type_of(&app, 2), "File OK");
@@ -11753,7 +11546,7 @@ mod tests {
         let f0 = app.views[0].pb.frame;
         open_type_list(&ctx, &mut app, 2);
         assert_eq!(highlighted(&app).as_deref(), Some(""), "none: None highlighted");
-        let (lines, kinds, rev) = (line_count(&dir), app.history.kinds().len(), app.views[0].comments.list.revision());
+        let (lines, acts, rev) = (line_count(&dir), app.history.actions.len(), app.views[0].comments.list.revision());
         // Range OK: saved at once (one edit line, one action), the list closes; the click
         // does not reach the row under the list.
         let at = item_at(&ctx, &mut app, "Range OK");
@@ -11761,7 +11554,7 @@ mod tests {
         assert_eq!((list_open(&app), type_of(&app, 2).as_str()), (None, "Range OK"));
         assert_eq!((picked(&app), app.views[0].pb.frame), (Some(2), f0), "the row under the list got nothing");
         assert_eq!(note(&app), "Comment 2 · Range OK");
-        assert_eq!(app.history.kinds().len(), kinds + 1);
+        assert_eq!(app.history.actions.len(), acts + 1);
         assert_eq!(app.history.kinds().last().map(String::as_str), Some("Comment"));
         assert!(app.views[0].comments.list.revision() != rev, "the list and the band are made again");
         until_saved(&ctx, &mut app);
@@ -11779,11 +11572,11 @@ mod tests {
         file_matches_memory(&ctx, &mut app, &dir);
         // The same type again: no line, no action; the list closes.
         open_type_list(&ctx, &mut app, 2);
-        let (lines, kinds) = (line_count(&dir), app.history.kinds().len());
+        let (lines, acts) = (line_count(&dir), app.history.actions.len());
         let at = item_at(&ctx, &mut app, "Range OK");
         tap(&ctx, &mut app, at);
         until_saved(&ctx, &mut app);
-        assert_eq!((list_open(&app), line_count(&dir), app.history.kinds().len()), (None, lines, kinds));
+        assert_eq!((list_open(&app), line_count(&dir), app.history.actions.len()), (None, lines, acts));
         // None takes the type off; File bad on another comment.
         open_type_list(&ctx, &mut app, 3);
         let at = item_at(&ctx, &mut app, "");
@@ -11804,7 +11597,7 @@ mod tests {
         typed_on_disk(&dir, &[(1, 1, ""), (2, 2, comments::TYPES.last().unwrap()), (3, 3, "Later kind")]);
         let mut app = comments_tab_app(&ctx, &dir, false);
         open_type_list(&ctx, &mut app, 2);
-        let (frame, lines, kinds) = (app.views[0].pb.frame, line_count(&dir), app.history.kinds().len());
+        let (frame, lines, acts) = (app.views[0].pb.frame, line_count(&dir), app.history.actions.len());
         // ↓ to None (stops there), ↑ ↑ to the penultimate type; the frame stays (↑ ↓ go to the list).
         let mut seen = vec![];
         for key in [Key::ArrowDown, Key::ArrowDown, Key::ArrowUp, Key::ArrowUp] {
@@ -11819,16 +11612,16 @@ mod tests {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
         until_saved(&ctx, &mut app);
         assert_eq!((list_open(&app), type_of(&app, 2).as_str()), (None, previous));
-        assert_eq!((line_count(&dir), app.history.kinds().len()), (lines + 1, kinds + 1));
+        assert_eq!((line_count(&dir), app.history.actions.len(), app.history.kinds().len()), (lines + 1, acts + 1, 1));
         // Esc: closed with nothing changed, no action; the Esc does not also clear the
         // selection.
         open_type_list(&ctx, &mut app, 2);
-        let (lines, kinds) = (line_count(&dir), app.history.kinds().len());
+        let (lines, acts) = (line_count(&dir), app.history.actions.len());
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::ArrowUp)]);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
         until_saved(&ctx, &mut app);
         assert_eq!((list_open(&app), type_of(&app, 2).as_str(), picked(&app)), (None, previous, Some(2)));
-        assert_eq!((line_count(&dir), app.history.kinds().len()), (lines, kinds));
+        assert_eq!((line_count(&dir), app.history.actions.len()), (lines, acts));
         // A value the app does not know: the list opens with nothing highlighted; Enter changes
         // nothing; ↓ starts at the first item, and any item replaces the value.
         open_type_list(&ctx, &mut app, 3);
@@ -12011,7 +11804,7 @@ mod tests {
         assert!(app.comment_writer.is_none());
         assert_eq!(std::fs::read(dir.join("a.takm")).unwrap(), before);
         // A screenshot run is a command run too.
-        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
+        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, c3d_export: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
         assert!(TakViewerApp::build(&ctx, None, vec![], Some(shot), None).no_persist);
     }
 
@@ -12364,7 +12157,7 @@ mod tests {
     #[test]
     fn command_line_runs_do_not_use_or_fill_the_memory() {
         let ctx = egui::Context::default();
-        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
+        let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, c3d_export: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
         let mut app = TakViewerApp::build(&ctx, None, vec![], Some(shot), None);
         app.settings.file_memory = vec![views::Spot {
             path: "a.tak".into(),
@@ -12453,6 +12246,7 @@ mod tests {
     include!("tests/editor_batch.rs");
     include!("tests/overlay_review.rs");
     include!("tests/file_ops.rs");
+    include!("tests/undo_content.rs");
     include!("tests/explorer_menu.rs");
 
     fn editor_lines(ctx: &egui::Context, app: &mut TakViewerApp) -> Vec<String> {
@@ -12538,7 +12332,7 @@ mod tests {
     }
 
     #[test]
-    fn open_editors_row_chooses_its_view_and_x_closes_or_takes_off_and_undo_brings_each_back() {
+    fn open_editors_row_chooses_its_view_and_x_closes_or_takes_off() {
         use crate::ui::explorer::open_editors::EMPTY;
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("editors_x");
@@ -12556,24 +12350,24 @@ mod tests {
         assert_eq!(app.views[0].shown, [true, true, true]);
         // A row of a view without one only chooses it.
         let at = editor_at(&ctx, &mut app, &row("c.tak"));
-        let n = steps(&app, 0);
+        let n = app.history.actions.len();
         click_at(&ctx, &mut app, at);
-        assert_eq!((app.active, app.views[1].shown, steps(&app, 0)), (1, [true, true, true], n), "no action");
-        // × on the laid-over file takes it off; Ctrl+Z puts it back.
+        assert_eq!((app.active, app.views[1].shown, app.history.actions.len()), (1, [true, true, true], n), "no action");
+        // × on the laid-over file takes it off (laid over again for what follows).
         let x = editor_x(&ctx, &mut app, &row("b.tak"));
         click_at(&ctx, &mut app, x);
         assert_eq!((app.views[0].overlay_target(), app.views[0].target()), (None, Some(f[0].as_path())));
         assert_eq!(editor_lines(&ctx, &mut app)[0], "OPEN EDITORS (2)");
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].overlay_target(), Some(f[1].as_path()), "{}", note(&app));
+        app.activate(0);
+        lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive(&ctx, &mut app, 0);
-        // × on a view's file closes that view (its tab ✕); Ctrl+Z opens it again.
+        // × on a view's file closes that view (its tab ✕); Ctrl+Shift+T opens it again.
         let x = editor_x(&ctx, &mut app, &row("c.tak"));
         click_at(&ctx, &mut app, x);
         assert_eq!(dock::views(&app.dock), vec![0]);
         assert_eq!(editor_lines(&ctx, &mut app)[0], "OPEN EDITORS (2)");
-        undo_key(&ctx, &mut app);
-        assert_eq!((dock::views(&app.dock), app.views[1].target()), (vec![0, 1], Some(f[2].as_path())), "{}", note(&app));
+        app.reopen_layout_item();
+        assert_eq!((dock::views(&app.dock), app.views[1].target()), (vec![0, 1], Some(f[2].as_path())));
         arrive(&ctx, &mut app, 1);
         assert_eq!(editor_lines(&ctx, &mut app)[0], "OPEN EDITORS (3)");
         // The only view: × closes it and its overlay, leaving the empty editor.
@@ -12583,8 +12377,8 @@ mod tests {
         click_at(&ctx, &mut app, x);
         assert_eq!((dock::views(&app.dock), app.views[0].target(), app.file_count()), (vec![], None, 0));
         assert_eq!(editor_lines(&ctx, &mut app), vec!["OPEN EDITORS (0)", EMPTY]);
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].target(), app.views[0].overlay_target()), (Some(f[0].as_path()), Some(f[1].as_path())), "{}", note(&app));
+        app.reopen_layout_item();
+        assert_eq!((app.views[0].target(), app.views[0].overlay_target()), (Some(f[0].as_path()), Some(f[1].as_path())));
     }
 
     #[test]
@@ -12598,8 +12392,8 @@ mod tests {
         let (mut by_tag, _) = editors_app(&ctx2, &dir2);
         by_row.quiet();
         by_tag.quiet();
-        let n = steps(&by_row, 0);
-        let state = |app: &TakViewerApp| (app.active, app.views[0].shown, app.views[1].shown, steps(app, 0), app.history.kinds(), app.overlay_note.as_ref().map(|o| o.0.clone()));
+        let n = by_row.history.actions.len();
+        let state = |app: &TakViewerApp| (app.active, app.views[0].shown, app.views[1].shown, app.history.actions.clone(), app.overlay_note.as_ref().map(|o| o.0.clone()));
         assert_eq!(state(&by_row), state(&by_tag));
         let hidden = |app: &TakViewerApp| app.editor_groups(&[0, 1]).iter().map(|g| g.entries.iter().map(|e| e.hidden).collect::<Vec<_>>()).collect::<Vec<_>>();
         let tag_click = |ctx: &egui::Context, app: &mut TakViewerApp, text: &str| {
@@ -12613,47 +12407,37 @@ mod tests {
         click_at(&ctx, &mut by_row, at);
         tag_click(&ctx2, &mut by_tag, "2 b.tak");
         assert_eq!(state(&by_row), state(&by_tag), "the row = the name tag");
-        assert_eq!((by_row.active, by_row.views[0].shown, steps(&by_row, 0)), (0, [true, false, true], (n.0 + 1, 0)));
+        assert_eq!((by_row.active, by_row.views[0].shown, by_row.history.actions.len()), (0, [true, false, true], n + 1));
         assert_eq!(by_row.overlay_note, None);
         assert_eq!(hidden(&by_row), vec![vec![false, true], vec![false]]);
         assert!(editor_lines(&ctx, &mut by_row).contains(&"b.tak · Hidden".to_owned()), "dim with · Hidden at once");
-        // One Ctrl+Z puts it back, one Ctrl+Y hides it again, with the same notes.
-        for (c, app) in [(&ctx, &mut by_row), (&ctx2, &mut by_tag)] {
-            undo_key(c, app);
-            assert_eq!((app.views[0].shown, note(app).as_str()), ([true, true, true], "Undo · b.tak shown"));
-            redo_key(c, app);
-            assert_eq!((app.views[0].shown, note(app).as_str()), ([true, false, true], "Redo · b.tak hidden"));
-        }
-        assert_eq!(state(&by_row), state(&by_tag));
         // Row a.tak = name tag 1 (the view's own file).
         let at = editor_at(&ctx, &mut by_row, "a.tak");
         click_at(&ctx, &mut by_row, at);
         tag_click(&ctx2, &mut by_tag, "1 a.tak");
         assert_eq!(state(&by_row), state(&by_tag));
-        assert_eq!((by_row.views[0].shown, steps(&by_row, 0).0), ([false, false, true], n.0 + 2));
+        assert_eq!((by_row.views[0].shown, by_row.history.actions.len()), ([false, false, true], n + 2));
         assert_eq!(hidden(&by_row), vec![vec![true, true], vec![false]]);
-        undo_key(&ctx, &mut by_row);
-        assert_eq!((by_row.views[0].shown, note(&by_row).as_str()), ([true, false, true], "Undo · a.tak shown"));
         // A file still being read over view 1 has no name tag yet: its rows only choose view 1.
         let d = take_files(&dir, &["d.tak"]).remove(0);
         by_row.activate(1);
         lay_over(&ctx, &mut by_row, &d);
         by_row.activate(0);
         by_row.quiet();
-        let k = steps(&by_row, 0);
+        let k = by_row.history.actions.len();
         for text in ["d.tak …", "c.tak"] {
             let at = editor_at(&ctx, &mut by_row, text);
             by_row.activate(0);
             click_at(&ctx, &mut by_row, at);
-            assert_eq!((by_row.active, by_row.views[1].shown, steps(&by_row, 0)), (1, [true, true, true], k), "{text}");
+            assert_eq!((by_row.active, by_row.views[1].shown, by_row.history.actions.len()), (1, [true, true, true], k), "{text}");
         }
         // Once it is on screen (laying it over = one action), its row hides it like name tag 2.
         overlay_arrive(&ctx, &mut by_row, 1);
-        assert_eq!(steps(&by_row, 0).0, k.0 + 1);
+        assert_eq!(by_row.history.actions.len(), k + 1);
         by_row.activate(0);
         let at = editor_at(&ctx, &mut by_row, "d.tak");
         click_at(&ctx, &mut by_row, at);
-        assert_eq!((by_row.active, by_row.views[1].shown, steps(&by_row, 0).0), (1, [true, false, true], k.0 + 2));
+        assert_eq!((by_row.active, by_row.views[1].shown, by_row.history.actions.len()), (1, [true, false, true], k + 2));
     }
 
     #[test]
@@ -12700,7 +12484,7 @@ mod tests {
     }
 
     #[test]
-    fn folding_open_editors_is_one_action_that_undo_unfolds() {
+    fn folding_open_editors_is_one_action_and_a_second_click_unfolds() {
         use crate::ui::explorer::open_editors::{ADD_FOLDER, CHOSEN_VIEW};
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("editors_fold");
@@ -12709,24 +12493,21 @@ mod tests {
         app.quiet();
         let shown = editor_lines(&ctx, &mut app);
         assert_eq!(shown, vec!["OPEN EDITORS (1)", "tab1 · View 1", CHOSEN_VIEW, "a.tak", ADD_FOLDER]);
-        let before = steps(&app, 0).0;
+        let before = app.history.actions.len();
         let at = editor_at(&ctx, &mut app, "OPEN EDITORS (1)");
         click_at(&ctx, &mut app, at);
         assert!(app.explorer.editors_collapsed);
         assert_eq!(editor_lines(&ctx, &mut app), vec!["OPEN EDITORS (1)"]);
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("Folders"));
-        assert_eq!(steps(&app, 0), (before + 1, 0), "folding adds one action");
+        assert_eq!(app.history.actions[before..], ["Folders"], "folding adds one action");
         let explorer = place_of(&app, Pane::Explorer);
         let out = frame_with(&ctx, &mut app, vec![]);
         assert!(text_rects(&out, &format!("WORKSPACE (0/{MAX_ROOTS})")).iter().any(|r| explorer.contains(r.center())), "WORKSPACE stays");
-        undo_key(&ctx, &mut app);
-        assert!(!app.explorer.editors_collapsed, "{}", note(&app));
-        assert_eq!(editor_lines(&ctx, &mut app), shown, "undo restores group, active label, file and add-folder row");
-        assert_eq!(steps(&app, 0), (before, 1));
-        redo_key(&ctx, &mut app);
-        assert!(app.explorer.editors_collapsed);
-        assert_eq!(editor_lines(&ctx, &mut app), vec!["OPEN EDITORS (1)"]);
-        assert_eq!(steps(&app, 0), (before + 1, 0));
+        idle(&ctx, &mut app);
+        let at = editor_at(&ctx, &mut app, "OPEN EDITORS (1)");
+        click_at(&ctx, &mut app, at);
+        assert!(!app.explorer.editors_collapsed);
+        assert_eq!(editor_lines(&ctx, &mut app), shown, "unfolding restores group, active label, file and add-folder row");
+        assert_eq!(app.history.actions[before..], ["Folders", "Folders"]);
     }
 
     // ───────────── Plan step 7: a second file laid over a 3D view ─────────────
@@ -12819,16 +12600,16 @@ mod tests {
         let _dir_guard = comment_dir("overlay_on");
         let dir = _dir_guard.to_path_buf();
         let (mut app, f) = overlay_app(&ctx, &dir, &["a.tak", "b.tak"]);
-        let before = app.history.kinds();
+        let before = app.history.actions.clone();
         lay_over(&ctx, &mut app, &f[1]);
         assert_eq!(app.views[0].overlay_target(), Some(f[1].as_path()), "being read on its own (background) load");
-        assert!(app.views[0].overlays[0].is_none() && app.history.kinds() == before, "not taken before it is on screen");
+        assert!(app.views[0].overlays[0].is_none() && app.history.actions == before, "not taken before it is on screen");
         overlay_arrive(&ctx, &mut app, 0);
         assert_eq!(app.views[0].overlay_path(), Some(f[1].as_path()));
         assert_eq!((app.views[0].shown, app.file_count()), ([true, true, true], 2));
         let mut kinds = before.clone();
         kinds.push("Layout".into());
-        assert_eq!(app.history.kinds(), kinds, "laying a file over is one action");
+        assert_eq!(app.history.actions, kinds, "laying a file over is one action");
         // The same frame as the view, whatever the view does; M sits on the dot, N (moved in b)
         // stands apart.
         for frame in [3, 7] {
@@ -12847,15 +12628,6 @@ mod tests {
         let (t1, t2) = (text_rects(&out, "1 a.tak"), text_rects(&out, "2 b.tak"));
         assert!(t1.len() == 1 && t2.len() == 1 && t1[0].right() < t2[0].left(), "{t1:?} {t2:?}");
         assert!(t1[0].top() < app.views[0].scene_rect.top() + dock::TAB_H, "in the tab row of a view alone");
-        // Undo / redo of laying it over (the frame moves above are one action of their own).
-        undo_key(&ctx, &mut app);
-        assert_eq!(note(&app), "Undo · Frame 0");
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].overlay_target(), note(&app).as_str()), (None, "Undo · Overlay off"));
-        redo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].overlay_target(), note(&app).as_str()), (Some(f[1].as_path()), "Redo · Overlay b.tak"));
-        overlay_arrive(&ctx, &mut app, 0);
-        assert_eq!((app.views[0].overlay_path(), steps(&app, 0)), (Some(f[1].as_path()), (kinds.len(), 1)), "its arrival is no action");
     }
 
     #[test]
@@ -12864,7 +12636,7 @@ mod tests {
         let _dir_guard = comment_dir("overlay_refused");
         let dir = _dir_guard.to_path_buf();
         let (mut app, f) = overlay_app(&ctx, &dir, &["a.tak", "b.tak", "c.tak"]);
-        let before = app.history.kinds();
+        let before = app.history.actions.clone();
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive_as(&ctx, &mut app, 0, overlay_take(&f[1], 19, 100.0));
         assert!(app.views[0].overlays[0].is_none() && app.views[0].overlay_loads[0].is_none());
@@ -12876,7 +12648,7 @@ mod tests {
         overlay_arrive_as(&ctx, &mut app, 0, overlay_take(&f[2], 9, 120.0));
         assert!(app.views[0].overlays[0].is_none());
         assert_eq!(app.overlay_note.clone().unwrap().0, "얹을 수 없어요: 프레임 속도가 달라요 (a.tak 100 Hz, c.tak 120 Hz)");
-        assert_eq!(app.history.kinds(), before, "a refused file is no action");
+        assert_eq!(app.history.actions, before, "a refused file is no action");
         assert_eq!(app.file_count(), 1);
     }
 
@@ -12999,7 +12771,7 @@ mod tests {
     }
 
     #[test]
-    fn picked_tags_put_two_open_files_over_the_first_pick_as_one_undo() {
+    fn picked_tags_put_two_open_files_over_the_first_pick_as_one_action() {
         let ctx = egui::Context::default();
         let dir = comment_dir("picked_view_overlay");
         let (mut app, files) = overlay_app(&ctx, &dir.to_path_buf(), &["one.tak", "two.tak", "three.tak"]);
@@ -13029,19 +12801,16 @@ mod tests {
         let action = text_rects(&out, overlay::VIEW_OVERLAY_MENU).into_iter().next().or_else(|| {
             text_rects(&frame_with(&ctx, &mut app, vec![]), overlay::VIEW_OVERLAY_MENU).into_iter().next()
         }).expect("picked tag context menu");
-        let before = steps(&app, 0).0;
+        let before = app.history.actions.len();
         let source_data = [app.views[2].data.clone().unwrap(), app.views[0].data.clone().unwrap()];
         click_at(&ctx, &mut app, action.center());
-        assert_eq!(steps(&app, 0), (before + 1, 0));
+        assert_eq!(app.history.actions[before..], ["Layout"]);
         assert_eq!(app.active, 1);
         for (index, source) in source_data.iter().enumerate() {
             assert!(std::sync::Arc::ptr_eq(&app.views[1].overlays[index].as_ref().unwrap().data, source));
         }
         assert_eq!(app.views[0].path(), Some(files[0].as_path()));
         assert_eq!(app.views[2].path(), Some(files[2].as_path()));
-        undo_key(&ctx, &mut app);
-        assert!(!app.views[1].has_overlays());
-        redo_key(&ctx, &mut app);
         assert_eq!(app.views[1].overlay_path_at(0), Some(files[2].as_path()));
         assert_eq!(app.views[1].overlay_path_at(1), Some(files[0].as_path()));
         let at = tag(&mut app, 0);
@@ -13099,7 +12868,7 @@ mod tests {
         let (mut app, f) = overlay_app(&ctx, &dir, &["a.tak", "b.tak"]);
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive(&ctx, &mut app, 0);
-        let n = steps(&app, 0).0;
+        let n = app.history.actions.len();
         // Tag 1: the first file's markers go; the tag stays, dim, saying so.
         let out = frame_with(&ctx, &mut app, vec![]);
         let t1 = text_rects(&out, "1 a.tak")[0];
@@ -13123,28 +12892,18 @@ mod tests {
         assert_eq!(text_rects(&out, "2 b.tak · Hidden").len(), 1);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
         assert_eq!(app.views[0].shown, [false, false, true]);
-        assert_eq!(steps(&app, 0).0, n + 4, "each hide / show is one action");
-        // Undo / redo one by one.
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, false, true], "Undo · a.tak shown"));
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, true, true], "Undo · b.tak shown"));
-        undo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([false, true, true], "Undo · a.tak hidden"));
-        redo_key(&ctx, &mut app);
-        redo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].shown, note(&app).as_str()), ([true, false, true], "Redo · b.tak hidden"));
+        assert_eq!(app.history.actions.len(), n + 4, "each hide / show is one action");
         // Without an overlay the keys do nothing.
         app.overlay_off(0);
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.views[0].shown, [true, true, true], "taking it off shows the first file again");
-        let k = steps(&app, 0).0;
+        let k = app.history.actions.len();
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
-        assert_eq!((app.views[0].shown, steps(&app, 0).0), ([true, true, true], k));
+        assert_eq!((app.views[0].shown, app.history.actions.len()), ([true, true, true], k));
     }
 
     #[test]
-    fn the_x_on_tag_2_and_the_explorer_take_it_off_and_undo_puts_it_back_as_it_was() {
+    fn the_x_on_tag_2_and_the_explorer_take_it_off() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("overlay_off");
         let dir = _dir_guard.to_path_buf();
@@ -13152,7 +12911,7 @@ mod tests {
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive(&ctx, &mut app, 0);
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num1)]);
-        let n = steps(&app, 0).0;
+        let n = app.history.actions.len();
         // ✕ at the right end of tag 2.
         let out = frame_with(&ctx, &mut app, vec![]);
         let t2 = text_rects(&out, "2 b.tak")[0];
@@ -13160,19 +12919,12 @@ mod tests {
         // A click on tag 2 left of the ✕ only hides; the ✕ takes it off.
         click_at(&ctx, &mut app, x);
         assert_eq!((app.views[0].overlay_target(), app.views[0].shown), (None, [true, true, true]));
-        assert_eq!(steps(&app, 0).0, n + 1, "one action");
+        assert_eq!(app.history.actions.len(), n + 1, "one action");
         let out = frame_with(&ctx, &mut app, vec![]);
         assert!(text_rects(&out, "2 b.tak").is_empty() && text_rects(&out, "1 a.tak · Hidden").is_empty());
-        // Undo: b.tak read again, arriving quietly; a.tak hidden again as it was.
-        undo_key(&ctx, &mut app);
-        assert_eq!(note(&app), "Undo · Overlay b.tak");
+        lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive(&ctx, &mut app, 0);
-        assert_eq!((app.views[0].overlay_path(), app.views[0].shown), (Some(f[1].as_path()), [false, true, true]));
-        assert_eq!(steps(&app, 0), (n, 1), "its arrival is no action and keeps the redo side");
-        redo_key(&ctx, &mut app);
-        assert_eq!((app.views[0].overlay_target(), note(&app).as_str()), (None, "Redo · Overlay off"));
-        undo_key(&ctx, &mut app);
-        overlay_arrive(&ctx, &mut app, 0);
+        assert_eq!(app.views[0].overlay_path(), Some(f[1].as_path()));
         // Explorer "얹은 파일 내리기".
         app.explorer_action(&ctx, WsAction::OverlayOff);
         frame_with(&ctx, &mut app, vec![]);
@@ -13180,32 +12932,23 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_goes_with_its_views_file_and_comes_back_with_it() {
+    fn the_overlay_goes_with_its_views_file() {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir("overlay_replace");
         let dir = _dir_guard.to_path_buf();
         let (mut app, f) = overlay_app(&ctx, &dir, &["a.tak", "b.tak", "c.tak", "d.tak"]);
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive(&ctx, &mut app, 0);
-        let n = steps(&app, 0).0;
+        let n = app.history.actions.len();
         // Another file in the view: the overlay goes at once, one action with the open.
         app.open(&ctx, f[2].clone());
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.views[0].overlay_target(), None);
         arrive(&ctx, &mut app, 0);
-        assert_eq!(steps(&app, 0).0, n + 1);
-        undo_key(&ctx, &mut app);
-        assert_eq!(note(&app), "Undo · Open a.tak · Overlay b.tak");
-        assert_eq!(app.views[0].overlay_target(), Some(f[1].as_path()), "coming again");
-        // The overlay waits for its view's own file (they are compared on arrival).
-        let tx = app.views[0].overlay_loads[0].as_mut().unwrap().held.take().unwrap();
-        tx.send(views::LoadMsg::Markers(Ok((tak_core::view_data::ViewData::build(overlay_take(&f[1], 9, 100.0)), vec![])))).unwrap();
-        frame_with(&ctx, &mut app, vec![]);
-        assert!(app.views[0].overlays[0].is_none() && app.views[0].overlay_loads[0].is_some());
-        arrive(&ctx, &mut app, 0);
-        assert_eq!((app.views[0].path(), app.views[0].overlay_path()), (Some(f[0].as_path()), Some(f[1].as_path())));
-        assert_eq!(steps(&app, 0), (n, 1));
+        assert_eq!(app.history.actions.len(), n + 1);
         // A closed view takes its overlay with it.
+        lay_over(&ctx, &mut app, &f[1]);
+        overlay_arrive(&ctx, &mut app, 0);
         app.open_side(&ctx, f[3].clone());
         frame_with(&ctx, &mut app, vec![]);
         arrive_all(&ctx, &mut app);
@@ -13224,12 +12967,12 @@ mod tests {
         lay_over(&ctx, &mut app, &f[1]);
         overlay_arrive(&ctx, &mut app, 0);
         frame_with(&ctx, &mut app, vec![]);
-        let n = steps(&app, 0).0;
+        let n = app.history.actions.len();
         // A click on b's ring of N (apart from a's N): nothing is selected.
         let ring = ring_on_screen(&app, 0, 1);
         assert_eq!(markers_at(&app, 0, ring), None, "no marker of a.tak there");
         click_at(&ctx, &mut app, ring);
-        assert_eq!((sel(&app), steps(&app, 0).0), ((vec![], None), n));
+        assert_eq!((sel(&app), app.history.actions.len()), ((vec![], None), n));
         // a's own markers are clicked as before; hidden, they are not.
         idle(&ctx, &mut app);
         let dot = marker_on_screen(&app, 1);
@@ -13264,7 +13007,6 @@ mod tests {
         // Undo of that comment writes its delete line with what is shown now.
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Num2)]);
         undo_key(&ctx, &mut app);
-        undo_key(&ctx, &mut app);
         until_saved(&ctx, &mut app);
         let ev = file_events(&dir);
         let fa = takm_label(&dir.join("a.takm"));
@@ -13277,7 +13019,7 @@ mod tests {
                 ("add".to_owned(), 1, "1", "", fa, ""),
                 ("add".to_owned(), 2, "1", "1", fa, "b.tak|0"),
                 ("add".to_owned(), 3, "0", "1", fa, "b.tak|0"),
-                ("delete".to_owned(), 3, "0", "1", fa, "b.tak|0"),
+                ("delete".to_owned(), 3, "0", "0", fa, "b.tak|0"),
             ]
         );
         // The file reads back the same (no column added), old line and new lines alike.
@@ -13549,7 +13291,7 @@ mod tests {
         let _dir_guard = comment_dir("overlay_shot");
         let dir = _dir_guard.to_path_buf();
         let f = take_files(&dir, &["a.tak", "b.tak"]);
-        let shot = AutoShot { out: dir.join("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, type_strip: None, overlays: vec![f[0].clone()], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
+        let shot = AutoShot { out: dir.join("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, c3d_export: false, type_strip: None, overlays: vec![f[0].clone()], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };
         let app = TakViewerApp::build(&ctx, None, vec![f[0].clone()], Some(shot), None);
         assert!(app.views[0].overlay_target().is_none());
         assert!(app.error.as_deref().is_some_and(|e| e.contains("이 화면에 열린 파일")), "{:?}", app.error);
@@ -14125,7 +13867,7 @@ mod tests {
         for float in [false, true] {
             app.set_graph_float(float);
             let before = drawn_graph(&mut app);
-            let (undo, frame, selected) = (app.history.undo.len(), app.views[0].pb.frame, app.views[0].selected.clone());
+            let (acts, frame, selected) = (app.history.actions.len(), app.views[0].pb.frame, app.views[0].selected.clone());
             let f = app.views[0].pb.frame as f64 + 0.3;
             let p = before.point(0, f, x_of_n).expect("lane X drawn");
             frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
@@ -14133,7 +13875,7 @@ mod tests {
             assert_eq!((h.hovered, h.hover_lanes), (Some(graph::Curve { marker: 1, file_slot: 0 }), 3), "float {float}");
             assert_eq!(h.hover_text.map(|t| t.0).as_deref(), Some("N"), "float {float}");
             assert_eq!((h.colors, h.ranges), (before.colors.clone(), before.ranges.clone()), "nothing else changes");
-            assert_eq!((app.history.undo.len(), app.views[0].pb.frame, &app.views[0].selected), (undo, frame, &selected), "float {float}");
+            assert_eq!((app.history.actions.len(), app.views[0].pb.frame, &app.views[0].selected), (acts, frame, &selected), "float {float}");
             frame_with(&ctx, &mut app, vec![egui::Event::PointerGone]);
             assert_eq!(drawn_graph(&mut app).hovered, None);
         }

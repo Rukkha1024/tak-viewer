@@ -1175,19 +1175,17 @@ impl<'a> Archive<'a> {
         rebuild(&decoder.manifest, &channels, &recovery)
     }
 
-    pub(crate) fn read_take(&self, path: &Path) -> Result<Take> {
+    /// See `tak::with_streams`.
+    pub(crate) fn with_streams<R>(
+        &self,
+        use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>,
+    ) -> Result<R> {
         if is_opaque(self.catalog_bytes())? {
-            return decode_legacy_take(path, self.len, &self.restore()?);
+            return with_legacy_streams(self.len, &self.restore()?, use_streams);
         }
         let mut decoder = self.decoder()?;
         let channels = decoder.all_channels(&mut |name| self.member(name))?;
-        crate::tak::decode_streams(
-            path,
-            self.len as usize,
-            decoder.nodes(),
-            &channels,
-            decoder.metadata(),
-        )
+        use_streams(self.len as usize, decoder.nodes(), &channels, decoder.metadata())
     }
 }
 
@@ -1450,6 +1448,14 @@ fn rebuild(manifest: &Manifest, channels: &[u8], recovery: &[u8]) -> Result<Vec<
 
 /// Decode a restored opaque layout without a staging file. Use the archive path and size.
 pub fn decode_legacy_take(path: &Path, len: u64, raw: &[u8]) -> Result<Take> {
+    with_legacy_streams(len, raw, |size, nodes, channels, meta| crate::tak::decode_streams(path, size, nodes, channels, meta))
+}
+
+fn with_legacy_streams<R>(
+    len: u64,
+    raw: &[u8],
+    use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>,
+) -> Result<R> {
     let index = legacy_index(raw)?;
     let get = |name: &str| -> Result<&[u8]> {
         let s = index
@@ -1457,13 +1463,7 @@ pub fn decode_legacy_take(path: &Path, len: u64, raw: &[u8]) -> Result<Take> {
             .ok_or_else(|| invalid("required marker streams missing"))?;
         Ok(&raw[s.offset as usize..(s.offset + s.size) as usize])
     };
-    crate::tak::decode_streams(
-        path,
-        len as usize,
-        get("Nodes.dat")?,
-        get("Channels.dat")?,
-        get("MetaData.dat")?,
-    )
+    use_streams(len as usize, get("Nodes.dat")?, get("Channels.dat")?, get("MetaData.dat")?)
 }
 
 pub(crate) fn metadata_at(

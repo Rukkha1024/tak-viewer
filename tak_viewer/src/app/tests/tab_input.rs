@@ -138,7 +138,7 @@ fn auditor_middle_click_active_and_inactive_tabs() {
             tab_input_frame(&ctx, &mut app, vec![]);
         }
         let name = app.layout_tabs.tab(target).unwrap().name.clone();
-        let count = app.history.undo.len();
+        let count = app.history.actions.len();
         middle_click_tab(&ctx, &mut app, &name);
         assert!(
             app.layout_tabs.tab(target).is_none(),
@@ -146,7 +146,7 @@ fn auditor_middle_click_active_and_inactive_tabs() {
         );
         assert_eq!(app.layout_tabs.tabs().len(), 1);
         assert_eq!(
-            app.history.undo.len(),
+            app.history.actions.len(),
             count + 1,
             "close adds only one action, no activation"
         );
@@ -154,14 +154,6 @@ fn auditor_middle_click_active_and_inactive_tabs() {
         if !active {
             assert_eq!(app.layout_tabs.active_id(), Some(second));
         }
-        app.undo_redo(&ctx, false);
-        assert!(app.layout_tabs.tab(target).is_some());
-        assert_eq!(
-            app.layout_tabs.active_id(),
-            Some(second),
-            "undo preserves the pre-close active tab"
-        );
-        app.undo_redo(&ctx, true);
         tab_key_press(
             &ctx,
             &mut app,
@@ -299,7 +291,7 @@ fn tab_input_middle_close_checks_only_last_dirty_reference_and_cancel_restores_o
     let second = app.new_layout_tab();
     app.open(&ctx, PathBuf::from("a.tak"));
     tab_input_frame(&ctx, &mut app, vec![]);
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     middle_click_tab(&ctx, &mut app, "tab1");
     assert!(app.layout_tabs.tab(first).is_none());
     assert!(
@@ -307,10 +299,10 @@ fn tab_input_middle_close_checks_only_last_dirty_reference_and_cancel_restores_o
         "another view keeps the dirty document"
     );
     assert_eq!(app.layout_tabs.active_id(), Some(second));
-    assert_eq!(app.history.undo.len(), count + 1);
+    assert_eq!(app.history.actions.len(), count + 1);
     let third = app.new_layout_tab();
     tab_input_frame(&ctx, &mut app, vec![]);
-    let before = app.history.undo.len();
+    let before = app.history.actions.len();
     middle_click_tab(&ctx, &mut app, "tab2");
     assert!(
         app.dirty_prompt.is_some(),
@@ -318,7 +310,7 @@ fn tab_input_middle_close_checks_only_last_dirty_reference_and_cancel_restores_o
     );
     assert!(app.layout_tabs.tab(second).is_some());
     assert_eq!(
-        app.history.undo.len(),
+        app.history.actions.len(),
         before,
         "prompt is not a completed close or activation"
     );
@@ -331,14 +323,14 @@ fn tab_input_middle_close_checks_only_last_dirty_reference_and_cancel_restores_o
         Some(third),
         "Cancel restores the original active tab"
     );
-    assert_eq!(app.history.undo.len(), before);
+    assert_eq!(app.history.actions.len(), before);
     middle_click_tab(&ctx, &mut app, "tab2");
     tab_input_frame(&ctx, &mut app, vec![]);
     let out = tab_input_frame(&ctx, &mut app, vec![]);
     click_at(&ctx, &mut app, text_rects(&out, "Discard")[0].center());
     assert!(app.layout_tabs.tab(second).is_none());
     assert_eq!(app.layout_tabs.active_id(), Some(third));
-    assert_eq!(app.history.undo.len(), before + 1);
+    assert_eq!(app.history.actions.len(), before + 1);
 }
 
 #[test]
@@ -490,11 +482,11 @@ fn merged_focused_editors_list_keeps_tab_switch_and_own_all_delete() {
     }
     tab_key_press(&ctx, &mut app, ctrl(), Key::A);
     assert_eq!(app.editor_selection.selected.len(), 2);
-    let before = app.history.undo.len();
+    let before = app.history.actions.len();
     tab_key_press(&ctx, &mut app, Modifiers::NONE, Key::Delete);
     assert!(app.layout_tabs.tab(first).is_none());
     assert_eq!(app.layout_tabs.active_id(), Some(second));
-    assert_eq!(app.history.undo.len(), before + 1);
+    assert_eq!(app.history.actions[before..], ["Layout", "TabLifecycle", "EditorBatch"]);
     assert!(!app.marker_job_running(0));
 }
 

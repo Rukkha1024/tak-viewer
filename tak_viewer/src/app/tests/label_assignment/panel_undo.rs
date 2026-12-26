@@ -58,10 +58,6 @@ fn panel_settings(app: &TakViewerApp) -> String {
         app.settings.labeling_increment, &app.views[0].labels.collapsed, t.interpolation, &t.max_gap, &t.max_frequency))
 }
 
-fn note(app: &TakViewerApp) -> &str {
-    app.history.note.as_ref().map_or("", |(text, _)| text)
-}
-
 /// The file open with Edit Tools tabbed behind Labeling (`false`) or under it (`true`).
 fn panel_app(ctx: &egui::Context, apart: bool, front: Pane) -> (TempDir, TakViewerApp) {
     let (dir, mut app) = fixture_as_opened(ctx, tak_core::sample_tak::sample_tak_for_definitions());
@@ -83,12 +79,12 @@ fn panel_app(ctx: &egui::Context, apart: bool, front: Pane) -> (TempDir, TakView
     for _ in 0..3 { frame_with(ctx, &mut app, vec![]); }
     app.refresh_marker_ui(0);
     app.quiet();
-    app.history.undo.clear();
+    app.history.actions.clear();
     (dir, app)
 }
 
 #[test]
-fn panel_undo_every_control_is_one_step_and_keeps_the_panels() {
+fn panel_undo_every_control_is_one_action_and_keeps_the_panels() {
     for apart in [false, true] {
         for (name, pane, act) in PANEL_CONTROLS {
             let ctx = egui::Context::default();
@@ -97,52 +93,45 @@ fn panel_undo_every_control_is_one_step_and_keeps_the_panels() {
             act(&ctx, &mut app);
             idle(&ctx, &mut app);
             let after = panel_settings(&app);
-            let at = format!("{name}, apart {apart}, {:?}", app.history.kinds());
+            let at = format!("{name}, apart {apart}, {:?}", app.history.actions);
             assert_ne!(after, before, "{at}");
-            assert_eq!(steps(&app, 0), (1, 0), "{at}");
-            for _ in 0..2 {
-                undo_key(&ctx, &mut app);
-                assert!(!note(&app).contains("Layout"), "{at}: {}", note(&app));
+            assert_eq!((app.history.actions.len(), steps(&app, 0)), (1, (0, 0)), "{at}");
+            for key in [undo_key, redo_key] {
+                key(&ctx, &mut app);
                 idle(&ctx, &mut app);
-                assert_eq!((panel_settings(&app), steps(&app, 0)), (before.clone(), (0, 1)), "{at}");
-                assert_eq!(dock::shape(&app.dock), panels, "{at}: panels after undo");
-                redo_key(&ctx, &mut app);
-                idle(&ctx, &mut app);
-                assert_eq!((panel_settings(&app), steps(&app, 0)), (after.clone(), (1, 0)), "{at}");
-                assert_eq!(dock::shape(&app.dock), panels, "{at}: panels after redo");
+                assert_eq!(panel_settings(&app), after, "{at}");
+                assert_eq!(dock::shape(&app.dock), panels, "{at}: panels stay");
             }
         }
     }
 }
 
 #[test]
-fn panel_undo_takes_back_a_setting_and_then_the_fill_before_it() {
+fn panel_undo_leaves_a_setting_and_takes_back_the_fill_before_it() {
     for apart in [false, true] {
         for (name, pane, act) in PANEL_CONTROLS {
             let ctx = egui::Context::default();
             let (_dir, mut app) = panel_app(&ctx, apart, pane);
             let samples = |app: &TakViewerApp| app.views[0].data.as_ref().unwrap().markers[0].n_samples;
             let settled = |app: &TakViewerApp| !app.marker_job_running(0) && app.views[0].edit_refresh.is_none();
-            let (panels, setting) = (dock::shape(&app.dock), panel_settings(&app));
+            let panels = dock::shape(&app.dock);
             press(&ctx, &mut app, Key::C);
             wait(&ctx, &mut app, settled);
             assert_eq!((samples(&app), steps(&app, 0)), (13, (1, 0)), "{name}: {:?}", app.takm_note);
             act(&ctx, &mut app);
             idle(&ctx, &mut app);
-            assert_eq!(steps(&app, 0), (2, 0), "{name}, apart {apart}: {:?}", app.history.kinds());
+            assert_eq!(steps(&app, 0), (1, 0), "{name}, apart {apart}: {:?}", app.history.kinds());
+            let setting = panel_settings(&app);
             undo_key(&ctx, &mut app);
             wait(&ctx, &mut app, settled);
-            assert_eq!((panel_settings(&app), samples(&app)), (setting.clone(), 13), "{name}: the setting first");
-            undo_key(&ctx, &mut app);
-            wait(&ctx, &mut app, settled);
-            assert_eq!((panel_settings(&app), samples(&app)), (setting, 12), "{name}: then the fill");
+            assert_eq!((panel_settings(&app), samples(&app)), (setting, 12), "{name}: the fill, not the setting");
             assert_eq!(dock::shape(&app.dock), panels, "{name}, apart {apart}");
         }
     }
 }
 
 #[test]
-fn panel_undo_a_real_panel_move_after_a_setting_is_its_own_step() {
+fn a_real_panel_move_after_a_setting_is_its_own_action() {
     for apart in [false, true] {
         let ctx = egui::Context::default();
         let (_dir, mut app) = panel_app(&ctx, apart, Pane::Labeling);
@@ -162,19 +151,8 @@ fn panel_undo_a_real_panel_move_after_a_setting_is_its_own_step() {
         idle(&ctx, &mut app);
         frame_with(&ctx, &mut app, vec![button(to, false)]);
         idle(&ctx, &mut app);
-        let moved = dock::shape(&app.dock);
-        assert_ne!(moved, panels, "the panel moved");
-        assert_eq!(app.history.kinds(), ["LabelingMode", "Layout"], "apart {apart}");
-
-        undo_key(&ctx, &mut app);
-        idle(&ctx, &mut app);
-        assert_eq!((dock::shape(&app.dock), app.labeling_mode), (panels, LabelingMode::QuickLabel));
-        undo_key(&ctx, &mut app);
-        assert_eq!((dock::shape(&app.dock), app.labeling_mode), (panels, LabelingMode::Select));
-        redo_key(&ctx, &mut app);
-        redo_key(&ctx, &mut app);
-        idle(&ctx, &mut app);
-        assert_eq!((dock::shape(&app.dock), app.labeling_mode), (moved, LabelingMode::QuickLabel));
+        assert_ne!(dock::shape(&app.dock), panels, "the panel moved");
+        assert_eq!(app.history.actions, ["LabelingMode", "Layout"], "apart {apart}");
     }
 }
 

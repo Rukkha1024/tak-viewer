@@ -10,6 +10,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--dump`, `--dump-fast`, `tak_dump` | Reader object in requested file | 1 | 0 exported, 1 read/write failure, 2 arguments or protected extension |
 | `--summary` | English text or `--json` array in input order, optional envelope | 1 in envelope | 0 exported, 1 read/write failure, 2 arguments |
 | `--biomech`, `tak_biomech` | One JSON object to stdout or an explicit file | `biomech/1` | 0 completed, 1 read/calculation/output failure, 2 arguments or protected destination |
+| `--headless --export-c3d` | New `.c3d` file and one `saved:` line to stdout | C3D | 0 saved, 1 read/write failure or existing file, 2 arguments |
 | `--check` | English text, `check.json` object, optional per-file capture folders | 1 | 0 complete, 1 incomplete or I/O failure, 2 arguments |
 | `--capture` | Shot PNGs, optional sheet, `captures.json` object and printed location | 1 | 0 completed run, 1 load/render/write failure, 2 arguments. Inspect notes and files for per-shot evidence |
 | `--screenshot` | Full PNG, optional crop PNG and `--regions` object | Unversioned | 0 verified, 1 load/render/write failure, 2 arguments |

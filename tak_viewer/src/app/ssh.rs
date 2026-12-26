@@ -1611,7 +1611,7 @@ mod tests {
     }
 
     #[test]
-    fn first_remote_open_from_zero_tabs_is_one_undoable_tab_action() {
+    fn first_remote_open_from_zero_tabs_is_one_tab_action() {
         let ctx = egui::Context::default();
         let mut app = remote(&ctx);
         let location = app.views[0].remote.clone().unwrap();
@@ -1624,13 +1624,8 @@ mod tests {
         app.open_remote_in(&ctx, 0, location.clone(), true);
         assert_eq!(app.layout_tabs.tabs().len(), 1);
         assert_eq!(app.views[0].remote.as_ref(), Some(&location));
-        assert_eq!(app.history.undo.len(), 1);
+        assert_eq!(app.history.actions, ["TabLifecycle"]);
         assert!(app.ssh_reads.is_empty());
-        app.undo_redo(&ctx, false);
-        assert!(app.layout_tabs.tabs().is_empty(), "first undo removes the implicit tab and its remote file together");
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.layout_tabs.tabs().len(), 1);
-        assert_eq!(app.views[0].remote.as_ref(), Some(&location));
         assert!(app.views[0].data.is_some());
         assert!(app.views[0].loading.is_none() && app.ssh_reads.is_empty());
         assert!(app.comment_writable(0).is_ok());
@@ -1688,23 +1683,20 @@ mod tests {
     }
 
     #[test]
-    fn remote_close_undo_redo_restores_snapshot_without_network() {
+    fn remote_close_and_reopen_restores_snapshot_without_network() {
         let ctx = egui::Context::default();
         let mut app = remote(&ctx);
         app.views[0].pb.set_frame(3, 0.0);
         app.views[0].range = Some((2, 4));
         app.quiet();
-        app.remember(0);
-        drop_later(app.views[0].clear());
-        app.observe(true);
-        app.undo_redo(&ctx, false);
+        app.close_view(0);
+        assert!(app.views[0].data.is_none());
+        app.reopen_layout_item_with_context(&ctx);
         assert!(app.views[0].remote.is_some());
         assert_eq!(app.views[0].pb.frame, 3);
         assert_eq!(app.views[0].range, Some((2, 4)));
         assert_eq!(app.views[0].comments.list.list().len(), 1);
         assert!(app.views[0].loading.is_none() && app.views[0].remote_loading.is_none());
-        app.undo_redo(&ctx, true);
-        assert!(app.views[0].data.is_none());
     }
 
     #[test]
@@ -1731,21 +1723,6 @@ mod tests {
         assert_eq!(app.views[0].remote_loading.as_ref().unwrap().0, 99);
         assert!(app.ssh_reads.contains_key(&99));
         assert!(app.settings.views.is_empty());
-    }
-    #[test]
-    fn evicted_disconnected_remote_undo_skips_instead_of_claiming_success() {
-        let ctx = egui::Context::default();
-        let mut app = remote(&ctx);
-        app.quiet();
-        app.remember(0);
-        drop_later(app.views[0].clear());
-        app.observe(true);
-        drop_later(Some(std::mem::take(&mut app.ssh_cache)));
-        app.undo_redo(&ctx, false);
-        assert!(app.views[0].data.is_none());
-        let note = &app.history.note.as_ref().unwrap().0;
-        assert!(note.contains("skipped"), "{note}");
-        assert!(!note.contains("Open gait"));
     }
     #[test]
     fn staged_events_keep_marker_allocation_and_ignore_late_analog() {
@@ -1832,16 +1809,17 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_emg_access_reports_once_and_preserves_cached_undo_markers() {
+    fn disconnected_emg_access_reports_once_and_preserves_cached_markers() {
         let ctx = egui::Context::default();
         let mut app = remote(&ctx);
         Arc::get_mut(app.views[0].data.as_mut().unwrap()).unwrap().emg_pending = true;
         let before = tak_core::remote::verification_data(&app.views[0].data.as_ref().unwrap().take);
+        let location = app.views[0].remote.clone().unwrap();
         app.quiet();
         app.remember(0);
         drop_later(app.views[0].clear());
         app.observe(true);
-        app.undo_redo(&ctx, false);
+        app.open_remote_in(&ctx, 0, location, true);
         assert!(app.views[0].data.as_ref().unwrap().emg_pending);
         app.views[0].graph.request_emg = true;
         app.poll_remote_emg(&ctx);

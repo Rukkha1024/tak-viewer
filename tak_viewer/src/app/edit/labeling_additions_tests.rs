@@ -139,7 +139,7 @@ fn quicklabel_keeps_chosen_set_after_scene_and_list_picks() {
 }
 
 #[test]
-fn labeling_link_follows_3d_pick_and_undo_restores_the_fold_and_filter() {
+fn labeling_link_follows_3d_pick() {
     let ctx = egui::Context::default();
     let mut app = labeling_view(&ctx);
     let group = app.views[0].data.as_ref().unwrap().markers[3].group;
@@ -153,32 +153,19 @@ fn labeling_link_follows_3d_pick_and_undo_restores_the_fold_and_filter() {
     assert_eq!(visible_labels(&app.marker_ui[0].labeling).len(), 1);
 
     app.labeling_action(&ctx, 0, LabelingAction::SetLinkTo3d(true));
-    let history_before = app.history.undo.len();
+    let history_before = app.history.actions.len();
     pick_in_scene(&mut app, 3);
-    assert_eq!(app.history.undo.len(), history_before + 1);
+    assert_eq!(app.history.actions.len(), history_before + 1);
     assert!(!app.views[0].labels.collapsed.contains(&group));
     assert_eq!(app.views[0].labels.linked_pick.asset, Some([8; 16]));
     assert_eq!(app.views[0].labels.scroll_to, Some(3));
     assert_eq!(visible_labels(&app.marker_ui[0].labeling), [LabelKey { parent: [8; 16], slot: 4 }]);
 
-    app.undo_redo(&ctx, false);
-    assert!(app.views[0].labels.collapsed.contains(&group));
-    assert_eq!(app.views[0].labels.linked_pick.asset, None);
-    app.undo_redo(&ctx, true);
-    assert!(!app.views[0].labels.collapsed.contains(&group));
-    assert_eq!(app.views[0].labels.linked_pick.asset, Some([8; 16]));
-
     app.labeling_action(&ctx, 0, LabelingAction::SetLinkTo3d(false));
     app.refresh_marker_ui(0);
     assert_eq!(visible_labels(&app.marker_ui[0].labeling), [LabelKey { parent: [7; 16], slot: 1 }]);
-    app.undo_redo(&ctx, false);
-    assert!(app.settings.labeling_link);
-    app.undo_redo(&ctx, true);
     assert!(!app.settings.labeling_link);
     app.labeling_action(&ctx, 0, LabelingAction::SetIncrement(IncrementMode::NextMissing));
-    app.undo_redo(&ctx, false);
-    assert_eq!(app.settings.labeling_increment, IncrementMode::Next);
-    app.undo_redo(&ctx, true);
     assert_eq!(app.settings.labeling_increment, IncrementMode::NextMissing);
 }
 
@@ -191,9 +178,9 @@ fn labeling_context_refuses_empty_multiple_and_absent_selection() {
         app.views[0].select_many(selected.clone(), selected.last().copied(), false);
         app.refresh_marker_ui(0);
         let reason = label_marker_source(&app.views[0]).unwrap_err();
-        let before = app.history.undo.len();
+        let before = app.history.actions.len();
         app.labeling_action(&ctx, 0, LabelingAction::LabelMarker(target));
-        assert_eq!(app.history.undo.len(), before);
+        assert_eq!(app.history.actions.len(), before);
         assert!(settled(&app));
         assert_eq!(app.takm_note.as_ref().unwrap().0, reason);
     }

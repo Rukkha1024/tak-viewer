@@ -52,7 +52,7 @@ fn layout_tabs_keep_independent_layouts_and_share_the_same_loaded_file() {
 }
 
 #[test]
-fn layout_tabs_explorer_open_in_new_tab_is_one_undoable_action() {
+fn layout_tabs_explorer_open_in_new_tab_is_one_action() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("layout_open_new_tab");
     let dir = _dir_guard.to_path_buf();
@@ -60,24 +60,17 @@ fn layout_tabs_explorer_open_in_new_tab_is_one_undoable_action() {
     let mut app = one_view(&ctx);
     app.hold_loads = true;
     let first = app.layout_tabs.active_id().unwrap();
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     app.explorer_action(&ctx, WsAction::OpenNewTab(files[0].clone()));
     let second = app.layout_tabs.active_id().unwrap();
     assert_ne!(first, second);
     assert_eq!(app.views[0].target(), Some(files[0].as_path()));
     frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(app.history.undo.len(), count + 1, "creating and opening the tab are one action");
-
-    app.undo_redo(&ctx, false);
-    assert_eq!(app.layout_tabs.active_id(), Some(first));
-    assert!(app.layout_tabs.tab(second).is_none());
-    app.undo_redo(&ctx, true);
-    assert_eq!(app.layout_tabs.active_id(), Some(second));
-    assert_eq!(app.views[0].target(), Some(files[0].as_path()));
+    assert_eq!(app.history.actions[count..], ["TabLifecycle"], "creating and opening the tab are one action");
 }
 
 #[test]
-fn layout_tabs_reopening_a_hidden_view_is_one_undoable_action() {
+fn layout_tabs_reopening_a_hidden_view_is_one_action() {
     let ctx = egui::Context::default();
     let mut app = two_views(&ctx);
     let first = app.layout_tabs.active_id().unwrap();
@@ -87,24 +80,15 @@ fn layout_tabs_reopening_a_hidden_view_is_one_undoable_action() {
     app.close_view(1);
     frame_with(&ctx, &mut app, vec![]);
     assert_eq!(app.open_views(), vec![0]);
-    let second = app.new_layout_tab();
-    let count = app.history.undo.len();
+    app.new_layout_tab();
+    let count = app.history.actions.len();
 
     run_frame(&ctx, &mut app, &[(Modifiers { shift: true, ..ctrl() }, Key::T)]);
     assert_eq!(app.layout_tabs.active_id(), Some(first));
     assert_eq!(app.open_views(), vec![0, 1]);
-    assert_eq!(app.history.undo.len(), count + 1, "switch and reopen are one action");
+    assert_eq!(app.history.actions.len(), count + 1, "switch and reopen are one action");
     assert!(std::sync::Arc::ptr_eq(&data, app.views[1].data.as_ref().unwrap()));
     assert!(std::sync::Arc::ptr_eq(&document, app.views[1].edit_document.as_ref().unwrap()));
-    assert_eq!(app.views[1].pb.frame, 5);
-
-    app.undo_redo(&ctx, false);
-    assert_eq!(app.layout_tabs.active_id(), Some(second), "one undo returns to the previous tab");
-    let hidden = app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap();
-    assert!(hidden.views[1].target().is_none(), "the reopened view was closed again");
-    app.undo_redo(&ctx, true);
-    assert_eq!(app.layout_tabs.active_id(), Some(first));
-    assert!(std::sync::Arc::ptr_eq(&data, app.views[1].data.as_ref().unwrap()));
     assert_eq!(app.views[1].pb.frame, 5);
 }
 
@@ -450,7 +434,7 @@ fn layout_tabs_restored_view_and_tab_reclaim_a_closed_owners_refreshed_emg_reade
 }
 
 #[test]
-fn layout_tabs_open_from_zero_tabs_undoes_in_one_step() {
+fn layout_tabs_open_from_zero_tabs_is_one_action() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("layout_open_after_empty");
     let dir = _dir_guard.to_path_buf();
@@ -460,15 +444,12 @@ fn layout_tabs_open_from_zero_tabs_undoes_in_one_step() {
     app.close_layout_tab(first);
     assert!(app.layout_tabs.tabs().is_empty());
     app.hold_loads = true;
+    let count = app.history.actions.len();
     app.open(&ctx, files[0].clone());
     assert_eq!(app.layout_tabs.tabs().len(), 1);
     assert_eq!(app.views[0].target(), Some(files[0].as_path()));
-    app.undo_redo(&ctx, false);
-    assert!(app.layout_tabs.tabs().is_empty());
-    assert!(app.open_views().is_empty());
-    app.undo_redo(&ctx, true);
-    assert_eq!(app.layout_tabs.tabs().len(), 1);
-    assert_eq!(app.views[0].target(), Some(files[0].as_path()));
+    app.observe(true);
+    assert_eq!(app.history.actions[count..], ["TabLifecycle"]);
 }
 
 #[test]

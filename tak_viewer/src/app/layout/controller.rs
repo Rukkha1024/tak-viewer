@@ -1075,7 +1075,6 @@ impl TakViewerApp {
                     return;
                 };
                 self.observe(true);
-                let pushed = self.history.pushed;
                 let Some(ClosedItem::View { tab_id, index, view: mut closed }) = self.layout_tabs.pop_closed() else {
                     if let Some(before) = before_active { self.switch_layout_tab_internal(before); self.observe(false); }
                     return;
@@ -1116,15 +1115,6 @@ impl TakViewerApp {
                 }
                 self.activate(use_slot);
                 self.observe(true);
-                if !self.no_persist && self.history.pushed > pushed {
-                    if let (Some(before), Some(action)) = (before_active.filter(|&before| before != id), self.history.undo.last_mut()) {
-                        // Layout first: undo restores it in its owner tab, then returns to the
-                        // original active tab. Redo activates the owner before replaying it.
-                        if action.iter().any(|part| matches!(part, undo::Part::Layout { .. })) {
-                            action.push(undo::Part::TabSwitch { before, after: id });
-                        }
-                    }
-                }
             }
         }
     }

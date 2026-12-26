@@ -15,11 +15,11 @@ fn editor_batch_close_is_one_action_and_reopens_as_one_recent_item() {
     app.select_all_editors();
     let selection = app.editor_selection.clone();
     let layout = dock::shape(&app.dock);
-    let before = steps(&app, 0).0;
+    let before = app.history.actions.len();
     app.close_selected_editors(&ctx);
     assert!(app.open_views().is_empty());
-    assert_eq!(steps(&app, 0).0, before + 1, "one close action including the list selection");
-    undo_key(&ctx, &mut app);
+    assert_eq!(app.history.actions[before..], ["Layout", "TabLifecycle", "EditorBatch"], "its closes, then one close action including the list selection");
+    reopen_key(&ctx, &mut app);
     arrive_all(&ctx, &mut app);
     if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
     assert_eq!(app.open_views().len(), 2);
@@ -31,7 +31,7 @@ fn editor_batch_close_is_one_action_and_reopens_as_one_recent_item() {
     assert_eq!(app.views[0].shown, [false, true, true]);
     assert_eq!(app.editor_selection, selection);
     assert_eq!(dock::shape(&app.dock), layout);
-    redo_key(&ctx, &mut app);
+    app.close_selected_editors(&ctx);
     assert!(app.open_views().is_empty());
     run_frame(&ctx, &mut app, &[(Modifiers { ctrl: true, shift: true, ..Modifiers::NONE }, Key::T)]);
     arrive_all(&ctx, &mut app);
@@ -39,13 +39,13 @@ fn editor_batch_close_is_one_action_and_reopens_as_one_recent_item() {
     assert_eq!(app.open_views().len(), 2);
     assert_eq!(app.editor_selection, selection);
     assert_eq!(app.views[0].labels.list_selection, anchors);
-    let reopened = steps(&app, 0).0;
+    let reopened = app.history.actions.len();
     app.reopen_editor_batch(&ctx);
-    assert_eq!(steps(&app, 0).0, reopened, "the whole batch occupied only one recent entry");
+    assert_eq!(app.history.actions.len(), reopened, "the whole batch occupied only one recent entry");
 }
 
 #[test]
-fn editor_batch_overlay_only_keeps_both_base_views_and_restores_with_one_undo() {
+fn editor_batch_overlay_only_keeps_both_base_views_and_restores_with_one_reopen() {
     use crate::ui::explorer::open_editors::EditorAction;
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("editor_batch_overlay");
@@ -55,12 +55,12 @@ fn editor_batch_overlay_only_keeps_both_base_views_and_restores_with_one_undo() 
     let shown = app.views[0].shown;
     app.editor_action(&ctx, EditorAction::Select { id: id.clone(), ctrl: true, shift: false });
     assert_eq!(app.views[0].shown, shown, "modified selection must not toggle visibility");
-    let before = steps(&app, 0).0;
+    let before = app.history.actions.len();
     app.close_selected_editors(&ctx);
     assert_eq!(app.open_views().len(), 2);
     assert!(app.views[0].overlay_target().is_none());
-    assert_eq!(steps(&app, 0).0, before + 1);
-    undo_key(&ctx, &mut app);
+    assert_eq!(app.history.actions[before..], ["Layout", "EditorBatch"]);
+    reopen_key(&ctx, &mut app);
     if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
     assert!(app.editor_selection.selected.contains(&id));
@@ -74,7 +74,7 @@ fn editor_batch_discard_then_cancel_preserves_all_views_and_both_pending_documen
     let (mut app, _) = editors_app(&ctx, &dir);
     for slot in [0, 1] { app.views[slot].comments.failed = Some(format!("unsaved-{slot}")); }
     app.select_all_editors();
-    let before = steps(&app, 0).0;
+    let before = app.history.actions.len();
     app.close_selected_editors(&ctx);
     assert!(app.dirty_prompt.is_some());
     app.discard_pending_transition(&ctx);
@@ -88,18 +88,18 @@ fn editor_batch_discard_then_cancel_preserves_all_views_and_both_pending_documen
     assert_eq!(app.open_views().len(), 2);
     assert_eq!(app.views[0].comments.failed.as_deref(), Some("unsaved-0"));
     assert_eq!(app.views[1].comments.failed.as_deref(), Some("unsaved-1"));
-    assert_eq!(steps(&app, 0).0, before, "cancel creates no close action");
+    assert_eq!(app.history.actions.len(), before, "cancel creates no close action");
     // A new request must ask again; a cancelled staged discard is never reused.
     app.close_selected_editors(&ctx);
     app.discard_pending_transition(&ctx);
     assert!(app.dirty_prompt.is_some());
     app.discard_pending_transition(&ctx);
     assert!(app.open_views().is_empty());
-    assert_eq!(steps(&app, 0).0, before + 1);
-    undo_key(&ctx, &mut app);
+    assert_eq!(app.history.actions[before..], ["Layout", "TabLifecycle", "EditorBatch"]);
+    reopen_key(&ctx, &mut app);
     arrive_all(&ctx, &mut app);
     if app.views[0].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 0); }
-    assert!(app.views[0].comments.failed.is_none(), "discarded edits stay discarded after undo");
+    assert!(app.views[0].comments.failed.is_none(), "discarded edits stay discarded after reopening");
     assert!(app.views[1].comments.failed.is_none());
 }
 
@@ -149,12 +149,12 @@ fn editor_batch_hidden_tabs_keep_duplicate_file_occurrences_and_one_recent_entry
     app.select_all_editors();
     assert_eq!(app.editor_selection.selected.len(), 2);
     let selected = app.editor_selection.clone();
-    let before = steps(&app, 0).0;
+    let before = app.history.actions.len();
     app.close_selected_editors(&ctx);
     assert!(app.layout_tabs.tabs().is_empty());
-    assert_eq!(steps(&app, 0).0, before + 1);
+    assert_eq!(app.history.actions[before..], ["TabLifecycle", "TabLifecycle", "EditorBatch"]);
     assert!(matches!(app.layout_tabs.last_closed(), Some(layout_tabs::ClosedItem::Batch { .. })));
-    app.undo_redo(&ctx, false);
+    app.reopen_layout_item_with_context(&ctx);
     assert_eq!(app.layout_tabs.tabs().len(), 2);
     assert_eq!(app.editor_selection, selected);
     assert_eq!(app.layout_tabs.active_id(), Some(second));
@@ -167,7 +167,8 @@ fn editor_batch_hidden_tabs_keep_duplicate_file_occurrences_and_one_recent_entry
     assert_eq!(app.views[0].labels.list_selection[0].anchor, Some([1; 16]));
     app.switch_layout_tab_internal(second);
     app.observe(false);
-    app.undo_redo(&ctx, true);
+    app.select_all_editors();
+    app.close_selected_editors(&ctx);
     assert!(app.layout_tabs.tabs().is_empty());
     let recent = app.layout_tabs.closed_len();
     app.reopen_layout_item_with_context(&ctx);
@@ -192,7 +193,7 @@ fn editor_batch_cancel_in_hidden_tab_restores_origin_and_keeps_all_occurrences()
     app.observe(false);
     app.select_all_editors();
     assert_eq!(app.editor_rows().len(), 3);
-    let before = steps(&app, 0).0;
+    let before = app.history.actions.len();
     app.close_selected_editors(&ctx);
     assert_eq!(app.layout_tabs.active_id(), Some(first));
     app.discard_pending_transition(&ctx);
@@ -202,7 +203,7 @@ fn editor_batch_cancel_in_hidden_tab_restores_origin_and_keeps_all_occurrences()
     assert_eq!(app.layout_tabs.active_id(), Some(second));
     assert_eq!(app.layout_tabs.tabs().len(), 2);
     assert_eq!(app.editor_rows().len(), 3);
-    assert_eq!(steps(&app, 0).0, before);
+    assert_eq!(app.history.actions.len(), before);
     assert_eq!(app.views[0].comments.failed.as_deref(), Some("second unsaved"));
     let hidden = app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap();
     assert_eq!(hidden.views[0].comments.failed.as_deref(), Some("first unsaved"));
@@ -261,11 +262,11 @@ fn editor_batch_overlay_final_dirty_reference_prompts_before_unloading() {
     assert!(app.dirty_prompt.is_none());
     assert!(app.views[1].overlay_target().is_none());
     assert!(!document.lock().unwrap().is_dirty());
-    app.undo_redo(&ctx, false);
+    app.reopen_layout_item_with_context(&ctx);
     assert_eq!(app.views[1].overlay_target(), Some(files[0].as_path()));
     if app.views[1].overlay_loads[0].is_some() { overlay_arrive(&ctx, &mut app, 1); }
     assert_eq!(app.views[1].overlay_target(), Some(files[0].as_path()));
-    assert!(!document.lock().unwrap().is_dirty(), "discarded edits stay discarded after undo");
+    assert!(!document.lock().unwrap().is_dirty(), "discarded edits stay discarded after reopening");
 }
 
 
@@ -286,7 +287,7 @@ fn editor_batch_failed_primary_alias_refuses_every_close_before_any_clean_row() 
     assert_eq!(removed.len(), 2, "one clean row and one failed writer alias are selected");
     app.editor_selection.all(&removed);
     app.observe(false);
-    let before = steps(&app, 0);
+    let before = app.history.actions.len();
     let recent = app.layout_tabs.closed_len();
     let selection = app.editor_selection.clone();
     app.close_selected_editors(&ctx);
@@ -294,7 +295,7 @@ fn editor_batch_failed_primary_alias_refuses_every_close_before_any_clean_row() 
     assert_eq!(app.layout_tabs.active_id(), Some(second));
     assert_eq!(app.editor_rows(), rows, "no clean row or failed alias may close");
     assert_eq!(app.editor_selection, selection);
-    assert_eq!(steps(&app, 0), before, "refused batch adds no close action");
+    assert_eq!(app.history.actions.len(), before, "refused batch adds no close action");
     assert_eq!(app.layout_tabs.closed_len(), recent);
     assert!(app.notice.as_deref().is_some_and(|reason| reason.contains("Comment 저장") && reason.contains("닫지 않았어요")));
     let hidden = app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap();
@@ -304,7 +305,7 @@ fn editor_batch_failed_primary_alias_refuses_every_close_before_any_clean_row() 
 
 
 #[test]
-fn editor_batch_undo_and_recent_reopen_restore_tab_order_with_shared_overlays() {
+fn editor_batch_repeated_reopen_restores_tab_order_with_shared_overlays() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("editor_batch_tab_order_shared_overlays");
     let (mut app, files) = editors_app(&ctx, &_dir_guard);
@@ -325,16 +326,16 @@ fn editor_batch_undo_and_recent_reopen_restore_tab_order_with_shared_overlays() 
     let selected_before = app.editor_selection.clone();
     app.close_selected_editors(&ctx);
     assert!(app.layout_tabs.tabs().is_empty());
-    app.undo_redo(&ctx, false);
-    let order_after_undo: Vec<_> = app.layout_tabs.tabs().iter().map(|tab| tab.id).collect();
-    assert_eq!(order_after_undo, order_before, "sequential native close indices must not reverse a batch's tabs");
+    app.reopen_layout_item_with_context(&ctx);
+    let order_after_first: Vec<_> = app.layout_tabs.tabs().iter().map(|tab| tab.id).collect();
+    assert_eq!(order_after_first, order_before, "sequential native close indices must not reverse a batch's tabs");
     assert_eq!(app.editor_rows(), rows_before, "OPEN EDITORS preserves exact tab/view/overlay row order");
     assert_eq!(app.editor_selection, selected_before);
     assert_eq!(app.layout_tabs.active_id(), Some(second));
     assert_eq!(app.views[0].overlay_document_id(), Some(shared_overlay_document));
     let hidden_first = app.layout_tabs.tab(first).unwrap().layout.as_ref().unwrap();
     assert_eq!(hidden_first.views[0].overlay_document_id(), Some(shared_overlay_document));
-    app.undo_redo(&ctx, true);
+    app.close_selected_editors(&ctx);
     assert!(app.layout_tabs.tabs().is_empty());
     let recent_before = app.layout_tabs.closed_len();
     app.reopen_layout_item_with_context(&ctx);
@@ -379,14 +380,14 @@ fn editor_batch_three_custom_ordered_tabs_restore_after_all_tabs_exist() {
     let original_selection = app.editor_selection.clone();
     app.close_selected_editors(&ctx);
     assert!(app.layout_tabs.tabs().is_empty());
-    app.undo_redo(&ctx, false);
+    app.reopen_layout_item_with_context(&ctx);
     assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), original_order,
         "custom strip order is restored after every batch tab exists");
     assert_eq!(app.editor_rows(), original_rows);
     assert_eq!(app.editor_selection, original_selection);
     assert_eq!(app.views[0].document_id(), Some(base_document));
     assert_eq!(app.views[0].overlay_document_id(), Some(overlay_document));
-    app.undo_redo(&ctx, true);
+    app.close_selected_editors(&ctx);
     assert!(app.layout_tabs.tabs().is_empty());
     let recent_before = app.layout_tabs.closed_len();
     app.reopen_layout_item_with_context(&ctx);
@@ -427,7 +428,7 @@ fn editor_batch_reopen_preflight_keeps_entire_batch_while_later_source_load_is_h
     assert!(app.views[0].loading.is_some());
     assert!(app.views[0].held.is_some(), "the fresh B reader is deliberately held");
     let rows_before = app.editor_rows();
-    let history_before = steps(&app, 0);
+    let history_before = app.history.actions.len();
     let recent_before = app.layout_tabs.closed_len();
     let selected_before = app.editor_selection.clone();
     app.reopen_layout_item_with_context(&ctx);
@@ -435,20 +436,20 @@ fn editor_batch_reopen_preflight_keeps_entire_batch_while_later_source_load_is_h
         "a later source refusal must not restore the ready A tab first");
     assert_eq!(app.editor_rows(), rows_before);
     assert_eq!(app.editor_selection, selected_before);
-    assert_eq!(steps(&app, 0), history_before);
+    assert_eq!(app.history.actions.len(), history_before);
     assert_eq!(app.layout_tabs.closed_len(), recent_before);
     assert!(matches!(app.layout_tabs.last_closed(), Some(layout_tabs::ClosedItem::Batch { id, .. }) if *id == batch));
     assert!(app.layout_tabs.has_closed_tab(first) && app.layout_tabs.has_closed_tab(second));
     assert!(app.notice.is_some());
     arrive(&ctx, &mut app, 0);
     let fresh_b = app.views[0].edit_document.as_ref().unwrap().clone();
-    let ready_history = steps(&app, 0);
+    let ready_history = app.history.actions.len();
     app.reopen_layout_item_with_context(&ctx);
     assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), vec![first, second, loading_tab]);
     assert_eq!(app.editor_rows().len(), 3);
     assert_eq!(app.layout_tabs.closed_len(), recent_before - 1);
-    assert_eq!(steps(&app, 0).0, ready_history.0 + 1, "one retry restores one complete batch action after the fresh load is recorded");
-    assert_eq!(app.history.kinds().last().map(String::as_str), Some("EditorBatch"));
+    assert_eq!(app.history.actions.len(), ready_history + 1, "one retry restores one complete batch action after the fresh load is recorded");
+    assert_eq!(app.history.actions.last().map(String::as_str), Some("EditorBatch"));
     assert!(std::sync::Arc::ptr_eq(&fresh_b, app.views[0].edit_document.as_ref().unwrap()), "restored B adopts the completed live document");
 }
 
@@ -469,12 +470,12 @@ fn editor_batch_reopen_preflight_keeps_entire_batch_when_later_document_cannot_a
     closed_b.comments.failed = Some("retained B writer has not recovered".into());
     app.observe(false);
     let rows_before = app.editor_rows();
-    let history_before = steps(&app, 0);
+    let history_before = app.history.actions.len();
     let recent_before = app.layout_tabs.closed_len();
     app.reopen_layout_item_with_context(&ctx);
     assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), vec![live_tab]);
     assert_eq!(app.editor_rows(), rows_before);
-    assert_eq!(steps(&app, 0), history_before);
+    assert_eq!(app.history.actions.len(), history_before);
     assert_eq!(app.layout_tabs.closed_len(), recent_before);
     assert!(matches!(app.layout_tabs.last_closed(), Some(layout_tabs::ClosedItem::Batch { id, .. }) if *id == batch));
     assert!(app.layout_tabs.has_closed_tab(first) && app.layout_tabs.has_closed_tab(second));
@@ -488,6 +489,6 @@ fn editor_batch_reopen_preflight_keeps_entire_batch_when_later_document_cannot_a
     assert_eq!(app.layout_tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(), vec![first, second, live_tab]);
     assert_eq!(app.editor_rows().len(), 3);
     assert_eq!(app.layout_tabs.closed_len(), recent_before - 1);
-    assert_eq!(steps(&app, 0).0, history_before.0 + 1);
+    assert_eq!(app.history.actions.len(), history_before + 1);
     assert!(std::sync::Arc::ptr_eq(&fresh_b, app.views[0].edit_document.as_ref().unwrap()));
 }

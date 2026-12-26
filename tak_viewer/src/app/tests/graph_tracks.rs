@@ -8,7 +8,7 @@ fn edit1214_live2_section6_tracks_toolbar() {
 }
 
 #[test]
-fn tracks_settings_migrate_and_layout_choice_round_trips_through_undo() {
+fn tracks_settings_migrate_and_layout_choice_is_saved() {
     use graph::tracks::Layout;
     let old: Settings =
         ron::from_str("(graph_float:false,graph_opacity:37,workspace_roots:[\"my-workspace\"])")
@@ -26,9 +26,6 @@ fn tracks_settings_migrate_and_layout_choice_round_trips_through_undo() {
     let text = ron::to_string(&app.settings).unwrap();
     let tracks = crate::model::graph_cells::Layout::of(Layout::Tracks);
     assert_eq!(ron::from_str::<Settings>(&text).unwrap().graph_start(), tracks);
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].graph.layout, Some(crate::model::graph_cells::Layout::channels()));
-    redo_key(&ctx, &mut app);
     assert_eq!(app.views[0].graph.layout, Some(tracks));
 }
 
@@ -73,7 +70,7 @@ fn tracks_frame_x(band: egui::Rect, first: i64, last: i64, frame: i64) -> f32 {
 }
 
 #[test]
-fn tracks_row_click_keeps_range_and_frame_and_uses_selection_history() {
+fn tracks_row_click_keeps_range_and_frame_and_is_one_action() {
     let ctx = egui::Context::default();
     let (mut app, out) = tracks_setup(&ctx);
     let presence_green = egui::Color32::from_rgb(0x48, 0xb4, 0x67);
@@ -81,15 +78,13 @@ fn tracks_row_click_keeps_range_and_frame_and_uses_selection_history() {
         .first()
         .copied()
         .expect("unselected Tracks row");
+    let n = app.history.actions.len();
     click_at(&ctx, &mut app, bar.center());
     assert_eq!(app.views[0].ordered_selection(), [1]);
     assert_eq!(app.marker_ui[0].labeling.shown_asset(), None);
     assert_eq!(app.views[0].pb.frame, 5);
     assert_eq!(app.views[0].range, Some((1, 3)));
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].ordered_selection(), [0]);
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].ordered_selection(), [1]);
+    assert_eq!(app.history.actions[n..], ["Selection"]);
 }
 
 #[test]
@@ -108,21 +103,16 @@ fn tracks_row_drag_is_live_preserves_selection_and_shares_one_range() {
     assert_eq!(app.view().range, Some((1, 3)), "4 pt is still below the drag threshold");
     let live = frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
     assert_eq!((app.view().range, app.view().pb.frame), (Some((2, 7)), 5));
-    assert_eq!(steps(&app, 0), (0, 0));
+    assert!(app.history.actions.is_empty());
     assert_eq!(app.view().ordered_selection(), [0], "drag started over the unselected row");
     let yellow = graph_selection_fill_rects(&live, theme::RANGE.gamma_multiply(0.12));
     assert!(yellow.iter().any(|r| r.top() == body.top() && r.bottom() == body.bottom()));
     assert!(yellow.iter().any(|r| r.top() == band.top() && r.bottom() == band.bottom()));
     assert_eq!(graph_selection_fill_rects(&live, theme::RANGE.gamma_multiply(0.18)).len(), 1);
     frame_with(&ctx, &mut app, vec![graph_selection_primary(to, false)]);
-    assert_eq!(app.history.kinds(), ["Range"]);
+    assert_eq!(app.history.actions, ["Range"]);
     assert_eq!(app.view().ordered_selection(), [0]);
     graph_selection_capture(&ctx, &mut app, "TAK_TRACKS_SELECTION_CAPTURE");
-
-    undo_key(&ctx, &mut app);
-    assert_eq!((app.view().range, app.view().pb.frame), (Some((1, 3)), 5));
-    redo_key(&ctx, &mut app);
-    assert_eq!((app.view().range, app.view().pb.frame), (Some((2, 7)), 5));
 
     set_graph(&mut app, graph::tracks::Layout::Channels);
     wait_marker_graph(&ctx, &mut app, 0);
@@ -150,7 +140,7 @@ fn tracks_name_column_drag_and_vertical_motion_keep_range_and_selection() {
     drag(&ctx, &mut app, time, time + egui::vec2(0.0, 40.0));
     assert_eq!((app.view().range, app.view().pb.frame), (Some((1, 3)), 5));
     assert_eq!(app.view().ordered_selection(), [0]);
-    assert_eq!(steps(&app, 0), (0, 0));
+    assert!(app.history.actions.is_empty());
 }
 
 #[test]
@@ -168,6 +158,7 @@ fn tracks_tick_strip_seeks_and_lower_band_changes_only_the_edit_range() {
     let out = frame_with(&ctx, &mut app, vec![]);
     let (_, band) = tracks_body_and_band(&out);
     let x = |frame| tracks_frame_x(band, 0, 9, frame);
+    let n = app.history.actions.len();
     drag(
         &ctx,
         &mut app,
@@ -184,13 +175,7 @@ fn tracks_tick_strip_seeks_and_lower_band_changes_only_the_edit_range() {
         (app.views[0].range, app.views[0].pb.frame),
         (Some((2, 7)), 3)
     );
-    undo_key(&ctx, &mut app);
-    assert_eq!(
-        (app.views[0].range, app.views[0].pb.frame),
-        (Some((2, 7)), 5)
-    );
-    undo_key(&ctx, &mut app);
-    assert_eq!((app.views[0].range, app.views[0].pb.frame), (None, 5));
+    assert_eq!(app.history.actions[n..], ["Range", "Frame"]);
 }
 
 #[test]

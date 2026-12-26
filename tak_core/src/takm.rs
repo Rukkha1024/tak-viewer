@@ -307,10 +307,15 @@ pub fn fixed_len(path: &Path) -> Result<u64> {
 /// Full read: the same `Take` as `tak::read_take` of the source TAK (path and `file_size` are
 /// the `.takm`'s). Later streams of the same name win, as in the TAK read.
 pub fn read_take(path: &Path) -> Result<Take> {
+    with_streams(path, |size, nodes, channels, meta| crate::tak::decode_streams(path, size, nodes, channels, meta))
+}
+
+/// See `tak::with_streams`.
+pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if v2::is_archive(&file, len)? {
-        return v2::Archive::open(&file, len)?.read_take(path);
+        return v2::Archive::open(&file, len)?.with_streams(use_streams);
     }
     let index = read_index(&file, len)?;
     let get = |name: &str| -> Result<Vec<u8>> {
@@ -323,7 +328,7 @@ pub fn read_take(path: &Path) -> Result<Take> {
     if std::fs::metadata(path)?.len() < index.tail_start() {
         return err(".takm became shorter than its fixed part while reading");
     }
-    crate::tak::decode_streams(path, len as usize, &nodes, &channels, &meta)
+    use_streams(len as usize, &nodes, &channels, &meta)
 }
 
 // ───────────────────────────── Writing (conversion) ─────────────────────────────

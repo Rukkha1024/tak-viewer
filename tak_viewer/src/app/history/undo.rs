@@ -362,6 +362,19 @@ impl Options {
             && self.marker_orders == s.marker_orders
     }
 
+    /// `self` with everything that is only shown taken from `to`: what is left to go back to is
+    /// names and lists the person made. `None` = nothing of that kind changed.
+    fn content_before(&self, to: &Options) -> Option<Options> {
+        let before = Options {
+            graph_layouts: self.graph_layouts.clone(),
+            channel_names: self.channel_names.clone(),
+            marker_order: self.marker_order.clone(),
+            marker_orders: self.marker_orders.clone(),
+            ..to.clone()
+        };
+        (before != *to).then_some(before)
+    }
+
     /// Status bar word for going from `self` to `to`.
     fn words(&self, to: &Options) -> String {
         if self.marker_order != to.marker_order || self.marker_orders != to.marker_orders {
@@ -465,7 +478,30 @@ pub(in crate::app) enum Part {
     },
 }
 
+/// An action split into what Ctrl+Z can take back and what only changed the view or a pick.
+/// A marker edit or a Comment keeps its companions (selection, range, frame).
+fn split_content(parts: Vec<Part>) -> (Vec<Part>, Vec<Part>) {
+    if parts.iter().any(Part::changes_file_content) { return (parts, Vec::new()); }
+    let content = |part: &mut Part| match part {
+        Part::Progress(_) | Part::Files(_) | Part::CommentTypes(_) | Part::TakmSwitch { .. } | Part::TabRename { .. } => true,
+        Part::Folders { before, after } => before.roots != after.roots || before.names != after.names,
+        Part::Options { tab, before, after } => match before.content_before(after) {
+            Some(content) => { (**before, *tab) = (content, None); true }
+            None => false,
+        },
+        _ => false,
+    };
+    let (mut kept, mut shown) = (Vec::new(), Vec::new());
+    for mut part in parts {
+        if content(&mut part) { kept.push(part); } else { shown.push(part); }
+    }
+    (kept, shown)
+}
+
 impl Part {
+    /// Marker data or a Comment: the change belongs to a file, whichever view shows it.
+    fn changes_file_content(&self) -> bool { matches!(self.inner(), Part::MarkerEdit { .. } | Part::Comment { .. }) }
+
     fn action_log(&self, app: &TakViewerApp) -> LoggedPart {
         if let Part::Comment { file, change: Change::DeletedMany(rows), .. } = self.inner() {
             let owner = match self {
@@ -763,6 +799,13 @@ pub(in crate::app) struct History {
     /// How many new actions were pushed so far (a merge into the newest one does not count):
     /// tells whether the newest action is the one a COMMENTS row click made (v0.27.3).
     pub(in crate::app) pushed: u64,
+    /// The same count with the actions that are only logged.
+    pub(in crate::app) seen: u64,
+    /// The newest action seen moved panels or files.
+    seen_layout: bool,
+    /// Tests: the kinds of every action seen, also the ones that are no undo step.
+    #[cfg(test)]
+    pub(in crate::app) actions: Vec<String>,
     base: Option<Box<Base>>,
     /// The app changed the layout on its own (a file could not be read): no action for it.
     pub(in crate::app) quiet_layout: bool,
@@ -862,10 +905,13 @@ impl History {
         }
     }
 
-    /// Tests: the kinds of the parts of each undo action, oldest first ("Frame+Range", …).
+    /// Tests: the kinds of the parts of each undo action, oldest first ("Files", "Comment", …).
     #[cfg(test)]
-    pub(in crate::app) fn kinds(&self) -> Vec<String> {
-        let name = |p: &Part| match p.inner() {
+    pub(in crate::app) fn kinds(&self) -> Vec<String> { self.undo.iter().map(|action| Self::kind(action)).collect() }
+
+    #[cfg(test)]
+    fn kind(action: &[Part]) -> String {
+        action.iter().map(|p| match p.inner() {
             Part::Frame { .. } => "Frame",
             Part::Camera { .. } => "Camera",
             Part::Selection { .. } => "Selection",
@@ -899,8 +945,7 @@ impl History {
             Part::TabMove { .. } => "TabMove",
             Part::TabLifecycle { .. } => "TabLifecycle",
             Part::View { .. } => unreachable!("inner removes the view wrapper"),
-        };
-        self.undo.iter().map(|a| a.iter().map(name).collect::<Vec<_>>().join("+")).collect()
+        }).collect::<Vec<_>>().join("+")
     }
 }
 
@@ -956,7 +1001,17 @@ impl TakViewerApp {
                 self.log_history_parts(kind, text.to_owned(), logged);
             }
         }
-        self.history.push(parts);
+        if parts.iter().all(Part::is_noop) { return; }
+        self.history.seen += 1;
+        #[cfg(test)]
+        self.history.actions.push(History::kind(&parts));
+        self.history.seen_layout = parts.iter().any(|part| matches!(part, Part::Layout { .. }));
+        let (content, shown) = split_content(parts);
+        // A layout can own the last copy of a closed file.
+        if shown.iter().any(|part| matches!(part, Part::Layout { .. } | Part::TabLifecycle { .. } | Part::EditorBatch { .. } | Part::ViewTransfer(_))) {
+            drop_later(Some(shown));
+        }
+        if content.is_empty() { self.history.merge_open = false; } else { self.history.push(content); }
     }
 
     fn log_gesture_covers(&self, part: &Part) -> bool {
@@ -1082,15 +1137,12 @@ impl TakViewerApp {
     }
 
     /// Explicit list gestures share any layout action (plain overlay row click) in this gesture.
-    pub(in crate::app) fn record_editor_selection(&mut self, before: crate::ui::explorer::open_editors::EditorSelection, pushed: u64) {
+    pub(in crate::app) fn record_editor_selection(&mut self, before: crate::ui::explorer::open_editors::EditorSelection, seen: u64) {
         if let Some(base) = &mut self.history.base { base.layout.editor_selection = self.editor_selection.clone(); }
         if self.no_persist || before == self.editor_selection { return; }
         // The layout already contains both sides of this list selection.
-        if self.history.pushed > pushed && self.history.undo.last().is_some_and(|action| action.iter().any(|part| matches!(part, Part::Layout { .. }))) { return; }
-        let part = Part::EditorSelection { before, after: self.editor_selection.clone() };
-        if self.history.pushed > pushed {
-            if let Some(action) = self.history.undo.last_mut() { action.push(part); }
-        } else { self.push_history(vec![part]); }
+        if self.history.seen > seen && self.history.seen_layout { return; }
+        self.push_history(vec![Part::EditorSelection { before, after: self.editor_selection.clone() }]);
     }
 
     /// Plain activation keeps its historical undo behavior while remembering the selected
@@ -1677,36 +1729,6 @@ impl TakViewerApp {
         Ok(())
     }
 
-    /// A double click on the `#` of a COMMENTS row (v0.27.3): its first click selected comment
-    /// `id` in view `slot`, and that selection was recorded as the newest action (number
-    /// `number` of `History::pushed`, a lone selection part of this file). It is taken out
-    /// again and the base gets the selection from before it, so the go-to of the second click
-    /// and that selection are recorded as one action at the end of the frame (frame +
-    /// selection, as one row click was before v0.27.3). Anything else: nothing done (the go-to is
-    /// then an action of its own).
-    pub(in crate::app) fn reopen_row_select(&mut self, slot: usize, id: u64, number: u64) {
-        let h = &mut self.history;
-        if !h.merge_open || h.pushed != number {
-            return;
-        }
-        let v = &self.views[slot];
-        let Some(file) = v.path() else { return };
-        let ours = h.undo.last().filter(|action| action.len() == 1).is_some_and(|action| {
-            let part = &action[0];
-            let same_view = matches!(part, Part::View { tab, slot: s, .. } if *tab == self.layout_tabs.active_id() && *s == slot);
-            same_view && matches!(part.inner(), Part::Selection { file: f, after, .. } if f == file && after.comment == Some(id))
-        });
-        let Some(b) = h.base.as_mut().and_then(|b| b.views[slot].as_mut()).filter(|b| ours && b.file_id == v.file_id) else { return };
-        if let Some(Some(part)) = h.undo.pop().map(|mut a| a.pop()) {
-            if let Part::Selection { before, .. } = part.inner() {
-                (b.selected, b.order, b.primary, b.picked, b.armed_label) = (before.selected.clone(), before.order.clone(), before.primary, before.comment, before.armed_label);
-                b.comments = before.comments.clone();
-                b.list_anchors = before.list_anchors.clone();
-                b.linked_pick = before.linked_pick;
-            }
-        }
-    }
-
     /// A legacy unscoped part is safe only when exactly one active view has this path.
     fn slot_of(&self, file: &Path) -> Option<usize> {
         let mut slots = (0..MAX_VIEWS).filter(|&k| self.views[k].target() == Some(file));
@@ -1726,8 +1748,9 @@ impl TakViewerApp {
             }) {
                 return Some(*slot);
             }
-            // Document changes are shared, even after their original view was closed.
-            // Viewing changes must never fall through to another occurrence of the file.
+            // Document changes and Comments belong to the file, even after their original view was
+            // closed. What a view showed must never fall through to another view of the file.
+            if let Part::Comment { file, .. } = part.inner() { return self.views.iter().position(|view| view.target() == Some(file)); }
             if !matches!(part.inner(), Part::MarkerEdit { .. }) { return None; }
         }
         if let Part::MarkerEdit { patch, .. } = part.inner() {
@@ -1738,9 +1761,42 @@ impl TakViewerApp {
         part.file().and_then(|file| self.slot_of(file))
     }
 
+    /// The tab that shows `file`: `first` if it does, else the active one, else any.
+    fn tab_showing(&self, file: &Path, first: Option<layout_tabs::TabId>) -> Option<layout_tabs::TabId> {
+        let shows = |tab: layout_tabs::TabId| if self.layout_tabs.active_id() == Some(tab) {
+            self.views.iter().any(|view| view.target() == Some(file))
+        } else {
+            self.layout_tabs.tab(tab).and_then(|tab| tab.layout.as_ref()).is_some_and(|layout| layout.views.iter().any(|view| view.target() == Some(file)))
+        };
+        first.into_iter().chain(self.layout_tabs.active_id()).chain(self.layout_tabs.tabs().iter().map(|tab| tab.id)).find(|&tab| shows(tab))
+    }
+
+    /// The file of a marker edit or Comment that no view shows any more.
+    fn closed_file<'a>(&self, parts: &'a [Part]) -> Option<&'a Path> {
+        let part = parts.iter().find(|part| part.changes_file_content())?;
+        let file = part.file()?;
+        (self.tab_showing(file, None).is_none() && self.history_owner(std::slice::from_ref(part)).is_none()).then_some(file)
+    }
+
+    /// Bring the newest action that can be reached to the top: those of closed files wait for
+    /// their file. Files are independent of each other, so passing them changes no other state.
+    /// Returns the name of the file to open when nothing else is left.
+    fn raise_reachable(&mut self, redo: bool) -> Option<String> {
+        let list = if redo { &self.history.redo } else { &self.history.undo };
+        let reachable = list.iter().rposition(|action| self.closed_file(action).is_none());
+        if reachable.is_none() { return list.last().and_then(|action| self.closed_file(action)).map(file_name); }
+        let list = if redo { &mut self.history.redo } else { &mut self.history.undo };
+        if let Some(index) = reachable.filter(|index| index + 1 < list.len()) {
+            let action = list.remove(index);
+            list.push(action);
+        }
+        None
+    }
+
     /// Prefer the command's original view; a shared document may remain in another tab.
     fn history_owner(&self, parts: &[Part]) -> Option<layout_tabs::TabId> {
         for part in parts {
+            if let Part::Comment { file, .. } = part.inner() { return self.tab_showing(file, part.owner()); }
             if let Part::MarkerEdit { patch, .. } = part.inner() {
                 let owns = |view: &View| view.overlay_index(patch.document_id()).is_some()
                     || view.edit_document.iter().chain(view.restore_edit_document.iter()).any(|session| {
@@ -1841,10 +1897,13 @@ impl TakViewerApp {
     }
 
     fn ready(&self, parts: &[Part], redo: bool) -> Ready {
+        // The selection, range and frame of a Comment go back only in the view they came from.
+        let file_content = parts.iter().any(Part::changes_file_content);
         for scoped in parts {
             let p = scoped.inner();
+            if file_content && !scoped.changes_file_content() && self.part_slot(scoped).is_none() { continue; }
             if scoped.owner().is_some_and(|tab| self.layout_tabs.active_id() != Some(tab))
-                && !matches!(p, Part::MarkerEdit { .. }) { return Ready::Gone; }
+                && !scoped.changes_file_content() { return Ready::Gone; }
             match p {
                 Part::TakmSwitch { batch } => {
                     if !self.takm_batch_ready(batch) { return Ready::Gone; }
@@ -1976,6 +2035,10 @@ impl TakViewerApp {
         self.stop_history_playback();
         self.observe(true);
         self.history.merge_open = false;
+        if let Some(name) = self.raise_reachable(redo) {
+            self.history.note = Some((format!("{name} 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요."), ctx.input(|i| i.time)));
+            return;
+        }
         let picks = (if redo { self.history.redo.last() } else { self.history.undo.last() }).and_then(|action| {
             let picks: Vec<_> = action.iter().filter_map(|part| match part { Part::Progress(pick) => Some(pick.clone()), _ => None }).collect();
             (picks.len() > 1 && picks.len() == action.len()).then_some(picks)
@@ -2015,8 +2078,9 @@ impl TakViewerApp {
         let word = if redo { "Redo" } else { "Undo" };
         let mut skipped = 0;
         loop {
+            let closed = self.raise_reachable(redo);
             let list = if redo { &self.history.redo } else { &self.history.undo };
-            let Some(top) = list.last() else {
+            let Some(top) = list.last().filter(|_| closed.is_none()) else {
                 if skipped > 0 {
                     self.history.note = Some((format!("{word} · {skipped} skipped"), now));
                 }
@@ -2170,6 +2234,7 @@ impl TakViewerApp {
                         return;
                     }
                     let mut words: Vec<String> = parts.iter().map(|p| self.apply_part(ctx, p, redo, now)).collect();
+                    self.show_change(&parts, redo, now);
                     self.stop_history_playback();
                     // A comment added or deleted carries the change of the selected comment it
                     // made: the comment's own words say enough.
@@ -2194,6 +2259,25 @@ impl TakViewerApp {
                 }
             }
         }
+    }
+
+    /// A change must not happen out of sight: its view comes to the front, and the frame moves to
+    /// the nearest changed one when it lies outside. An action that puts its own frame back is
+    /// already where the person was. The camera stays.
+    fn show_change(&mut self, parts: &[Part], redo: bool, now: f64) {
+        let Some(part) = parts.iter().find(|part| part.changes_file_content()) else { return };
+        let Some(slot) = self.part_slot(part) else { return };
+        let (first, last) = match part.inner() {
+            Part::MarkerEdit { patch, .. } => (i64::from(patch.affected.first), i64::from(patch.affected.last)),
+            Part::Comment { change, .. } => { let (_, c) = comment_kind(change, redo); (c.start, c.end) }
+            _ => return,
+        };
+        // An overlay has no frame of its own.
+        if !self.overlay_owner_scope && self.active != slot { self.activate(slot); }
+        if parts.iter().any(|part| matches!(part.inner(), Part::Frame { .. })) { return; }
+        let pb = &mut self.views[slot].pb;
+        let near = pb.frame.clamp(first.min(last), first.max(last));
+        if near != pb.frame { pb.set_frame(near, now); }
     }
 
     fn stop_history_playback(&mut self) {
@@ -2275,9 +2359,13 @@ impl TakViewerApp {
             }
             Part::Folders { before, after } => {
                 let to = if redo { after } else { before };
+                // What is folded now stays. A folder that comes back opens as it was.
+                let back: Vec<_> = to.roots.iter().filter(|root| !self.workspace.roots().contains(root)).collect();
+                let (expanded, section_collapsed) = self.explorer.folds();
+                let mut expanded = expanded.clone();
+                expanded.extend(to.expanded.iter().filter(|path| back.iter().any(|root| path.starts_with(root))).cloned());
                 self.workspace.restore(to.roots.clone(), to.names.clone());
-                self.explorer.set_folds(&mut self.workspace, to.expanded.clone(), to.section_collapsed);
-                self.explorer.editors_collapsed = to.editors_collapsed;
+                self.explorer.set_folds(&mut self.workspace, expanded, section_collapsed);
                 return "Folders".into();
             }
             _ => {}
@@ -2684,161 +2772,6 @@ mod marker_edit_tests {
     }
 
     #[test]
-    fn redo_view_close_with_shared_overlay_returns_the_exact_view_to_reopen_history() {
-        for live_primary in [true, false] {
-            let ctx = egui::Context::default();
-            let mut app = app(&ctx);
-            dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
-            show(&mut app, 0, "close_A.tak", 1);
-            show(&mut app, 1, "close_B.tak", 2);
-            app.start_overlay(&ctx, 0, "close_B.tak".into(), false);
-            app.poll_overlays(&ctx);
-            let document = app.views[1].document_id();
-            if !live_primary { show(&mut app, 1, "close_C.tak", 3); }
-            let file_id = app.views[0].file_id;
-            let snapshot = app.layout_now(std::array::from_fn(|slot| app.views[slot].range));
-            app.observe(false);
-            app.close_view(0);
-            app.observe(true);
-            assert_eq!(app.layout_tabs.closed_len(), 1);
-            assert!(app.layout_snapshot_available(&snapshot));
-            let mut missing_overlay = snapshot.clone();
-            missing_overlay.overlays[0][0] = Some("close_missing_overlay.tak".into());
-            assert!(!app.layout_snapshot_available(&missing_overlay), "a different missing overlay must still require a reader");
-            app.undo_redo(&ctx, false);
-            assert_eq!(app.views[0].file_id, file_id);
-            assert_eq!(app.views[0].overlay_document_id(), document);
-            assert_eq!(app.layout_tabs.closed_len(), 0);
-            app.undo_redo(&ctx, true);
-            assert_eq!(app.layout_tabs.closed_len(), 1, "redo must return the migrated source to the reopen menu");
-            assert!(app.layout_restore_files.is_empty());
-            app.reopen_layout_item();
-            assert_eq!(app.views[0].file_id, file_id);
-            assert_eq!(app.views[0].path(), Some(Path::new("close_A.tak")));
-            assert_eq!(app.views[0].overlay_document_id(), document);
-            assert!(app.views[0].loading.is_none());
-            assert_eq!(app.layout_tabs.closed_len(), 0);
-        }
-    }
-
-    #[test]
-    fn evicted_view_close_undo_reuses_live_primaries_for_main_file_and_overlay() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        let tab = app.layout_tabs.active_id().unwrap();
-        dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
-        dock::add_view(&mut app.dock, 2, dock::NOMINAL_AREA);
-        show(&mut app, 0, "evicted_overlay_A.tak", 1);
-        show(&mut app, 1, "evicted_overlay_B.tak", 2);
-        shared_view(&mut app, 0, 2, 3);
-        app.next_file_id = 3;
-        app.start_overlay(&ctx, 0, "evicted_overlay_B.tak".into(), false);
-        app.poll_overlays(&ctx);
-        let document = app.views[0].document_id();
-        let overlay_document = app.views[0].overlay_document_id();
-        assert!(overlay_document.is_some());
-        app.observe(false);
-        app.close_view(0);
-        app.observe(true);
-        drop(app.layout_tabs.take_closed_where(|item| matches!(item,
-            layout_tabs::ClosedItem::View { tab_id, index: 0, .. } if *tab_id == tab)));
-        assert_eq!(app.layout_tabs.closed_len(), 0);
-        app.undo_redo(&ctx, false);
-        app.poll_overlays(&ctx);
-        assert_eq!(app.open_views().len(), 3);
-        assert_eq!(app.views[0].document_id(), document);
-        assert_eq!(app.views[0].overlay_document_id(), overlay_document);
-        assert!(app.views[0].loading.is_none());
-        assert!(app.views[0].overlay_loads[0].is_none());
-        assert_eq!(app.history.redo.len(), 1);
-    }
-
-    #[test]
-    fn same_file_frame_moves_keep_their_view_and_do_not_merge_across_views() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
-        show(&mut app, 0, "same.tak", 1);
-        shared_view(&mut app, 0, 1, 2);
-        app.observe(false);
-        app.views[0].pb.set_frame(2, 0.0);
-        app.observe(true);
-        app.views[1].pb.set_frame(7, 0.0);
-        app.observe(true);
-        assert_eq!(app.history.kinds(), ["Frame", "Frame"]);
-        app.activate(0);
-        app.undo_redo(&ctx, false);
-        assert_eq!((app.views[0].pb.frame, app.views[1].pb.frame), (2, 0));
-        app.undo_redo(&ctx, false);
-        assert_eq!((app.views[0].pb.frame, app.views[1].pb.frame), (0, 0));
-        app.undo_redo(&ctx, true);
-        app.undo_redo(&ctx, true);
-        assert_eq!((app.views[0].pb.frame, app.views[1].pb.frame), (2, 7));
-    }
-
-    #[test]
-    fn same_file_camera_selection_and_range_restore_only_the_original_view() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
-        show_names(&mut app, 0, "same.tak", 1, &["A", "B"]);
-        shared_view(&mut app, 0, 1, 2);
-        app.views[0].select(0, false);
-        app.views[0].range = Some((1, 2));
-        let original = app.views[1].cam;
-        app.observe(false);
-        app.views[1].cam.yaw += 0.5;
-        app.views[1].select(1, false);
-        app.views[1].range = Some((4, 7));
-        app.observe(true);
-        assert_eq!(app.history.kinds(), ["Camera+Selection+Range"]);
-        app.activate(0);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.views[0].primary, Some(0));
-        assert_eq!(app.views[0].range, Some((1, 2)));
-        assert_eq!(app.views[0].cam, original);
-        assert_eq!(app.views[1].primary, None);
-        assert_eq!(app.views[1].range, None);
-        assert_eq!(app.views[1].cam, original);
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.views[1].primary, Some(1));
-        assert_eq!(app.views[1].range, Some((4, 7)));
-        assert_ne!(app.views[1].cam, original);
-    }
-
-    #[test]
-    fn same_file_history_in_a_hidden_tab_switches_to_its_owner_without_an_extra_action() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        let first = app.layout_tabs.active_id().unwrap();
-        show(&mut app, 0, "same.tak", 1);
-        let shared = app.views[0].shared_file().unwrap();
-        app.observe(false);
-        app.views[0].pb.set_frame(6, 0.0);
-        app.observe(true);
-        let second = another_tab(&mut app);
-        dock::add_view(&mut app.dock, 0, dock::NOMINAL_AREA);
-        app.views[0].show_shared_file(shared, 2, 1.0, 0.0);
-        app.views[0].fresh = false;
-        app.views[0].fit_pending = false;
-        app.views[0].pb.set_frame(3, 0.0);
-        app.observe(false);
-        app.views[0].pb.playing = true;
-        app.layout_tabs.tab_mut(first).unwrap().layout.as_mut().unwrap().views[0].pb.playing = true;
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.active_id(), Some(first));
-        assert_eq!(app.views[0].pb.frame, 0);
-        assert_eq!(app.layout_tabs.tab(second).unwrap().layout.as_ref().unwrap().views[0].pb.frame, 3);
-        assert!(!app.views[0].pb.playing);
-        assert!(!app.layout_tabs.tab(second).unwrap().layout.as_ref().unwrap().views[0].pb.playing);
-        assert_eq!(app.history.undo.len(), 0);
-        assert_eq!(app.history.redo.len(), 1);
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.views[0].pb.frame, 6);
-        assert_eq!(app.history.kinds(), ["Frame"]);
-    }
-
-    #[test]
     fn consecutive_tab_switches_merge_and_returning_to_the_start_removes_the_action() {
         let mut history = History::default();
         history.push(vec![Part::TabSwitch { before: 1, after: 2 }]);
@@ -3174,179 +3107,6 @@ mod marker_edit_tests {
     }
 
     #[test]
-    fn view_actions_do_not_redirect_to_a_different_file_in_the_same_slot() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        show(&mut app, 0, "first.tak", 1);
-        app.observe(false);
-        app.views[0].pb.set_frame(7, 0.0);
-        app.observe(true);
-        show(&mut app, 0, "replacement.tak", 2);
-        app.views[0].pb.set_frame(3, 0.0);
-        app.observe(false);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.views[0].pb.frame, 3);
-        assert!(app.history.undo.is_empty());
-        assert!(app.history.redo.is_empty());
-        assert!(app.history.note.as_ref().unwrap().0.contains("skipped"));
-    }
-
-    #[test]
-    fn anatomy_eye_and_show_all_are_separate_display_actions() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        app.observe(false);
-        let scene = crate::anatomy::SceneFrame::sample(0, 0);
-        let catalog = &scene.renderer.catalog;
-        let group = catalog.parent(catalog.leaf(0).unwrap()).unwrap();
-        app.settings.scene.anatomy_display.toggle_eye(&catalog.rows[group]);
-        app.observe(true);
-        app.settings.scene.anatomy_display.show_all();
-        app.observe(true);
-        for (redo, count) in [(false, 2), (false, 0), (true, 2), (true, 0)] {
-            app.undo_redo(&ctx, redo);
-            assert_eq!(app.settings.scene.anatomy_display.hidden.len(), count);
-        }
-    }
-
-    #[test]
-    fn global_options_do_not_restore_another_tabs_graph_positions() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        app.observe(false);
-        let opacity = app.settings.graph_opacity;
-        app.settings.graph_opacity = 20;
-        app.observe(true);
-        let second = another_tab(&mut app);
-        app.settings.plate_channels[0] = LaneSet::only(2);
-        app.observe(false);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.active_id(), Some(second));
-        assert_eq!(app.settings.graph_opacity, opacity);
-        assert_eq!(app.settings.plate_channels[0], LaneSet::only(2));
-    }
-
-    #[test]
-    fn local_graph_options_restore_their_owning_tab_only() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        let first = app.layout_tabs.active_id().unwrap();
-        let original = app.settings.plate_channels[0];
-        app.observe(false);
-        app.settings.plate_channels[0] = LaneSet::only(2);
-        app.observe(true);
-        let second = another_tab(&mut app);
-        app.settings.plate_channels[0] = LaneSet::only(3);
-        app.observe(false);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.active_id(), Some(first));
-        assert_eq!(app.settings.plate_channels[0], original);
-        assert_eq!(app.layout_tabs.tab(second).unwrap().layout.as_ref().unwrap().plate_channels[0], LaneSet::only(3));
-    }
-
-    #[test]
-    fn layout_close_undo_consumes_the_exact_retained_view_and_redo_returns_it_once() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        let tab = app.layout_tabs.active_id().unwrap();
-        dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
-        show(&mut app, 0, "left_fixture.tak", 1);
-        show(&mut app, 1, "closed_fixture.tak", 2);
-        app.views[1].pb.set_frame(7, 0.0);
-        app.views[1].cam.yaw += 0.5;
-        app.views[1].select(0, false);
-        app.views[1].range = Some((2, 5));
-        app.views[1].pb.playing = true;
-        let camera = app.views[1].cam;
-        let document = app.views[1].edit_document.clone().unwrap();
-        app.observe(false);
-        app.remember_layout_spot(1);
-        assert!(app.remember_closed_view_for_history(tab, 1));
-        dock::remove_view(&mut app.dock, 1);
-        app.observe(true);
-        assert_eq!(app.layout_tabs.closed_len(), 1);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.open_views(), [0, 1]);
-        assert_eq!(app.layout_tabs.closed_len(), 0);
-        assert_eq!(app.views[1].file_id, 2);
-        assert_eq!(app.views[1].pb.frame, 7);
-        assert!(!app.views[1].pb.playing);
-        assert_eq!(app.views[1].range, Some((2, 5)));
-        assert_eq!(app.views[1].primary, Some(0));
-        assert_eq!(app.views[1].cam, camera);
-        assert!(Arc::ptr_eq(app.views[1].edit_document.as_ref().unwrap(), &document));
-        assert!(app.views[1].loading.is_none());
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.open_views(), [0]);
-        assert_eq!(app.layout_tabs.closed_len(), 1);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.closed_len(), 0);
-        assert_eq!(app.views[1].file_id, 2);
-        assert_eq!(app.views[1].pb.frame, 7);
-        assert_eq!(app.history.redo.len(), 1);
-    }
-
-    #[test]
-    fn close_history_eviction_rebinds_reloaded_view_ids_for_later_undo_redo_cycles() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        let temp_guard = tak_core::test_support::TempDir::new("tak_undo_evicted_view");
-        let path = temp_guard.join("fixture.tak");
-        std::fs::write(&path, b"fixture").unwrap();
-        let text = path.to_string_lossy().into_owned();
-        dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
-        show(&mut app, 0, "kept_fixture.tak", 1);
-        show(&mut app, 1, &text, 2);
-        app.views[1].pb.set_frame(7, 0.0);
-        app.observe(false);
-        drop(app.views[1].clear());
-        dock::remove_view(&mut app.dock, 1);
-        app.observe(true);
-        app.hold_loads = true;
-        app.next_file_id = 10;
-        app.undo_redo(&ctx, false);
-        let tx = app.views[1].held.take().unwrap();
-        tx.send(crate::model::views::LoadMsg::Markers(Ok((crate::model::views::sample_data(&text, &["M"]), vec![])))).unwrap();
-        app.poll_loads(&ctx);
-        app.views[1].fit_pending = false;
-        app.views[1].fresh = false;
-        app.observe(false);
-        let reloaded = app.views[1].file_id;
-        assert_ne!(reloaded, 2);
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.layout_tabs.closed_len(), 1);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.layout_tabs.closed_len(), 0);
-        assert_eq!(app.views[1].file_id, reloaded);
-        assert_eq!(app.views[1].pb.frame, 7);
-        assert!(app.views[1].held.is_none());
-        assert!(app.views[1].loading.is_none());
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn undo_redo_restores_marker_selection_and_armed_label_together() {
-        let ctx = egui::Context::default();
-        let mut app = app(&ctx);
-        show_names(&mut app, 0, "armed.tak", 1, &["A", "B"]);
-        app.observe(false);
-        let a = LabelKey { parent: [8; 16], slot: 1 };
-        let b = LabelKey { parent: [8; 16], slot: 2 };
-        app.views[0].select(0, false);
-        app.views[0].armed_label = Some(a);
-        app.observe(true);
-        app.views[0].select(1, false);
-        app.views[0].armed_label = Some(b);
-        app.observe(true);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.views[0].primary, Some(0));
-        assert_eq!(app.views[0].armed_label, Some(a));
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.views[0].primary, Some(1));
-        assert_eq!(app.views[0].armed_label, Some(b));
-    }
-
-    #[test]
     fn pattern_fill_is_one_undo_step_and_keeps_selection_order() {
         use tak_core::edit::fill::{FillMethod, FillRequest, FillScope, NumericalFill};
         let ctx = egui::Context::default();
@@ -3436,13 +3196,13 @@ mod marker_edit_tests {
         app.activate(1);
         app.observe(false);
         app.commit_marker_edit(1, prepare(&app, 1, 2.0)).unwrap();
-        let before = app.history.undo.len();
+        let before = app.history.actions.len();
         let event = egui::Event::Key { key: Key::W, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE } };
         let _ = ctx.run(egui::RawInput { events: vec![event], ..Default::default() }, |ctx| app.handle_keys(ctx, 0.0));
         assert!(app.dirty_prompt.is_some());
         assert_eq!(app.open_views(), vec![0, 1]);
         assert!(app.views[1].marker_dirty());
-        assert_eq!(app.history.undo.len(), before, "opening the close dialog is not an action");
+        assert_eq!(app.history.actions.len(), before, "opening the close dialog is not an action");
         app.discard_pending_transition(&ctx);
         assert!(app.dirty_prompt.is_none());
         assert_eq!(app.open_views(), vec![0]);
@@ -3524,7 +3284,7 @@ mod marker_edit_tests {
     }
 
     #[test]
-    fn close_undo_reopens_same_document_and_its_edit_can_be_undone() {
+    fn a_reopened_file_keeps_its_document_and_its_edit_can_be_undone() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
         dock::add_view(&mut app.dock, 1, dock::NOMINAL_AREA);
@@ -3546,9 +3306,9 @@ mod marker_edit_tests {
         assert!(!app.views[0].marker_dirty());
         app.close_view(0);
         app.observe(true);
-        assert_eq!(app.history.kinds(), vec!["MarkerEdit", "Layout"]);
+        assert_eq!(app.history.kinds(), vec!["MarkerEdit"], "closing a view is no step");
         assert_eq!(app.layout_tabs.closed_len(), 1);
-        app.undo_redo(&ctx, false);
+        app.reopen_layout_item();
         assert_eq!(app.layout_tabs.closed_len(), 0);
         assert!(app.views[0].loading.is_none());
         assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().id(), identity);
@@ -3657,7 +3417,7 @@ mod marker_edit_tests {
     }
 
     #[test]
-    fn later_user_selection_survives_delayed_refresh_and_remains_undoable() {
+    fn later_user_selection_survives_delayed_refresh_and_is_no_step() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
         show_names(&mut app, 0, "a.tak", 1, &["M", "N"]);
@@ -3669,8 +3429,6 @@ mod marker_edit_tests {
         let rebuilt = ViewData::rebuild_edited(crate::model::views::sample_take("a.tak", &["M", "N"]), &snapshot).unwrap();
         app.publish_marker_view(0, rebuilt).unwrap();
         assert_eq!(app.views[0].selected.iter().copied().collect::<Vec<_>>(), vec![1]);
-        assert_eq!(app.history.kinds(), vec!["MarkerEdit", "Selection"]);
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.views[0].selected.iter().copied().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(app.history.kinds(), vec!["MarkerEdit"]);
     }
 }

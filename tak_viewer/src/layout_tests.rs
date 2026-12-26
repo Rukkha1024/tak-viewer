@@ -969,6 +969,7 @@ fn reader_fixtures() {
 const PATHS: (usize, &str) = (line!() as usize + 1, "\
 app/mod.rs, attribute tests/tab_wheel.rs, T6
 app/mod.rs, paste tests/anatomy.rs, T6
+app/mod.rs, paste tests/c3d_export.rs, T6
 app/mod.rs, paste tests/close.rs, T6
 app/mod.rs, paste tests/com.rs, T6
 app/mod.rs, paste tests/comment_multi.rs, T6
@@ -999,6 +1000,7 @@ app/mod.rs, paste tests/scene_modes.rs, T6
 app/mod.rs, paste tests/scene_selection.rs, T6
 app/mod.rs, paste tests/tab_input.rs, T6
 app/mod.rs, paste tests/take_progress.rs, T6
+app/mod.rs, paste tests/undo_content.rs, T6
 app/mod.rs, paste tests/window_launch.rs, T6
 app/mod.rs, paste tests/working_range.rs, T6
 app/tests/label_assignment.rs, paste label_assignment/daily_ux.rs, T6

@@ -1000,7 +1000,8 @@ mod tests {
             change: Change::Added(comment),
             cleared: None,
         }]);
-        assert_eq!(app.history.kinds(), ["Frame", "Comment"]);
+        assert_eq!(app.history.actions, ["Frame", "Frame", "Comment"]);
+        assert_eq!(app.history.kinds(), ["Comment"]);
         let path = app.action_log.finish().unwrap().unwrap();
         let lines: Vec<Value> = std::fs::read_to_string(path)
             .unwrap()

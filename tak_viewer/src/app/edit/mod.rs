@@ -4156,10 +4156,10 @@ mod integration_tests {
         assert!(app.dirty_prompt.is_none(), "the surviving overlay retains dirty edits");
         assert!(document.lock().unwrap().is_dirty());
         app.observe(true);
-        let before = app.history.kinds().len();
+        let before = app.history.actions.len();
         app.overlay_off(1);
         assert!(app.dirty_prompt.is_some());
-        assert_eq!(app.history.kinds().len(), before);
+        assert_eq!(app.history.actions.len(), before);
         assert_eq!(app.views[1].path(), Some(Path::new("host.tak")), "the dialog never replaces the displayed host");
         app.cancel_dirty_transition(&ctx);
         assert!(app.views[1].overlays[0].is_some());
@@ -4248,7 +4248,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn inactive_tab_close_is_one_action_and_cancel_undo_redo_restore_original_active_tab() {
+    fn inactive_tab_close_is_one_action_and_cancel_restores_original_active_tab() {
         let ctx = egui::Context::default();
         let mut app = dirty_prepared_app(&ctx);
         let dirty_tab = app.layout_tabs.active_id().unwrap();
@@ -4256,22 +4256,16 @@ mod integration_tests {
         app.ensure_open_view(0);
         app.views[0].show(views::sample_data("visible.tak", &["M"]), mpsc::channel().1, 23, 1.0, 0.0);
         app.observe(false);
-        let before = app.history.kinds().len();
+        let before = app.history.actions.len();
         app.close_layout_tab(dirty_tab);
         assert!(app.dirty_prompt.is_some());
         app.cancel_dirty_transition(&ctx);
         assert_eq!(app.layout_tabs.active_id(), Some(original));
-        assert_eq!(app.history.kinds().len(), before);
+        assert_eq!(app.history.actions.len(), before);
         app.close_layout_tab(dirty_tab);
         app.discard_pending_transition(&ctx);
         assert_eq!(app.layout_tabs.active_id(), Some(original));
-        assert_eq!(app.history.kinds().iter().filter(|kind| kind.as_str() == "TabLifecycle").count(), 1);
-        assert!(!app.history.kinds().iter().any(|kind| kind == "TabSwitch"));
-        assert_eq!(app.history.kinds().last().map(String::as_str), Some("TabLifecycle"));
-        app.undo_redo(&ctx, false);
-        assert!(app.layout_tabs.tab(dirty_tab).is_some());
-        assert_eq!(app.layout_tabs.active_id(), Some(original));
-        app.undo_redo(&ctx, true);
+        assert_eq!(app.history.actions[before..], ["TabLifecycle"]);
         assert!(app.layout_tabs.tab(dirty_tab).is_none());
         assert_eq!(app.layout_tabs.active_id(), Some(original));
     }
@@ -4344,14 +4338,14 @@ mod integration_tests {
         app.ensure_open_view(0);
         app.views[0].show_shared_file(shared, 24, 1.0, 0.0);
         app.observe(false);
-        let before = app.history.kinds().len();
+        let before = app.history.actions.len();
         app.close_layout_tab(closing);
         assert!(app.dirty_prompt.is_none());
         assert!(app.notice.is_some());
         assert_eq!(app.layout_tabs.active_id(), Some(original));
         assert!(app.tab_close_origin.is_none());
         assert!(app.layout_tabs.tab(closing).is_some());
-        assert_eq!(app.history.kinds().len(), before);
+        assert_eq!(app.history.actions.len(), before);
     }
 
     #[test]
@@ -4496,37 +4490,7 @@ mod integration_tests {
         let after = std::fs::metadata(&original).unwrap();
         assert_eq!(after.len(), source_meta.len());
         assert_eq!(after.modified().ok(), source_meta.modified().ok());
-        app.observe(true);
-        app.undo_redo(&ctx, false);
-        wait_for(&ctx, &mut app, |app| app.views[1].overlays[0].is_some() && !app.views[1].overlay_owner().unwrap().analog_work_pending());
-        assert!(TakViewerApp::same_local_path(app.views[1].overlay_path().unwrap(), &destination));
-        assert_eq!(app.views[1].overlay_document_id(), Some(expected.document_id()));
-        assert!(app.layout_restore_files.is_empty());
-        // Simulate an incoming edit between Undo and Redo. Redo must leave its close
-        // action in place while the final-overlay prompt is waiting or cancelled.
-        app.with_overlay_owner(&ctx, 1, |app| {
-            let before = app.views[1].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
-            let patch = delete_samples(&before, &DeleteRequest {
-                selection: EditSelection { selected: [uid].into_iter().collect(), ..Default::default() },
-                range: Some((121, 130)), current_frame: 121,
-            }).unwrap().patch.unwrap();
-            app.views[1].apply_marker_patch(&patch, true).unwrap();
-            let updated = app.views[1].data.as_ref().unwrap().rebuild_markers(&patch.after_snapshot()).unwrap();
-            app.views[1].publish_edited_view(updated).unwrap();
-        });
-        assert!(document.lock().unwrap().is_dirty());
-        app.undo_redo(&ctx, true);
-        assert!(app.dirty_prompt.is_some());
-        app.cancel_dirty_transition(&ctx);
-        assert!(app.views[1].overlays[0].is_some());
-        app.undo_redo(&ctx, true);
-        assert!(app.dirty_prompt.is_some());
-        app.discard_pending_transition(&ctx);
-        assert!(app.dirty_prompt.is_none());
-        assert!(app.views[1].overlays[0].is_none());
-        assert!(!document.lock().unwrap().is_dirty());
-        assert!(app.layout_restore_files.is_empty());
-        println!("shared overlay Save/Discard/Cancel + Undo/Redo fixture: {}", destination.display());
+        println!("shared overlay Save/Cancel fixture: {}", destination.display());
     }
 
     fn next_empty_tab(app: &mut TakViewerApp) -> layout_tabs::TabId {
@@ -4764,7 +4728,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn merged_panel_selection_undo_restores_click_order_primary_and_armed_label() {
+    fn merged_panel_selection_keeps_click_order_primary_and_armed_label() {
         let ctx = egui::Context::default();
         let mut app = labeling_app(&ctx);
         let choose = |app: &mut TakViewerApp, index: usize, additive| {
@@ -4777,47 +4741,35 @@ mod integration_tests {
             app.observe(true);
         };
         choose(&mut app, 1, false);
-        choose(&mut app, 0, true);
         let armed = app.views[0].armed_label;
+        choose(&mut app, 0, true);
         assert_eq!(app.views[0].ordered_selection(), [1, 0]);
         assert_eq!(app.views[0].primary, Some(0), "last click is the Pattern target");
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.views[0].ordered_selection(), [1]);
-        assert_eq!(app.views[0].primary, Some(1));
         assert_eq!(app.views[0].armed_label, armed, "modifier selection keeps the QuickLabel target");
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.views[0].ordered_selection(), [1, 0]);
-        assert_eq!(app.views[0].armed_label, armed);
         choose(&mut app, 0, true);
         assert_eq!(app.views[0].ordered_selection(), [1]);
         assert_eq!(app.views[0].primary, Some(1));
     }
 
     #[test]
-    fn labeling_modifier_range_keeps_quicklabel_target_and_is_one_selection_undo() {
+    fn labeling_modifier_range_keeps_quicklabel_target_and_is_one_selection_action() {
         let ctx = egui::Context::default();
         let mut app = labeling_app(&ctx);
         let order = app.marker_ui[0].labeling.track_order(MarkerList::Named);
         let row = app.marker_ui[0].labeling.groups.iter().flat_map(|g| &g.labels).find(|row| row.track_uid == Some(order[0])).unwrap();
         app.labeling_action(&ctx, 0, LabelingAction::SelectLabel { key: row.key, track_uid: row.track_uid, additive: false });
         app.observe(true);
-        let before = app.views[0].selection();
         let armed = app.views[0].armed_label;
         let revision = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().revision();
-        let count = app.history.undo.len();
+        let count = app.history.actions.len();
         app.labeling_action(&ctx, 0, LabelingAction::SelectTracks { list: MarkerList::Named, uid: order.last().copied(), gesture: SelectionGesture::Range { additive: false } });
         app.observe(true);
-        assert_eq!(app.history.undo.len(), count + 1, "one range gesture is one undo action");
+        assert_eq!(app.history.actions.len(), count + 1, "one range gesture is one action");
         assert_eq!(app.views[0].selected.len(), order.len());
         let primary = app.views[0].primary.unwrap();
         assert_eq!(app.views[0].data.as_ref().unwrap().markers[primary].uid, *order.last().unwrap());
         assert_eq!(app.views[0].armed_label, armed, "modifier selection never arms a new label");
         assert_eq!(app.views[0].edit_document.as_ref().unwrap().lock().unwrap().revision(), revision, "selection never applies labeling");
-        let after = app.views[0].selection();
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.views[0].selection(), before, "undo restores anchors and selected tracks together");
-        app.undo_redo(&ctx, true);
-        assert_eq!(app.views[0].selection(), after);
     }
 
     #[test]
@@ -4889,17 +4841,17 @@ mod integration_tests {
     }
 
     #[test]
-    fn merged_panel_folds_share_undo_and_survive_a_reordered_view_rebuild() {
+    fn merged_panel_folds_are_one_action_and_survive_a_reordered_view_rebuild() {
         let ctx = egui::Context::default();
         let mut app = labeling_app(&ctx);
         app.labeling_action(&ctx, 0, LabelingAction::ToggleGroup(0));
         assert!(app.views[0].labels.collapsed.contains(&0));
         assert!(app.marker_ui[0].labeling.groups[0].collapsed);
-        assert_eq!(app.history.undo.len(), 1, "one shared fold action");
+        assert_eq!(app.history.actions.len(), 1, "one shared fold action");
         app.labeling_action(&ctx, 0, LabelingAction::SetFilter("Extra".into()));
         app.refresh_marker_ui(0);
         app.observe(true);
-        assert_eq!(app.history.undo.len(), 1, "search is not a global undo action");
+        assert_eq!(app.history.actions.len(), 1, "search is not an action");
         let revision = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().revision();
         let mut rebuilt = labeling_data("labeling.tak");
         rebuilt.groups.swap(0, 1);
@@ -4913,17 +4865,9 @@ mod integration_tests {
         app.observe(true);
         assert!(app.views[0].labels.collapsed.contains(&1));
         assert!(!app.views[0].labels.collapsed.contains(&0));
-        assert_eq!(app.history.undo.len(), 1, "automatic reordering is not another fold action");
-        app.undo_redo(&ctx, false);
-        app.refresh_marker_ui(0);
-        assert!(!app.views[0].labels.collapsed.contains(&1));
-        assert!(!app.marker_ui[0].labeling.groups[1].collapsed);
+        assert_eq!(app.history.actions.len(), 1, "automatic reordering is not another fold action");
         assert_eq!(app.views[0].labels.filter, "Extra");
-        app.undo_redo(&ctx, true);
-        app.refresh_marker_ui(0);
-        assert!(app.views[0].labels.collapsed.contains(&1));
         assert!(app.marker_ui[0].labeling.groups[1].collapsed);
-        assert!(!app.views[0].labels.collapsed.contains(&0));
     }
 
     #[test]
@@ -4972,7 +4916,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn declaration_only_group_fold_survives_first_track_appearance_disappearance_and_undo() {
+    fn declaration_only_group_fold_survives_first_track_appearance_and_disappearance() {
         let ctx = egui::Context::default();
         let make = |actual: bool| {
             let mut take = views::sample_take("declarations.tak", &["Unlabeled 1"]);
@@ -4998,7 +4942,7 @@ mod integration_tests {
         assert_eq!(app.marker_ui[0].labeling.groups.len(), 1);
         assert_eq!(app.marker_ui[0].labeling.groups[0].labels.len(), 2);
         app.labeling_action(&ctx, 0, LabelingAction::ToggleGroup(id));
-        assert_eq!(app.history.undo.len(), 1);
+        assert_eq!(app.history.actions.len(), 1);
         for actual in [true, false, true] {
             let revision = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().revision();
             let mut rebuilt = make(actual);
@@ -5007,14 +4951,8 @@ mod integration_tests {
             app.views[0].publish_edited_view(rebuilt).unwrap();
             app.refresh_marker_ui(0);
             app.observe(true);
-            assert_eq!(app.history.undo.len(), 1, "appearance/disappearance adds no folding action");
+            assert_eq!(app.history.actions.len(), 1, "appearance/disappearance adds no folding action");
             assert_eq!(app.marker_ui[0].labeling.groups.len(), 1);
-            assert!(app.marker_ui[0].labeling.groups[0].collapsed);
-            app.undo_redo(&ctx, false);
-            app.refresh_marker_ui(0);
-            assert!(!app.marker_ui[0].labeling.groups[0].collapsed);
-            app.undo_redo(&ctx, true);
-            app.refresh_marker_ui(0);
             assert!(app.marker_ui[0].labeling.groups[0].collapsed);
         }
     }
@@ -5377,7 +5315,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn panel_settings_undo_redo_and_merge_each_field() {
+    fn panel_settings_are_one_action_each_and_stay_after_ctrl_z() {
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
         let (_tx, rx) = mpsc::channel();
@@ -5397,18 +5335,14 @@ mod integration_tests {
             PanelSetting::MaxFrequency("5".into()),
         ];
         for value in changes {
-            let before = app.panel_setting(0, &value);
+            let count = app.history.actions.len();
             app.change_panel_setting(0, value.clone());
+            assert_eq!(app.history.actions.len(), count + 1, "{value:?}");
             app.undo_redo(&ctx, false);
-            assert_eq!(app.panel_setting(0, &value), before);
-            app.undo_redo(&ctx, true);
             assert_eq!(app.panel_setting(0, &value), value);
         }
         app.change_panel_setting(0, PanelSetting::MaxGap("7".into()));
         app.change_panel_setting(0, PanelSetting::MaxGap("71".into()));
-        app.undo_redo(&ctx, false);
-        assert_eq!(app.marker_ui[0].tools.max_gap, "70");
-        app.undo_redo(&ctx, true);
         assert_eq!(app.marker_ui[0].tools.max_gap, "71");
     }
 

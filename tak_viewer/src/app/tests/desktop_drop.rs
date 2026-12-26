@@ -12,7 +12,7 @@ fn os_drop_input(ctx: &egui::Context, app: &mut TakViewerApp, position: Option<e
 }
 
 #[test]
-fn desktop_raw_input_edge_batch_is_equal_split_and_one_undo_action() {
+fn desktop_raw_input_edge_batch_is_equal_split_and_one_action() {
     use dock::DropZone::*;
     for zone in [Left, Right, Above, Below] {
         for n in [1, 2, 3] {
@@ -26,13 +26,13 @@ fn desktop_raw_input_edge_batch_is_equal_split_and_one_undo_action() {
                 Above => egui::pos2(r.center().x,r.top()+3.0), Below => egui::pos2(r.center().x,r.bottom()-3.0), _ => unreachable!(),
             };
             let paths: Vec<_> = (0..n).map(|i| PathBuf::from(format!("no_such_dir_tak_viewer_test/drop_{i}.takm"))).collect();
-            let pushed = app.history.pushed;
+            let seen = app.history.seen;
             os_drop_input(&ctx,&mut app,Some(p),&paths,false);
             assert_eq!(app.open_views().len(),1,"hover never opens a file");
             // No pointer movement on Drop (Windows OLE behavior); use tracked position.
             os_drop_input(&ctx,&mut app,None,&paths,true);
             assert_eq!(app.open_views().len(),1+n);
-            assert_eq!(app.history.pushed,pushed+1,"one batch, one action");
+            assert_eq!(app.history.seen,seen+1,"one batch, one action");
             let rects = dock::view_rects(&app.dock,dock::NOMINAL_AREA);
             let rect = |slot| rects.iter().find(|(s,_)| *s == slot).unwrap().1;
             let areas: Vec<_> = (1..=n).map(|slot| rect(slot as u8).area()).collect();
@@ -42,27 +42,21 @@ fn desktop_raw_input_edge_batch_is_equal_split_and_one_undo_action() {
                 let added = rect((i+1) as u8); let original = rect(0);
                 assert!(match zone { Left=>added.right()<=original.left()+0.5,Right=>added.left()>=original.right()-0.5,Above=>added.bottom()<=original.top()+0.5,Below=>added.top()>=original.bottom()-0.5,_=>false });
             }
-            app.undo_redo(&ctx,false);
-            assert_eq!(app.open_views(),vec![0]);
-            app.undo_redo(&ctx,true);
-            assert_eq!(app.open_views().len(),1+n);
         }
     }
 }
 
 #[test]
-fn desktop_strip_creates_one_tab_and_whole_batch_undo_redo() {
+fn desktop_strip_creates_one_tab_for_the_whole_batch_as_one_action() {
     let ctx = egui::Context::default(); let mut app = one_view(&ctx); app.hold_loads=true;
     frame_with(&ctx,&mut app,vec![]);
-    let before=app.layout_tabs.active_id(); let tabs=app.layout_tabs.tabs().len(); let pushed=app.history.pushed;
+    let tabs=app.layout_tabs.tabs().len(); let seen=app.history.seen;
     let p=dock::layout_strip_rect(&app.dock).unwrap().center();
     let paths=vec![PathBuf::from("drop_a.TAK"),PathBuf::from("drop_b.TaKm")];
     os_drop_input(&ctx,&mut app,Some(p),&paths,false);
     os_drop_input(&ctx,&mut app,None,&paths,true);
     assert_eq!(app.layout_tabs.tabs().len(),tabs+1); assert_eq!(app.open_views(),vec![0,1]);
-    assert_eq!(app.history.pushed,pushed+1);
-    app.undo_redo(&ctx,false); assert_eq!(app.layout_tabs.active_id(),before); assert_eq!(app.layout_tabs.tabs().len(),tabs);
-    app.undo_redo(&ctx,true); assert_eq!(app.layout_tabs.tabs().len(),tabs+1); assert_eq!(app.open_views(),vec![0,1]);
+    assert_eq!(app.history.seen,seen+1);
     assert_eq!(app.views[1].target(),Some(paths[1].as_path()));
 }
 
@@ -75,13 +69,12 @@ fn desktop_center_refuses_batch_and_single_replacement_obeys_dirty_gate() {
     app.views[0].show(views::sample_data(&fixtures[0].to_string_lossy(), &["M","N"]),rx,11,1.0,0.0);
     app.observe(false);
     frame_with(&ctx,&mut app,vec![]); let p=app.views[0].scene_rect.center(); let before=fixtures[0].clone();
-    let paths=fixtures[1..].to_vec(); let pushed=app.history.pushed;
+    let paths=fixtures[1..].to_vec(); let seen=app.history.seen;
     os_drop_input(&ctx,&mut app,Some(p),&paths,true);
-    assert_eq!(app.views[0].target(),Some(before.as_path())); assert_eq!(app.history.pushed,pushed); assert!(app.notice.as_ref().unwrap().contains("가장자리"));
+    assert_eq!(app.views[0].target(),Some(before.as_path())); assert_eq!(app.history.seen,seen); assert!(app.notice.as_ref().unwrap().contains("가장자리"));
     app.notice=None;
     os_drop_input(&ctx,&mut app,Some(p),&paths[..1],true);
-    assert_eq!(app.open_views(),vec![0]); assert_eq!(app.views[0].target(),Some(paths[0].as_path())); assert_eq!(app.history.pushed,pushed+1);
-    app.undo_redo(&ctx,false); assert_eq!(app.views[0].target(),Some(before.as_path()));
+    assert_eq!(app.open_views(),vec![0]); assert_eq!(app.views[0].target(),Some(paths[0].as_path())); assert_eq!(app.history.seen,seen+1);
 }
 
 #[test]
@@ -90,10 +83,10 @@ fn desktop_full_layout_refuses_edge_atomically_but_center_still_works() {
     let ctx=egui::Context::default(); let mut app=one_view(&ctx); app.hold_loads=true;
     for i in 1..4 { app.open_side(&ctx,PathBuf::from(format!("full_{i}.tak"))); }
     frame_with(&ctx,&mut app,vec![]); let r=place_of(&app,Pane::View(0)); let p=egui::pos2(r.right()-2.0,r.center().y);
-    let path=vec![PathBuf::from("fifth.takm")]; let pushed=app.history.pushed;
+    let path=vec![PathBuf::from("fifth.takm")]; let seen=app.history.seen;
     assert_eq!(app.desktop_refusal(Target::View(0,dock::DropZone::Right),&path,None),Some(desktop_drop::Refusal::Views));
     os_drop_input(&ctx,&mut app,Some(p),&path,true);
-    assert_eq!(app.open_views().len(),4); assert_eq!(app.history.pushed,pushed); assert!(app.notice.is_some());
+    assert_eq!(app.open_views().len(),4); assert_eq!(app.history.seen,seen); assert!(app.notice.is_some());
     app.notice=None; let center=app.views[0].scene_rect.center();
     os_drop_input(&ctx,&mut app,Some(center),&path,true);
     assert_eq!(app.views[0].target(),Some(path[0].as_path())); assert_eq!(app.open_views().len(),4);
@@ -111,14 +104,14 @@ fn desktop_file_cap_counts_hidden_tabs_and_pending_and_refuses_entire_batch() {
     assert_eq!(app.desktop_refusal(Target::NewTab, &last, None), None);
     app.desktop_drop_files(&ctx, Target::NewTab, last);
     assert_eq!(app.open_file_identities(None).len(), MAX_OPEN_FILES);
-    frame_with(&ctx,&mut app,vec![]); let count=app.layout_tabs.tabs().len(); let pushed=app.history.pushed;
+    frame_with(&ctx,&mut app,vec![]); let count=app.layout_tabs.tabs().len(); let seen=app.history.seen;
     let paths=vec![PathBuf::from("source_31.tak"),PathBuf::from("source_32.takm")];
     assert_eq!(app.desktop_refusal(Target::NewTab,&paths[..1],None),Some(desktop_drop::Refusal::Files));
     assert_eq!(app.desktop_refusal(Target::NewTab,&paths,None),Some(desktop_drop::Refusal::Files));
     let file_id = app.next_file_id;
     app.desktop_drop_files(&ctx,Target::NewTab,paths);
     assert_eq!(app.next_file_id, file_id);
-    assert_eq!(app.layout_tabs.tabs().len(),count); assert_eq!(app.history.pushed,pushed); assert!(app.notice.as_ref().unwrap().contains("30개까지"));
+    assert_eq!(app.layout_tabs.tabs().len(),count); assert_eq!(app.history.seen,seen); assert!(app.notice.as_ref().unwrap().contains("30개까지"));
     let repeated=vec![app.views[app.active].target().unwrap().to_path_buf()];
     assert_eq!(app.desktop_refusal(Target::NewTab,&repeated,None),None);
     app.notice=None; app.desktop_drop_files(&ctx,Target::NewTab,repeated);
@@ -132,9 +125,9 @@ fn desktop_ignores_other_files_and_hover_cancel_clears_preview() {
     let path=vec![PathBuf::from("hover.tak")];
     os_drop_input(&ctx,&mut app,Some(p),&path,false); assert!(!app.desktop_hover.paths.is_empty());
     os_drop_input(&ctx,&mut app,None,&[],false); assert!(app.desktop_hover.paths.is_empty()); assert!(app.desktop_hover.position.is_none());
-    let old=app.views[0].target().unwrap().to_path_buf(); let pushed=app.history.pushed;
+    let old=app.views[0].target().unwrap().to_path_buf(); let seen=app.history.seen;
     os_drop_input(&ctx,&mut app,Some(p),&[PathBuf::from("notes.txt")],true);
-    assert_eq!(app.views[0].target(),Some(old.as_path())); assert_eq!(app.history.pushed,pushed);
+    assert_eq!(app.views[0].target(),Some(old.as_path())); assert_eq!(app.history.seen,seen);
 }
 
 #[test]
@@ -160,10 +153,10 @@ fn desktop_center_dirty_last_reference_cancel_preserves_edits_and_file() {
     app.delete_selected(&ctx,0);
     wait_for_close_edit(&ctx,&mut app,before);
     assert!(app.views[0].marker_dirty());
-    let p=app.views[0].scene_rect.center(); let destination=_dir.join("replacement.takm"); let pushed=app.history.pushed;
+    let p=app.views[0].scene_rect.center(); let destination=_dir.join("replacement.takm"); let seen=app.history.seen;
     os_drop_input(&ctx,&mut app,Some(p),&[destination],true);
     assert!(app.dirty_prompt.is_some()); assert_eq!(app.views[0].target(),Some(source.as_path()));
     let out=frame_with(&ctx,&mut app,vec![]); let cancel=text_rects(&out,"Cancel")[0].center();
     click_at(&ctx,&mut app,cancel);
-    assert!(app.dirty_prompt.is_none()); assert!(app.views[0].marker_dirty()); assert_eq!(app.views[0].target(),Some(source.as_path())); assert_eq!(app.history.pushed,pushed);
+    assert!(app.dirty_prompt.is_none()); assert!(app.views[0].marker_dirty()); assert_eq!(app.views[0].target(),Some(source.as_path())); assert_eq!(app.history.seen,seen);
 }

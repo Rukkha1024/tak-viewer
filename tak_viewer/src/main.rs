@@ -142,6 +142,9 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--summary") {
         std::process::exit(summary_command::run(&args[2..], workspace::resolve_path));
     }
+    if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--export-c3d") {
+        std::process::exit(tak_core::c3d::command::run(&args[3..], workspace::resolve_path));
+    }
     if args.get(1).map(String::as_str) == Some("--biomech") {
         std::process::exit(biomech_command::run(&args[2..], workspace::resolve_path));
     }
@@ -315,10 +318,10 @@ fn main() -> eframe::Result<()> {
     let tab_shot = app::layout::tab_shot::TabShot::take(&mut args, headless)
         .unwrap_or_else(|error| cli_exit(2, error));
     let no_desktop = !headless && instances::no_desktop();
-    if args.iter().any(|a| a == "--shot-comment-types")
-        && !(args.iter().any(|a| a == "--screenshot") && (headless || no_desktop))
-    {
-        cli_exit(2, "--shot-comment-types는 --headless --screenshot과 함께 써 주세요.");
+    for flag in ["--shot-comment-types", "--shot-c3d-export"] {
+        if args.iter().any(|a| a == flag) && !(args.iter().any(|a| a == "--screenshot") && (headless || no_desktop)) {
+            cli_exit(2, &format!("{flag}는 --headless --screenshot과 함께 써 주세요."));
+        }
     }
     if args.iter().any(|a| a == "--shot-marker-order")
         && (!headless || !args.iter().any(|a| a == "--screenshot"))
@@ -440,6 +443,8 @@ fn usage() -> String {
         comment_types::LIST_USAGE,
         "Headless marker order screenshot: --shot-marker-order [PREFIX:]NAME[,NAME…] with --headless --screenshot and a take (prefix: menu, off or settings)",
         "Headless Settings screenshot: --shot-comment-types with --headless --screenshot",
+        "Headless export window screenshot: --shot-c3d-export with --headless --screenshot and a take",
+        tak_core::c3d::command::USAGE,
         comment_command::USAGE,
         window_command::USAGE,
         summary_command::USAGE,

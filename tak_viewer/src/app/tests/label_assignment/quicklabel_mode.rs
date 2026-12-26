@@ -95,26 +95,23 @@ fn quicklabel_mode_is_shared_by_views_and_tabs() {
 }
 
 #[test]
-fn quicklabel_mode_toggle_undoes_and_redoes_for_every_view() {
+fn quicklabel_mode_toggle_is_one_action_for_every_view_and_stays_after_ctrl_z() {
     let ctx = egui::Context::default();
     let mut app = two_views(&ctx);
     app.activate(0);
-    let count = steps(&app, 0).0;
+    let count = app.history.actions.len();
     press(&ctx, &mut app, Key::D);
-    assert_eq!(steps(&app, 0).0, count + 1);
+    assert_eq!(app.history.actions[count..], ["LabelingMode"]);
     undo_key(&ctx, &mut app);
-    assert_eq!(shown_mode(&mut app), LabelingMode::Select);
-    redo_key(&ctx, &mut app);
-    assert_eq!(shown_mode(&mut app), LabelingMode::QuickLabel);
+    assert_eq!(shown_mode(&mut app), LabelingMode::QuickLabel, "it stays");
 
-    // Turned off from the other view: the undo reaches both.
+    // Turned off from the other view: that reaches both.
     app.activate(1);
     app.quiet();
     press(&ctx, &mut app, Key::Q);
-    undo_key(&ctx, &mut app);
     for slot in [0, 1] {
         app.activate(slot);
-        assert_eq!(shown_mode(&mut app), LabelingMode::QuickLabel, "view {slot}");
+        assert_eq!(shown_mode(&mut app), LabelingMode::Select, "view {slot}");
     }
 }
 

@@ -147,11 +147,11 @@ fn busy_or_failed_progress_write_keeps_state_and_history() {
     let pick = |p| Pick { target: Target::Local(p), before: State(None), after: State(Some(4)), stamp: None };
     app.hold_loads = true;
     app.open_in(&ctx, 0, path.clone());
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     app.pick_progress(&ctx, pick(path.clone()));
     assert!(app.progress_job.is_none());
     assert!(app.takm_note.as_ref().unwrap().0.contains("진행 중인"));
-    assert_eq!(app.history.undo.len(), count);
+    assert_eq!(app.history.actions.len(), count);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     let gone = temp.join("missing.takm");
     app.pick_progress(&ctx, pick(gone.clone()));

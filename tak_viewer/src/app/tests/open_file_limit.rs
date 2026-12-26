@@ -24,13 +24,13 @@ fn reopen_tab_key_obeys_cap_and_keeps_refused_tab_in_history() {
     assert_eq!(app.open_file_identities(None).len(), MAX_OPEN_FILES);
     let file_id = app.next_file_id;
     let live = app.open_file_identities(None);
-    let pushed = app.history.pushed;
+    let seen = app.history.seen;
     run_frame(&ctx, &mut app, &reopen);
     assert!(app.layout_tabs.tab(original).is_none());
     assert_eq!(app.layout_tabs.active_id(), active);
     assert_eq!(app.open_file_identities(None), live);
     assert_eq!(app.next_file_id, file_id);
-    assert_eq!(app.history.pushed, pushed);
+    assert_eq!(app.history.seen, seen);
     assert!(app.notice.as_ref().is_some_and(|s| s.contains("30개까지")));
     assert!(matches!(app.layout_tabs.last_closed(), Some(layout_tabs::ClosedItem::Tab(tab)) if tab.tab.id == original));
 }

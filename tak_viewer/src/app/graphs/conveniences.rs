@@ -119,15 +119,13 @@ impl TakViewerApp {
             fit_graph(view, ui.ctx(), false);
         }
         let changed_focus = (before_focus != view.graph.joint_focus).then_some(view.graph.joint_focus);
-        let mut note = view.graph.note.take();
+        let mut note = view.graph.note.take().map(|note| match note {
+            graph_cells::Note::Changed(text) | graph_cells::Note::Refused(text) => text.to_owned(),
+        });
         if let Some(preset) = out.preset {
-            note = Some(graph_cells::Note::Changed(self.settings.change_graph_layouts(preset)));
+            note = Some(format!("{} · Ctrl+Z to undo", self.settings.change_graph_layouts(preset)));
         }
-        if let Some(note) = note {
-            let text = match note {
-                graph_cells::Note::Changed(text) => format!("{text} · Ctrl+Z to undo"),
-                graph_cells::Note::Refused(text) => text.to_owned(),
-            };
+        if let Some(text) = note {
             self.history.note = Some((text, ui.input(|i| i.time)));
         }
         if out.toggle_lock {

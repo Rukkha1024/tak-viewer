@@ -15,8 +15,7 @@ fn graph_selection_setup(ctx: &egui::Context, detached: bool) -> TakViewerApp {
     }
     wait_marker_graph(ctx, &mut app, 0);
     app.quiet();
-    app.history.undo.clear();
-    app.history.redo.clear();
+    app.history.actions.clear();
     app
 }
 
@@ -74,14 +73,10 @@ fn graph_ruler_flag_drag_is_one_range_action_in_each_layout() {
         let shade = graph_selection_fill_rects(&out, theme::RANGE.gamma_multiply(0.25))
             .into_iter().max_by(|a,b| a.bottom().total_cmp(&b.bottom())).expect("yellow ruler");
         let from = shade.left_center();
-        assert!(app.history.kinds().is_empty(), "unexpected history before {layout:?} drag");
+        assert!(app.history.actions.is_empty(), "unexpected history before {layout:?} drag");
         drag(&ctx, &mut app, from, shade.center());
         assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((4, 6)), 5), "{layout:?}");
-        assert_eq!(app.history.kinds(), vec!["Range"]);
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].range, Some((2, 6)));
-        redo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].range, Some((4, 6)));
+        assert_eq!(app.history.actions, vec!["Range"]);
     }
 }
 
@@ -105,7 +100,7 @@ fn graph_hint_names_flags_and_both_zoom_axes() {
 }
 
 #[test]
-fn graph_selection_docked_drag_is_live_shared_with_band_and_one_undo_action() {
+fn graph_selection_docked_drag_is_live_shared_with_band_and_one_action() {
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
     app.views[0].range = Some((1, 3));
@@ -117,37 +112,31 @@ fn graph_selection_docked_drag_is_live_shared_with_band_and_one_undo_action() {
     assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((1, 3)), 5));
     frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
     assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((2, 7)), 5), "range is live while the mouse is still held");
-    assert_eq!(steps(&app, 0), (0, 0), "no intermediate undo actions while dragging");
+    assert!(app.history.actions.is_empty(), "no intermediate actions while dragging");
     let live = frame_with(&ctx, &mut app, vec![]);
     assert_eq!(graph_selection_fill_rects(&live, theme::RANGE.gamma_multiply(0.12)).len(), 1, "one shared range across all graph lanes");
     assert_eq!(graph_selection_fill_rects(&live, theme::RANGE.gamma_multiply(0.18)).len(), 1, "the same live range is also in the playback band");
     frame_with(&ctx, &mut app, vec![graph_selection_primary(to, false)]);
-    assert_eq!(app.history.kinds(), vec!["Range"], "release records just the range, no frame or marker movement");
+    assert_eq!(app.history.actions, vec!["Range"], "release records just the range, no frame or marker movement");
     assert_eq!(app.views[0].ordered_selection(), selected, "multi-marker selection remains intact");
     assert_eq!(marker_curves(&app, 0).drew().solid, 6, "both selected markers remain in all three lanes");
     graph_selection_capture(&ctx, &mut app, "TAK_GRAPH_SELECTION_CAPTURE");
-    undo_key(&ctx, &mut app);
-    assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((1, 3)), 5));
-    redo_key(&ctx, &mut app);
-    assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((2, 7)), 5));
 
     let band_ctx = egui::Context::default();
     let mut band = graph_selection_setup(&band_ctx, false);
     let bar = Bar::of(&band, 0);
     drag(&band_ctx, &mut band, bar.band(7.0), bar.band(2.0));
     assert_eq!((band.views[0].range, band.views[0].pb.frame), (app.views[0].range, 5), "band and GRAPH choose identical inclusive ranges");
-    assert_eq!(band.history.kinds(), vec!["Range"]);
+    assert_eq!(band.history.actions, vec!["Range"]);
 
     let (from, to) = (graph_selection_point(&app, 4.0), graph_selection_point(&app, 8.0));
     drag(&ctx, &mut app, from, to);
     assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((4, 8)), 5));
-    assert_eq!(app.history.kinds(), vec!["Range", "Range"], "separate drags remain separate undo actions");
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].range, Some((2, 7)));
+    assert_eq!(app.history.actions, vec!["Range", "Range"], "separate drags remain separate actions");
 }
 
 #[test]
-fn graph_selection_detached_graph_uses_the_same_range_click_and_undo_behavior() {
+fn graph_selection_detached_graph_uses_the_same_range_and_click_behavior() {
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, true);
     assert!(app.dock.main_surface().find_tab(&Pane::Graph).is_none(), "GRAPH is detached");
@@ -155,11 +144,7 @@ fn graph_selection_detached_graph_uses_the_same_range_click_and_undo_behavior() 
     let (from, to) = (graph_selection_point(&app, 2.0), graph_selection_point(&app, 7.0));
     drag(&ctx, &mut app, from, to);
     assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((2, 7)), 5));
-    assert_eq!(app.history.kinds(), vec!["Range"]);
-    undo_key(&ctx, &mut app);
-    assert_eq!((app.views[0].range, app.views[0].pb.frame), (None, 5));
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].range, Some((2, 7)));
+    assert_eq!(app.history.actions, vec!["Range"]);
     idle(&ctx, &mut app);
     let p = graph_selection_point(&app, 3.0);
     click_at(&ctx, &mut app, p);
@@ -174,14 +159,11 @@ fn graph_selection_keeps_3d_overlay_drag_as_frame_scrubbing() {
     app.views[0].pb.set_frame(5, 0.0);
     wait_marker_graph(&ctx, &mut app, 0);
     app.quiet();
-    app.history.undo.clear();
-    app.history.redo.clear();
+    app.history.actions.clear();
     let (from, to) = (graph_selection_point(&app, 2.0), graph_selection_point(&app, 7.0));
     drag(&ctx, &mut app, from, to);
     assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((1, 3)), 7), "graph_float.rs retains frame scrubbing");
-    assert_eq!(app.history.kinds(), vec!["Frame"]);
-    undo_key(&ctx, &mut app);
-    assert_eq!((app.views[0].range, app.views[0].pb.frame), (Some((1, 3)), 5));
+    assert_eq!(app.history.actions, vec!["Frame"]);
 }
 
 #[test]

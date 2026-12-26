@@ -1,5 +1,5 @@
 #[test]
-fn playback_working_range_handle_drag_sorts_clamps_and_undoes_independently() {
+fn playback_working_range_handle_drag_sorts_and_clamps_as_one_action() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
     app.views[0].pb.set_working_range(2, 6, 0.0);
@@ -14,11 +14,7 @@ fn playback_working_range_handle_drag_sorts_clamps_and_undoes_independently() {
     assert_eq!(app.views[0].pb.working_range(), (6, 9));
     assert_eq!(app.views[0].range, Some((1, 4)));
     assert_eq!(app.views[0].pb.frame, 9);
-    assert_eq!(app.history.kinds(), ["PlaybackControls"]);
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (2, 6));
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (6, 9));
+    assert_eq!(app.history.actions, ["PlaybackControls"]);
 
     drag(&ctx, &mut app, handle(9.0), handle(-3.0));
     assert_eq!(app.views[0].pb.working_range(), (0, 6));
@@ -44,15 +40,7 @@ fn playback_brackets_swap_bounds_without_changing_the_edit_range_or_frame() {
     assert_eq!(app.views[0].pb.working_range(), (0, 6));
     assert_eq!(app.views[0].pb.frame, 0);
     assert_eq!(app.views[0].range, Some((1, 4)));
-    assert_eq!(app.history.kinds(), ["PlaybackControls", "PlaybackControls"]);
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (6, 9));
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (2, 6));
-    redo_key(&ctx, &mut app);
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (0, 6));
-    assert_eq!(app.views[0].range, Some((1, 4)));
+    assert_eq!(app.history.actions, ["PlaybackControls", "PlaybackControls"]);
 }
 
 #[test]
@@ -68,11 +56,7 @@ fn playback_brackets_make_one_action_per_press_in_the_same_ui_frame() {
         &[(Modifiers::NONE, Key::OpenBracket), (Modifiers::NONE, Key::CloseBracket)],
     );
     assert_eq!(app.views[0].pb.working_range(), (6, 6));
-    assert_eq!(app.history.kinds(), ["PlaybackControls", "PlaybackControls"]);
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (6, 8));
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (2, 8));
+    assert_eq!(app.history.actions, ["PlaybackControls", "PlaybackControls"]);
 }
 
 #[test]
@@ -112,13 +96,13 @@ fn playback_working_range_reset_keys_are_exact_and_follow_input_priority() {
         run_frame(&ctx, &mut app, &[(shift, key)]);
         assert_eq!(app.views[0].pb.working_range(), (0, 9));
         assert_eq!(app.views[0].range, Some((3, 3)));
-        undo_key(&ctx, &mut app);
-        assert_eq!(app.views[0].pb.working_range(), (2, 8));
+        app.views[0].pb.set_working_range(2, 8, 0.0);
+        app.quiet();
     }
 }
 
 #[test]
-fn playback_working_range_controls_commit_cancel_and_restore() {
+fn playback_working_range_controls_commit_and_cancel() {
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
     app.views[0].pb.set_working_range(2, 5, 0.0);
@@ -149,7 +133,7 @@ fn playback_working_range_controls_commit_cancel_and_restore() {
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
     assert_eq!(app.views[0].pb.working_range(), (2, 5));
     assert!(takm_note(&app).contains("재생 구간의 시작은 끝보다 뒤에 올 수 없어요."));
-    assert!(app.history.kinds().is_empty());
+    assert!(app.history.actions.is_empty());
 
     type_start(&mut app, "4");
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
@@ -171,10 +155,6 @@ fn playback_working_range_controls_commit_cancel_and_restore() {
     assert_eq!(app.views[0].pb.working_range(), (2, 5));
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
     assert_eq!(app.views[0].pb.working_range(), (4, 5));
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (2, 5));
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].pb.working_range(), (4, 5));
 
     type_start(&mut app, "3");
     let blank = app.views[0].scene_rect.center();
@@ -187,10 +167,6 @@ fn playback_working_range_controls_commit_cancel_and_restore() {
 
     let reverse = find(&mut app, "Reverse");
     click_at(&ctx, &mut app, reverse);
-    assert!(app.views[0].pb.reverse());
-    undo_key(&ctx, &mut app);
-    assert!(!app.views[0].pb.reverse());
-    redo_key(&ctx, &mut app);
     assert!(app.views[0].pb.reverse());
 
     let reset = find(&mut app, "Reset");

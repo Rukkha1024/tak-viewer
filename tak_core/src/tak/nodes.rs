@@ -441,7 +441,39 @@ pub(crate) fn biomech_device_nodes(nodes: &[u8]) -> Result<Vec<PlateDeviceMetada
     device_nodes::<true>(nodes).map(|(_, plates)| plates)
 }
 
-fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode>, Vec<PlateDeviceMetadata>)> {
+/// A device with the name and unit of each channel, as a C3D export writes them.
+#[derive(Clone, Debug)]
+pub(crate) struct ExportDevice {
+    pub uid: Uid,
+    /// `Some` = force plate.
+    pub plate: Option<ForcePlate>,
+    pub order: u32,
+    pub sampling: Option<super::DeviceSampling>,
+    pub channels: Vec<(String, String)>,
+}
+
+pub(crate) fn export_devices(nodes: &[u8]) -> Result<Vec<ExportDevice>> {
+    let records = device_records(nodes)?;
+    let typed = analog_device_nodes(nodes)?;
+    let mut plates = 0;
+    records.iter().zip(typed).enumerate().map(|(i, (record, node))| {
+        let limit = records.get(i + 1).map_or(nodes.len(), |next| next.start);
+        let (_, channels) = channel_descriptors(record, nodes.get(record.end..limit).unwrap_or_default())?;
+        let plate = node.forceplate.then(|| plate_from_properties(&record.props, plates)).transpose()?;
+        plates += usize::from(node.forceplate);
+        let order = device_order(record).ok_or_else(|| TakError("device order missing".into()))?;
+        Ok(ExportDevice { uid: node.uid, plate, order, sampling: node.sampling, channels })
+    }).collect()
+}
+
+fn device_order(record: &PropRecord) -> Option<u32> {
+    record.props.get("DeviceNode_Order")
+        .and_then(|value| super::metadata::python_int(&py_str(value)).ok())
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value > 0)
+}
+
+fn device_records(nodes: &[u8]) -> Result<Vec<PropRecord>> {
     let generic = b"class MoCapCore::cDeviceNode<float,16>";
     let mut signatures: Vec<Vec<u8>> =
         vec![b"\x0a\x00ForcePlate".to_vec(), b"\x0a\x00F\x00o\x00r\x00c\x00e\x00P\x00l\x00a\x00t\x00e\x00".to_vec()];
@@ -452,6 +484,11 @@ fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode
     let refs: Vec<&[u8]> = signatures.iter().map(Vec::as_slice).collect();
     let records = property_records(nodes, &refs)?;
     validate_device_node_coverage(nodes, &records)?;
+    Ok(records)
+}
+
+fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode>, Vec<PlateDeviceMetadata>)> {
+    let records = device_records(nodes)?;
     let mut plate_names = HashSet::new();
     let mut plate = 0;
     let mut seen = HashSet::new();
@@ -507,10 +544,7 @@ fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode
 }
 
 fn plate_device_metadata(record: &PropRecord, tail: &[u8], geometry: ForcePlate, sampling: Option<super::DeviceSampling>) -> PlateDeviceMetadata {
-    let order = record.props.get("DeviceNode_Order")
-        .and_then(|value| super::metadata::python_int(&py_str(value)).ok())
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|&value| value > 0);
+    let order = device_order(record);
     let text = |key| record.props.get(key).and_then(Value::as_str);
     let electrical_origin = text("DeviceNode_ElectricalOriginOffset").and_then(|value| {
         let offsets = value.split(',').map(python_float).collect::<Result<Vec<_>>>().ok()?;
@@ -530,6 +564,13 @@ fn plate_device_metadata(record: &PropRecord, tail: &[u8], geometry: ForcePlate,
 type ChannelDescriptors = (usize, Vec<(String, String)>);
 
 fn plate_descriptors(record: &PropRecord, tail: &[u8]) -> Result<ChannelDescriptors> {
+    let found = channel_descriptors(record, tail)?;
+    if found.1.len() != 6 { return err("Forceplate must declare six channel descriptors"); }
+    Ok(found)
+}
+
+/// Samples per frame and (name, unit) of each channel, from the trailer of a device record.
+fn channel_descriptors(record: &PropRecord, tail: &[u8]) -> Result<ChannelDescriptors> {
     let Some(header) = tail.get(..44) else { return err("Truncated forceplate descriptor header"); };
     if header[..19] != MARKER_PREFIX || header[35] != 5 {
         return err("Unknown forceplate descriptor layout");
@@ -538,8 +579,8 @@ fn plate_descriptors(record: &PropRecord, tail: &[u8]) -> Result<ChannelDescript
     let count = u32_at(header, 40)?;
     let declared = record.props.get("DeviceNode_ChannelCount")
         .and_then(|value| super::metadata::python_int(&py_str(value)).ok());
-    if count != 6 || declared != Some(6) {
-        return err("Forceplate must declare six channel descriptors");
+    if declared != Some(i64::from(count)) {
+        return err("Device channel descriptors disagree with the declared count");
     }
     let mut reader = Reader::new(tail, 44)?;
     let descriptors = (|| {

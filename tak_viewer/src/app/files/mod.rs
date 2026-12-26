@@ -1,4 +1,5 @@
-//! File menus, open editors, Progress changes and TAKM conversion.
+//! File menus, open editors, Progress changes, TAKM conversion and C3D export.
+pub(in crate::app) mod c3d;
 pub(in crate::app) mod editor_batch;
 pub(in crate::app) mod editors;
 pub(in crate::app) mod file_ops;

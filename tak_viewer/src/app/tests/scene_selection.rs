@@ -4,12 +4,12 @@ fn scene_selection_app(ctx: &egui::Context) -> TakViewerApp {
     let (_tx, rx) = std::sync::mpsc::channel();
     app.views[0].show(views::sample_data("scene-selection.tak", &["M", "N", "O"]), rx, 10, 1.0, 0.0);
     for _ in 0..3 { frame_with(ctx, &mut app, vec![]); }
-    app.history.undo.clear();
+    app.history.actions.clear();
     app
 }
 
 #[test]
-fn scene_shift_click_adds_in_order_refuses_duplicates_and_undoes() {
+fn scene_shift_click_adds_in_order_and_refuses_duplicates() {
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
     let [m, n, o] = [0, 1, 2].map(|index| marker_on_screen(&app, index));
@@ -25,17 +25,13 @@ fn scene_shift_click_adds_in_order_refuses_duplicates_and_undoes() {
     assert_eq!(app.views[0].armed_label, armed);
     assert!(!app.marker_job_running(0));
     let before = app.views[0].selection();
-    let history = steps(&app, 0);
+    let acts = app.history.actions.len();
     click_with(&ctx, &mut app, n, shift);
     let blank = app.views[0].scene_rect.left_top() + egui::vec2(80.0, 120.0);
     click_with(&ctx, &mut app, blank, shift);
     click_with(&ctx, &mut app, m, Modifiers { shift: true, ..ctrl() });
     assert_eq!(app.views[0].selection(), before);
-    assert_eq!(steps(&app, 0), history);
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].ordered_selection(), [2, 0]);
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].selection(), before);
+    assert_eq!(app.history.actions.len(), acts);
     click_with(&ctx, &mut app, n, ctrl());
     assert_eq!(app.views[0].ordered_selection(), [2, 0]);
     assert_eq!(app.views[0].armed_label, armed);
@@ -52,11 +48,8 @@ fn scene_ctrl_a_follows_last_click_and_text_input_keeps_ctrl_a() {
     let workspace = place_of(&app, Pane::Explorer).center();
     frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(workspace), ctrl_a()]);
     assert_eq!(app.views[0].ordered_selection(), [0, 2, 1]);
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].selection(), before);
-    redo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].ordered_selection(), [0, 2, 1]);
-    undo_key(&ctx, &mut app);
+    app.views[0].set_selection(before.clone());
+    app.quiet();
 
     let mut events = delete_focus_click(workspace);
     events.push(ctrl_a());
@@ -134,7 +127,7 @@ fn scene_ctrl_a_keeps_the_floating_marker_graph_outside_scene_focus() {
 }
 
 #[test]
-fn scene_measurements_read_older_settings_and_toggle_with_undo() {
+fn scene_measurements_read_older_settings_and_toggle() {
     let mut settings: Settings = ron::from_str(r#"(scene: (grid: false), workspace_roots: ["prev"])"#).unwrap();
     assert!(settings.scene.measurements);
     assert!(!settings.scene.grid);
@@ -152,9 +145,7 @@ fn scene_measurements_read_older_settings_and_toggle_with_undo() {
     let out = frame_with(&ctx, &mut app, vec![]);
     assert!(text_rects(&out, "100.00 mm").is_empty());
     undo_key(&ctx, &mut app);
-    assert!(app.settings.scene.measurements);
-    redo_key(&ctx, &mut app);
-    assert!(!app.settings.scene.measurements);
+    assert!(!app.settings.scene.measurements, "it stays");
 }
 
 #[test]
@@ -166,14 +157,13 @@ fn scene_screenshot_select_visible_arg_is_consumed() {
 }
 
 #[test]
-fn scene_ctrl_a_relinks_labeling_and_undo_restores_both() {
+fn scene_ctrl_a_relinks_labeling() {
     let ctx = egui::Context::default();
     let mut app = scene_selection_app(&ctx);
     app.settings.labeling_link = true;
     let blank = app.views[0].scene_rect.left_top() + egui::vec2(80.0, 120.0);
     click_at(&ctx, &mut app, blank);
-    let before = app.views[0].selection();
-    assert!(before.primary.is_none());
+    assert!(app.views[0].primary.is_none());
 
     frame_with(&ctx, &mut app, vec![key_event(Key::A, true, ctrl())]);
     let view = &app.views[0];
@@ -181,9 +171,6 @@ fn scene_ctrl_a_relinks_labeling_and_undo_restores_both() {
     let uid = view.data.as_ref().unwrap().markers[primary].uid;
     assert_eq!(view.labels.linked_pick.track, Some(uid));
     assert_eq!(view.ordered_selection().len(), 3);
-
-    undo_key(&ctx, &mut app);
-    assert_eq!(app.views[0].selection(), before);
 }
 
 #[test]
@@ -198,11 +185,11 @@ fn alt_inspects_a_marker_without_gesture_side_effects() {
     assert!(!app.marker_job_running(0));
 
     let before = app.views[0].selection();
-    let history = steps(&app, 0);
+    let acts = app.history.actions.len();
     let blank = app.views[0].scene_rect.left_top() + egui::vec2(80.0, 120.0);
     click_with(&ctx, &mut app, blank, Modifiers::ALT);
     assert_eq!(app.views[0].selection(), before);
-    assert_eq!(steps(&app, 0), history);
+    assert_eq!(app.history.actions.len(), acts);
 }
 
 #[test]

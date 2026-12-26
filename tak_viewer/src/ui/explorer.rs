@@ -446,6 +446,7 @@ fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOpti
             let connected = |p: &Path| crate::storage::workspace::remote_address(p).is_some_and(|(root, _)| ws.remote_connected(&root.alias));
             return menu::batch(paths.len(),
                 paths.iter().filter(|p| menu::take(p) && (if local(p) { menu::may_write(p) } else { connected(p) })).count(),
+                paths.iter().filter(|p| local(p)).count(),
                 paths.iter().any(|p| menu::takm(p) && (local(p) || connected(p))),
                 paths.iter().filter(|p| can_change_file(p, options.open_files)).count(),
                 paths.iter().filter(|p| local(p)).count(), options.beside, false);

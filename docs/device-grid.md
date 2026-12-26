@@ -6,7 +6,7 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 
 - Cell kinds: `Selected` (follows selection), one named marker, `Combined`, `Tracks`, `Center of Mass`, one joint angle, one force plate, one device channel. Marker, `Center of Mass` and plate cells hold any lines of X/Y/Z or Fx…Mz, at least one. Body cells show values computed from the markers on a worker.
 - List (▶, 190 pt, closed at first): Markers (`Selected`, each selected or shown marker, `Combined`, `Tracks`), Body (`Center of Mass`, `Hip`, `Knee`, `Ankle` with `L` `R`), Force plates, EMG. EMG = every device without plate structure, never by name. One such device → its channels directly; several → one row each.
-- Click a name → one cell with all lines. Click a letter → one cell with that line. Click a channel → one cell. Click a lit one → its cell closes, same as ×. Each click = one undo step. A whole cell lights the name, a one-line cell lights its letter, never both.
+- Click a name → one cell with all lines. Click a letter → one cell with that line. Click a channel → one cell. Click a lit one → its cell closes, same as ×. A whole cell lights the name, a one-line cell lights its letter, never both.
 - `Selected` row differs: letters show or hide lines of the one `Selected` cell. Last line off closes it. Point at a lit row → its cell gets an outline.
 - Shape not chosen: one column, up to four rows. Fifth cell opens a second column, filled top to bottom (4×2, 4×3, 4×4). Closing moves later cells up.
 - Shape chosen (squares, saved layout, `Fill grid`): fill empty cells from top left; × leaves an empty cell. Full → one more row to four, then one more column. 16 = most; status says so.
@@ -16,7 +16,7 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 - Plate ▶ shows Mx/My/Mz rows. `Lanes` on a hovered plate cell name picks any of Fx…Mz for that cell only. Floating plate graph keeps its own lines. `3D` in the plate row toggles it.
 - Hover text: channel number on channel names, max |Fz| on plate names.
 - Across files the marker name decides, also for layouts saved in the same run. UID only within the same open file, for unlabeled markers and doubled names. Cell of something the file lacks says `Not in this file`, of a name on several markers `Several markers have this name`; both stay.
-- Every action above, list open/close and enlarge: undo/redo per view. Unchanged cells keep curves and value zoom when they move. File replacement decides the arrangement again without an undo step.
+- No undo steps; a saved layout brings an arrangement back. Unchanged cells keep curves and value zoom when they move. File replacement decides the arrangement again.
 - Small cell: enlarge icon and filter badge have room before the name is cut. Badge without room → funnel mark, `Lanes` without room → arrow, values without room → `···` with the values on hover, `Merge` menu in a narrow `Tracks` cell.
 - Toolbar stays one line; items without room move into `···` from the right.
 - Esc closes one thing per press: shape menu, list inside the filter box, filter box, enlarged cell. Yellow range stays.
@@ -25,7 +25,7 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 
 - Menu: 4×4 squares, `Channels`, `Combined`, `Tracks`, `Force plates`, `EMG`, saved layouts with ×, `+ Save layout` with name field and `Save` inside the menu. Same name updates. Entries without a device in this file are disabled.
 - app.ron `graph_layouts` stores name, rows/cols, chosen, and per cell: marker group/name/UID with lines, device key + channel index, plate key + lines, `Center of Mass` file axes + front-back axis, or joint + side. Each layout is its own text, so an older viewer drops only layouts with a cell it does not know. Never put a new cell kind in `device_layouts`. Old `device_layouts` show in the menu until the first change in the new list; earlier versions keep reading their own field. Old name-based channel cells resolve by original file channel name. Absent identities retained. No filter chains, file addresses or samples. Saving/updating/deleting preset = undoable App action.
-- `graph_start` = last arrangement chosen by the user; follows marker renames before the next file opens, and undo of a change brings the earlier one back. Next file opens with it when every cell resolves there, else with `Selected`. Not a choice: automatic opening. Old app-wide `Combined`/`Tracks` setting becomes this first arrangement.
+- `graph_start` = last arrangement chosen by the user; follows marker renames before the next file opens. Next file opens with it when every cell resolves there, else with `Selected`. Not a choice: automatic opening. Old app-wide `Combined`/`Tracks` setting becomes this first arrangement.
 - Each device chain affects every assigned cell and its floating plate graph; cell placement does not create separate processing state.
 
 ## Channel names

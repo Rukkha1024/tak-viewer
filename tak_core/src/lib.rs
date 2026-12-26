@@ -17,6 +17,7 @@
 pub mod anatomy;
 pub mod biomech;
 pub mod biomech_command;
+pub mod c3d;
 pub mod cli_args;
 pub mod cli_json;
 pub mod comment_command;

@@ -118,16 +118,8 @@ impl TakViewerApp {
             }
         }
         if creating {
-            // Same lifecycle snapshot update as Explorer's Open in New Tab. All files in
-            // an implicit or explicit new tab belong to its one existing history action.
+            // As in Explorer's Open in New Tab, the tab and all its files are one logged action.
             self.observe(false);
-            if let Some(id) = self.layout_tabs.active_id() {
-                if let Some(snapshot) = self.tab_undo_snapshot(id) {
-                    if let Some([undo::Part::TabLifecycle { id: action_id, snapshot: saved, .. }]) = self.history.undo.last_mut().map(Vec::as_mut_slice) {
-                        if *action_id == id { *saved = snapshot; }
-                    }
-                }
-            }
         }
     }
 

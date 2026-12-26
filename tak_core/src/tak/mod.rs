@@ -272,24 +272,35 @@ pub fn in_repo_input(p: &Path, root: &Path) -> bool {
 /// Read a `.tak` read-only. Fails if the file changes (size / mtime) while reading.
 /// A `.takm` path goes to `crate::takm::read_take` (same `Take` as the TAK it was made from).
 pub fn read_take(path: &Path) -> Result<Take> {
+    with_streams(path, |size, nodes, channels, meta| decode_streams(path, size, nodes, channels, meta))
+}
+
+/// `use_streams(file size, Nodes.dat, Channels.dat, MetaData.dat)` of a `.tak` or `.takm`. Fails if
+/// the file changes (size / mtime) while reading.
+pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
     use std::io::Read;
     if crate::takm::is_takm_path(path) {
-        return crate::takm::read_take(path);
+        return crate::takm::with_streams(path, use_streams);
     }
     let before = std::fs::metadata(path)?;
     let mut data = Vec::with_capacity(before.len() as usize);
     std::fs::File::open(path)?.read_to_end(&mut data)?;
-    let take = decode(path, &data)?;
+    let result = with_data_streams(&data, use_streams)?;
     let after = std::fs::metadata(path)?;
     if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
         return err("TAK changed during marker extraction");
     }
-    Ok(take)
+    Ok(result)
 }
 
 /// `scripts/marker_store_remote.py` `read_take` / `decode_marker_streams` plus the optional
 /// display parts (skeleton, LabelGroups, plates, analog), which only add warnings on failure.
+#[cfg(test)]
 fn decode(path: &Path, data: &[u8]) -> Result<Take> {
+    with_data_streams(data, |size, nodes, channels, meta| decode_streams(path, size, nodes, channels, meta))
+}
+
+fn with_data_streams<R>(data: &[u8], use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
     let container = container::Container::parse(data)?;
     let streams = container.read_named(&["Nodes.dat", "Channels.dat", "MetaData.dat"])?;
     let get = |name: &str| streams.iter().find(|(p, _)| p == name).map(|(_, raw)| raw.as_slice());
@@ -297,7 +308,7 @@ fn decode(path: &Path, data: &[u8]) -> Result<Take> {
     else {
         return err("Required marker streams missing");
     };
-    decode_streams(path, data.len(), nodes, channels, meta)
+    use_streams(data.len(), nodes, channels, meta)
 }
 
 /// The three marker-layer streams -> `Take`: markers, then the analog devices.
@@ -309,6 +320,16 @@ pub(crate) fn decode_streams(path: &Path, file_size: usize, nodes: &[u8], channe
     take.device_names = names_from_streams(nodes, channels).unwrap_or_default();
     take.warnings.extend(warning);
     Ok(take)
+}
+
+/// The devices of `Take::analog`, in its order, with channel names and units for a C3D export.
+pub(crate) fn export_devices(nodes: &[u8], channels: &[u8]) -> Result<Vec<nodes::ExportDevice>> {
+    let mut found = nodes::export_devices(nodes)?;
+    let inventory = channels::iter_channel_inventory(channels)?;
+    inventory.iter().filter(|record| record.name == "AnalogChannel0").map(|record| {
+        let at = found.iter().position(|device| device.uid == record.uid).ok_or_else(|| TakError("analog channels without a device".into()))?;
+        Ok(found.swap_remove(at))
+    }).collect()
 }
 
 /// Header-only display identity; values and marker/device classification unchanged.

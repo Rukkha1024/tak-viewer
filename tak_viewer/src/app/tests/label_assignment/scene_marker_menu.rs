@@ -617,6 +617,8 @@ mod scene_marker_menu {
         app.views[1].pb.set_frame(5, 0.0);
         frame_with(&ctx, &mut app, vec![]);
         app.quiet();
+        app.settings.channel_names.insert("EMG".into(), [(0, "L TA".into())].into());
+        app.observe(true);
         let view = &app.views[1];
         let xyz = view.data.as_ref().unwrap().markers[1].position(5).unwrap();
         let point = view.cam.view(view.scene_rect).project(xyz).unwrap().0;
@@ -624,9 +626,8 @@ mod scene_marker_menu {
         let output = open(&ctx, &mut app, point);
         menu_item(&output, "Selected Markers (1)");
         assert_eq!(app.views[1].primary, Some(1));
-        let history = steps(&app, 1);
         undo_key(&ctx, &mut app);
-        assert_eq!(steps(&app, 1), history);
+        assert_eq!(steps(&app, 1), (1, 0));
         assert_eq!(app.views[1].primary, Some(1));
         assert!(app.scene_marker_menu.is_open());
 

@@ -1,7 +1,7 @@
 // Included in app::tests; closes exercise the real keys, tab and Explorer actions.
 
 #[test]
-fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
+fn last_close_all_three_entry_points_restore_the_whole_view_with_one_reopen() {
     for entry in ["key", "tab", "editors"] {
         let ctx = egui::Context::default();
         let _dir_guard = comment_dir(&format!("last_close_{entry}"));
@@ -22,7 +22,7 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         let document = app.views[0].edit_document.clone().unwrap();
         let file_id = app.views[0].file_id;
         let overlay_data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
-        let before = steps(&app, 0).0;
+        let before = app.history.actions.len();
         let layout = dock::shape(&app.dock);
         match entry {
             "key" => run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]),
@@ -39,13 +39,13 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         assert!(app.open_views().is_empty(), "{entry}");
         assert_eq!(app.file_count(), 0);
         assert!(dock::has(&app.dock, Pane::Empty));
-        assert_eq!(steps(&app, 0), (before + 1, 0), "{entry}: close is one action");
-        undo_key(&ctx, &mut app);
+        assert_eq!(app.history.actions.len(), before + 1, "{entry}: close is one action");
+        reopen_key(&ctx, &mut app);
         assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
         assert!(std::sync::Arc::ptr_eq(app.views[0].data.as_ref().unwrap(), &data));
         assert!(std::sync::Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &document));
         assert!(std::sync::Arc::ptr_eq(&app.views[0].overlays[0].as_ref().unwrap().data, &overlay_data));
-        assert_eq!(app.views[0].file_id, file_id, "{entry}: undo restores the live file");
+        assert_eq!(app.views[0].file_id, file_id, "{entry}: reopening restores the live file");
         assert_eq!(app.open_views(), vec![0]);
         assert_eq!(dock::shape(&app.dock), layout);
         assert_eq!(app.views[0].spot(), Some(spot));
@@ -53,10 +53,8 @@ fn last_close_all_three_entry_points_restore_the_whole_view_with_one_undo() {
         assert_eq!(app.views[0].range, Some((2, 7)));
         assert_eq!(app.views[0].overlay_path(), Some(files[1].as_path()));
         assert_eq!(app.views[0].shown, [false, true, true]);
-        assert_eq!(steps(&app, 0), (before, 1));
-        redo_key(&ctx, &mut app);
+        run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
         assert!(app.open_views().is_empty());
-        assert_eq!(steps(&app, 0), (before + 1, 0));
     }
 }
 
@@ -74,7 +72,7 @@ fn last_close_snapshot_survives_later_file_memory_changes() {
     // File memory is for future fresh opens; changing it cannot rewrite a past close.
     app.settings.file_memory[0].frame = 8;
     app.settings.file_memory[0].selected.clear();
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
     assert_eq!(app.views[0].pb.frame, 3);
     assert_eq!(app.views[0].primary, Some(1));
@@ -96,12 +94,12 @@ fn last_close_repeated_live_restore_keeps_document_range_overlay_and_selection()
     let data = app.views[0].data.clone().unwrap();
     let selected = app.views[0].edit_selection_state();
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
     assert_eq!(app.views[0].edit_selection_state(), selected);
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     assert!(app.open_views().is_empty());
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
     assert!(app.views[0].loading.is_none() && app.views[0].overlay_loads[0].is_none());
     assert!(std::sync::Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &document));
@@ -135,9 +133,9 @@ fn last_close_incoming_file_uses_its_pending_spot_instead_of_the_displayed_file(
     frame_with(&ctx, &mut app, vec![]);
     assert_eq!(app.views[0].path(), Some(Path::new("a.tak")));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert_eq!(app.views[0].restore, Some(incoming));
-    assert_eq!(app.views[0].target(), Some(path.as_path()), "undo must retain the incoming file request");
+    assert_eq!(app.views[0].target(), Some(path.as_path()), "reopening must retain the incoming file request");
     assert!(app.views[0].loading.is_some() && app.views[0].held.is_some()
         || app.views[0].waiting_shared_path() == Some(path.as_path()),
         "the incoming read remains held or queued for its shared reader");
@@ -149,7 +147,7 @@ fn last_close_incoming_file_uses_its_pending_spot_instead_of_the_displayed_file(
 }
 
 #[test]
-fn last_close_undo_restores_the_selected_comment_and_its_markers() {
+fn last_close_reopen_restores_the_selected_comment_and_its_markers() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("last_close_picked");
     let dir = _dir_guard.to_path_buf();
@@ -160,12 +158,12 @@ fn last_close_undo_restores_the_selected_comment_and_its_markers() {
     let selected = app.views[0].selection();
     frame_with(&ctx, &mut app, vec![]);
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert!(app.views[0].loading.is_none());
     assert_eq!(app.views[0].selection(), selected);
     // Repeated closes must preserve the live Comment selection without rereading it.
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert!(app.views[0].loading.is_none());
     assert!(app.views[0].comments.list.get(2).is_some());
     assert_eq!(app.views[0].selection(), selected);
@@ -290,7 +288,7 @@ fn last_close_empty_editor_opens_explorer_click_path_dialog_and_recent_menu() {
 }
 
 #[test]
-fn last_close_fresh_open_preserves_graph_and_undo_redo_keep_it_one_action() {
+fn last_close_fresh_open_preserves_graph_and_is_one_action() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("last_close_graph_default");
     let dir = _dir_guard.to_path_buf();
@@ -302,22 +300,14 @@ fn last_close_fresh_open_preserves_graph_and_undo_redo_keep_it_one_action() {
     frame_with(&ctx, &mut app, vec![]);
     app.close_view(0);
     frame_with(&ctx, &mut app, vec![]);
-    let layout = dock::shape(&app.dock);
-    let before = steps(&app, 0).0;
+    let before = app.history.actions.len();
     assert!(!app.settings.graph_float);
     app.open(&ctx, path);
     frame_with(&ctx, &mut app, vec![]);
     assert!(!app.settings.graph_float);
     assert!(dock::has(&app.dock, Pane::Graph));
-    assert_eq!(steps(&app, 0), (before + 1, 0));
-    undo_key(&ctx, &mut app);
-    assert!(app.open_views().is_empty());
-    assert!(!app.settings.graph_float);
-    assert_eq!(dock::shape(&app.dock), layout);
-    redo_key(&ctx, &mut app);
+    assert_eq!(app.history.actions[before..], ["TabLifecycle"]);
     assert_eq!(app.open_views(), vec![0]);
-    assert!(!app.settings.graph_float);
-    assert!(dock::has(&app.dock, Pane::Graph));
 }
 
 #[test]
@@ -330,11 +320,11 @@ fn last_close_during_quiet_overlay_replacement_preserves_the_incoming_overlay() 
     overlay_arrive(&ctx, &mut app, 0);
     app.start_overlay(&ctx, 0, files[2].clone(), false);
     overlay_arrive(&ctx, &mut app, 0);
-    undo_key(&ctx, &mut app);
+    app.start_overlay(&ctx, 0, files[1].clone(), true);
     assert_eq!(app.views[0].overlay_path(), Some(files[2].as_path()));
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     assert_eq!(app.views[0].overlay_target(), Some(files[1].as_path()));
     assert!(app.views[0].loading.is_none(), "the primary data remains live while its pending overlay is restored");
     overlay_arrive(&ctx, &mut app, 0);
@@ -349,7 +339,7 @@ fn last_close_dirty_dialog_cancel_and_discard_work_for_all_three_entry_points() 
         app.views[0].comments.failed = Some("write failed".into());
         assert!(app.views[0].publish_shared_file(), "the failed-write fixture belongs to the shared document");
         frame_with(&ctx, &mut app, vec![]);
-        let before = steps(&app, 0);
+        let before = app.history.actions.len();
         match entry {
             "key" => run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]),
             "tab" => {
@@ -363,7 +353,7 @@ fn last_close_dirty_dialog_cancel_and_discard_work_for_all_three_entry_points() 
         }
         assert!(app.dirty_prompt.is_some(), "{entry}");
         assert_eq!(app.open_views(), vec![0]);
-        assert_eq!(steps(&app, 0), before);
+        assert_eq!(app.history.actions.len(), before);
         let out = frame_with(&ctx, &mut app, vec![]);
         let cancel = text_rects(&out, "Cancel")[0].center();
         click_at(&ctx, &mut app, cancel);
@@ -376,7 +366,7 @@ fn last_close_dirty_dialog_cancel_and_discard_work_for_all_three_entry_points() 
         click_at(&ctx, &mut app, discard);
         assert!(app.dirty_prompt.is_none());
         assert!(app.open_views().is_empty());
-        assert_eq!(steps(&app, 0), (before.0 + 1, before.1));
+        assert_eq!(app.history.actions.len(), before + 1);
     }
 }
 

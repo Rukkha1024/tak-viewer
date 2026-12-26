@@ -106,21 +106,19 @@ fn fresh_layout_has_explorer_and_graph_tabs_and_graph_opens_at_480_of_1600() {
 
     let right = place_of(&app, Pane::Labeling);
     app.quiet();
-    let undo = steps(&app, 0).0;
+    let acts = app.history.actions.len();
     click_title(&ctx, &mut app, "GRAPH");
     assert!(near(place_of(&app, Pane::Graph).width(), 480.0), "{:?}", place_of(&app, Pane::Graph));
     assert!(near(place_of(&app, Pane::Labeling).left(), right.left()), "only the 3D gives room");
     // Under 900 points the playback bar takes a second row, as in v0.100.0.
     assert!(near(app.views[0].scene_rect.height(), 772.0) && near(app.views[0].scene_rect.width(), 730.0), "{:?}", app.views[0].scene_rect);
-    assert_eq!(steps(&app, 0), (undo + 1, 0), "{:?}", app.history.kinds());
+    assert_eq!(app.history.actions.len(), acts + 1, "{:?}", app.history.actions);
     // Going back and forth changes no size any more.
     let shape = dock::shape(&app.dock);
     click_title(&ctx, &mut app, "EXPLORER");
     assert!(near(place_of(&app, Pane::Explorer).width(), 480.0));
     click_title(&ctx, &mut app, "GRAPH");
     assert_eq!(dock::shape(&app.dock), shape);
-    for _ in 0..3 { undo_key(&ctx, &mut app); settle(&ctx, &mut app); }
-    assert_eq!(app.views[0].scene_rect, now, "undo gives the 3D its room back");
 }
 
 #[test]
@@ -163,7 +161,7 @@ fn version_four_docks_load_with_every_split_unchanged() {
         for round in 0..2 {
             assert_eq!(dock::shape(&app.dock), dock::shape(&layout), "{name}, start {round}");
             assert_eq!(app.hidden, saved.hidden, "{name}, start {round}");
-            assert!(app.history.undo.is_empty(), "{name}: {:?}", app.history.kinds());
+            assert!(app.history.actions.is_empty(), "{name}: {:?}", app.history.actions);
             app = restarted(&mut app).1;
         }
         for (side, stash) in [(Side::Right, &saved.hidden.right), (Side::Bottom, &saved.hidden.bottom)] {
@@ -192,22 +190,18 @@ fn a_graph_tab_of_an_older_layout_changes_no_size_when_clicked() {
 }
 
 #[test]
-fn opening_graph_widens_a_narrow_explorer_column_once_and_undo_restores_it() {
+fn opening_graph_widens_a_narrow_explorer_column_once() {
     let ctx = egui::Context::default();
     let mut app = started_with(&ctx, old_settings("v0.100.0 first"));
     assert!(front(&app, Pane::Explorer) && front(&app, Pane::Selected) && !dock::has(&app.dock, Pane::Devices));
-    let (shape, scene, right) = (dock::shape(&app.dock), app.views[0].scene_rect, place_of(&app, Pane::Labeling));
+    let right = place_of(&app, Pane::Labeling);
     app.quiet();
+    let n = app.history.actions.len();
     press_bar(&ctx, &mut app, "Graph");
     let graph = place_of(&app, Pane::Graph);
     assert!(front(&app, Pane::Graph) && graph == place_of(&app, Pane::Explorer) && near(graph.width(), 480.0), "{graph:?}");
     assert!(near(place_of(&app, Pane::Labeling).left(), right.left()));
-    assert_eq!(steps(&app, 0), (1, 0), "{:?}", app.history.kinds());
-    undo_key(&ctx, &mut app);
-    settle(&ctx, &mut app);
-    assert_eq!((dock::shape(&app.dock), app.views[0].scene_rect), (shape, scene));
-    redo_key(&ctx, &mut app);
-    settle(&ctx, &mut app);
+    assert_eq!(app.history.actions.len(), n + 1, "{:?}", app.history.actions);
     // Made narrower by hand with GRAPH open: that is its width from now on.
     let edge = place_of(&app, Pane::Graph).right() + 0.5;
     drag(&ctx, &mut app, egui::pos2(edge, 500.0), egui::pos2(edge - 100.0, 500.0));
@@ -235,16 +229,11 @@ fn the_tab_put_in_for_devices_widens_on_its_first_look_only() {
     let ctx = egui::Context::default();
     let mut app = started_with(&ctx, old_settings("v0.100.0 first"));
     app.quiet();
-    for _ in 0..2 {
-        click_title(&ctx, &mut app, "GRAPH");
-        assert!(near(place_of(&app, Pane::Graph).width(), 480.0));
-        assert_eq!(steps(&app, 0), (1, 0), "{:?}", app.history.kinds());
-        undo_key(&ctx, &mut app);
-        settle(&ctx, &mut app);
-        assert_eq!(app.views[0].scene_rect, scene);
-    }
-    // After the first look the size is the user's.
+    let n = app.history.actions.len();
     click_title(&ctx, &mut app, "GRAPH");
+    assert!(near(place_of(&app, Pane::Graph).width(), 480.0));
+    assert_eq!(app.history.actions.len(), n + 1, "{:?}", app.history.actions);
+    // After the first look the size is the user's.
     let edge = place_of(&app, Pane::Graph).right() + 0.5;
     drag(&ctx, &mut app, egui::pos2(edge, 500.0), egui::pos2(edge - 100.0, 500.0));
     settle(&ctx, &mut app);
@@ -381,21 +370,20 @@ fn graph_goes_to_its_old_side_when_the_other_panels_changed() {
 }
 
 #[test]
-fn undo_and_reset_layout_keep_the_remembered_place_of_that_arrangement() {
+fn graph_comes_back_to_its_place_and_reset_layout_forgets_it() {
     let ctx = egui::Context::default();
     let mut app = started_with(&ctx, old_settings("v0.100.0 side_by_side"));
     let shape = dock::shape(&app.dock);
     close_graph_tab(&ctx, &mut app);
     let place = app.settings.panel_places.clone();
     assert!(place.as_ref().is_some_and(|p| p.get(Pane::Graph).is_some()));
+    press_bar(&ctx, &mut app, "Graph");
+    assert_eq!(dock::shape(&app.dock), shape);
+    close_graph_tab(&ctx, &mut app);
+    assert_eq!(app.settings.panel_places, place);
     view_menu(&ctx, &mut app, "Reset Layout");
     assert!(app.settings.panel_places.is_none() && app.settings.graph_float);
     assert!(near(place_of(&app, Pane::Explorer).width(), 304.0));
-    undo_key(&ctx, &mut app);
-    settle(&ctx, &mut app);
-    assert_eq!(app.settings.panel_places, place);
-    press_bar(&ctx, &mut app, "Graph");
-    assert_eq!(dock::shape(&app.dock), shape);
 }
 
 #[test]
@@ -451,22 +439,15 @@ fn float_graph_button_during_dock_drawing_adds_one_action() {
         app.set_graph_float(false);
         settle(&ctx, &mut app);
         app.quiet();
-        app.history.undo.clear();
-        let (shape, place) = (dock::shape(&app.dock), place_of(&app, Pane::Graph));
+        app.history.actions.clear();
+        let place = place_of(&app, Pane::Graph);
         let out = frame_with(&ctx, &mut app, vec![]);
         let button = text_rects(&out, "Float Graph").into_iter().find(|r| place.contains(r.center())).unwrap();
         click_at(&ctx, &mut app, button.center());
         idle(&ctx, &mut app);
         assert!(app.settings.graph_float && box_shown(&app));
         assert_eq!(dock::has(&app.dock, Pane::Graph), !alone, "closes only when it has no tab neighbour");
-        assert_eq!(steps(&app, 0), (1, 0), "{:?}", app.history.kinds());
-        let after = dock::shape(&app.dock);
-        undo_key(&ctx, &mut app);
-        settle(&ctx, &mut app);
-        assert_eq!((dock::shape(&app.dock), app.settings.graph_float), (shape, false));
-        redo_key(&ctx, &mut app);
-        settle(&ctx, &mut app);
-        assert_eq!((dock::shape(&app.dock), app.settings.graph_float), (after, true));
+        assert_eq!(app.history.actions.len(), 1, "{:?}", app.history.actions);
     }
 }
 

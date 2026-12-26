@@ -220,6 +220,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Turn QuickLabel on and apply it in memory at --frame/--range. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
 | --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
 | --shot-comment-types | With `--headless --screenshot out.png`, open Settings at Comment types. Crop with `--crop-panel Settings`. A take is optional |
+| --shot-c3d-export | With `--headless --screenshot out.png` and a take, open `Export to C3D…` |
 | --shot-marker-order [PREFIX:]NAME[,NAME…] | Headless screenshot with a temporary name order. Default opens Reorder on. Prefix names with menu: for its open menu, off: for Reorder off, or settings: for Settings. Supply a take. |
 | --settings-file COPY.ron | Headless screenshot only. Read an eframe app.ron copy, apply startup migrations in memory, leave the copy unchanged. Omit for fresh settings |
 | --shot-update menu\|ready\|progress\|restart | Headless screenshot only. Render the Help menu or an example update state. Preview never checks for updates or starts a build. A take is optional |
@@ -322,6 +323,15 @@ Set `TAKE` to a take with exact marker name C7, `FRAME` to a frame in that take,
 ~~~
 
 [Take summary fields](../docs/cli-outputs.md#take-summary)
+
+### Export to C3D
+
+```text
+tak_viewer.exe --headless --export-c3d OUT.c3d [--frames START:END] [--scale N] [--one-based] [--unlabeled] [--rename-unlabeled] [--units m|cm|mm] [--axis motionbuilder|visual3d|AXES] [--names marker|asset:marker|asset_marker] FILE
+tak_viewer.exe --headless --export-c3d gait.c3d --units mm --axis visual3d file.takm
+```
+
+Follows the layout of Motive 2.2.0. Options, format and what was compared
 
 ### Calculate biomechanics
 

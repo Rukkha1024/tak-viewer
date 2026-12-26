@@ -32,7 +32,7 @@ fn opened(settings: &str, all: bool) -> (egui::Context, TakViewerApp) {
         for (pane, name) in PANEL_BUTTONS { if !front(&app, pane) { press_bar(&ctx, &mut app, name); } }
     }
     app.quiet();
-    app.history.undo.clear();
+    app.history.actions.clear();
     (ctx, app)
 }
 
@@ -166,28 +166,21 @@ fn a_size_changed_while_a_panel_is_closed_stays() {
 }
 
 #[test]
-fn one_undo_takes_back_one_close_or_one_open() {
+fn one_close_or_one_open_is_one_action() {
     for (which, settings) in arrangements() {
         for (pane, name) in PANEL_BUTTONS {
             for (how, close) in [("button", by_button as ClosePanel), ("x", by_cross)] {
                 let (ctx, mut app) = opened(settings, true);
                 if !front(&app, pane) { press_bar(&ctx, &mut app, name); }
                 app.quiet();
-                app.history.undo.clear();
+                app.history.actions.clear();
                 let at = format!("{which}: {name} by {how}");
                 let open = dock::shape(&app.dock);
                 close(&ctx, &mut app, pane, name);
-                let closed = dock::shape(&app.dock);
-                assert_eq!(steps(&app, 0), (1, 0), "{at}: {:?}", app.history.kinds());
+                assert_eq!(app.history.actions.len(), 1, "{at}: {:?}", app.history.actions);
                 press_bar(&ctx, &mut app, name);
-                assert_eq!(steps(&app, 0), (2, 0), "{at}: {:?}", app.history.kinds());
-                undo_key(&ctx, &mut app); settle(&ctx, &mut app);
-                assert_eq!(dock::shape(&app.dock), closed, "{at}: undo of the opening");
-                press_bar(&ctx, &mut app, name);
-                assert_eq!(dock::shape(&app.dock), open, "{at}: opened after an undo");
-                undo_key(&ctx, &mut app); settle(&ctx, &mut app);
-                undo_key(&ctx, &mut app); settle(&ctx, &mut app);
-                assert_eq!(dock::shape(&app.dock), open, "{at}: undo of the closing");
+                assert_eq!(app.history.actions.len(), 2, "{at}: {:?}", app.history.actions);
+                assert_eq!(dock::shape(&app.dock), open, "{at}: opened again");
             }
         }
     }

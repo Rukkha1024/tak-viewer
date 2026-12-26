@@ -109,9 +109,7 @@ fn explorer_workspace_multi_select_keys_match_the_batch_and_keep_3d_keys_separat
     explorer_key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
     assert!(app.explorer.selection.selected.is_empty());
     undo_key(&ctx, &mut app);
-    assert_eq!(app.explorer.selection.selected.len(), 3);
-    redo_key(&ctx, &mut app);
-    assert!(app.explorer.selection.selected.is_empty());
+    assert!(app.explorer.selection.selected.is_empty(), "picking rows is no undo step");
     click_with(&ctx, &mut app, cc, Modifiers::CTRL);
     frame_with(&ctx, &mut app, vec![egui::Event::Copy]);
     assert_eq!(app.explorer.clipboard.as_ref().unwrap().paths, [c.clone()]);
@@ -162,7 +160,7 @@ fn explorer_folder_search_chip_lists_nested_hits_and_clears_scope() {
     click_at(&ctx, &mut app, explorer_point(&out, "in scope-child ×"));
     assert!(app.explorer.scope.is_none());
     undo_key(&ctx, &mut app);
-    assert_eq!(app.explorer.scope.as_deref(), Some(sub.as_path()));
+    assert!(app.explorer.scope.is_none(), "the scope is no undo step");
 }
 
 #[test]
@@ -310,19 +308,20 @@ fn explorer_editor_menus_copy_overlay_close_others_saved_and_batch() {
     let menu = right_click_explorer(&ctx, &mut app, at);
     pick_explorer_menu(&ctx, &mut app, &menu, "Remove Overlay");
     assert_eq!(app.views[0].overlay_target(), None);
-    undo_key(&ctx, &mut app);
-    explorer_wait(&ctx, &mut app, |app, _| app.views[0].overlay_target() == Some(files[1].as_path()));
+    app.activate(0);
+    lay_over(&ctx, &mut app, &files[1]);
+    overlay_arrive(&ctx, &mut app, 0);
     let at = editor_at(&ctx, &mut app, "c.tak");
     let menu = right_click_explorer(&ctx, &mut app, at);
     pick_explorer_menu(&ctx, &mut app, &menu, "Close Others");
     assert_eq!(app.editor_rows().len(), 1);
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     explorer_wait(&ctx, &mut app, |app, _| app.editor_rows().len() == 3);
     let at = editor_at(&ctx, &mut app, "c.tak");
     let menu = right_click_explorer(&ctx, &mut app, at);
     pick_explorer_menu(&ctx, &mut app, &menu, "Close Saved");
     assert!(app.editor_rows().is_empty());
-    undo_key(&ctx, &mut app);
+    reopen_key(&ctx, &mut app);
     explorer_wait(&ctx, &mut app, |app, _| app.editor_rows().len() == 3);
     let at = editor_at(&ctx, &mut app, "c.tak");
     click_with(&ctx, &mut app, at, Modifiers::CTRL);

@@ -54,7 +54,7 @@ fn graph_fit_uses_last_clicked_plot_and_exact_keys() {
 }
 
 #[test]
-fn graph_lock_button_captures_selection_and_undo_and_redo_restore_it() {
+fn graph_lock_button_captures_selection_and_stays_after_ctrl_z() {
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
     app.views[0].clear_selection();
@@ -67,7 +67,7 @@ fn graph_lock_button_captures_selection_and_undo_and_redo_restore_it() {
     frame_with(&ctx, &mut app, vec![]);
     click_at(&ctx, &mut app, button);
     assert!(app.views[0].graph_view.lock.is_some());
-    assert_eq!(app.history.kinds().last().map(String::as_str), Some("GraphLock"));
+    assert_eq!(app.history.actions.last().map(String::as_str), Some("GraphLock"));
     app.views[0].select(1, false);
     app.quiet();
     let out = frame_with(&ctx, &mut app, vec![]);
@@ -80,14 +80,11 @@ fn graph_lock_button_captures_selection_and_undo_and_redo_restore_it() {
     assert!(shown(&out, &first) && !shown(&out, &second));
     graph_convenience_tap(&ctx, &mut app, Key::Z, ctrl());
     let out = frame_with(&ctx, &mut app, vec![]);
-    assert!(!shown(&out, &first) && shown(&out, &second));
-    graph_convenience_tap(&ctx, &mut app, Key::Y, ctrl());
-    let out = frame_with(&ctx, &mut app, vec![]);
-    assert!(shown(&out, &first) && !shown(&out, &second));
+    assert!(shown(&out, &first) && !shown(&out, &second), "the lock is no undo step");
 
     click_at(&ctx, &mut app, button);
     assert!(app.views[0].graph_view.lock.is_none(), "second click follows the scene again");
-    graph_convenience_tap(&ctx, &mut app, Key::Z, ctrl());
+    click_at(&ctx, &mut app, button);
     assert!(app.views[0].graph_view.lock.is_some());
     app.views[0].graph.zoom_mut(0).unwrap().magnify(8.0);
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -97,7 +94,7 @@ fn graph_lock_button_captures_selection_and_undo_and_redo_restore_it() {
 }
 
 #[test]
-fn combined_layout_reads_and_writes_through_settings_and_history() {
+fn combined_layout_reads_and_writes_through_settings() {
     use crate::model::graph_cells::Layout as Cells;
     let ctx = egui::Context::default();
     let mut app = graph_selection_setup(&ctx, false);
@@ -106,9 +103,6 @@ fn combined_layout_reads_and_writes_through_settings_and_history() {
     frame_with(&ctx, &mut app, vec![]);
     let saved = ron::from_str::<Settings>(&ron::to_string(&app.settings).unwrap()).unwrap();
     assert_eq!(saved.graph_start(), combined, "the next file opens with it");
-    graph_convenience_tap(&ctx, &mut app, Key::Z, ctrl());
-    assert_eq!((app.views[0].graph.layout.clone(), app.settings.graph_start()), (Some(Cells::channels()), Cells::channels()));
-    graph_convenience_tap(&ctx, &mut app, Key::Y, ctrl());
     assert_eq!((app.views[0].graph.layout.clone(), app.settings.graph_start()), (Some(combined.clone()), combined));
 }
 

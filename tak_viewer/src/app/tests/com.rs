@@ -1,5 +1,5 @@
 #[test]
-fn com_display_setting_round_trips_through_history_and_an_old_settings_file_loads() {
+fn com_display_setting_is_one_action_and_an_old_settings_file_loads() {
     let old: Settings =
         ron::from_str("(scene:(marker_colors:false,grid:false),workspace_roots:[\"existing\"])")
             .unwrap();
@@ -8,13 +8,12 @@ fn com_display_setting_round_trips_through_history_and_an_old_settings_file_load
     assert_eq!(old.workspace_roots, ["existing"]);
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    round_trip(
+    view_action(
         &ctx,
         &mut app,
         "COM",
         |_, app| app.settings.scene.center_of_mass = true,
         |app| app.settings.scene.center_of_mass,
-        "Undo · Display",
     );
     let saved: Settings = ron::from_str(&ron::to_string(&app.settings).unwrap()).unwrap();
     assert!(saved.scene.center_of_mass);
@@ -140,7 +139,7 @@ fn com_graph_app(ctx: &egui::Context, dir: &Path, heading: f32) -> TakViewerApp 
     app.views[0].graph.list_open = true;
     for _ in 0..4 { frame_with(ctx, &mut app, vec![]); }
     app.quiet();
-    app.history.undo.clear();
+    app.history.actions.clear();
     app
 }
 
@@ -294,7 +293,7 @@ fn com_lanes_are_picked_by_name_and_share_seek_range_and_zoom() {
     wait_com_curves(&ctx, &mut app, 2);
     let (curves, drew) = app.views[0].graph.curves_drew(2).unwrap();
     assert_eq!((curves.lanes[0].letter, &drew.colors), ("AP", &vec![vec![theme::AXIS_Z]]));
-    assert_eq!(app.history.kinds(), ["GraphCells", "GraphCells"]);
+    assert_eq!(app.history.actions, ["GraphCells", "GraphCells"]);
 
     // Click seeks, drag sets the one yellow range, a wheel moves every cell.
     let plot = cells_plot(&ctx, &app, 1);

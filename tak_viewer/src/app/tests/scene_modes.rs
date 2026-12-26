@@ -13,10 +13,6 @@ fn scene_modes_follow_only_the_focused_scene_and_respect_exact_keys() {
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::G)]);
     assert!(!app.views[0].cam.follow);
     assert!(app.views[1].cam.follow);
-    undo_key(&ctx, &mut app);
-    assert!(!app.views[1].cam.follow);
-    redo_key(&ctx, &mut app);
-    assert!(app.views[1].cam.follow);
 
     // Clicking a different panel changes focus. Merely moving back never changes it.
     let explorer = place_of(&app, Pane::Explorer).center();
@@ -65,14 +61,14 @@ fn scene_modes_follow_averages_present_samples_and_holds_through_gaps() {
 }
 
 #[test]
-fn scene_modes_projection_and_names_round_trip_through_app_history() {
+fn scene_modes_projection_and_names_are_one_action_each() {
     use crate::model::camera::Preset;
     let ctx = egui::Context::default();
     let mut app = one_view(&ctx);
-    round_trip(&ctx, &mut app, "projection", |_, a| a.views[0].cam.preset = Preset::Top,
-        |a| a.views[0].cam.preset, "Undo · Camera");
-    round_trip(&ctx, &mut app, "3D names", |c, a| run_frame(c, a, &[(Modifiers::NONE, Key::L)]),
-        |a| a.settings.scene.names, "Undo · Display");
+    view_action(&ctx, &mut app, "projection", |_, a| a.views[0].cam.preset = Preset::Top,
+        |a| a.views[0].cam.preset);
+    view_action(&ctx, &mut app, "3D names", |c, a| run_frame(c, a, &[(Modifiers::NONE, Key::L)]),
+        |a| a.settings.scene.names);
 }
 
 #[test]

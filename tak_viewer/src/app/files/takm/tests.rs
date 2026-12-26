@@ -143,12 +143,12 @@ fn destination_already_overlaid_refuses_the_whole_batch_and_preserves_the_dirty_
     let data = app.views[0].overlays[0].as_ref().unwrap().data.clone();
     app.views[0].shown = [false, true, true];
     app.observe(false);
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     app.switch_to_takm(&ctx, source, output);
     finish(&ctx, &mut app);
     assert_eq!(app.views[0].path(), Some(source));
     assert!(app.takm_job.is_none());
-    assert_eq!(app.history.undo.len(), count);
+    assert_eq!(app.history.actions.len(), count);
     assert!(app.notice.as_ref().unwrap().contains("이미 이 화면에 얹어"));
     assert!(Arc::ptr_eq(&app.views[0].overlays[0].as_ref().unwrap().data, &data));
     assert_eq!(app.views[0].overlay_document_id(), document.lock().ok().map(|doc| doc.id()));
@@ -285,13 +285,13 @@ fn failed_destination_read_keeps_every_primary_overlay_and_history_unchanged() {
     app.views[0].hold_overlay(0, "pending_overlay.tak".into(), false);
     let sender = app.views[0].overlay_loads[0].as_ref().unwrap().held.as_ref().unwrap().clone();
     app.observe(false);
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     app.switch_to_takm(&ctx, &source, &output);
     finish(&ctx, &mut app);
     assert_eq!(app.views[0].path(), Some(source.as_path()));
     finish(&ctx, &mut app);
     assert_eq!(app.views[0].document_id(), document);
-    assert_eq!(app.history.undo.len(), count);
+    assert_eq!(app.history.actions.len(), count);
     assert!(app.views[0].overlay_loads[0].is_some());
     sender.send(crate::model::views::LoadMsg::Markers(Err("preserved".into()))).unwrap();
     assert!(app.takm_note.as_ref().unwrap().0.contains("화면은 그대로"));
@@ -315,12 +315,12 @@ fn cap_uses_final_distinct_set_and_refuses_without_partial_switch() {
     }
     app.switch_layout_tab_internal(first);
     app.observe(false);
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     app.switch_to_takm(&ctx, source, output);
     finish(&ctx, &mut app);
     assert_eq!(app.views[0].path(), Some(source));
     assert!(app.takm_job.is_none());
-    assert_eq!(app.history.undo.len(), count);
+    assert_eq!(app.history.actions.len(), count);
     assert!(app.notice.as_ref().unwrap().contains("30개까지"));
     // An already-open destination changes no distinct-file count.
     let last = app.layout_tabs.tabs().last().unwrap().id;
@@ -443,11 +443,11 @@ fn closing_the_source_while_conversion_waits_never_reopens_an_existing_destinati
     assert!(app.takm_job.is_some());
     app.close_view(0);
     assert!(app.open_views().is_empty());
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     go.send(()).unwrap();
     finish(&ctx, &mut app);
     assert!(app.open_views().is_empty());
-    assert_eq!(app.history.undo.len(), count);
+    assert_eq!(app.history.actions.len(), count);
     assert_eq!(std::fs::read(&converted.out).unwrap(), before);
 }
 
@@ -493,13 +493,13 @@ fn strict_cap_refuses_new_takm_while_thirty_sources_are_still_displayed() {
     }
     app.switch_layout_tab_internal(first);
     app.observe(false);
-    let count = app.history.undo.len();
+    let count = app.history.actions.len();
     app.save_takm(&ctx, source.clone());
     finish(&ctx, &mut app);
     assert!(app.takm_job.is_none(), "source 31 is refused before any worker writes");
     assert!(!dir.join("source.takm").exists());
     assert!(app.notice.take().is_some_and(|s| s.contains("30개까지")));
-    assert_eq!(app.history.undo.len(), count);
+    assert_eq!(app.history.actions.len(), count);
     assert_eq!(app.views[0].path(), Some(source.as_path()));
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
 }
