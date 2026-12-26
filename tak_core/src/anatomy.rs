@@ -171,7 +171,7 @@ fn shown_alone() -> f32 { 0.4828 }
 
 const MAGIC: &[u8; 8] = b"ANATOMY2";
 const LEGACY_MAGIC: &[u8; 8] = b"ANATOMY1";
-pub const ATTRIBUTION: &str = "human-muscle-rig © 2026 Robin Neubauer, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Adapted from BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/). Changes: revised mesh and rig, erector spinae, multifidus and quadratus lumborum built anew after textbook descriptions with the sheets behind them moved to fit, baked normals and shading, quantized normals and weights, and viewer rendering.";
+pub const ATTRIBUTION: &str = "human-muscle-rig © 2026 Robin Neubauer, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Adapted from BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/). Changes: revised mesh and rig, muscles of the lower back, neck, shoulder, chest, abdomen, arm, hand, hip, thigh, calf and foot reshaped or built anew after textbook descriptions, plantaris, dorsal interossei of the foot, external oblique aponeurosis and a dark neck filler added, baked normals and shading, quantized normals and weights, and viewer rendering.";
 const VERTEX_BYTES: usize = 53;
 const LEGACY_VERTEX_BYTES: usize = 33;
 const MAX_DECODED: u64 = 64 * 1024 * 1024;
@@ -419,8 +419,8 @@ mod tests {
     fn upgraded_atlas_has_baked_look_and_region_tables() {
         let model = Model::bundled().unwrap();
         assert!(include_bytes!("../assets/anatomy.bin").len() < 4_000_000);
-        assert_eq!(model.vertices.len(), 87_911);
-        assert_eq!(model.indices.len() / 3, 167_768);
+        assert_eq!(model.vertices.len(), 92_596);
+        assert_eq!(model.indices.len() / 3, 176_585);
         assert_eq!(model.joints.len(), 80);
         assert_eq!(model.capsules.len(), 9);
         assert_eq!(model.blades.len(), 2);
@@ -432,7 +432,7 @@ mod tests {
         assert!(model.vertices.iter().any(|v| v.inner_thigh.iter().any(|&s| s < 0.)));
         assert!(model.vertices.iter().any(|v| v.part == 4));
         assert!(model.vertices.iter().any(|v| v.open < 0.5 && v.firm > 0.5));
-        assert_eq!(model.filler_cells.iter().filter(|&&x| x).count(), 2);
+        assert_eq!(model.filler_cells.iter().filter(|&&x| x).count(), 4);
         assert_eq!(model.lighter.iter().map(|l| l.error).collect::<Vec<_>>(), [0.002, 0.004, 0.008]);
         let cells = |list: &[u32]| list.iter().map(|&i| model.vertices[i as usize].structure).collect::<std::collections::BTreeSet<_>>();
         let mut last = model.indices.clone();
@@ -444,7 +444,8 @@ mod tests {
             last = list.indices.clone();
         }
         for s in model.structures.iter().filter(|s| s.group == "filler") {
-            assert!(model.filler_cells[s.cell as usize] && model.lower_cells[s.cell as usize]);
+            assert!(model.filler_cells[s.cell as usize]);
+            assert_eq!(model.lower_cells[s.cell as usize], !s.id.starts_with("neck"));
         }
         for id in ["patella_r", "patella_l", "iliotibial_tract_r", "iliotibial_tract_l"] {
             let s = model.structures.iter().find(|s| s.id == id).unwrap();

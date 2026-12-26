@@ -458,6 +458,24 @@ fn filler_is_drawn_only_in_solid_and_never_picked() {
     assert!(frame.surface(&renderer.model, 0).is_none());
 }
 
+#[test]
+fn neck_filler_goes_with_the_neck_muscles_before_it() {
+    let model = Arc::new(Model::bundled().unwrap());
+    let renderer = Renderer::new(model.clone());
+    let original = Frame::new(&model, Arc::new(Pose::rest(&model)));
+    let visible = |ids: &str| {
+        let mut display = panel::Display::default();
+        display.hide_ids(&renderer.catalog, ids);
+        let frame = panel::decorate(&renderer, &original, &display, None, None);
+        ["neck_filler_r", "neck_filler_l", "filler_r"].map(|id| {
+            frame.paint[model.structures.iter().position(|s| s.id == id).unwrap()].visible
+        })
+    };
+    assert_eq!(visible("rectus_femoris,clavicle,pectoralis_major_clavicular"), [true; 3]);
+    assert_eq!(visible("scalenes_r"), [false, true, true]);
+    assert_eq!(visible("trapezius_upper,levator_scapulae"), [false, false, true]);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn anatomy_look_cpu_gl_agree() {

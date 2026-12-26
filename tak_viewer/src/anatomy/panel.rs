@@ -262,6 +262,16 @@ pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
         for &i in display.hidden.iter() {
             if let Some(p) = paints.get_mut(i) { p.visible = false; }
         }
+        // The dark sheet that closes the neck stands right behind its muscles: it goes with the first of them.
+        let model = &renderer.model;
+        for (i, s) in model.structures.iter().enumerate() {
+            let cell = s.cell as usize;
+            if model.filler_cells[cell] && !model.lower_cells[cell] && renderer.contacts.get(i).is_some_and(|near| {
+                near.iter().any(|k| display.hidden.contains(k) && matches!(model.structures[*k].group.as_str(), "neck" | "traps"))
+            }) {
+                paints[i].visible = false;
+            }
+        }
         if display.stretch && !display.xray {
             super::driver::solid_stretch(&mut frame, &renderer.model, &renderer.catalog);
         }
@@ -765,7 +775,7 @@ mod tests {
             assert!(catalog.structure_pick(index).is_none());
             assert!(catalog.rows.iter().all(|row| row.sides.iter().all(|side| !side.contains(&index))));
         }
-        assert_eq!(fillers, 2);
+        assert_eq!(fillers, 4);
         assert!(catalog.rows.iter().all(|row| !row.name.eq_ignore_ascii_case("filler")));
         assert!(catalog.index("rectus_femoris_l").is_some());
     }

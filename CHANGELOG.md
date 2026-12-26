@@ -1,5 +1,14 @@
 # 변경 사항
 
+## v0.112.0 — 2026-12-26
+
+- The other muscles have their textbook shape too: neck, shoulder, chest, abdomen, arm, hand, hip, thigh, calf and foot. 46 shapes changed. Hide the muscles on top with the eyes to see the deep ones.
+- Three new rows: `Plantaris`, `Dorsal interossei of the foot` and `External oblique aponeurosis`.
+- The rib cartilages 8 to 10 are there.
+- The neck muscles are single strips with a dark filling behind them. The filling goes away when you hide a neck or trapezius muscle.
+- `Stretch` measures the changed leg muscles from their new ends. Percentages of gluteus minimus and semimembranosus change by up to 6 and 4 points. Plantaris has a value too.
+- Muscles run into each other and into bones less than before when the body moves.
+
 ## v0.111.0 — 2026-12-26
 
 - New `Export to C3D…` in the File menu and in Explorer's right click, for `.tak` and `.takm` files on this computer. The window has the rows of Motive's export window in the same order: frames, zero based frame index, unlabeled markers, units, axis convention, scale and marker name syntax. Your last choices are remembered.
