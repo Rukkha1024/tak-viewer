@@ -2,7 +2,7 @@ use crate::app::TakViewerApp;
 use crate::ui::labeling::LabelingState;
 use eframe::egui::{self, menu, Button, Pos2, Response, RichText, ScrollArea, Ui};
 use tak_core::edit::LabelKey;
-use tak_core::tak::{MarkerKind, Uid};
+use tak_core::tak::Uid;
 use tak_core::view_data::{GroupKind, MarkerView, ViewData};
 
 #[derive(Default)]
@@ -38,8 +38,7 @@ impl Selection {
         let mut markers = selected.iter().filter_map(|&index| data.markers.get(index));
         let first = markers.next();
         let source = first
-            .filter(|m| selected.len() == 1 && (m.kind == MarkerKind::Unlabeled
-                || data.groups[m.group].kind == GroupKind::Unlabeled))
+            .filter(|m| selected.len() == 1 && super::is_free(m, data.groups[m.group].kind))
             .map(|marker| marker.uid);
         let named = first
             .into_iter()
@@ -54,7 +53,7 @@ impl Selection {
 }
 
 pub(in crate::app) fn label_key(marker: &MarkerView, group: GroupKind) -> Option<LabelKey> {
-    if marker.kind == MarkerKind::Unlabeled || group == GroupKind::Unlabeled {
+    if super::is_free(marker, group) {
         return None;
     }
     let (parent, slot) = marker.parent.filter(|p| *p != [0; 16]).zip(marker.slot)?;

@@ -435,6 +435,93 @@ fn live2_named_point_menu_disables_label_and_omits_remove() {
     assert!(!app.views[0].marker_dirty());
 }
 
+enum LabelClick { Named, Free, FreeMenu }
+
+#[test]
+fn free_click_and_menu_cross_both_breaks_but_named_click_stops() {
+    check_broken_track(LabelClick::Named, None, true, &[5]);
+    check_broken_track(LabelClick::Free, None, true, &[4, 5, 17, 18]);
+    check_broken_track(LabelClick::FreeMenu, None, true, &[4, 5, 17, 18]);
+}
+
+#[test]
+fn yellow_and_direction_still_clip_free_tracks() {
+    check_broken_track(LabelClick::Free, Some((5, 17)), true, &[5, 17]);
+    check_broken_track(LabelClick::Free, None, false, &[5, 17, 18]);
+}
+
+fn check_broken_track(click: LabelClick, range: Option<(i64, i64)>, backward: bool, moved: &[u32]) {
+    let ctx = egui::Context::default();
+    // Click frame 5. A 100 mm jump precedes it and 11 missing frames follow it.
+    let bytes = tak_core::sample_tak::sample_full_body_tak(19, |name, frame| {
+        if name != "LKNE" { return Some([500., 1000., 0.]); }
+        match frame {
+            4 => Some([100., 1000., 0.]),
+            5 | 17 | 18 => Some([0., 1000., 0.]),
+            _ => None,
+        }
+    });
+    let (dir, mut app) = fixture_from(&ctx, bytes);
+    app.settings.graph_float = false;
+    app.settings.scene.unlabeled = true;
+    let settled = |a: &TakViewerApp| !a.marker_job_running(0) && a.views[0].edit_refresh.is_none();
+    let free = !matches!(click, LabelClick::Named);
+    let before = if free {
+        let knee = app.views[0].data.as_ref().unwrap().markers.iter().position(|m| m.name == "LKNE").unwrap();
+        app.views[0].select(knee, false);
+        app.views[0].set_range(0, 18);
+        app.unlabel_selected(&ctx, 0);
+        wait(&ctx, &mut app, settled);
+        snapshot(&app)
+    } else {
+        read_saved(dir.join("labels.takm"))
+    };
+    let view = &mut app.views[0];
+    let markers = &view.data.as_ref().unwrap().markers;
+    let name = if free { "FKA-LKNE" } else { "LKNE" };
+    let index = markers.iter().position(|m| m.name == name).unwrap();
+    let source = before.track(&markers[index].uid).unwrap();
+    let target = markers.iter().find(|m| m.name == "RKNE").unwrap();
+    let dest = target.uid;
+    view.armed_label = Some(LabelKey { parent: target.parent.unwrap(), slot: target.slot.unwrap() });
+    view.cam.pivot = markers[index].position(5).unwrap();
+    view.cam.distance = 1.;
+    view.select(index, false);
+    view.range = range;
+    app.marker_ui[0].labeling.backward = backward;
+    idle(&ctx, &mut app);
+    assert!(app.marker_ui[0].labeling.fragment);
+    let count = steps(&app, 0).0;
+    let point = marker_on_screen(&app, index);
+    if matches!(click, LabelClick::FreeMenu) {
+        let root = open(&ctx, &mut app, point);
+        let labels = hover(&ctx, &mut app, menu_item(&root, "Label Marker").center());
+        let group = menu_item(&labels, "Sample person").center();
+        hover(&ctx, &mut app, group);
+        let names = hover(&ctx, &mut app, group);
+        click_at(&ctx, &mut app, menu_item(&names, "RKNE").center());
+    } else {
+        click_at(&ctx, &mut app, point);
+    }
+    wait(&ctx, &mut app, settled);
+    assert_eq!(steps(&app, 0), (count + 1, 0), "{:?}", app.takm_note);
+    assert!(app.marker_ui[0].labeling.fragment);
+    let after = snapshot(&app);
+    let displaced = after.tracks().find(|t| before.track(&t.uid).is_none()).unwrap();
+    assert!(displaced.label.is_none());
+    for frame in 0..=18 {
+        let assign = moved.contains(&frame);
+        let expected = if assign { source } else { before.track(&dest).unwrap() };
+        assert_eq!(sample(after.track(&dest).unwrap(), frame), sample(expected, frame), "{name} at {frame}");
+        assert_eq!(sample(displaced, frame), if assign { sample(before.track(&dest).unwrap(), frame) } else { None });
+        let kept = after.track(&source.uid).and_then(|t| sample(t, frame));
+        assert_eq!(kept, if assign { None } else { sample(source, frame) });
+    }
+    undo_key(&ctx, &mut app);
+    wait(&ctx, &mut app, settled);
+    assert_same_tracks(&snapshot(&app), &before);
+}
+
 #[test]
 fn marker_menu_label_matches_quicklabel_bytes_and_keeps_the_armed_label() {
     let ctx = egui::Context::default();

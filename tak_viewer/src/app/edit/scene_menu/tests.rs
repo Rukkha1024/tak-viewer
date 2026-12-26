@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
+use tak_core::tak::MarkerKind;
 use tak_core::view_data::ViewData;
 
 // live2 §5. Only free points take labels.
@@ -31,6 +32,7 @@ fn live2_marker_menu_selection_matrix_uses_membership_and_count() {
     for (indices, label, unlabel) in [
         (vec![], false, false),
         (vec![unlabeled], true, false),
+        (vec![another], true, false),
         (vec![named], false, true),
         (vec![named, unlabeled], false, true),
         (vec![unlabeled, another], false, false),

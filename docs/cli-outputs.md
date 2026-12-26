@@ -180,7 +180,7 @@ Print `capture: N shots -> PATH` and a WSL spelling when available. Shot PNGs us
 
 ## Screenshots and PNG comparison
 
-`--shot-label` shows QuickLabel edits in memory. With `--range A-B`, show yellow `Only A–B` and disable the limits and All. Otherwise start with All off. Stop above 45 mm/frame or over 10 missing frames. All on ignores both breaks.
+`--shot-label` shows QuickLabel edits in memory. With `--range A-B`, use only A–B, show yellow `Only A–B` and disable the limits and All. Otherwise start with All off. Label the whole Unlabeled track. Named tracks stop above 45 mm/frame or over 10 missing frames. All on ignores both breaks.
 
 Repeat `--overlay FILE` in view order. A second pass fills slot 3. Use `--hide 1|2|3` for the corresponding file. `--shot-overlay-picks` takes a headless PNG of 2–4 file tags with pick order and the first tag's menu.
 

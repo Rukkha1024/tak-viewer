@@ -410,7 +410,7 @@ fn usage() -> String {
         capture::USAGE,
         shot_output::USAGE,
         "Headless label screenshot: tak_viewer --headless --screenshot out.png [--range A-B] --shot-label SOURCE=TARGET file.takm",
-        "  With --range A-B use only A-B. Otherwise All is off. Stop above 45 mm/frame or over 10 missing frames.",
+        "  With --range A-B use only A-B. Otherwise All is off. Label the whole Unlabeled track. Named tracks stop above 45 mm/frame or over 10 missing frames.",
         "  --shot-label =TARGET   Arm only. NAME=NAME confirms the same label.",
         "Headless view-tag menu: --shot-overlay-picks with --headless --screenshot and 2–4 local files",
         "Headless 3D marker menu: --shot-marker-menu menu|info|label with --select and --frame",

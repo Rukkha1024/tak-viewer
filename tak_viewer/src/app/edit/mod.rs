@@ -24,7 +24,7 @@ use tak_core::edit::{
     Revision,
 };
 use tak_core::tak::{MarkerKind, Uid};
-use tak_core::view_data::{GroupKind, ViewData};
+use tak_core::view_data::{GroupKind, MarkerView, ViewData};
 
 pub(crate) mod bench;
 use self::bench as edit_bench;
@@ -961,8 +961,12 @@ fn validate_initial_marker_source(
     Ok(())
 }
 
-fn label_scope(state: &LabelingState, range: Option<(u32, u32)>, data: &ViewData) -> LabelScope {
-    if range.is_none() && state.fragment {
+fn is_free(marker: &MarkerView, group: GroupKind) -> bool {
+    marker.kind == MarkerKind::Unlabeled || group == GroupKind::Unlabeled
+}
+
+fn label_scope(state: &LabelingState, range: Option<(u32, u32)>, data: &ViewData, source: Option<&MarkerView>) -> LabelScope {
+    if range.is_none() && !source.is_some_and(|m| is_free(m, data.groups[m.group].kind)) && state.fragment {
         LabelScope::FragmentSpike {
             max_gap: state.gap_limit,
             max_spike_mm: state.spike_limit,
@@ -1000,7 +1004,7 @@ fn label_marker_source(view: &View) -> Result<Uid, &'static str> {
     }
     view.data.as_ref().and_then(|data| {
         let marker = data.markers.get(*view.selected.first()?)?;
-        let free = marker.kind == MarkerKind::Unlabeled || data.groups[marker.group].kind == GroupKind::Unlabeled;
+        let free = is_free(marker, data.groups[marker.group].kind);
         (free && (view.shown[0] || !view.has_overlays()) && marker.present(view.pb.frame)).then_some(marker.uid)
     }).ok_or("현재 프레임에서 이름 없는 점을 선택해 주세요.")
 }
@@ -2726,7 +2730,7 @@ impl TakViewerApp {
                     continue;
                 };
                 let selected = view.selected.contains(&index);
-                if m.kind == MarkerKind::Unlabeled || group.kind == GroupKind::Unlabeled {
+                if is_free(m, group.kind) {
                     if m.n_samples == 0 {
                         continue;
                     }
@@ -3329,7 +3333,7 @@ impl TakViewerApp {
         let request = UnlabelRequest {
             tracks: selection.order.clone(),
             current_frame,
-            scope: label_scope(state, self.marker_ui[slot].tools.range, data),
+            scope: label_scope(state, self.marker_ui[slot].tools.range, data, None),
             backward: state.backward,
             forward: state.forward,
             selection,
@@ -3385,8 +3389,9 @@ impl TakViewerApp {
         let ui = &self.marker_ui[slot].labeling;
         let Some(data) = view.data.as_ref() else { return };
         let range = self.marker_ui[slot].tools.range;
-        if let Some(marker) = data.markers.iter().find(|marker| {
-            marker.uid == source && marker.parent == Some(target.parent) && marker.slot == Some(target.slot)
+        let source_marker = data.markers.iter().find(|marker| marker.uid == source);
+        if let Some(marker) = source_marker.filter(|marker| {
+            marker.parent == Some(target.parent) && marker.slot == Some(target.slot)
                 && marker.present(view.pb.frame)
         }) {
             let now = ctx.input(|i| i.time);
@@ -3430,7 +3435,7 @@ impl TakViewerApp {
             source,
             target,
             current_frame,
-            scope: label_scope(ui, range, data),
+            scope: label_scope(ui, range, data, source_marker),
             backward: ui.backward,
             forward: ui.forward,
             increment: ui.increment != IncrementMode::Stay && !keep_armed,

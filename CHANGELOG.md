@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.117.0 — 2026-12-26
+
+- One click on an unlabeled point now names its whole track, also across gaps and jumps. You do not need `All` for it.
+- A yellow range and the direction arrows still limit it.
+- Points that already have a name still stop at breaks, for naming and for Unlabel. Check `All` for the whole track.
+
 ## v0.116.0 — 2026-12-26
 
 - Every start shows the same panels: Explorer above Graph on the left, the 3D view in the middle, Labeling beside Edit Tools on the right and Comments below them. How you left the panels last time no longer matters.
