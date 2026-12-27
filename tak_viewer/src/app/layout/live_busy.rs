@@ -52,7 +52,7 @@ impl TakViewerApp {
             || ctx.memory(|m| m.any_popup_open())
         {
             "메뉴에서 선택을 기다리고 있어요."
-        } else if self.error.is_some() || self.notice.is_some() || self.note_detail.is_some()
+        } else if self.error.is_some() || self.notice.is_some()
             || self.show_warnings || self.path_input.is_some() || self.capture_done.is_some()
             || self.hotkey_window.open || self.show_settings || self.show_help || self.updater.is_open()
             || self.anatomy.show_about || self.c3d_window.is_some()
@@ -95,6 +95,20 @@ mod tests {
             }
         }
         app
+    }
+
+    /// The skipped parts of an edit are a text on hover of its note, not a question.
+    #[test]
+    fn a_long_note_is_no_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = setup(&ctx);
+        app.takm_note = Some(("Smooth · 1 skipped".into(), 0.));
+        app.note_detail = Some(("Smooth · 1 skipped".into(), "A 0–1".into()));
+        assert_eq!(app.live_busy(&ctx), None);
+        app.takm_note = None;
+        assert_eq!(app.live_busy(&ctx), None);
+        app.notice = Some("x".into());
+        refused(&mut app, &ctx, "대화상자");
     }
 
     fn refused(app: &mut TakViewerApp, ctx: &egui::Context, expected: &str) {

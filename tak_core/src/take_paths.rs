@@ -149,6 +149,17 @@ pub fn visible_entries(dir: &Path) -> io::Result<impl Iterator<Item = io::Result
     }))
 }
 
+/// The address on the disk of a file that others may replace right now. Windows opens the file and
+/// then asks for its name, and a file replaced in between answers with its place among the deleted.
+pub fn live_address(path: &Path) -> io::Result<std::path::PathBuf> {
+    for _ in 0..200 {
+        let found = fs::canonicalize(path)?;
+        if !cfg!(windows) || !found.components().any(|c| c.as_os_str() == "$Extend") { return Ok(found); }
+        std::thread::yield_now();
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 /// One file that is there, under two spellings. A missing file is nobody's twin.
 pub fn same_existing(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {

@@ -1,5 +1,16 @@
 # 변경 사항
 
+## v0.138.1 — 2026-12-28
+
+- You can delete a recording while several files are converted or while Progress is saved. The other work goes on, and the recording leaves the file as soon as it is free.
+- If Undo of a deleted recording was refused and you worked on, Ctrl+Z tells you the reason again before it goes on to older steps.
+- A recording that you brought back with Undo no longer drops out of the list for a moment.
+- `Recordings` and `Watch` stay in the bottom bar when you come back to a file while its Comments are still loading.
+- A TAK that you renamed together with its TAKM shows its recordings again, and you can record with it.
+- When the original file is gone, Save As no longer brings back a recording that another window deleted. This works if your window had seen the deletion.
+- Windows: a Comment written in the moment another window saves the same file is no longer refused.
+- Live commands with `--send` work again after an edit that skipped some parts.
+
 ## v0.138.0 — 2026-12-28
 
 - Point at a recording in the `Recordings` list and click × to delete it. It leaves the list at once and the file a moment later, together with its cuts and zooms. Markers, Comments and the other recordings stay, and so do their numbers.

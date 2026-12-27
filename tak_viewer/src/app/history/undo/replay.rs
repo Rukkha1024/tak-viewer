@@ -352,7 +352,8 @@ impl TakViewerApp {
         // Nothing else is left: try the refused one again.
         let reachable = reachable.or_else(|| {
             let index = list.iter().rposition(|action| passed(action) && self.closed_file(action).is_none())?;
-            if let [Part::Recording { deletion, .. }] = list[index].as_slice() { deletion.try_again(); }
+            // All of them, so the next key press comes to the others.
+            for part in list.iter().flatten() { if let Part::Recording { deletion, .. } = part { deletion.try_again(); } }
             Some(index)
         });
         if reachable.is_none() { return list.last().and_then(|action| self.closed_file(action)).map(file_name); }

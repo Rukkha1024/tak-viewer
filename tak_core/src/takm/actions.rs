@@ -7,6 +7,9 @@ mod edits;
 mod in_use;
 pub(crate) mod remove;
 pub(crate) use remove::BEHIND as MARK;
+pub use remove::notice_removed;
+#[cfg(feature = "test-support")]
+pub use remove::notices;
 pub use in_use::{InUse, Use, blocked, playing};
 #[cfg(test)]
 pub(crate) use in_use::used;

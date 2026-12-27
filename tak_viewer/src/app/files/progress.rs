@@ -182,7 +182,8 @@ impl TakViewerApp {
         } else if !tak_core::takm::is_takm_path(pick.target.path()) {
             Some("진행 상태는 TAKM에서만 바꿀 수 있어요.")
         } else if self.progress_job.is_some()
-            || self.recording_job()
+            // A deletion asked for after this change waits for it.
+            || self.recording_job() && !resumed && self.progress_batch.is_none()
             || self.takm_job.is_some()
             || open.busy
             || self.dirty_prompt.is_some()

@@ -12,7 +12,7 @@ pub struct ProgressSource {
 
 impl ProgressSource {
     pub fn open(listed: &Path) -> std::io::Result<(Self, File)> {
-        let path = std::fs::canonicalize(listed)?;
+        let path = crate::take_paths::live_address(listed)?;
         let file = File::open(&path)?;
         let source = Self::from_file(path, &file)?;
         takm::actions::observe(&source.path, file_stamp::of(&file.metadata()?));
@@ -29,7 +29,7 @@ impl ProgressSource {
 
     /// Compare the alias and the specific file occupying our address. Failure is a conflict.
     fn checked_file(&self, listed: &Path) -> Result<File, EditError> {
-        if std::fs::canonicalize(listed).ok().as_ref() != Some(&self.path) {
+        if crate::take_paths::live_address(listed).ok().as_ref() != Some(&self.path) {
             return Err(conflict());
         }
         let file = File::open(&self.path).map_err(|_| conflict())?;

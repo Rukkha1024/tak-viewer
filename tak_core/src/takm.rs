@@ -343,7 +343,7 @@ pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8]
 
 pub(crate) mod v2_write;
 mod motion;
-pub use motion::{is_embedded_c3d, matches_source};
+pub use motion::{is_embedded_c3d, made_from, matches_source};
 pub(crate) use motion::Motion;
 
 /// Write a layout 2 archive from a complete, sealed layout 1 take and its raw Comment tail.
@@ -506,7 +506,7 @@ pub fn canonical_target(path: &Path) -> io::Result<PathBuf> {
     let mut current = absolute.as_path();
     let mut suffix = Vec::new();
     loop {
-        match std::fs::canonicalize(current) {
+        match crate::take_paths::live_address(current) {
             Ok(mut base) => {
                 for part in suffix.iter().rev() {
                     if part == ".." { base.pop(); }
@@ -1636,5 +1636,36 @@ mod tests {
         assert_eq!(read_comments(&c.out).unwrap().events, vec![one, two]);
         let line = report_line(&tak, &c);
         assert!(line.contains("Comment 줄 2개를 넣었어요") && line.contains("못 읽은 줄 1개"), "{line}");
+    }
+
+    /// Another window replaces the file all the time. Its address never becomes that of the old one.
+    #[test]
+    fn canonical_target_while_the_file_is_replaced() {
+        let dir = crate::test_support::TempDir::new("canonical_replaced");
+        let path = dir.join("a.takm");
+        std::fs::write(&path, b"0").unwrap();
+        let want = canonical_target(&path).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (mut odd, mut asked) = (std::collections::BTreeMap::new(), 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let new = dir.join(format!("new{}", n % 2));
+                    std::fs::write(&new, b"1").unwrap();
+                    if std::fs::rename(&new, &path).is_ok() { n += 1; }
+                }
+                println!("replaced {n} times");
+            });
+            let begun = std::time::Instant::now();
+            while begun.elapsed().as_secs() < 4 {
+                asked += 1;
+                let found = canonical_target(&path);
+                if !found.as_ref().is_ok_and(|p| *p == want) { *odd.entry(format!("{found:?}").chars().filter(|c| !c.is_ascii_hexdigit()).collect::<String>()).or_insert(0) += 1; }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        println!("asked {asked}, odd {odd:?}");
+        assert!(odd.is_empty(), "{odd:?}");
     }
 }

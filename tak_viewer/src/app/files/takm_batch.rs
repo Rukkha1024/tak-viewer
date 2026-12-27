@@ -167,6 +167,12 @@ impl TakViewerApp {
                 None => batch.failed.push(format!("{}: ", crate::storage::file_ops::name_of(&done))),
             }
         }
+        // A deletion goes in between two files, and Progress picked right after it. Neither may cost the rest.
+        if (self.recording_job() || self.progress_job.is_some()) && !batch.pending.is_empty() {
+            self.takm_batch = Some(batch);
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
         while let Some(next) = batch.pending.pop_front() {
             batch.current = Some(next.clone());
             self.takm_note = None;

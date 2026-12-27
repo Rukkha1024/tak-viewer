@@ -12,18 +12,38 @@ pub fn is_embedded_c3d(path: &Path) -> bool {
 }
 
 pub fn matches_source(path: &Path, original: &Path) -> Result<bool> {
+    Ok(compare(path, original, true, &|| false)? == Some(true))
+}
+
+/// The same without the name: both files may have been renamed together. Every byte of `original` must
+/// still be the one the TAKM was made from. None: `stop` said so.
+pub fn made_from(path: &Path, original: &Path, stop: &dyn Fn() -> bool) -> Result<Option<bool>> {
+    compare(path, original, false, stop)
+}
+
+fn compare(path: &Path, original: &Path, same_name: bool, stop: &dyn Fn() -> bool) -> Result<Option<bool>> {
+    if stop() { return Ok(None); }
     let source = if is_embedded_c3d(path) {
         Motion::read(path)?.source
     } else {
         verify_fixed(path)?;
         read_logical_index(path)?.source
     };
-    if original.file_name().and_then(|n| n.to_str()) != Some(&source.name) { return Ok(false); }
+    if same_name && original.file_name().and_then(|n| n.to_str()) != Some(&source.name) { return Ok(Some(false)); }
     let file = File::open(original)?;
     let stamp = file_stamp::of(&file.metadata()?);
-    if stamp.0 != source.size { return Ok(false); }
-    let digest = hash_file_prefix(&file, source.size, &mut vec![0; IO_CHUNK])?;
-    Ok(format!("{digest:x}") == source.sha256 && file_stamp::at(original)? == stamp)
+    if stamp.0 != source.size { return Ok(Some(false)); }
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; IO_CHUNK];
+    let mut at = 0;
+    while at < source.size {
+        if stop() { return Ok(None); }
+        let n = (source.size - at).min(IO_CHUNK as u64) as usize;
+        read_exact_at(&file, &mut buf[..n], at)?;
+        hash.update(&buf[..n]);
+        at += n as u64;
+    }
+    Ok(Some(format!("{:x}", hash.finalize()) == source.sha256 && file_stamp::at(original)? == stamp))
 }
 
 #[derive(PartialEq)]
@@ -55,5 +75,38 @@ impl Motion {
         let archive = v2::Archive::open(file, file.metadata()?.len())?;
         if Self::from_archive(&archive)? != *self { return err("저장한 C3D나 메모가 달라요."); }
         Ok(written)
+    }
+}
+
+/// Every byte counts, the name does not. It stops between two blocks.
+#[test]
+fn made_from_compares_all_bytes_and_stops() {
+    let dir = crate::test_support::TempDir::new("made_from");
+    let tak = dir.join("walk.tak");
+    // Longer than a few blocks. What follows the compound file belongs to the TAK.
+    let mut raw = crate::sample_tak::sample_tak_for_label_walk();
+    raw.resize(5 * IO_CHUNK + 7, 3);
+    std::fs::write(&tak, &raw).unwrap();
+    let takm = dir.join("walk.takm");
+    super::write(&mut File::create(&takm).unwrap(), &raw, "walk.tak", "").unwrap();
+    let renamed = dir.join("new name.tak");
+    std::fs::rename(&tak, &renamed).unwrap();
+    let ask = |path: &Path| made_from(&takm, path, &|| false).unwrap();
+    assert_eq!(ask(&renamed), Some(true));
+    assert!(!matches_source(&takm, &renamed).unwrap());
+    // The right name and size, one other byte.
+    for at in [100, raw.len() / 2, raw.len() - 1] {
+        let mut other = raw.clone();
+        other[at] ^= 1;
+        std::fs::write(&tak, &other).unwrap();
+        assert_eq!(ask(&tak), Some(false), "byte {at}");
+    }
+    std::fs::write(&tak, &raw[1..]).unwrap();
+    assert_eq!(ask(&tak), Some(false));
+    for last in 0..6 {
+        let asked = std::cell::Cell::new(0);
+        let stop = || { asked.set(asked.get() + 1); asked.get() > last };
+        assert_eq!(made_from(&takm, &renamed, &stop).unwrap(), None);
+        assert_eq!(asked.get(), last + 1, "not one block more");
     }
 }

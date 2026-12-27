@@ -1,6 +1,6 @@
 //! The recordings in the status bar and their list, clicked as egui widgets.
 use super::*;
-use super::final_store::wait;
+use super::final_store::{start, wait};
 use tak_core::takm::actions;
 use egui::{Color32, Event, PointerButton, Shape};
 
@@ -45,7 +45,16 @@ pub(super) fn draw(run: &mut Run, size: [f32; 2], events: Vec<Event>, dt: f64) -
 }
 
 pub(super) const SIZE: [f32; 2] = [1600., 960.];
-pub(super) fn show(run: &mut Run) -> Drawn { for _ in 0..3 { draw(run, SIZE, vec![], 1. / 60.); } draw(run, SIZE, vec![], 1. / 60.) }
+/// The items come together with Comments, or after 0.3 s without them.
+pub(super) fn show(run: &mut Run) -> Drawn {
+    for _ in 0..30 {
+        if run.app.view().data.is_none() || run.app.view().comments.target.is_some() { break; }
+        draw(run, SIZE, vec![], 1. / 60.);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..3 { draw(run, SIZE, vec![], 1. / 60.); }
+    draw(run, SIZE, vec![], 1. / 60.)
+}
 
 pub(super) fn press(at: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: mods(0) }
@@ -218,7 +227,12 @@ fn bar_clicks_play_and_reach_the_log() {
     assert_eq!(run.app.action_log.recordings.played.pop(), Some((old.join("actions.jsonl"), None)));
     let log = std::fs::read_to_string(finish(&mut run)).unwrap();
     assert!(!log.contains("secret_walk"));
+    // A recording can be deleted later. Its ID must not stay behind here.
+    for id in &ids { assert!(!log.contains(id.as_str()), "{log}"); }
     let rows: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let numbers = |text: &str| rows.iter().filter(|r| r["kind"] == "recordings" && r["text"].as_str().is_some_and(|t| t.starts_with(text)))
+        .map(|r| r.pointer("/details/data/recordings").cloned().unwrap_or_else(|| panic!("{r}"))).collect::<Vec<_>>();
+    assert_eq!((numbers("Watch newest"), numbers("Watch a recording")), (vec![json!(3)], vec![json!(1), Value::Null]));
     for (text, via) in [("Watch newest recording", "button"), ("Open recordings", "button"), ("Watch a recording", "list"), ("Watch a recording", "menu"), ("Old logs", "button")] {
         assert!(rows.iter().any(|r| r["text"].as_str().unwrap_or("").starts_with(&format!("{text} [")) && r["source"]["by"] == "mouse" && r["source"]["via"] == via), "{text} {via}\n{log}");
     }
@@ -465,8 +479,12 @@ fn bar_stop_changes_all_at_once() {
         else { assert!(wait(&mut run, "start", |a| a.action_log.elapsed().is_some())); }
         run.app.toggle_action_log(&ctx);
         let begun = Instant::now();
+        let mut last = begun;
         loop {
-            let out = draw(&mut run, SIZE, vec![], 1. / 60.);
+            // The note waits two seconds for the row. Real ones, a slow machine needs them.
+            let now = Instant::now();
+            let out = draw(&mut run, SIZE, vec![], (now - last).as_secs_f64());
+            last = now;
             let (old, new) = (out.has(&format!("Recordings {n}")), out.has(&format!("Recordings {}", n + 1)));
             let white = out.has("Watch") && out.fill_at(out.at("Watch")) == Color32::WHITE;
             assert!(old != new && white == out.has(bar::SAVED_HERE) && new == (white || long), "{what}: old {old} new {new} white {white}");
@@ -600,6 +618,9 @@ fn bar_no_blink_between_views() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(show(&mut run).has("Recordings 1"));
+    // This is about the rows. A view whose Comments are not read yet has no items for 0.3 s, and that
+    // again each time it is shown.
+    assert!(wait(&mut run, "comments", |a| a.views[..2].iter().all(|v| v.comments.target.is_some())));
     for n in 0..20 {
         run.app.activate(n % 2);
         for _ in 0..3 {
@@ -620,17 +641,52 @@ fn bar_no_blink_between_views() {
     assert!(!run.app.views[0].marker_dirty());
 }
 
+/// Comments of one view take long. Its items stay when it is shown again.
+#[test]
+fn bar_no_blink_while_comments_are_read() {
+    let root = TempDir::new("bar_blink_late");
+    let (mut run, path, _) = opened(&root, &[(1000, true), (1000, true)]);
+    assert!(wait(&mut run, "a", |a| a.views[0].comments.target.is_some()));
+    let other = path.with_file_name("b.takm");
+    record(&other, 5000, true);
+    let ctx = run.ctx.clone();
+    run.app.open_side(&ctx, other);
+    run.settle(mods(0));
+    run.app.activate(1);
+    assert!(wait(&mut run, "b", |a| a.active_recordings().is_some_and(|r| r.len() == 1)));
+    let (_never, rx) = std::sync::mpsc::channel();
+    run.app.views[1].comments.target = None;
+    run.app.views[1].comments_rx = Some(rx);
+    for _ in 0..30 { draw(&mut run, SIZE, vec![], 1. / 60.); }
+    for n in 0..6 {
+        run.app.activate(n % 2);
+        for _ in 0..3 { assert!(draw(&mut run, SIZE, vec![], 1. / 60.).has(["Recordings 2", "Recordings 1"][n % 2]), "{n}"); }
+    }
+}
+
 /// A TAK with a TAKM of the same name: its own, one of another take, and one that cannot be read.
 #[test]
 fn bar_tak_beside_a_takm() {
     let root = TempDir::new("bar_tak");
-    for case in ["own", "other", "broken"] {
+    for case in ["own", "renamed", "other", "one_byte", "broken"] {
         let dir = root.join(case);
         std::fs::create_dir_all(&dir).unwrap();
         let (tak, takm) = (dir.join("walk.tak"), dir.join("walk.takm"));
         std::fs::write(&tak, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
         match case {
             "own" => { tak_core::takm::convert(&tak, None).unwrap(); }
+            "renamed" => {
+                let old = dir.join("before.tak");
+                std::fs::rename(&tak, &old).unwrap();
+                std::fs::rename(tak_core::takm::convert(&old, None).unwrap().out, &takm).unwrap();
+                std::fs::rename(&old, &tak).unwrap();
+            }
+            "one_byte" => {
+                tak_core::takm::convert(&tak, None).unwrap();
+                let mut raw = std::fs::read(&tak).unwrap();
+                *raw.last_mut().unwrap() ^= 1;
+                std::fs::write(&tak, raw).unwrap();
+            }
             "other" => { tak_core::takm::write(&mut std::fs::File::create(&takm).unwrap(), &tak_core::sample_tak::sample_tak_for_legs(), "walk.tak", "").unwrap(); }
             _ => std::fs::write(&takm, b"no recording at all").unwrap(),
         }
@@ -640,8 +696,13 @@ fn bar_tak_beside_a_takm() {
         assert!(wait(&mut run, case, |a| a.active_rows().is_some()));
         let out = show(&mut run);
         match case {
-            "own" => assert!(out.has("Recordings 1") && out.has("Watch")),
-            "other" => assert!(out.has("Recordings 0") && !out.has("Watch")),
+            "own" | "renamed" => {
+                assert!(out.has("Recordings 1") && out.has("Watch"), "{case}");
+                // The recorder asks the same.
+                assert!(start(&mut run), "{case}: {:?}", run.app.takm_note);
+                assert_eq!(run.app.view().path(), Some(takm.as_path()));
+            }
+            "other" | "one_byte" => assert!(out.has("Recordings 0") && !out.has("Watch")),
             _ => {
                 assert!(!out.has("Watch") && !out.texts.iter().any(|t| t.0.starts_with("Recordings ")));
                 click_text(&mut run, "View");
@@ -756,6 +817,9 @@ fn bar_first_click_with_late_comments() {
                 // From the frame before the pointer came.
                 let under = &places[frames_before..];
                 assert!(under.iter().all(|p| (p.0, p.1) == (under[0].0, under[0].1)), "moved: {under:?}");
+                // Its threads hold lock files while they wait. On a slow disk those of a thousand windows
+                // are more than a process may open.
+                while run.app.views[0].comments.id_rx.is_some() { draw(&mut run, SIZE, vec![], 1. / 60.); std::thread::sleep(Duration::from_millis(1)); }
                 waited += usize::from(places[0].2);
                 came += usize::from(places[0].2 && !places.last().unwrap().2);
             }
@@ -899,6 +963,34 @@ fn bar_place_ends_with_the_file_or_the_window() {
     // A narrower window while the pointer is there.
     bar_texts(&mut run, SIZE, vec![Event::PointerMoved(Pos2::new(x + 10., 950.))]);
     for width in [600., 400., 260.] { normal(&bar_texts(&mut run, [width, 960.], vec![])); }
+}
+
+/// More or fewer texts on their left while the button is down: `Recordings N` and `Watch` have IDs of
+/// their own, so the click is still theirs.
+#[test]
+fn bar_click_survives_other_texts() {
+    let root = TempDir::new("bar_ids");
+    let (mut run, path, ids) = opened(&root, &[(1000, true)]);
+    assert!(wait(&mut run, "comments", |a| a.views[0].comments.target.is_some()));
+    for (item, more) in [("Recordings 1", true), ("Watch", true), ("Recordings 1", false), ("Watch", false)] {
+        let texts = |run: &mut Run, more: bool| {
+            let t = run.t;
+            // Longer than the room: the name is cut, which takes another widget.
+            run.app.views[0].set_take_progress(crate::storage::take_progress::State(Some(i64::from(more))), 0);
+            run.app.updater.set_updating(more);
+            run.app.takm_note = more.then(|| ("짧아요.".into(), t));
+        };
+        texts(&mut run, !more);
+        draw(&mut run, SIZE, vec![Event::PointerGone], 0.5);
+        let at = show(&mut run).at(item).center();
+        draw(&mut run, SIZE, vec![Event::PointerMoved(at)], 0.);
+        draw(&mut run, SIZE, vec![press(at, true)], 0.);
+        texts(&mut run, more);
+        for _ in 0..2 { draw(&mut run, SIZE, vec![], 0.); }
+        draw(&mut run, SIZE, vec![press(at, false)], 0.);
+        if item == "Watch" { assert_eq!(run.app.action_log.recordings.played.pop(), Some((path.clone(), Some(ids[0].clone()))), "{more}"); }
+        else { assert!(is_open(&run), "{more}"); run.app.action_log.recordings.list.open = false; }
+    }
 }
 
 /// The replay shows the bar and the list of that moment, not what the file holds today.

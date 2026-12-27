@@ -1,9 +1,11 @@
 //! Deleting recordings with × and taking them back, clicked and typed as a person does.
 use super::*;
 use super::bar_tests::{click_at, draw, list_rect, opened, press, record, show, tidy, Drawn, SIZE};
-use super::final_store::{layout2, notes, start, stop, wait};
+use super::final_store::{layout2, notes, start, stop, wait, wait_still};
 use egui::{pos2, Color32, Event, Key};
 use tak_core::takm::{self, actions};
+
+mod files;
 
 fn settled(app: &TakViewerApp) -> bool { !app.recording_job() }
 
@@ -20,12 +22,29 @@ fn tap(run: &mut Run, key: Key, m: u8) {
     }
 }
 const CTRL: u8 = 1;
-fn undo(run: &mut Run) { tap(run, Key::Z, CTRL); assert!(wait(run, "undo", settled)); }
-fn redo(run: &mut Run) { tap(run, Key::Y, CTRL); assert!(wait(run, "redo", settled)); }
+fn undo(run: &mut Run) { tap(run, Key::Z, CTRL); assert!(wait(run, "undo", settled)); caught_up(run); }
+fn redo(run: &mut Run) { tap(run, Key::Y, CTRL); assert!(wait(run, "redo", settled)); caught_up(run); }
+
+/// The list says what is in the file. Behind it are a list that is not read yet and what others wrote,
+/// for up to a second. While × or Undo still waits for the file, the list is ahead on purpose.
+fn caught_up(run: &mut Run) {
+    let Some(path) = run.app.recordings_path().filter(|_| settled(&run.app)) else { return };
+    let same = |a: &TakViewerApp| actions::list(&path).ok().zip(a.listed_recordings())
+        .is_none_or(|(file, list)| file.iter().map(|r| r.number).eq(list.iter().map(|r| r.number)));
+    if same(&run.app) { return; }
+    let numbers_of = |rows: Option<Vec<usize>>| rows.unwrap_or_default();
+    let first = (numbers(&path), numbers_of(run.app.listed_recordings().map(|l| l.iter().map(|r| r.number).collect())),
+        numbers_of(run.app.active_recordings().map(|l| l.iter().map(|r| r.number).collect())));
+    let begun = Instant::now();
+    assert!(wait(run, "the list", same), "{:?} {:?}", numbers(&path), run.app.listed_recordings().map(|l| l.iter().map(|r| r.number).collect::<Vec<_>>()));
+    println!("LATE the list was right after {} ms, {}: file {:?}, list {:?}, last read {:?}", begun.elapsed().as_millis(),
+        std::thread::current().name().unwrap_or("?").rsplit("::").next().unwrap_or("?"), first.0, first.1, first.2);
+}
 
 fn numbers(path: &Path) -> Vec<usize> { actions::list(path).unwrap().iter().map(|r| r.number).collect() }
 fn holds(path: &Path, id: &str) -> bool { std::fs::read(path).unwrap().windows(id.len()).any(|w| w == id.as_bytes()) }
 fn shown(run: &mut Run) -> Vec<String> {
+    caught_up(run);
     let d = show(run);
     d.list(run).into_iter().map(|t| t.0).filter(|t| t.starts_with("Recording ")).collect()
 }
@@ -39,6 +58,7 @@ fn open_list(run: &mut Run) {
 }
 /// The middle of × in the row of this recording.
 fn close_at(run: &mut Run, number: usize) -> Pos2 {
+    caught_up(run);
     let row = { let d = show(run); d.list(run).iter().find(|t| t.0 == format!("Recording {number}")).unwrap_or_else(|| panic!("no row {number}")).1 };
     let rect = list_rect(run);
     pos2(rect.right() - 7. - 11., rect.top() + 7. + 22. + 24. * ((row.center().y - rect.top() - 29.) / 24.).floor() + 12.)
@@ -140,9 +160,10 @@ fn delete_the_last_one() {
     assert_eq!(rect.height(), 14. + 22. + 24. + 50. + 9. + 22.);
     tidy(&d.list(&run), rect);
     assert!(numbers(&path).is_empty());
-    // The next one gets a new number. The row stays where it was.
+    // The next one gets a new number. The row stays where it was. It is not from this window, which
+    // sees it at its look of each second.
     record(&path, 2000, true);
-    assert!(wait(&mut run, "new", |a| a.active_recordings().is_some_and(|r| r.len() == 1)));
+    assert!(wait(&mut run, "new", |a| a.active_recordings().is_some_and(|r| r.iter().map(|r| r.number).eq([2]))));
     assert_eq!(shown(&mut run), ["Recording 2", "Recording 1 deleted"]);
     let at = undo_button(&show(&mut run), &run);
     click_at(&mut run, at);
@@ -602,6 +623,7 @@ fn delete_random() {
             there.sort_unstable();
             let want: Vec<_> = there.iter().rev().copied().collect();
             if settled(&run.app) { assert_eq!(numbers(&path), want, "{what} {} {:?} played {:?}", notes(&run.app), run.app.history.note, run.app.action_log.recordings.played.len()); }
+            caught_up(&mut run);
             assert_eq!(run.app.listed_recordings().unwrap().iter().map(|r| r.number).collect::<Vec<_>>(), want, "{what}");
             assert_eq!((run.app.history.undo.len(), run.app.history.redo.len()), (back.len(), forth.len()), "{what} {}", notes(&run.app));
         }
@@ -1077,25 +1099,31 @@ fn delete_in_a_large_take_while_all_want_the_file() {
         assert!(run.app.views[0].marker_dirty(), "{}", notes(&run.app));
         open_list(&mut run);
         let at = close_at(&mut run, 1);
-        let old = std::fs::read(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
         let c = run.ctx.clone();
+        let asked = Instant::now();
         let lock = takm::lock_path(&path).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        println!("LOCK after {} ms, {} new bytes in between", asked.elapsed().as_millis(), old.len() - before.len());
         run.app.save_markers(&c, 0, false, false);
         click_at(&mut run, at);
         assert!(run.app.marker_saving(0) && run.app.recording_job());
-        // The recorder has its next part ready by then.
+        // The recorder has its next part ready by then. The clock of the app stands still from here on,
+        // so its 20 s only run out where this test says so.
         let begun = Instant::now();
-        while begun.elapsed().as_secs_f32() < 5.5 { draw(&mut run, SIZE, vec![], 1. / 60.); std::thread::sleep(Duration::from_millis(10)); }
+        while begun.elapsed().as_secs_f32() < 5.5 { draw(&mut run, SIZE, vec![], 0.); std::thread::sleep(Duration::from_millis(10)); }
         if too_long {
             draw(&mut run, SIZE, vec![], 21.);
-            assert!(wait(&mut run, "refusal", settled), "{}", notes(&run.app));
+            assert!(wait_still(&mut run, "refusal", settled), "{}", notes(&run.app));
             assert!(notes(&run.app).contains("⚠ 녹화를 지울 수 없어요.") && notes(&run.app).contains("진행 중인 작업이 끝난 뒤 다시 해 주세요."), "{}", notes(&run.app));
             assert_eq!(shown(&mut run).iter().filter(|t| t.contains("deleted")).count(), 0);
             assert_eq!(run.app.history.kinds(), ["MarkerEdit"]);
         }
-        assert!(std::fs::read(&path).unwrap() == old, "nobody wrote without the lock");
+        let now = std::fs::read(&path).unwrap();
+        let at = now.iter().zip(&old).position(|(a, b)| a != b).unwrap_or(old.len().min(now.len()));
+        assert!(now == old, "nobody writes without the lock: {} bytes, now {}, from {at}: {:?}", old.len(), now.len(), String::from_utf8_lossy(&now[at..now.len().min(at + 200)]));
         drop(lock);
-        assert!(wait(&mut run, "all", |a| !a.marker_saving(0) && settled(a)));
+        assert!(wait_still(&mut run, "all", |a| !a.marker_saving(0) && settled(a)));
         assert!(!run.app.views[0].marker_dirty(), "{}", notes(&run.app));
         assert_eq!(numbers(&path), if too_long { vec![3, 2, 1] } else { vec![3, 2] }, "{}", notes(&run.app));
         assert_eq!(holds(&path, &ids[0]), too_long);

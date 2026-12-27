@@ -301,7 +301,7 @@ impl TakViewerApp {
                 work_queue::or_on_crash(|| {
                     if recording && takm::in_input(&source) { return Outcome::Failed("원본 폴더에는 녹화할 수 없어요.".into()); }
                     match convert(&source) {
-                        Outcome::Exists(out) if recording && !takm::matches_source(&out, &source).unwrap_or(false) =>
+                        Outcome::Exists(out) if recording && !matches!(takm::made_from(&out, &source, &|| false), Ok(Some(true))) =>
                             Outcome::Failed("같은 이름의 TAKM이 이 파일에서 만들어졌는지 확인할 수 없어요. 원본을 다른 폴더에 복사해 열어 주세요.".into()),
                         outcome => outcome,
                     }

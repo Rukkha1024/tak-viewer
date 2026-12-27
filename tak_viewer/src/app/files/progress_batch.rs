@@ -38,7 +38,7 @@ impl TakViewerApp {
     }
 
     fn start_progress_batch(&mut self, ctx: &egui::Context, run: Vec<Pick>, action: Vec<Pick>, replay: Option<bool>, after: crate::storage::take_progress::State) {
-        if self.progress_batch.is_some() || self.progress_job.is_some() {
+        if self.progress_batch.is_some() || self.progress_job.is_some() || self.recording_job() {
             self.takm_note = Some(("진행 중인 작업이 끝난 뒤 진행 상태를 바꿔 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }

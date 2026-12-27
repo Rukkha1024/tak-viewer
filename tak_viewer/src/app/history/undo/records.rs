@@ -851,6 +851,8 @@ impl History {
                 }
             }
         }
+        // After new work the reason of an older refusal is said again.
+        for part in self.undo.iter().flatten() { if let Part::Recording { deletion, .. } = part { deletion.try_again(); } }
         self.undo.push(parts);
         if self.undo.len() > MAX_UNDO {
             drop_later(Some(self.undo.remove(0)));

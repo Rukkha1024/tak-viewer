@@ -171,7 +171,7 @@ impl Rescue {
         };
         // A rename during a long hash leaves the original handle readable.
         let current = File::open(listed).map_err(|_| changed())?;
-        if std::fs::canonicalize(listed).ok().as_deref() != Some(path)
+        if crate::take_paths::live_address(listed).ok().as_deref() != Some(path)
             || file_stamp::number(&file).map_err(error)? != file_stamp::number(&current).map_err(error)?
             || file_stamp::of(&current.metadata().map_err(error)?) != stamp {
             return Err(changed());
@@ -338,10 +338,9 @@ impl Rescue {
         }) && (self.sample_bytes() == 0 || samples_equal() == Some(true))
     }
 
-    /// The Comments of the opened file plus what `list` (as shown) adds, edits or deletes.
-    pub(super) fn comment_tail(&self, list: &[comments::Comment], time: &str) -> Vec<u8> {
+    /// `tail` with what `list` (the Comments as shown) adds, edits or deletes in it.
+    pub(super) fn comment_tail(&self, mut tail: Vec<u8>, list: &[comments::Comment], time: &str) -> Vec<u8> {
         use comments::Kind::{Add, Delete, Edit};
-        let mut tail = self.tail.clone();
         if tail.is_empty() { tail = comments::header_line().into_bytes(); }
         let parsed = comments::parse(&String::from_utf8_lossy(&tail));
         let old = parsed.comments();
@@ -564,6 +563,6 @@ mod tests {
         assert!(saved.events[..2].iter().all(|e| e.file_a == "x"));
         let label = comments::file_label(&open.path, open.rescue.fixed_len());
         assert!(saved.events[2..].iter().all(|e| e.file_a == label));
-        assert_eq!(open.rescue.comment_tail(&[c(1, "one"), c(2, "two")], "t"), open.rescue.tail, "no change, no line");
+        assert_eq!(open.rescue.comment_tail(open.rescue.tail.clone(), &[c(1, "one"), c(2, "two")], "t"), open.rescue.tail, "no change, no line");
     }
 }

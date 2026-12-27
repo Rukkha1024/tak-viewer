@@ -115,6 +115,17 @@ fn splice(raw: &[u8], mut parts: Vec<(Range<usize>, Vec<u8>)>) -> Changed {
 }
 
 pub(crate) fn without(raw: &[u8], gone: &[Info]) -> Result<(Changed, Vec<Taken>)> {
+    let (changed, taken, all) = cut(raw, gone);
+    let kept: Vec<_> = list_text(raw).into_iter().filter(|r| !gone.contains(r)).collect();
+    if !all || !same_comments(raw, &changed.tail) || list_text(&changed.tail) != kept {
+        return err("녹화 줄이 손상돼서 이 녹화만 떼어 낼 수 없어요.");
+    }
+    Ok((changed, taken))
+}
+
+/// Every line that has to do with `gone` leaves, and what damage glued to it. True when each of them
+/// had a row that counts.
+pub(crate) fn cut(raw: &[u8], gone: &[Info]) -> (Changed, Vec<Taken>, bool) {
     let text = letters(raw);
     let mut taken: Vec<_> = gone.iter().map(|r| Taken { number: r.number, rows: Vec::new() }).collect();
     let mut seen = vec![false; gone.len()];
@@ -134,12 +145,7 @@ pub(crate) fn without(raw: &[u8], gone: &[Info]) -> Result<(Changed, Vec<Taken>)
     if gone.iter().any(|r| belongs(&text[last..], &r.id)) && !comments::ends_in_quote(&text[..last]) {
         parts.push((last..raw.len(), Vec::new()));
     }
-    let changed = splice(raw, parts);
-    let kept: Vec<_> = list_text(raw).into_iter().filter(|r| !gone.contains(r)).collect();
-    if seen.contains(&false) || !same_comments(raw, &changed.tail) || list_text(&changed.tail) != kept {
-        return err("녹화 줄이 손상돼서 이 녹화만 떼어 낼 수 없어요.");
-    }
-    Ok((changed, taken))
+    (splice(raw, parts), taken, !seen.contains(&false))
 }
 
 /// Back in the places that the marks kept. None when a mark is not there.
@@ -165,16 +171,69 @@ fn same_comments(a: &[u8], b: &[u8]) -> bool {
     read(a) == read(b)
 }
 
-/// `tail` as a window keeps it, without the recordings that were removed from its file since.
-pub(crate) fn follow(tail: Vec<u8>, file: &[u8]) -> Vec<u8> {
+/// Recordings of `tail`, as a window keeps it, that were removed from its file since.
+pub(crate) fn gone_in(tail: &[u8], file: &[u8]) -> Vec<Info> {
     let there = list_text(file);
+    let gone = numbers(file);
+    list_text(tail).into_iter().filter(|r| gone.contains(&r.number) && !there.iter().any(|t| t.id == r.id)).collect()
+}
+
+/// Numbers of the removed recordings.
+fn numbers(raw: &[u8]) -> Vec<usize> {
     let mut gone = Vec::new();
-    let text = letters(file);
+    let text = letters(raw);
     lines(&text, |_, line| gone.extend(marks(&text, line).into_iter().map(|(n, _)| n)));
-    let gone: Vec<_> = list_text(&tail).into_iter()
-        .filter(|r| gone.contains(&r.number) && !there.iter().any(|t| t.id == r.id)).collect();
-    if gone.is_empty() { return tail; }
-    without(&tail, &gone).map(|(changed, _)| changed.tail).unwrap_or(tail)
+    gone
+}
+
+/// Recordings that left a file, noticed while it was still there. With the real path: a copy of the
+/// same take has the same IDs and keeps its own.
+static NOTICED: std::sync::Mutex<Vec<(std::path::PathBuf, Source, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Compare two reads of one file by this window. `before`: number and ID of its recordings at the
+/// read before this one, `now`: at this one. Its removed ones stay away from a save from memory when the file is gone.
+pub fn notice_removed(path: &Path, before: &[(usize, String)], now: &[(usize, String)]) -> Result<()> {
+    #[cfg(feature = "test-support")]
+    let _done = Compared(path);
+    let there = |id: &str| now.iter().any(|(_, known)| known == id);
+    let lock = || NOTICED.lock().unwrap_or_else(|e| e.into_inner());
+    let real = crate::takm::canonical_target(path)?;
+    lock().retain(|(file, _, id)| *file != real || !there(id));
+    let mut missing: Vec<_> = before.iter().filter(|(_, id)| !there(id)).collect();
+    if missing.is_empty() { return Ok(()); }
+    let gone = numbers(read_tail_text(path)?.as_bytes());
+    // Another file under this name has no number row for them.
+    missing.retain(|(number, _)| gone.contains(number));
+    if missing.is_empty() { return Ok(()); }
+    let source = checked_source(&File::open(path)?)?;
+    let mut noticed = lock();
+    for (_, id) in missing {
+        let row = (real.clone(), source.clone(), id.clone());
+        if !noticed.contains(&row) { noticed.push(row); }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+static COMPARED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "test-support")]
+struct Compared<'a>(&'a Path);
+#[cfg(feature = "test-support")]
+impl Drop for Compared<'_> { fn drop(&mut self) { if let Ok(real) = crate::takm::canonical_target(self.0) { COMPARED.lock().unwrap().push(real); } } }
+
+/// For tests that wait for it: how often two reads of this file were compared, and what is noted.
+#[cfg(feature = "test-support")]
+pub fn notices(path: &Path) -> (usize, Vec<String>) {
+    let Ok(real) = crate::takm::canonical_target(path) else { return Default::default() };
+    let noted = NOTICED.lock().unwrap().iter().filter(|(file, ..)| *file == real).map(|(.., id)| id.clone()).collect();
+    (COMPARED.lock().unwrap().iter().filter(|p| **p == real).count(), noted)
+}
+
+/// Recordings of `tail` that were seen leaving this file of this take.
+pub(crate) fn noticed(tail: &[u8], path: &Path, take: &Source) -> Vec<Info> {
+    let noticed = NOTICED.lock().unwrap_or_else(|e| e.into_inner());
+    if noticed.is_empty() { return Vec::new(); }
+    list_text(tail).into_iter().filter(|r| noticed.iter().any(|(file, source, id)| file == path && source == take && *id == r.id)).collect()
 }
 
 /// Any one byte of a mark or of the line breaks around it. Every number stays, and what was taken

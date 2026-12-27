@@ -611,7 +611,7 @@ fn save_verified(request: SaveRequest, records: &Records<'_>, target: Option<&De
     let (mut data, source_before) = match rescue {
         Some((rescue, list)) => {
             let mut data = streaming::Data::from_memory(rescue, list, &request.snapshot)?;
-            recordings::follow_file(&mut data, rescue);
+            recordings::follow_file(&mut data, rescue, list);
             (data, None)
         }
         None => {

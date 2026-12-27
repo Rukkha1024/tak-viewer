@@ -1,7 +1,7 @@
 //! Taking recordings out of a file, on purpose at the worst moments.
 use super::*;
 use super::super::recordings::{remove_with, restore_with};
-use crate::takm::actions::{self, EditBlock, Recording, Use};
+use crate::takm::actions::{self, remove, EditBlock, Recording, Use};
 use crate::test_support::child_test;
 use std::collections::BTreeMap;
 use std::io;
@@ -622,6 +622,88 @@ fn recording_remove_stays_gone_in_a_save_from_memory() {
         std::fs::remove_file(&p).unwrap();
         assert_eq!(numbers(&write("lost.takm")), [3, 2, 1]);
     }
+}
+
+/// The same when the window read rows that damage had glued together, with the file still there and
+/// gone. The removed recording never comes back, Comments on the screen always go along.
+#[test]
+fn recording_remove_stays_gone_in_a_save_from_damaged_memory() {
+    use crate::edit::rescue::Rescue;
+    for gone in [false, true] {
+        let f = Fixture::new("remove_damaged_memory");
+        let p = take(&f, 1);
+        let ids: Vec<_> = (1..4).map(|n| record(&p, n)).collect();
+        takm::append_events(&p, &[event(1, "x".into())]).unwrap();
+        let healthy = std::fs::read(&p).unwrap();
+        // The line breaks before the first rows of the removed one and of the next.
+        let start = |n: usize| healthy.windows(48).position(|w| w == ids[n].as_bytes()).unwrap() - 12;
+        let mut tried = 0;
+        for at in (start(1) - 4..start(1) + 4).chain(start(2) - 4..start(2) + 4) {
+            let mut bytes = healthy.clone();
+            bytes[at] = if bytes[at] == b'7' { b'8' } else { b'7' };
+            std::fs::write(&p, &bytes).unwrap();
+            let tail = takm::read_tail_text(&p).unwrap();
+            let list = remove::list_text(tail.as_bytes());
+            let wanted: Vec<_> = list.iter().filter(|r| r.id == ids[1]).cloned().collect();
+            if wanted.is_empty() || remove::without(tail.as_bytes(), &wanted).is_ok() { continue; }
+            tried += 1;
+            let (rescue, shown) = Rescue::read_checked(&p, &FileVersion::capture(&p).unwrap()).unwrap();
+            if rescue.start_fill() { rescue.fill().unwrap(); }
+            let shown = shown.comments();
+            // Another window has the file whole and takes it out.
+            std::fs::write(&p, &healthy).unwrap();
+            remove_recordings(&p, &ids[1..2], None, false).unwrap();
+            if gone {
+                let before: Vec<_> = list.iter().map(|r| (r.number, r.id.clone())).collect();
+                let now: Vec<_> = actions::list(&p).unwrap().into_iter().map(|r| (r.number, r.id)).collect();
+                actions::notice_removed(&p, &before, &now).unwrap();
+            }
+            let request = f.request(&p, &f.dir.join(format!("copy{at}.takm")));
+            let out = request.destination.clone();
+            if gone { std::fs::remove_file(&p).unwrap(); }
+            TakmSave.save_cancellable(request, &Records::Memory(&rescue, shown.list()), &false.into()).unwrap();
+            assert!(!holds(&out, &ids[1]), "byte {at} gone {gone}");
+            assert_eq!(takm::read_comments(&out).unwrap().comments().list(), shown.list());
+            if !gone { assert_eq!(numbers(&out), [3, 1]); }
+            takm::verify_fixed(&out).unwrap();
+        }
+        println!("gone {gone}: {tried} damaged places");
+        assert!(tried > 0);
+    }
+}
+
+/// Only what was seen leaving the file of this very take counts. Back in the file, it is known again.
+#[test]
+fn recording_remove_seen_before_the_file_was_lost() {
+    use crate::edit::rescue::Rescue;
+    let f = Fixture::new("remove_seen");
+    let p = take(&f, 2);
+    let ids: Vec<_> = (1..4).map(|n| record(&p, n)).collect();
+    let (rescue, shown) = Rescue::read_checked(&p, &FileVersion::capture(&p).unwrap()).unwrap();
+    if rescue.start_fill() { rescue.fill().unwrap(); }
+    let shown = shown.comments();
+    let state = || actions::list(&p).unwrap().into_iter().map(|r| (r.number, r.id)).collect::<Vec<_>>();
+    let write = |name: &str| {
+        let kept = std::fs::read(&p).unwrap();
+        let out = f.dir.join(name);
+        let request = f.request(&p, &out);
+        std::fs::remove_file(&p).unwrap();
+        TakmSave.save_cancellable(request, &Records::Memory(&rescue, shown.list()), &false.into()).unwrap();
+        std::fs::write(&p, kept).unwrap();
+        numbers(&out)
+    };
+    let first = state();
+    // Another file has the name for a moment, without a number row.
+    let other = fixture_file(&f, "other.takm", 1);
+    actions::notice_removed(&other, &first, &[]).unwrap();
+    assert_eq!(write("other_copy.takm"), [3, 2, 1]);
+    let done = remove_recordings(&p, &ids[1..2], None, false).unwrap();
+    let second = state();
+    actions::notice_removed(&p, &first, &second).unwrap();
+    assert_eq!(write("seen.takm"), [3, 1]);
+    restore_recordings(&p, &done, None).unwrap();
+    actions::notice_removed(&p, &second, &state()).unwrap();
+    assert_eq!(write("back.takm"), [3, 2, 1]);
 }
 
 /// One wrong character anywhere in the head of a row. All of it leaves, or the file stays as it was.

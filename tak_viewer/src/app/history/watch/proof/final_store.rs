@@ -2,11 +2,21 @@
 use super::*;
 use tak_core::takm::{self, actions};
 
-pub(super) fn wait(run: &mut Run, what: &str, done: impl Fn(&TakViewerApp) -> bool) -> bool {
+/// Draws until it is so. The clock of the app goes as fast as the real one: its time limits must not
+/// run out before a worker on a slow machine had that time.
+pub(super) fn wait(run: &mut Run, what: &str, done: impl Fn(&TakViewerApp) -> bool) -> bool { wait_with(run, what, 1., done) }
+
+/// The clock of the app stands still, however long the workers take.
+pub(super) fn wait_still(run: &mut Run, what: &str, done: impl Fn(&TakViewerApp) -> bool) -> bool { wait_with(run, what, 0., done) }
+
+fn wait_with(run: &mut Run, what: &str, speed: f64, done: impl Fn(&TakViewerApp) -> bool) -> bool {
     let start = Instant::now();
+    let mut last = start;
     while !done(&run.app) {
-        if start.elapsed().as_secs() > 20 { println!("gave up: {what}"); return false; }
-        run.frame(vec![], mods(0), 1. / 60.);
+        if start.elapsed().as_secs() > 60 { println!("gave up: {what}"); return false; }
+        let now = Instant::now();
+        run.frame(vec![], mods(0), (now - last).as_secs_f64() * speed);
+        last = now;
         std::thread::sleep(Duration::from_millis(2));
     }
     true

@@ -152,13 +152,26 @@ pub(super) fn restore_with(path: &Path, removed: &Removed, known: Option<FileSta
     Ok(swap)
 }
 
-/// A save from memory must not bring back what was removed from the file it was read from.
-pub(super) fn follow_file(data: &mut streaming::Data, rescue: &super::super::rescue::Rescue) {
-    let Ok(file) = File::open(rescue.version().path()) else { return };
+/// A save from memory must not bring back what was removed from the file it was read from. `list`:
+/// the Comments that the window shows.
+pub(super) fn follow_file(data: &mut streaming::Data, rescue: &super::super::rescue::Rescue, list: &[comments::Comment]) {
     let source = |table: &Value| serde_json::from_value::<takm::Source>(table["source"].clone()).ok();
-    let own = rescue.source.table.as_ref().and_then(source);
-    if own.is_none() || actions::checked_source(&file).ok() != own { return; }
-    if let Ok((_, now)) = journal(&file) { data.tail = remove::follow(std::mem::take(&mut data.tail), &now); }
+    let Some(own) = rescue.source.table.as_ref().and_then(source) else { return };
+    let file = File::open(rescue.version().path()).ok().filter(|file| actions::checked_source(file).is_ok_and(|s| s == own))
+        .and_then(|file| Some(journal(&file).ok()?.1));
+    let gone = match &file {
+        Some(file) => remove::gone_in(&data.tail, file),
+        // Gone, or another take has its name now.
+        None => remove::noticed(&data.tail, rescue.version().path(), &own),
+    };
+    if gone.is_empty() { return; }
+    if let Ok((changed, _)) = remove::without(&data.tail, &gone) { data.tail = changed.tail; return; }
+    // Damage in memory glues rows together. The file has the other recordings whole, else only what
+    // is glued to the removed ones goes with them. The Comments are those on the screen either way.
+    let kept = remove::list_text(&data.tail).into_iter().filter(|r| !gone.contains(r)).map(|r| r.id).collect::<Vec<_>>();
+    let whole = file.filter(|file| { let there = remove::list_text(file); kept.iter().all(|id| there.iter().any(|r| r.id == *id)) });
+    let base = whole.unwrap_or_else(|| remove::cut(&data.tail, &gone).0.tail);
+    data.tail = rescue.comment_tail(base, list, &streaming::now());
 }
 
 /// Where the journal starts and all its bytes.
@@ -198,7 +211,7 @@ fn checked_target(path: &Path) -> Result<PathBuf, Refused> {
         return Err(Refused::Server);
     }
     if !takm::is_takm_path(path) { return Err(Refused::NotTakm); }
-    let target = std::fs::canonicalize(path).map_err(|e| io_reason(&e))?;
+    let target = crate::take_paths::live_address(path).map_err(|e| io_reason(&e))?;
     if !takm::is_takm_path(&target) { return Err(Refused::NotTakm); }
     if takm::in_input(path) || takm::in_input(&target) { return Err(Refused::InputFolder); }
     Ok(target)

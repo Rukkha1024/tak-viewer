@@ -56,8 +56,8 @@ pub(in crate::app) struct List {
     drawn: Option<Drawn>,
     key: (Option<layout_tabs::TabId>, usize, Option<PathBuf>),
     held: bool,
-    /// A file whose Comments are not read yet, and since when.
-    unread: Option<(usize, f64)>,
+    /// Files whose Comments are not read yet, and since when. A view that is shown again must not wait anew.
+    unread: Vec<(usize, f64)>,
     /// Where it opened, with the width of the window. A text that comes or goes in the bar must not
     /// move × away under the pointer.
     place: Option<(f32, f32)>,
@@ -228,7 +228,7 @@ impl Item {
 enum Pick { Play(Part, usize, ActionSource), Delete(usize, ActionSource), Undo(usize, ActionSource), Fold(ActionSource), Choose(ActionSource) }
 
 /// What a click on `Watch` plays.
-pub(super) struct Newest { pub path: PathBuf, pub id: Option<String>, pub tip: String }
+pub(super) struct Newest { pub path: PathBuf, pub id: Option<String>, number: Option<usize>, pub tip: String }
 
 impl ShownList {
     fn items(&self, previous: &str) -> Vec<Item> {
@@ -304,12 +304,12 @@ impl TakViewerApp {
         if let Some(r) = whole.or(rows.first().filter(|_| old.is_none())) {
             let cut = if r.complete { "" } else { CUT };
             let tip = [format!("Recording {}", r.number), stamp_text(r.start), length(r.elapsed_ms), cut.into()];
-            return Some(Newest { path: self.recordings_path()?, id: Some(r.id.clone()), tip: dots(tip) });
+            return Some(Newest { path: self.recordings_path()?, id: Some(r.id.clone()), number: Some(r.number), tip: dots(tip) });
         }
         let old = old?;
         let start = old.id.as_ref().and_then(|id| u64::from_str_radix(id.get(..16)?, 16).ok()).map_or(String::new(), start_time);
         let name = old.path.file_name()?.to_string_lossy().into_owned();
-        Some(Newest { path: old.path.clone(), id: old.id.clone(), tip: dots([name, start]) })
+        Some(Newest { path: old.path.clone(), id: old.id.clone(), number: None, tip: dots([name, start]) })
     }
 
     /// What is on the screen now, or was on the recorded one.
@@ -370,9 +370,14 @@ impl TakViewerApp {
     pub(in crate::app) fn comments_late(&mut self, now: f64) -> Option<f64> {
         let view = &self.views[self.active];
         let unread = &mut self.action_log.recordings.list.unread;
-        if view.comments.target.is_some() { *unread = None; return None; }
-        if unread.is_none_or(|u| u.0 != view.file_id) { *unread = Some((view.file_id, now)); }
-        unread.map(|u| u.1 + LATE_S - now)
+        if view.comments.target.is_some() { unread.retain(|u| u.0 != view.file_id); return None; }
+        let since = unread.iter().find(|u| u.0 == view.file_id).map(|u| u.1).unwrap_or_else(|| {
+            // Views that closed before their Comments came.
+            if unread.len() >= MAX_VIEWS * 4 { unread.remove(0); }
+            unread.push((view.file_id, now));
+            now
+        });
+        Some(since + LATE_S - now)
     }
 
     /// Where `Recordings N` must stay: the place of the last frame, while the pointer is on the bar or
@@ -444,7 +449,7 @@ impl TakViewerApp {
         if left > 0. { ui.ctx().request_repaint_after(Duration::from_secs_f64(left + 0.05)); }
         let item = item.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(newest.tip);
         if item.clicked() {
-            self.log_action_from(widget_source(&item, Via::Button), "recordings", "Watch newest recording", || serde_json::json!({"id": newest.id}));
+            self.log_action_from(widget_source(&item, Via::Button), "recordings", "Watch newest recording", || serde_json::json!({"recordings": newest.number}));
             self.play_recording(newest.path, newest.id);
         }
     }
@@ -548,15 +553,15 @@ impl TakViewerApp {
             Some(Pick::Undo(n, source)) => self.undelete_recording(ctx, n, source),
             Some(Pick::Play(part, n, source)) => {
                 let list = &self.action_log.recordings.list;
-                let row = |rows: &[Row]| rows.get(n).map(|r| (r.path.clone(), r.id.clone()));
+                let row = |rows: &[Row]| rows.get(n).map(|r| (r.path.clone(), r.id.clone(), Some(r.line.0).filter(|&n| n > 0)));
                 let found = match part {
-                    Part::File => self.recordings_path().zip(self.listed_recordings().and_then(|r| Some(Some(r.get(n)?.id.clone())))),
+                    Part::File => self.recordings_path().zip(self.listed_recordings().and_then(|r| r.get(n).map(|r| (Some(r.id.clone()), Some(r.number))))).map(|(path, (id, number))| (path, id, number)),
                     Part::Previous => row(&list.previous),
                     Part::Logs => list.logs.as_deref().and_then(row),
                 };
-                let Some((path, id)) = found else { return };
-                // Names of other files stay out of the log.
-                self.log_action_from(source, "recordings", "Watch a recording", || serde_json::json!({"id": id}));
+                let Some((path, id, number)) = found else { return };
+                // Names of other files stay out of the log, and IDs: a recording can be deleted later.
+                self.log_action_from(source, "recordings", "Watch a recording", || serde_json::json!({"recordings": number}));
                 self.play_recording(path, id);
             }
             Some(Pick::Choose(source)) => {

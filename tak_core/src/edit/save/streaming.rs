@@ -13,6 +13,11 @@ pub(super) struct Data {
     output_table: Option<Value>,
     output_seal: Option<[u8;32]>,
 }
+pub(super) fn now()->String{
+    let secs=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_secs() as i64);
+    comments::iso_time(comments::civil_from_unix(secs),0)
+}
+
 impl Data {
     pub fn read(path:&Path,snapshot:&DocumentSnapshot,source:Source)->Result<Self,EditError>{
         let file=File::open(path).map_err(error)?;
@@ -64,8 +69,7 @@ impl Data {
             seal:old.seal,archive_digest:old.archive_digest,tail_start:old.tail_start,v2_tail:None,journal_guard:None,len:old.len};
         let mut streams=Self::kept(&source);
         Self::put_markers(&mut streams,snapshot)?;
-        let secs=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_secs() as i64);
-        let now=comments::iso_time(comments::civil_from_unix(secs),0);
+        let now=now();
         let table=match (&source.table,filled) {
             (Some(table),_)=>table.clone(),
             (None,Some(filled))=>json!({"format":"takm","layout":takm::LAYOUT,"made_by":format!("tak_viewer {}",env!("CARGO_PKG_VERSION")),
@@ -73,7 +77,7 @@ impl Data {
                 "dropped":filled.dropped.iter().map(|(name,index,size,sha)|json!({"name":name,"index":index,"size":size,"sha256":sha})).collect::<Vec<_>>()}),
             (None,None)=>return Err(EditError::UnsupportedLayout),
         };
-        Ok(Self{tail:rescue.comment_tail(list,&now),source,file:None,streams,table,output_table:None,output_seal:None})
+        Ok(Self{tail:rescue.comment_tail(rescue.tail.clone(),list,&now),source,file:None,streams,table,output_table:None,output_seal:None})
     }
 
     pub fn add_comments(&mut self,events:&[comments::Event]){
