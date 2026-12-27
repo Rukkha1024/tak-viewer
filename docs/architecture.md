@@ -21,3 +21,6 @@
 
 <!-- public-features-v0.32 -->
 마커 편집과 저장은 `tak_core/src/edit/`, SSH 원격 읽기는 `tak_core/src/remote/`가 담당해요.
+
+<!-- public-save-v0.131 -->
+저장하는 동안의 편집 상태는 `app/edit/save_state.rs`가 맡아요. 확인하는 시험은 `app/edit/integration_tests/timing_probe.rs`, `app/tests/label_assignment/scene_marker_menu/save_during_edit.rs`, `app/tests/label_assignment/ux_fixes/save_conflicts.rs`에 있어요.

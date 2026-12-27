@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.131.0 — 2026-12-27
+
+- Restore the file from the selected deletion even when another file had the same name. Refuse a reused home trash record or an occupied destination. Keep failed restores available for retry.
+- Keep a different file safe if it takes the chosen Save As destination while a local save waits.
+- Keep editing markers during a local save. Undo and redo edits while the file is written. Press Save again to write later edits next. A star marks changes still waiting for a save.
+- Keep a queued copy after a failed command or Comment write. Keep an earlier C3D choice when the next picker is cancelled. Record the original input for each request and result.
+- Delete still does not work in a folder on another disk than your Linux home. The file stays in place.
+
 ## v0.129.0 — 2026-12-27
 
 - In this version: Record my actions shows who did what, and how · Faster Windows updates and steady tabs · Keep the right files and markers selected and make graph readings consistent

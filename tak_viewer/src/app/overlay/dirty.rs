@@ -226,7 +226,7 @@ impl TakViewerApp {
             Reference::Overlay(..) => self.overlay_marker_ui.remove(&document).unwrap_or_default(),
         };
         let safe = (source_view.comments.pending == 0 || source_view.remote.is_some())
-            && !(source_ui.has_pending_work() && target_ui.has_pending_work())
+            && !source_ui.conflicts_with(&target_ui)
             && (!source_view.owns_shared_file_work() || source_view.transfer_shared_loads(target_view));
         if safe { source_ui.transfer_work_to(&mut target_ui, target_view.file_id); }
         match reference {

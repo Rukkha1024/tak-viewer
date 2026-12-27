@@ -40,7 +40,7 @@ impl PreparedInput {
         Ok((input, version, rescue, content))
     }
 
-    fn from_source(path: &Path, source: &super::source::Source) -> Result<(PreparedInput, Take), EditError> {
+    pub(super) fn from_source(path: &Path, source: &super::source::Source) -> Result<(PreparedInput, Take), EditError> {
         let nodes_bytes = &source.unique("Nodes.dat")?.bytes;
         let channel_bytes = &source.unique("Channels.dat")?.bytes;
         let meta_bytes = &source.unique("MetaData.dat")?.bytes;

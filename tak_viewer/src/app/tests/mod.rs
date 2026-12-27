@@ -2,6 +2,11 @@ pub(super) use close::{close_wait_until, wait_for_close_edit};
 pub(super) use hidden_work::hidden_work_write_emg;
 pub(super) use support::next_empty_tab;
 
+pub(super) fn after_publication(path: &std::path::Path, write: impl FnOnce(&std::path::Path) + Send + 'static) {
+    use tak_core::test_support::{at_save_point, SavePoint};
+    at_save_point(path, SavePoint::Unlocked, write);
+}
+
 mod action_random;
 mod action_paired;
 mod anatomy;

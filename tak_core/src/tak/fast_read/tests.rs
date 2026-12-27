@@ -434,7 +434,7 @@ fn test_job(path: &Path, map: StreamMap, nodes: &[u8], grows: bool) -> AnalogJob
     }
 }
 
-fn two_device_stream() -> Vec<u8> {
+pub(crate) fn two_device_stream() -> Vec<u8> {
     let mut stream = CHANNELS_HEADER.to_vec();
     stream.extend(2u32.to_le_bytes());
     stream.extend(with_uid(record("FloatChannel", "AnalogChannel0", 1, 2), [1; 16]));
@@ -451,7 +451,7 @@ fn refresh_channels(marker_samples: usize) -> Vec<u8> {
     stream
 }
 
-fn refresh_nodes() -> Vec<u8> {
+pub(crate) fn refresh_nodes() -> Vec<u8> {
     let mut nodes = device_node([1; 16], 2, "EMG misleading plate name");
     nodes.extend(device_node([2; 16], 1, "ForcePlate misleading device name"));
     nodes

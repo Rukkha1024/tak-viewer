@@ -21,7 +21,7 @@ pub(crate) fn number(file: &std::fs::File) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 #[cfg(windows)]
-pub(crate) fn number(file: &std::fs::File) -> io::Result<(u64, u64)> {
+pub fn number(file: &std::fs::File) -> io::Result<(u64, u64)> {
     let info = windows_info(file)?;
     Ok((info[7] as u64, (info[11] as u64) << 32 | info[12] as u64))
 }

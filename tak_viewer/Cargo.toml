@@ -25,7 +25,8 @@ winit = { version = "0.30", default-features = false }
 # Unpacks the files that draw without a graphics driver (`cpu_graphics.rs`).
 zstd = { version = "0.13.5", default-features = false }
 # EXPLORER Delete: Recycle Bin, and Ctrl+Z restores from it.
-trash = "5"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ab_glyph = "0.2"

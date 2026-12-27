@@ -4,6 +4,74 @@ use super::support::*;
 mod open_file;
 mod progress_target;
 
+/// Only the named test is run by the PowerShell recipe. Use the same worker and history
+/// as Explorer. No window, shell command, persistent settings or directory enumeration.
+#[cfg(windows)]
+#[test]
+#[ignore = "Pass an absolute scratch parent after the test filter on the Windows host"]
+fn s6_probe_wsl_folder() {
+    use crate::storage::file_ops::{trash, Op};
+    use std::io::Write;
+    let parent = std::env::args_os().skip(1).map(PathBuf::from).find(|p| p.is_absolute()).unwrap();
+    assert!(parent.is_dir());
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let name = format!("s6-{}-{nonce}", std::process::id());
+    let dir = parent.join(&name);
+    std::fs::create_dir(&dir).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    frame_with(&ctx, &mut app, vec![]);
+    let before = steps(&app, 0);
+    for (kind, folder) in [("plain", dir.clone()), ("canonical", dir.canonicalize().unwrap())] {
+        let file = folder.join(format!("{name}-{kind}.takm"));
+        let original = format!("S6 synthetic {name} {kind}");
+        std::fs::File::create_new(&file).unwrap().write_all(original.as_bytes()).unwrap();
+        let home = trash::home_of(&file).map(|(p, _)| p);
+        eprintln!("S6_BEGIN kind={kind} file={file:?} home={home:?} viewer_prompt=none");
+        let prior = steps(&app, 0);
+        assert!(app.file_op(&ctx, Op::Trash { paths: vec![file.clone()] }));
+        until_files_done(&ctx, &mut app);
+        let reply = takm_note(&app);
+        eprintln!("S6_DELETE {kind} {reply} history={:?}", steps(&app, 0));
+        if file.try_exists().unwrap() {
+            assert_eq!(steps(&app, 0), prior);
+            assert!(!reply.contains("+Z") && !reply.is_empty());
+            assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+            eprintln!("S6_REFUSED {kind} original_intact=true undo_added=false");
+        } else {
+            assert!(reply.starts_with("Moved 1 to trash") && steps(&app, 0).0 == before.0 + 1,
+                "S6_LOST missing source without receipt: {reply}");
+            std::fs::create_dir(&file).unwrap();
+            undo_key(&ctx, &mut app);
+            until_files_done(&ctx, &mut app);
+            eprintln!("S6_OCCUPIED {kind} {} history={:?}", note(&app), steps(&app, 0));
+            assert!(file.is_dir() && steps(&app, 0).0 == before.0 + 1);
+            std::fs::remove_dir(&file).unwrap();
+            undo_key(&ctx, &mut app);
+            until_files_done(&ctx, &mut app);
+            eprintln!("S6_UNDO {kind} {} history={:?}", note(&app), steps(&app, 0));
+            assert_eq!(note(&app), "Undo · Added 1 file");
+            assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+            assert_eq!(steps(&app, 0), (before.0, 1));
+            eprintln!("S6_RESTORED {kind} identical=true retry=true");
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+    eprintln!("S6_DONE");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Return the console test program through viewer_run --out"]
+fn s6_export_probe() {
+    let out = std::env::args_os().skip(1).map(PathBuf::from)
+        .find(|p| p.file_name().is_some_and(|s| s == "undo_probe.exe")).unwrap();
+    let mut file = std::fs::File::create_new(out).unwrap();
+    let mut exe = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(std::io::copy(&mut exe, &mut file).unwrap(), exe.metadata().unwrap().len());
+}
+
 // EXPLORER file changes in the whole app (backend; no menu yet): background work, one undo step
 // each, Ctrl+Z / Ctrl+Y run the inverse, open files are refused.
 
@@ -79,6 +147,117 @@ fn file_changes_run_in_the_background_one_undo_step_each_and_ctrl_z_ctrl_y_repla
     undo_key(&ctx, &mut app);
     until_files_done(&ctx, &mut app);
     assert!(b.is_file());
+}
+
+#[test]
+fn undo_delete_two_viewers_take_their_own_files_after_a_collision() {
+    use crate::storage::file_ops::Op;
+    let d = HomeDir::new("two_viewers");
+    let path = d.0.join("same.TAKM");
+    let ctx = egui::Context::default();
+    let mut viewers = [b"first", b"other"].map(|bytes| {
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        frame_with(&ctx, &mut app, vec![]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(app.file_op(&ctx, Op::Trash { paths: vec![path.clone()] }));
+        until_files_done(&ctx, &mut app);
+        assert!(!path.exists());
+        app
+    });
+    let [a, b] = &mut viewers;
+    undo_key(&ctx, a);
+    until_files_done(&ctx, a);
+    undo_key(&ctx, b);
+    until_files_done(&ctx, b);
+    assert_eq!(steps(b, 0), (1, 0));
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    std::fs::remove_file(&path).unwrap();
+    undo_key(&ctx, b);
+    until_files_done(&ctx, b);
+    assert_eq!(std::fs::read(&path).unwrap(), b"other");
+    assert_eq!(steps(b, 0), (0, 1));
+}
+
+#[test]
+#[cfg(windows)]
+fn undo_delete_leaves_a_file_that_denies_delete_sharing() {
+    use crate::storage::file_ops::{run, Op};
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = HomeDir::new("locked_delete");
+    let path = d.0.join("held.c3d");
+    std::fs::write(&path, b"held").unwrap();
+    let locked = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+    let out = run(&Op::Trash { paths: vec![path.clone()] });
+    drop(locked);
+    assert!(out.done.is_none() && out.skipped.len() == 1);
+    assert_eq!(std::fs::read(path).unwrap(), b"held");
+}
+
+#[test]
+fn undo_delete_batch_of_500_and_one_external_reader() {
+    use crate::storage::file_ops::{run, undo, Done, Op};
+    let d = HomeDir::new("batch_500");
+    let paths: Vec<_> = (0u32..500).map(|i| {
+        let path = d.0.join(format!("s6-{}-{i}.takm", std::process::id()));
+        std::fs::write(&path, i.to_le_bytes()).unwrap();
+        path
+    }).collect();
+    let mut reader = std::fs::File::open(&paths[0]).unwrap();
+    let removed = run(&Op::Trash { paths: paths.clone() });
+    assert!(removed.skipped.is_empty(), "{:?}", removed.skipped);
+    assert!(paths.iter().all(|p| !p.try_exists().unwrap()));
+    let back = undo(removed.done.as_ref().unwrap());
+    assert!(back.retry.is_empty() && back.skipped.is_empty(), "{:?}", back.skipped);
+    for (path, i) in paths.iter().zip(0u32..) {
+        assert_eq!(std::fs::read(path).unwrap(), i.to_le_bytes());
+    }
+    assert_eq!(back.done, Some(Done::Present(paths)));
+    let mut bytes = [1; 4];
+    std::io::Read::read_exact(&mut reader, &mut bytes).unwrap();
+    assert_eq!(bytes, [0; 4]);
+}
+
+#[test]
+fn undo_delete_keeps_the_record_of_each_file_that_could_not_return() {
+    partial_restore("retry_trash");
+}
+
+pub(super) fn partial_restore(case: &str) {
+    use crate::storage::file_ops::Op;
+    let ctx = egui::Context::default();
+    let d = HomeDir::new(case);
+    let (a, b) = (d.0.join("first.takm"), d.0.join("second.takm"));
+    std::fs::write(&a, b"first").unwrap();
+    std::fs::write(&b, b"second").unwrap();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    frame_with(&ctx, &mut app, vec![]);
+    assert!(app.file_op(&ctx, Op::Trash { paths: vec![a.clone(), b.clone()] }));
+    until_files_done(&ctx, &mut app);
+    assert!(!a.try_exists().unwrap() && !b.try_exists().unwrap(), "{}", takm_note(&app));
+    let [crate::app::history::undo::Part::Files(change)] = app.history.undo.last().unwrap().as_slice() else { panic!() };
+    let cleanup = change.clone();
+    std::fs::write(&b, b"occupied").unwrap();
+    undo_key(&ctx, &mut app);
+    until_files_done(&ctx, &mut app);
+    let partial = note(&app);
+    let retained = steps(&app, 0);
+    assert_eq!(std::fs::read(&a).unwrap(), b"first");
+    assert_eq!(std::fs::read(&b).unwrap(), b"occupied");
+    std::fs::remove_file(&b).unwrap();
+    undo_key(&ctx, &mut app);
+    until_files_done(&ctx, &mut app);
+    eprintln!("partial {partial:?} history={retained:?} retry={:?} disk={:?}", note(&app), std::fs::read(&b));
+    if !b.try_exists().unwrap() {
+        app.replay_file_change(&ctx, cleanup, false);
+        until_files_done(&ctx, &mut app);
+        assert!(b.is_file(), "cleanup failed: {}", note(&app));
+        panic!("retry lost the second file, history={retained:?}, cleanup succeeded");
+    }
+    assert!(partial.contains("second.takm") && partial.contains("같은 이름"), "{partial}");
+    assert_eq!(retained, (1, 1));
+    assert_eq!(std::fs::read(&b).unwrap(), b"second");
+    assert_eq!(note(&app), "Undo · Added 1 file");
+    assert_eq!(steps(&app, 0), (0, 2));
 }
 
 #[test]

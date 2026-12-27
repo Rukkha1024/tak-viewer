@@ -98,40 +98,12 @@ impl TakViewerApp {
         let before = items.iter().map(|c| (c.id, v.comments.list.get(c.id).cloned())).collect();
         let selection = v.selection();
         let tag = v.file_id;
-        let mut events = Vec::with_capacity(items.len());
-        for c in items {
-            let mut event = Event::of(kind, c, capture::local_iso_time(), file_a.clone());
-            if kind != EventKind::Add { event.expected = v.comments.list.get(c.id).cloned(); }
-            Self::record_comment_files(v, &mut event);
-            events.push(event);
-        }
+        let events: Vec<_> = items.iter().map(|c| Self::comment_event(v, kind, c, file_a.clone())).collect();
         self.comments.batches.push(PendingBatch { tag, tokens: events.iter().filter_map(|e| e.operation.clone()).collect(), before, selection });
         for event in &events { self.views[slot].comments.list.apply(event); }
-        self.send_comment_events(ctx, slot, path, events);
+        self.send_comment_events(ctx, slot, path, events, false);
         self.views[slot].publish_shared_file();
         true
-    }
-
-    fn send_comment_events(&mut self, ctx: &egui::Context, slot: usize, path: PathBuf, events: Vec<Event>) {
-        if self.views[slot].remote.is_some() { self.queue_remote_comments(ctx, slot, events); return; }
-        let tag = self.views[slot].file_id;
-        self.ensure_comment_writer(ctx);
-        if let Some(reason) = self.comments.writer_start_error.clone() {
-            self.views[slot].comments.failed = Some(reason);
-            self.comments.failed.extend(events.into_iter().map(|event| (tag, path.clone(), event)));
-        } else {
-            let sent = self.comments.writer_start.is_none() && self.comments.writer.as_ref().is_some_and(|w| w.send_batch(tag, path.clone(), events.clone()));
-            if sent || self.comments.writer_start.is_some() {
-                let count = events.len();
-                self.views[slot].comments.queued_here(count);
-                self.comments.outstanding += count;
-                if !sent { self.comments.waiting.push((tag, path, events)); }
-                ctx.request_repaint_after(Duration::from_millis(30));
-            } else {
-                self.views[slot].comments.failed = Some("저장 작업이 멈췄어요.".into());
-                self.comments.failed.extend(events.into_iter().map(|event| (tag, path.clone(), event)));
-            }
-        }
     }
 
     pub(in crate::app) fn retry_comment_events(&mut self, ctx: &egui::Context, slot: usize, retry: Vec<(usize, PathBuf, Event)>) {
@@ -144,7 +116,7 @@ impl TakViewerApp {
                     events.push(queue.next().unwrap().2);
                 }
             }
-            self.send_comment_events(ctx, slot, path, events);
+            self.send_comment_events(ctx, slot, path, events, false);
         }
     }
 

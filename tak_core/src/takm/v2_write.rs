@@ -1,5 +1,5 @@
 //! Lossless USTAR encoding of the sealed logical layout 1 body.
-use super::{err, parse_header, v2, Index, Result, TakError, HEADER_LEN};
+use super::{err, v2, Index, Result, TakError, HEADER_LEN};
 use crate::tak::{channels, metadata, nodes, Uid};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,23 +30,19 @@ impl<'a> Logical<'a> {
         if raw.len() > MAX_LOGICAL || raw.len() < HEADER_LEN as usize {
             return err("TAKM logical body is outside the supported size");
         }
-        let (table_at, _, table_end) = parse_header(raw, raw.len() as u64)?;
-        let (table_at, table_end) = (table_at as usize, table_end as usize);
-        let index = v2::legacy_index(raw)?;
-        let table = serde_json::from_slice(&raw[table_at..table_end])
-            .map_err(|e| TakError(format!("TAKM logical table: {e}")))?;
-        Ok(Self {
-            raw,
-            table_at,
-            table_end,
-            table,
-            index,
-        })
+        let (index, table, table_at) = v2::legacy_table(raw)?;
+        Ok(Self { raw, table_at, table_end: index.fixed_len as usize, table, index })
     }
 
     pub(crate) fn stream(&self, row: &super::Stream) -> &'a [u8] {
         &self.raw[row.offset as usize..(row.offset + row.size) as usize]
     }
+}
+
+pub(crate) struct DeviceParts {
+    pub(super) plates: Vec<u8>,
+    pub(super) expanded: usize,
+    pub(super) analog: Vec<u8>,
 }
 
 struct Member {
@@ -247,7 +243,7 @@ impl<'a> Hybrid<'a> {
         })
     }
 
-    fn encode(&self, logical: &Logical<'a>) -> Result<Vec<Member>> {
+    fn encode(&self, logical: &Logical<'a>, devices: Option<DeviceParts>) -> Result<Vec<Member>> {
         let info = serde_json::to_vec(&json!({
             "start": self.start, "stop": self.stop, "first": self.first, "preview_stride": PREVIEW_STRIDE,
             "records": self.records.iter().map(|r| json!([r.width, r.count, r.role.name(), r.marker])).collect::<Vec<_>>(),
@@ -307,15 +303,17 @@ impl<'a> Hybrid<'a> {
         ] {
             members.push(pco(kind, name, spatial(), select, false)?);
         }
-        let plate_bytes = xor_plates(self.records.iter().filter(|r| r.role == Role::Plates));
-        members.push(zstd("plates", "plates.xor.zst", "xor-zstd", &plate_bytes)?);
-        members.push(pco(
-            "analog",
-            "analog.pco.parts",
-            self.records.iter().filter(|r| r.role == Role::Analog),
-            |_| true,
-            true,
-        )?);
+        if let Some(devices) = devices {
+            members.push(Member { kind: "plates", name: "plates.xor.zst", codec: "xor-zstd",
+                expanded: devices.expanded, packed: devices.plates });
+            members.push(Member { kind: "analog", name: "analog.pco.parts", codec: "pco",
+                expanded: 0, packed: devices.analog });
+        } else {
+            let plate_bytes = xor_plates(self.records.iter().filter(|r| r.role == Role::Plates));
+            members.push(zstd("plates", "plates.xor.zst", "xor-zstd", &plate_bytes)?);
+            members.push(pco("analog", "analog.pco.parts",
+                self.records.iter().filter(|r| r.role == Role::Analog), |_| true, true)?);
+        }
         let mut ordered: Vec<_> = logical.index.streams.iter().collect();
         ordered.sort_by_key(|s| s.offset);
         let mut cursor = HEADER_LEN as usize;
@@ -475,9 +473,14 @@ impl<W: Write> Write for DigestWriter<'_, W> {
 }
 
 pub(crate) fn archive(out: &mut impl Write, fixed: &[u8], tail: &[u8]) -> Result<Written> {
+    archive_with_devices(out, fixed, tail, None)
+}
+
+pub(crate) fn archive_with_devices(out: &mut impl Write, fixed: &[u8], tail: &[u8],
+                                   devices: Option<DeviceParts>) -> Result<Written> {
     check_append_size(0, tail.len())?;
     let logical = Logical::parse(fixed)?;
-    let hybrid = Hybrid::parse(&logical).and_then(|recipe| recipe.encode(&logical));
+    let hybrid = Hybrid::parse(&logical).and_then(|recipe| recipe.encode(&logical, devices));
     let opaque = hybrid.is_err();
     let parts = match hybrid {
         Ok(parts) => parts,
@@ -499,11 +502,15 @@ pub(crate) fn archive(out: &mut impl Write, fixed: &[u8], tail: &[u8]) -> Result
         hash: Sha256::new(),
     };
     member(&mut writer, "takm.json", &catalog)?;
+    #[cfg(test)]
+    crate::edit::save::tests::attack_tests::archive_stage("archive_header");
     for part in parts {
         member(&mut writer, part.name, &part.packed)?;
     }
     let seal = writer.hash.finalize();
     member(out, "seal.sha256", &seal)?;
+    #[cfg(test)]
+    crate::edit::save::tests::attack_tests::archive_stage("archive_seal");
     member(out, "comments.csv", tail)?;
     out.write_all(&END)?;
     Ok(Written {
@@ -572,6 +579,44 @@ mod tests {
             operation: Some(format!("test-operation-{id}")),
             expected: None,
         }
+    }
+
+    #[test]
+    fn save_device_members_are_checked_and_reused_without_changing_the_archive() {
+        use crate::tak::fast_read::tests::{refresh_nodes, two_device_stream};
+        let dir = TempDir::new("packed_devices");
+        let path = dir.join("devices.takm");
+        // The old device fixture has no typed device headers. Check the
+        // opaque fallback as well as a hybrid archive with both device kinds.
+        write_v2(&path, &legacy(&sample_tak::sample_tak_with_devices()));
+        {
+            let file = fs::File::open(&path).unwrap();
+            let input = v2::Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+            assert!(input.device_parts(input.verify_seal().unwrap().1).unwrap().is_none());
+        }
+        let (marker_node, marker) = sample_tak::marker_records(0..3);
+        let nodes = [refresh_nodes(), marker_node].concat();
+        let mut channels = two_device_stream();
+        channels[6..10].copy_from_slice(&3u32.to_le_bytes());
+        channels.extend(marker);
+        let mut meta = vec![0; 6];
+        meta.extend(crate::tak::nodes::utf16("<properties><property><name>StartFrame</name><value>0</value></property>\
+            <property><name>EndFrame</name><value>9</value></property></properties>"));
+        let raw = legacy(&sample_tak::cfb(&[
+            ("Nodes.dat", nodes), ("Channels.dat", channels),
+            ("MetaData.dat", meta), ("DeviceData/Track 0.trk", vec![0]),
+        ]));
+        write_v2(&path, &raw);
+        let file = fs::File::open(&path).unwrap();
+        let input = v2::Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+        let (_, digest) = input.verify_seal().unwrap();
+        assert!(input.device_parts([0; 32]).is_err());
+        let parts = input.device_parts(digest).unwrap().expect("typed device fixture must use hybrid encoding");
+        assert!(parts.expanded > 0 && !parts.analog.is_empty());
+        let (fixed, tail) = takm::v2_input(&raw).unwrap();
+        let mut copy = Vec::new();
+        archive_with_devices(&mut copy, fixed, tail, Some(parts)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), copy);
     }
 
     #[test]

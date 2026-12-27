@@ -1070,14 +1070,17 @@ pub(crate) fn fixed_seal(path: &Path) -> Result<(u64, [u8; SEAL_LEN as usize])> 
 }
 
 pub(crate) fn verify_fixed_seal(path: &Path) -> Result<(u64, [u8; SEAL_LEN as usize])> {
-    let file = File::open(path)?;
+    verify_open_seal(&File::open(path)?)
+}
+
+pub(crate) fn verify_open_seal(file: &File) -> Result<(u64, [u8; SEAL_LEN as usize])> {
     let len = file.metadata()?.len();
-    if v2::is_archive(&file, len)? {
-        return v2::Archive::open(&file, len)?.verify_seal();
+    if v2::is_archive(file, len)? {
+        return v2::Archive::open(file, len)?.verify_seal();
     }
-    let (fixed_len, seal) = read_seal(&file)?;
+    let (fixed_len, seal) = read_seal(file)?;
     let mut buf = vec![0; IO_CHUNK];
-    if hash_file_prefix(&file, fixed_len, &mut buf)?.as_slice() != seal {
+    if hash_file_prefix(file, fixed_len, &mut buf)?.as_slice() != seal {
         return err(".takm 고정 부분이 바뀌었어요(SHA-256이 달라요).");
     }
     Ok((fixed_len, seal))

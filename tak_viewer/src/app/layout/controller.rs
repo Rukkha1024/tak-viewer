@@ -266,7 +266,7 @@ impl TakViewerApp {
     /// The first view of the document decides, also when it cannot take them.
     pub(in crate::app) fn handoff_shared_owner(&mut self, slot: usize) -> bool {
         fn hand_over(source: &mut View, source_ui: &mut marker_edit::MarkerUi, target: &mut View, target_ui: &mut marker_edit::MarkerUi) -> bool {
-            if source_ui.has_pending_work() && target_ui.has_pending_work() { return false; }
+            if source_ui.conflicts_with(target_ui) { return false; }
             if source.owns_shared_file_work() && !source.transfer_shared_loads(target) { return false; }
             source_ui.transfer_work_to(target_ui, target.file_id);
             true

@@ -4,6 +4,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Stop one save on its own worker. Other documents and parallel tests run freely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePoint { Visible, Accepted, Synced, Unlocked, BeforeReply, Replied }
+
+type SaveHook = (PathBuf, SavePoint, Box<dyn FnOnce(&Path) + Send>);
+static SAVE_HOOKS: std::sync::Mutex<Vec<SaveHook>> = std::sync::Mutex::new(Vec::new());
+
+pub fn at_save_point(path: &Path, point: SavePoint, action: impl FnOnce(&Path) + Send + 'static) {
+    let key = crate::takm::canonical_target(path).unwrap();
+    SAVE_HOOKS.lock().unwrap().push((key, point, Box::new(action)));
+}
+
+pub fn reach_save_point(path: &Path, point: SavePoint) {
+    let action = {
+        let mut hooks = SAVE_HOOKS.lock().unwrap();
+        let Some(i) = hooks.iter().position(|(key, at, _)| *at == point && key == path) else { return };
+        hooks.swap_remove(i).2
+    };
+    action(path);
+}
+
 /// An exclusively created scratch directory, removed on success and panic unwinding.
 /// It deliberately is not Clone: cloning its dereferenced path does not transfer ownership.
 #[derive(Debug)]

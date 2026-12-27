@@ -527,8 +527,7 @@ impl TakViewerApp {
             self.history.note = Some(("파일 작업이 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        if self.open_views().into_iter().any(|slot| self.marker_saving(slot))
-            || self.overlay_marker_ui.values().any(marker_edit::MarkerUi::has_save) {
+        if self.open_views().into_iter().any(|slot| self.remote_saving(slot)) {
             self.history.note = Some(("저장 중에는 되돌릴 수 없어요.".into(), ctx.input(|i| i.time)));
             return;
         }
@@ -550,6 +549,14 @@ impl TakViewerApp {
             if closed.is_some() || self.history.stack(redo).is_empty() {
                 let more = self.history.skipped_words();
                 if !more.is_empty() { self.history.note = Some((format!("{word}{more}"), now)); }
+                return;
+            }
+            // Recheck after skipping or raising a closed file. Only marker patches
+            // may pass an in-flight local save, never a Comment or file change.
+            if !self.saving_documents().is_empty()
+                && self.history.stack(redo).last().is_some_and(|parts|
+                    parts.iter().any(|part| !matches!(part.inner(), Part::MarkerEdit { .. }))) {
+                self.history.note = Some(("저장 중에는 되돌릴 수 없어요.".into(), now));
                 return;
             }
             // Asked in every round: the step below a skipped one can be one for a worker too.

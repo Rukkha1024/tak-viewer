@@ -5,6 +5,7 @@ use super::pattern::{guard_pattern_source, is_wsl_share, PatternState};
 use super::run::EditDone;
 use super::save_jobs::{SaveFailure, SaveIntent, SaveMessage, Saved};
 use crate::app::tests::next_empty_tab;
+mod timing_probe;
 use std::time::{Duration, Instant};
 
 pub(super) fn step(ctx: &egui::Context, app: &mut TakViewerApp, elapsed: f64) {
@@ -1374,7 +1375,8 @@ fn shared_save_waits_for_sibling_analog_in_active_hidden_primary_and_overlay_own
             app.refresh_marker_ui(slot);
             assert!(!app.views[slot].analog_work_pending(), "the save view owns no analog worker");
             assert!(!app.views[slot].data.as_ref().unwrap().analog_pending, "only deferred EMG is running");
-            app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { request: test_save_request(), destination: None, choice: None, close_after: false }));
+            let snapshot = app.views[slot].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
+            app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { request: test_save_request(), snapshot, target_check: None, destination: None, choice: None, close_after: false }));
             app.comments.writer_start = None;
             app.comments.writer_start_error = Some("passed analog barrier".into());
             app.poll_marker_saves(&ctx);
@@ -1487,7 +1489,7 @@ fn shared_documents_block_parallel_workers_but_allow_their_own_save_path() {
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     assert!(app.marker_saving(1));
-    assert!(!app.quick_label_available(&ctx, 1));
+    assert!(app.quick_label_available(&ctx, 1), "a local save owns a snapshot, not the editor");
     app.marker_ui[0].save = None;
     let (_tx, rx) = mpsc::channel();
     app.views[2].show(labeling_data("labeling.tak"), rx, 12, 1.0, 0.0);

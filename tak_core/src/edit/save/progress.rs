@@ -91,28 +91,7 @@ pub fn save_bound_progress(
         check_version(&path, version)?;
     }
 
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let (tmp, backup_path, mut out) = loop {
-        let id = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let stem = format!(".{name}.{}.{id}", std::process::id());
-        let tmp = path.with_file_name(format!("{stem}.progress.tmp.takm"));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(file) => {
-                break (
-                    Temp(tmp),
-                    path.with_file_name(format!("{stem}.progress.backup")),
-                    file,
-                )
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(error(e)),
-        }
-    };
+    let (tmp, backup_path, mut out) = save_temp(&path, ".progress")?;
     let permissions = source.metadata().map_err(error)?.permissions();
     if permissions.readonly() {
         return Err(error("읽기 전용 파일이에요."));

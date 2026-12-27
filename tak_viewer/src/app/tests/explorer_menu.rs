@@ -291,7 +291,11 @@ fn explorer_workspace_menu_dispatches_copy_path_name_paste_and_subfolder_add() {
 
 #[test]
 fn explorer_workspace_multi_select_keys_match_the_batch_and_keep_3d_keys_separate() {
-    let dir = HomeDir::new("workspace_multi");
+    workspace_keys("workspace_multi");
+}
+
+fn workspace_keys(case: &str) {
+    let dir = HomeDir::new(case);
     let a = dir.0.join("a.tak");
     let b = dir.0.join("b.tak");
     let c = dir.0.join("c.takm");
@@ -329,12 +333,42 @@ fn explorer_workspace_multi_select_keys_match_the_batch_and_keep_3d_keys_separat
     assert_eq!(out.platform_output.copied_text, c.display().to_string());
     explorer_key(&ctx, &mut app, Key::R, shift_alt);
     assert_eq!(crate::storage::file_ops::take_shown(), [c.clone()]);
+    let before = std::fs::read(&c).unwrap();
+    let log = (case == "workspace_multi").then(|| super::shortcut_routes::record(&ctx, &mut app, "delete_log"));
     explorer_key(&ctx, &mut app, Key::Delete, Modifiers::NONE);
     until_files_done(&ctx, &mut app);
-    assert!(!c.exists() && a.exists() && b.exists());
+    let deletion = takm_note(&app);
+    let deleted = !c.try_exists().unwrap();
+    assert!(deleted && a.is_file() && b.is_file(), "{deletion}");
+    assert_eq!(app.history.kinds().last().map(String::as_str), Some("Files"), "{deletion}");
     undo_key(&ctx, &mut app);
     until_files_done(&ctx, &mut app);
-    assert!(c.exists());
+    let reply = note(&app);
+    let after = std::fs::read(&c);
+    eprintln!("menu {case} before={} delete={deletion:?} absent={deleted} undo={reply:?} after={:?} same={}",
+        before.len(), after.as_ref().map(Vec::len), after.as_ref().is_ok_and(|data| *data == before));
+    assert!(deletion.starts_with("Moved 1 to trash · "), "{deletion}");
+    assert_eq!(reply, "Undo · Added 1 file");
+    assert_eq!(after.unwrap(), before);
+    if log.is_some() {
+        let rows = super::shortcut_routes::finish(&mut app, false);
+        let files: Vec<_> = rows.iter().filter(|r| r["kind"] == "file_request" || r["kind"] == "file_result").collect();
+        eprintln!("delete and undo {files:?}");
+        assert_eq!(files.len(), 4);
+        for (pair, (key, label)) in files.as_chunks::<2>().0.iter()
+            .zip([("Delete", "Moved 1 to trash"), ("Ctrl+Z", "Added 1 file")]) {
+            assert_eq!(pair[0]["kind"], "file_request");
+            assert_eq!(pair[1]["kind"], "file_result");
+            assert_eq!(pair[1]["details"]["data"]["done"], label);
+            assert_eq!(pair[1]["source"]["cause"], pair[0]["seq"]);
+            for row in pair {
+                assert_eq!(row["source"]["actor"], "user");
+                assert_eq!(row["source"]["via"], "shortcut");
+                assert_eq!(row["source"]["by"], "keyboard");
+                assert_eq!(row["source"]["shortcut"], key);
+            }
+        }
+    }
     let out = explorer_wait(&ctx, &mut app, |_, out| !text_rects(out, "c.takm").is_empty());
     click_with(&ctx, &mut app, explorer_point(&out, "a.tak"), Modifiers::CTRL);
     explorer_key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
@@ -348,6 +382,61 @@ fn explorer_workspace_multi_select_keys_match_the_batch_and_keep_3d_keys_separat
     explorer_key(&ctx, &mut app, Key::Enter, Modifiers::CTRL);
     assert_eq!(app.open_views().len(), 2);
     assert_eq!(app.view().target(), Some(b.as_path()));
+    // Let the two later opens finish before dropping their temporary folder.
+    explorer_wait(&ctx, &mut app, |app, _| app.open_views().into_iter().all(|k| !app.views[k].busy()));
+}
+
+#[test]
+#[ignore = "Repeat the Explorer keys under concurrent file and CPU load"]
+fn undo_delete_under_load() {
+    use crate::storage::file_ops::{self, Done, Op};
+    let dir = HomeDir::new("undo_load");
+    let path = dir.0.join("roundtrip.takm");
+    let mut failures = 0;
+    std::thread::scope(|scope| {
+        let (stop, receive) = std::sync::mpsc::channel::<()>();
+        let busy = scope.spawn(move || {
+            let block = vec![0x5a; 65536];
+            use sha2::Digest;
+            while matches!(receive.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                std::hint::black_box(sha2::Sha256::digest(&block));
+            }
+        });
+        let menu = scope.spawn(|| {
+            for i in 0..300 {
+                workspace_keys(&format!("workspace_load_{i}"));
+            }
+        });
+        for i in 0u32..300 {
+            let trash = || {
+                let result = file_ops::run(&Op::Trash { paths: vec![path.clone()] });
+                assert!(!path.try_exists().unwrap() && result.skipped.is_empty(), "{i} {result:?}");
+                result.done.unwrap()
+            };
+            let first = i.to_le_bytes();
+            let second = (!i).to_le_bytes();
+            std::fs::write(&path, first).unwrap();
+            let a = trash();
+            std::fs::write(&path, second).unwrap();
+            let b = trash();
+            // Another window trashed a different recording at the same path.
+            // The first window must get its own file, even if both times tie.
+            for (record, expected) in [(&a, first), (&b, second)] {
+                let restored = file_ops::undo(record);
+                let after = std::fs::read(&path).unwrap_or_else(|e| panic!("{i} {restored:?} disk={e}"));
+                let ok = restored.done == Some(Done::Present(vec![path.clone()]))
+                    && restored.skipped.is_empty() && after == expected;
+                eprintln!("core {i} before={expected:?} delete=Trashed absent=true undo={restored:?} after={after:?} same={ok}");
+                failures += usize::from(!ok);
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        menu.join().unwrap();
+        stop.send(()).unwrap();
+        busy.join().unwrap();
+    });
+    super::file_ops::partial_restore("load_retry");
+    assert_eq!(failures, 0, "different content or unsuccessful reply");
 }
 
 #[test]

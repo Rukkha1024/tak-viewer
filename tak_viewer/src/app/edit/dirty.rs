@@ -234,6 +234,13 @@ impl TakViewerApp {
             self.marker_job_running(slot) || self.views[slot].edit_refresh.is_some();
         let pending_comments = self.views[slot].comments.pending > 0 && self.views[slot].remote.is_none();
         let esc = std::mem::take(&mut self.escape.cancel_dirty);
+        // A short local save normally completes the transition itself. Keep
+        // Esc and the existing stalled-write choices available.
+        if esc.is_none() && saving && self.views[slot].remote.is_none()
+            && prompt.started.elapsed() < Duration::from_millis(300) {
+            ctx.request_repaint_after(Duration::from_millis(30));
+            return;
+        }
         // Usually done within a frame or two; do not flash a question the user need not answer.
         if esc.is_none() && prompt.retrying_comments && !saving && pending_comments && prompt.started.elapsed() < Duration::from_millis(300) {
             ctx.request_repaint_after(Duration::from_millis(15));

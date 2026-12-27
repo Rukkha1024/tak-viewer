@@ -353,7 +353,7 @@ impl TakViewerApp {
             || view.loading.is_some()
             || view.waiting_shared_path().is_some()
             || self.marker_job_running(slot)
-            || self.marker_saving(slot)
+            || self.remote_saving(slot)
         {
             return Some("지금은 마커를 편집할 수 없어요.");
         }
@@ -627,7 +627,7 @@ impl TakViewerApp {
         for slot in self.open_views() {
             if self.marker_ui[slot].file_id != self.views[slot].file_id {
                 self.marker_ui[slot].fail_edit(&self.action_log, "file changed");
-                if let Some(job) = &self.marker_ui[slot].save { job.log_discard(&self.action_log); }
+                self.marker_ui[slot].log_discarded_saves(&self.action_log);
                 let old = std::mem::take(&mut self.marker_ui[slot]);
                 self.marker_ui[slot].file_id = self.views[slot].file_id;
                 drop_later(Some(old));
@@ -847,7 +847,7 @@ impl TakViewerApp {
 
     fn start_marker_refresh(&mut self, ctx: &egui::Context, slot: usize) {
         self.views[slot].sync_shared();
-        if self.marker_job_running(slot) || self.marker_saving(slot) { return; }
+        if self.marker_job_running(slot) || self.remote_saving(slot) { return; }
         let view = &self.views[slot];
         let Some(snapshot) = view.edit_refresh_snapshot() else {
             return;

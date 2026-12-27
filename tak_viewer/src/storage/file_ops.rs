@@ -47,11 +47,13 @@ pub enum Done {
 pub struct Outcome {
     pub done: Option<Done>,
     pub skipped: Vec<String>,
+    /// Failed restores still in the bin after a partial undo.
+    pub retry: Vec<Trashed>,
 }
 
 impl Outcome {
-    fn refused(why: impl Into<String>) -> Self {
-        Self { done: None, skipped: vec![why.into()] }
+    pub(crate) fn refused(why: impl Into<String>) -> Self {
+        Self { skipped: vec![why.into()], ..Self::default() }
     }
 }
 
@@ -176,7 +178,7 @@ fn new_folder(parent: &Path, name: &str) -> Outcome {
         return Outcome::refused(format!("같은 이름이 이미 있어요: {name}"));
     }
     match std::fs::create_dir(&path) {
-        Ok(()) => Outcome { done: Some(Done::Folder(path)), skipped: vec![] },
+        Ok(()) => Outcome { done: Some(Done::Folder(path)), ..Outcome::default() },
         Err(e) => Outcome::refused(format!("폴더를 만들지 못했어요: {e}")),
     }
 }
@@ -207,7 +209,7 @@ fn rename(from: &Path, name: &str) -> Outcome {
         return Outcome::refused(format!("같은 이름의 파일이 이미 있어요: {name}"));
     }
     match std::fs::rename(from, &to) {
-        Ok(()) => Outcome { done: Some(Done::Moved(vec![(from.to_path_buf(), to)])), skipped: vec![] },
+        Ok(()) => Outcome { done: Some(Done::Moved(vec![(from.to_path_buf(), to)])), ..Outcome::default() },
         Err(e) => Outcome::refused(format!("이름을 바꾸지 못했어요: {e}")),
     }
 }
@@ -284,7 +286,7 @@ fn paste(sources: &[PathBuf], dest: &Path, cut: bool) -> Outcome {
         }
     }
     let done = if cut { (!moved.is_empty()).then_some(Done::Moved(moved)) } else { (!copied.is_empty()).then_some(Done::Present(copied)) };
-    Outcome { done, skipped }
+    Outcome { done, skipped, ..Outcome::default() }
 }
 
 fn trash_files(paths: &[PathBuf]) -> Outcome {
@@ -310,7 +312,7 @@ fn trash_files(paths: &[PathBuf]) -> Outcome {
             Err(why) => skipped.push(format!("{name}: {why}")),
         }
     }
-    Outcome { done: (!items.is_empty()).then_some(Done::Trashed(items)), skipped }
+    Outcome { done: (!items.is_empty()).then_some(Done::Trashed(items)), skipped, ..Outcome::default() }
 }
 
 /// Undo `done`: returns the record that undoes this undo (redo). Items that cannot go back are
@@ -318,12 +320,12 @@ fn trash_files(paths: &[PathBuf]) -> Outcome {
 pub fn undo(done: &Done) -> Outcome {
     match done {
         Done::Folder(p) => match std::fs::remove_dir(p) {
-            Ok(()) => Outcome { done: Some(Done::FolderGone(p.clone())), skipped: vec![] },
+            Ok(()) => Outcome { done: Some(Done::FolderGone(p.clone())), ..Outcome::default() },
             Err(_) if p.is_dir() => Outcome::refused(format!("{}: 폴더가 비어 있지 않아 되돌리지 않았어요.", name_of(p))),
             Err(e) => Outcome::refused(format!("{}: {e}", name_of(p))),
         },
         Done::FolderGone(p) => match std::fs::create_dir(p) {
-            Ok(()) => Outcome { done: Some(Done::Folder(p.clone())), skipped: vec![] },
+            Ok(()) => Outcome { done: Some(Done::Folder(p.clone())), ..Outcome::default() },
             Err(e) => Outcome::refused(format!("{}: 폴더를 다시 만들지 못했어요 ({e})", name_of(p))),
         },
         Done::Moved(pairs) => {
@@ -338,7 +340,7 @@ pub fn undo(done: &Done) -> Outcome {
                 }
             }
             back.reverse();
-            Outcome { done: (!back.is_empty()).then_some(Done::Moved(back)), skipped }
+            Outcome { done: (!back.is_empty()).then_some(Done::Moved(back)), skipped, ..Outcome::default() }
         }
         Done::Present(paths) => {
             let mut items = vec![];
@@ -349,18 +351,22 @@ pub fn undo(done: &Done) -> Outcome {
                     Err(why) => skipped.push(format!("{}: {why}", name_of(p))),
                 }
             }
-            Outcome { done: (!items.is_empty()).then_some(Done::Trashed(items)), skipped }
+            Outcome { done: (!items.is_empty()).then_some(Done::Trashed(items)), skipped, ..Outcome::default() }
         }
         Done::Trashed(items) => {
             let mut back = vec![];
-            let mut skipped = vec![];
+            let mut out = Outcome::default();
             for t in items {
                 match trash::restore(t) {
                     Ok(()) => back.push(t.original.clone()),
-                    Err(why) => skipped.push(format!("{}: {why}", name_of(&t.original))),
+                    Err(why) => {
+                        out.skipped.push(format!("{}: {why}", name_of(&t.original)));
+                        out.retry.push(t.clone());
+                    }
                 }
             }
-            Outcome { done: (!back.is_empty()).then_some(Done::Present(back)), skipped }
+            out.done = (!back.is_empty()).then_some(Done::Present(back));
+            out
         }
     }
 }
@@ -460,13 +466,13 @@ pub mod trash {
     #[derive(Clone, Debug, PartialEq)]
     pub enum Place {
         /// Linux home trash: the moved file and its info file.
-        Home { file: PathBuf, info: PathBuf },
-        /// The Windows Recycle Bin entry, found again by its old path.
-        #[cfg_attr(target_os = "macos", allow(dead_code))]
-        System,
+        Home { file: PathBuf, info: PathBuf, receipt: String, number: (u64, u64) },
+        /// Exact Shell identifier returned by this deletion and the file's volume and number.
+        #[cfg(windows)]
+        System { id: std::ffi::OsString, number: (u64, u64) },
         /// Exact location returned by Mac Trash, including any name chosen to avoid a collision.
         #[cfg(target_os = "macos")]
-        Mac(Option<PathBuf>),
+        Mac { file: Option<PathBuf>, number: (u64, u64) },
     }
 
     pub const NO_TRASH: &str = "휴지통이 없는 위치라 지우지 않았어요.";
@@ -476,11 +482,10 @@ pub mod trash {
     pub(crate) fn home_of(p: &Path) -> Option<(PathBuf, String)> {
         // Windows reaching WSL: \\wsl.localhost\<distro>\home\<user>\… or \\wsl$\…, also in the
         // long form \\?\UNC\…. A saved file has it. Windows does not resolve `..` there.
-        let typed = p.to_string_lossy().replace('/', "\\");
-        let s = plain_unc(typed.clone());
+        let s = plain_unc(p.to_string_lossy().replace('/', "\\"));
         if let Some((host, rest)) = wsl_parts(&s) {
             let parts: Vec<&str> = rest.split('\\').collect();
-            let resolved = s == typed || !parts.iter().any(|part| matches!(*part, "." | ".."));
+            let resolved = !parts.iter().any(|part| matches!(*part, "." | ".."));
             if resolved && parts.len() > 3 && parts[1] == "home" && !parts[2].is_empty() {
                 let home = PathBuf::from(format!("{host}{}\\home\\{}", parts[0], parts[2]));
                 let linux = format!("/{}", parts[1..].join("/"));
@@ -525,7 +530,24 @@ pub mod trash {
         format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", c[0], c[1], c[2], c[3], c[4], c[5])
     }
 
+    #[cfg(unix)]
+    fn entry_number(p: &Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = p.symlink_metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    #[cfg(windows)]
+    use recycle::number as entry_number;
+
+    fn checked_entry(p: &Path) -> Result<(u64, u64), String> {
+        entry_number(p).map_err(|e| format!("파일을 확인하지 못했어요 ({e})"))
+    }
+
     pub(super) fn put_home(p: &Path, home: &Path, linux: &str) -> Result<Trashed, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = checked_entry(p)?;
         let root = home.join(".local").join("share").join("Trash");
         let (files, info) = (root.join("files"), root.join("info"));
         std::fs::create_dir_all(&files).and_then(|_| std::fs::create_dir_all(&info))
@@ -541,7 +563,11 @@ pub mod trash {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("휴지통 기록을 쓰지 못했어요 ({e})")),
             };
-            let text = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", encode(linux), now_text());
+            // A name and even an inode may be reused as soon as the trash is emptied.
+            // Other trash readers ignore extra keys. History lives only in this process.
+            let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+            let text = format!("[Trash Info]\nPath={}\nDeletionDate={}\nX-TakViewer-Receipt={}-{ticket}\n",
+                encode(linux), now_text(), std::process::id());
             use std::io::Write;
             if let Err(e) = f.write_all(text.as_bytes()) {
                 drop(f);
@@ -550,19 +576,53 @@ pub mod trash {
             }
             drop(f);
             let file = files.join(&trashed);
-            if file.exists() {
-                let _ = std::fs::remove_file(&info_path);
-                continue;
-            }
-            return match std::fs::rename(p, &file) {
-                Ok(()) => Ok(Trashed { original: p.to_path_buf(), place: Place::Home { file, info: info_path } }),
+            match home_move(p, &file, number) {
+                Ok(()) => return Ok(Trashed { original: p.to_path_buf(), place: Place::Home {
+                    file, info: info_path, receipt: text, number,
+                } }),
                 Err(e) => {
                     let _ = std::fs::remove_file(&info_path);
-                    Err(format!("휴지통으로 옮기지 못했어요 ({e})"))
+                    if e.kind() == std::io::ErrorKind::AlreadyExists { continue; }
+                    return Err(format!("휴지통으로 옮기지 못했어요 ({e})"));
                 }
-            };
+            }
         }
         Err("휴지통에 빈 이름이 없어요.".into())
+    }
+
+    /// Claim the destination in the rename itself, including a dangling link or a late arrival.
+    #[cfg(unix)]
+    fn home_move(from: &Path, to: &Path, expected: (u64, u64)) -> std::io::Result<()> {
+        if entry_number(from)? != expected {
+            return Err(std::io::Error::other("파일이 바뀌었어요."));
+        }
+        move_exclusive(from, to)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn move_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+        let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: both NUL-terminated paths stay live throughout this synchronous call.
+        let result = unsafe {
+            libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: same live C strings. RENAME_EXCL also refuses dangling links.
+        let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    #[cfg(windows)]
+    fn home_move(from: &Path, to: &Path, expected: (u64, u64)) -> std::io::Result<()> {
+        recycle::move_entry(from, to, Some(expected))
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn move_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Move `p` to the trash. Nothing is removed where no trash exists.
@@ -575,23 +635,27 @@ pub mod trash {
 
     /// Bring a trashed file back to its old place (never over another file).
     pub fn restore(t: &Trashed) -> Result<(), String> {
-        if t.original.exists() {
-            return Err("같은 이름의 파일이 이미 있어 꺼내지 않았어요.".into());
+        match t.original.symlink_metadata() {
+            Ok(_) => return Err("같은 이름의 파일이 이미 있어 꺼내지 않았어요.".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("원래 자리를 확인하지 못했어요 ({e})")),
         }
         match &t.place {
-            Place::Home { file, info } => {
-                if !file.exists() {
-                    return Err("휴지통에서 파일을 찾을 수 없어요.".into());
+            Place::Home { file, info, receipt, number } => {
+                if !info.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == receipt.len() as u64)
+                    || std::fs::read(info).as_deref().ok() != Some(receipt.as_bytes()) {
+                    return Err("휴지통 기록이 없거나 바뀌었어요. 원래 파일을 확인해 주세요.".into());
                 }
-                std::fs::rename(file, &t.original).map_err(|e| format!("휴지통에서 꺼내지 못했어요 ({e})"))?;
+                home_move(file, &t.original, *number).map_err(|e| format!("휴지통에서 꺼내지 못했어요 ({e})"))?;
                 let _ = std::fs::remove_file(info);
                 Ok(())
             }
-            Place::System => system_restore(&t.original),
+            #[cfg(windows)]
+            Place::System { id, number } => recycle::restore(&t.original, id, *number),
             #[cfg(target_os = "macos")]
-            Place::Mac(file) => {
+            Place::Mac { file, number } => {
                 let file = file.as_deref().ok_or("맥에서는 휴지통에서 직접 꺼내 주세요.")?;
-                mac_restore(file, &t.original)
+                home_move(file, &t.original, *number).map_err(|e| format!("휴지통에서 꺼내지 못했어요 ({e})"))
             }
         }
     }
@@ -603,34 +667,249 @@ pub mod trash {
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
     }
 
+    #[cfg(windows)]
+    mod recycle {
+        use std::cell::RefCell;
+        use std::ffi::{OsStr, OsString};
+        use std::fs::File;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use std::path::{Path, PathBuf};
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_RENAME_INFO, FileRenameInfo, GetFinalPathNameByHandleW, SetFileInformationByHandle};
+        use windows::core::{implement, ComObject, HRESULT, PCWSTR, Ref, Result};
+        use windows::Win32::Foundation::E_ABORT;
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{FileOperation, IFileOperation, IFileOperationProgressSink,
+            IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
+            FOF_ALLOWUNDO, FOF_NO_UI, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_EARLYFAILURE,
+            SIGDN_DESKTOPABSOLUTEPARSING, TSF_DELETE_RECYCLE_IF_POSSIBLE};
+
+        // Observe only the entry returned for this exact delete. Never enumerate a user's bin.
+        #[implement(IFileOperationProgressSink)]
+        struct Receipt {
+            item: RefCell<Option<Result<OsString>>>,
+        }
+
+        fn read_id(item: &IShellItem) -> Result<OsString> {
+            // SAFETY: the callback owns a live item. Copy the Shell string before releasing it.
+            unsafe {
+                let name = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?;
+                let value = OsString::from_wide(name.as_wide());
+                CoTaskMemFree(Some(name.0.cast()));
+                Ok(value)
+            }
+        }
+
+        #[allow(non_snake_case)]
+        impl IFileOperationProgressSink_Impl for Receipt_Impl {
+            fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Result<()> {
+                if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 { return Err(E_ABORT.into()); }
+                Ok(())
+            }
+            fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, new: Ref<IShellItem>) -> Result<()> {
+                self.item.replace(Some(hr.ok().and_then(|_| new.ok()).and_then(read_id)));
+                Ok(())
+            }
+            fn StartOperations(&self) -> Result<()> { Ok(()) }
+            fn FinishOperations(&self, _: HRESULT) -> Result<()> { Ok(()) }
+            fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+            fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+            fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Err(E_ABORT.into()) }
+            fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+            fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+            fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+            fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+            fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+            fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> { Ok(()) }
+            fn ResetTimer(&self) -> Result<()> { Ok(()) }
+            fn PauseTimer(&self) -> Result<()> { Ok(()) }
+            fn ResumeTimer(&self) -> Result<()> { Ok(()) }
+        }
+
+        fn shell_item(name: &OsStr) -> Result<IShellItem> {
+            let wide: Vec<_> = name.encode_wide().chain([0]).collect();
+            // SAFETY: called in the worker's COM apartment. The input lives through this call.
+            unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+        }
+
+        fn delete(target: &Path) -> Result<OsString> {
+            // SAFETY: each worker balances its own COM initialization. The interfaces are
+            // dropped before CoUninitialize. No COM object crosses the history channel.
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+                let result = (|| {
+                    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                    let sink = ComObject::new(Receipt { item: RefCell::new(None) });
+                    let callback: IFileOperationProgressSink = sink.to_interface();
+                    op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE)?;
+                    let source = shell_item(target.as_os_str())?;
+                    op.DeleteItem(&source, &callback)?;
+                    let performed = op.PerformOperations();
+                    if let Some(item) = sink.item.take() { return item; }
+                    performed?;
+                    Err(E_ABORT.into())
+                })();
+                CoUninitialize();
+                result
+            }
+        }
+
+        fn entry(path: &Path) -> std::io::Result<File> {
+            // Identify the link itself on a linked row. No access to recording contents.
+            File::options().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+        }
+
+        pub(super) fn number(path: &Path) -> std::io::Result<(u64, u64)> {
+            tak_core::file_stamp::number(&entry(path)?)
+        }
+
+        /// A callback can fail after a successful move. Ask the still-open source itself,
+        /// accepting only a bin entry for the same file, never a search by name.
+        fn moved_name(source: &File, expected: (u64, u64)) -> Option<OsString> {
+            let mut buf = vec![0u16; 32768];
+            // SAFETY: live shared handle and a writable buffer of the stated length.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(source.as_raw_handle() as _, buf.as_mut_ptr(), buf.len() as u32, 0)
+            } as usize;
+            if len == 0 || len >= buf.len() { return None; }
+            let id = OsString::from_wide(&buf[..len]);
+            let path = Path::new(&id);
+            let bin = path.parent()?.parent()?.file_name()?;
+            if !bin.eq_ignore_ascii_case("$Recycle.Bin") || !path.file_name()?.as_encoded_bytes().starts_with(b"$R")
+                || number(path).ok()? != expected { return None; }
+            Some(id)
+        }
+
+        fn shell_parent(path: &Path) -> std::result::Result<OsString, String> {
+            let parent = std::fs::canonicalize(path.parent().ok_or(super::NO_TRASH)?)
+                .map_err(|e| format!("원래 폴더를 찾지 못했어요 ({e})"))?;
+            if !super::is_drive_path(&parent) { return Err(super::NO_TRASH.into()); }
+            let wide: Vec<_> = parent.as_os_str().encode_wide().collect();
+            let prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+            Ok(OsString::from_wide(wide.strip_prefix(&prefix).unwrap_or(&wide)))
+        }
+
+        pub(super) fn put(path: &Path) -> std::result::Result<super::Place, String> {
+            let target = PathBuf::from(shell_parent(path)?).join(path.file_name().ok_or(super::NO_TRASH)?);
+            let check = |e| format!("파일을 확인하지 못했어요 ({e})");
+            let source = entry(path).map_err(check)?;
+            let number = tak_core::file_stamp::number(&source).map_err(check)?;
+            let id = match delete(&target) {
+                Ok(id) => id,
+                Err(e) => moved_name(&source, number)
+                    .ok_or_else(|| format!("휴지통으로 옮긴 결과를 확인하지 못했어요. 원래 폴더와 휴지통을 확인해 주세요 ({e})"))?,
+            };
+            #[cfg(test)]
+            eprintln!("receipt {path:?} item={:?} number={number:?}", Path::new(&id).file_name());
+            Ok(super::Place::System { id, number })
+        }
+
+        /// Bind by handle before moving. A stale receipt cannot move a replacement, and a
+        /// destination created after the first check still wins. Never copy across volumes.
+        pub(super) fn move_entry(from: &Path, to: &Path, expected: Option<(u64, u64)>) -> std::io::Result<()> {
+            let file = File::options().access_mode(DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(from)?;
+            if let Some(expected) = expected {
+                if tak_core::file_stamp::number(&file)? != expected {
+                    return Err(std::io::Error::other("휴지통에 있던 파일이 바뀌었어요."));
+                }
+            }
+            let wide: Vec<_> = to.as_os_str().encode_wide().collect();
+            let bytes = std::mem::size_of_val(wide.as_slice());
+            let size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes;
+            let mut buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+            let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            // SAFETY: pointer-aligned, zeroed storage contains the header plus the full UTF-16
+            // name. RootDirectory and ReplaceIfExists stay zero. File and buffer live through
+            // the synchronous call. The variable-length tail starts at FileName.
+            let ok = unsafe {
+                (*info).FileNameLength = bytes as u32;
+                let tail = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), tail, wide.len());
+                SetFileInformationByHandle(file.as_raw_handle() as _, FileRenameInfo, info.cast(), size as u32)
+            };
+            if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        }
+
+        pub(super) fn restore(path: &Path, id: &OsStr, expected: (u64, u64)) -> std::result::Result<(), String> {
+            let file = Path::new(id);
+            let key = file.file_name().and_then(OsStr::to_str).and_then(|s| s.strip_prefix("$R"))
+                .ok_or("휴지통에서 직접 꺼내 주세요.")?;
+            // Windows pairs the exact returned $R payload with one $I record. No search.
+            let info = file.with_file_name(format!("$I{key}"));
+            move_entry(file, path, Some(expected)).map_err(|e| format!("휴지통에서 꺼내지 못했어요 ({e})"))?;
+            verify_restored(path, expected)?;
+            let _ = std::fs::remove_file(&info);
+            #[cfg(test)]
+            assert!(!file.try_exists().unwrap() && !info.try_exists().unwrap(), "stale bin entry {file:?}");
+            Ok(())
+        }
+
+        fn verify_restored(path: &Path, expected: (u64, u64)) -> std::result::Result<(), String> {
+            match number(path) {
+                Ok(actual) if actual == expected => Ok(()),
+                Ok(_) => Err("원래 자리에 다른 파일이 있어요. 휴지통을 확인해 주세요.".into()),
+                Err(_) => Err("원래 폴더에 파일이 돌아오지 않았어요. 휴지통을 확인해 주세요.".into()),
+            }
+        }
+
+        #[test]
+        fn undo_delete_shell_success_still_needs_the_right_file() {
+            let dir = tak_core::test_support::TempDir::new("restore_receipt");
+            let original = dir.join("exact.takm");
+            let elsewhere = dir.join("another.takm");
+            std::fs::write(&elsewhere, b"same size").unwrap();
+            let expected = number(&elsewhere).unwrap();
+            assert!(moved_name(&entry(&elsewhere).unwrap(), expected).is_none());
+            assert!(verify_restored(&original, expected).is_err());
+            std::fs::write(&original, b"same size").unwrap();
+            assert!(verify_restored(&original, expected).is_err());
+            assert!(move_entry(&elsewhere, &original, Some(expected)).is_err());
+            assert_eq!(number(&elsewhere).unwrap(), expected);
+            std::fs::remove_file(&original).unwrap();
+            move_entry(&elsewhere, &original, Some(expected)).unwrap();
+            verify_restored(&original, expected).unwrap();
+        }
+
+        #[test]
+        fn undo_delete_can_recover_a_missing_callback_from_the_original_handle() {
+            let dir = tak_core::test_support::TempDir::new("restore_handle");
+            let path = dir.join("from-handle.takm");
+            std::fs::write(&path, b"held").unwrap();
+            let source = entry(&path).unwrap();
+            let expected = number(&path).unwrap();
+            let receipt = super::put(&path).unwrap();
+            let recovered = moved_name(&source, expected);
+            drop(source);
+            super::restore(&receipt).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"held");
+            assert!(recovered.is_some(), "{receipt:?}");
+        }
+    }
+
     #[cfg(target_os = "windows")]
     fn system_put(p: &Path) -> Result<Trashed, String> {
         if !is_drive_path(p) {
             return Err(NO_TRASH.into());
         }
-        ::trash::delete(p).map_err(|e| format!("휴지통으로 옮기지 못했어요 ({e})"))?;
-        Ok(Trashed { original: p.to_path_buf(), place: Place::System })
-    }
-
-    #[cfg(target_os = "windows")]
-    fn system_restore(original: &Path) -> Result<(), String> {
-        let items = ::trash::os_limited::list().map_err(|e| format!("휴지통을 읽지 못했어요 ({e})"))?;
-        let newest = items.into_iter()
-            .filter(|i| i.original_parent.join(&i.name) == original)
-            .max_by_key(|i| i.time_deleted)
-            .ok_or("휴지통에서 파일을 찾을 수 없어요.")?;
-        ::trash::os_limited::restore_all([newest]).map_err(|e| format!("휴지통에서 꺼내지 못했어요 ({e})"))
+        Ok(Trashed { original: p.to_path_buf(), place: recycle::put(p)? })
     }
 
     #[cfg(target_os = "macos")]
     fn system_put(p: &Path) -> Result<Trashed, String> {
         let _ = is_drive_path;
+        let number = checked_entry(p)?;
         let file = mac_trash_item(p).map_err(|e| format!("휴지통으로 옮기지 못했어요 ({e})"))?;
-        Ok(Trashed { original: p.to_path_buf(), place: Place::Mac(file) })
+        Ok(Trashed { original: p.to_path_buf(), place: Place::Mac { file, number } })
     }
 
     #[cfg(all(target_os = "macos", not(test)))]
-    fn mac_trash_item(p: &Path) -> Result<Option<PathBuf>, String> {
+    use native_mac_trash as mac_trash_item;
+
+    #[cfg(target_os = "macos")]
+    fn native_mac_trash(p: &Path) -> Result<Option<PathBuf>, String> {
         use objc2_foundation::{NSFileManager, NSURL};
         use std::ffi::{CStr, CString, OsStr};
         use std::os::unix::ffi::OsStrExt;
@@ -657,33 +936,32 @@ pub mod trash {
     }
 
     #[cfg(all(target_os = "macos", test))]
+    #[test]
+    #[ignore = "Use only the URL returned by FileManager for this synthetic file"]
+    fn s6_native_mac_trash() {
+        let dir = tak_core::test_support::TempDir::new("native_trash");
+        let original = dir.join(format!("{}.takm", name_of(&dir)));
+        std::fs::write(&original, b"Mac synthetic").unwrap();
+        let number = checked_entry(&original).unwrap();
+        let file = native_mac_trash(&original).unwrap();
+        eprintln!("returned exact URL={} absent={}", file.is_some(), !original.exists());
+        let item = Trashed { original, place: Place::Mac { file, number } };
+        restore(&item).unwrap();
+        assert_eq!(std::fs::read(item.original).unwrap(), b"Mac synthetic");
+    }
+
+    #[cfg(all(target_os = "macos", test))]
     fn mac_trash_item(p: &Path) -> Result<Option<PathBuf>, std::io::Error> {
         // Keep synthetic files in the test directory, outside the user's Trash.
-        let file = p.with_file_name(format!(".trashed-{}", name_of(p)));
-        std::fs::rename(p, &file)?;
-        Ok(Some(file))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn mac_restore(file: &Path, original: &Path) -> Result<(), String> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
-        let from = path(file)?;
-        let to = path(original)?;
-        // SAFETY: both paths are valid C strings. RENAME_EXCL refuses even a new name that
-        // appeared after the initial check, including a dangling symlink.
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-            return Ok(());
+        for n in 1..10_000 {
+            let file = p.with_file_name(format!(".trashed-{n}-{}", name_of(p)));
+            match move_exclusive(p, &file) {
+                Ok(()) => return Ok(Some(file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let error = std::io::Error::last_os_error();
-        Err(format!("휴지통에서 꺼내지 못했어요 ({error})"))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn system_restore(_: &Path) -> Result<(), String> {
-        Err("맥에서는 휴지통에서 직접 꺼내 주세요.".into())
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -692,39 +970,11 @@ pub mod trash {
         Err(NO_TRASH.into())
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    fn system_restore(_: &Path) -> Result<(), String> {
-        Err("휴지통에서 파일을 찾을 수 없어요.".into())
-    }
-
     #[cfg(test)]
     pub(crate) fn encode_for_test(s: &str) -> String {
         encode(s)
     }
 
-    /// Tests: empty a trash entry this test made.
-    #[cfg(test)]
-    pub(crate) fn purge_for_test(t: &Trashed) {
-        match &t.place {
-            Place::Home { file, info } => {
-                let _ = std::fs::remove_file(file);
-                let _ = std::fs::remove_file(info);
-            }
-            #[cfg(target_os = "windows")]
-            Place::System => {
-                if let Ok(items) = ::trash::os_limited::list() {
-                    let mine: Vec<_> = items.into_iter().filter(|i| i.original_parent.join(&i.name) == t.original).collect();
-                    let _ = ::trash::os_limited::purge_all(mine);
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            Place::System => {}
-            #[cfg(target_os = "macos")]
-            Place::Mac(file) => {
-                if let Some(file) = file { let _ = std::fs::remove_file(file); }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -898,7 +1148,7 @@ pub(crate) mod tests {
         let Some(Done::Trashed(items)) = &out.done else { panic!("{out:?}") };
         assert!(tak.is_file() && !takm.exists());
         let home_entry = match &items[0].place {
-            trash::Place::Home { file, info } => {
+            trash::Place::Home { file, info, .. } => {
                 assert_eq!(std::fs::read(file).unwrap(), b"takm bytes");
                 let text = std::fs::read_to_string(info).unwrap();
                 let linux = std::fs::canonicalize(&d.0).unwrap().join("한글 a.takm");
@@ -906,12 +1156,10 @@ pub(crate) mod tests {
                 assert!(text.contains("%ED%95%9C"), "Korean letters are percent-encoded: {text}");
                 Some((file.clone(), info.clone()))
             }
-            trash::Place::System => {
-                assert!(cfg!(windows), "system trash only on Windows drive paths here");
-                None
-            }
+            #[cfg(windows)]
+            trash::Place::System { .. } => None,
             #[cfg(target_os = "macos")]
-            trash::Place::Mac(file) => {
+            trash::Place::Mac { file, .. } => {
                 assert_eq!(std::fs::read(file.as_ref().unwrap()).unwrap(), b"takm bytes");
                 None
             }
@@ -929,9 +1177,152 @@ pub(crate) mod tests {
         let refused = undo(again.done.as_ref().unwrap());
         assert_eq!((refused.done, refused.skipped.len()), (None, 1));
         assert_eq!(std::fs::read(&takm).unwrap(), b"new");
-        if let Some(Done::Trashed(items)) = &again.done {
-            items.iter().for_each(trash::purge_for_test);
+        std::fs::remove_file(&takm).unwrap();
+        let retry = undo(again.done.as_ref().unwrap());
+        assert!(retry.skipped.is_empty(), "{retry:?}");
+        assert_eq!(std::fs::read(&takm).unwrap(), b"takm bytes");
+    }
+
+    #[test]
+    fn undo_delete_rejects_a_home_slot_reused_after_emptying() {
+        let d = Dir::new("home_reused");
+        let path = d.0.join("same.takm");
+        let put = || trash::put_home(&path, &d.0, "/home/user/same.takm").unwrap();
+        write(&path, b"first");
+        let old = put();
+        match &old.place {
+            trash::Place::Home { file, info, .. } => {
+                std::fs::remove_file(file).unwrap();
+                std::fs::remove_file(info).unwrap();
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            _ => unreachable!(),
         }
+        let record = Done::Trashed(vec![old.clone()]);
+        let missing = undo(&record);
+        assert_eq!(missing.retry, vec![old.clone()]);
+        write(&path, b"other");
+        let new = put();
+        let stale = undo(&record);
+        assert!(stale.done.is_none() && !path.exists(), "old record took a different file: {stale:?}");
+        assert_eq!(stale.retry, vec![old]);
+        trash::restore(&new).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"other");
+    }
+
+    #[test]
+    fn undo_delete_keeps_an_occupied_folder_and_a_replaced_payload() {
+        let d = Dir::new("changed_payload");
+        let path = d.0.join("file.TAKM");
+        write(&path, b"first");
+        let item = trash::put_home(&path, &d.0, "/home/user/file.TAKM").unwrap();
+        let file = match &item.place {
+            trash::Place::Home { file, .. } => file,
+            #[cfg(any(windows, target_os = "macos"))]
+            _ => unreachable!(),
+        };
+        let saved = d.0.join("saved");
+        std::fs::rename(file, &saved).unwrap();
+        write(file, b"other");
+        assert!(trash::restore(&item).is_err() && !path.exists());
+        assert_eq!(std::fs::read(file).unwrap(), b"other");
+        std::fs::remove_file(file).unwrap();
+        std::fs::rename(&saved, file).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        write(&path.join("child"), b"keep");
+        assert!(run(&Op::Trash { paths: vec![path.clone()] }).done.is_none());
+        assert!(trash::restore(&item).is_err());
+        assert_eq!(std::fs::read(path.join("child")).unwrap(), b"keep");
+        std::fs::remove_file(path.join("child")).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        trash::restore(&item).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(run(&Op::Trash { paths: vec![d.0.join("file.TAKM.")] }).done.is_none());
+        assert!(path.is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn undo_delete_process_killed_before_history_leaves_a_home_pair() {
+        use tak_core::test_support::{child_test, ChildGuard};
+        if std::env::var_os("S6_DELETE_CHILD").is_some() {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let path = home.join("s6-child.takm");
+            std::fs::File::create_new(&path).unwrap();
+            write(&path, b"before history");
+            let result = run(&Op::Trash { paths: vec![path] });
+            assert!(matches!(result.done, Some(Done::Trashed(_))));
+            std::fs::File::create_new(home.join("moved")).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
+        let d = Dir::new("killed");
+        let mut child = ChildGuard(child_test(module_path!(), "undo_delete_process_killed_before_history_leaves_a_home_pair")
+            .env("HOME", &d.0).env("S6_DELETE_CHILD", "1").spawn().unwrap());
+        let start = std::time::Instant::now();
+        while !d.0.join("moved").exists() {
+            assert!(child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        let root = d.0.join(".local/share/Trash");
+        assert_eq!(std::fs::read(root.join("files/s6-child.takm")).unwrap(), b"before history");
+        assert!(std::fs::read_to_string(root.join("info/s6-child.takm.trashinfo")).unwrap()
+            .contains("/s6-child.takm\nDeletionDate="));
+        assert!(!d.0.join("s6-child.takm").exists());
+    }
+
+    #[test]
+    fn undo_delete_distinguishes_two_files_trashed_from_the_same_path() {
+        let d = Dir::new("two_receipts");
+        let p = d.0.join("two.takm");
+        write(&p, b"one");
+        let first = trash::put(&p).unwrap();
+        write(&p, b"two");
+        let second = trash::put(&p).unwrap();
+        trash::restore(&first).unwrap();
+        let one = std::fs::read(&p).unwrap();
+        std::fs::rename(&p, d.0.join("returned.takm")).unwrap();
+        trash::restore(&second).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(one, b"one");
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_delete_does_not_replace_a_dangling_link() {
+        let d = Dir::new("restore_link");
+        let p = d.0.join("linked.takm");
+        write(&p, b"original");
+        let entry = trash::put_home(&p, &d.0, "/home/user/linked.takm").unwrap();
+        std::os::unix::fs::symlink("absent", &p).unwrap();
+        let result = trash::restore(&entry);
+        assert!(result.is_err() && p.is_symlink(), "{result:?}");
+        std::fs::remove_file(&p).unwrap();
+        trash::restore(&entry).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn undo_delete_from_a_saved_windows_path_restores_exact_bytes() {
+        let d = Dir::new("saved_path");
+        let path = d.0.join("saved.takm");
+        write(&path, b"saved");
+        let long = std::fs::canonicalize(&path).unwrap();
+        assert!(long.starts_with(std::fs::canonicalize(&d.0).unwrap()));
+        let mut receipt = trash::put(&long).unwrap();
+        assert!(!path.try_exists().unwrap());
+        let answer = trash::restore(&receipt);
+        eprintln!("long before=saved delete=Trashed absent=true undo={answer:?} disk={:?}", std::fs::read(&path));
+        if answer.is_err() && !path.try_exists().unwrap() {
+            receipt.original = path.clone();
+            trash::restore(&receipt).expect("cleanup through plain path");
+        }
+        answer.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved");
     }
 
     #[test]
@@ -950,7 +1341,8 @@ pub(crate) mod tests {
         let reason = trash::put_home(&long, &d.0, "/home/user/long.takm").unwrap_err();
         assert!(reason.starts_with("휴지통 기록을 쓰지 못했어요 ("), "{reason}");
         assert!(long.is_file(), "the file stays where it was");
-        assert_eq!(std::fs::read_dir(&info).unwrap().count(), 2, "no record without a file");
+        assert_eq!(std::fs::read(info.join("a.takm.trashinfo")).unwrap(), b"of another file");
+        trash::restore(&put).unwrap();
     }
 
     #[test]
@@ -974,6 +1366,7 @@ pub(crate) mod tests {
             (r"\\wsl.localhost\Ubuntu\home\\1.takm", None),
             (r"\\wsl.localhost\Ubuntu\Home\user\a.takm", None),
             (r"\\wsl.localhost\Ubuntu\root\a.takm", None),
+            (r"\\wsl.localhost\Ubuntu\home\user\..\..\mnt\a.takm", None),
             (r"\\wsl.localhost\Ubuntu\a.takm", None),
             (r"\\wsl.localhost\", None),
             // The long form names the same place.

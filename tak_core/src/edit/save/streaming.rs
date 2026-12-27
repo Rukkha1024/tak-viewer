@@ -1,36 +1,29 @@
 //! Save passthrough: deferred samples travel source -> bounded buffer -> output only.
 use super::*;
-use crate::edit::rescue::Rescue;
-use crate::edit::source::{Source,Stream};
+use crate::edit::rescue::{Filled, Rescue};
+use crate::edit::source::{Source, Stream, SAVE_READ_LIMIT};
 
 pub(super) struct Data {
-    source: Source,
+    pub(super) source: Source,
     /// The source file. None when every record comes from memory.
     file: Option<File>,
     streams: Vec<Stream>,
     table: Value,
-    tail: Vec<u8>,
+    pub(super) tail: Vec<u8>,
     output_table: Option<Value>,
     output_seal: Option<[u8;32]>,
 }
 impl Data {
-    pub fn read(path:&Path,snapshot:&DocumentSnapshot)->Result<Self,EditError>{
-        let source=Source::read(path)?;
+    pub fn read(path:&Path,snapshot:&DocumentSnapshot,source:Source)->Result<Self,EditError>{
         let file=File::open(path).map_err(error)?;
         let mut streams=Self::kept(&source);
         Self::put_markers(&mut streams,snapshot)?;
-        let mut tail=Vec::new();
+        #[cfg(test)]
+        super::tests::after_source_read();
+        let tail = source.comment_bytes(path, Some(&file))?;
         let table=if let Some(table)=&source.table {
-            if let Some(raw) = &source.v2_tail {
-                tail.clone_from(raw);
-            } else {
-                let mut f=file.try_clone().map_err(error)?;
-                f.seek(SeekFrom::Start(source.tail_start)).map_err(error)?;f.read_to_end(&mut tail).map_err(error)?;
-            }
             table.clone()
         }else{
-            tail=comments::header_line().into_bytes();
-            if let Some(parsed)=comments::read(&comments::path_for(path)).map_err(error)?{for event in parsed.events{tail.extend_from_slice(comments::encode(&event).as_bytes());}}
             let mut dropped=Vec::new();
             for s in source.streams.iter().filter(|s|s.name==takm::CAMERA_STREAM){
                 let mut h=Sha256::new();
@@ -68,7 +61,7 @@ impl Data {
             }
         }
         let source=Source{streams:original,table:old.table.clone(),header:old.header.clone(),table_bytes:old.table_bytes.clone(),
-            seal:old.seal,archive_digest:old.archive_digest,tail_start:old.tail_start,v2_tail:None,len:old.len};
+            seal:old.seal,archive_digest:old.archive_digest,tail_start:old.tail_start,v2_tail:None,journal_guard:None,len:old.len};
         let mut streams=Self::kept(&source);
         Self::put_markers(&mut streams,snapshot)?;
         let secs=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_secs() as i64);
@@ -118,22 +111,32 @@ impl Data {
         &mut self, file: &mut File, save_v2: bool,
         inject: &mut impl FnMut(&str) -> Result<(), EditError>,
     ) -> Result<u64, EditError> {
-        let fixed = self.write_logical(file, save_v2, inject)?;
         if !save_v2 {
+            let fixed = self.write_logical(file, false, inject)?;
+            inject("before_sync")?;
+            file.sync_all().map_err(error)?;
             return Ok(fixed);
         }
-        let mut logical = vec![0; (fixed + takm::SEAL_LEN) as usize];
-        tak::fast_read::read_exact_at(file, &mut logical, 0).map_err(error)?;
-        file.seek(SeekFrom::Start(0)).map_err(error)?;
-        let written = takm::v2_write::archive(file, &logical, &self.tail).map_err(error)?;
-        file.set_len(written.size).map_err(error)?;
+        let mut image = std::io::Cursor::new(Vec::new());
+        self.write_logical(&mut image, true, inject)?;
+        let logical = image.into_inner();
+        let devices = match (&self.file, self.source.archive_digest) {
+            (Some(input), Some(digest)) if self.source.len <= SAVE_READ_LIMIT => {
+                let len = input.metadata().map_err(error)?.len();
+                takm::v2::Archive::open(input, len).and_then(|archive| archive.device_parts(digest))
+                    .map_err(|_| conflict())?
+            }
+            _ => None,
+        };
+        let written = takm::v2_write::archive_with_devices(file, &logical, &self.tail, devices).map_err(error)?;
+        if file.metadata().map_err(error)?.len() != written.size { return Err(EditError::UnsupportedLayout); }
+        inject("before_sync")?;
         file.sync_all().map_err(error)?;
-        takm::validate_v2_write(file, written.size, &logical, &self.tail).map_err(error)?;
         Ok(written.fixed_identity)
     }
 
     fn write_logical(
-        &mut self, file: &mut File, save_v2: bool,
+        &mut self, file: &mut (impl Read + Write + Seek), save_v2: bool,
         inject: &mut impl FnMut(&str) -> Result<(), EditError>,
     ) -> Result<u64, EditError> {
         let mut offset=takm::HEADER_LEN;
@@ -188,6 +191,52 @@ impl Data {
         header[..8].copy_from_slice(&takm::MAGIC);header[8..12].copy_from_slice(&takm::LAYOUT.to_le_bytes());
         header[16..24].copy_from_slice(&offset.to_le_bytes());header[24..32].copy_from_slice(&(template.len() as u64).to_le_bytes());header[32..40].copy_from_slice(&fixed.to_le_bytes());
         let mut output=Sha256::new();file.write_all(&header).map_err(error)?;output.update(header);inject("during_write")?;
+        if self.source.seal.is_some() && (1 << 20..=SAVE_READ_LIMIT).contains(&fixed)
+            && self.source.streams.iter().chain(&self.streams).all(|s| s.deferred.is_empty()) {
+            self.write_resident(file, &mut output)?;
+        } else {
+            self.write_staged(file, &mut output)?;
+        }
+        let table=serde_json::to_vec(&self.table).map_err(error)?;
+        if table.len()!=template.len(){return Err(EditError::UnsupportedLayout);}
+        file.write_all(&table).map_err(error)?;output.update(&table);
+        let seal:[u8;32]=output.finalize().into();file.write_all(&seal).map_err(error)?;
+        if !save_v2 { file.write_all(&self.tail).map_err(error)?; }
+        self.output_table=Some(self.table.clone());self.output_seal=Some(seal);Ok(fixed)
+    }
+
+    // The four hashes have different boundaries. Run them on the immutable
+    // slices concurrently, retaining the original byte order in each hash.
+    fn write_resident(&mut self, file: &mut impl Write, output: &mut Sha256) -> Result<(), EditError> {
+        let source = &self.source;
+        let streams = &self.streams;
+        let table = &mut self.table;
+        std::thread::scope(|scope| {
+            let verify = scope.spawn(|| source.verify_resident());
+            let old = scope.spawn(|| {
+                for (i, stream) in source.streams.iter().enumerate() {
+                    if let Some(expected) = source.table.as_ref().and_then(|t| t["streams"][i]["sha256"].as_str()) {
+                        if expected != format!("{:x}", Sha256::digest(&stream.bytes)) { return Err(conflict()); }
+                    }
+                }
+                Ok(())
+            });
+            let new = scope.spawn(|| {
+                for (i, stream) in streams.iter().enumerate() {
+                    table["streams"][i]["sha256"] = format!("{:x}", Sha256::digest(&stream.bytes)).into();
+                }
+            });
+            for stream in streams {
+                file.write_all(&stream.bytes).map_err(error)?;
+                output.update(&stream.bytes);
+            }
+            verify.join().map_err(|_| conflict())??;
+            old.join().map_err(|_| conflict())??;
+            new.join().map_err(|_| conflict())
+        })
+    }
+
+    fn write_staged(&mut self, file: &mut (impl Read + Write + Seek), output: &mut Sha256) -> Result<(), EditError> {
         let mut original=Sha256::new();original.update(&self.source.header);
         let mut buffer=vec![0;64*1024];
         for (i,s) in self.streams.iter().enumerate(){
@@ -202,7 +251,8 @@ impl Data {
                 let mut done=0u64;
                 while done<end-start {
                     let size=(end-start-done).min(buffer.len() as u64) as usize;let b=&mut buffer[..size];
-                    tak::fast_read::read_exact_at(file,b,stage_at+done).map_err(error)?;
+                    file.seek(SeekFrom::Start(stage_at+done)).map_err(error)?;
+                    file.read_exact(b).map_err(error)?;
                     file.seek(SeekFrom::Start(stage_at+done)).map_err(error)?;
                     file.write_all(b).map_err(error)?;output.update(&*b);new.update(&*b);original.update(&*b);old.update(&*b);done+=size as u64;
                 }
@@ -217,23 +267,28 @@ impl Data {
             self.table["streams"][i]["sha256"]=format!("{:x}",new.finalize()).into();
         }
         if let Some(seal)=self.source.seal{original.update(&self.source.table_bytes);if <[u8;32]>::from(original.finalize())!=seal{return Err(conflict());}}
-        let table=serde_json::to_vec(&self.table).map_err(error)?;
-        if table.len()!=template.len(){return Err(EditError::UnsupportedLayout);}
-        file.write_all(&table).map_err(error)?;output.update(&table);
-        let seal:[u8;32]=output.finalize().into();file.write_all(&seal).map_err(error)?;file.write_all(&self.tail).map_err(error)?;
-        file.flush().map_err(error)?;file.sync_all().map_err(error)?;
-        self.output_table=Some(self.table.clone());self.output_seal=Some(seal);Ok(fixed)
+        Ok(())
     }
-    pub fn validate(&self,path:&Path,snapshot:&DocumentSnapshot)->Result<(),EditError>{
-        let actual=Source::read(path)?;
+    pub fn validate(&self,path:&Path,snapshot:&DocumentSnapshot)->Result<(Source, Option<Filled>),EditError>{
+        let mut actual=Source::read_for_save(path)?;
+        let complete = actual.archive_digest.is_some() || actual.len <= SAVE_READ_LIMIT;
+        if !complete {
+            // The selective reader leaves analog samples deferred. Include them in the seal.
+            let mut file = File::open(path).map_err(error)?;
+            let mut hash = Sha256::new();
+            let count = actual.tail_start - takm::SEAL_LEN;
+            if std::io::copy(&mut std::io::BufReader::with_capacity(2 << 20, Read::take(&mut file, count)), &mut HashWriter(&mut hash)).map_err(error)? != count
+                || Some(<[u8;32]>::from(hash.finalize())) != actual.seal { return Err(conflict()); }
+        }
         if actual.table.as_ref()!=self.output_table.as_ref() || actual.seal!=self.output_seal || actual.streams.len()!=self.streams.len(){return Err(EditError::UnsupportedLayout);}
         for (a,b) in actual.streams.iter().zip(&self.streams){
             if a.index != b.index || a.name != b.name || a.bytes.len() != b.bytes.len() {
                 return Err(EditError::UnsupportedLayout);
             }
-            if actual.v2_tail.is_some() {
+            if complete || b.deferred.is_empty() {
                 let mut cursor = 0;
-                for &(start, end) in &b.deferred {
+                let skip = if complete { &b.deferred } else { &a.deferred };
+                for &(start, end) in skip {
                     if a.bytes[cursor..start as usize] != b.bytes[cursor..start as usize] {
                         return Err(EditError::UnsupportedLayout);
                     }
@@ -246,15 +301,10 @@ impl Data {
                 return Err(EditError::UnsupportedLayout);
             }
         }
-        let tail = if let Some(tail) = actual.v2_tail {
-            tail
-        } else {
-            let mut file=File::open(path).map_err(error)?;file.seek(SeekFrom::Start(actual.tail_start)).map_err(error)?;
-            let mut tail=Vec::new();file.read_to_end(&mut tail).map_err(error)?;
-            tail
-        };
+        let tail = actual.comment_bytes(path, None)?;
         if tail!=self.tail{return Err(EditError::UnsupportedLayout);}
-        let (prepared,_)=PreparedInput::read_from_path(path)?;
+        let samples = Rescue::validated_samples(&mut actual)?;
+        let (prepared,_)=PreparedInput::from_source(path, &actual)?;
         let mut doc=crate::edit::EditDocument::unloaded(path.to_path_buf());doc.install_prepared(doc.revision(),prepared)?;
         let reopened=doc.snapshot();
         if let Some(prefix) = snapshot.definition_prefix() {
@@ -265,8 +315,42 @@ impl Data {
         if reopened.tracks().count()!=snapshot.tracks().count(){return Err(EditError::UnsupportedLayout);}
         for t in snapshot.tracks(){let other=reopened.track(&t.uid).ok_or(EditError::UnsupportedLayout)?;
             if t.name!=other.name || t.label!=other.label || t.samples!=other.samples || t.records.node!=other.records.node{return Err(EditError::UnsupportedLayout);}}
-        Ok(())
+        Ok((actual, samples))
     }
 }
 
 fn entries_offset(table:&Value,index:usize)->Result<u64,EditError>{table["streams"][index]["offset"].as_u64().ok_or(EditError::UnsupportedLayout)}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn save_resident_hashes_match_streaming_and_reject_inconsistent_records() {
+        let dir = TempDir::new("resident_hashes");
+        let path = dir.join("source.takm");
+        takm::write(&mut File::create(&path).unwrap(), &crate::sample_tak::sample_tak_with_devices(),
+                    "synthetic.tak", "test").unwrap();
+        let (input, _) = PreparedInput::read_from_path(&path).unwrap();
+        let mut doc = crate::edit::EditDocument::unloaded(path.clone());
+        doc.install_prepared(doc.revision(), input).unwrap();
+        crate::edit::shift_first_sample(&mut doc, 1.);
+        let mut source = Source::read_for_save(&path).unwrap();
+        for stream in &mut source.streams { stream.deferred.clear(); }
+        let mut data = Data::read(&path, &doc.snapshot(), source).unwrap();
+        let mut serial = std::io::Cursor::new(Vec::new());
+        let mut a = Sha256::new();
+        data.write_staged(&mut serial, &mut a).unwrap();
+        let expected = data.table.clone();
+        for row in data.table["streams"].as_array_mut().unwrap() { row["sha256"] = Value::Null; }
+        let mut bytes = Vec::new();
+        let mut b = Sha256::new();
+        data.write_resident(&mut bytes, &mut b).unwrap();
+        assert_eq!(serial.into_inner(), bytes);
+        assert_eq!(a.finalize(), b.finalize());
+        assert_eq!(data.table, expected);
+        data.source.table.as_mut().unwrap()["streams"][0]["sha256"] = "incorrect".into();
+        assert_eq!(data.write_resident(&mut Vec::new(), &mut Sha256::new()), Err(conflict()));
+    }
+}

@@ -732,10 +732,11 @@ pub struct Done {
 }
 
 enum Job {
+    Drain(Vec<String>, Sender<Option<String>>),
     Events { tag: usize, path: PathBuf, events: Vec<Event>, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool> },
     Retry(PathBuf),
     /// Report failed writes to these files. None: to any file.
-    Barrier(Option<Vec<PathBuf>>, Sender<Result<(), String>>),
+    Barrier(Option<Vec<PathBuf>>, Sender<Result<(), String>>, bool),
 }
 
 /// How the writer remembers a file whose write failed: by its lock key, or as typed while the
@@ -750,7 +751,7 @@ fn failure_keys(path: &Path) -> [String; 2] {
 /// thread never touches the disk. A batch uses one guarded append and produces one `Done`
 /// per event in submission order. `wake` runs once per batch (the viewer asks for a repaint).
 pub struct Writer {
-    tx: Option<Sender<Job>>,
+    tx: Option<std::sync::Arc<Sender<Job>>>,
     done: Receiver<Done>,
     thread: Option<JoinHandle<()>>,
     cancellations: std::sync::Mutex<std::collections::HashMap<usize, Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>>,
@@ -759,9 +760,11 @@ pub struct Writer {
 impl Writer {
     pub fn spawn(wake: Box<dyn Fn() + Send>) -> Writer {
         let (tx, rx) = channel::<Job>();
+        let tx = std::sync::Arc::new(tx);
+        let local = std::sync::Arc::downgrade(&tx);
         let (done_tx, done) = channel();
         let thread = std::thread::spawn(move || {
-            let registration = shared_writers::Registration::new();
+            let registration = shared_writers::Registration::new(local);
             let registration_error = registration.as_ref().err().map(|e| e.to_string());
             let mut registration = registration.ok();
             let mut failed = std::collections::HashMap::<String, String>::new();
@@ -803,8 +806,12 @@ impl Writer {
                     }
                 };
                 let (tag, path, events, cancelled) = match job {
+                    Job::Drain(keys, done) => {
+                        let _ = done.send(keys.iter().find_map(|key| failed.get(key)).cloned());
+                        continue;
+                    }
                     Job::Events { tag, path, events, cancelled } => (tag, path, events, cancelled),
-                    Job::Barrier(files, done) => {
+                    Job::Barrier(files, done, repaint) => {
                         let failure = match (&registration_error, files) {
                             (Some(reason), _) => Some(reason),
                             (None, None) => failed.values().next(),
@@ -812,6 +819,7 @@ impl Writer {
                         };
                         let result = failure.cloned().map_or(Ok(()), Err);
                         let _ = done.send(result);
+                        if repaint { wake(); }
                         continue;
                     }
                     Job::Retry(path) => {
@@ -919,18 +927,23 @@ impl Writer {
     /// The first successful barrier also proves this instance is registered; enable Comment
     /// submission only after that acknowledgement. Earlier failures also remain in `poll()`.
     pub fn barrier(&self) -> io::Result<Receiver<Result<(), String>>> {
-        self.queue_barrier(None)
+        self.queue_barrier(None, false)
     }
 
     /// `barrier` for the save of `files`: a failed Comment of another file does not count.
     pub fn barrier_for(&self, files: Vec<PathBuf>) -> io::Result<Receiver<Result<(), String>>> {
-        self.queue_barrier(Some(files))
+        self.queue_barrier(Some(files), false)
     }
 
-    fn queue_barrier(&self, files: Option<Vec<PathBuf>>) -> io::Result<Receiver<Result<(), String>>> {
+    /// Registration is consumed by the viewer. Normal barriers wake a waiting worker.
+    pub fn registration_barrier(&self) -> io::Result<Receiver<Result<(), String>>> {
+        self.queue_barrier(None, true)
+    }
+
+    fn queue_barrier(&self, files: Option<Vec<PathBuf>>, repaint: bool) -> io::Result<Receiver<Result<(), String>>> {
         let (done, wait) = channel();
         self.tx.as_ref().ok_or_else(|| io::Error::other("Comment writer stopped"))?
-            .send(Job::Barrier(files, done)).map_err(|_| io::Error::other("Comment writer stopped"))?;
+            .send(Job::Barrier(files, done, repaint)).map_err(|_| io::Error::other("Comment writer stopped"))?;
         Ok(wait)
     }
 
@@ -994,15 +1007,19 @@ mod shared_writers {
         let _ = std::fs::remove_file(&tmp);
         result
     }
+    type Local = std::sync::Weak<std::sync::mpsc::Sender<super::Job>>;
+    static LOCAL: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Local>>> =
+        std::sync::LazyLock::new(Default::default);
     pub(super) struct Registration { id: String, root: PathBuf, path: PathBuf, file: Option<File> }
     impl Registration {
-        pub(super) fn new() -> io::Result<Self> {
+        pub(super) fn new(local: Local) -> io::Result<Self> {
             let root = root();
             let _guard = root_lock(&root)?;
             let id = nonce();
             let path = root.join(format!("writer.{id}.lock"));
             let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
             if let Err(e) = file.lock() { drop(file); let _ = std::fs::remove_file(&path); return Err(e); }
+            LOCAL.lock().unwrap().insert(path.clone(), local);
             Ok(Self { id, root, path, file: Some(file) })
         }
         pub(super) fn requests(&self) -> io::Result<Vec<PathBuf>> {
@@ -1039,7 +1056,7 @@ mod shared_writers {
         }
     }
     impl Drop for Registration {
-        fn drop(&mut self) { self.file.take(); }
+        fn drop(&mut self) { LOCAL.lock().unwrap().remove(&self.path); self.file.take(); }
     }
     fn writer_active(path: &Path) -> io::Result<bool> {
         let probe = match OpenOptions::new().read(true).write(true).open(path) {
@@ -1065,6 +1082,7 @@ mod shared_writers {
         let root = root();
         let guard = root_lock(&root)?;
         let mut pending = Vec::new();
+        let mut replies = Vec::new();
         for item in std::fs::read_dir(&root)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
@@ -1082,6 +1100,14 @@ mod shared_writers {
                     if error.kind() != io::ErrorKind::WouldBlock { return Err(error); }
                 }
             }
+            // FIFO with local event submissions. A retiring writer or another process
+            // still uses the durable request/answer protocol under the root lock.
+            if let Some(tx) = LOCAL.lock().unwrap().get(&writer).and_then(Local::upgrade) {
+                let (done, wait) = std::sync::mpsc::channel();
+                tx.send(super::Job::Drain(keys.clone(), done)).map_err(|_| io::Error::other("Comment writer stopped"))?;
+                replies.push(wait);
+                continue;
+            }
             let request = root.join(format!("request.{id}.{}", nonce()));
             let answer = root.join(request.file_name().unwrap().to_string_lossy().replacen("request.", "answer.", 1));
             publish(&request, &serde_json::to_vec(&keys).map_err(io::Error::other)?)?;
@@ -1089,6 +1115,10 @@ mod shared_writers {
         }
         drop(guard);
         let until = Instant::now() + Duration::from_secs(20);
+        for reply in replies {
+            if let Some(failure) = reply.recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(io::Error::other)? { return Err(io::Error::other(failure)); }
+        }
         while !pending.is_empty() {
             let mut i = 0;
             while i < pending.len() {

@@ -189,6 +189,7 @@ pub(crate) fn shared_settings(root: &Path) -> Option<File> {
 fn register_entry(dir: &Path, only: bool) -> io::Result<Registration> {
     let mut registration = lock_entry(dir, std::process::id())?;
     let snapshot_path = registration.path.with_extension("json");
+    let _ = fs::remove_file(registration.path.with_extension("tmp"));
     let initial = Snapshot {
         version: crate::platform::version::VERSION.to_owned(),
         only,
@@ -233,9 +234,7 @@ fn register_entry(dir: &Path, only: bool) -> io::Result<Registration> {
 
 fn write_snapshot(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     let bytes = serde_json::to_vec(snapshot)?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(tmp, path)
+    tak_core::cli_json::replace_via(path, &path.with_extension("tmp"), |file| file.write_all(&bytes))
 }
 
 fn maintenance_file(dir: &Path) -> io::Result<File> {

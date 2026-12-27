@@ -2,6 +2,8 @@ use super::*;
 use eframe::egui::{Event, PointerButton, Pos2, Rect, Shape};
 use tak_core::edit::{EditDocument, PreparedInput, RawSample, RawTrack};
 
+mod save_during_edit;
+
 #[test]
 fn markersets_move_menu_and_delete_each_undo_once() {
     let ctx = egui::Context::default();

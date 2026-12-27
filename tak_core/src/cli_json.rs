@@ -58,6 +58,26 @@ pub fn replace_file(destination: &Path, json: &[u8]) -> io::Result<()> {
     replace_file_with(destination, |file| file.write_all(json))
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn replacement_keeps_private_mode_and_cleans_failed_parts() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_support::TempDir::new("private_json");
+    let path = dir.join("existing.json");
+    replace_file(&path, b"old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = replace_file_with(&path, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("interrupted"))
+    }).unwrap_err();
+    assert_eq!(err.to_string(), "interrupted");
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    replace_file(&path, b"new").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
 pub(crate) fn replace_file_with(
     destination: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
@@ -68,15 +88,25 @@ pub(crate) fn replace_file_with(
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let written = write(&mut file);
+    replace_via(destination, &temporary, write)
+}
+
+/// The window registry owns a fixed scratch name under its PID lock.
+pub fn replace_via(destination: &Path, temporary: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(temporary)?;
+    let written = (|| {
+        #[cfg(unix)]
+        match fs::symlink_metadata(destination) {
+            Ok(old) if old.is_file() => file.set_permissions(old.permissions())?,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        write(&mut file)
+    })();
     drop(file);
-    let result = written.and_then(|()| fs::rename(&temporary, destination));
+    let result = written.and_then(|()| fs::rename(temporary, destination));
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(temporary);
     }
     result
 }

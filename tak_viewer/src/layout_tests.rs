@@ -347,7 +347,7 @@ impl Tokens<'_> {
 fn external(name: &str) -> bool {
     matches!(name, "std" | "core" | "tak_core" | "eframe" | "rfd" | "serde" | "serde_json"
         | "ron" | "same_file" | "sha2" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
-        | "winit" | "zstd" | "trash" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
+        | "windows" | "windows_core" | "winit" | "zstd" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
 }
 
 fn prelude(name: &str, space: Space) -> bool {
@@ -806,6 +806,7 @@ fn action_jobs_keep_their_request() {
         ("anatomy/driver.rs", "PoseJob"), ("anatomy/offscreen.rs", "Connection"),
         ("anatomy/offscreen.rs", "Share"),
         ("app/edit/bench.rs", "Pump"), ("app/edit/pattern.rs", "PatternState"),
+        ("app/edit/save_jobs.rs", "C3dChoice"), // SaveIntent.request owns the dialog and its initial target check.
         ("app/files/editors.rs", "EditorCache"),
         ("app/files/progress.rs", "Work"), // Job.request
         ("app/files/takm.rs", "Phase"), // Job.request
@@ -861,6 +862,20 @@ fn root_names() {
 #[test]
 fn module_paths() {
     check(compare("module path", &audit().paths, PATHS.1, PATHS.0));
+}
+
+#[test]
+fn save_modules_have_owners() {
+    let guide = include_str!("../../docs/architecture.md");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in [
+        "app/edit/save_state.rs",
+        "app/edit/integration_tests/timing_probe.rs",
+        "app/tests/label_assignment/scene_marker_menu/save_during_edit.rs",
+        "app/tests/label_assignment/ux_fixes/save_conflicts.rs",
+    ] {
+        assert!(src.join(file).is_file() && guide.contains(&format!("`{file}`")), "{file}");
+    }
 }
 
 #[test]

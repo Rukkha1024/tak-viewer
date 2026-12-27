@@ -119,15 +119,41 @@ fn a_save_behind_the_front_tab_keeps_the_type_strip_and_the_row_to_show() {
 }
 
 #[test]
+fn saving_and_refresh_owners_can_join_without_dropping_either_job() {
+    let ctx = egui::Context::default();
+    for moving_save in [false, true] {
+        let mut app = dirty_prepared_app(&ctx);
+        let _reply = held_save(&mut app);
+        app.save_markers(&ctx, 0, false, false);
+        assert!(app.marker_ui[0].next_save.is_some());
+        let snapshot = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
+        let (_tx, rx) = mpsc::channel();
+        let mut refresh = MarkerUi {
+            job: Some(MarkerJob::Refresh {
+                document: snapshot.document_id(), revision: snapshot.revision(), rx,
+            }),
+            ..Default::default()
+        };
+        let owner = &mut app.marker_ui[0];
+        let (from, to) = if moving_save { (owner, &mut refresh) } else { (&mut refresh, owner) };
+        assert!(from.transfer_work_to(to, 17));
+        assert!(!from.has_pending_work());
+        assert!(to.has_save() && to.has_marker_job() && to.next_save.is_some());
+        assert_eq!(to.detached_job_selection, !moving_save);
+    }
+}
+
+#[test]
 fn a_save_that_cannot_begin_says_so_and_gives_the_question_back() {
     for missing in ["markers", "document", "edit session"] {
         let ctx = egui::Context::default();
         let mut app = dirty_prepared_app(&ctx);
         app.ensure_comment_writer(&ctx);
         app.comments.writer_start = None;
+        let snapshot = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
         app.marker_ui[0].save = Some(SaveJob::Waiting(SaveIntent {
             request: app.action_request("save", "Save", || serde_json::Value::Null),
-            destination: Some("never_written.takm".into()), choice: None, close_after: true,
+            destination: Some("never_written.takm".into()), choice: None, target_check: None, close_after: true, snapshot,
         }));
         app.request_exit(&ctx);
         assert!(app.dirty_prompt.as_ref().unwrap().saving);

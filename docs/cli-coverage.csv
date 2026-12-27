@@ -15,7 +15,7 @@ A13,Set working bounds,tak_viewer --headless --screenshot OUT.png --working-rang
 A14,Set edit interval,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Set an inclusive range per edit in the saved take.,MotionKind.Range
 A15,Undo,tak_viewer --send PID --undo,partial,Only last command marker edit in active document. Refuse manual edits.,Key.Undo
 A16,Redo,tak_viewer --send PID --redo,partial,Only last command marker edit in active document. Refuse manual edits.,Key.Redo
-A17,Save edited markers locally,tak_viewer --send PID --save,full,Use window Save for local TAKM or changed Motive C3D. Poll job ID. Disk --edit needs a fresh output of the matching format.,Explorer.Save|Key.Save|Menu.Save
+A17,Save edited markers locally,tak_viewer --send PID --save,full,Pin the revision on local TAKM or Motive C3D. Poll job ID. Manual edits can continue. Another live command waits for the window to be idle. Disk --edit needs a fresh output of the matching format.,Explorer.Save|Key.Save|Menu.Save
 A18,Save edited markers under a new name,tak_viewer --send PID --save-as NEW.takm,full,Fresh local TAKM or NEW.c3d for Motive C3D. Reject existing files and links.,Menu.Save As…
 A19,Rescue edits after source change or loss,"",gap,App retains records in session for core Save As. No persisted rescue session in commands.,manual
 A20,Discard unsaved edits,tak_viewer --send PID --close --discard TOKEN,full,Use current view token to close or replace.,manual

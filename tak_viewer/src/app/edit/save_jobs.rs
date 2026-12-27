@@ -7,19 +7,69 @@ use tak_core::edit::save::{self, Records};
 mod live_tests;
 mod comment_conflict;
 use crate::app::history::action_log::Request;
+#[cfg(test)]
+use tak_core::test_support::{reach_save_point, SavePoint};
+
+type CheckedC3d = (PathBuf, Result<tak_core::c3d::SaveChoice, tak_core::tak::TakError>);
+
+fn pick_c3d(ctx: &egui::Context, choose: impl FnOnce() -> Option<PathBuf> + Send + 'static)
+    -> mpsc::Receiver<Option<CheckedC3d>> {
+    let (tx, rx) = mpsc::channel();
+    let wake = ctx.clone();
+    std::thread::spawn(move || {
+        let selected = choose().map(|path| {
+            let check = tak_core::c3d::SaveChoice::capture(&path);
+            (path, check)
+        });
+        let _ = tx.send(selected);
+        wake.request_repaint();
+    });
+    rx
+}
+
+pub(super) enum C3dChoice {
+    Dialog(mpsc::Receiver<Option<CheckedC3d>>, Option<Box<SaveIntent>>),
+    Confirmed(Result<tak_core::c3d::SaveChoice, tak_core::tak::TakError>),
+}
 
 pub(super) struct SaveIntent {
+    pub(super) snapshot: DocumentSnapshot,
+    pub(super) target_check: Option<mpsc::Receiver<Result<save::DestinationCheck, EditError>>>,
     pub(super) request: Request,
     pub(super) destination: Option<PathBuf>,
-    pub(super) choice: Option<Result<tak_core::c3d::SaveChoice, tak_core::tak::TakError>>,
+    pub(super) choice: Option<C3dChoice>,
     pub(super) close_after: bool,
 }
 impl SaveIntent {
-    fn new(request: Request, destination: Option<PathBuf>, close_after: bool) -> Self {
-        let choice = destination.as_deref().filter(|path| tak_core::c3d::command::is_c3d(path))
-            .map(tak_core::c3d::SaveChoice::capture);
-        Self { request, destination, choice, close_after }
+    fn new(request: Request, snapshot: DocumentSnapshot, destination: Option<PathBuf>, close_after: bool) -> Self {
+        let target_check = destination.as_ref().filter(|path| tak_core::takm::is_takm_path(path)).map(|path| {
+            let path = path.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(save::DestinationCheck::capture(&path));
+            });
+            rx
+        });
+        Self { request, snapshot, destination, choice: None, close_after, target_check }
     }
+
+    pub(super) fn explicit(&self) -> bool {
+        self.destination.is_some() || self.choice.is_some()
+    }
+
+    pub(super) fn log_discard(&self, log: &history::action_log::ActionLog) {
+        let mut intent = self;
+        loop {
+            log_discarded(log, &intent.request);
+            let Some(C3dChoice::Dialog(_, Some(prior))) = &intent.choice else { break };
+            intent = prior;
+        }
+    }
+}
+
+// A running write can still finish. This records only that the window stopped waiting.
+fn log_discarded(log: &history::action_log::ActionLog, request: &Request) {
+    log.result(request, "save_discarded", "Stopped waiting for marker save", || serde_json::Value::Null);
 }
 pub(super) struct Saved {
     pub(super) destination: PathBuf,
@@ -36,7 +86,7 @@ pub(super) struct Saved {
     pub(super) progress: Option<crate::storage::take_progress::State>,
 }
 pub(super) enum SaveFailure {
-    ChoosePath,
+    ChoosePath(DocumentSnapshot),
     Other(String),
 }
 pub(super) enum SaveJob {
@@ -52,18 +102,15 @@ pub(super) enum SaveJob {
 }
 impl SaveJob {
     pub(super) fn log_discard(&self, log: &history::action_log::ActionLog) {
-        let request = match self {
-            Self::Waiting(intent) => &intent.request,
-            Self::Running { request, .. } => request,
-        };
-        // An in-flight write may still finish. Only its viewer-side result was discarded.
-        log.result(request, "save_discarded", "Stopped waiting for marker save", || serde_json::Value::Null);
+        match self {
+            Self::Waiting(intent) => intent.log_discard(log),
+            Self::Running { request, .. } => log_discarded(log, request),
+        }
     }
 }
 
 pub(super) enum SaveMessage {
     Reserve(PathBuf, mpsc::Sender<bool>),
-    LiveReserve(PathBuf, mpsc::Sender<bool>),
     LiveFailure,
     Done(Result<Saved, SaveFailure>),
 }
@@ -94,6 +141,7 @@ impl TakViewerApp {
         self.reserved_save_paths().any(|dest| Self::same_local_path(path, dest))
     }
 
+    #[cfg(test)]
     pub(super) fn save_destination_open_elsewhere(&self, slot: usize, path: &Path) -> bool {
         self.any_other_destination(slot, |p| Self::same_local_path(p, path))
     }
@@ -167,22 +215,27 @@ impl TakViewerApp {
         }
     }
 
-    fn choose_marker_save_path(&self, slot: usize) -> Option<PathBuf> {
+    fn choose_marker_save_path(&self, ctx: &egui::Context, slot: usize, request: Request, snapshot: DocumentSnapshot,
+                               close_after: bool) -> Option<SaveIntent> {
         let path = self.views[slot].path()?;
         if tak_core::c3d::command::is_c3d(path) {
-            return rfd::FileDialog::new().set_title("Save As")
-                .set_file_name(path.file_name()?.to_string_lossy().into_owned())
-                .add_filter("C3D", &["c3d"]).save_file();
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let rx = pick_c3d(ctx, move || rfd::FileDialog::new().set_title("Save As")
+                .set_file_name(name).add_filter("C3D", &["c3d"]).save_file());
+            let mut intent = SaveIntent::new(request, snapshot, None, close_after);
+            intent.choice = Some(C3dChoice::Dialog(rx, None));
+            return Some(intent);
         }
         let name = path
             .file_stem()
             .map(|s| format!("{}.takm", s.to_string_lossy()))
             .unwrap_or_else(|| "edited.takm".into());
-        rfd::FileDialog::new()
+        let chosen = rfd::FileDialog::new()
             .set_title("Save As")
             .set_file_name(&name)
             .add_filter("TAKM", &["takm"])
-            .save_file()
+            .save_file()?;
+        Some(SaveIntent::new(request, snapshot, Some(chosen), close_after))
     }
 
     pub(in crate::app) fn save_markers(
@@ -192,10 +245,11 @@ impl TakViewerApp {
         save_as: bool,
         close_after: bool,
     ) {
-        self.save_markers_to(ctx, slot, save_as.then_some(Self::choose_marker_save_path), close_after);
+        self.request_marker_save(ctx, slot, save_as.then_some(Self::choose_marker_save_path), close_after, false);
     }
 
     /// `choose` asks for the new name (Save As), only once a save can start.
+    #[cfg(test)]
     pub(in crate::app) fn save_markers_to(
         &mut self,
         ctx: &egui::Context,
@@ -203,7 +257,16 @@ impl TakViewerApp {
         choose: Option<impl FnOnce(&Self, usize) -> Option<PathBuf>>,
         close_after: bool,
     ) {
-        self.queue_marker_save(ctx, slot, choose, close_after, false);
+        // Simulate a completed dialog. The fixture may change the chosen
+        // file immediately after this call, before the very first poll.
+        self.request_marker_save(ctx, slot, choose.map(|pick| move |app: &Self, _: &egui::Context, slot, request, snapshot, close| {
+            let path = pick(app, slot)?;
+            let choice = tak_core::c3d::command::is_c3d(&path)
+                .then(|| C3dChoice::Confirmed(tak_core::c3d::SaveChoice::capture(&path)));
+            let mut intent = SaveIntent::new(request, snapshot, Some(path), close);
+            intent.choice = choice;
+            Some(intent)
+        }), close_after, false);
     }
 
     pub(in crate::app) fn queue_marker_save(
@@ -211,10 +274,21 @@ impl TakViewerApp {
         choose: Option<impl FnOnce(&Self, usize) -> Option<PathBuf>>,
         close_after: bool, live: bool,
     ) {
+        self.request_marker_save(ctx, slot, choose.map(|pick| move |app: &Self, _: &egui::Context, slot, request, snapshot, close_after| {
+            let destination = Some(pick(app, slot)?);
+            Some(SaveIntent { request, snapshot, destination, choice: None, close_after, target_check: None })
+        }), close_after, live);
+    }
+
+    fn request_marker_save(
+        &mut self, ctx: &egui::Context, slot: usize,
+        choose: Option<impl FnOnce(&Self, &egui::Context, usize, Request, DocumentSnapshot, bool) -> Option<SaveIntent>>,
+        close_after: bool, live: bool,
+    ) {
         let save_as = choose.is_some();
         if !self.overlay_owner_scope {
             if let Some((host, index)) = self.overlay_prompt().filter(|(host, _)| *host == slot) {
-                self.with_overlay_owner_at(ctx, host, index, |app| app.queue_marker_save(ctx, slot, choose, close_after, live));
+                self.with_overlay_owner_at(ctx, host, index, |app| app.request_marker_save(ctx, slot, choose, close_after, live));
                 return;
             }
         }
@@ -230,13 +304,13 @@ impl TakViewerApp {
             self.with_result(&request, |app| app.save_remote(ctx, slot, close_after));
             return;
         }
+        let running = self.marker_saving(slot);
         if self.no_persist
             || view.path().is_some_and(|path| self.progress_writing(path))
             || view.data.is_none()
             || view.waiting_shared_path().is_some()
-            || view.edit_refresh.is_some()
-            || self.marker_job_running(slot)
-            || self.marker_saving(slot)
+            || (self.marker_job_running(slot) && view.edit_refresh.is_none())
+            || (running && live)
             || self.comment_edit.is_some()
             || self.hold.is_some()
         {
@@ -256,29 +330,28 @@ impl TakViewerApp {
             self.save_failed(&request, slot);
             return;
         };
-        if view.data.as_ref().is_none_or(|data| data.c3d.is_none()) && !session
-            .lock()
-            .ok()
-            .is_some_and(|doc| doc.snapshot().is_loaded())
-        {
+        let Some(snapshot) = session.lock().ok().map(|doc| doc.snapshot())
+            .filter(|s| s.is_loaded() || view.data.as_ref().is_some_and(|data| data.c3d.is_some())) else {
             self.takm_note = Some(("저장할 마커 편집이 없어요.".into(), ctx.input(|i| i.time)));
             self.save_failed(&request, slot);
             return;
-        }
-        let destination = if let Some(choose) = choose {
-            let Some(path) = choose(self, slot) else {
+        };
+        let intent = if let Some(choose) = choose {
+            let Some(intent) = choose(self, ctx, slot, request.clone(), snapshot, close_after) else {
                 self.save_failed(&request, slot);
                 return;
             };
-            Some(path)
+            intent
         } else {
-            None
+            SaveIntent::new(request.clone(), snapshot, None, close_after)
         };
-        let intent = if live {
-            SaveIntent { request, destination, choice: None, close_after }
-        } else {
-            SaveIntent::new(request, destination, close_after)
-        };
+        if running {
+            if !self.queue_local_save(intent) {
+                self.save_failed(&request, slot);
+                self.takm_note = Some(("저장 중인 파일을 찾지 못했어요. 다시 저장해 주세요.".into(), ctx.input(|i| i.time)));
+            }
+            return;
+        }
         self.ensure_comment_writer(ctx);
         self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
         self.marker_ui[slot].save_started = Some(Instant::now());
@@ -289,11 +362,14 @@ impl TakViewerApp {
             }
         }
         self.takm_note = Some(("Getting ready to save…".into(), ctx.input(|i| i.time)));
-        ctx.request_repaint_after(Duration::from_millis(30));
+        ctx.request_repaint();
     }
 
     /// A save is over and its file stays open. The note says why, and the close question takes an answer again.
     fn end_marker_save(&mut self, ctx: &egui::Context, slot: usize, note: Option<String>) {
+        self.marker_ui[slot].save_started = None;
+        if let Some(next) = &self.marker_ui[slot].next_save { next.log_discard(&self.action_log); }
+        drop_later(self.marker_ui[slot].next_save.take());
         if let Some(ticket) = self.marker_ui[slot].save_ticket.take() {
             ticket.finish(Err(note.clone().unwrap_or_else(|| "저장을 취소했어요.".into())));
         }
@@ -307,12 +383,42 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn poll_marker_saves(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        let _section = crate::platform::bench_timing::span("save_poll");
         for slot in self.open_views() {
             let Some(job) = self.marker_ui[slot].save.take() else {
                 continue;
             };
             match job {
-                SaveJob::Waiting(intent) => {
+                SaveJob::Waiting(mut intent) => {
+                    if let Some(C3dChoice::Dialog(rx, prior)) = &mut intent.choice {
+                        match rx.try_recv() {
+                            Ok(Some((path, check))) => {
+                                if let Some(earlier) = prior.as_ref() { earlier.log_discard(&self.action_log); }
+                                drop_later(prior.take());
+                                intent.destination = Some(path);
+                                intent.choice = Some(C3dChoice::Confirmed(check));
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
+                                continue;
+                            }
+                            result => {
+                                if result.is_err() { self.save_failed(&intent.request, slot); }
+                                else { log_discarded(&self.action_log, &intent.request); }
+                                if let Some(earlier) = prior.take() {
+                                    self.marker_ui[slot].save = Some(SaveJob::Waiting(*earlier));
+                                    ctx.request_repaint();
+                                    continue;
+                                }
+                                let note = result.is_err().then(|| "파일 이름 선택이 중단됐어요.".into());
+                                if !self.continue_local_save(ctx, slot, false) {
+                                    self.end_marker_save(ctx, slot, note);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if self.document_analog_work_pending(slot) {
                         self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
                         ctx.request_repaint_after(Duration::from_millis(10));
@@ -320,7 +426,6 @@ impl TakViewerApp {
                     }
                     if self.comments.writer_start.is_some() || self.views[slot].comments.pending > 0 {
                         self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
-                        ctx.request_repaint_after(Duration::from_millis(30));
                         continue;
                     }
                     if let Some(reason) = &self.comments.writer_start_error {
@@ -331,6 +436,12 @@ impl TakViewerApp {
                     }
                     if let Some(reason) = self.save_comment_conflict(slot, intent.destination.is_some()) {
                         self.save_failed(&intent.request, slot);
+                        // A Comment may fail while Ctrl+S is waiting. A queued
+                        // explicit Save As can still carry that event to safety.
+                        if let Some(ticket) = self.marker_ui[slot].save_ticket.take() {
+                            ticket.finish(Err(reason.clone()));
+                        }
+                        if self.continue_local_save(ctx, slot, false) { continue; }
                         self.end_marker_save(ctx, slot, Some(reason));
                         continue;
                     }
@@ -358,12 +469,13 @@ impl TakViewerApp {
                         self.end_marker_save(ctx, slot, Some("Save · 저장할 파일이 화면에 없어 저장하지 못했어요.".into()));
                         continue;
                     };
-                    let Some((document, snapshot, source)) =
+                    let snapshot = intent.snapshot;
+                    let Some((document, clean, source)) =
                         view.edit_document.as_ref().and_then(|s| {
-                            s.lock().ok().map(|doc| {
+                            s.lock().ok().filter(|doc| doc.id() == snapshot.document_id()).map(|doc| {
                                 (
                                     doc.id(),
-                                    doc.snapshot(),
+                                    doc.saved_revision() == snapshot.revision(),
                                     doc.save_path().unwrap_or(doc.source_path()).to_path_buf(),
                                 )
                             })
@@ -394,8 +506,12 @@ impl TakViewerApp {
                         .collect();
                     let request = intent.request;
                     let destination = intent.destination;
-                    let choice = intent.choice;
-                    let comments: Vec<Comment> = view.comments.list.list().to_vec();
+                    let choice = match intent.choice {
+                        Some(C3dChoice::Confirmed(check)) => Some(check),
+                        _ => None,
+                    };
+                    let target_check = intent.target_check;
+                    let comments: Vec<Comment> = if destination.is_some() { view.comments.list.list().to_vec() } else { Vec::new() };
                     let unwritten: Vec<Event> = self.comments.failed.iter()
                         .filter(|(tag, _, _)| *tag == view.file_id).map(|(_, _, event)| event.clone()).collect();
                     let stamp = view.source_stamp.as_ref().and_then(|s| s.lock().ok()?.clone()).map(|(_, len, time)| (len, time));
@@ -422,7 +538,7 @@ impl TakViewerApp {
                                 let fail = |e: tak_core::tak::TakError| SaveFailure::Other(e.to_string());
                                 let mut opened = handle.lock().map_err(|e| SaveFailure::Other(e.to_string()))?;
                                 if destination.is_none() && tak_core::takm::in_input(&source) {
-                                    return Err(SaveFailure::ChoosePath);
+                                    return Err(SaveFailure::ChoosePath(snapshot.clone()));
                                 }
                                 let plan = if live_save {
                                     opened.live_target(destination.as_deref())
@@ -431,8 +547,7 @@ impl TakViewerApp {
                                 }.map_err(fail)?;
                                 let target = plan.path().to_owned();
                                 let (reply, wait) = mpsc::channel();
-                                tx.send(if live_save { SaveMessage::LiveReserve(target, reply) }
-                                    else { SaveMessage::Reserve(target, reply) })
+                                tx.send(SaveMessage::Reserve(target, reply))
                                     .map_err(|e| SaveFailure::Other(e.to_string()))?;
                                 wake.request_repaint();
                                 if !wait.recv_timeout(Duration::from_secs(30)).unwrap_or(false) {
@@ -448,7 +563,9 @@ impl TakViewerApp {
                                         "dry_run": false, "saved": true, "path": destination.to_str()
                                     })));
                                 }
-                                let mut view = (*data).clone();
+                                let mut view = if snapshot.is_loaded() && data.edit_revision != Some(snapshot.revision()) {
+                                    data.rebuild_markers(&snapshot).map_err(|e| SaveFailure::Other(edit_error(e)))?
+                                } else { (*data).clone() };
                                 view.edit_revision = Some(snapshot.revision());
                                 view.take.path = destination.clone();
                                 let size = opened.saved_len();
@@ -483,15 +600,21 @@ impl TakViewerApp {
                             let destination = match destination {
                                 Some(path) => path,
                                 None if tak_core::takm::in_input(&source) => {
-                                    return Err(SaveFailure::ChoosePath)
+                                    return Err(SaveFailure::ChoosePath(snapshot.clone()))
                                 }
                                 None => save::default_destination(&source, &other_paths)
                                     .map_err(|e| SaveFailure::Other(edit_error(e)))?,
                             };
+                            let target_check = target_check.map(|rx| {
+                                rx.recv().map_err(|_| SaveFailure::Other("저장할 파일 확인이 중단됐어요.".into()))?
+                                    .map_err(|e| SaveFailure::Other(edit_error(e)))
+                            }).transpose()?;
                             let expected_destination =
                                 if live_save {
                                     Self::live_destination_version(&destination, replace_own, &expected_source)
                                         .map_err(SaveFailure::Other)?
+                                } else if let Some(check) = &target_check {
+                                    check.version().clone()
                                 } else if std::fs::canonicalize(&destination).ok().as_deref()
                                     == Some(session.current_version.as_ref().expect("local version").path())
                                 {
@@ -509,8 +632,7 @@ impl TakViewerApp {
                             // Ask the UI to check its current views and reserve this path until
                             // the replacement finishes. Opens and overlays honor the reservation.
                             let (reply, wait) = mpsc::channel();
-                            tx.send(if live_save { SaveMessage::LiveReserve(target.clone(), reply) }
-                                else { SaveMessage::Reserve(target.clone(), reply) })
+                            tx.send(SaveMessage::Reserve(target.clone(), reply))
                                 .map_err(|e| SaveFailure::Other(e.to_string()))?;
                             wake.request_repaint();
                             if !wait.recv_timeout(Duration::from_secs(30)).unwrap_or(false) {
@@ -519,33 +641,65 @@ impl TakViewerApp {
                                     format!("{reason} {}", destination.display())
                                 } else { reason.into() }));
                             }
-                            let mut updated = data.rebuild_markers(&snapshot)
-                                .map_err(|e| SaveFailure::Other(edit_error(e)))?;
+                            let mut updated = if data.edit_revision == Some(snapshot.revision()) {
+                                (*data).clone()
+                            } else {
+                                data.rebuild_markers(&snapshot).map_err(|e| SaveFailure::Other(edit_error(e)))?
+                            };
                             updated.take.path = target.clone();
-                            let outcome = TakmSave
-                                .save_cancellable(SaveRequest {
+                            let fail = |e| SaveFailure::Other(if live_save {
+                                format!("{} {}", target.display(), edit_error(e))
+                            } else { edit_error(e) });
+                            let (outcome, recovery, parsed) = if clean && replace_own && unwritten.is_empty() {
+                                let (recovery, parsed) = Rescue::read_checked(&source, &expected_source).map_err(fail)?;
+                                (save::SaveOutcome {
+                                    destination: target.clone(), version: expected_source,
+                                    fixed_len: recovery.fixed_len(), written_revision: snapshot.revision(),
+                                }, recovery, parsed)
+                            } else {
+                                let request = SaveRequest {
                                     snapshot: snapshot.clone(),
                                     source,
                                     destination,
                                     expected_source,
                                     expected_destination,
-                                }, &memory.map_or(Records::File(&unwritten), |rescue| Records::Memory(rescue, &comments)), &worker_cancelled)
-                                .map_err(|e| SaveFailure::Other(if live_save {
-                                    format!("{} {}", target.display(), edit_error(e))
-                                } else { edit_error(e) }))?;
+                                };
+                                let records = match (memory, rescue) {
+                                    (Some(saved), _) => Records::Memory(saved, &comments),
+                                    (_, Some(saved)) => Records::Prepared(saved, &unwritten),
+                                    _ => Records::File(&unwritten),
+                                };
+                                let (outcome, mut recovery) = if let Some(check) = target_check {
+                                    TakmSave.save_with_target_check(request, &records, &worker_cancelled, &check)
+                                } else {
+                                    TakmSave.save_with_recovery(request, &records, &worker_cancelled)
+                                }.map_err(fail)?;
+                                #[cfg(test)]
+                                reach_save_point(&outcome.destination, SavePoint::Unlocked);
+                                let parsed = recovery.refresh_after_save().map_err(fail)?;
+                                (outcome, recovery, parsed)
+                            };
                             // The write is durable. Discard may drop the UI receiver
                             // while we rebuild the remaining metadata for the view.
                             if let Some(ticket) = ticket.take() {
+                                #[cfg(test)]
+                                reach_save_point(&outcome.destination, SavePoint::BeforeReply);
                                 ticket.finish(Ok(serde_json::json!({
                                     "dry_run": false, "saved": true, "path": outcome.destination.to_str()
                                 })));
+                                #[cfg(test)]
+                                reach_save_point(&outcome.destination, SavePoint::Replied);
                             }
                             updated.take.path = outcome.destination.clone();
                             let meta = std::fs::metadata(&outcome.destination)
                                 .map_err(|error| SaveFailure::Other(error.to_string()))?;
                             updated.take.file_size = meta.len();
                             let source_stamp = (outcome.version.path().to_path_buf(), meta.len(), meta.modified().ok());
-                            let comments = views::CommentsLoad::read(&outcome.destination);
+                            let comments = views::CommentsLoad {
+                                target: tak_core::takm::check_tail(&outcome.destination).map(|()| outcome.destination.clone()),
+                                parsed: Some(parsed),
+                                label: Some(tak_core::comments::file_label(&outcome.destination, outcome.fixed_len)),
+                            };
                             let deferred_emg = if updated.emg_pending {
                                 tak_core::tak::fast_read::deferred_job_after_save(&outcome.destination)
                                     .map_err(|error| format!("저장은 끝났지만 EMG 읽기를 준비하지 못했어요. 파일을 다시 열어 주세요: {error}"))
@@ -554,7 +708,7 @@ impl TakViewerApp {
                             let progress = newer.then(|| std::fs::File::open(&outcome.destination).ok()
                                 .and_then(|file| tak_core::tak::progress::read(&file, meta.len(), || true).ok())
                                 .map(|(value, _)| crate::storage::take_progress::State(value))).flatten();
-                            let rescue = Rescue::read(&outcome.destination, &outcome.version).ok().map(Arc::new);
+                            let rescue = Some(Arc::new(recovery));
                             Ok(Saved {
                                 rescue,
                                 progress,
@@ -571,7 +725,7 @@ impl TakViewerApp {
                         let message = match (ticket, result) {
                             (Some(ticket), Err(failure)) => {
                                 let reason = match failure {
-                                    SaveFailure::ChoosePath => "input/ 밖의 새 파일 이름을 지정해 주세요.".into(),
+                                    SaveFailure::ChoosePath(_) => "input/ 밖의 새 파일 이름을 지정해 주세요.".into(),
                                     SaveFailure::Other(reason) => reason,
                                 };
                                 ticket.finish(Err(reason));
@@ -611,20 +765,18 @@ impl TakViewerApp {
                     }
                     Ok(SaveMessage::LiveFailure) => {
                         self.save_failed(&request, slot);
-                        self.end_marker_save(ctx, slot, None);
-                    }
-                    Ok(SaveMessage::LiveReserve(path, reply)) => {
-                        let allowed = !self.progress_writing(&path)
-                            && Self::check_live_reservation(path.clone(), self.live_save_conflicts(slot), reply);
-                        self.marker_ui[slot].save = Some(SaveJob::Running {
-                            request, document, close_after, rx, reserved: allowed.then_some(path), cancelled,
-                        });
+                        // The command already received its failure. A later manual
+                        // Save As has its own destination and still needs an answer.
+                        if !self.continue_local_save(ctx, slot, false) {
+                            self.end_marker_save(ctx, slot, None);
+                        }
                     }
                     Ok(SaveMessage::Reserve(path, reply)) => {
+                        // Reserve immediately. Resolve aliases on the same worker path as a
+                        // command save, so a slow share cannot stall the drawing thread.
                         let allowed = !self.progress_writing(&path)
-                            && !self.save_destination_open_elsewhere(slot, &path)
-                            && !self.save_destination_reserved(&path);
-                        let _ = reply.send(allowed);
+                            && !self.file_working()
+                            && Self::check_live_reservation(path.clone(), self.live_save_conflicts(slot), reply);
                         self.marker_ui[slot].save = Some(SaveJob::Running {
                             request,
                             document,
@@ -636,30 +788,28 @@ impl TakViewerApp {
                     }
                     Err(_) => {
                         self.save_failed(&request, slot);
+                        if self.continue_local_save(ctx, slot, false) { continue; }
                         self.end_marker_save(ctx, slot, Some("Save · 저장 작업이 중단됐어요.".into()));
                     }
                     Ok(SaveMessage::Done(Err(SaveFailure::Other(reason)))) => {
                         self.save_failed(&request, slot);
                         // A failed save must not pass unnoticed in the status bar: also open Notice.
                         self.notice = Some(format!("저장하지 못했어요. 편집 내용은 아직 남아 있어요.\n{reason}"));
+                        if self.continue_local_save(ctx, slot, false) { continue; }
                         self.end_marker_save(ctx, slot, Some(format!("Save · {reason}")));
                     }
-                    Ok(SaveMessage::Done(Err(SaveFailure::ChoosePath))) => {
-                        if let Some(path) = self.choose_marker_save_path(slot) {
-                            self.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent::new(request, Some(path), close_after)));
+                    Ok(SaveMessage::Done(Err(SaveFailure::ChoosePath(snapshot)))) => {
+                        if let Some(intent) = self.choose_marker_save_path(ctx, slot, request.clone(), snapshot, close_after) {
+                            self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
+                            ctx.request_repaint();
                         } else {
                             self.save_failed(&request, slot);
                             self.end_marker_save(ctx, slot, None);
                         }
                     }
-                    Ok(SaveMessage::Done(Ok(saved))) => {
-                        self.angles.saved(&saved.destination);
-                        let same = self.views[slot].edit_document.as_ref().is_some_and(|s| {
-                            s.lock().ok().is_some_and(|d| {
-                                d.id() == document && d.revision() == saved.snapshot.revision()
-                            })
-                        });
-                        if !same {
+                    Ok(SaveMessage::Done(Ok(mut saved))) => {
+                        self.views[slot].sync_shared();
+                        if self.views[slot].document_id() != Some(document) {
                             self.save_failed(&request, slot);
                             drop_later(Some(saved));
                             self.end_marker_save(ctx, slot, Some("저장 중 편집 상태가 바뀌어 파일을 닫지 않았어요.".into()));
@@ -667,24 +817,73 @@ impl TakViewerApp {
                         }
                         let old = self.views[slot].path().map(Path::to_path_buf);
                         let destination = saved.destination.clone();
+                        // A later edit may already be displayed. Rebind that view on a worker
+                        // without reinstalling the saved markers or cloning samples on the UI.
+                        let current = self.views[slot].edit_document.as_ref().is_some_and(|s|
+                            s.lock().is_ok_and(|doc| doc.revision() == saved.snapshot.revision()));
+                        let publish = current && saved.view.edit_revision == Some(saved.snapshot.revision());
+                        let rebind = old.as_ref() != Some(&destination);
+                        if !publish && rebind {
+                            if let Some(shown) = self.views[slot].data.clone().filter(|data| {
+                                data.edit_revision != saved.view.edit_revision
+                                    || data.analog_generation() != saved.view.analog_generation()
+                            }) {
+                                let (tx, rx) = mpsc::channel();
+                                let wake = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let mut view = (*shown).clone();
+                                    view.take.path = destination;
+                                    view.take.file_size = saved.source_stamp.1;
+                                    saved.view = view;
+                                    let _ = tx.send(SaveMessage::Done(Ok(saved)));
+                                    wake.request_repaint();
+                                });
+                                self.marker_ui[slot].save = Some(SaveJob::Running {
+                                    request, document, close_after, rx, reserved, cancelled,
+                                });
+                                continue;
+                            }
+                        }
+                        self.angles.saved(&saved.destination);
                         if saved.view.c3d.is_some() {
                             push_recent(&mut self.settings.recent, destination.to_string_lossy().into_owned());
                         }
-                        if let Some(session) = self.views[slot].edit_document.as_ref() {
-                            if let Ok(mut doc) = session.lock() {
-                                let _ = doc.mark_saved(&saved.snapshot, destination.clone());
-                            }
+                        let marked = self.views[slot].edit_document.as_ref().is_some_and(|session| {
+                            session.lock().is_ok_and(|mut doc| {
+                                let prior = doc.saved_snapshot();
+                                // Preparing an initially unedited C3D installs its original
+                                // tracks at the same revision while Save As copies its bytes.
+                                let written = if !saved.snapshot.is_loaded() && prior.revision() == saved.snapshot.revision() {
+                                    &prior
+                                } else { &saved.snapshot };
+                                let ok = doc.mark_saved(written, destination.clone()).is_ok();
+                                drop_later(Some(prior));
+                                ok
+                            })
+                        });
+                        if !marked {
+                            self.save_failed(&request, slot);
+                            drop_later(Some(saved));
+                            self.end_marker_save(ctx, slot, Some("저장한 편집 내용을 확인할 수 없어요.".into()));
+                            continue;
                         }
                         if let Some(session) = self.marker_sessions.get_mut(&document) {
                             session.current_version = saved.version;
-                            session.rescue = saved.rescue;
+                            drop_later(std::mem::replace(&mut session.rescue, saved.rescue));
                         }
-                        self.views[slot].edit_refresh = Some(saved.snapshot.revision());
-                        if let Err(error) = self.publish_marker_view(slot, saved.view) {
-                            self.save_failed(&request, slot);
-                            self.end_marker_save(ctx, slot, Some(format!("Save · {}", edit_error(error))));
-                            continue;
+                        if publish {
+                            self.views[slot].edit_refresh = Some(saved.snapshot.revision());
+                            if let Err(error) = self.publish_marker_view(slot, saved.view) {
+                                self.save_failed(&request, slot);
+                                self.end_marker_save(ctx, slot, Some(format!("Save · {}", edit_error(error))));
+                                continue;
+                            }
+                        } else if rebind {
+                            drop_later(self.views[slot].data.replace(Arc::new(saved.view)));
+                        } else {
+                            drop_later(Some(saved.view));
                         }
+                        if !current { self.keep_rest_of_source(document); }
                         if let Some(stamp) = &self.views[slot].source_stamp {
                             if let Ok(mut stamp) = stamp.lock() { *stamp = Some(saved.source_stamp); }
                         } else {
@@ -716,10 +915,13 @@ impl TakViewerApp {
                             }
                         }
                         let emg_warning = self.install_saved_deferred_emg(slot, document, saved.deferred_emg);
-                        if let Some(old) = old {
+                        if let Some(old) = old.filter(|_| rebind) {
                             self.rebind_saved_history(&old, &destination, document);
                         }
-                        self.takm_note = Some((
+                        self.with_result(&request, |app| app.log_action("save_complete", "Saved marker edits",
+                            || serde_json::json!({"destination": action_queue::path_text(&destination), "view": slot + 1})));
+                        if self.continue_local_save(ctx, slot, true) { continue; }
+                        self.takm_note = current.then(|| (
                             format!(
                                 "Save · {}{}",
                                 destination
@@ -730,12 +932,10 @@ impl TakViewerApp {
                             ),
                             ctx.input(|i| i.time),
                         ));
-                        self.with_result(&request, |app| app.log_action("save_complete", "Saved marker edits",
-                            || serde_json::json!({"destination": action_queue::path_text(&destination), "view": slot + 1})));
-                        if close_after && !self.views[slot].marker_dirty() {
-                            if self.dirty_prompt.as_ref().is_some_and(|prompt| prompt.slot == slot) {
-                                if let Some(prompt) = self.dirty_prompt.take() { self.finish_prompt(ctx, prompt); }
-                            }
+                        if current && !self.marker_job_running(slot) && !self.comments_unsaved(slot)
+                            && self.dirty_prompt.as_ref().is_some_and(|prompt|
+                                prompt.slot == slot && (prompt.saving || close_after)) {
+                            if let Some(prompt) = self.dirty_prompt.take() { self.finish_prompt(ctx, prompt); }
                         } else {
                             self.end_marker_save(ctx, slot, None);
                         }

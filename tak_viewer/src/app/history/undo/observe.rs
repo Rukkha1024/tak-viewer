@@ -348,9 +348,21 @@ impl TakViewerApp {
     }
 
     /// Apply a finished refresh without recording its selection remap as a second user action.
-    pub(in crate::app) fn publish_marker_view(&mut self, slot: usize, data: tak_core::view_data::ViewData) -> Result<(), EditError> {
+    pub(in crate::app) fn publish_marker_view(&mut self, slot: usize, mut data: tak_core::view_data::ViewData) -> Result<(), EditError> {
         self.observe(true);
-        self.views.get_mut(slot).ok_or(EditError::NotLoaded)?.publish_edited_view(data)?;
+        let view = self.views.get_mut(slot).ok_or(EditError::NotLoaded)?;
+        view.sync_shared();
+        // Only a worker started before a completed rebind has an outdated path.
+        // A fresh open may deliberately use another spelling of the saved file.
+        if view.remote.is_none() && view.path() != Some(data.take.path.as_path())
+            && view.edit_document.as_ref().is_some_and(|session| session.lock()
+                .is_ok_and(|doc| doc.save_path().is_some() && doc.save_path() == view.path())) {
+            if let Some(shown) = &view.data {
+                data.take.path.clone_from(&shown.take.path);
+                data.take.file_size = shown.take.file_size;
+            }
+        }
+        view.publish_edited_view(data)?;
         self.observe(false);
         Ok(())
     }

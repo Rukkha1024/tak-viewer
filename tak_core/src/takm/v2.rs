@@ -7,7 +7,7 @@ use std::{collections::HashSet, fs::File};
 use super::*;
 use crate::tak::{channels, metadata, nodes};
 
-const BLOCK: usize = 512;
+pub(crate) const BLOCK: usize = 512;
 const LIMIT: usize = 1 << 30;
 const CATALOG_LIMIT: usize = 16 << 10;
 const JOURNAL_LIMIT: usize = 64 << 20;
@@ -1040,6 +1040,7 @@ pub struct Archive<'a> {
     file: &'a File,
     len: u64,
     directory: Directory,
+    verified: Option<Vec<u8>>,
 }
 
 impl<'a> Archive<'a> {
@@ -1049,6 +1050,7 @@ impl<'a> Archive<'a> {
             file,
             len: file_len,
             directory,
+            verified: None,
         })
     }
 
@@ -1057,8 +1059,25 @@ impl<'a> Archive<'a> {
     }
     pub fn member(&self, name: &str) -> Result<Vec<u8>> {
         self.directory.member(name, LIMIT, &mut |buf, at| {
+            if let Some(bytes) = &self.verified {
+                let start = at as usize;
+                buf.copy_from_slice(bytes.get(start..start + buf.len()).ok_or_else(|| invalid("member outside seal"))?);
+                return Ok(());
+            }
             read_exact_at(self.file, buf, at)
         })
+    }
+
+    /// A local marker save leaves the two device members intact. Verify their
+    /// packed digests as on a normal read. The new archive still gets decoded.
+    pub(crate) fn device_parts(&self, expected: [u8; 32]) -> Result<Option<super::v2_write::DeviceParts>> {
+        if self.fixed_identity()?.1 != expected { return err("TAKM2 immutable SHA-256 mismatch"); }
+        let catalog = Catalog::parse(self.catalog_bytes())?;
+        if catalog.profile == Profile::OpaqueV1 { return Ok(None); }
+        let part = |index| catalog.part(index, Limits::default(), &mut |name| self.member(name));
+        let (plates, expanded) = part(5)?;
+        let (analog, _) = part(6)?;
+        Ok(Some(super::v2_write::DeviceParts { plates, expanded, analog }))
     }
 
     pub fn decoder(&self) -> Result<Decoder> {
@@ -1086,16 +1105,28 @@ impl<'a> Archive<'a> {
 
     /// Validate the immutable USTAR prefix. Logical recovery separately validates the v1 seal.
     pub fn verify_seal(&self) -> Result<(u64, [u8; 32])> {
-        self.verify_fixed_body(None)
+        self.verify_fixed_body(None, None)
+    }
+
+    /// Full save consumes every packed member immediately after checking the seal.
+    pub(crate) fn verify_for_save(&mut self) -> Result<(u64, [u8; 32])> {
+        let mut cache = Vec::new();
+        let len = self.fixed_len();
+        if len > 128 << 20 || cache.try_reserve_exact(len as usize).is_err() {
+            return self.verify_seal();
+        }
+        let identity = self.verify_fixed_body(None, Some(&mut cache))?;
+        self.verified = Some(cache);
+        Ok(identity)
     }
 
     /// Check the seal and cataloged packed bytes before writing any Comment suffix.
     pub(super) fn verify_append_body(&self) -> Result<()> {
         let catalog = Catalog::parse(self.catalog_bytes())?;
-        self.verify_fixed_body(Some(&catalog)).map(|_| ())
+        self.verify_fixed_body(Some(&catalog), None).map(|_| ())
     }
 
-    fn verify_fixed_body(&self, catalog: Option<&Catalog>) -> Result<(u64, [u8; 32])> {
+    fn verify_fixed_body(&self, catalog: Option<&Catalog>, mut cache: Option<&mut Vec<u8>>) -> Result<(u64, [u8; 32])> {
         let (len, seal) = self.fixed_identity()?;
         let mut buf = vec![0; IO_CHUNK];
         let mut outer = Sha256::new();
@@ -1103,6 +1134,7 @@ impl<'a> Archive<'a> {
         let mut hash_through = |end, mut packed: Option<&mut Sha256>| {
             read_file_chunks(self.file, pos, end, &mut buf, |bytes| {
                 outer.update(bytes);
+                if let Some(cache) = &mut cache { cache.extend_from_slice(bytes); }
                 if let Some(digest) = &mut packed {
                     digest.update(bytes);
                 }
@@ -1143,15 +1175,22 @@ impl<'a> Archive<'a> {
         if let Some(name) = mismatch {
             return err(format!("TAKM2 packed SHA-256 mismatch ({name})"));
         }
+        #[cfg(test)]
+        crate::edit::save::tests::after_outer_hash();
         Ok((len, seal))
     }
 
     /// Read the full Comment range in one positional read, then replay complete members.
     pub fn journal(&self) -> Result<Journal> {
+        self.read_journal(|_| {})
+    }
+
+    pub(crate) fn read_journal(&self, inspect: impl FnOnce(&[u8])) -> Result<Journal> {
         let start = self.directory.seal.next;
         let data = read_slice(start, self.len - start, JOURNAL_LIMIT, &mut |buf, at| {
             read_exact_at(self.file, buf, at)
         })?;
+        inspect(&data);
         let expected_base = Catalog::parse(self.catalog_bytes())?.tar_comment_size;
         parse_journal(&data, start, expected_base)
     }
@@ -1331,6 +1370,10 @@ pub fn restore_opaque(
 }
 
 pub(crate) fn legacy_index(raw: &[u8]) -> Result<Index> {
+    Ok(legacy_table(raw)?.0)
+}
+
+pub(super) fn legacy_table(raw: &[u8]) -> Result<(Index, Value, usize)> {
     let (table, _, fixed) = parse_header(raw, raw.len() as u64)?;
     if fixed + SEAL_LEN != raw.len() as u64 {
         return err("Unexpected bytes after recovered TAKM1 seal");
@@ -1352,7 +1395,7 @@ pub(crate) fn legacy_index(raw: &[u8]) -> Result<Index> {
     let index = decode_table(&value, table, fixed)?;
     super::validate_ledger(&index)?;
     validate_extents(&index)?;
-    Ok(index)
+    Ok((index, value, table as usize))
 }
 
 fn sorted_extents(index: &Index) -> Vec<usize> {

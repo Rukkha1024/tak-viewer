@@ -2,6 +2,8 @@ use super::*;
 use super::panel_undo::{panel_app, panel_click};
 use super::quicklabel_mode::{press, shown_mode};
 
+mod save_conflicts;
+
 
 fn names_of(app: &TakViewerApp) -> Vec<String> {
     let view = &app.views[0];

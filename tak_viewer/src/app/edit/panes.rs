@@ -40,7 +40,7 @@ impl TakViewerApp {
             && self.dirty_prompt.is_none()
             && !ctx.memory(|m| m.any_popup_open())
             && !self.marker_job_running(slot)
-            && !self.marker_saving(slot)
+            && !self.remote_saving(slot)
             && self.views[slot].edit_refresh.is_none()
     }
 
@@ -111,7 +111,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn refresh_marker_ui(&mut self, slot: usize) {
         self.views[slot].sync_shared();
-        let busy = self.marker_job_running(slot) || self.marker_saving(slot);
+        let busy = self.marker_job_running(slot) || self.remote_saving(slot);
         let view = &self.views[slot];
         let Some(data) = &view.data else { return };
         let ui = &mut self.marker_ui[slot];

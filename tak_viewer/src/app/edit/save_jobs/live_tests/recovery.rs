@@ -1,4 +1,130 @@
 use super::*;
+use crate::model::action_source::{ActionSource, By, Via};
+
+// The requests in these cases all precede the first worker reply.
+pub(super) fn assert_save_actions(app: &mut TakViewerApp, expected: &[(&str, ActionSource, &str)]) {
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows: Vec<_> = std::fs::read_to_string(path).unwrap().lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| matches!(row["kind"].as_str(), Some("agent" | "save" | "agent_result"
+            | "save_complete" | "save_failed" | "save_discarded")))
+        .collect();
+    assert_eq!(rows.len(), expected.len() * 2, "{rows:?}");
+    let (requests, replies) = rows.split_at(expected.len());
+    for (i, &(kind, source, result)) in expected.iter().enumerate() {
+        assert_eq!(requests[i]["kind"], kind, "{rows:?}");
+        assert_eq!(requests[i]["source"], serde_json::json!(source));
+        let seq = requests[i]["seq"].as_u64().unwrap();
+        // Cancelling a dialog finishes it before the earlier copy resumes.
+        let reply = replies.iter().find(|row| row["source"]["cause"] == seq)
+            .unwrap_or_else(|| panic!("missing result for {seq}: {rows:?}"));
+        assert_eq!(reply["kind"], result, "{rows:?}");
+        assert_eq!(reply["source"], serde_json::json!(source.caused_by(seq)));
+    }
+}
+
+#[test]
+fn saving_log_discard_accounts_for_both_the_worker_and_the_waiting_copy() {
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("save_log_discard");
+    let mut app = prepared(&ctx, &dir);
+    let copy = dir.join("copy.takm");
+    app.start_test_action_log(&ctx, dir.join("actions"));
+    let key = ActionSource::shortcut("Ctrl+S");
+    let menu = ActionSource::user(By::Mouse, Some(Via::Menu));
+    app.with_source(key, |app| app.save_markers(&ctx, 0, false, false));
+    app.with_source(menu, |app| {
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(copy.clone())), false);
+    });
+    assert!(app.marker_ui[0].next_save.is_some());
+    app.close_view(0);
+    app.discard_pending_transition(&ctx);
+    assert!(app.views[0].data.is_none() && !copy.exists());
+    assert_save_actions(&mut app, &[
+        ("save", key, "save_discarded"),
+        ("save", menu, "save_discarded"),
+    ]);
+}
+
+#[test]
+fn saving_log_waiting_copy_keeps_its_own_source_after_command_failure() {
+    use crate::platform::control::{Inbox, Request};
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("save_log_waiting");
+    let mut app = prepared(&ctx, &dir);
+    let taken = dir.join("taken.takm");
+    let copy = dir.join("copy.takm");
+    std::fs::copy(dir.join("source.takm"), &taken).unwrap();
+    app.window.control = Some(Inbox::isolated_for_static_test());
+    wait_for(&ctx, &mut app, |a| a.live_busy(&ctx).is_none());
+    app.start_test_action_log(&ctx, dir.join("actions"));
+    let mut request = Request { save_as: Some(taken.to_str().unwrap().into()), ..Default::default() };
+    request.prepare();
+    let id = request.id.as_deref().unwrap();
+    let accepted = app.agent_request(id, request.kind(), &request, 0., &ctx).unwrap();
+    assert_eq!(accepted["pending"], true);
+    let menu = ActionSource::user(By::Mouse, Some(Via::Menu));
+    app.with_source(menu, |app| {
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(copy.clone())), false);
+    });
+    assert!(app.marker_ui[0].next_save.is_some());
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    let reply = app.window.control.as_ref().unwrap().static_test_result(id).unwrap();
+    assert!(reply.unwrap_err().contains("taken.takm"));
+    assert!(tak_core::tak::read_take(&taken).unwrap().trajectories[0].frames.contains(&2));
+    assert!(!tak_core::tak::read_take(&copy).unwrap().trajectories[0].frames.contains(&2));
+    assert_save_actions(&mut app, &[
+        ("agent", ActionSource::agent(), "save_failed"),
+        ("save", menu, "save_complete"),
+    ]);
+}
+
+#[test]
+fn saving_log_rebind_after_another_edit_finishes_once() {
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("save_log_rebind");
+    let mut app = prepared(&ctx, &dir);
+    let copy = dir.join("copy.takm");
+    let lock = tak_core::takm::lock_path(&copy).unwrap();
+    app.start_test_action_log(&ctx, dir.join("actions"));
+    let menu = ActionSource::user(By::Mouse, Some(Via::Menu));
+    app.with_source(menu, |app| {
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(copy.clone())), false);
+    });
+    wait_for(&ctx, &mut app, |a| a.save_destination_reserved(&copy));
+    app.views[0].select(1, false);
+    app.views[0].range = Some((3, 3));
+    app.with_source(ActionSource::shortcut("Delete"), |app| app.delete_selected(&ctx, 0));
+    assert!(app.marker_job_running(0));
+    wait_for(&ctx, &mut app, settled);
+    assert!(!app.views[0].data.as_ref().unwrap().take.trajectories[1].frames.contains(&3));
+    drop(lock);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0) && settled(a));
+    assert!(TakViewerApp::same_local_path(app.views[0].path().unwrap(), &copy));
+    assert!(tak_core::tak::read_take(&copy).unwrap().trajectories[1].frames.contains(&3));
+    assert!(!app.views[0].data.as_ref().unwrap().take.trajectories[1].frames.contains(&3));
+    assert!(app.views[0].marker_dirty());
+    assert_save_actions(&mut app, &[("save", menu, "save_complete")]);
+}
+
+#[test]
+fn saving_log_late_failure_keeps_the_shortcut() {
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("save_log_late");
+    let mut app = prepared(&ctx, &dir);
+    let source = dir.join("source.takm");
+    let published = dir.join("published.takm");
+    let moved = published.clone();
+    // Move the completed file before the worker rechecks its Comments.
+    crate::app::tests::after_publication(&source, move |path| std::fs::rename(path, moved).unwrap());
+    app.start_test_action_log(&ctx, dir.join("actions"));
+    let key = ActionSource::shortcut("Ctrl+S");
+    app.with_source(key, |app| app.save_markers(&ctx, 0, false, false));
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert!(!tak_core::tak::read_take(&published).unwrap().trajectories[0].frames.contains(&2));
+    assert!(app.views[0].marker_dirty() && app.notice.is_some());
+    assert_save_actions(&mut app, &[("save", key, "save_failed")]);
+}
 
 fn shared_edit(ctx: &egui::Context, dir: &Path) -> TakViewerApp {
     let mut app = prepared(ctx, dir);

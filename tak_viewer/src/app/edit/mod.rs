@@ -11,6 +11,7 @@ mod panes;
 mod pattern;
 mod run;
 mod save_jobs;
+mod save_state;
 pub(crate) mod scene_menu;
 
 pub(super) use self::dirty::{DirtyPrompt, PendingTransition};
@@ -23,7 +24,7 @@ use super::*;
 use self::actions::is_free;
 use self::bench as edit_bench;
 use self::run::{edit_error, MarkerCommand, MarkerJob};
-use self::save_jobs::SaveJob;
+use self::save_jobs::{SaveIntent, SaveJob};
 use crate::model::label_increment::IncrementMode;
 use crate::model::marker_order;
 use crate::ui::edit_tools::{self, EditToolsAction, EditToolsState};
@@ -57,6 +58,7 @@ pub(super) struct MarkerUi {
     job: Option<MarkerJob>,
     edit_ticket: Option<history::action_log::Request>,
     save: Option<SaveJob>,
+    next_save: Option<SaveIntent>,
     pub(super) save_ticket: Option<crate::platform::control::Ticket>,
     save_started: Option<Instant>,
     detached_job_selection: bool,
@@ -96,24 +98,39 @@ impl MarkerUi {
         if let Some(SaveJob::Running { cancelled, .. }) = &self.save {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
-        if let Some(job) = &self.save { job.log_discard(log); }
+        self.log_discarded_saves(log);
         drop_later(self.save.take());
+        drop_later(self.next_save.take());
         self.save_ticket = None;
         self.save_started = None;
     }
 
-    /// Transfer only worker ownership when its view closes. Panel settings and the receiving
-    /// view's selection stay its own; its file identity must be set before the next poll.
+    fn log_discarded_saves(&self, log: &history::action_log::ActionLog) {
+        if let Some(job) = &self.save { job.log_discard(log); }
+        if let Some(next) = &self.next_save { next.log_discard(log); }
+    }
+
+    /// A shared document may have one save and one edit in different views.
+    pub(super) fn conflicts_with(&self, target: &Self) -> bool {
+        (self.job.is_some() && target.job.is_some()) || (self.save.is_some() && target.save.is_some())
+    }
+
+    /// Transfer only worker ownership when its view closes. Keep panel settings
+    /// and selection in the receiving view and bind its identity before polling.
     pub(super) fn transfer_work_to(&mut self, target: &mut Self, target_file_id: usize) -> bool {
-        if !self.has_pending_work() || target.has_pending_work() { return false; }
-        let moved_job = self.job.is_some();
+        if !self.has_pending_work() || self.conflicts_with(target) { return false; }
         target.file_id = target_file_id;
-        target.job = self.job.take();
-        target.edit_ticket = self.edit_ticket.take();
-        target.save = self.save.take();
-        target.save_ticket = self.save_ticket.take();
-        target.save_started = self.save_started.take();
-        target.detached_job_selection = moved_job || self.detached_job_selection;
+        if self.job.is_some() {
+            target.job = self.job.take();
+            target.edit_ticket = self.edit_ticket.take();
+            target.detached_job_selection = true;
+        }
+        if self.save.is_some() {
+            target.save = self.save.take();
+            target.next_save = self.next_save.take();
+            target.save_ticket = self.save_ticket.take();
+            target.save_started = self.save_started.take();
+        }
         self.detached_job_selection = false;
         true
     }

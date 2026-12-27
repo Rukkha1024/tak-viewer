@@ -4,6 +4,43 @@ use super::support::*;
 use super::comment_multi::multi_drain;
 
 #[test]
+fn comment_overlay_labels_survive_growing_journals_and_batch_undo() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("overlay_journals");
+    let mut app = comment_app(&ctx, &dir, false);
+    let [a, b, c] = ["a.takm", "b.takm", "c.takm"].map(|name| dir.join(name));
+    make_v1_takm(&b);
+    make_takm(&c);
+    let labels = [&a, &b, &c].map(|path| takm_label(path));
+    for id in 1..=2 {
+        for (slot, path) in [&b, &c].into_iter().enumerate() {
+            let old = if id == 1 { "legacy".to_owned() }
+                else { comments::file_label(path, std::fs::metadata(path).unwrap().len()) };
+            let row = Comment { id, markers: vec![], start: 1, end: 1, comment_type: String::new(), type_meaning: None, text: old.clone() };
+            tail_append(path, &[Event::of(EventKind::Add, &row, "t".into(), old.clone())]).unwrap();
+            let parsed = tak_core::takm::read_comments(path).unwrap();
+            assert_eq!(parsed.events.last().unwrap().file_a, old);
+            assert_eq!(parsed.comments().get(id), Some(&row));
+            let mut take = overlay_take(path, 9, 100.0);
+            take.file_size = std::fs::metadata(path).unwrap().len();
+            let mut overlay = views::Overlay::from_data(path.clone(), tak_core::view_data::ViewData::build(take));
+            overlay.owner_mut().comments.take_load(load_c(path));
+            overlay.owner_mut().publish_shared_file();
+            app.views[0].overlays[slot] = Some(overlay);
+        }
+        app.add_comment(&ctx, 0, vec![], 1, 1);
+        until_saved(&ctx, &mut app);
+    }
+    app.delete_comments(&ctx, 0, &[1, 2], false);
+    until_saved(&ctx, &mut app);
+    undo_key(&ctx, &mut app);
+    until_saved(&ctx, &mut app);
+    let events = file_events(&dir);
+    assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 1, 2, 1, 2]);
+    for e in events { assert_eq!([e.file_a, e.file_b, e.file_c], labels); }
+}
+
+#[test]
 fn failed_comments_block_every_close_path_and_retry_in_order() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("failed_retry_close");

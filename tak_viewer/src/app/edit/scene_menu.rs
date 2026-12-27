@@ -360,7 +360,7 @@ impl TakViewerApp {
             && view.analog_rx.is_none()
             && !data.analog_pending
             && !self.marker_job_running(slot)
-            && !self.marker_saving(slot);
+            && !self.remote_saving(slot);
         let mut catalog = self.scene_marker_menu.catalog.take();
         let state = root.as_ref().map(|root| root.menu_state.clone());
         root.show(response, |ui| {

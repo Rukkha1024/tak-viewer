@@ -3,7 +3,7 @@
 //! TAK's provenance hashes) are not in there: `fill` reads them once, after the first edit.
 use super::label::CreationStreams;
 use super::save::FileVersion;
-use super::source::Source;
+use super::source::{Source, SAVE_READ_LIMIT};
 use super::EditError;
 use crate::file_stamp::{self, FileStamp};
 use crate::{comments, tak, takm};
@@ -59,25 +59,32 @@ pub enum SourceState {
 fn stamp_of(path: &Path) -> Result<FileStamp, EditError> { file_stamp::at(path).map_err(error) }
 
 impl Rescue {
+    /// Layout 1 save reads below the limit already include device samples.
+    /// Verify them with the stored seal before keeping them for a later Save As.
+    /// Return the marker buffers to the selective form used by edit preparation.
+    pub(super) fn validated_samples(source: &mut Source) -> Result<Option<Filled>, EditError> {
+        if source.archive_digest.is_some() || source.len > SAVE_READ_LIMIT { return Ok(None); }
+        source.verify_resident()?;
+        let mut samples = Vec::new();
+        for stream in &mut source.streams {
+            for &(start, end) in &stream.deferred {
+                let range = &mut stream.bytes[start as usize..end as usize];
+                samples.push(range.to_vec());
+                range.fill(0);
+            }
+        }
+        Ok((!samples.is_empty()).then_some(Filled { samples, source_sha: None, dropped: Vec::new() }))
+    }
+
+    pub(super) fn with_samples(self, samples: Option<Filled>) -> Self {
+        if let Some(samples) = samples { let _ = self.filled.set(samples); }
+        self
+    }
+
     /// `source` still holds every stream; its marker streams move into the shared creation bytes.
     pub(super) fn new(path: &Path, mut source: Source, version: FileVersion) -> Result<Self, EditError> {
         let stamp = stamp_of(path)?;
-        let tail = if let Some(tail) = &source.v2_tail {
-            tail.clone()
-        } else if source.seal.is_some() {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = File::open(path).map_err(error)?;
-            let mut tail = Vec::new();
-            file.seek(SeekFrom::Start(source.tail_start)).map_err(error)?;
-            file.read_to_end(&mut tail).map_err(error)?;
-            tail
-        } else {
-            let mut tail = comments::header_line().into_bytes();
-            if let Some(parsed) = comments::read(&comments::path_for(path)).map_err(error)? {
-                for event in parsed.events { tail.extend_from_slice(comments::encode(&event).as_bytes()); }
-            }
-            tail
-        };
+        let tail = source.comment_bytes(path, None)?;
         let mut take = |name| source.streams.iter_mut().find(|s| s.name == name)
             .map(|s| std::mem::take(&mut s.bytes)).ok_or(EditError::UnsupportedLayout);
         let creation = Arc::new(CreationStreams::from_streams(take("Nodes.dat")?, take("Channels.dat")?));
@@ -98,8 +105,98 @@ impl Rescue {
         Self::new(path, source, version.clone())
     }
 
+    /// Worker only. A clean Ctrl+S still drains earlier Comments and verifies
+    /// the recording, including samples excluded from a layout 1 edit version.
+    pub fn read_checked(path: &Path, version: &FileVersion) -> Result<(Self, comments::Parsed), EditError> {
+        let changed = || EditError::FileChangedOnDisk;
+        if !takm::is_takm_path(path) || !version.exists()
+            || takm::canonical_target(path).ok().as_deref() != Some(version.path()) {
+            return Err(changed());
+        }
+        comments::drain_shared_writers(&[version.path()]).map_err(error)?;
+        let _lock = takm::lock_path(version.path()).map_err(error)?;
+        let mut source = Source::read_for_save(version.path()).map_err(super::save::source_error)?;
+        if FileVersion::from_edit_source(version.path().to_owned(), &source)? != *version {
+            return Err(changed());
+        }
+        let samples = Self::validated_samples(&mut source)?;
+        let mut recovery = Self::new(version.path(), source, version.clone()).map_err(|_| changed())?.with_samples(samples);
+        let parsed = recovery.refresh_locked(path)?;
+        Ok((recovery, parsed))
+    }
+
+    /// After publication another writer can append a Comment or replace the file
+    /// entirely. Only adopt a journal from the recording that was just saved.
+    pub fn refresh_after_save(&mut self) -> Result<comments::Parsed, EditError> {
+        let path = self.version.path().to_owned();
+        let _lock = takm::lock_path(&path).map_err(error)?;
+        self.refresh_locked(&path)
+    }
+
+    /// Physical length for Comment labels, independent of journal appends.
+    pub fn fixed_len(&self) -> u64 {
+        if self.source.archive_digest.is_some() {
+            self.source.tail_start - takm::v2_write::comment_header(0)
+        } else if self.source.seal.is_some() {
+            self.source.tail_start - takm::SEAL_LEN
+        } else {
+            self.source.len
+        }
+    }
+
+    fn refresh_locked(&mut self, listed: &Path) -> Result<comments::Parsed, EditError> {
+        let changed = || EditError::FileChangedOnDisk;
+        let path = self.version.path();
+        let file = File::open(path).map_err(|_| changed())?;
+        let stamp = file_stamp::of(&file.metadata().map_err(|_| changed())?);
+        let expected = self.source.archive_digest.or(self.source.seal).ok_or_else(changed)?;
+        let (fixed, seal) = takm::verify_open_seal(&file).map_err(|_| changed())?;
+        if seal != expected || fixed != self.fixed_len() { return Err(changed()); }
+        let (tail, parsed) = if self.source.archive_digest.is_some() {
+            super::save::journal_start(stamp.0, fixed)?;
+            let archive = takm::v2::Archive::open(&file, stamp.0).map_err(|_| changed())?;
+            if archive.fixed_identity().ok() != Some((fixed, seal)) { return Err(changed()); }
+            let journal = archive.journal().map_err(|_| changed())?;
+            let parsed = takm::parse_journal_comments(&journal).0;
+            (journal.bytes, parsed)
+        } else {
+            let len = stamp.0.checked_sub(self.source.tail_start).ok_or_else(changed)?;
+            let mut tail = Vec::new();
+            let len = usize::try_from(len).map_err(error)?;
+            tail.try_reserve_exact(len).map_err(error)?;
+            tail.resize(len, 0);
+            tak::fast_read::read_exact_at(&file, &mut tail, self.source.tail_start).map_err(|_| changed())?;
+            let parsed = comments::parse(&String::from_utf8_lossy(&tail));
+            (tail, parsed)
+        };
+        // A rename during a long hash leaves the original handle readable.
+        let current = File::open(listed).map_err(|_| changed())?;
+        if std::fs::canonicalize(listed).ok().as_deref() != Some(path)
+            || file_stamp::number(&file).map_err(error)? != file_stamp::number(&current).map_err(error)?
+            || file_stamp::of(&current.metadata().map_err(error)?) != stamp {
+            return Err(changed());
+        }
+        self.stamp = stamp;
+        self.tail = tail;
+        Ok(parsed)
+    }
+
     pub fn creation(&self) -> &Arc<CreationStreams> { &self.creation }
     pub fn version(&self) -> &FileVersion { &self.version }
+
+    /// Reassemble the immutable input for marker serialization. The caller
+    /// takes the Comment journal from the verified open archive separately.
+    pub(super) fn archive_body(&self) -> Result<Source, EditError> {
+        let mut body = self.source.clone();
+        for (name, bytes) in [("Nodes.dat", self.creation.nodes()), ("Channels.dat", self.creation.channels())] {
+            let stream = body.streams.iter_mut().find(|s| s.name == name).ok_or(EditError::UnsupportedLayout)?;
+            if !stream.bytes.is_empty() || stream.map.len != bytes.len() as u64 {
+                return Err(EditError::UnsupportedLayout);
+            }
+            stream.bytes.extend_from_slice(bytes);
+        }
+        Ok(body)
+    }
 
     fn is_tak(&self) -> bool { self.source.table.is_none() }
     pub fn sample_bytes(&self) -> u64 {
@@ -250,7 +347,7 @@ impl Rescue {
         let old = parsed.comments();
         if old.list() == list { return tail; }
         if !tail.ends_with(b"\n") { tail.extend_from_slice(b"\r\n"); }
-        let label = comments::file_label(self.version.path(), self.source.len);
+        let label = comments::file_label(self.version.path(), self.fixed_len());
         let mut put = |kind, c: &comments::Comment| tail.extend_from_slice(
             comments::encode(&comments::Event::of(kind, c, time.into(), label.clone())).as_bytes());
         if list.iter().any(|c| old.id_is_ambiguous(c.id)) || old.list().iter().any(|c| old.id_is_ambiguous(c.id)) {
@@ -460,6 +557,9 @@ mod tests {
         let saved = takm::read_comments(&out).unwrap();
         assert_eq!(saved.comments().list(), list);
         assert_eq!(saved.events.len(), 5, "the history before stays");
+        assert!(saved.events[..2].iter().all(|e| e.file_a == "x"));
+        let label = comments::file_label(&open.path, open.rescue.fixed_len());
+        assert!(saved.events[2..].iter().all(|e| e.file_a == label));
         assert_eq!(open.rescue.comment_tail(&[c(1, "one"), c(2, "two")], "t"), open.rescue.tail, "no change, no line");
     }
 }

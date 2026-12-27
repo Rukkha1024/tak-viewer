@@ -91,7 +91,8 @@ impl TakViewerApp {
             return Err("진행 중인 작업이 끝난 뒤 다시 해 주세요.".into());
         }
         if files.is_empty() { return Ok(Vec::new()); }
-        let open = self.open_file_paths();
+        let mut open = self.open_file_paths();
+        open.extend(self.reserved_save_paths().map(Path::to_owned));
         let names: HashSet<_> = open.iter().map(|path| take_paths::letters_key(path)).collect();
         if let Some(file) = files.iter().find(|f| names.contains(&take_paths::letters_key(f))) {
             return Err(open_file_reason(file));
@@ -120,7 +121,7 @@ impl TakViewerApp {
                     let target = take_paths::resolved(&file);
                     if let Some(path) = open.iter().find(|path| path.starts_with(&target)
                         || take_paths::same_target(path, &file) || same_file::is_same_file(path, &file).unwrap_or(false)) {
-                        return Outcome { done: None, skipped: vec![open_file_reason(if *path == target { &file } else { path })] };
+                        return Outcome::refused(open_file_reason(if *path == target { &file } else { path }));
                     }
                 }
             }
@@ -156,7 +157,7 @@ impl TakViewerApp {
                 self.file_job = Some(job);
                 return;
             }
-            Err(TryRecvError::Disconnected) => Outcome { done: None, skipped: vec!["파일 작업이 끝나지 않았어요. 폴더를 확인해 주세요.".into()] },
+            Err(TryRecvError::Disconnected) => Outcome::refused("파일 작업이 끝나지 않았어요. 폴더를 확인해 주세요."),
         };
         let request = job.request.clone();
         self.with_result(&request, |app| app.finish_file_job(ctx, job, out));
@@ -192,7 +193,13 @@ impl TakViewerApp {
                 let (from, to) = if redo { (&mut self.history.redo, &mut self.history.undo) } else { (&mut self.history.undo, &mut self.history.redo) };
                 if let Some(done) = out.done {
                     if let Some(k) = from.iter().rposition(|action| matches!(action.as_slice(), [Part::Files(d)] if Arc::ptr_eq(d, &record))) {
-                        from.remove(k);
+                        if out.retry.is_empty() {
+                            from.remove(k);
+                        } else {
+                            // Only the restored files cross to the other stack.
+                            let pending = Change { done: Done::Trashed(out.retry), cut_clipboard: None };
+                            from[k] = vec![Part::Files(Arc::new(pending))];
+                        }
                     }
                     let label = done.label();
                     let cut_clipboard = record.cut_clipboard.clone();
