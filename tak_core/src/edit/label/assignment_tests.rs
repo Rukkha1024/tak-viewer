@@ -1,5 +1,5 @@
 use super::*;
-use crate::edit::save::{FileVersion, SaveOperation, SaveRequest, TakmSave};
+use crate::edit::save::{FileVersion, SaveRequest, TakmSave};
 use crate::edit::{EditDocument, PreparedInput};
 use crate::test_support::TempDir;
 

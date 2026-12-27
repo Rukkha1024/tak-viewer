@@ -13,7 +13,7 @@ mod streaming;
 #[cfg(test)]
 mod definition_tests;
 mod progress;
-pub use progress::{save_progress, ProgressSaved};
+pub use progress::{save_bound_progress, save_progress, ProgressSaved, ProgressSource};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 fn error(e: impl std::fmt::Display) -> EditError { EditError::Other(e.to_string()) }
@@ -112,16 +112,8 @@ pub struct SaveOutcome {
     pub version: FileVersion,
 }
 /// Only mark the written snapshot saved after success, even if newer edits exist.
-pub trait SaveOperation {
-    fn save(&self, request: SaveRequest) -> Result<SaveOutcome, EditError>;
-}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TakmSave;
-impl SaveOperation for TakmSave {
-    fn save(&self, request: SaveRequest) -> Result<SaveOutcome, EditError> {
-        save_inner(request, &Records::File(&[]), |_| Ok(()))
-    }
-}
 
 /// Where the records that marker edits do not hold come from.
 pub enum Records<'a> {
@@ -132,6 +124,11 @@ pub enum Records<'a> {
 }
 
 impl TakmSave {
+    /// A save that nothing can stop, with the records of the source file and no waiting Comments.
+    pub fn save(&self, request: SaveRequest) -> Result<SaveOutcome, EditError> {
+        save_inner(request, &Records::File(&[]), |_| Ok(()))
+    }
+
     /// Abort before replacement when a viewer discards a pending save.
     pub fn save_cancellable(&self, request: SaveRequest, records: &Records<'_>, cancelled: &std::sync::atomic::AtomicBool) -> Result<SaveOutcome, EditError> {
         save_inner(request, records, |_| {

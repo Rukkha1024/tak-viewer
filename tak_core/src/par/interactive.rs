@@ -118,7 +118,7 @@ mod windows {
         pub(super) fn above_normal() -> Self {
             const ABOVE_NORMAL: i32 = 1;
             const PRIORITY_ERROR_RETURN: i32 = i32::MAX;
-            // The pseudo-handle always refers to the current thread.
+            // SAFETY: the pseudo-handle always refers to the current thread. The calls take only it and a number.
             unsafe {
                 let thread = GetCurrentThread();
                 let old = GetThreadPriority(thread);
@@ -133,7 +133,7 @@ mod windows {
     impl Drop for Priority {
         fn drop(&mut self) {
             if let Some(old) = self.0 {
-                // The guard lives on the thread that created it.
+                // SAFETY: as above. The guard lives on the thread that created it.
                 unsafe { SetThreadPriority(GetCurrentThread(), old); }
             }
         }

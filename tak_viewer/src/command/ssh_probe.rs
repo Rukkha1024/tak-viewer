@@ -1,5 +1,6 @@
 //! Agent-only opt-in probe. Every network operation goes through the real app's SSH worker.
 use crate::{app::TakViewerApp, headless, shot, ssh::parent_path, workspace};
+use crate::platform::bench_timing::ms_since;
 use eframe::egui;
 use serde_json::json;
 use std::{
@@ -71,20 +72,20 @@ impl Probe {
             parent_path(&self.path)
         }
     }
-    pub fn start(&mut self, app: &mut TakViewerApp, ctx: &egui::Context) -> Result<(), String> {
+    pub fn start(&mut self, app: &mut TakViewerApp) -> Result<(), String> {
         self.start = Instant::now();
         self.last_received = self.start;
         self.last_progress = self.start;
         if self.comment.is_some() || self.label || self.save {app.ssh_probe_enable_writes();}
-        app.ssh_probe_start(ctx, self)
+        app.ssh_probe_start(self)
     }
     fn ms(&self) -> f64 {
-        self.start.elapsed().as_secs_f64() * 1000.0
+        ms_since(self.start)
     }
     fn print(&self, stage: &str, state: &State) {
         println!(
             "{}",
-            json!({"stage":stage,"elapsed_ms":self.ms(),"connect_ms":self.connected,"list_ms":self.listed,"markers_on_screen_ms":self.markers,"open_elapsed_ms":self.opened.map(|t|t.elapsed().as_secs_f64()*1000.0),"bytes_received":state.bytes,"python_command":state.python,"markers_kept":state.markers,"preview":state.preview,"worker_running":state.workers,"note":state.error,"diagnostic":state.diagnostic})
+            json!({"stage":stage,"elapsed_ms":self.ms(),"connect_ms":self.connected,"list_ms":self.listed,"markers_on_screen_ms":self.markers,"open_elapsed_ms":self.opened.map(ms_since),"bytes_received":state.bytes,"python_command":state.python,"markers_kept":state.markers,"preview":state.preview,"worker_running":state.workers,"note":state.error,"diagnostic":state.diagnostic})
         );
     }
     /// Agent-only sequence: ordinary marker open -> normal Escape cancellation ->
@@ -554,7 +555,7 @@ pub fn run_workspace(args: &[String]) -> i32 {
             let size = [(1600.0 * ppp).round() as usize, (960.0 * ppp).round() as usize];
             let primitives = ctx.tessellate(out.shapes, ppp);
             let image = crate::pictures::soft_render::paint(&primitives, &textures, size, ppp, egui::Color32::from_rgb(8, 8, 8));
-            let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let rgba = crate::pictures::pixels::rgba_bytes(&image);
             if let Err(message) = shot::save_png(&output, size[0], size[1], &rgba) { eprintln!("{message}"); code = 1; }
             break;
         }

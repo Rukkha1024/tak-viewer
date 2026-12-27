@@ -13,9 +13,10 @@ pub(in crate::app) fn reset_identity_fallbacks() { FILE_IDENTITY_FALLBACKS.with(
 #[cfg(test)]
 pub(in crate::app) fn identity_fallbacks() -> usize { FILE_IDENTITY_FALLBACKS.with(std::cell::Cell::get) }
 
-fn file_identity(path: &Path) -> PathBuf {
+/// Asks the disk.
+pub(in crate::app) fn file_identity(path: &Path) -> PathBuf {
     #[cfg(test)] FILE_IDENTITY_FALLBACKS.with(|count| count.set(count.get() + 1));
-    tak_core::takm::canonical_target(path).unwrap_or_else(|_| path.to_path_buf())
+    tak_core::take_paths::resolved(path)
 }
 
 #[derive(Clone)]
@@ -44,9 +45,7 @@ impl TakViewerApp {
     }
 
     pub(crate) fn shot_tabs_ready(&self, count: usize) -> bool {
-        self.views.iter().chain(self.layout_tabs.tabs().iter()
-            .filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter()))
-            .filter(|view| view.data.is_some()).count() == count
+        self.live_views().filter(|view| view.data.is_some()).count() == count
     }
 
     /// A fresh open resolves its requested path once. Bound views are identified by the
@@ -69,21 +68,12 @@ impl TakViewerApp {
         if let Some((candidate, identity)) = self.identity_candidate.borrow().as_ref() {
             if candidate == path { return identity.clone(); }
         }
-        for view in &self.views {
-            if let Some(identity) = view.bound_identity(path).or_else(|| view.overlay_bound_identity(path)) {
-                return identity;
-            }
-        }
-        for tab in self.layout_tabs.tabs() {
-            if let Some(runtime) = &tab.layout {
-                for view in &runtime.views {
-                    if let Some(identity) = view.bound_identity(path).or_else(|| view.overlay_bound_identity(path)) {
-                        return identity;
-                    }
-                }
-            }
-        }
-        file_identity(path)
+        self.bound_in_views(path).unwrap_or_else(|| file_identity(path))
+    }
+
+    /// The identity some live view already read `path` under. Never asks the disk.
+    pub(in crate::app) fn bound_in_views(&self, path: &Path) -> Option<PathBuf> {
+        self.live_views().find_map(|view| view.bound_identity(path).or_else(|| view.overlay_bound_identity(path)))
     }
 
     pub(in crate::app) fn bound_primary_identity(view: &View, path: &Path) -> PathBuf {
@@ -92,6 +82,15 @@ impl TakViewerApp {
 
     pub(in crate::app) fn bound_overlay_identity(view: &View, path: &Path) -> PathBuf {
         view.overlay_bound_identity(path).unwrap_or_else(|| file_identity(path))
+    }
+
+    /// The view shows, reads or waits for the file `wanted`.
+    fn shows_identity(view: &View, wanted: &Path) -> bool {
+        view.shared_target().is_some_and(|path| Self::bound_primary_identity(view, &path) == wanted)
+    }
+
+    fn waits_for_identity(view: &View, wanted: &Path) -> bool {
+        view.waiting_shared_path().is_some_and(|path| Self::bound_primary_identity(view, path) == wanted)
     }
 
     fn finish_layout_playback(&mut self) {
@@ -125,9 +124,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn open_file_identities(&self, _exclude_active_slot: Option<usize>) -> HashSet<PathBuf> {
         let mut files = HashSet::new();
-        let hidden = self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref())
-            .flat_map(|runtime| runtime.views.iter());
-        for view in self.views.iter().chain(hidden) { Self::add_view_file_identities(view, &mut files); }
+        for view in self.live_views() { Self::add_view_file_identities(view, &mut files); }
         if let Some((_, destination)) = self.takm_reserved_replacement() { files.insert(destination); }
         files
     }
@@ -156,26 +153,20 @@ impl TakViewerApp {
 
     pub(in crate::app) fn file_has_other_view(&self, slot: usize, path: &Path) -> bool {
         let id = self.known_identity(path);
-        self.views.iter().enumerate().any(|(k, view)| k != slot && view.shared_target().is_some_and(|p| Self::bound_primary_identity(view, &p) == id))
-            || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).any(|runtime| {
-                runtime.views.iter().any(|view| view.shared_target().is_some_and(|p| Self::bound_primary_identity(view, &p) == id))
-            })
+        self.other_views(slot).any(|view| Self::shows_identity(view, &id))
     }
 
     /// Read-only lookup in the same source order as `find_shared_file`. A source with no
     /// wrapper yet still exposes its document identity without allocating or publishing.
     fn retained_adoption_ready(&self, retained: &View, path: &Path) -> Option<bool> {
         let wanted = self.known_identity(path);
-        let live = || self.views.iter().chain(self.layout_tabs.tabs().iter()
-            .filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter()));
-        for source in live() {
-            if source.shared_target().is_some_and(|p| Self::bound_primary_identity(source, &p) == wanted)
-                && source.waiting_shared_path().is_none() {
+        for source in self.live_views() {
+            if Self::shows_identity(source, &wanted) && source.waiting_shared_path().is_none() {
                 if let Some(ready) = retained.can_adopt_from_view(source) { return Some(ready); }
             }
         }
-        for owner in live().flat_map(View::overlay_owners) {
-            if owner.shared_target().is_some_and(|p| Self::bound_primary_identity(owner, &p) == wanted) {
+        for owner in self.live_views().flat_map(View::overlay_owners) {
+            if Self::shows_identity(owner, &wanted) {
                 if let Some(ready) = retained.can_adopt_from_view(owner) { return Some(ready); }
             }
         }
@@ -250,107 +241,75 @@ impl TakViewerApp {
     }
 
     /// Move a shared document's running workers to a surviving view before its owner closes.
-    pub(in crate::app) fn handoff_shared_owner(&mut self, slot: usize, outside_tab: bool) -> bool {
-        let Some(document) = self.views[slot].document_id() else { return false };
-        if let Some(other) = (!outside_tab).then(|| self.views.iter().enumerate().find_map(|(index, view)| {
-            (index != slot && view.document_id() == Some(document)).then_some(index)
-        })).flatten() {
-            if self.marker_ui[slot].has_pending_work() && self.marker_ui[other].has_pending_work() { return false; }
-            let (source, target) = if slot < other {
-                let (left, right) = self.views.split_at_mut(other);
-                (&mut left[slot], &mut right[0])
-            } else {
-                let (left, right) = self.views.split_at_mut(slot);
-                (&mut right[0], &mut left[other])
-            };
-            let needs_transfer = source.owns_shared_file_work();
-            if needs_transfer && !source.transfer_shared_loads(target) { return false; }
-            let target_id = target.file_id;
-            let (source_ui, target_ui) = if slot < other {
-                let (left, right) = self.marker_ui.split_at_mut(other);
-                (&mut left[slot], &mut right[0])
-            } else {
-                let (left, right) = self.marker_ui.split_at_mut(slot);
-                (&mut right[0], &mut left[other])
-            };
-            source_ui.transfer_work_to(target_ui, target_id);
-            return true;
+    /// The first view of the document decides, also when it cannot take them.
+    pub(in crate::app) fn handoff_shared_owner(&mut self, slot: usize) -> bool {
+        fn hand_over(source: &mut View, source_ui: &mut marker_edit::MarkerUi, target: &mut View, target_ui: &mut marker_edit::MarkerUi) -> bool {
+            if source_ui.has_pending_work() && target_ui.has_pending_work() { return false; }
+            if source.owns_shared_file_work() && !source.transfer_shared_loads(target) { return false; }
+            source_ui.transfer_work_to(target_ui, target.file_id);
+            true
         }
-        for tab in self.layout_tabs.tabs_mut() {
-            let Some(runtime) = &mut tab.layout else { continue };
-            for other in 0..MAX_VIEWS {
-                if runtime.views[other].document_id() != Some(document) { continue; }
-                if self.marker_ui[slot].has_pending_work() && runtime.marker_ui[other].has_pending_work() { return false; }
-                let needs_transfer = self.views[slot].owns_shared_file_work();
-                if needs_transfer && !self.views[slot].transfer_shared_loads(&mut runtime.views[other]) { return false; }
-                let target_id = runtime.views[other].file_id;
-                self.marker_ui[slot].transfer_work_to(&mut runtime.marker_ui[other], target_id);
-                return true;
+        let Some(document) = self.views[slot].document_id() else { return false };
+        let (source, mut others) = view_walk::split_out(&mut self.views, slot);
+        let (source_ui, mut other_uis) = view_walk::split_out(&mut self.marker_ui, slot);
+        if let Some((other, target)) = others.find(|(_, view)| view.document_id() == Some(document)) {
+            let (_, target_ui) = other_uis.find(|(index, _)| *index == other).expect("one work list per view");
+            return hand_over(source, source_ui, target, target_ui);
+        }
+        for (_, layout) in view_walk::hidden_mut(&mut self.layout_tabs) {
+            if let Some((target, target_ui)) = layout.views.iter_mut().zip(&mut layout.marker_ui).find(|(view, _)| view.document_id() == Some(document)) {
+                return hand_over(source, source_ui, target, target_ui);
             }
         }
         false
     }
 
     /// Transfer the only deferred reader from a closing primary to a surviving overlay.
-    pub(in crate::app) fn handoff_primary_to_overlay(&mut self, slot: usize, outside_tab: bool) -> bool {
+    pub(in crate::app) fn handoff_primary_to_overlay(&mut self, slot: usize) -> bool {
         let Some(document) = self.views[slot].document_id() else { return false };
         if self.marker_ui[slot].has_pending_work() { return false; }
-        if !outside_tab {
-            for other in 0..MAX_VIEWS {
-                if other == slot || self.views[other].overlay_index(document).is_none() { continue; }
-                let (source, target) = if slot < other {
-                    let (left, right) = self.views.split_at_mut(other); (&mut left[slot], &mut right[0])
-                } else {
-                    let (left, right) = self.views.split_at_mut(slot); (&mut right[0], &mut left[other])
-                };
-                if source.transfer_primary_work_to_overlay(target) { return true; }
-            }
-        }
-        for tab in self.layout_tabs.tabs_mut() {
-            let Some(runtime) = &mut tab.layout else { continue };
-            for target in &mut runtime.views {
-                if target.overlay_index(document).is_some() && self.views[slot].transfer_primary_work_to_overlay(target) { return true; }
-            }
-        }
-        false
+        let (source, others) = view_walk::split_out(&mut self.views, slot);
+        let hidden = view_walk::hidden_mut(&mut self.layout_tabs).flat_map(|(_, layout)| &mut layout.views);
+        others.map(|(_, view)| view).chain(hidden)
+            .any(|target| target.overlay_index(document).is_some() && source.transfer_primary_work_to_overlay(target))
     }
 
-    pub(in crate::app) fn has_other_overlay_for_primary(&self, slot: usize, outside_tab: bool) -> bool {
+    pub(in crate::app) fn has_other_overlay_for_primary(&self, slot: usize) -> bool {
         let Some(document) = self.views[slot].document_id() else { return false };
-        (!outside_tab && self.views.iter().enumerate().any(|(other, view)| other != slot && view.overlay_index(document).is_some()))
-            || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter())
-                .any(|view| view.overlay_index(document).is_some())
+        self.other_views(slot).any(|view| view.overlay_index(document).is_some())
     }
 
-    pub(in crate::app) fn has_other_reference_for_overlay(&self, slot: usize, outside_tab: bool) -> bool {
+    pub(in crate::app) fn has_other_reference_for_overlay(&self, slot: usize) -> bool {
         self.views[slot].overlay_owners().filter_map(View::document_id).any(|document| {
-            (!outside_tab && self.views.iter().enumerate().any(|(other, view)| other != slot
-                && (view.document_id() == Some(document) || view.overlay_index(document).is_some())))
-                || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.views.iter())
-                    .any(|view| view.document_id() == Some(document) || view.overlay_index(document).is_some())
+            self.other_views(slot).any(|view| view.document_id() == Some(document) || view.overlay_index(document).is_some())
         })
     }
 
     /// Restore exactly the view that was moved to reopen history by a close action.
     pub(in crate::app) fn restore_closed_view_for_history(&mut self, ctx: &egui::Context, tab: TabId, slot: usize, path: &Path, file_id: usize) -> bool {
-        let item = self.layout_tabs.take_closed_where(|item| match item {
-            ClosedItem::View { tab_id, index, view } => *tab_id == tab && *index == slot
-                && view.view.file_id == file_id && view.view.target() == Some(path),
-            _ => false,
-        });
-        let Some(ClosedItem::View { tab_id, index, view: mut closed }) = item else { return false };
-        if closed.marker_ui.has_pending_work() || !self.reconcile_retained_view(&mut closed.view) {
-            if self.notice.is_none() { self.notice = Some("닫힌 화면의 편집이나 저장이 아직 끝나지 않았어요.".into()); }
-            let evicted = self.layout_tabs.remember_closed(ClosedItem::View { tab_id, index, view: closed });
-            drop_later(evicted);
-            return false;
-        }
-        closed.view.sync_shared();
-        drop_later(Some(std::mem::replace(&mut self.views[slot], closed.view)));
-        drop_later(Some(std::mem::replace(&mut self.marker_ui[slot], closed.marker_ui)));
+        let key = view_walk::ClosedKey { tab: Some(tab), slot, file_id, path: Some(path) };
+        let item = self.layout_tabs.take_closed_where(|item| key.find(item).is_some());
+        let Some(ClosedItem::View { tab_id, index, view }) = item else { return false };
+        let Some(closed) = self.admit_closed_view(tab_id, index, view) else { return false };
+        self.install_closed_view(ctx, slot, closed.view, closed.marker_ui);
+        true
+    }
+
+    /// A view from the reopen history joins the live document of its file. One with unfinished
+    /// work goes back into the history, and the notice says why.
+    fn admit_closed_view(&mut self, tab_id: TabId, index: usize, mut closed: ClosedLayoutView) -> Option<ClosedLayoutView> {
+        if !closed.marker_ui.has_pending_work() && self.reconcile_retained_view(&mut closed.view) { return Some(closed); }
+        if self.notice.is_none() { self.notice = Some("닫힌 화면의 편집이나 저장이 아직 끝나지 않았어요.".into()); }
+        drop_later(self.layout_tabs.remember_closed(ClosedItem::View { tab_id, index, view: closed }));
+        None
+    }
+
+    fn install_closed_view(&mut self, ctx: &egui::Context, slot: usize, mut view: View, marker_ui: marker_edit::MarkerUi) {
+        view.sync_shared();
+        drop_later(Some(std::mem::replace(&mut self.views[slot], view)));
+        drop_later(Some(std::mem::replace(&mut self.marker_ui[slot], marker_ui)));
         self.handoff_closed_file_work(slot);
         self.resume_reopened_overlay_reads(ctx, slot);
-        true
     }
 
     /// Return a view to the same reopen history when a close is redone.
@@ -369,17 +328,10 @@ impl TakViewerApp {
     /// Find an already-loaded copy; the returned handle shares both data and edit document.
     pub(in crate::app) fn find_shared_file(&mut self, path: &Path, exclude: usize) -> Option<views::SharedFile> {
         let wanted = self.known_identity(path);
-        for (slot, view) in self.views.iter_mut().enumerate() {
-            if slot != exclude && view.shared_target().is_some_and(|p| Self::bound_primary_identity(view, &p) == wanted) && view.waiting_shared_path().is_none() {
+        let own = self.view_place(exclude);
+        for (place, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+            if place != own && Self::shows_identity(view, &wanted) && view.waiting_shared_path().is_none() {
                 if let Some(shared) = view.shared_file() { return Some(shared); }
-            }
-        }
-        for tab in self.layout_tabs.tabs_mut() {
-            let Some(runtime) = &mut tab.layout else { continue };
-            for view in &mut runtime.views {
-                if view.shared_target().is_some_and(|p| Self::bound_primary_identity(view, &p) == wanted) && view.waiting_shared_path().is_none() {
-                    if let Some(shared) = view.shared_file() { return Some(shared); }
-                }
             }
         }
         if let Some(shared) = self.find_shared_overlay_file(path) { return Some(shared); }
@@ -391,29 +343,12 @@ impl TakViewerApp {
     /// the new reader may restore after its independent source stamp proves unchanged.
     pub(in crate::app) fn find_retained_document(&mut self, path: &Path) -> Option<views::RetainedDocument> {
         let wanted = self.known_identity(path);
-        let candidate = |view: &View| {
-            view.shared_target().filter(|p| Self::bound_primary_identity(view, p) == wanted)
-                .and_then(|_| view.retained_document())
-        };
-        for item in self.layout_tabs.closed_items_mut().rev() {
-            match item {
-                ClosedItem::View { view: closed, .. } => {
-                    if !closed.marker_ui.has_pending_work() {
-                        if let Some(candidate) = candidate(&closed.view) { return Some(candidate); }
-                    }
-                    if let Some(candidate) = closed.view.overlay_owners().find_map(candidate) { return Some(candidate); }
-                }
-                ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
-                ClosedItem::Tab(closed) => {
-                    let Some(runtime) = &mut closed.tab.layout else { continue };
-                    for (slot, view) in runtime.views.iter().enumerate() {
-                        if !runtime.marker_ui[slot].has_pending_work() {
-                            if let Some(candidate) = candidate(view) { return Some(candidate); }
-                        }
-                        if let Some(candidate) = view.overlay_owners().find_map(candidate) { return Some(candidate); }
-                    }
-                }
+        let candidate = |view: &View| Self::shows_identity(view, &wanted).then(|| view.retained_document()).flatten();
+        for (view, ui) in self.layout_tabs.closed_items_mut().rev().flat_map(view_walk::closed_views_mut) {
+            if !ui.has_pending_work() {
+                if let Some(candidate) = candidate(view) { return Some(candidate); }
             }
+            if let Some(candidate) = view.overlay_owners().find_map(candidate) { return Some(candidate); }
         }
         None
     }
@@ -423,33 +358,22 @@ impl TakViewerApp {
     pub(in crate::app) fn handoff_closed_file_work(&mut self, slot: usize) {
         let primary = self.views[slot].document_id();
         if primary.is_none() && !self.views[slot].has_overlays() { return; }
-        for item in self.layout_tabs.closed_items_mut().rev() {
-            let mut transfer = |source: &mut View| {
-                if source.owns_shared_file_work() {
-                    if source.document_id().is_some() && source.document_id() == primary {
-                        source.transfer_shared_loads(&mut self.views[slot]);
-                    } else {
-                        source.transfer_primary_work_to_overlay(&mut self.views[slot]);
-                    }
-                }
-                source.transfer_overlay_work_to(&mut self.views[slot]);
-            };
-            match item {
-                ClosedItem::View { view: closed, .. } => transfer(&mut closed.view),
-                ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
-                ClosedItem::Tab(closed) => {
-                    if let Some(runtime) = &mut closed.tab.layout { for view in &mut runtime.views { transfer(view); } }
+        for (source, _) in self.layout_tabs.closed_items_mut().rev().flat_map(view_walk::closed_views_mut) {
+            if source.owns_shared_file_work() {
+                if source.document_id().is_some() && source.document_id() == primary {
+                    source.transfer_shared_loads(&mut self.views[slot]);
+                } else {
+                    source.transfer_primary_work_to_overlay(&mut self.views[slot]);
                 }
             }
+            source.transfer_overlay_work_to(&mut self.views[slot]);
         }
     }
 
     pub(in crate::app) fn file_is_loading_elsewhere(&self, path: &Path, exclude: usize) -> bool {
         let wanted = self.known_identity(path);
         let matches = |view: &View| view.loading.as_ref().is_some_and(|(p, _)| Self::bound_primary_identity(view, p) == wanted);
-        self.views.iter().enumerate().any(|(slot, view)| slot != exclude && matches(view))
-            || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).any(|runtime| runtime.views.iter().any(matches))
-            || self.overlay_file_is_loading(path)
+        self.other_views(exclude).any(matches) || self.overlay_file_is_loading(path)
     }
 
     /// The original read finished: attach all waiting views without another file read.
@@ -464,38 +388,19 @@ impl TakViewerApp {
         let blocked: HashSet<_> = self.overlay_marker_ui.iter().filter(|(_, ui)| ui.has_pending_work()).map(|(id, _)| *id).collect();
         let reconcile = |view: &mut View| {
             if !view.document_id().is_some_and(|id| blocked.contains(&id))
-                && view.shared_target().is_some_and(|p| Self::bound_primary_identity(view, &p) == wanted)
+                && Self::shows_identity(view, &wanted)
                 && view.adopt_shared_preserving_state(shared.clone(), now) {
                 view.cancel_load();
             }
         };
-        for item in self.layout_tabs.closed_items_mut() {
-            match item {
-                ClosedItem::View { view: closed, .. } => {
-                    if !closed.marker_ui.has_pending_work() { reconcile(&mut closed.view); }
-                    for owner in closed.view.overlay_owners_mut() { reconcile(owner); }
-                }
-                ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
-                ClosedItem::Tab(closed) => {
-                    if let Some(runtime) = &mut closed.tab.layout {
-                        for (slot, view) in runtime.views.iter_mut().enumerate() {
-                            if !runtime.marker_ui[slot].has_pending_work() { reconcile(view); }
-                            for owner in view.overlay_owners_mut() { reconcile(owner); }
-                        }
-                    }
-                }
-            }
+        for (view, ui) in self.layout_tabs.closed_items_mut().flat_map(view_walk::closed_views_mut) {
+            if !ui.has_pending_work() { reconcile(view); }
+            for owner in view.overlay_owners_mut() { reconcile(owner); }
         }
-        let attach = |view: &mut View, next: &mut usize| {
-            if view.waiting_shared_path().is_some_and(|p| Self::bound_primary_identity(view, p) == wanted) {
-                *next += 1;
-                drop_later(view.show_shared_file(shared.clone(), *next, speed, now));
-            }
-        };
-        for view in &mut self.views { attach(view, &mut self.next_file_id); }
-        for tab in self.layout_tabs.tabs_mut() {
-            if let Some(runtime) = &mut tab.layout {
-                for view in &mut runtime.views { attach(view, &mut self.next_file_id); }
+        for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+            if Self::waits_for_identity(view, &wanted) {
+                self.next_file_id += 1;
+                drop_later(view.show_shared_file(shared.clone(), self.next_file_id, speed, now));
             }
         }
         self.discard_identity_candidate_for(path);
@@ -504,12 +409,8 @@ impl TakViewerApp {
     /// A failed shared read must release every duplicate waiter; none may spin forever.
     pub(in crate::app) fn fail_shared_waiters(&mut self, path: &Path) {
         let wanted = self.known_identity(path);
-        let clear = |view: &mut View| {
-            if view.waiting_shared_path().is_some_and(|p| Self::bound_primary_identity(view, p) == wanted) { view.clear_shared_wait(); }
-        };
-        for view in &mut self.views { clear(view); }
-        for tab in self.layout_tabs.tabs_mut() {
-            if let Some(runtime) = &mut tab.layout { for view in &mut runtime.views { clear(view); } }
+        for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+            if Self::waits_for_identity(view, &wanted) { view.clear_shared_wait(); }
         }
         self.discard_identity_candidate_for(path);
     }
@@ -526,32 +427,15 @@ impl TakViewerApp {
         let wanted = self.known_identity(path);
         #[cfg(test)]
         let hold_loads = self.hold_loads;
-        for view in &mut self.views {
-            if view.waiting_shared_path().is_some_and(|p| Self::bound_primary_identity(view, p) == wanted) {
-                let restore = view.restore.clone();
-                if let Some(path) = view.clear_shared_wait() {
-                    #[cfg(test)]
-                    if hold_loads { view.hold_load(path, restore); view.set_pending_identity(wanted.clone()); return; }
-                    view.start_primary_load(ctx, path, restore);
-                    view.set_pending_identity(wanted.clone());
-                }
-                return;
+        for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+            if !Self::waits_for_identity(view, &wanted) { continue; }
+            if let Some((path, restore)) = view.take_shared_wait() {
+                #[cfg(test)]
+                if hold_loads { view.hold_load(path, restore); view.set_pending_identity(wanted); return; }
+                view.start_primary_load(ctx, path, restore);
+                view.set_pending_identity(wanted);
             }
-        }
-        for tab in self.layout_tabs.tabs_mut() {
-            let Some(runtime) = &mut tab.layout else { continue };
-            for view in &mut runtime.views {
-                if view.waiting_shared_path().is_some_and(|p| Self::bound_primary_identity(view, p) == wanted) {
-                    let restore = view.restore.clone();
-                    if let Some(path) = view.clear_shared_wait() {
-                        #[cfg(test)]
-                        if hold_loads { view.hold_load(path, restore); view.set_pending_identity(wanted.clone()); return; }
-                        view.start_primary_load(ctx, path, restore);
-                        view.set_pending_identity(wanted.clone());
-                    }
-                    return;
-                }
-            }
+            return;
         }
         self.promote_overlay_waiter(ctx, path);
     }
@@ -603,25 +487,19 @@ impl TakViewerApp {
             || (self.typing(ctx) && self.dirty_prompt.is_none()) || ctx.input(|input| input.pointer.any_down()) { return; }
         let pending = self.hidden_marker_tabs();
         if pending.is_empty() { return; }
-        let Some(original) = self.layout_tabs.active_id() else { return };
+        if self.layout_tabs.active_id().is_none() { return; }
         self.observe(true);
-        let reveal = self.explorer.reveal.clone();
-        let focused = self.focused_tab;
-        let strip = self.type_strip.take();
         // A save belonging to a hidden sibling must finish even while a dirty dialog is open.
         // Keep the dialog out of the temporary runtime and complete it only after returning.
         let prompt = self.dirty_prompt.take();
         for id in pending {
-            if !self.switch_layout_tab_internal(id) { continue; }
-            self.observe(false);
-            self.poll_marker_jobs(ctx);
-            self.poll_marker_saves(ctx);
+            self.visit_layout_tab(id, |app| {
+                app.observe(false);
+                app.poll_marker_jobs(ctx);
+                app.poll_marker_saves(ctx);
+            });
         }
-        self.switch_layout_tab_internal(original);
         self.observe(false);
-        self.explorer.reveal = reveal;
-        self.focused_tab = focused;
-        self.type_strip = strip;
         if let Some(mut prompt) = prompt {
             if self.overlay_prompt().is_some() { self.dirty_prompt = Some(prompt); return; }
             self.views[prompt.slot].sync_shared();
@@ -691,11 +569,9 @@ impl TakViewerApp {
             runtime.layout = dock::valid_editor_layout(&saved_tab.layout);
             runtime.active = usize::from(saved_tab.active).min(MAX_VIEWS - 1);
             runtime.graph_boxes = saved_tab.graph_boxes;
-            runtime.graph_boxes.resize(MAX_VIEWS, GraphBox::default());
             runtime.plate_boxes = saved_tab.plate_boxes;
-            runtime.plate_boxes.resize(MAX_VIEWS, GraphBox::default());
             runtime.plate_channels = saved_tab.plate_channels;
-            runtime.plate_channels.resize(MAX_VIEWS, LaneSet::default());
+            super::panes::fit_graph_places(&mut runtime.graph_boxes, &mut runtime.plate_boxes, &mut runtime.plate_channels);
             self.install_layout_runtime(runtime);
             let open = self.open_views();
             for item in saved_tab.views {
@@ -704,8 +580,8 @@ impl TakViewerApp {
                 let path = PathBuf::from(item.path);
                 if !open.contains(&slot) || remote_ui::is_remote_key(&path) || !path.is_file() { continue; }
                 self.open_in(ctx, slot, path);
-                let older = self.views[slot].restore.take();
-                self.views[slot].restore = match own { Some(own) => Some(own.with_camera_of(older)), None => older };
+                let older = self.views[slot].restore.spot.take();
+                self.views[slot].restore.spot = match own { Some(own) => Some(own.with_camera_of(older)), None => older };
             }
             // Missing files do not create phantom 3D views.
             for slot in self.open_views() {
@@ -753,9 +629,6 @@ impl TakViewerApp {
 
     /// Take the active layout out of the app without copying view data or cancelling jobs.
     fn take_layout_runtime(&mut self) -> LayoutRuntime {
-        if self.settings.scene.anatomy {
-            for view in &mut self.views { drop_later(view.anatomy.take()); }
-        }
         LayoutRuntime {
             views: std::mem::replace(&mut self.views, std::array::from_fn(|_| View::default())),
             marker_ui: std::mem::replace(&mut self.marker_ui, std::array::from_fn(|_| marker_edit::MarkerUi::default())),
@@ -767,22 +640,29 @@ impl TakViewerApp {
         }
     }
 
-    fn install_layout_runtime(&mut self, mut runtime: LayoutRuntime) {
-        for view in &mut runtime.views {
-            view.sync_shared();
-            // A hidden tab does no playback stepping; resume at the last shown frame.
-            if view.pb.playing { view.pb.set_frame(view.pb.frame, self.layout_time); }
-        }
+    /// Put a tab's own things into the app and nothing more. `install_layout_runtime` also goes there.
+    fn put_layout_runtime(&mut self, mut runtime: LayoutRuntime) {
+        for view in &mut runtime.views { view.sync_shared(); }
         dock::set_editor_layout(&mut self.dock, &runtime.layout);
         self.views = runtime.views;
-        self.view_picks.clear();
         self.marker_ui = runtime.marker_ui;
         self.settings.graph_boxes = runtime.graph_boxes;
         self.settings.plate_boxes = runtime.plate_boxes;
         self.settings.plate_channels = runtime.plate_channels;
         let open = self.open_views();
         self.active = if open.contains(&runtime.active) { runtime.active } else { open.first().copied().unwrap_or(0) };
-        if !open.is_empty() { self.activate(self.active); }
+    }
+
+    /// Enter a tab: the keyboard and the Explorer follow its active view, playback resumes, and
+    /// what pointed into the tab before ends.
+    fn install_layout_runtime(&mut self, runtime: LayoutRuntime) {
+        self.put_layout_runtime(runtime);
+        for view in &mut self.views {
+            // A hidden tab does no playback stepping; resume at the last shown frame.
+            if view.pb.playing { view.pb.set_frame(view.pb.frame, self.layout_time); }
+        }
+        self.view_picks.clear();
+        if !self.open_views().is_empty() { self.activate(self.active); }
         self.focused_tab = self.dock.find_active_focused().map(|(_, p)| *p);
         self.explorer.reveal = self.views[self.active].target().map(Path::to_path_buf);
         self.hold = None;
@@ -790,13 +670,44 @@ impl TakViewerApp {
         self.comment_edit = None;
     }
 
+    /// Leave the active tab.
     fn stash_layout_runtime(&mut self) {
+        if self.layout_tabs.active_id().is_none() { return; }
+        if self.settings.scene.anatomy {
+            for view in &mut self.views { drop_later(view.anatomy.take()); }
+        }
+        self.park_layout_runtime();
+    }
+
+    fn park_layout_runtime(&mut self) {
         let Some(id) = self.layout_tabs.active_id() else { return };
         let runtime = self.take_layout_runtime();
         if let Some(tab) = self.layout_tabs.tab_mut(id) { tab.layout = Some(runtime); }
     }
 
-    /// Switch without recording an action. Undo/redo calls this directly.
+    /// Work of a tab out of sight runs where its views stand in the app, then the tab in front is
+    /// back as it was. Nobody enters or leaves a tab: playback, picked tags, focused panel, body and
+    /// type strip in front go on. For workers only, `run` opens, closes and moves nothing.
+    pub(in crate::app) fn visit_layout_tab(&mut self, id: TabId, run: impl FnOnce(&mut Self)) {
+        let Some(front) = self.layout_tabs.active_id() else { return };
+        if front == id { return run(self); }
+        if self.layout_tabs.tab(id).is_none() { return; }
+        // Putting the views back would give the keyboard to one of them.
+        let dock = self.dock.clone();
+        self.swap_layout_tab(id);
+        run(self);
+        self.swap_layout_tab(front);
+        self.dock = dock;
+    }
+
+    fn swap_layout_tab(&mut self, id: TabId) {
+        self.park_layout_runtime();
+        self.layout_tabs.activate(id);
+        let runtime = self.layout_tabs.active_mut().and_then(|tab| tab.layout.take()).unwrap_or_default();
+        self.put_layout_runtime(runtime);
+    }
+
+    /// Enter a tab without recording an action. Undo/redo calls this directly.
     pub(in crate::app) fn switch_layout_tab_internal(&mut self, id: TabId) -> bool {
         if self.layout_tabs.active_id() == Some(id) || self.layout_tabs.tab(id).is_none() { return false; }
         self.stash_layout_runtime();
@@ -834,7 +745,7 @@ impl TakViewerApp {
             other.layout = original.clone();
             other.active = *active;
         }
-        if let Some(failure) = self.window_failures.remove(&(from, slot)) { self.window_failures.insert((to, slot), failure); }
+        if let Some(failure) = self.window.failures.remove(&(from, slot)) { self.window.failures.insert((to, slot), failure); }
         self.relocate_remote_reads(from, to, slot);
         self.switch_layout_tab_internal(to);
         self.editor_selection.retain(&self.editor_rows());
@@ -917,7 +828,7 @@ impl TakViewerApp {
                 self.prepare_close_remote_view(slot);
                 if let Some(path) = remote { self.pending_shared_promotions.push(path); }
                 if let Some(path) = self.views[slot].loading.as_ref().map(|(path, _)| path.clone()) {
-                    let restore = self.views[slot].target_spot();
+                    let restore = self.views[slot].take_restore();
                     let identity = Self::bound_primary_identity(&self.views[slot], &path);
                     self.views[slot].wait_for_shared(path.clone(), restore);
                     self.views[slot].set_pending_identity(identity);
@@ -968,21 +879,8 @@ impl TakViewerApp {
         }
     }
 
-    pub(in crate::app) fn path_in_other_tab(&self, id: TabId, path: &Path) -> bool {
-        let wanted = self.known_identity(path);
-        self.layout_tabs.tabs().iter().any(|tab| {
-            if tab.id == id { return false; }
-            let views = if Some(tab.id) == self.layout_tabs.active_id() { Some(&self.views) } else { tab.layout.as_ref().map(|runtime| &runtime.views) };
-            views.is_some_and(|views| views.iter().any(|v| v.shared_target().is_some_and(|p| Self::bound_primary_identity(v, &p) == wanted)))
-        })
-    }
-
     pub(in crate::app) fn step_layout_tab(&mut self, delta: isize) {
-        let tabs = self.layout_tabs.tabs();
-        let Some(index) = tabs.iter().position(|tab| Some(tab.id) == self.layout_tabs.active_id()) else { return };
-        if tabs.is_empty() { return; }
-        let next = (index as isize + delta).rem_euclid(tabs.len() as isize) as usize;
-        self.switch_layout_tab(tabs[next].id);
+        if let Some(id) = self.layout_tabs.neighbour(delta) { self.switch_layout_tab(id); }
     }
 
     pub(in crate::app) fn layout_strip_action(&mut self, _ctx: &egui::Context, action: layout_tabs::TabAction) {
@@ -1009,6 +907,7 @@ impl TakViewerApp {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn reopen_layout_item(&mut self) { self.reopen_layout_item_with_context(&egui::Context::default()); }
 
     pub(in crate::app) fn reopen_layout_item_with_context(&mut self, ctx: &egui::Context) {
@@ -1056,23 +955,16 @@ impl TakViewerApp {
                     return;
                 };
                 self.observe(true);
-                let Some(ClosedItem::View { tab_id, index, view: mut closed }) = self.layout_tabs.pop_closed() else {
+                let admitted = match self.layout_tabs.pop_closed() {
+                    Some(ClosedItem::View { tab_id, index, view }) => self.admit_closed_view(tab_id, index, view),
+                    _ => None,
+                };
+                let Some(closed) = admitted else {
                     if let Some(before) = before_active { self.switch_layout_tab_internal(before); self.observe(false); }
                     return;
                 };
-                if closed.marker_ui.has_pending_work() || !self.reconcile_retained_view(&mut closed.view) {
-                    if self.notice.is_none() { self.notice = Some("닫힌 화면의 편집이나 저장이 아직 끝나지 않았어요.".into()); }
-                    let evicted = self.layout_tabs.remember_closed(ClosedItem::View { tab_id, index, view: closed });
-                    drop_later(evicted);
-                    if let Some(before) = before_active { self.switch_layout_tab_internal(before); self.observe(false); }
-                    return;
-                }
                 let use_slot = if !self.open_views().contains(&closed.slot) { closed.slot } else { slot };
-                closed.view.sync_shared();
-                self.views[use_slot] = closed.view;
-                self.marker_ui[use_slot] = closed.marker_ui;
-                self.handoff_closed_file_work(use_slot);
-                self.resume_reopened_overlay_reads(ctx, use_slot);
+                self.install_closed_view(ctx, use_slot, closed.view, closed.marker_ui);
                 if let Some(path) = self.views[use_slot].waiting_shared_path() { self.pending_shared_promotions.push(path.to_path_buf()); }
                 fn slots(layout: &EditorLayout, out: &mut Vec<u8>) {
                     match layout {

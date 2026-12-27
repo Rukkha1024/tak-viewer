@@ -80,6 +80,7 @@ pub fn load() -> Result<(), String> {
     }
     let path: Vec<u16> = OsStr::new(&dir.join("opengl32.dll")).encode_wide().chain([0]).collect();
     // The altered search path finds libgallium_wgl.dll beside it.
+    // SAFETY: the path ends with 0. It names the file that `unpack` has just written or checked.
     if unsafe { LoadLibraryExW(path.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) } == 0 {
         return Err(format!("CPU로 그리는 파일을 열 수 없어요. {} ({})", dir.display(), io::Error::last_os_error()));
     }

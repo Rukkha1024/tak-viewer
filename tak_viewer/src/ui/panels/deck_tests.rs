@@ -21,11 +21,6 @@ fn frames_and_x_match_at_both_ends_of_the_timeline() {
     }
     // A one-frame file never gives a frame outside it.
     assert_eq!(frame_at_x(999.0, 5, 5, left, width), 5);
-    // Ranges: ascending, inside the file.
-    assert_eq!(ordered_range(900, 300, 0, 1000), (300, 900));
-    assert_eq!(ordered_range(-5, 2000, 0, 1000), (0, 1000));
-    assert_eq!(ordered_range(7, 7, 0, 10), (7, 7));
-    assert_eq!(ordered_range(20, 30, 0, 10), (10, 10));
     // The bar: 28 pt seek zone + 12 pt band strip in one row.
     assert_eq!((SEEK_H, BAND_H, TIMELINE_H), (28.0, 12.0, 40.0));
     assert_eq!(DECK_H, 109.0);

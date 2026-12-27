@@ -87,14 +87,8 @@ impl Hover {
             self.identities = None;
             self.identity_rx = None;
             if !paths.is_empty() {
-                let (tx, rx) = mpsc::channel();
-                self.identity_rx = Some(rx);
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let identities = paths.into_iter().map(|p| tak_core::takm::canonical_target(&p).unwrap_or(p)).collect();
-                    let _ = tx.send(identities);
-                    ctx.request_repaint();
-                });
+                self.identity_rx = Some(super::work_queue::spawn(ctx, move ||
+                    paths.iter().map(|p| tak_core::take_paths::resolved(p)).collect()));
             }
         }
         if let Some(rx) = &self.identity_rx {

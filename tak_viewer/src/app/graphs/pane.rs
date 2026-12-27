@@ -1,70 +1,11 @@
+//! The app side of the GRAPH pane: what it shows and saves, its lock, the `F` keys and the cells the
+//! next file starts with.
 use crate::ui::graph::cells as graph_cells;
-use crate::app::{dock::Pane, exact_key, graph, key_focus, undo, Action, Key, TakViewerApp, View};
+use crate::app::{exact_key, graph, key_focus, undo, Action, Key, TakViewerApp, View};
 use eframe::egui::{self, Ui};
-use graph::{
-    conveniences::{self, LockedSelection},
-    tracks::{self, Layout},
-};
+use graph::{conveniences::LockedSelection, tracks};
 
 impl TakViewerApp {
-    pub(crate) fn bench_graph_pane(&mut self, ctx: &egui::Context, layout: Layout, detached: bool, window: [usize; 2], count: usize, pan: bool) -> Option<usize> {
-        let view = &mut self.views[self.active];
-        let data = view.data.as_ref()?;
-        let mut markers: Vec<_> = data.groups.iter().flat_map(|g| g.members.iter().copied()).take(count).collect();
-        if count == 1 && !data.markers.is_empty() {
-            markers = vec![0];
-        }
-        if markers.len() != count { return None; }
-        let file_id = view.file_id;
-        if pan {
-            let quarter = (data.end_frame - data.start_frame) / 4;
-            tracks::set_zoom(ctx, file_id, (data.start_frame + quarter, data.end_frame - quarter), data);
-        }
-        view.select_many(markers, None, false);
-        view.primary = view.selected.first().copied();
-        view.graph.layout = Some(crate::model::graph_cells::Layout::of(layout));
-        if let (Some(probe), Some(data)) = (crate::model::graph_cells::GRAPH_PROBE.get(), view.data.clone()) {
-            view.graph.apply_probe(probe, &data);
-        }
-        self.set_graph_float(false);
-        if detached {
-            crate::app::dock::hide(&mut self.dock, Pane::Graph);
-            let surface = self.dock.add_window(vec![Pane::Graph]);
-            self.dock.get_window_state_mut(surface).unwrap()
-                .set_position(egui::pos2(365.0, 325.0))
-                .set_size(egui::vec2(window[0] as f32 - 750.0, window[1] as f32 - 580.0).max(egui::vec2(850.0, 380.0)));
-        }
-        Some(file_id)
-    }
-
-    pub(crate) fn bench_first_frame(&self) -> Option<i64> {
-        self.view().data.as_ref().map(|data| data.start_frame)
-    }
-
-    pub(crate) fn bench_graph_zoom(&mut self) -> conveniences::ValueZoom {
-        self.view_mut().graph.zoom_mut(0).map(|zoom| zoom.clone()).unwrap_or_default()
-    }
-
-    pub(crate) fn bench_run(&mut self, speed: f64, now: f64) {
-        let pb = &mut self.view_mut().pb;
-        pb.set_speed(speed, now);
-        pb.play(now);
-    }
-
-    pub(crate) fn bench_pause(&mut self) { self.view_mut().pb.pause(); }
-
-    pub(crate) fn bench_presence(&mut self) -> Vec<(usize, Vec<crate::ui::graph::Presence>)> {
-        self.view_mut().graph.take_presence()
-    }
-
-    pub(crate) fn bench_graph_ready(&self) -> bool {
-        let view = self.view();
-        // An EMG cell counts once its samples are read.
-        let reading = view.data.as_ref().is_some_and(|data| data.emg_pending)
-            && view.graph.layout.iter().flat_map(|l| l.cells.iter().flatten()).any(|c| matches!(c, crate::model::graph_cells::Cell::Channel { .. } | crate::model::graph_cells::Cell::ChannelIndex { .. }));
-        !reading && !view.graph.preparing() && !self.graph_put_off
-    }
-
     pub(in crate::app) fn graph_tab(&mut self, ui: &mut Ui) -> Option<Action> {
         let slot = self.active;
         let view = &mut self.views[slot];
@@ -197,8 +138,8 @@ impl TakViewerApp {
             || self.hold.is_some() || self.comment_edit.is_some() || self.view().data.is_none() {
             return;
         }
-        let whole = exact_key(ctx, Key::F, false, true, false);
-        let selected = exact_key(ctx, Key::F, false, false, false);
+        let whole = exact_key(ctx, Key::F, false, true, false).is_some();
+        let selected = exact_key(ctx, Key::F, false, false, false).is_some();
         if !(whole || selected) {
             return;
         }
@@ -245,17 +186,15 @@ pub(in crate::app) struct GraphSource {
     revision: Option<tak_core::edit::Revision>,
     front: Option<tak_core::biomech::direction::Horizontal>,
 }
-pub(in crate::app) type Remembered = (Option<crate::model::graph_cells::Layout>, Option<GraphSource>);
 
-/// The next file opens with this view's cells. Returns what was remembered before.
-pub(in crate::app) fn remember(settings: &mut crate::app::Settings, source: &mut Option<GraphSource>, view: &View) -> Remembered {
-    let before = (settings.graph_start.take(), source.take());
+/// The next file opens with this view's cells.
+pub(in crate::app) fn remember(settings: &mut crate::app::Settings, source: &mut Option<GraphSource>, view: &View) {
+    (settings.graph_start, *source) = (None, None);
     if let (Some(layout), Some(data)) = (&view.graph.layout, &view.data) {
         let front = view.graph.front;
         settings.graph_start = Some(layout.remembered(data, front));
         *source = Some(GraphSource { file_id: view.file_id, layout: layout.clone(), revision: data.edit_revision, front });
     }
-    before
 }
 
 fn current_graph_selection(view: &View) -> (Vec<usize>, usize) {

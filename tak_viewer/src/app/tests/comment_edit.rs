@@ -312,7 +312,7 @@ fn nothing_is_editable_where_comments_cannot_be_written_and_the_reason_is_shown(
             tap(&ctx, &mut app, d);
         }
         assert_eq!(ids(&app), vec![1, 2], "nothing deleted");
-        assert!(app.comment_writer.is_none());
+        assert!(app.comments.writer.is_none());
         assert_eq!(std::fs::read(folder.join("a.takm")).unwrap(), before, "nothing written");
     }
 }

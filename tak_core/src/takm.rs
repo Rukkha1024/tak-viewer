@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::comments;
+use crate::file_stamp;
 use crate::tak::container::{sha256_hex, Container};
 use crate::tak::fast_read::read_exact_at;
 use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakError};
@@ -454,7 +455,7 @@ fn write_streams<'a>(
     Ok(fixed_len + SEAL_LEN + tail.len() as u64)
 }
 
-/// Why `out` may not be written for `tak` (plain Korean), None = it may: not inside a
+/// Err: why `out` may not be written for `tak`, in plain Korean. Not inside a
 /// repository's `input/` (same rule as captures and comment files), not over an existing file.
 pub fn check_out(out: &Path, tak: &Path) -> std::result::Result<(), String> {
     if in_input(out) {
@@ -572,11 +573,6 @@ pub struct Converted {
     pub import_skipped: usize,
 }
 
-fn stat(p: &Path) -> io::Result<(u64, Option<SystemTime>)> {
-    let m = std::fs::metadata(p)?;
-    Ok((m.len(), m.modified().ok()))
-}
-
 #[cfg(not(windows))]
 pub fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> { std::fs::hard_link(tmp, dest) }
 #[cfg(windows)]
@@ -592,6 +588,7 @@ pub fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     let to_path = canonical_target(dest)?;
     let from: Vec<u16> = from_path.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = to_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both paths end with 0 and live through the call.
     if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 /// Put the finished temporary file at `out` without ever replacing a file that is there.
@@ -618,7 +615,7 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
     }
     let out = path_for(tak, out_dir);
     check_out(&out, tak)?;
-    let before = stat(tak).map_err(|e| format!("TAK를 열지 못했어요: {e}"))?;
+    let before = file_stamp::at(tak).map_err(|e| format!("TAK를 열지 못했어요: {e}"))?;
     // Comments made before (v0.14.0 – v0.23.x) in `<stem>.comments.csv` go into the tail, so
     // none is lost; the CSV is only read.
     let csv = comments::path_for(tak);
@@ -661,7 +658,7 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
         let file = w.into_inner().map_err(|e| format!("쓰지 못했어요: {e}"))?;
         file.sync_all().map_err(|e| format!("쓰지 못했어요: {e}"))?;
         validate_v2_write(&file, size, fixed, tail).map_err(|e| e.to_string())?;
-        if stat(tak).ok() != Some(before) {
+        if file_stamp::at(tak).ok() != Some(before) {
             return Err("읽는 동안 TAK가 바뀌었어요".into());
         }
         Ok(size)
@@ -1000,8 +997,8 @@ pub fn append_events_guarded_stamped(path: &Path, events: &[comments::Event], ca
 pub(crate) fn append_events_locked(target: &Path, events: &[comments::Event], cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<(Option<CommentConflict>, Option<CommentWriteStamp>)> {
     if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) { return err("Comment write cancelled"); }
     let mut append = CommentAppend::open(target)?;
-    let before = append.file.metadata()?;
-    let before = (target.to_path_buf(), before.len(), before.modified().ok());
+    let stamp = |file: &File| file.metadata().map(|meta| file_stamp::of(&meta)).map(|(size, modified)| (target.to_path_buf(), size, modified));
+    let before = stamp(&append.file)?;
     let mut tail = std::mem::take(&mut append.tail);
     let original = comments::parse(&String::from_utf8_lossy(&tail)).comments();
     let mut pending = Vec::new();
@@ -1045,8 +1042,7 @@ pub(crate) fn append_events_locked(target: &Path, events: &[comments::Event], ca
     }
     if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) { return err("Comment write cancelled"); }
     append.commit(&pending)?;
-    let after = append.file.metadata()?;
-    let after = (target.to_path_buf(), after.len(), after.modified().ok());
+    let after = stamp(&append.file)?;
     Ok((None, Some(CommentWriteStamp { before, after })))
 }
 
@@ -1186,9 +1182,9 @@ mod tests {
         let tak = d.0.join("walk_001.tak");
         let bytes = sample_tak();
         std::fs::write(&tak, &bytes).unwrap();
-        let before = (stat(&tak).unwrap(), file_sha(&tak));
+        let before = (file_stamp::at(&tak).unwrap(), file_sha(&tak));
         let c = convert(&tak, None).unwrap();
-        assert_eq!((stat(&tak).unwrap(), file_sha(&tak)), before);
+        assert_eq!((file_stamp::at(&tak).unwrap(), file_sha(&tak)), before);
         assert_eq!(c.dropped, vec![(CAMERA_STREAM.to_string(), 20_000)]);
         assert!(c.csv_beside.is_none());
         let archive = File::open(&c.out).unwrap();

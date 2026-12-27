@@ -6,6 +6,11 @@
 use serde::Serialize;
 use std::{cell::RefCell, sync::mpsc, time::Instant};
 
+/// Milliseconds since `start`, not rounded.
+pub(crate) fn ms_since(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
 /// Nearest-rank percentile of sorted values. The rank rounds up: p95 of 60 values is the 57th.
 /// None for an empty series.
 pub(crate) fn nearest_rank(sorted: &[f64], percent: usize) -> Option<f64> {
@@ -39,13 +44,13 @@ impl PatternTrace {
     }
 
     pub(crate) fn phase(&mut self, name: &'static str) {
-        let start_ms = self.opened.elapsed().as_secs_f64() * 1000.0;
+        let start_ms = ms_since(self.opened);
         self.end_phase(start_ms);
         self.active = Some((name, start_ms));
     }
 
     pub(crate) fn finish(mut self) {
-        self.end_phase(self.opened.elapsed().as_secs_f64() * 1000.0);
+        self.end_phase(ms_since(self.opened));
         let _ = self.sender.send(self.phases);
     }
 }
@@ -147,7 +152,7 @@ impl Span {
 impl Drop for Span {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
-        let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let wall_ms = ms_since(start);
         DETAIL.with(|s| {
             let mut s = s.borrow_mut();
             let child = s.children.pop().unwrap_or(0.0);
@@ -432,6 +437,11 @@ mod tests {
         );
         assert_eq!(coarse.thread_cpu_ms, Some(15.0));
         assert_eq!(coarse.off_cpu_ms, Some(0.0));
+    }
+    #[test]
+    fn milliseconds_since_a_start_keep_their_fraction() {
+        let ms = ms_since(Instant::now() - std::time::Duration::from_micros(2_500));
+        assert!((2.5..60_000.0).contains(&ms), "{ms}");
     }
     #[cfg(any(target_os = "linux", windows))]
     #[test]

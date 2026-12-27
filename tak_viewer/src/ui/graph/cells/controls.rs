@@ -29,11 +29,6 @@ const SIDE_COLORS: [Color32; 2] = [Color32::from_rgb(110, 210, 240), Color32::fr
 
 // ───────────────────────────── Toolbar ─────────────────────────────
 
-pub(super) fn triangle(painter: &egui::Painter, center: egui::Pos2, right: bool, color: Color32) {
-    let points = if right { [vec2(-2.5, -4.0), vec2(3.0, 0.0), vec2(-2.5, 4.0)] } else { [vec2(-4.0, -2.5), vec2(4.0, -2.5), vec2(0.0, 3.0)] };
-    painter.add(egui::Shape::convex_polygon(points.map(|v| center + v).to_vec(), color, Stroke::NONE));
-}
-
 fn text_color(ui: &Ui) -> Color32 {
     ui.visuals().widgets.inactive.fg_stroke.color
 }
@@ -113,7 +108,7 @@ fn shape_button(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit
     ui.painter().rect_filled(rect, 2.0, fill);
     shape_icon(ui.painter(), Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(12.0, 11.0)), layout.rows, layout.cols, color);
     ui.painter().galley(pos2(rect.left() + 21.0, rect.center().y - galley.size().y / 2.0), galley, color);
-    triangle(ui.painter(), pos2(rect.right() - 8.0, rect.center().y), false, color);
+    theme::triangle(ui.painter(), pos2(rect.right() - 8.0, rect.center().y), theme::Arrow::Down, color);
     if response.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
     let shown = egui::popup::popup_below_widget(ui, id, &response, egui::popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
         shape_menu(ui, st, p, layout, edit, out)
@@ -215,8 +210,7 @@ pub(super) fn elided(painter: &egui::Painter, parts: &[(String, Color32)], size:
     for (text, color) in parts {
         job.append(text, 0.0, egui::TextFormat::simple(FontId::proportional(size), *color));
     }
-    job.wrap = egui::text::TextWrapping { max_width: width.max(1.0), max_rows: 1, break_anywhere: true, ..Default::default() };
-    painter.layout_job(job)
+    painter.layout_job(theme::one_line(job, width.max(1.0)))
 }
 
 /// Rows of the list, drawn by hand so a row of 190 pt holds a name and four buttons.
@@ -314,7 +308,7 @@ impl Rows<'_, '_> {
     fn fold(&mut self, row: &Row, id: Id, left: f32, open: bool) -> bool {
         let rect = Rect::from_min_size(row.rect.min + vec2(left, 0.0), vec2(13.0, ROW_H));
         let response = self.ui.interact(rect, id, Sense::click());
-        triangle(self.ui.painter(), rect.center(), !open, if response.hovered() { theme::TEXT } else { theme::TEXT_DIM });
+        theme::triangle(self.ui.painter(), rect.center(), if open { theme::Arrow::Down } else { theme::Arrow::Right }, if response.hovered() { theme::TEXT } else { theme::TEXT_DIM });
         response.clicked()
     }
 

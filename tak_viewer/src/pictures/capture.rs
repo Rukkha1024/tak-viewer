@@ -7,7 +7,9 @@
 use crate::model::camera::Camera;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use tak_core::file_stamp::TimedStamp;
 use tak_core::geom::{v3, Vec3};
+use tak_core::playback::{seconds, valid_rate};
 use tak_core::tak::MarkerKind;
 use tak_core::view_data::ViewData;
 
@@ -555,11 +557,10 @@ pub fn shot_record(data: &ViewData, frame: i64, view: ViewPreset, file: &str, ca
             json!({"name": m.name, "kind": m.kind.as_str(), "present": m.present(frame), "xyz_mm": m.position(frame).map(mm)})
         })
         .collect();
-    let rate = if data.take.frame_rate > 0.0 { data.take.frame_rate } else { 100.0 };
     json!({
         "file": file,
         "frame": frame,
-        "time_s": ((frame - data.start_frame) as f64 / rate * 1000.0).round() / 1000.0,
+        "time_s": (seconds(frame, data.start_frame, valid_rate(data.take.frame_rate)) * 1000.0).round() / 1000.0,
         "view": view.key(),
         "view_label": view.label(),
         "camera": {
@@ -595,12 +596,7 @@ impl Image {
         let y0 = y0.min(self.h);
         let w = w.min(self.w - x0);
         let h = h.min(self.h - y0);
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for y in y0..y0 + h {
-            let row = (y * self.w + x0) * 4;
-            rgba.extend_from_slice(&self.rgba[row..row + w * 4]);
-        }
-        Image { w, h, rgba }
+        Image { w, h, rgba: super::pixels::crop(&self.rgba, self.w, [x0, y0, w, h], 1) }
     }
 
     /// Box-filter shrink to at most `max_w` wide (aspect kept); unchanged when already small.
@@ -674,10 +670,7 @@ pub fn write_png(path: &Path, [w, h]: [usize; 2], color: png::ColorType, pixels:
 }
 
 /// Size and modification time, to show the TAK did not change.
-pub fn stat_key(p: &Path) -> Option<(u64, std::time::SystemTime)> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.len(), m.modified().ok()?))
-}
+pub fn stat_key(p: &Path) -> Option<TimedStamp> { TimedStamp::at(p) }
 
 /// State of one capture run, driven frame by frame by the app.
 pub struct CaptureRun {
@@ -693,7 +686,7 @@ pub struct CaptureRun {
     pub notes: Vec<String>,
     pub output_failed: bool,
     pub pending_image: Option<PendingImage>,
-    pub tak_before: Option<(u64, std::time::SystemTime)>,
+    pub tak_before: Option<TimedStamp>,
     /// Menu capture: camera to restore afterwards.
     pub restore_cam: Option<Camera>,
     pub restore_frame: Option<i64>,
@@ -890,6 +883,20 @@ mod tests {
     }
 
     #[test]
+    fn time_counts_from_the_first_frame_in_thousandths() {
+        let time = |rate: f64, start: i64, frame: i64| {
+            let mut take = crate::model::views::sample_take("time.tak", &["M"]);
+            (take.frame_rate, take.start_frame) = (rate, start);
+            shot_record(&ViewData::build(take), frame, ViewPreset::Top, "a.png", &Camera::default(), &[])["time_s"].as_f64().unwrap()
+        };
+        assert_eq!((time(100.0, 0, 0), time(100.0, 0, 9)), (0.0, 0.09));
+        assert_eq!((time(120.0, 0, 7), time(29.97, -5, 2)), (0.058, 0.234));
+        for unknown in [0.0, -120.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(time(unknown, 0, 7), 0.07, "{unknown}");
+        }
+    }
+
+    #[test]
     fn side_view_looks_across_the_walking_direction() {
         // Walking along X: side camera on +Z (yaw 0), front camera on +X (yaw 90°).
         let (yaw, pitch, _) = ViewPreset::Side.angles(true).unwrap();
@@ -972,5 +979,23 @@ mod tests {
         assert_eq!(&s.rgba[..4], &[10, 20, 30, 255]);
         let sh = sheet(&[s.clone(), s.clone(), s], 2, 1).unwrap();
         assert_eq!((sh.w, sh.h), (2 * 2 + 3, 2 * 2 + 3));
+    }
+
+    #[test]
+    fn crop_is_cut_to_the_picture_also_to_nothing() {
+        let img = Image { w: 4, h: 3, rgba: (0..48).collect() };
+        for (rect, want) in [
+            ((0, 0, 4, 3), (4, 3, (0..48).collect())),
+            ((3, 0, 1, 3), (1, 3, vec![12, 13, 14, 15, 28, 29, 30, 31, 44, 45, 46, 47])),
+            ((2, 2, 9, 9), (2, 1, (40..48).collect())),
+            ((1, 1, 0, 2), (0, 2, vec![])),
+            ((1, 1, 2, 0), (2, 0, vec![])),
+            ((4, 3, 1, 1), (0, 0, vec![])),
+            ((99, 1, 5, 1), (0, 1, vec![])),
+        ] {
+            let (x, y, w, h) = rect;
+            let cut = img.crop(x, y, w, h);
+            assert_eq!((cut.w, cut.h, cut.rgba), want, "{rect:?}");
+        }
     }
 }

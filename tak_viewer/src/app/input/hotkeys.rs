@@ -13,13 +13,13 @@ const COMMAND: u8 = if cfg!(target_os = "macos") { CMD } else { CTRL };
 const MODIFIERS: [(&str, u8); 4] = [("Ctrl", CTRL), ("Alt", ALT), ("Shift", SHIFT), ("Cmd", CMD)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stroke {
+pub(in crate::app) struct Stroke {
     key: Key,
     mods: u8,
 }
 
 impl Stroke {
-    fn new(key: Key, modifiers: Modifiers) -> Self {
+    pub(in crate::app) fn new(key: Key, modifiers: Modifiers) -> Self {
         Self {
             key,
             mods: (u8::from(modifiers.ctrl || (modifiers.command && !modifiers.mac_cmd)) * CTRL)
@@ -77,7 +77,7 @@ pub(crate) fn install_keypad_message_hook(
     const KEYPAD_ZERO_SCAN: u16 = 0x52;
     let mut remapped_zero = false;
     builder.with_msg_hook(move |message| {
-        // winit passes a valid MSG for the duration of this callback.
+        // SAFETY: winit passes a valid MSG for the duration of this callback.
         let message = unsafe { &*message.cast::<MSG>() };
         let scan = (message.lParam >> 16) as u16 & 0x01ff;
         let vkey = message.wParam as u16;
@@ -86,9 +86,11 @@ pub(crate) fn install_keypad_message_hook(
             if let Some((digit, navigation)) = windows_digit(scan, vkey) {
                 // GetKeyState follows this thread's message queue, so the toggle belongs
                 // to this press even if Num Lock changes before egui paints its next frame.
+                // SAFETY: takes a key number and touches no memory.
                 let num_lock_on = unsafe { GetKeyState(VK_NUMLOCK.into()) & 1 != 0 };
                 let shift_stripped = navigation && num_lock_on;
                 if scan == KEYPAD_ZERO_SCAN {
+                    // SAFETY: as above.
                     remapped_zero = shift_stripped || unsafe { GetKeyState(VK_SHIFT.into()) < 0 };
                     remap = remapped_zero;
                     if !remap && !num_lock_on {
@@ -109,6 +111,7 @@ pub(crate) fn install_keypad_message_hook(
                 wParam: VK_CLEAR.into(),
                 ..*message
             };
+            // SAFETY: a copy of the message that winit would dispatch, with another key.
             unsafe { DispatchMessageW(&digit) };
         }
         remap
@@ -420,25 +423,13 @@ impl TakViewerApp {
         {
             return;
         }
-        let commands = ctx.input_mut(|input| {
-            let mut commands = Vec::new();
-            input.events.retain(|event| {
-                if let Some(stroke) = pressed_key_stroke(event) {
-                    if let Some(row) = comment_command(
-                        stroke,
-                        &self.comment_types.types,
-                        &self.settings.comment_hotkeys,
-                    ) {
-                        commands.push(row.clone());
-                        return false;
-                    }
-                }
-                true
-            });
-            commands
+        let commands = keys::take_events(ctx, |event| {
+            let stroke = pressed_key_stroke(event)?;
+            comment_command(stroke, &self.comment_types.types, &self.settings.comment_hotkeys)
+                .map(|row| (stroke, row.clone()))
         });
         let refused = !commands.is_empty() && self.edit_key_refused(ctx, "Comment");
-        for row in commands {
+        for (_, row) in commands {
             if refused { break; }
             self.make_typed_comment(ctx, self.active, &row.name, Some(row.meaning));
         }
@@ -973,11 +964,8 @@ impl Window {
                         && !self.record_keys
                         && bindings.get(name).is_some_and(|key| !key.is_empty())
                     {
-                        let clear = ui.input_mut(|input| {
-                            input.consume_key(Modifiers::NONE, Key::Delete)
-                                | input.consume_key(Modifiers::NONE, Key::Backspace)
-                        });
-                        if clear {
+                        let clear = loose_key(ui.ctx(), Key::Delete).or(loose_key(ui.ctx(), Key::Backspace));
+                        if clear.is_some() {
                             action = Some((name, RowAction::Clear));
                         }
                     }
@@ -1121,32 +1109,28 @@ fn show_capture(
         });
 }
 
-fn pressed_key_stroke(event: &egui::Event) -> Option<Stroke> {
-    let egui::Event::Key {
-        key,
-        physical_key,
-        pressed: true,
-        repeat: false,
-        modifiers,
-    } = event
-    else {
-        return None;
-    };
-    let key = physical_key
-        .filter(|key| modifiers.shift && DIGITS.contains(key))
-        .unwrap_or(*key);
-    Some(Stroke::new(key, *modifiers))
-}
-
-fn pressed_stroke(event: &egui::Event) -> Option<Stroke> {
+/// The stroke of a key event, held keys and key-ups too, or of a clipboard action: egui-winit can
+/// deliver one in place of the key press.
+pub(in crate::app) fn event_stroke(event: &egui::Event) -> Option<Stroke> {
     let key = match event {
-        // egui-winit can deliver clipboard actions in place of key presses.
         egui::Event::Copy => Key::C,
         egui::Event::Cut => Key::X,
         egui::Event::Paste(_) => Key::V,
-        _ => return pressed_key_stroke(event),
+        egui::Event::Key { key, physical_key, modifiers, .. } => {
+            let digit = physical_key.filter(|key| modifiers.shift && DIGITS.contains(key));
+            return Some(Stroke::new(digit.unwrap_or(*key), *modifiers));
+        }
+        _ => return None,
     };
     Some(Stroke { key, mods: COMMAND })
+}
+
+fn pressed_key_stroke(event: &egui::Event) -> Option<Stroke> {
+    matches!(event, egui::Event::Key { pressed: true, repeat: false, .. }).then(|| event_stroke(event)).flatten()
+}
+
+fn pressed_stroke(event: &egui::Event) -> Option<Stroke> {
+    if matches!(event, egui::Event::Key { .. }) { pressed_key_stroke(event) } else { event_stroke(event) }
 }
 
 struct Row<'a> {
@@ -1204,15 +1188,8 @@ fn paint_text(
     color: Color32,
     align: egui::Align2,
 ) {
-    let mut job = egui::text::LayoutJob::simple(
-        text.to_owned(),
-        egui::FontId::proportional(size),
-        color,
-        rect.width(),
-    );
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let job = egui::text::LayoutJob::simple(text.to_owned(), egui::FontId::proportional(size), color, f32::INFINITY);
+    let galley = ui.fonts(|fonts| fonts.layout_job(theme::one_line(job, rect.width())));
     let pos = align.align_size_within_rect(galley.size(), rect).min;
     ui.painter().with_clip_rect(rect).galley(pos, galley, color);
 }
@@ -1318,10 +1295,7 @@ fn icon_button(
             line(-1.0, -1.0, 4.0, -1.0);
             line(-1.0, 2.0, 2.0, 2.0);
         }
-        Icon::Clear => {
-            line(-4.0, -4.0, 4.0, 4.0);
-            line(-4.0, 4.0, 4.0, -4.0);
-        }
+        Icon::Clear => theme::paint_cross(painter, center, 4.0, false, stroke),
         Icon::Pencil(_) => {
             painter.add(egui::Shape::closed_line(
                 vec![
@@ -1622,5 +1596,15 @@ mod tests {
             assert_eq!(read.workspace_roots, settings.workspace_roots);
             assert_eq!(read.comment_hotkeys, settings.comment_hotkeys);
         }
+    }
+
+    #[test]
+    fn clear_mark_keeps_its_two_strokes() {
+        let place = egui::Rect::from_center_size(egui::pos2(20.25, 10.0), egui::vec2(20.0, 20.0));
+        let stroke = egui::Stroke::new(1.0_f32, theme::TEXT_DIM);
+        assert_eq!(theme::drawn(|ui| { icon_button(ui, place, Icon::Clear, "Clear", false); }), [
+            egui::Shape::line_segment([egui::pos2(16.25, 6.0), egui::pos2(24.25, 14.0)], stroke),
+            egui::Shape::line_segment([egui::pos2(16.25, 14.0), egui::pos2(24.25, 6.0)], stroke),
+        ]);
     }
 }

@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tak_core::cli_args::{self, CommandError, ValuePolicy};
 use tak_core::edit::label::CreationStreams;
-use tak_core::edit::save::{FileVersion, SaveOperation, SaveRequest, TakmSave};
+use tak_core::edit::save::{FileVersion, SaveRequest, TakmSave};
 use tak_core::edit::{batch, EditDocument, PreparedInput};
 use tak_core::{cli_json, tak, takm};
 

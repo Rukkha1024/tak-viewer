@@ -5,16 +5,15 @@ use super::label::CreationStreams;
 use super::save::FileVersion;
 use super::source::Source;
 use super::EditError;
+use crate::file_stamp::{self, FileStamp};
 use crate::{comments, tak, takm};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::SystemTime;
 
 fn error(e: impl std::fmt::Display) -> EditError { EditError::Other(e.to_string()) }
-type Stamp = (u64, Option<SystemTime>);
 /// Device samples kept in memory. A larger recording can still be saved from its file.
 const MAX_SAMPLES: u64 = 256 * 1024 * 1024;
 
@@ -34,7 +33,7 @@ pub struct Rescue {
     pub(super) name: String,
     pub(super) filled: OnceLock<Filled>,
     version: FileVersion,
-    stamp: Stamp,
+    stamp: FileStamp,
     filling: AtomicBool,
     reading: Mutex<()>,
 }
@@ -57,10 +56,7 @@ pub enum SourceState {
     Changed,
 }
 
-fn stamp_of(path: &Path) -> Result<Stamp, EditError> {
-    let meta = std::fs::metadata(path).map_err(error)?;
-    Ok((meta.len(), meta.modified().ok()))
-}
+fn stamp_of(path: &Path) -> Result<FileStamp, EditError> { file_stamp::at(path).map_err(error) }
 
 impl Rescue {
     /// `source` still holds every stream; its marker streams move into the shared creation bytes.
@@ -188,7 +184,7 @@ impl Rescue {
     }
 
     /// Worker only: what happened to the opened file. `stamp` is its size and time as last known.
-    pub fn source_state(&self, stamp: Option<Stamp>) -> Result<SourceState, EditError> {
+    pub fn source_state(&self, stamp: Option<FileStamp>) -> Result<SourceState, EditError> {
         let path = self.version.path();
         let current = FileVersion::capture(path);
         if current.as_ref().is_ok_and(|v| *v == self.version) { return Ok(SourceState::Same); }
@@ -201,7 +197,7 @@ impl Rescue {
     }
 
     /// A rename keeps size and time, so only such files of the folder are opened and compared.
-    fn find_moved(&self, stamp: Stamp) -> Option<(PathBuf, FileVersion)> {
+    fn find_moved(&self, stamp: FileStamp) -> Option<(PathBuf, FileVersion)> {
         let folder = self.version.path().parent()?;
         std::fs::read_dir(folder).ok()?.flatten().map(|e| e.path()).find_map(|path| {
             if tak::is_take_path(&path) != self.is_tak() || takm::is_takm_path(&path) == self.is_tak() { return None; }

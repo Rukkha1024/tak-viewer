@@ -138,7 +138,7 @@ fn last_close_incoming_file_uses_its_pending_spot_instead_of_the_displayed_file(
     assert_eq!(app.views[0].path(), Some(Path::new("a.tak")));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     reopen_key(&ctx, &mut app);
-    assert_eq!(app.views[0].restore, Some(incoming));
+    assert_eq!(app.views[0].restore.spot, Some(incoming));
     assert_eq!(app.views[0].target(), Some(path.as_path()), "reopening must retain the incoming file request");
     assert!(app.views[0].loading.is_some() && app.views[0].held.is_some()
         || app.views[0].waiting_shared_path() == Some(path.as_path()),

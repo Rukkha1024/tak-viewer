@@ -3,10 +3,11 @@ use super::*;
 use crate::app::history::undo::MAX_UNDO;
 use crate::command::headless::{frame_input, CLEAR};
 use crate::pictures::soft_render::{self, Textures};
-use crate::platform::bench_timing::nearest_rank;
+use crate::platform::bench_timing::{ms_since, nearest_rank};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
+use tak_core::file_stamp;
 use tak_core::tak::{uid_hex, MarkerKind};
 use tak_core::view_data::ViewData;
 
@@ -732,7 +733,7 @@ fn execute(options: Options) -> Result<Value, String> {
         pump.frame(&mut app, slot, false);
         let state = app.bench_state();
         if state.markers_shown && markers_ms.is_none() {
-            markers_ms = Some(opening.elapsed().as_secs_f64() * 1000.0);
+            markers_ms = Some(ms_since(opening));
         }
         if let Some(error) = state.error {
             return Err(error);
@@ -802,7 +803,7 @@ fn execute(options: Options) -> Result<Value, String> {
         };
         Some(json!({
             "open_to_markers_ms": markers_ms,
-            "open_to_ready_ms": opening.elapsed().as_secs_f64() * 1000.0,
+            "open_to_ready_ms": ms_since(opening),
             "worker_ms": built.as_secs_f64() * 1000.0,
             "long_cache_bytes": long_cache_bytes,
             "workspace_bytes": workspace_bytes,
@@ -895,7 +896,7 @@ fn execute(options: Options) -> Result<Value, String> {
             receipt["status_at_ready"] = json!(app.takm_note.as_ref().map(|(note, _)| note));
             actions.push(receipt);
         }
-        let wall_ms = round_started.elapsed().as_secs_f64() * 1000.0;
+        let wall_ms = ms_since(round_started);
         let stages = totals(&actions);
         let committed = restore.len();
         let undo_started = Instant::now();
@@ -927,7 +928,7 @@ fn execute(options: Options) -> Result<Value, String> {
         }
         rounds.push(
             json!({"actions": actions, "committed": committed, "stages_ms": stages,
-            "wall_ms": wall_ms, "undo_ms": undo_started.elapsed().as_secs_f64() * 1000.0}),
+            "wall_ms": wall_ms, "undo_ms": ms_since(undo_started)}),
         );
     }
     if source_stamp(&path)? != before_file {
@@ -964,9 +965,8 @@ fn execute(options: Options) -> Result<Value, String> {
     }))
 }
 
-fn source_stamp(path: &Path) -> Result<(u64, Option<SystemTime>), String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("파일을 읽을 수 없어요. {e}"))?;
-    Ok((metadata.len(), metadata.modified().ok()))
+fn source_stamp(path: &Path) -> Result<file_stamp::FileStamp, String> {
+    file_stamp::at(path).map_err(|e| format!("파일을 읽을 수 없어요. {e}"))
 }
 
 pub(crate) fn run(args: &[String]) -> i32 {

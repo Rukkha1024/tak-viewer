@@ -413,6 +413,7 @@ pub(super) struct Latest<I, O> {
 }
 
 pub(super) fn background_priority() {
+    // SAFETY: names this thread alone. A refusal leaves its priority.
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{
@@ -420,6 +421,7 @@ pub(super) fn background_priority() {
         };
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+    // SAFETY: the declaration is the one of pthread/qos.h, and the call changes this thread alone.
     #[cfg(target_os = "macos")]
     unsafe {
         extern "C" {
@@ -427,6 +429,7 @@ pub(super) fn background_priority() {
         }
         pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY
     }
+    // SAFETY: takes a number and touches no memory.
     #[cfg(target_os = "linux")]
     unsafe {
         libc::nice(5);

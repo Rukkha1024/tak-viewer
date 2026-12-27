@@ -51,7 +51,7 @@ impl TakViewerApp {
         } else if self.error.is_some() || self.notice.is_some() || self.note_detail.is_some()
             || self.show_warnings || self.path_input.is_some() || self.capture_done.is_some()
             || self.hotkey_window.open || self.show_settings || self.show_help || self.updater.is_open()
-            || self.show_anatomy_about || self.c3d_window.is_some()
+            || self.anatomy.show_about || self.c3d_window.is_some()
             // Catch new dialogs by default. Only the ordinary dock and permanent strip
             // are part of the workspace. egui_dock 0.14 names each floating surface by index.
             || ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| match layer.order {

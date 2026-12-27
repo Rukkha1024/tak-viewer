@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::storage::file_ops::{self, Op};
+use crate::ui::input::raw_press;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 
@@ -100,26 +101,11 @@ impl DiskEdit {
         let (name, initial) = match kind {
             EditKind::Rename => (file_ops::name_of(&anchor), None),
             EditKind::NewFolder => {
-                let (tx, rx) = mpsc::channel();
-                let ctx = ctx.clone();
                 let parent = anchor.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(file_ops::free_folder_name(&parent, "New Folder"));
-                    ctx.request_repaint();
-                });
-                (String::new(), Some(rx))
+                (String::new(), Some(crate::platform::work_queue::spawn(ctx, move || file_ops::free_folder_name(&parent, "New Folder"))))
             }
         };
         Self { kind, anchor, name, initial, focus: true, pending: false, error: None }
-    }
-}
-
-/// Mark the whole text of a field, so that typing replaces it.
-pub(in crate::ui) fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
-    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
-        state.cursor.set_char_range(Some(all));
-        state.store(ctx, id);
     }
 }
 
@@ -173,16 +159,14 @@ impl ExplorerState {
             select_all(ui.ctx(), id, &edit.name);
             return None;
         }
-        let key = |key| ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
-            egui::Event::Key { key: pressed, modifiers, pressed: true, .. } if *pressed == key && modifiers.is_none())));
-        if key(egui::Key::Escape) {
+        if raw_press(ui, egui::Key::Escape) {
             self.disk_edit = None;
             self.invalidate_rows();
             return None;
         }
         let outside = ui.input(|i| i.focused && i.pointer.any_pressed()
             && i.pointer.interact_pos().is_some_and(|pos| !box_rect.contains(pos)));
-        if !key(egui::Key::Enter) && !outside { return None; }
+        if !raw_press(ui, egui::Key::Enter) && !outside { return None; }
         let name = match file_ops::check_name(&edit.name) {
             Ok(name) => name.to_owned(),
             Err(why) => {

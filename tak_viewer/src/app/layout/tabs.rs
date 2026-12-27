@@ -5,7 +5,8 @@
 //! dirty-file confirmation, global shortcuts, persistence and swapping the active layout.
 //! `TabStrip` only emits actions, so clicking a close button cannot bypass confirmation.
 
-use eframe::egui::{self, Color32, Key, Modifiers, PointerButton, Rect, Sense, Stroke};
+use crate::app::keys::plain_key;
+use eframe::egui::{self, Color32, Key, PointerButton, Rect, Sense, Stroke};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -164,6 +165,7 @@ impl<L, V> TabModel<L, V> {
         self.active
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> Option<&LayoutTab<L>> {
         self.active.and_then(|id| self.tab(id))
     }
@@ -180,29 +182,10 @@ impl<L, V> TabModel<L, V> {
         true
     }
 
-    /// Select in visual order, wrapping at either end. Empty models stay empty.
-    pub fn next(&mut self) -> Option<TabId> {
-        self.step(1)
-    }
-
-    pub fn previous(&mut self) -> Option<TabId> {
-        self.step(-1)
-    }
-
-    fn step(&mut self, direction: isize) -> Option<TabId> {
-        if self.tabs.is_empty() {
-            return None;
-        }
-        let current = self.tabs.iter().position(|tab| Some(tab.id) == self.active);
-        let index = match current {
-            Some(index) => {
-                (index as isize + direction).rem_euclid(self.tabs.len() as isize) as usize
-            }
-            None if direction < 0 => self.tabs.len() - 1,
-            None => 0,
-        };
-        self.active = Some(self.tabs[index].id);
-        self.active
+    /// The tab this many places to the right of the active one, going round at either end.
+    pub fn neighbour(&self, steps: isize) -> Option<TabId> {
+        let index = self.tabs.iter().position(|tab| Some(tab.id) == self.active)?;
+        Some(self.tabs[(index as isize + steps).rem_euclid(self.tabs.len() as isize) as usize].id)
     }
 
     /// The caller supplies a fresh empty layout; this never copies the active one.
@@ -232,11 +215,7 @@ impl<L, V> TabModel<L, V> {
             self.next_id = self.next_id.wrapping_add(1).max(1);
             let live = self.tabs.iter().any(|tab| tab.id == id);
             // A closed view still refers to its owning tab, even after its tab is evicted.
-            let remembered = self.closed.iter().any(|item| match item {
-                ClosedItem::Tab(tab) => tab.tab.id == id,
-                ClosedItem::View { tab_id, .. } => *tab_id == id,
-                ClosedItem::Batch { items, .. } => items.iter().any(|item| item.refers_to_tab(id)),
-            });
+            let remembered = self.closed.iter().any(|item| item.refers_to_tab(id));
             if !live && !remembered {
                 return id;
             }
@@ -375,14 +354,6 @@ impl<L, V> TabModel<L, V> {
         }
     }
 
-    pub fn has_closed_view(&self, tab_id: TabId, index: usize) -> bool {
-        self.closed_items().any(|item| matches!(item, ClosedItem::View { tab_id: owner, index: slot, .. } if *owner == tab_id && *slot == index))
-    }
-
-    pub fn take_closed_view(&mut self, tab_id: TabId, index: usize) -> Option<ClosedItem<L, V>> {
-        self.take_closed_where(|item| matches!(item, ClosedItem::View { tab_id: owner, index: slot, .. } if *owner == tab_id && *slot == index))
-    }
-
     pub fn take_closed_where(&mut self, mut matches: impl FnMut(&ClosedItem<L, V>) -> bool) -> Option<ClosedItem<L, V>> {
         fn take<L, V>(items: &mut Vec<ClosedItem<L, V>>, matches: &mut impl FnMut(&ClosedItem<L, V>) -> bool) -> Option<ClosedItem<L, V>> {
             for index in (0..items.len()).rev() {
@@ -416,6 +387,7 @@ impl<L, V> TabModel<L, V> {
         self.closed.iter().filter_map(|item| match item { ClosedItem::Batch { id, .. } => Some(*id), _ => None }).collect()
     }
 
+    #[cfg(test)]
     pub fn closed_len(&self) -> usize {
         self.closed.len()
     }
@@ -457,19 +429,6 @@ pub struct TabStrip {
     pub(in crate::app) wheel: wheel::TabWheel,
 }
 
-fn consume_plain_key(ui: &egui::Ui, key: Key) -> bool {
-    // egui's consume_key permits extra Shift/Alt; app shortcuts require exact modifiers.
-    ui.input_mut(|input| {
-        let mut consumed = false;
-        input.events.retain(|event| {
-            let matches = matches!(event, egui::Event::Key { key: event_key, pressed: true, modifiers, .. } if *event_key == key && *modifiers == Modifiers::NONE);
-            consumed |= matches;
-            !matches
-        });
-        consumed
-    })
-}
-
 impl TabStrip {
     pub fn is_renaming(&self) -> bool {
         self.rename.is_some()
@@ -495,7 +454,7 @@ impl TabStrip {
     }
 
     pub fn show<L, V>(&mut self, ui: &mut egui::Ui, model: &TabModel<L, V>, rename_shortcut: bool) -> Vec<TabAction> {
-        use crate::ui::theme;
+        use crate::ui::{dock, theme};
         const BG: Color32 = theme::TAB_BAR_BG;
         const PLUS_HOVER: Color32 = theme::TAB_BG_INACTIVE;
         const RED: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
@@ -511,14 +470,14 @@ impl TabStrip {
             && self.rename.is_none()
             && !ui.ctx().wants_keyboard_input()
             && !ui.memory(|memory| memory.any_popup_open())
-            && consume_plain_key(ui, Key::F2)
+            && plain_key(ui.ctx(), Key::F2).is_some()
         {
             if let Some(id) = model.active_id() {
                 self.begin_rename(model, id);
             }
         }
-        let cancel = ui.is_enabled() && self.rename.is_some() && consume_plain_key(ui, Key::Escape);
-        let enter = ui.is_enabled() && self.rename.is_some() && consume_plain_key(ui, Key::Enter);
+        let cancel = ui.is_enabled() && self.rename.is_some() && plain_key(ui.ctx(), Key::Escape).is_some();
+        let enter = ui.is_enabled() && self.rename.is_some() && plain_key(ui.ctx(), Key::Enter).is_some();
         if cancel {
             if let Some(rename) = self.rename.take() {
                 if let Some(input_id) = rename.input_id {
@@ -537,11 +496,7 @@ impl TabStrip {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
         let bar = Rect::from_min_size(outer.min, egui::vec2(outer.width(), TAB_STRIP_HEIGHT));
         ui.painter().rect_filled(outer, 0.0, BG);
-        ui.painter().hline(
-            bar.x_range(),
-            bar.bottom() - 0.5,
-            Stroke::new(1.0_f32, theme::TAB_LINE),
-        );
+        dock::paint_row_line(ui.painter(), bar.x_range(), bar.bottom());
 
         let mut actions = Vec::new();
         let mut context_rename = None;
@@ -582,17 +537,9 @@ impl TabStrip {
                                 Sense::click(),
                             );
                             drawn.push((tab.id, rect));
-                            ui.painter().vline(
-                                rect.right() - 0.5,
-                                (rect.center().y - theme::LAYOUT_TAB_DIVIDER_H / 2.0)..=(rect.center().y + theme::LAYOUT_TAB_DIVIDER_H / 2.0),
-                                Stroke::new(1.0_f32, theme::TAB_LINE),
-                            );
+                            dock::paint_tab_divider(ui.painter(), rect, theme::LAYOUT_TAB_DIVIDER_H);
                             if active {
-                                ui.painter().rect_filled(
-                                    Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - theme::TAB_UNDERLINE_W), rect.max),
-                                    0.0,
-                                    theme::TAB_UNDERLINE,
-                                );
+                                dock::paint_underline(ui.painter(), rect, 0.0);
                             }
                             // Middle-click owns the complete chip, including the name,
                             // rename field, padding and ×. Do not emit Activate first.
@@ -614,25 +561,18 @@ impl TabStrip {
                                 let output = {
                                     let mut field_ui =
                                         ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
-                                    let mut output = egui::TextEdit::singleline(&mut rename.text)
+                                    let response = egui::TextEdit::singleline(&mut rename.text)
                                         .id(input_id)
                                         .desired_width(name_rect.width())
                                         .margin(egui::vec2(3.0, 2.0))
-                                        .show(&mut field_ui);
+                                        .show(&mut field_ui)
+                                        .response;
                                     if first_frame {
-                                        output.response.request_focus();
-                                        output.response.scroll_to_me(Some(egui::Align::Center));
-                                        output.state.cursor.set_char_range(Some(
-                                            egui::text::CCursorRange::two(
-                                                egui::text::CCursor::new(0),
-                                                egui::text::CCursor::new(
-                                                    rename.text.chars().count(),
-                                                ),
-                                            ),
-                                        ));
-                                        output.state.store(ui.ctx(), output.response.id);
+                                        response.request_focus();
+                                        response.scroll_to_me(Some(egui::Align::Center));
+                                        crate::ui::input::select_all(ui.ctx(), response.id, &rename.text);
                                     }
-                                    output.response
+                                    response
                                 };
                                 middle_close |= output.clicked_by(PointerButton::Middle);
                                 rename.select_all = false;
@@ -661,7 +601,7 @@ impl TabStrip {
                                     Sense::click_and_drag(),
                                 );
                                 let galley = ui.fonts(|fonts| {
-                                    let mut job = egui::text::LayoutJob::simple_singleline(
+                                    let job = egui::text::LayoutJob::simple_singleline(
                                         tab.name.clone(),
                                         font,
                                         if active {
@@ -672,8 +612,9 @@ impl TabStrip {
                                             theme::TAB_TEXT_DIM
                                         },
                                     );
-                                    job.wrap.max_width = name_rect.width();
-                                    job.wrap.max_rows = 1;
+                                    let mut job = theme::one_line(job, name_rect.width());
+                                    // Between words first, unlike the other names.
+                                    job.wrap.break_anywhere = false;
                                     fonts.layout_job(job)
                                 });
                                 ui.painter().galley(
@@ -719,16 +660,8 @@ impl TabStrip {
                                     Color32::from_gray(67),
                                 );
                             }
-                            let x = close_rect.center();
-                            let stroke = Stroke::new(1.0_f32, if active || close.hovered() { theme::TEXT } else { theme::TAB_CLOSE_DIM });
-                            ui.painter().line_segment(
-                                [x - egui::vec2(3.0, 3.0), x + egui::vec2(3.0, 3.0)],
-                                stroke,
-                            );
-                            ui.painter().line_segment(
-                                [x + egui::vec2(-3.0, 3.0), x + egui::vec2(3.0, -3.0)],
-                                stroke,
-                            );
+                            let color = if active || close.hovered() { theme::TEXT } else { theme::TAB_CLOSE_DIM };
+                            theme::paint_cross(ui.painter(), close_rect.center(), 3.0, false, Stroke::new(1.0_f32, color));
                             if close.clicked() || close.clicked_by(PointerButton::Middle) || middle_close {
                                 actions.push(TabAction::Close(tab.id));
                             }

@@ -3,6 +3,7 @@
 use super::theme;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Id, Rect, RichText, Sense, Stroke, Ui};
 use tak_core::comments::Comments;
+use tak_core::frame_ranges::ordered_range;
 use tak_core::playback::Playback;
 use tak_core::view_data::ViewData;
 
@@ -72,17 +73,17 @@ pub struct Block {
     pub x1: f32,
     pub label: String,
     pub short: String,
-    /// Its row in the band and the number of rows of its group of overlapping blocks (step 6,
-    /// `band_rows`): 0 of 1 = the full height as before; otherwise the band's height is shared.
+    /// Its row in the band and the number of rows of its group of overlapping blocks
+    /// (`band_rows`): 0 of 1 = the full height as before; otherwise the band's height is shared.
     pub row: u8,
     pub rows: u8,
 }
 
-/// At most this many rows in the band where blocks overlap (step 6); further ones share the
+/// At most this many rows in the band where blocks overlap; further ones share the
 /// last row (the one drawn later on top there).
 pub const BAND_ROWS: u8 = 3;
 
-/// Rows of overlapping blocks in the band (Comment plan step 6), one (row, rows) per item of
+/// Rows of overlapping blocks in the band, one (row, rows) per item of
 /// `items` = (start frame, id, x0, x1). Blocks overlap when their drawn spans do (so a one-frame
 /// block widened to `BLOCK_MIN_W` counts by its drawn width). Going by start frame, then id, each
 /// block takes the first row free at its x (row 0 = top), else the last of `BAND_ROWS`; a group
@@ -157,7 +158,7 @@ impl BlockCache {
 }
 
 /// Lay out the blocks (see `BlockCache`): x of the first frame to x of the last, at least
-/// `BLOCK_MIN_W` wide around the middle; overlapping ones get rows (`band_rows`, step 6).
+/// `BLOCK_MIN_W` wide around the middle; overlapping ones get rows (`band_rows`).
 pub(super) fn blocks(list: &Comments, first: i64, last: i64, left: f32, width: f32) -> Vec<Block> {
     let mut out = blocks_flat(list, first, last, left, width);
     let items: Vec<(i64, u64, f32, f32)> = list.list().iter().zip(&out).map(|(c, b)| (c.start, c.id, b.x0, b.x1)).collect();
@@ -226,13 +227,6 @@ pub fn frame_at_x(x: f32, first: i64, last: i64, left: f32, width: f32) -> i64 {
     let span = (last - first).max(1) as f32;
     let t = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
     (first + (t * span).round() as i64).clamp(first, last.max(first))
-}
-
-/// A frame range from two ends given in any order: start <= end, both inside first..=last.
-pub fn ordered_range(a: i64, b: i64, first: i64, last: i64) -> (i64, i64) {
-    let inside = |f: i64| f.clamp(first, last.max(first));
-    let (a, b) = (inside(a), inside(b));
-    (a.min(b), a.max(b))
 }
 
 const STRIP_FONT: f32 = 13.0;
@@ -429,8 +423,8 @@ pub fn deck(
 /// strip; a press or drag moves the frame. Band strip under it: the comment blocks (v0.14.0),
 /// then the frame `range` above them. A drag picks the range (the frame stays; also when it
 /// starts on a block), a plain click on empty band clears it, a plain click on a block goes to
-/// that comment, a right click on a block deletes it (overlapping blocks have their own rows,
-/// step 6; past three, the top one in the last row). While
+/// that comment, a right click on a block deletes it (overlapping blocks have their own rows;
+/// past three, the top one in the last row). While
 /// `M` is held the range shown is the held one (`CommentBar::held` to the current frame).
 #[allow(clippy::too_many_arguments)]
 fn timeline(
@@ -480,7 +474,7 @@ fn timeline(
             Some((id, s, e)) if id == b.id => block_span(s, e, first, last, bar.left(), bar.width()),
             _ => (b.x0, b.x1),
         };
-        // Its row where blocks overlap (step 6); the full height otherwise, as before.
+        // Its row where blocks overlap; the full height otherwise, as before.
         block_row_rect(band, x0, x1, b.row, b.rows)
     };
     let font = FontId::proportional(BLOCK_FONT);
@@ -490,7 +484,7 @@ fn timeline(
         // A thin dark edge, so neighbouring comments read apart.
         bp.rect_stroke(r, 1.0, Stroke::new(1.0_f32, theme::COMMENT_EDGE));
         // `<number> <first marker> +N` when it fits, else the number, else no text. A block sharing the
-        // band's height (step 6) is too low for the text: none.
+        // band's height is too low for the text: none.
         let fit = |s: &str| Some(bp.layout_no_wrap(s.to_owned(), font.clone(), theme::COMMENT_TEXT)).filter(|g| g.size().x + 4.0 <= r.width());
         if let Some(g) = fit(&b.label).or_else(|| fit(&b.short)).filter(|_| b.rows <= 1) {
             bp.galley(pos2(r.left() + 2.0, r.center().y - g.size().y / 2.0), g, theme::COMMENT_TEXT);
@@ -528,7 +522,7 @@ fn timeline(
             if let Some(c) = comments.list.list().get(index) {
                 let frames = if c.start == c.end { format!("Frame {}", c.start) } else { format!("Frames {}–{}", c.start, c.end) };
                 ui.label(RichText::new(format!("Comment {} · {}", comments.list.number_at(index), frames)).strong());
-                // Its type (step 5); the band label stays the number (user decision).
+                // Its type; the band label stays the number (user decision).
                 if !c.comment_type.is_empty() {
                     ui.label(format!("Type: {}", c.comment_type));
                 }
@@ -616,7 +610,7 @@ fn comment_button(ui: &mut Ui, make: &Result<String, String>) -> bool {
 }
 
 /// A click on the `Comment` button, also when it is dim: the app then says why nothing happens
-/// (a TAK takes no Comment, `.takm` step ③) and does nothing else.
+/// (a TAK takes no Comment) and does nothing else.
 fn pressed_even_dim(ui: &Ui, resp: &egui::Response) -> bool {
     ui.is_enabled() && (resp.clicked() || (!resp.enabled() && resp.contains_pointer() && ui.input(|i| i.pointer.primary_clicked())))
 }
@@ -685,9 +679,7 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
         if resp.clicked() {
             // Typing: the number in the box, all of it selected (typing replaces it).
             let text = pb.frame.to_string();
-            let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
-            state.store(ui.ctx(), id);
+            super::input::select_all(ui.ctx(), id, &text);
             ui.data_mut(|d| d.insert_temp(id, text));
             ui.memory_mut(|m| m.request_focus(id));
         }

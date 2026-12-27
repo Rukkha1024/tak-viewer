@@ -14,16 +14,18 @@ mod local_first;
 mod overlay;
 mod selection;
 
-pub use self::load::{ms_since, CommentState, CommentsLoad, FirstPaint, LoadMsg, C3D_NO_COMMENTS, TAK_NO_COMMENTS};
+pub use self::load::{CommentState, CommentsLoad, FirstPaint, LoadMsg, C3D_NO_COMMENTS, TAK_NO_COMMENTS};
+#[cfg(test)]
+pub use self::load::HeldMarkers;
 pub use self::overlay::{overlay_mismatch, Overlay, OverlayLoad, FILE_SLOTS, OVERLAY_LIMIT};
-pub use self::selection::{recall, remember, Range, Selection, Spot};
+pub use self::selection::{recall, remember, Range, Restore, Selection, Spot};
 
 // Shared by the parts through `use super::*`. A name with one user is imported there.
 use crate::model::camera::{Camera, Preset};
 use crate::platform::work_queue::drop_later;
 use crate::ui::graph::lanes::{LaneCache, PlateCache};
 use crate::ui::panels::{self, LabelsState};
-use crate::ui::playback::{ordered_range, HeatCache};
+use crate::ui::playback::HeatCache;
 use eframe::egui;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -32,8 +34,9 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tak_core::comments::{self, Comments};
+use tak_core::frame_ranges::ordered_range;
 use tak_core::geom::{v3, Vec3};
-use tak_core::playback::{Playback, PlaybackControls};
+use tak_core::playback::{valid_rate, Playback, PlaybackControls};
 use tak_core::view_data::{AnalogPart, ViewData};
 use tak_core::edit::{DocumentId, DocumentSnapshot, EditDocument, EditError, EditPatch, EditSelection, LabelKey, Revision};
 
@@ -140,13 +143,6 @@ pub enum Change {
     Edited { before: comments::Comment, after: comments::Comment },
 }
 
-fn same_file_path(a: &Path, b: &Path) -> bool {
-    match (tak_core::takm::canonical_target(a), tak_core::takm::canonical_target(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
-}
-
 pub struct View {
     pub editor_revision: u64,
     #[cfg(test)]
@@ -158,13 +154,6 @@ pub struct View {
     shared_generation: u64,
     /// Lazy, per-file marker document; preparing raw records never delays markers-first open.
     pub edit_document: Option<EditSession>,
-    pub restore_edit_document: Option<EditSession>,
-    pub restore_edit_selection: Option<EditSelection>,
-    /// Selected Comment restored with a reversible close/open, after its markers arrive.
-    pub restore_picked: Option<Option<u64>>,
-    pub restore_comment_selection: Option<crate::model::comment_selection::CommentSelection>,
-    pub restore_list_anchors: Option<[panels::ListSelectionState; 2]>,
-    pub restore_linked_pick: Option<panels::LinkedLabelPick>,
     /// Latest desired marker revision; older worker results must not be published.
     pub edit_refresh: Option<Revision>,
     pub edit_selection: Option<EditSelection>,
@@ -210,9 +199,6 @@ pub struct View {
     /// Just shown (its spot, framing and Labels set by the app, not by a person): the undo
     /// history (`app/history/undo.rs`) takes it as it is once the framing is done (v0.16.0).
     pub fresh: bool,
-    /// The range to put back when the file being read is shown (undo of an open, v0.16.0).
-    pub restore_range: Option<Range>,
-    pub restore_playback_controls: Option<PlaybackControls>,
     /// The comment file of the file being opened, still coming (read after the markers).
     pub comments_rx: Option<Receiver<CommentsLoad>>,
     pub labels: LabelsState,
@@ -249,8 +235,8 @@ pub struct View {
     local_stages: Option<Receiver<local_first::Stage>>,
     local_stage_shown: bool,
     local_stage_incomplete: bool,
-    /// Put the file being read here once its markers arrive (remembered `Spot`).
-    pub restore: Option<Spot>,
+    /// For the file being read or waited for. Empty while no file is on its way.
+    pub restore: Restore,
     /// Latest open: start, step times in ms, ms until markers / force plates (`--bench`).
     pub open_started: Option<Instant>,
     pub load_steps: Vec<(&'static str, f64)>,
@@ -292,12 +278,6 @@ impl Default for View {
             shared_file: None,
             shared_generation: 0,
             edit_document: None,
-            restore_edit_document: None,
-            restore_edit_selection: None,
-            restore_picked: None,
-            restore_comment_selection: None,
-            restore_list_anchors: None,
-            restore_linked_pick: None,
             edit_refresh: None,
             edit_selection: None,
             armed_label: None,
@@ -325,8 +305,6 @@ impl Default for View {
             range: None,
             comments: CommentState::default(),
             fresh: false,
-            restore_range: None,
-            restore_playback_controls: None,
             comments_rx: None,
             labels: LabelsState::default(),
             tracks: Default::default(),
@@ -350,7 +328,7 @@ impl Default for View {
             load_cancel: Arc::new(AtomicBool::new(false)),
             pending_first_paint: None,
             first_paint: None,
-            restore: None,
+            restore: Restore::default(),
             open_started: None,
             load_steps: Vec::new(),
             markers_ms: None,
@@ -502,14 +480,13 @@ impl View {
             let state = shared.0.lock().ok()?;
             (state.data.clone(), state.document.clone(), state.source_stamp.clone(), state.comments.clone(), state.remote.clone(), state.generation)
         };
-        let restore = self.restore.take();
-        let restore_range = self.restore_range.take();
-        let restore_playback_controls = self.restore_playback_controls.take();
+        let mut restore = std::mem::take(&mut self.restore);
         self.cancel_load();
+        drop_later(restore.edit_document.replace(document));
+        if restore.edit_selection.as_ref().is_some_and(|kept| kept.selected.iter().any(|uid| !data.markers.iter().any(|m| m.uid == *uid))) {
+            restore.edit_selection = None;
+        }
         self.restore = restore;
-        self.restore_range = restore_range;
-        self.restore_playback_controls = restore_playback_controls;
-        self.restore_edit_document = Some(document);
         self.source_stamp = stamp;
         self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref());
         let (_tx, rx) = channel();
@@ -519,6 +496,9 @@ impl View {
         self.analog_rx = None;
         self.comments_rx = None;
         comments.install(&mut self.comments);
+        // Comments can still be on their way, a server TAK shows its first pose without them. The
+        // publication that brings them looks again.
+        if self.comments.target.is_some() && !self.is_first_pose() { self.drop_lost_comments(); }
         if remote.is_some() {self.remote=remote;}
         self.first_paint = shared.1.clone();
         self.shared_file = Some(shared);
@@ -557,7 +537,7 @@ impl View {
         if self.edit_document.as_ref().is_some_and(|own| Arc::ptr_eq(own, document)) { return true; }
         self.loading.is_none() && self.remote_loading.is_none() && self.waiting_shared.is_none()
             && !self.marker_dirty() && self.comments.pending == 0 && self.comments.failed.is_none()
-            && self.path().is_some_and(|own| same_file_path(own, path))
+            && self.path().is_some_and(|own| tak_core::take_paths::same_target(own, path))
     }
 
     pub fn adopt_shared_preserving_state(&mut self, shared: SharedFile, now: f64) -> bool {
@@ -587,7 +567,7 @@ impl View {
         if let Some(data) = self.data.as_ref() {
             self.pb.first = data.start_frame;
             self.pb.last = data.end_frame.max(data.start_frame);
-            self.pb.rate = data.take.frame_rate;
+            self.pb.rate = valid_rate(data.take.frame_rate);
             self.plate = plate_name.and_then(|name| data.plates.iter().position(|plate| plate.name == name));
         }
         self.pb.set_frame(frame, now);
@@ -649,6 +629,16 @@ impl View {
         }
         comments.install(&mut self.comments);
         if remote.is_some() {self.remote=remote;}
+        self.drop_lost_comments();
+        self.source_stamp = stamp;
+        self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref());
+        drop_later(self.shared_file.replace(shared.clone()));
+        self.shared_generation = generation;
+        true
+    }
+
+    /// The selected Comments are among those of the file.
+    fn drop_lost_comments(&mut self) {
         let ids: Vec<_> = self.comments.list.list().iter().map(|comment| comment.id).collect();
         self.comment_selection.prune(&ids);
         if self.picked.is_some_and(|id| !ids.contains(&id)) {
@@ -657,11 +647,6 @@ impl View {
             if let Some(id) = self.picked { self.select_comment(id); }
             self.comment_selection = selection;
         }
-        self.source_stamp = stamp;
-        self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref());
-        drop_later(self.shared_file.replace(shared.clone()));
-        self.shared_generation = generation;
-        true
     }
 
     pub fn sync_shared(&mut self) -> bool {
@@ -763,6 +748,13 @@ impl View {
         self.edit_document.as_ref().is_some_and(|session| session.lock().map_or(true, |doc| doc.is_dirty()))
     }
 
+    /// Does this file hold work that is not saved? The one rule behind the `*` of a file title and an OPEN
+    /// EDITORS row. Comments of a file on this computer are written at once and never mark it, a failed
+    /// write is told in the status bar.
+    pub fn unsaved(&self) -> bool {
+        self.marker_dirty() || (self.remote.is_some() && (self.comments.pending > 0 || self.comments.failed.is_some()))
+    }
+
     /// The file on screen.
     pub fn path(&self) -> Option<&Path> {
         self.data.as_ref().map(|d| d.take.path.as_path())
@@ -776,13 +768,13 @@ impl View {
 
     /// Wait for the app's existing reader of `path`; the currently displayed file remains
     /// intact until show_shared_file succeeds. The app resolves or clears waiters by event.
-    pub fn wait_for_shared(&mut self, path: PathBuf, restore: Option<Spot>) {
+    pub fn wait_for_shared(&mut self, path: PathBuf, restore: impl Into<Restore>) {
         if self.data.is_some() && self.loading.is_none() && self.waiting_shared.is_none() {
             self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref()).or(self.shown_identity.take());
         }
         self.cancel_load();
         self.waiting_shared = Some(path);
-        self.restore = restore;
+        self.restore = restore.into();
         self.open_started = Some(Instant::now());
         self.markers_ms = None;
         self.analog_ms = None;
@@ -790,14 +782,24 @@ impl View {
 
     pub fn waiting_shared_path(&self) -> Option<&Path> { self.waiting_shared.as_deref() }
 
-    /// The owner failed or closed before publishing. Keep the previous visible file.
-    pub fn clear_shared_wait(&mut self) -> Option<PathBuf> {
+    /// The wait ends because the caller opens the file here. What the view gets back goes with it.
+    pub fn take_shared_wait(&mut self) -> Option<(PathBuf, Restore)> {
         let path = self.waiting_shared.take()?;
         self.pending_identity = None;
-        self.restore = None;
-        self.restore_range = None;
-        self.restore_playback_controls = None;
-        Some(path)
+        Some((path, std::mem::take(&mut self.restore)))
+    }
+
+    /// The read of a server file is this view's own from now on, `restore` stays for it.
+    pub fn own_remote_read(&mut self, request: u64, location: crate::storage::ssh::RemoteLocation, key: PathBuf) {
+        self.waiting_shared = None;
+        self.pending_identity = None;
+        self.remote_loading = Some((request, location, key));
+    }
+
+    /// The owner failed or closed before publishing. The previous visible file stays, and nothing
+    /// kept for the other one reaches it.
+    pub fn clear_shared_wait(&mut self) {
+        if let Some((_, mut restore)) = self.take_shared_wait() { restore.discard(); }
     }
 
     /// Markers, the comment file, force plates or the overlay's markers still coming.
@@ -813,7 +815,7 @@ impl View {
         drop_later(Some(self.take_overlays()));
         let mut old = std::mem::take(self);
         drop_later(old.edit_document.take());
-        drop_later(old.restore_edit_document.take());
+        old.restore.discard();
         let data = old.data.take();
         drop_later(Some(old));
         data
@@ -920,7 +922,7 @@ impl View {
         let mut anchors = self.labels.list_selection.clone();
         let eligible = data.markers.iter().filter(|marker| marker.n_samples > 0).map(|marker| marker.uid).collect();
         for state in &mut anchors { state.retain(&eligible); }
-        self.labels.reset(&data, self.file_id);
+        self.labels.reset(&data);
         self.labels.list_selection = anchors;
         self.labels.filter = filter;
         self.labels.linked_pick = linked_pick;
@@ -1035,6 +1037,48 @@ pub(crate) fn sample_take(path: &str, names: &[&str]) -> tak_core::tak::Take {
         analog: vec![],
         warnings: vec![],
     }
+}
+
+/// Every part of a `Restore` set, for a file whose second marker is `marker` (`sample_data`).
+#[cfg(test)]
+pub(crate) fn sample_restore(path: &str, marker: &str) -> Restore {
+    let uid = [2; 16];
+    let mut comment_selection = crate::model::comment_selection::CommentSelection::default();
+    comment_selection.single(1);
+    let mut playback = Playback::new(0, 9, 100.0);
+    playback.set_working_range(1, 8, 0.0);
+    let mut list_anchors: [panels::ListSelectionState; 2] = Default::default();
+    list_anchors[1].anchor = Some(uid);
+    Restore {
+        spot: Some(Spot {
+            path: path.into(), frame: 4, pivot: [0.0; 3], yaw: 0.75, pitch: 0.25, distance: 4.0, fov_y: 0.7,
+            camera_mode: (Preset::Perspective, false), selected: vec![marker.into()], primary: Some(marker.into()), plate: None,
+        }),
+        range: Some(Some((2, 6))),
+        playback_controls: Some(playback.controls()),
+        picked: Some(Some(1)),
+        comment_selection: Some(comment_selection),
+        list_anchors: Some(list_anchors),
+        linked_pick: Some(panels::LinkedLabelPick { asset: None, track: Some(uid) }),
+        edit_selection: Some(EditSelection { selected: [uid].into(), order: vec![uid], primary: Some(uid), armed_label: None }),
+        edit_document: None,
+    }
+}
+
+/// The view shows its file with all of `sample_restore`. A new field is asked for here.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_restored(view: &View, marker: &str) {
+    let Restore { spot, range, playback_controls, picked, comment_selection, list_anchors, linked_pick, edit_selection, edit_document: _ }
+        = sample_restore(view.path().expect("the file is shown").to_str().unwrap(), marker);
+    assert_eq!(view.spot(), spot);
+    assert_eq!(Some(view.range), range);
+    assert_eq!(Some(view.pb.controls()), playback_controls);
+    assert_eq!(Some(view.picked), picked);
+    assert_eq!(Some(&view.comment_selection), comment_selection.as_ref());
+    assert_eq!(Some(&view.labels.list_selection), list_anchors.as_ref());
+    assert_eq!(Some(view.labels.linked_pick), linked_pick);
+    assert_eq!(Some(view.edit_selection_state()), edit_selection);
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ mod load;
 pub mod rescue;
 mod source;
 mod source_check;
+mod words;
 pub mod delete;
 pub mod fill;
 pub mod label;
@@ -22,10 +23,11 @@ pub use document::{
 };
 pub(crate) use document::changed_text;
 pub use source_check::NativeContentCheck;
+pub use words::{edit_reason, SOURCE_CHANGED};
 
 /// Move the first sample of the first track by `add` along x, once. Frames 0–299 are affected.
 #[cfg(test)]
-fn shift_first_sample(doc: &mut EditDocument, add: f32) -> EditPatch {
+pub(crate) fn shift_first_sample(doc: &mut EditDocument, add: f32) -> EditPatch {
     let snap = doc.snapshot();
     let before = snap.track(&snap.track_order()[0]).unwrap().clone();
     let mut after = (*before).clone();

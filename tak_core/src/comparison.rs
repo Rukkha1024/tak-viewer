@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::summary::FrameRange;
 use crate::tak::{uid_hex, MarkerKind, Take, Trajectory, Uid};
-use crate::view_data::{detect_unit_scale, display_sample_present};
+use crate::view_data::{detect_unit_scale, display_sample_present, gaps, shown_sample};
 
 mod slots;
 pub use slots::{SlotComparison, SlotStats};
@@ -197,13 +197,7 @@ pub fn frame_coverage(take: &Take, frames: &[i64]) -> Vec<FrameCoverage> {
         .map(|&frame| {
             let missing: Vec<_> = template
                 .clone()
-                .filter(|t| {
-                    let present = u32::try_from(frame)
-                        .ok()
-                        .and_then(|f| t.frames.binary_search(&f).ok())
-                        .is_some_and(|i| display_sample_present(&t.xyz[i]));
-                    !present
-                })
+                .filter(|t| shown_sample(t, frame).is_none())
                 .map(|t| t.name.clone())
                 .collect();
             FrameCoverage {
@@ -291,17 +285,14 @@ impl AutoFrames {
             .iter()
             .filter(|t| t.kind == MarkerKind::Template)
         {
-            let mut previous = None;
-            for (frame, _) in samples(Some(marker)) {
-                let frame = i64::from(frame);
-                let start = previous.map_or(take.start_frame, |prev| prev + 1);
-                if start < frame {
-                    self.add_gap(start, frame - 1, previous, Some(frame));
-                }
-                previous = Some(frame);
+            let shown: Vec<u32> = samples(Some(marker)).map(|(frame, _)| frame).collect();
+            if shown.is_empty() {
+                continue;
             }
-            if let Some(last) = previous.filter(|last| *last < take.end_frame) {
-                self.add_gap(last + 1, take.end_frame, Some(last), None);
+            for (first, last) in gaps(&shown, take.start_frame, take.end_frame) {
+                let before = (first > take.start_frame).then(|| first - 1);
+                let after = (last < take.end_frame).then(|| last + 1);
+                self.add_gap(first, last, before, after);
             }
         }
     }
@@ -1174,6 +1165,47 @@ mod tests {
         let f = frame_coverage(&a, &[102, 103]);
         assert_eq!((f[0].template_present, f[1].template_present), (1, 0));
         assert_eq!(f[1].missing_template, vec!["A"]);
+    }
+
+    #[test]
+    fn gap_edges_count_samples_without_x_as_missing_and_skip_a_marker_never_shown() {
+        let range = FrameRange { first: 100, last: 110 };
+        let edges = |points: &[(u32, f32)]| {
+            let mut picks = AutoFrames::new(range, 8);
+            picks.add_gaps(&take(vec![marker(1, "A", Template, points)]));
+            let picks = picks.finish();
+            let mut frames: Vec<_> = picks.iter().filter(|p| p.reason == FrameReason::GapEdge).map(|p| p.frame).collect();
+            frames.sort_unstable();
+            frames
+        };
+        let full = |hidden: &[u32], absent: &[u32]| {
+            (100..=110)
+                .filter(|f| !absent.contains(f))
+                .map(|f| (f, if hidden.contains(&f) { f32::NAN } else { 0.0 }))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edges(&full(&[104, 105, 106], &[])), [103, 104, 106, 107]);
+        assert_eq!(edges(&full(&[104, 105, 106], &[])), edges(&full(&[], &[104, 105, 106])));
+        assert_eq!(edges(&full(&[100, 110], &[101, 109])), [100, 101, 102, 108, 109, 110]);
+        assert_eq!(edges(&full(&[], &[])), [0i64; 0]);
+        let never: Vec<_> = (100..=110).collect();
+        assert_eq!(edges(&full(&never, &[])), [0i64; 0], "recorded in every frame, shown in none");
+        assert_eq!(edges(&[]), [0i64; 0]);
+        let coverage = frame_coverage(&take(vec![marker(1, "A", Template, &full(&[104], &[105]))]), &[-1, 103, 104, 105, i64::MAX]);
+        assert_eq!(coverage.iter().map(|c| c.template_present).collect::<Vec<_>>(), [0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn frame_rates_are_equal_only_when_every_digit_is() {
+        let a = take(vec![]);
+        for (rate, equal) in [(100.0, true), (100.0000005, false), (f64::NAN, false)] {
+            let mut b = take(vec![]);
+            b.frame_rate = rate;
+            assert_eq!(compare(&a, &b, None, 1).unwrap().frame_rate_equal, equal, "{rate}");
+        }
+        let mut unknown = take(vec![]);
+        unknown.frame_rate = f64::NAN;
+        assert!(!compare(&unknown, &unknown, None, 1).unwrap().frame_rate_equal);
     }
 
     #[test]

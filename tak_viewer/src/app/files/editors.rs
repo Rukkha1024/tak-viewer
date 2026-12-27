@@ -204,13 +204,13 @@ impl TakViewerApp {
                         view.overlay_loads[index - 1].is_some()
                     },
                     remote: remote.cloned(),
-                    connected: remote.is_none_or(|loc| self.ssh.is_connected(&loc.host)),
+                    connected: remote.is_none_or(|loc| self.remote.manager.is_connected(&loc.host)),
                     progress: {
                         let owner = if index == 0 { Some(view) } else { view.overlays[index - 1].as_ref().map(views::Overlay::owner) };
                         owner.filter(|v| v.path() == Some(path)).and_then(View::take_progress)
                     },
                     dirty: if index == 0 {
-                        view.marker_dirty() || (view.remote.is_some() && (view.comments.pending > 0 || view.comments.failed.is_some()))
+                        view.unsaved()
                     } else {
                         view.overlays[index - 1].as_ref().is_some_and(views::Overlay::marker_dirty)
                     },
@@ -218,7 +218,7 @@ impl TakViewerApp {
                         && (view.remote.is_some() || view.remote_loading.is_some())
                     {
                         view.remote.as_ref().or_else(|| view.remote_loading.as_ref().map(|(_, l, _)| l)).and_then(|location| {
-                            let root = workspace::RemoteRoot { alias: location.host.clone(), path: crate::storage::ssh::parent_path(&location.path), platform: self.ssh.platform(&location.host).to_owned() };
+                            let root = workspace::RemoteRoot { alias: location.host.clone(), path: crate::storage::ssh::parent_path(&location.path), platform: self.remote.manager.platform(&location.host).to_owned() };
                             let key = root.key();
                             self.workspace.key_for_remote(location).is_none().then_some(key)
                         })
@@ -403,14 +403,12 @@ impl TakViewerApp {
 
     /// Close every other view (this view keeps its laid-over file): the same one-undo batch
     /// and save prompts as Delete on a selection.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn close_other_editors(&mut self, ctx: &egui::Context, tab: u64, slot: usize) {
         let rows = self.editor_rows().into_iter().filter(|row| (row.tab_id, row.slot) != (tab, slot)).collect();
         self.begin_editor_batch(ctx, rows);
     }
 
     /// Close every view without unsaved edits (with its laid-over file).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn close_saved_editors(&mut self, ctx: &egui::Context) {
         let order = dock::views_reading_order(&self.dock).into_iter().map(usize::from).collect::<Vec<_>>();
         let rows = self.editor_groups(&order).iter()
@@ -419,14 +417,12 @@ impl TakViewerApp {
         self.begin_editor_batch(ctx, rows);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn close_all_editors(&mut self, ctx: &egui::Context) {
         let rows = self.editor_rows().into_iter().collect();
         self.begin_editor_batch(ctx, rows);
     }
 
     /// Save one OPEN EDITORS row's view (same as Ctrl+S with that view active).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn save_editor(&mut self, ctx: &egui::Context, tab: u64, slot: usize) {
         if self.dirty_prompt.is_none() && self.activate_editor_view(tab, slot) {
             self.save_markers(ctx, self.active, false, false);
@@ -434,7 +430,6 @@ impl TakViewerApp {
     }
 
     /// Open the WORKSPACE folders down to `path` and scroll to it (as when a file opens).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn show_in_workspace(&mut self, path: PathBuf) {
         if !dock::has(&self.dock, Pane::Explorer) { self.show_pane(Pane::Explorer); }
         self.explorer.filter.clear();
@@ -443,7 +438,6 @@ impl TakViewerApp {
     }
 
     /// `Add to WORKSPACE` for any local or server folder (a subfolder's menu).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn add_folder_to_workspace(&mut self, ctx: &egui::Context, dir: PathBuf) {
         if let Some((root, location)) = workspace::remote_address(&dir) {
             self.add_remote_workspace(ctx, location, root.platform);
@@ -475,10 +469,10 @@ impl TakViewerApp {
     pub(in crate::app) fn editor_list_keys(&mut self, ctx: &egui::Context) {
         if key_focus::target(ctx) != key_focus::Target::Editors || key_focus::keys_blocked(ctx)
             || self.typing(ctx) || self.capture.is_some() || self.hold.is_some() || self.comment_edit.is_some() || self.dirty_prompt.is_some() { return; }
-        if exact_key(ctx, Key::A, true, false, false) { self.select_all_editors(); }
-        if exact_key(ctx, Key::Escape, false, false, false) { self.clear_editor_selection(); }
-        if exact_key(ctx, Key::Delete, false, false, false) { self.close_selected_editors(ctx); }
-        if exact_key(ctx, Key::S, true, false, false) {
+        if exact_key(ctx, Key::A, true, false, false).is_some() { self.select_all_editors(); }
+        if exact_key(ctx, Key::Escape, false, false, false).is_some() { self.clear_editor_selection(); }
+        if exact_key(ctx, Key::Delete, false, false, false).is_some() { self.close_selected_editors(ctx); }
+        if exact_key(ctx, Key::S, true, false, false).is_some() {
             if self.editor_selection.selected.len() == 1 {
                 if let Some(id) = self.editor_selection.selected.first().cloned() {
                     self.editor_menu_command(ctx, crate::ui::explorer::menu::Command::Save, id.clone(),

@@ -254,7 +254,7 @@ fn only_build_resets_panels_and_opens_four_named_files_in_order() {
         "inactive tabs keep their loaded files"
     );
 
-    app.others_open = true;
+    app.window.others_open = true;
     app.save(&mut storage);
     storage.flush();
     assert_eq!(storage.get_string(eframe::APP_KEY), saved_bytes);
@@ -312,14 +312,14 @@ fn only_closing_last_keeps_newest_normal_save_and_reads_legacy_ron() {
         0.0,
     ));
     normal.settings.graph_opacity = 63;
-    normal.others_open = true;
+    normal.window.others_open = true;
     assert_eq!(normal.auto_save_interval(), Duration::MAX);
     normal.save(&mut storage);
     storage.flush();
     let saved = storage.kv.clone();
     drop(normal);
 
-    only.others_open = false;
+    only.window.others_open = false;
     only.settings.graph_opacity = 11;
     only.save(&mut storage);
     storage.flush();
@@ -584,7 +584,7 @@ fn only_startup_first_marker_frame_benchmark() {
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
         let started = Instant::now();
-        app.only = true;
+        app.window.settings_read_only = true;
         app.prepare_launch_tabs(&ctx, tabs, started);
         while started.elapsed() < Duration::from_secs(120) {
             frame_with(&ctx, &mut app, vec![]);

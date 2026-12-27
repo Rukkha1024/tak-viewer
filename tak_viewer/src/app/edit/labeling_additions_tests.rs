@@ -162,6 +162,9 @@ fn labeling_link_follows_3d_pick() {
     assert_eq!(app.views[0].labels.scroll_to, Some(3));
     assert_eq!(visible_labels(&app.marker_ui[0].labeling), [LabelKey { parent: [8; 16], slot: 4 }]);
 
+    // Linked, the asset comes from the 3D selection and the chosen one stays for later.
+    app.labeling_action(&ctx, 0, LabelingAction::SetAssetFilter(None));
+    assert_eq!(app.marker_ui[0].labeling.asset_filter, Some([7; 16]));
     app.labeling_action(&ctx, 0, LabelingAction::SetLinkTo3d(false));
     app.refresh_marker_ui(0);
     assert_eq!(visible_labels(&app.marker_ui[0].labeling), [LabelKey { parent: [7; 16], slot: 1 }]);

@@ -235,14 +235,7 @@ fn commit(which: Endpoint, draft: &str, pb: &mut Playback, now: f64) -> Option<&
 }
 
 fn select_number(ui: &Ui, id: Id, draft: &str, button: &Response) {
-    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-    state
-        .cursor
-        .set_char_range(Some(egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(draft.chars().count()),
-        )));
-    state.store(ui.ctx(), id);
+    super::input::select_all(ui.ctx(), id, draft);
     let pass = ui.ctx().cumulative_pass_nr();
     ui.data_mut(|d| d.insert_temp(id, (pass, draft.to_owned())));
     button.surrender_focus();

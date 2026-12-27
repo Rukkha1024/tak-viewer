@@ -2,6 +2,37 @@ use crate::app::*;
 use super::support::*;
 
 #[test]
+fn a_local_tab_names_the_folder_beside_an_equal_name_and_marks_unsaved_markers_only() {
+    let ctx = egui::Context::default();
+    let mut app = two_views(&ctx);
+    for (k, path) in [(0, "raw/x_007.tak"), (1, "copy/x_007.tak")] {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.views[k].show(views::sample_data(path, &["M"]), rx, 20 + k, 1.0, 0.0);
+    }
+    app.activate(0);
+    let titles = |app: &mut TakViewerApp, first: &str, second: &str| {
+        let out = frame_with(&ctx, app, vec![]);
+        for (k, title) in [(0, first), (1, second)] {
+            let tab = view_tab(&ctx, app, k);
+            assert!(text_rects(&out, title).iter().any(|text| tab.contains(text.center())), "tab {k}: {title}");
+        }
+        // The active file is also named in the status bar and by the window.
+        assert!(text_rects(&out, first).iter().any(|text| text.top() > 900.0), "status bar: {first}");
+        assert_eq!(app.window.title_shown, crate::platform::version::window_title(Some(first)));
+    };
+    titles(&mut app, "x_007.tak · raw", "x_007.tak · copy");
+    // A Comment of a file on this computer is written at once, its tab does not wait for it.
+    app.views[1].comments.pending = 1;
+    app.views[1].comments.failed = Some("disk".into());
+    titles(&mut app, "x_007.tak · raw", "x_007.tak · copy");
+    super::editor_batch::editor_batch_prepare_dirty(&mut app, 0);
+    titles(&mut app, "x_007.tak · raw*", "x_007.tak · copy");
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[1].loading = Some((PathBuf::from("copy/y.tak"), rx));
+    titles(&mut app, "x_007.tak*", "y.tak …");
+}
+
+#[test]
 fn a_views_own_bar_moves_only_that_view_and_its_name_tag_closes_it() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);

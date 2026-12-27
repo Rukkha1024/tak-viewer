@@ -1,11 +1,18 @@
 //! Putting one side of an action back, and reopening a closed batch of files.
 use super::*;
+use super::records::pending_view;
+use tak_core::take_paths::file_name;
 
 fn overlay_load_kept(view: &View, to: &LayoutSnap, slot: usize, index: usize) -> bool {
     view.target() == to.files[slot].as_deref()
         && view.overlay_loads[index].as_ref().is_some_and(|load| {
             to.overlays[slot][index].as_ref() == Some(&load.path) && view.overlay_path_at(index) != Some(load.path.as_path())
         })
+}
+
+/// The closed view that had `slot` in this layout.
+fn closed_key(layout: &LayoutSnap, slot: usize) -> view_walk::ClosedKey<'_> {
+    view_walk::ClosedKey { tab: layout.tab, slot, file_id: layout.file_ids[slot], path: layout.files[slot].as_deref() }
 }
 
 /// Can an action be done now?
@@ -24,10 +31,6 @@ fn pick<T>(redo: bool, before: T, after: T) -> T {
     } else {
         before
     }
-}
-
-fn file_name(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// What a comment part does going back (`redo` false) or forward: (line kind, comment).
@@ -50,6 +53,11 @@ fn comment_now(change: &Change, redo: bool) -> Option<&Comment> {
     }
 }
 
+/// Whether `view` shows `file`, by the name the file has now. A view in a background tab takes
+/// over a new name (Save As) only when it is shown again; the file it shares has it at once.
+/// Other spellings of a name are settled before, in `raise_reachable`.
+fn shows(view: &View, file: &Path) -> bool { view.shared_target().as_deref() == Some(file) }
+
 impl TakViewerApp {
     /// A save changes the path associated with the same editable document, not its history.
     pub(in crate::app) fn rebind_saved_history(&mut self, old: &Path, new: &Path, document: DocumentId) {
@@ -62,21 +70,10 @@ impl TakViewerApp {
                 let same = snap.documents[k].as_ref().is_some_and(|s| s.lock().ok().is_some_and(|d| d.id() == id));
                 if same && snap.files[k].as_deref() == Some(old) {
                     snap.files[k] = Some(new.to_path_buf());
-                    if let Some(spot) = &mut snap.spots[k] { spot.path = new.to_string_lossy().into_owned(); }
                 }
             }
         }
-        for action in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            for part in action {
-                match part.inner_mut() {
-                    Part::Frame { file, .. } | Part::Selection { file, .. } | Part::Comment { file, .. } => {
-                        if file == old { *file = new.to_path_buf(); }
-                    }
-                    Part::MarkerEdit { file, patch } if file == old && patch.document_id() == document => *file = new.to_path_buf(),
-                    _ => {}
-                }
-            }
-        }
+        self.history.rename(old, new, Some(document));
         if let Some(base) = &mut self.history.base {
             layout(&mut base.layout, old, new, document);
             for item in base.views.iter_mut().flatten() { if item.file == old { item.file = new.to_path_buf(); } }
@@ -111,13 +108,8 @@ impl TakViewerApp {
                 let Some(path) = snapshot.layout.files[slot].as_deref() else { continue };
                 // restore_layout keeps an occurrence already present at this destination.
                 if effective_views.is_some_and(|views| views[slot].target() == Some(path)) { continue; }
-                let retained = self.layout_tabs.closed_items().rev().find_map(|item| match item {
-                    layout_tabs::ClosedItem::View { tab_id, index, view }
-                        if *tab_id == tab && *index == slot && view.view.file_id == snapshot.layout.file_ids[slot]
-                            && view.view.target() == Some(path) => Some(view),
-                    _ => None,
-                });
-                if let Some(closed) = retained {
+                let key = closed_key(&snapshot.layout, slot);
+                if let Some(closed) = self.layout_tabs.closed_items().rev().find_map(|item| key.find(item)) {
                     if closed.marker_ui.has_pending_work() || !self.retained_view_ready(&closed.view) { return false; }
                     Self::add_view_file_identities(&closed.view, files);
                 }
@@ -278,7 +270,7 @@ impl TakViewerApp {
 
     /// A legacy unscoped part is safe only when exactly one active view has this path.
     fn slot_of(&self, file: &Path) -> Option<usize> {
-        let mut slots = (0..MAX_VIEWS).filter(|&k| self.views[k].target() == Some(file));
+        let mut slots = (0..MAX_VIEWS).filter(|&k| shows(&self.views[k], file));
         let slot = slots.next()?;
         slots.next().is_none().then_some(slot)
     }
@@ -287,22 +279,22 @@ impl TakViewerApp {
         if let Part::View { tab, slot, part } = part {
             if *tab == self.layout_tabs.active_id() && self.views.get(*slot).is_some_and(|view| {
                 if let Part::MarkerEdit { patch, .. } = part.inner() {
-                    return view.edit_document.iter().chain(view.restore_edit_document.iter()).any(|s| {
+                    return view.edit_document.iter().chain(view.restore.edit_document.iter()).any(|s| {
                         s.lock().ok().is_some_and(|d| d.id() == patch.document_id())
                     });
                 }
-                part.file().is_some_and(|file| view.target() == Some(file))
+                part.file().is_some_and(|file| shows(view, file))
             }) {
                 return Some(*slot);
             }
             // Document changes and Comments belong to the file, even after their original view was
             // closed. What a view showed must never fall through to another view of the file.
-            if let Part::Comment { file, .. } = part.inner() { return self.views.iter().position(|view| view.target() == Some(file)); }
+            if let Part::Comment { file, .. } = part.inner() { return self.views.iter().position(|view| shows(view, file)); }
             if !matches!(part.inner(), Part::MarkerEdit { .. }) { return None; }
         }
         if let Part::MarkerEdit { patch, .. } = part.inner() {
             return self.views.iter().position(|v| {
-                v.edit_document.iter().chain(v.restore_edit_document.iter()).any(|s| s.lock().ok().is_some_and(|d| d.id() == patch.document_id()))
+                v.edit_document.iter().chain(v.restore.edit_document.iter()).any(|s| s.lock().ok().is_some_and(|d| d.id() == patch.document_id()))
             });
         }
         part.file().and_then(|file| self.slot_of(file))
@@ -310,12 +302,12 @@ impl TakViewerApp {
 
     /// The tab that shows `file`: `first` if it does, else the active one, else any.
     fn tab_showing(&self, file: &Path, first: Option<layout_tabs::TabId>) -> Option<layout_tabs::TabId> {
-        let shows = |tab: layout_tabs::TabId| if self.layout_tabs.active_id() == Some(tab) {
-            self.views.iter().any(|view| view.target() == Some(file))
+        let shown_in = |tab: layout_tabs::TabId| if self.layout_tabs.active_id() == Some(tab) {
+            self.views.iter().any(|view| shows(view, file))
         } else {
-            self.layout_tabs.tab(tab).and_then(|tab| tab.layout.as_ref()).is_some_and(|layout| layout.views.iter().any(|view| view.target() == Some(file)))
+            self.layout_tabs.tab(tab).and_then(|tab| tab.layout.as_ref()).is_some_and(|layout| layout.views.iter().any(|view| shows(view, file)))
         };
-        first.into_iter().chain(self.layout_tabs.active_id()).chain(self.layout_tabs.tabs().iter().map(|tab| tab.id)).find(|&tab| shows(tab))
+        first.into_iter().chain(self.layout_tabs.active_id()).chain(self.layout_tabs.tabs().iter().map(|tab| tab.id)).find(|&tab| shown_in(tab))
     }
 
     /// The file of a marker edit or Comment that no view shows any more.
@@ -328,16 +320,42 @@ impl TakViewerApp {
     /// Bring the newest action that can be reached to the top: those of closed files wait for
     /// their file. Files are independent of each other, so passing them changes no other state.
     /// Returns the name of the file to open when nothing else is left.
-    fn raise_reachable(&mut self, redo: bool) -> Option<String> {
-        let list = if redo { &self.history.redo } else { &self.history.undo };
-        let reachable = list.iter().rposition(|action| self.closed_file(action).is_none());
+    /// A file closed and opened again can go by another spelling of its name: through a linked
+    /// folder, or on Windows without the long form a save gives it. Its actions take the spelling
+    /// shown now. `asked`: the names looked up for this key press. Only a name no view goes by is
+    /// looked up, each once, since that asks the disk.
+    fn raise_reachable(&mut self, redo: bool, asked: &mut HashSet<PathBuf>) -> Option<String> {
+        let mut reachable = None;
+        let mut index = self.history.stack(redo).len();
+        while index > 0 {
+            let Some(file) = self.closed_file(&self.history.stack(redo)[index - 1]) else { reachable = Some(index - 1); break };
+            if !asked.contains(file) {
+                let file = file.to_path_buf();
+                let shown = self.other_spelling(&file);
+                if let Some(shown) = &shown { self.history.rename(&file, shown, None); }
+                asked.insert(file);
+                if shown.is_some() { continue; }
+            }
+            index -= 1;
+        }
+        let list = self.history.stack(redo);
         if reachable.is_none() { return list.last().and_then(|action| self.closed_file(action)).map(file_name); }
-        let list = if redo { &mut self.history.redo } else { &mut self.history.undo };
+        let (list, _) = self.history.stacks(redo);
         if let Some(index) = reachable.filter(|index| index + 1 < list.len()) {
             let action = list.remove(index);
             list.push(action);
         }
         None
+    }
+
+    /// The name a view shows `file` under when both are one file. Asks the disk once, for `file`
+    /// itself: a view in a background tab can still answer for the name it had before Save As.
+    /// What the views show is known (`bound_identity`). A server file has one spelling only.
+    fn other_spelling(&self, file: &Path) -> Option<PathBuf> {
+        if remote_ui::is_remote_key(file) { return None; }
+        let identity = layout_controller::file_identity(file);
+        let hidden = self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|layout| layout.views.iter());
+        self.views.iter().chain(hidden).find_map(|view| view.shared_target().filter(|path| view.bound_identity(path).as_ref() == Some(&identity)))
     }
 
     /// Prefer the command's original view; a shared document may remain in another tab.
@@ -346,7 +364,7 @@ impl TakViewerApp {
             if let Part::Comment { file, .. } = part.inner() { return self.tab_showing(file, part.owner()); }
             if let Part::MarkerEdit { patch, .. } = part.inner() {
                 let owns = |view: &View| view.overlay_index(patch.document_id()).is_some()
-                    || view.edit_document.iter().chain(view.restore_edit_document.iter()).any(|session| {
+                    || view.edit_document.iter().chain(view.restore.edit_document.iter()).any(|session| {
                         session.lock().ok().is_some_and(|doc| doc.id() == patch.document_id())
                     });
                 if let Part::View { tab: Some(tab), slot, .. } = part {
@@ -354,30 +372,24 @@ impl TakViewerApp {
                         else { self.layout_tabs.tab(*tab).and_then(|tab| tab.layout.as_ref()).and_then(|layout| layout.views.get(*slot)) };
                     if view.is_some_and(owns) { return Some(*tab); }
                 }
-                if self.views.iter().any(owns) { return self.layout_tabs.active_id(); }
-                if let Some(tab) = self.layout_tabs.tabs().iter().find(|tab| tab.layout.as_ref().is_some_and(|layout| layout.views.iter().any(owns))) {
-                    return Some(tab.id);
-                }
-            } else if let Some(tab) = part.owner() { return Some(tab); }
+                if let Some((place, _)) = self.live_places().find(|(_, view)| owns(view)) { return place.tab; }
+            }
         }
         None
     }
 
     fn layout_snapshot_available(&self, to: &LayoutSnap) -> bool {
-        let live = |path: &Path| self.views.iter().any(|view| view.target() == Some(path))
-            || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).any(|runtime| runtime.views.iter().any(|view| view.target() == Some(path)));
-        let retained_view = |slot: usize| self.layout_tabs.closed_items().find_map(|item| match item {
-            layout_tabs::ClosedItem::View { tab_id, index, view }
-                if Some(*tab_id) == to.tab && *index == slot && view.view.file_id == to.file_ids[slot]
-                    && view.view.target() == to.files[slot].as_deref() => Some(&view.view),
-            _ => None,
-        });
+        let live = |path: &Path| self.live_views().any(|view| view.target() == Some(path));
+        let retained_view = |slot: usize| {
+            let key = closed_key(to, slot);
+            self.layout_tabs.closed_items().find_map(|item| key.find(item)).map(|closed| &closed.view)
+        };
         for (slot, file) in to.files.iter().enumerate() {
             let Some(file) = file else { continue };
             if retained_view(slot).is_some() || live(file) { continue; }
             if remote_ui::is_remote_key(file) {
-                let cached = self.ssh_cache.iter().any(|cached| cached.key == *file);
-                let connected = self.ssh_sources.get(file).is_some_and(|location| self.ssh.is_connected(&location.host));
+                let cached = self.remote.cache.iter().any(|cached| cached.key == *file);
+                let connected = self.remote.sources.get(file).is_some_and(|location| self.remote.manager.is_connected(&location.host));
                 if !cached && !connected { return false; }
             } else if !file.is_file() { return false; }
         }
@@ -386,8 +398,7 @@ impl TakViewerApp {
             // an already-live primary can also supply this overlay's shared document.
             let retained = retained_view(slot).is_some_and(|view| view.overlay_paths().any(|path| path == file))
                 || live(file)
-                || self.views.iter().any(|view| view.overlay_paths().any(|path| path == file))
-                || self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).any(|runtime| runtime.views.iter().any(|view| view.overlay_paths().any(|path| path == file)));
+                || self.live_views().any(|view| view.overlay_paths().any(|path| path == file));
             if !retained && !file.is_file() { return false; }
         }
         true
@@ -418,8 +429,6 @@ impl TakViewerApp {
         for scoped in parts {
             let p = scoped.inner();
             if file_content && !scoped.changes_file_content() && self.part_slot(scoped).is_none() { continue; }
-            if scoped.owner().is_some_and(|tab| self.layout_tabs.active_id() != Some(tab))
-                && !scoped.changes_file_content() { return Ready::Gone; }
             match p {
                 Part::TakmSwitch { batch } => {
                     if !self.takm_batch_ready(batch) { return Ready::Gone; }
@@ -465,24 +474,18 @@ impl TakViewerApp {
         Ready::Go
     }
 
-    /// Ctrl+Z (`redo` false) takes back the newest action; Ctrl+Y (`redo` true) does the newest
-    /// undone one again. What was changed just before is recorded first. An action on a file
-    /// being read waits; one that cannot be done any more is dropped and the next one is taken.
+    /// A take progress is written: a new step, or the end of a replayed one.
     pub(in crate::app) fn finish_progress_history(&mut self, pick: crate::storage::take_progress::Pick, replay: Option<bool>, now: f64) {
         if self.progress_batch_took(pick.clone()) { return; }
         match replay {
             None => self.push_history(vec![Part::Progress(pick)]),
             Some(redo) => {
-                let (from, to) = if redo { (&mut self.history.redo, &mut self.history.undo) }
-                    else { (&mut self.history.undo, &mut self.history.redo) };
-                if let Some(index) = from.iter().rposition(|action| matches!(action.as_slice(),
+                self.history.finish_replay(redo, |action| matches!(action,
                     [Part::Progress(old)] if old.target == pick.target
-                        && (if redo { (old.before, old.after) } else { (old.after, old.before) }) == (pick.before, pick.after))) {
-                    let action = from.remove(index);
-                    if redo || index == from.len() { to.push(action); }
-                }
+                        && (if redo { (old.before, old.after) } else { (old.after, old.before) }) == (pick.before, pick.after)));
                 let word = if redo { "Redo" } else { "Undo" };
-                self.history.note = Some((format!("{word} · {}", pick.after.label()), now));
+                let more = self.history.skipped_words();
+                self.history.note = Some((format!("{word} · {}{more}", pick.after.label()), now));
                 self.history.merge_open = false;
             }
         }
@@ -492,14 +495,7 @@ impl TakViewerApp {
         &mut self, change: crate::model::comment_types::Change, replay: Option<(crate::model::comment_types::Change, bool)>, now: f64,
     ) {
         if let Some((original, redo)) = replay {
-            let (from, to) = if redo { (&mut self.history.redo, &mut self.history.undo) }
-                else { (&mut self.history.undo, &mut self.history.redo) };
-            if let Some(index) = from.iter().rposition(|action|
-                matches!(action.as_slice(), [Part::CommentTypes(old)] if *old == original))
-            {
-                let action = from.remove(index);
-                if redo || index == from.len() { to.push(action); }
-            }
+            self.history.finish_replay(redo, |action| matches!(action, [Part::CommentTypes(old)] if *old == original));
             let word = if redo { "Redo" } else { "Undo" };
             self.history.note = Some((format!("{word} · Comment types"), now));
         } else if change.before != change.after {
@@ -508,6 +504,9 @@ impl TakViewerApp {
         }
     }
 
+    /// Ctrl+Z (`redo` false) takes back the newest action; Ctrl+Y (`redo` true) does the newest
+    /// undone one again. What was changed just before is recorded first. An action on a file
+    /// being read waits; one that cannot be done any more is dropped and the next one is taken.
     pub(in crate::app) fn undo_redo(&mut self, ctx: &egui::Context, redo: bool) {
         if self.comment_types_saving() {
             self.history.note = Some(("Comment 종류 저장이 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
@@ -531,66 +530,37 @@ impl TakViewerApp {
         self.stop_history_playback();
         self.observe(true);
         self.history.merge_open = false;
-        if let Some(name) = self.raise_reachable(redo) {
+        let mut asked = HashSet::new();
+        if let Some(name) = self.raise_reachable(redo, &mut asked) {
             self.history.note = Some((format!("{name} 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요."), ctx.input(|i| i.time)));
-            return;
-        }
-        let picks = (if redo { self.history.redo.last() } else { self.history.undo.last() }).and_then(|action| {
-            let picks: Vec<_> = action.iter().filter_map(|part| match part { Part::Progress(pick) => Some(pick.clone()), _ => None }).collect();
-            (picks.len() > 1 && picks.len() == action.len()).then_some(picks)
-        });
-        if let Some(picks) = picks {
-            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
-            self.replay_progress_batch(ctx, picks, redo);
-            return;
-        }
-        let files = (if redo { self.history.redo.last() } else { self.history.undo.last() })
-            .and_then(|action| match action.as_slice() { [Part::Files(done)] => Some(done.clone()), _ => None });
-        if let Some(done) = files {
-            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
-            self.replay_file_change(ctx, done, redo);
-            return;
-        }
-        let progress = (if redo { self.history.redo.last() } else { self.history.undo.last() })
-            .and_then(|action| match action.as_slice() { [Part::Progress(pick)] => Some(pick.clone()), _ => None });
-        if let Some(mut pick) = progress {
-            if let Some(top) = (if redo { &self.history.redo } else { &self.history.undo }).last() { self.log_history_replay(top, redo); }
-            if !redo { std::mem::swap(&mut pick.before, &mut pick.after); }
-            pick.stamp = None;
-            self.start_progress(ctx, pick, Some(redo));
             return;
         }
         let now = ctx.input(|i| i.time);
         let word = if redo { "Redo" } else { "Undo" };
-        let mut skipped = 0;
+        self.history.skipped = 0;
         loop {
-            let closed = self.raise_reachable(redo);
-            let list = if redo { &self.history.redo } else { &self.history.undo };
-            let Some(top) = list.last().filter(|_| closed.is_none()) else {
-                if skipped > 0 {
-                    self.history.note = Some((format!("{word} · {skipped} skipped"), now));
-                }
-                return;
-            };
-            if let [Part::CommentTypes(change)] = top.as_slice() {
-                self.log_history_replay(top, redo);
-                self.replay_comment_types(change.clone(), redo);
+            let closed = self.raise_reachable(redo, &mut asked);
+            if closed.is_some() || self.history.stack(redo).is_empty() {
+                let more = self.history.skipped_words();
+                if !more.is_empty() { self.history.note = Some((format!("{word}{more}"), now)); }
                 return;
             }
-            let owner = self.history_owner(top);
+            // Asked in every round: the step below a skipped one can be one for a worker too.
+            if self.replay_on_worker(ctx, redo) { return; }
+            let owner = self.history.stack(redo).last().and_then(|top| self.history_owner(top));
             if let Some(tab) = owner {
                 if self.layout_tabs.active_id() != Some(tab) && self.switch_layout_tab_internal(tab) {
                     self.observe(false);
                 }
             }
             // The internal switch moves runtimes only. It does not record another action.
-            let top = if redo { self.history.redo.last() } else { self.history.undo.last() }.expect("history unchanged by internal switch");
+            let top = self.history.stack(redo).last().expect("history unchanged by internal switch");
             if let Some(batch) = top.iter().find_map(|part| match part.inner() {
                 Part::TakmSwitch { batch } => Some(batch.clone()), _ => None,
             }) {
                 if self.guard_takm_batch(&batch, redo) { return; }
             }
-            let top = if redo { self.history.redo.last() } else { self.history.undo.last() }.expect("conversion guard keeps history");
+            let top = self.history.stack(redo).last().expect("conversion guard keeps history");
             // A worker may finish after its final primary closes. Its latest shared
             // marker action still belongs to the surviving overlay document.
             if !self.overlay_owner_scope {
@@ -610,20 +580,15 @@ impl TakViewerApp {
                     return;
                 }
                 Ready::Gone => {
-                    let retired = if redo {
-                        self.history.redo.pop()
-                    } else {
-                        self.history.undo.pop()
-                    };
-                    drop_later(retired);
-                    skipped += 1;
+                    drop_later(self.history.stacks(redo).0.pop());
+                    self.history.skipped += 1;
                 }
                 Ready::Go => {
-                    let parts = if redo { self.history.redo.pop() } else { self.history.undo.pop() }.unwrap_or_default();
+                    let parts = self.history.stacks(redo).0.pop().unwrap_or_default();
                     self.log_history_replay(&parts, redo);
                     if let [Part::TakmSwitch { batch }] = parts.as_slice() {
                         if !self.swap_takm_batch(batch, now) {
-                            if redo { self.history.redo.push(parts); } else { self.history.undo.push(parts); }
+                            self.history.stacks(redo).0.push(parts);
                             self.observe(false);
                             self.restore_tab_close_origin();
                             self.history.note = Some((format!("{word} · 지금은 파일을 바꿀 수 없어요."), now));
@@ -632,7 +597,7 @@ impl TakViewerApp {
                         let words = self.takm_batch_words(batch);
                         self.restore_tab_close_origin();
                         self.stop_history_playback();
-                        if redo { self.history.undo.push(parts); } else { self.history.redo.push(parts); }
+                        self.history.stacks(redo).1.push(parts);
                         self.observe(false);
                         self.history.note = Some((format!("{word} · {words}"), now));
                         return;
@@ -650,19 +615,47 @@ impl TakViewerApp {
                         }
                         words.retain(|w| !w.is_empty());
                     }
-                    if redo {
-                        self.history.undo.push(parts);
-                    } else {
-                        self.history.redo.push(parts);
-                    }
+                    self.history.stacks(redo).1.push(parts);
                     // The base takes what this did (not an action of its own).
                     self.observe(false);
-                    let more = if skipped > 0 { format!(" · {skipped} skipped") } else { String::new() };
+                    let more = self.history.skipped_words();
                     self.history.note = Some((format!("{word} · {}{more}", words.join(" · ")), now));
                     return;
                 }
             }
         }
+    }
+
+    /// The newest step when a worker does it: Comment types, files on the disk, take progress. It
+    /// stays on its side until the worker is done. False: it is another step.
+    fn replay_on_worker(&mut self, ctx: &egui::Context, redo: bool) -> bool {
+        let Some(top) = self.history.stack(redo).last() else { return false };
+        match top.as_slice() {
+            [Part::CommentTypes(change)] => {
+                let change = change.clone();
+                self.log_newest_replay(redo);
+                self.replay_comment_types(change, redo);
+            }
+            [Part::Files(done)] => {
+                let done = done.clone();
+                self.log_newest_replay(redo);
+                self.replay_file_change(ctx, done, redo);
+            }
+            [Part::Progress(pick)] => {
+                let mut pick = pick.clone();
+                self.log_newest_replay(redo);
+                if !redo { std::mem::swap(&mut pick.before, &mut pick.after); }
+                pick.stamp = None;
+                self.start_progress(ctx, pick, Some(redo));
+            }
+            many => {
+                let picks: Vec<_> = many.iter().filter_map(|part| match part { Part::Progress(pick) => Some(pick.clone()), _ => None }).collect();
+                if picks.is_empty() || picks.len() != many.len() { return false; }
+                self.log_newest_replay(redo);
+                self.replay_progress_batch(ctx, picks, redo);
+            }
+        }
+        true
     }
 
     /// A change must not happen out of sight: its view comes to the front, and the frame moves to
@@ -685,10 +678,7 @@ impl TakViewerApp {
     }
 
     fn stop_history_playback(&mut self) {
-        for view in &mut self.views { view.pb.playing = false; }
-        for runtime in self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()) {
-            for view in &mut runtime.views { view.pb.playing = false; }
-        }
+        for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) { view.pb.playing = false; }
     }
 
     /// Put one part's "before" (undo) or "after" (redo) side back; returns its status bar words.
@@ -744,16 +734,6 @@ impl TakViewerApp {
                     v.selection_words()
                 }
             }
-            // Not reached: GRAPH cells are no step. Goes together with `State::restore` of `ui/graph/cells.rs`.
-            Part::GraphCells { before, after, start, .. } => {
-                self.views[k].graph.restore(if redo { after } else { before });
-                if let Some(start) = start {
-                    if redo { graph_conveniences::remember(&mut self.settings, &mut self.graph_source, &self.views[k]); }
-                    else { (self.settings.graph_start, self.graph_source) = (**start).clone(); }
-                    self.refresh_graph_start();
-                }
-                "Graph cells".into()
-            }
             Part::Comment { change, cleared, .. } => {
                 if let Change::DeletedMany(items) = change {
                     let kind = if redo { EventKind::Delete } else { EventKind::Add };
@@ -797,7 +777,7 @@ impl TakViewerApp {
             | Part::Options { .. } | Part::Folders { .. } | Part::View { .. }
             // Written to the action log only: `split_content` keeps them out of the history.
             | Part::Camera { .. } | Part::PanelSetting { .. } | Part::LabelingMode { .. } | Part::Range { .. }
-            | Part::PlaybackControls { .. } | Part::Plate { .. } | Part::GraphLock { .. } | Part::Speed { .. } | Part::Folds { .. }
+            | Part::PlaybackControls { .. } | Part::Plate { .. } | Part::GraphCells { .. } | Part::GraphLock { .. } | Part::Speed { .. } | Part::Folds { .. }
             | Part::Layout { .. } | Part::ViewTransfer(_) | Part::EditorBatch { .. } | Part::EditorSelection { .. }
             | Part::WorkspaceSelection { .. } | Part::FileClipboard { .. } | Part::FolderScope { .. } | Part::Sort { .. }
             | Part::TabSwitch { .. } | Part::TabMove { .. } | Part::TabLifecycle { .. } => String::new(),
@@ -871,7 +851,6 @@ impl TakViewerApp {
                         let candidate = snap.documents[k].clone().map(|document| crate::model::views::RetainedDocument::new(document, snap.source_stamps[k].clone()));
                         self.views[k].set_fresh_open_candidate(candidate);
                     }
-                    self.views[k].restore_edit_selection = snap.edit_selections[k].clone();
                     if !pending_view(&self.views[k]) && self.views[k].path() == Some(p.as_path()) {
                         // Same-file sharing can complete synchronously, just like a cached
                         // remote open. There will be no future show() to consume restores.
@@ -887,8 +866,8 @@ impl TakViewerApp {
                         view.comment_selection = snap.comments[k].clone();
                         view.labels.list_selection = snap.list_anchors[k].clone();
                         view.labels.linked_pick = snap.linked_picks[k];
-                        if let (Some(selection), Some(data)) = (&snap.edit_selections[k], &view.data) {
-                            let find = |uid: &[u8; 16]| data.markers.iter().position(|marker| marker.uid == *uid);
+                        if let Some(selection) = snap.edit_selections[k].as_ref().filter(|_| view.data.is_some()) {
+                            let find = |uid: &[u8; 16]| view.marker_of(uid);
                             let visible = Selection {
                                 selected: selection.selected.iter().filter_map(find).collect(),
                                 order: selection.order.iter().filter_map(find).collect(),
@@ -902,24 +881,21 @@ impl TakViewerApp {
                             view.set_selection(visible);
                             view.edit_selection = Some(selection.clone());
                         }
-                        drop_later(view.restore_edit_document.take());
-                        view.restore_edit_selection = None;
-                        view.restore = None;
-                        view.restore_range = None;
-                        view.restore_playback_controls = None;
-                        view.restore_picked = None;
-                        view.restore_comment_selection = None;
-                        view.restore_list_anchors = None;
-                        view.restore_linked_pick = None;
-                    } else {
-                        let older = self.views[k].restore.take();
-                        self.views[k].restore = match snap.spots[k].clone() { Some(spot) => Some(spot.with_camera_of(older)), None => older };
-                        self.views[k].restore_range = Some(snap.ranges[k]);
-                        self.views[k].restore_playback_controls = Some(snap.playback_controls[k]);
-                        self.views[k].restore_picked = Some(snap.picked[k]);
-                        self.views[k].restore_comment_selection = Some(snap.comments[k].clone());
-                        self.views[k].restore_list_anchors = Some(snap.list_anchors[k].clone());
-                        self.views[k].restore_linked_pick = Some(snap.linked_picks[k]);
+                        view.restore.discard();
+                    } else if pending_view(&self.views[k]) {
+                        let restore = &mut self.views[k].restore;
+                        let older = restore.spot.take();
+                        *restore = views::Restore {
+                            spot: match snap.spots[k].clone() { Some(spot) => Some(spot.with_camera_of(older)), None => older },
+                            range: Some(snap.ranges[k]),
+                            playback_controls: Some(snap.playback_controls[k]),
+                            picked: Some(snap.picked[k]),
+                            comment_selection: Some(snap.comments[k].clone()),
+                            list_anchors: Some(snap.list_anchors[k].clone()),
+                            linked_pick: Some(snap.linked_picks[k]),
+                            edit_selection: snap.edit_selections[k].clone(),
+                            edit_document: restore.edit_document.take(),
+                        };
                     }
                 }
             }

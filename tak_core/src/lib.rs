@@ -4,6 +4,7 @@
 //! - [`tak`]: TAK file reader (container, metadata, nodes, channels, skeleton).
 //! - [`view_data`]: per-marker lookup, gaps, groups, sticks, force plates for the screen.
 //! - [`playback`]: frame stepping and real-time playback clock.
+//! - [`frame_ranges`]: frame ranges: order, limits, typed text, merging, missing runs.
 //! - [`geom`]: 3D point type.
 //! - [`marker_sets`]: standard marker-set data seen in files (default Marker Sticks).
 //! - [`dump`]: JSON dump compared against the Python reader (`apps/checks/`).
@@ -26,6 +27,8 @@ pub mod comments;
 pub mod comparison;
 pub mod dump;
 pub mod edit;
+pub mod file_stamp;
+pub mod frame_ranges;
 pub mod geom;
 pub mod marker_sets;
 pub(crate) mod par;

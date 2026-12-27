@@ -259,7 +259,7 @@ fn exact_headers_and_proven_marker_ranges_never_read_analog_samples() {
     nodes.extend(device_node([3; 16], 1, "another ForcePlate"));
     let plates = selective_layout(&nodes, &walked.records, &groups).unwrap();
     assert_eq!(plates, [1]);
-    let before = stat_key(&file.metadata().unwrap());
+    let before = file_stamp::of(&file.metadata().unwrap());
     let job = AnalogJob {
         path: path.clone(),
         packed: None,
@@ -419,7 +419,7 @@ fn test_job(path: &Path, map: StreamMap, nodes: &[u8], grows: bool) -> AnalogJob
     AnalogJob {
         path: path.to_path_buf(),
         packed: None,
-        before: stat_key(&file.metadata().unwrap()),
+        before: file_stamp::of(&file.metadata().unwrap()),
         grows,
         map,
         kept: walked.kept,
@@ -616,6 +616,22 @@ fn unknown_structure_runs_existing_full_analog_fallback() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A file that cannot be read in parts is read whole, and the result says so and why.
+#[test]
+fn a_full_read_says_why() {
+    let dir = crate::test_support::TempDir::new("full_read_reason");
+    let read = |name: &str, bytes: Vec<u8>| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        read_take_fast(&path, false).unwrap()
+    };
+    let parts = read("parts.tak", crate::sample_tak::sample_tak());
+    assert!(parts.analog.is_some() && parts.fallback.is_none());
+    let whole = read("whole.tak", crate::sample_tak::sample_tak_with_devices());
+    assert!(whole.analog.is_none());
+    assert!(whole.fallback.is_some_and(|reason| !reason.is_empty()));
+}
+
 #[test]
 fn deferred_read_rejects_changed_tak_and_accepts_only_takm_tail_growth() {
     use std::io::Write;
@@ -693,7 +709,7 @@ fn read_trace_keeps_equal_size_distinct_files_separate() {
     let first = File::open(first).unwrap(); let second = std::fs::OpenOptions::new().read(true).write(true).open(second).unwrap();
     // Same size and mtime cannot serve as a file identity.
     second.set_times(std::fs::FileTimes::new().set_modified(first.metadata().unwrap().modified().unwrap())).unwrap();
-    assert_eq!(stat_key(&first.metadata().unwrap()), stat_key(&second.metadata().unwrap()));
+    assert_eq!(file_stamp::of(&first.metadata().unwrap()), file_stamp::of(&second.metadata().unwrap()));
     let a = read_trace::start(&first); let b = read_trace::start(&second);
     read_exact_at(&first,&mut [0u8;3],0).unwrap();
     read_exact_at(&second,&mut [0u8;5],1).unwrap();
@@ -765,7 +781,7 @@ fn invalid_device_registry_aborts_before_channel_payload_reads() {
     for nodes in [device_node([1;16],9,"unknown kind"),malformed,unknown,escaped] {
         trace.lock().unwrap().clear();
         let map=StreamMap {sector:0,chain:vec![],len:stream.len() as u64,flat:Some(0)};
-        let before=stat_key(&file.metadata().unwrap());
+        let before=file_stamp::of(&file.metadata().unwrap());
         let result=markers_from(&path,&file,(before,false),stream.len() as u64,&nodes,&[],map,0.0,false);
         assert!(result.is_err());
         assert!(trace.lock().unwrap().is_empty(),"registry rejection must precede channel header/payload reads");

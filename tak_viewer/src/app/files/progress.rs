@@ -3,21 +3,37 @@ use crate::storage::take_progress::{Pick, Stamp, State, Target};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use tak_core::edit::rescue::Rescue;
-use tak_core::edit::save::{FileVersion, ProgressSaved};
+use tak_core::edit::save::{FileVersion, ProgressSaved, ProgressSource};
 use tak_core::tak::fast_read::AnalogJob;
 
 type LocalResult = Result<(ProgressSaved, Result<Option<AnalogJob>, String>, Option<Arc<Rescue>>), String>;
 type RemoteResult = Result<tak_core::remote::RemoteWriteOutcome, String>;
 
 enum Work {
+    Resolve(Receiver<Result<ProgressSource, String>>),
     Local(Receiver<LocalResult>),
     Remote(Receiver<RemoteResult>),
 }
 
 pub(in crate::app) struct Job {
     pick: Pick,
+    identity: Option<Target>,
     replay: Option<bool>,
     work: Work,
+}
+
+#[cfg(test)]
+impl Job {
+    /// Pause after the actual worker has answered, before the UI starts the writer.
+    pub(in crate::app) fn after_resolution(&mut self, expected: &Path, change: impl FnOnce()) {
+        let Work::Resolve(rx) = &self.work else { panic!("expected resolution") };
+        let result = rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        assert_eq!(result.as_ref().unwrap().path(), std::fs::canonicalize(expected).unwrap());
+        change();
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).unwrap();
+        self.work = Work::Resolve(rx);
+    }
 }
 
 #[derive(Default)]
@@ -30,6 +46,9 @@ struct OpenFile {
     emg: bool,
 }
 
+const CHANGED: &str = "파일이 바뀌었어요. 다시 연 뒤 진행 상태를 바꿔 주세요.";
+const CANNOT_SAVE: &str = "진행 상태를 저장할 수 없어요. 파일이 열리는지와 쓰기 권한을 확인해 주세요.";
+
 fn matches(view: &View, target: &Target) -> bool {
     match target {
         Target::Remote(location) => {
@@ -39,15 +58,10 @@ fn matches(view: &View, target: &Target) -> bool {
                     .as_ref()
                     .is_some_and(|(_, pending, _)| pending == location)
         }
-        Target::Local(path) => {
-            view.remote.is_none()
-                && (view.path() == Some(path)
-                    || view.target() == Some(path)
-                    || view
-                        .source_stamp
-                        .as_ref()
-                        .and_then(|s| s.lock().ok()?.as_ref().map(|s| s.0 == *path))
-                        .unwrap_or(false))
+        Target::Local(path) | Target::Row(path, _) => {
+            view.remote.is_none() && [view.path(), view.target()].into_iter().flatten().any(|p| {
+                view.bound_identity(p).as_deref().unwrap_or(p) == path
+            })
         }
     }
 }
@@ -87,14 +101,14 @@ impl TakViewerApp {
             }
             result.emg |= view.data.as_ref().is_some_and(|d| d.emg_pending);
         };
-        let mut views = |views: &[View], ui: &[marker_edit::MarkerUi]| {
+        let mut layout = |views: &[View], ui: &[marker_edit::MarkerUi]| {
             for (view, ui) in views.iter().zip(ui) {
                 collect(view, ui.has_pending_work());
                 for owner in view.overlay_owners() {
                     collect(owner, false);
                 }
                 if let Target::Local(path) = target {
-                    if view.overlay_loads.iter().flatten().any(|load| load.path == *path)
+                    if view.overlay_loads.iter().flatten().any(|load| load.path == *path || load.identity.as_ref() == Some(path))
                     {
                         collect(view, true);
                         // A loading overlay need not have an owner yet.
@@ -104,11 +118,9 @@ impl TakViewerApp {
             }
             false
         };
-        let mut overlay_loading = views(&self.views, &self.marker_ui);
-        for tab in self.layout_tabs.tabs() {
-            if let Some(runtime) = &tab.layout {
-                overlay_loading |= views(&runtime.views, &runtime.marker_ui);
-            }
+        let mut overlay_loading = layout(&self.views, &self.marker_ui);
+        for (_, hidden) in view_walk::hidden(&self.layout_tabs) {
+            overlay_loading |= layout(&hidden.views, &hidden.marker_ui);
         }
         result.busy |= overlay_loading;
         result
@@ -118,7 +130,9 @@ impl TakViewerApp {
         self.progress_job
             .as_ref()
             .is_some_and(|job| match &job.pick.target {
-                Target::Local(target) => target == path,
+                Target::Local(target) | Target::Row(target, _) => target == path || job.identity.as_ref().is_some_and(|id| {
+                    id.path() == path || self.bound_in_views(path).as_deref() == Some(id.path())
+                }),
                 Target::Remote(location) => location.memory_key() == path,
             })
     }
@@ -128,7 +142,23 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn start_progress(&mut self, ctx: &egui::Context, pick: Pick, replay: Option<bool>) {
-        let open = self.progress_open_file(&pick.target);
+        self.start_progress_at(ctx, pick, replay, None);
+    }
+
+    fn start_progress_at(&mut self, ctx: &egui::Context, pick: Pick, replay: Option<bool>, resolved: Option<ProgressSource>) {
+        let resumed = resolved.is_some();
+        let source = resolved.or_else(|| match &pick.target {
+            Target::Row(_, source) if pick.stamp.is_some() => Some(source.clone()),
+            _ => None,
+        });
+        let identity = match &pick.target {
+            Target::Remote(_) => None,
+            Target::Row(_, row) => Some(Target::Local(row.path().to_owned())),
+            Target::Local(path) => source.as_ref().map(|s| s.path().to_owned())
+                .or_else(|| self.bound_in_views(path)).map(Target::Local),
+        };
+        let target = identity.as_ref().unwrap_or(&pick.target);
+        let open = self.progress_open_file(target);
         let refused = if self.no_persist {
             Some("명령 실행에서는 진행 상태를 저장할 수 없어요.")
         } else if tak_core::c3d::command::is_c3d(pick.target.path()) {
@@ -139,14 +169,15 @@ impl TakViewerApp {
             || self.takm_job.is_some()
             || open.busy
             || self.dirty_prompt.is_some()
-            || matches!(&pick.target, Target::Local(p) if self.save_destination_reserved(p))
-            || matches!(&pick.target, Target::Remote(l) if self.ssh_reads.values().any(|r| &r.location == l))
+            || matches!(target, Target::Local(p) if self.reserved_save_paths().any(|dest| dest == p))
+            || matches!(&pick.target, Target::Remote(l) if self.remote.reads.values().any(|r| &r.location == l))
         {
             Some("진행 중인 작업이 끝난 뒤 진행 상태를 바꿔 주세요.")
         } else {
             None
         };
         if let Some(message) = refused {
+            if resumed { self.progress_batch_failed(&pick, message); }
             self.takm_note = Some((message.into(), ctx.input(|i| i.time)));
             return;
         }
@@ -154,16 +185,31 @@ impl TakViewerApp {
         let before = pick.before.0;
         let after = pick.after.0;
         let work = match &pick.target {
-            Target::Local(path) => {
+            Target::Local(path) | Target::Row(path, _) => {
                 let path = path.clone();
+                let Some(source) = source else {
+                    // A badge already names the recording it read. For an editor or replay,
+                    // bind on a worker and refuse a different address than the known one.
+                    let known = identity.as_ref().map(|target| target.path().to_owned());
+                    let work = Work::Resolve(work_queue::spawn(ctx, move || {
+                        let (source, _) = ProgressSource::open(&path)
+                            .map_err(|_| (if known.is_some() { CHANGED } else { CANNOT_SAVE }).to_owned())?;
+                        if known.as_deref().is_some_and(|p| p != source.path()) {
+                            return Err(CHANGED.to_owned());
+                        }
+                        Ok(source)
+                    }));
+                    self.progress_job = Some(Job { pick, identity, replay, work });
+                    return;
+                };
                 let wake = ctx.clone();
                 let (tx, rx) = mpsc::channel();
-                let stamp = open
-                    .stamp
-                    .or_else(|| pick.stamp.map(|s| (s.size, Some(s.modified))));
+                let row_stamp = pick.stamp;
                 let started = std::thread::Builder::new().name("save-progress".into()).spawn(move || {
                     let quiet = open.rescue.as_ref().map(|rescue| rescue.pause_fill());
-                    let result = tak_core::edit::save::save_progress(&path, before, after, stamp, open.version.as_ref())
+                    let result = tak_core::edit::save::save_bound_progress(
+                        &source, &path, before, after, row_stamp, open.stamp, open.version.as_ref(),
+                    )
                         .map(|saved| {
                             let job = if open.emg {
                                 tak_core::tak::fast_read::deferred_job_after_save(&saved.path)
@@ -173,9 +219,8 @@ impl TakViewerApp {
                             let rescue = open.rescue.as_ref().and_then(|_| Rescue::read(&saved.path, saved.version.as_ref()?).ok()).map(Arc::new);
                             (saved, job, rescue)
                         }).map_err(|error| match error {
-                            tak_core::edit::EditError::FileChangedOnDisk =>
-                                "파일이 바뀌었어요. 다시 연 뒤 진행 상태를 바꿔 주세요.".into(),
-                            _ => "진행 상태를 저장할 수 없어요. 파일이 열리는지와 쓰기 권한을 확인해 주세요.".into(),
+                            tak_core::edit::EditError::FileChangedOnDisk => CHANGED.into(),
+                            _ => CANNOT_SAVE.into(),
                         });
                     let _ = tx.send(result);
                     wake.request_repaint();
@@ -191,7 +236,7 @@ impl TakViewerApp {
             }
             Target::Remote(location) => {
                 match self
-                    .ssh
+                    .remote.manager
                     .write_progress(location.clone(), before, after, open.loaded)
                 {
                     Ok(rx) => Work::Remote(rx),
@@ -205,7 +250,7 @@ impl TakViewerApp {
         if replay.is_none() {
             self.observe(true);
         }
-        self.progress_job = Some(Job { pick, replay, work });
+        self.progress_job = Some(Job { pick, identity, replay, work });
     }
 
     pub(in crate::app) fn poll_progress_write(&mut self, ctx: &egui::Context) {
@@ -217,6 +262,18 @@ impl TakViewerApp {
         let failure =
             || "진행 상태 저장이 끝나지 않았어요. 파일을 다시 열어 확인해 주세요.".to_owned();
         let result = match &job.work {
+            Work::Resolve(rx) => match rx.try_recv() {
+                Ok(Ok(source)) => {
+                    self.start_progress_at(ctx, job.pick, job.replay, Some(source));
+                    return;
+                }
+                Ok(Err(reason)) => Err(reason),
+                Err(TryRecvError::Empty) => {
+                    self.progress_job = Some(job);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => Err(failure()),
+            },
             Work::Local(rx) => match rx.try_recv() {
                 Ok(result) => result
                     .map(|(saved, deferred, rescue)| self.apply_local_progress(saved, &job.pick, deferred, rescue)),
@@ -229,7 +286,7 @@ impl TakViewerApp {
             Work::Remote(rx) => match rx.try_recv() {
                 Ok(result) => result.map(|saved| {
                     if let Target::Remote(location) = &job.pick.target {
-                        self.ssh
+                        self.remote.manager
                             .cache_progress_write(location, saved.source, state.0);
                         self.update_progress_views(
                             &job.pick.target,
@@ -268,22 +325,19 @@ impl TakViewerApp {
         deferred: Result<Option<AnalogJob>, String>,
         rescue: Option<Arc<Rescue>>,
     ) {
-        if let Some(modified) = saved.stamp.1 {
-            let stamp = Stamp {
-                size: saved.stamp.0,
-                modified,
-            };
+        let target = Target::Local(saved.path.clone());
+        if let Some(stamp) = Stamp::known(saved.stamp) {
             let old = pick.stamp.or_else(|| {
-                self.progress_open_file(&pick.target)
+                self.progress_open_file(&target)
                     .stamp
-                    .and_then(|(size, modified)| modified.map(|modified| Stamp { size, modified }))
+                    .and_then(Stamp::known)
             });
             self.explorer
                 .progress
-                .written(pick.target.path().to_owned(), stamp, pick.after, old);
+                .written(pick.target.path().to_owned(), stamp, pick.after, old, saved.source.clone());
         }
         self.update_progress_views(
-            &pick.target,
+            &target,
             pick.after,
             saved.fixed_len,
             Some(&saved),
@@ -306,7 +360,8 @@ impl TakViewerApp {
             Err(reason) => (None, Some(reason)),
         };
         let sessions = &mut self.marker_sessions;
-        let mut apply = |view: &mut View| {
+        // Silent: only the graph of a view that still waits for EMG shows a failure.
+        view_walk::visit_every(&mut self.views, &mut self.layout_tabs, |view| {
             if !matches(view, target) || view.data.is_none() {
                 return;
             }
@@ -316,49 +371,50 @@ impl TakViewerApp {
                     session.rescue = rescue.clone();
                 }
                 view.set_progress_stamp(saved.path.clone(), saved.stamp);
-                view.clear_deferred_emg_reader();
-                if view.data.as_ref().is_some_and(|d| d.emg_pending) {
-                    if let Some(job) = job.take() {
-                        view.install_deferred_emg_reader(job);
-                    }
-                    if let Some(reason) = &failure {
-                        view.emg_requested = true;
-                        view.emg_failure = Some(reason.clone());
-                    }
-                }
+                let waits = view.data.as_ref().is_some_and(|d| d.emg_pending);
+                view.refresh_emg(if waits { job.take() } else { None }, failure.as_deref().filter(|_| waits));
             }
             view.set_take_progress(state, fixed_len);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saving Progress alone moves the EMG reader to the first view that still waits for it. A
+    /// reader that could not be prepared marks only the waiting views and says nothing.
+    #[test]
+    fn progress_gives_the_first_waiting_view_the_emg_and_stays_silent() {
+        let ctx = egui::Context::default();
+        let dir = tak_core::test_support::TempDir::new("progress_emg");
+        let path = dir.join("emg.takm");
+        crate::app::tests::hidden_work_write_emg(&path, 0, &[1.0, 2.0]);
+        let job = tak_core::tak::fast_read::read_take_fast(&path, false).unwrap().analog.unwrap().split().1;
+        assert!(job.is_some());
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        // Three independent copies: its EMG is there, and twice it is still to come.
+        let show = |view: &mut View, emg_pending| {
+            let mut data = views::sample_data(path.to_str().unwrap(), &["M"]);
+            data.emg_pending = emg_pending;
+            view.show(data, mpsc::channel().1, 10, 1.0, 0.0);
+            view.analog_rx = None;
         };
-        let mut apply_host = |view: &mut View| {
-            apply(view);
-            for owner in view.overlay_owners_mut() {
-                apply(owner);
-            }
-        };
-        for view in &mut self.views {
-            apply_host(view);
-        }
-        for tab in self.layout_tabs.tabs_mut() {
-            if let Some(runtime) = &mut tab.layout {
-                for view in &mut runtime.views {
-                    apply_host(view);
-                }
-            }
-        }
-        for item in self.layout_tabs.closed_items_mut() {
-            match item {
-                layout_tabs::ClosedItem::View { view, .. } => apply_host(&mut view.view),
-                layout_tabs::ClosedItem::Tab(closed) => {
-                    if let Some(runtime) = &mut closed.tab.layout {
-                        for view in &mut runtime.views {
-                            apply_host(view);
-                        }
-                    }
-                }
-                layout_tabs::ClosedItem::Batch { .. } => {
-                    unreachable!("closed_items_mut returns leaves")
-                }
-            }
-        }
+        let tab = app.layout_tabs.active_id().unwrap();
+        show(&mut app.views[0], true);
+        crate::app::tests::next_empty_tab(&mut app);
+        show(&mut app.views[1], false);
+        show(&mut app.views[2], true);
+        let target = Target::Local(path.clone());
+        let saved = ProgressSaved { path: path.clone(), source: ProgressSource::open(&path).unwrap().0, stamp: (0, None), fixed_len: 9, version: None };
+        app.update_progress_views(&target, State(Some(4)), 9, Some(&saved), None, Ok(job));
+        let all = |app: &TakViewerApp, wanted: &dyn Fn(&View) -> bool| [&app.views[1], &app.views[2],
+            &app.layout_tabs.tab(tab).unwrap().layout.as_ref().unwrap().views[0]].map(wanted);
+        assert_eq!(all(&app, &View::owns_shared_file_work), [false, true, false]);
+        app.update_progress_views(&target, State(Some(4)), 9, Some(&saved), None, Err("why".into()));
+        assert_eq!(all(&app, &|view| view.emg_requested && view.emg_failure.as_deref() == Some("why")), [false, true, true]);
+        assert_eq!(all(&app, &View::owns_shared_file_work), [false; 3]);
+        assert!(app.notice.is_none() && app.takm_note.is_none());
     }
 }

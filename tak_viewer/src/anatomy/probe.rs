@@ -1,7 +1,7 @@
 //! Off-screen atlas and app diagnostics. Only motion and app tests read takes.
 use super::*;
 use crate::model::camera::{Camera, Preset};
-use crate::platform::bench_timing::nearest_rank;
+use crate::platform::bench_timing::{ms_since, nearest_rank};
 use eframe::egui::{pos2, vec2, Color32, RawInput, Stroke};
 use serde::Deserialize;
 use std::{
@@ -262,6 +262,7 @@ fn cached_panes_keep_each_layer_and_only_turn_the_first() {
 #[cfg(any(windows, target_os = "macos"))]
 fn gpu_destroy(renderer: &Renderer, gl: &offscreen::Context) {
     if let Some(gpu) = renderer.gpu.lock().unwrap().take() {
+        // SAFETY: the caller drew this body in `gl`, which is still current.
         unsafe {
             gpu.destroy(&gl.gl);
         }
@@ -430,6 +431,7 @@ mod bench {
         Arc::get_mut(&mut renderer).unwrap().stage = stage;
         let mut frame = Frame::new(model, Arc::new(Pose::rest(model)));
         frame.mode = mode;
+        // SAFETY: `gl` is the one context of this thread and stays current.
         let query = unsafe {
             let g = &gl.gl;
             if profile && (g.version().major >= 4 || g.supported_extensions().contains("GL_ARB_timer_query")) {
@@ -454,27 +456,31 @@ mod bench {
             let output = ctx.run(raw(screen(), 1.), |ctx| {
                 atlas_turn(ctx, screen(), panes, (stage != Stage::Off).then_some((&renderer, &frame)), dx);
             });
-            let submitted = start.elapsed().as_secs_f64() * 1000.;
+            let submitted = ms_since(start);
+            // SAFETY: made in this context.
             if let Some(q) = query { unsafe { gl.gl.begin_query(glow::TIME_ELAPSED, q); } }
             gl.draw(&ctx, output);
             if query.is_some() {
+                // SAFETY: the query began above.
                 unsafe {
                     gl.gl.end_query(glow::TIME_ELAPSED);
                     gl.gl.finish();
                 }
             }
-            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            let elapsed = ms_since(start);
             if i == 0 {
                 first = elapsed;
             } else {
                 wall.push(elapsed);
                 ui.push(submitted);
                 if let Some(q) = query {
+                    // SAFETY: made in this context, and it has ended.
                     let ns = unsafe { gl.gl.get_query_parameter_u32(q, glow::QUERY_RESULT) };
                     device.push(f64::from(ns) / 1e6);
                 }
             }
         }
+        // SAFETY: made in this context, not used again.
         if let Some(q) = query { unsafe { gl.gl.delete_query(q); } }
         let mut stats = frame_stats(&wall);
         stats["ui"] = frame_stats(&ui);
@@ -488,6 +494,7 @@ mod bench {
             return Err(format!("{key} missing anatomy program"));
         }
         gpu_destroy(&renderer, gl);
+        // SAFETY: `gl` is still current.
         let error = unsafe { gl.gl.get_error() };
         if error != glow::NO_ERROR { return Err(format!("{key} GL error {error:#x}")); }
         println!("{key} mean {} p95 {} p99 {} max {} neighbor {} ms",
@@ -527,7 +534,7 @@ mod bench {
             if state.loaded && state.markers_shown && state.views.len() == paths.len()-1 { break; }
             if open.elapsed().as_secs() > 60 { return Err("Missing marker frame or pane".into()); }
         }
-        let open_ms = open.elapsed().as_secs_f64() * 1000.;
+        let open_ms = ms_since(open);
         let start = Instant::now();
         app.bench_drag_panels(paths[0].clone(), xray);
         let rect = loop {
@@ -535,7 +542,7 @@ mod bench {
             if let Some((rect, _)) = app.bench_drag_state()? { break rect; }
             if start.elapsed().as_secs() > 60 { return Err("Missing anatomy pose".into()); }
         };
-        let first = start.elapsed().as_secs_f64() * 1000.;
+        let first = ms_since(start);
         let from = rect.center();
         let button = |pos, pressed| Event::PointerButton {
             button: PointerButton::Secondary, pos, pressed, modifiers: Default::default(),
@@ -551,7 +558,7 @@ mod bench {
         for i in 1..=MOVES {
             let start = Instant::now();
             run(&mut app, vec![Event::PointerMoved(pos(i))]);
-            times.push(start.elapsed().as_secs_f64() * 1000.);
+            times.push(ms_since(start));
             let camera = app.bench_drag_state()?.ok_or("Lost drag pose")?.1;
             expected.orbit(pos(i).x - pos(i-1).x, 0.);
             misses += usize::from((camera.yaw - expected.yaw).abs() > 0.00001);
@@ -600,7 +607,7 @@ mod bench {
                 retire_gpu(ctx);
             });
             gl.draw(&ctx, output);
-            start.elapsed().as_secs_f64() * 1000.
+            ms_since(start)
         };
         let startup: Vec<_> = (0..3).map(|_| run(gl, &mut app, vec![])).collect();
         // Measure opening with anatomy requested, then a separate off-to-on switch.
@@ -615,7 +622,7 @@ mod bench {
             if state.markers_shown && state.views.len() == paths.len()-1 { break; }
             if open.elapsed().as_secs() > 60 { return Err("Missing marker frame or pane".into()); }
         }
-        let open_ms = open.elapsed().as_secs_f64() * 1000.;
+        let open_ms = ms_since(open);
         app.bench_anatomy_enabled(false);
         while !app.bench_state().loaded || app.bench_state().analog_pending {
             run(gl, &mut app, vec![]);
@@ -634,7 +641,7 @@ mod bench {
             if !enabled || status.exact { break; }
             if start.elapsed().as_secs() > 10 { return Err("Missing exact first anatomy".into()); }
         }
-        let first = start.elapsed().as_secs_f64() * 1000.;
+        let first = ms_since(start);
         let (rect,_,_) = app.bench_anatomy_frame()?;
         let from = rect.center();
         let button = |pos, pressed| Event::PointerButton {
@@ -675,7 +682,7 @@ mod bench {
                 vec![]
             };
             times.push(run(gl, &mut app,events));
-            stamps.push(origin.elapsed().as_secs_f64()*1000.);
+            stamps.push(ms_since(origin));
             indices.push(app.bench_frame_index());
             let (_,camera,status) = app.bench_anatomy_frame()?;
             if turns { expected.orbit(pos(i).x - pos(i-1).x, 0.); }
@@ -707,7 +714,7 @@ mod bench {
             if !enabled || state.exact { break; }
             if settle.elapsed().as_secs() > 10 { return Err(format!("{key} did not settle")); }
         }
-        let settle_ms = settle.elapsed().as_secs_f64()*1000.;
+        let settle_ms = ms_since(settle);
         if enabled {
             save(out, &format!("{key}-moving.png"), &motion)?;
             save(out, &format!("{key}-rest.png"), &gl.image())?;
@@ -791,7 +798,7 @@ mod bench {
                 retire_gpu(ctx);
             });
             gl.draw(&ctx, output);
-            start.elapsed().as_secs_f64() * 1000.
+            ms_since(start)
         };
         run(&mut app);
         app.bench_open(&ctx, &paths[1..]);
@@ -811,7 +818,7 @@ mod bench {
             run(&mut app);
             if start.elapsed().as_secs() > 90 { return Err("Poses are still missing".into()); }
         }
-        let filled_ms = start.elapsed().as_secs_f64() * 1000.;
+        let filled_ms = ms_since(start);
         let (first, last) = app.bench_frames();
         let mut results = Vec::new();
         for &name in names {
@@ -938,10 +945,12 @@ mod bench {
         if app || args[0] == "drag" {
             device_started();
         }
+        // SAFETY: `gl` was just made and is current.
         let device = unsafe { gl.gl.get_parameter_string(glow::RENDERER) };
+        // SAFETY: as above.
         let version = unsafe { gl.gl.get_parameter_string(glow::VERSION) };
         row(out, "device", &json!({"renderer": device, "version": version, "size": size, "scale": scale,
-            "context_ms": cold.elapsed().as_secs_f64()*1000.}))?;
+            "context_ms": ms_since(cold)}))?;
         let mut cases = Vec::new();
         if app {
             if !matches!(args.len(), 3 | 6) { return Err("app STATIC|- TAKE [TAKE TAKE TAKE]".into()); }
@@ -1040,7 +1049,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let started = Instant::now();
     let model = Arc::new(Model::bundled()?);
-    let load_ms = started.elapsed().as_secs_f64() * 1000.;
+    let load_ms = ms_since(started);
     let renderer = Renderer::new(model.clone());
     let frame = Frame::new(&model, Arc::new(Pose::rest(&model)));
     let logical = Rect::from_min_size(Pos2::ZERO, vec2(624., 807.));
@@ -1102,7 +1111,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     });
                     gl.draw(&ctx, output);
                     if i >= 5 {
-                        times.push(start.elapsed().as_secs_f64() * 1000.);
+                        times.push(ms_since(start));
                     }
                 }
                 let stats = summary(&times);
@@ -1282,7 +1291,7 @@ fn motion(out: &Path, args: &[String]) -> Result<(), String> {
                 counts.push(serde_json::json!({"frame": frame_index, "visible_joints": n}));
                 if diagnostic {
                     let i = (frame_index - prepared.first) as usize;
-                    let fitted = subject.pose_after(&prepared.frames[i], i.checked_sub(1).map(|j| &prepared.frames[j]));
+                    let fitted = subject.pose(&prepared.frames[i]);
                     let observed: std::collections::BTreeMap<_, _> = data.markers.iter()
                         .filter(|m| m.kind == MarkerKind::Template)
                         .filter_map(|m| {
@@ -1436,7 +1445,7 @@ impl eframe::App for Window {
             }
             frame.pose = Arc::new(pose);
         }
-        self.pose_copy_ms = copy_start.elapsed().as_secs_f64() * 1000.;
+        self.pose_copy_ms = ms_since(copy_start);
         atlas_scene(
             ctx,
             ctx.screen_rect(),
@@ -1451,7 +1460,7 @@ impl eframe::App for Window {
                     *paint_end.lock().unwrap() = Some(Instant::now());
                 })),
             });
-        self.update_ms = now.elapsed().as_secs_f64() * 1000.;
+        self.update_ms = ms_since(now);
         if self.count == 130 {
             self.write_timing();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
@@ -1474,6 +1483,7 @@ impl eframe::App for Window {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let (Some((r, _)), Some(gl)) = (&self.state, gl) {
             if let Some(gpu) = r.gpu.lock().unwrap().take() {
+                // SAFETY: eframe calls this with the context of the window current, the one that drew the body.
                 unsafe {
                     gpu.destroy(gl);
                 }

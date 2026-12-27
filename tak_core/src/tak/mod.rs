@@ -13,6 +13,7 @@ pub mod progress;
 pub mod nodes;
 pub mod skeleton;
 
+use crate::file_stamp;
 use crate::shared_vec::SharedVec;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -283,12 +284,11 @@ pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8]
     if crate::takm::is_takm_path(path) {
         return crate::takm::with_streams(path, use_streams);
     }
-    let before = std::fs::metadata(path)?;
-    let mut data = Vec::with_capacity(before.len() as usize);
+    let before = file_stamp::at(path)?;
+    let mut data = Vec::with_capacity(before.0 as usize);
     std::fs::File::open(path)?.read_to_end(&mut data)?;
     let result = with_data_streams(&data, use_streams)?;
-    let after = std::fs::metadata(path)?;
-    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+    if file_stamp::at(path)? != before {
         return err("TAK changed during marker extraction");
     }
     Ok(result)

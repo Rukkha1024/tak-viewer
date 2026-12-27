@@ -114,10 +114,8 @@ fn lane_decoration(painter: &egui::Painter, key: &LaneDecorationKey, lane: &Lane
     if key.index > 0 { shapes.push(Shape::line_segment([lr.left_top() - vec2(key.gutter, 0.0), lr.right_top()], Stroke::new(1.0_f32, theme::GRAPH_SEP))); }
     if key.gutter > 0.0 {
         // A channel name can be longer than the gutter.
-        let mut job = egui::text::LayoutJob::simple(lane.letter.clone(), FontId::proportional(13.0), key.color, key.gutter - 8.0);
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        let galley = painter.layout_job(job);
+        let job = egui::text::LayoutJob::simple(lane.letter.clone(), FontId::proportional(13.0), key.color, f32::INFINITY);
+        let galley = painter.layout_job(theme::one_line(job, key.gutter - 8.0));
         if !galley.is_empty() {
             let at = Align2::LEFT_CENTER.anchor_size(lr.left_center() + vec2(4.0 - key.gutter, 0.0), galley.size()).min;
             shapes.push(Shape::galley(at, galley, key.color));

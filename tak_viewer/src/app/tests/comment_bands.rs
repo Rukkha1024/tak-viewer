@@ -164,7 +164,7 @@ fn takes_under_the_repository_input_folder_get_no_comment_file() {
     frame_with(&ctx, &mut app, vec![]);
     assert!(app.views[0].comments.list.is_empty(), "neither the button nor M");
     assert!(no_events(&root.join("input").join("raw").join("a.takm")));
-    assert!(app.comment_writer.is_none(), "nothing was sent to be written");
+    assert!(app.comments.writer.is_none(), "nothing was sent to be written");
 }
 
 #[test]

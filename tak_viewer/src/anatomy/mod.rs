@@ -10,10 +10,11 @@ pub(crate) mod probe;
 mod tests;
 
 use crate::model::camera::{View, NEAR};
+use crate::platform::bench_timing::ms_since;
 use eframe::egui::{self, ColorImage, Pos2, Rect};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, PoisonError,
 };
 use tak_core::anatomy::{Layer, Model, Pose, Vertex};
 use tak_core::geom::{v3, Vec3};
@@ -310,11 +311,14 @@ static RETIRED: Mutex<Vec<gpu::Gpu>> = Mutex::new(Vec::new());
 static RETIRE_PENDING: AtomicBool = AtomicBool::new(false);
 
 impl Drop for Renderer {
+    /// This also runs while a crash takes the window down. A second panic would then end the program on the
+    /// spot, before anything else is cleaned up. So locks that the crash poisoned are taken all the same:
+    /// their contents are only handed on. The graphics objects still wait for their own context.
     fn drop(&mut self) {
-        if let Some(gpu) = self.gpu.get_mut().unwrap().take() {
-            RETIRED.lock().unwrap().push(gpu);
+        if let Some(gpu) = self.gpu.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
+            RETIRED.lock().unwrap_or_else(PoisonError::into_inner).push(gpu);
             RETIRE_PENDING.store(true, Ordering::Release);
-            if let Some(ctx) = self.repaint.get_mut().unwrap().take() {
+            if let Some(ctx) = self.repaint.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
                 ctx.request_repaint();
             }
         }
@@ -331,10 +335,11 @@ pub fn retire_gpu(ctx: &egui::Context) {
         rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1., 1.)),
         callback: Arc::new(eframe::egui_glow::CallbackFn::new(|_, painter| {
             let gl = painter.gl();
-            let mut retired = RETIRED.lock().unwrap();
+            let mut retired = RETIRED.lock().unwrap_or_else(PoisonError::into_inner);
             let mut i = 0;
             while i < retired.len() {
                 if retired[i].belongs_to(gl) {
+                    // SAFETY: the window paints with this context current, and these objects belong to it.
                     unsafe {
                         retired.swap_remove(i).destroy(gl);
                     }
@@ -447,7 +452,7 @@ impl Renderer {
             return;
         }
         {
-            let mut repaint = self.repaint.lock().unwrap();
+            let mut repaint = self.repaint.lock().unwrap_or_else(PoisonError::into_inner);
             if repaint.is_none() {
                 *repaint = Some(painter.ctx().clone());
             }
@@ -459,10 +464,12 @@ impl Renderer {
             rect,
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
-                let mut gpu = renderer.gpu.lock().unwrap();
+                // A crash inside `gpu.paint` leaves whole objects, at worst one target fewer.
+                let mut gpu = renderer.gpu.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut timing = renderer.timings.as_ref().map(|_| gpu::Timing::default());
                 if gpu.is_none() {
                     let start = timing.as_ref().map(|_| std::time::Instant::now());
+                    // SAFETY: the window paints with this context current.
                     match unsafe { gpu::Gpu::new(gl, &renderer.model, renderer.stage) } {
                         Ok(created) => *gpu = Some(created),
                         Err(error) => {
@@ -472,13 +479,14 @@ impl Renderer {
                     }
                     if let (Some(timing), Some(start)) = (&mut timing, start) {
                         timing.built = true;
-                        timing.build_ms = start.elapsed().as_secs_f64() * 1000.;
+                        timing.build_ms = ms_since(start);
                     }
                 }
                 if let Some(gpu) = gpu.as_mut() {
+                    // SAFETY: as above. All panes of a window share its one context.
                     unsafe { gpu.paint(gl, &renderer.model, &frame, projection, info, timing.as_mut()) };
                     if let Some(delay) = gpu.refine_after() {
-                        if let Some(ctx) = renderer.repaint.lock().unwrap().as_ref() {
+                        if let Some(ctx) = renderer.repaint.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                             ctx.request_repaint_after(delay);
                         }
                     }

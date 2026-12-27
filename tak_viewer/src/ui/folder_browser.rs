@@ -4,7 +4,8 @@
 use crate::model::folder_browser::{Browser, TreeRow};
 use crate::storage::file_ops::Op;
 use crate::storage::folder_reader::{Column, Entry};
-use crate::ui::explorer::{select_all, ACTIVE_SEL_BG, FOCUS_OUTLINE, HOVER_BG, OTHER_SEL_BG};
+use crate::ui::explorer::{ACTIVE_SEL_BG, FOCUS_OUTLINE, HOVER_BG, OTHER_SEL_BG};
+use crate::ui::input::{raw_press, select_all};
 use crate::ui::theme;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Key, Painter, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, Ui};
 use std::path::PathBuf;
@@ -336,9 +337,7 @@ fn name_folder(ui: &mut Ui, row: Rect, browser: &mut Browser) -> Option<Op> {
         select_all(ui.ctx(), id, &draft.name);
         return None;
     }
-    let pressed = |key| ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
-        egui::Event::Key { key: pressed, modifiers, pressed: true, .. } if *pressed == key && modifiers.is_none())));
-    if pressed(Key::Escape) { browser.draft = None; return None; }
+    if raw_press(ui, Key::Escape) { browser.draft = None; return None; }
     let outside = ui.input(|i| i.focused && i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !area.contains(at)));
-    if pressed(Key::Enter) || outside { browser.commit_draft() } else { None }
+    if raw_press(ui, Key::Enter) || outside { browser.commit_draft() } else { None }
 }

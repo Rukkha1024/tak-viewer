@@ -184,7 +184,7 @@ fn hidden_work_indexed_hidden_file_comment_and_overlay_work_finishes_then_become
 
 /// A tiny sealed TAKM with one structurally identified EMG device. `padding` moves the channel
 /// stream, as a marker save does.
-pub(super) fn hidden_work_write_emg(path: &Path, padding: usize, values: &[f32]) {
+pub(in crate::app) fn hidden_work_write_emg(path: &Path, padding: usize, values: &[f32]) {
     // Include genuine marker/metadata streams so an ordinary asynchronous open can
     // exercise this fixture. Omit the sample's anonymous analog records: this file's
     // one non-marker device is the structurally identified EMG below.

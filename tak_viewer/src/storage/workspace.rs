@@ -112,7 +112,7 @@ pub fn folder_name(dir: &Path) -> String {
     if let Some((root, location)) = remote_address(dir) {
         if root.path == location.path { return root.label(); }
     }
-    dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+    tak_core::take_paths::file_name_or_path(dir)
 }
 
 /// Folders from `root` down to the folder holding `file` (root first), or None if outside.
@@ -596,13 +596,11 @@ impl Workspace {
             self.remote_requests.insert(dir.to_path_buf());
             return;
         }
-        let Some(ctx) = self.ctx.clone() else { return };
-        let tx = self.tx.clone();
+        let Some(ctx) = &self.ctx else { return };
         let d = dir.to_path_buf();
-        std::thread::spawn(move || {
+        crate::platform::work_queue::spawn_into(self.tx.clone(), ctx, move || {
             let listing = list_dir(&d);
-            let _ = tx.send((d, listing));
-            ctx.request_repaint();
+            (d, listing)
         });
     }
 
@@ -836,17 +834,26 @@ pub fn resolve_path(input: &str) -> PathBuf {
     PathBuf::from(convert_path(trimmed, "Ubuntu"))
 }
 
+/// The two halves of a WSL path as Windows writes it, with `\` between the parts:
+/// `\\wsl.localhost\` or `\\wsl$\` in any letters, then `<distro>\…`.
+pub(crate) fn wsl_parts(path: &str) -> Option<(&str, &str)> {
+    [r"\\wsl.localhost\", r"\\wsl$\"].into_iter()
+        .find(|host| path.get(..host.len()).is_some_and(|start| start.eq_ignore_ascii_case(host)))
+        .map(|host| path.split_at(host.len()))
+}
+
+/// A network path without the long form's prefix: `\\?\UNC\host\…` → `\\host\…`.
+pub(crate) fn plain_unc(path: String) -> String {
+    path.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or(path)
+}
+
 /// Linux-side spelling of a Windows path, for display/copy (inverse of `convert_path`).
 pub fn to_wsl_path(p: &Path) -> Option<String> {
-    let s = p.to_string_lossy().replace('/', r"\");
-    let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or(s);
+    let s = plain_unc(p.to_string_lossy().replace('/', r"\"));
     let s = s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s);
-    for host in [r"\\wsl.localhost\", r"\\wsl$\"] {
-        if s.get(..host.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(host)) {
-            let rest = &s[host.len()..];
-            let tail = rest.split_once('\\').map(|(_, t)| t).unwrap_or("");
-            return Some(format!("/{}", tail.replace('\\', "/")));
-        }
+    if let Some((_, rest)) = wsl_parts(&s) {
+        let tail = rest.split_once('\\').map(|(_, t)| t).unwrap_or("");
+        return Some(format!("/{}", tail.replace('\\', "/")));
     }
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {

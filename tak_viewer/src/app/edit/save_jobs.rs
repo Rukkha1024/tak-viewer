@@ -50,19 +50,20 @@ pub(super) enum SaveMessage {
 
 impl TakViewerApp {
     pub(in crate::app) fn same_local_path(a: &Path, b: &Path) -> bool {
-        match (
-            tak_core::takm::canonical_target(a),
-            tak_core::takm::canonical_target(b),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => a == b,
-        }
+        tak_core::take_paths::same_target(a, b)
+    }
+
+    /// SaveMessage::Reserve already carries the worker's canonical destination.
+    pub(in crate::app) fn reserved_save_paths(&self) -> impl Iterator<Item = &Path> {
+        let hidden = self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.marker_ui.iter());
+        self.marker_ui.iter().chain(hidden).chain(self.overlay_marker_ui.values()).filter_map(|ui| match &ui.save {
+            Some(SaveJob::Running { reserved, .. }) => reserved.as_deref(),
+            _ => None,
+        })
     }
 
     pub(in crate::app) fn save_destination_reserved(&self, path: &Path) -> bool {
-        let hidden = self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|runtime| runtime.marker_ui.iter());
-        self.marker_ui.iter().chain(hidden).chain(self.overlay_marker_ui.values()).any(|ui| matches!(&ui.save,
-            Some(SaveJob::Running { reserved: Some(dest), .. }) if Self::same_local_path(path, dest)))
+        self.reserved_save_paths().any(|dest| Self::same_local_path(path, dest))
     }
 
     pub(super) fn save_destination_open_elsewhere(&self, slot: usize, path: &Path) -> bool {
@@ -110,54 +111,16 @@ impl TakViewerApp {
         self.views.iter().any(&owns) || self.hidden_document_work(document, hidden_work::DocumentWork::Analog)
     }
 
+    /// Every view of the saved document drops its old EMG reader, and `slot`, which saved, gets the
+    /// new one. No new reader: all of them show the reason, which is returned for the status bar.
     pub(super) fn install_saved_deferred_emg(&mut self, slot: usize, document: DocumentId,
                                   refreshed: Result<Option<tak_core::tak::fast_read::AnalogJob>, String>) -> Option<String> {
-        fn clear(view: &mut View, document: DocumentId) {
-            if view.document_id() == Some(document) { view.clear_deferred_emg_reader(); }
-            if let Some(owner) = view.overlay_owners_mut().find(|owner| owner.document_id() == Some(document)) {
-                owner.clear_deferred_emg_reader();
-            }
-        }
-        for view in &mut self.views { clear(view, document); }
-        for tab in self.layout_tabs.tabs_mut() {
-            if let Some(runtime) = &mut tab.layout { for view in &mut runtime.views { clear(view, document); } }
-        }
-        for item in self.layout_tabs.closed_items_mut() {
-            match item {
-                layout_tabs::ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
-                layout_tabs::ClosedItem::View { view, .. } => clear(&mut view.view, document),
-                layout_tabs::ClosedItem::Tab(closed) => {
-                    if let Some(runtime) = &mut closed.tab.layout { for view in &mut runtime.views { clear(view, document); } }
-                }
-            }
-        }
-        match refreshed {
-            Ok(Some(job)) => { self.views[slot].install_deferred_emg_reader(job); None }
-            Ok(None) => None,
-            Err(reason) => {
-                let apply = |view: &mut View| {
-                    if view.document_id() == Some(document) {
-                        view.emg_failure = Some(reason.clone());
-                        view.emg_requested = true;
-                    }
-                };
-                for view in &mut self.views { apply(view); for owner in view.overlay_owners_mut() { apply(owner); } }
-                for tab in self.layout_tabs.tabs_mut() {
-                    if let Some(runtime) = &mut tab.layout {
-                        for view in &mut runtime.views { apply(view); for owner in view.overlay_owners_mut() { apply(owner); } }
-                    }
-                }
-                for item in self.layout_tabs.closed_items_mut() {
-                    let apply_host = |view: &mut View| { apply(view); for owner in view.overlay_owners_mut() { apply(owner); } };
-                    match item {
-                        layout_tabs::ClosedItem::Batch { .. } => unreachable!("closed_items_mut exposes leaves"),
-                        layout_tabs::ClosedItem::View { view, .. } => apply_host(&mut view.view),
-                        layout_tabs::ClosedItem::Tab(closed) => if let Some(runtime) = &mut closed.tab.layout { for view in &mut runtime.views { apply_host(view); } },
-                    }
-                }
-                Some(reason)
-            }
-        }
+        let (job, failure) = match refreshed { Ok(job) => (job, None), Err(reason) => (None, Some(reason)) };
+        view_walk::visit_every(&mut self.views, &mut self.layout_tabs, |view| {
+            if view.document_id() == Some(document) { view.refresh_emg(None, failure.as_deref()); }
+        });
+        if let Some(job) = job { self.views[slot].install_deferred_emg_reader(job); }
+        failure
     }
 
     /// After an edit: read once what only the source holds (device samples, a TAK's hashes), so
@@ -281,6 +244,12 @@ impl TakViewerApp {
         ctx.request_repaint_after(Duration::from_millis(30));
     }
 
+    /// A save is over and its file stays open. The note says why, and the close question takes an answer again.
+    fn end_marker_save(&mut self, ctx: &egui::Context, slot: usize, note: Option<String>) {
+        if let Some(note) = note { self.takm_note = Some((note, ctx.input(|i| i.time))); }
+        if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) { prompt.saving = false; }
+    }
+
     pub(in crate::app) fn poll_marker_saves(&mut self, ctx: &egui::Context) {
         for slot in self.open_views() {
             let Some(job) = self.marker_ui[slot].save.take() else {
@@ -293,41 +262,36 @@ impl TakViewerApp {
                         ctx.request_repaint_after(Duration::from_millis(10));
                         continue;
                     }
-                    if self.comment_registration.is_some() {
+                    if self.comments.writer_start.is_some() {
                         self.marker_ui[slot].save = Some(SaveJob::Waiting(intent));
                         ctx.request_repaint_after(Duration::from_millis(30));
                         continue;
                     }
-                    if let Some(reason) = &self.comment_registration_error {
-                        self.takm_note = Some((format!("Save · {reason}"), ctx.input(|i| i.time)));
-                        if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                            prompt.saving = false;
-                        }
+                    if let Some(reason) = &self.comments.writer_start_error {
+                        let note = format!("Save · {reason}");
+                        self.end_marker_save(ctx, slot, Some(note));
                         continue;
                     }
                     if intent.destination.is_some() {
                         // Save As takes the failed Comments along, so they do not block it.
                         let tag = self.views[slot].file_id;
-                        for (_, path, _) in self.comment_failed.iter().filter(|(id, _, _)| *id == tag) {
-                            if let Some(writer) = &self.comment_writer { writer.retry(path.clone()); }
+                        for (_, path, _) in self.comments.failed.iter().filter(|(id, _, _)| *id == tag) {
+                            if let Some(writer) = &self.comments.writer { writer.retry(path.clone()); }
                         }
                     }
+                    // Only a failed Comment of the files of this save holds it back.
+                    let files = self.views[slot].path().map(Path::to_path_buf).into_iter().chain(intent.destination.clone()).collect();
                     let Some(barrier) = self
-                        .comment_writer
+                        .comments.writer
                         .as_ref()
-                        .and_then(|writer| writer.barrier().ok())
+                        .and_then(|writer| writer.barrier_for(files).ok())
                     else {
-                        self.takm_note = Some((
-                            "Save · Comment 저장 대기 실패".into(),
-                            ctx.input(|i| i.time),
-                        ));
-                        if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                            prompt.saving = false;
-                        }
+                        self.end_marker_save(ctx, slot, Some("Save · Comment 저장 대기 실패".into()));
                         continue;
                     };
                     let view = &self.views[slot];
                     let Some(data) = view.data.clone() else {
+                        self.end_marker_save(ctx, slot, Some("Save · 저장할 파일이 화면에 없어 저장하지 못했어요.".into()));
                         continue;
                     };
                     let Some((document, snapshot, source)) =
@@ -341,10 +305,12 @@ impl TakViewerApp {
                             })
                         })
                     else {
+                        self.end_marker_save(ctx, slot, Some("Save · 편집 내용을 읽을 수 없어 저장하지 못했어요.".into()));
                         continue;
                     };
                     let session = self.marker_sessions.get(&document).cloned();
                     if session.is_none() && data.c3d.is_none() {
+                        self.end_marker_save(ctx, slot, Some("Save · 원본 편집 정보를 찾을 수 없어 저장하지 못했어요.".into()));
                         continue;
                     };
                     let other_paths: Vec<_> = self
@@ -363,7 +329,7 @@ impl TakViewerApp {
                     let destination = intent.destination;
                     let choice = intent.choice;
                     let comments: Vec<Comment> = view.comments.list.list().to_vec();
-                    let unwritten: Vec<Event> = self.comment_failed.iter()
+                    let unwritten: Vec<Event> = self.comments.failed.iter()
                         .filter(|(tag, _, _)| *tag == view.file_id).map(|(_, _, event)| event.clone()).collect();
                     let stamp = view.source_stamp.as_ref().and_then(|s| s.lock().ok()?.clone()).map(|(_, len, time)| (len, time));
                     let close_after = intent.close_after;
@@ -408,7 +374,7 @@ impl TakViewerApp {
                                 let size = opened.saved_len();
                                 let modified = std::fs::metadata(&destination).and_then(|m| m.modified()).ok();
                                 view.take.file_size = size;
-                                let identity = tak_core::takm::canonical_target(&destination).unwrap_or_else(|_| destination.clone());
+                                let identity = tak_core::take_paths::resolved(&destination);
                                 return Ok(Saved {
                                     source_stamp: (identity, size, modified),
                                     comments: views::CommentsLoad::read(&destination),
@@ -535,7 +501,8 @@ impl TakViewerApp {
                         })
                     }
                     Ok(SaveMessage::Reserve(path, reply)) => {
-                        let allowed = !self.save_destination_open_elsewhere(slot, &path)
+                        let allowed = !self.progress_writing(&path)
+                            && !self.save_destination_open_elsewhere(slot, &path)
                             && !self.save_destination_reserved(&path);
                         let _ = reply.send(allowed);
                         self.marker_ui[slot].save = Some(SaveJob::Running {
@@ -547,29 +514,18 @@ impl TakViewerApp {
                         });
                     }
                     Err(_) => {
-                        self.takm_note = Some((
-                            "Save · 저장 작업이 중단됐어요.".into(),
-                            ctx.input(|i| i.time),
-                        ));
-                        if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                            prompt.saving = false;
-                        }
+                        self.end_marker_save(ctx, slot, Some("Save · 저장 작업이 중단됐어요.".into()));
                     }
                     Ok(SaveMessage::Done(Err(SaveFailure::Other(reason)))) => {
                         // A failed save must not pass unnoticed in the status bar: also open Notice.
-                        if reason != "저장을 취소했어요." {
-                            self.notice = Some(format!("저장하지 못했어요. 편집 내용은 아직 남아 있어요.\n{reason}"));
-                        }
-                        self.takm_note = Some((format!("Save · {reason}"), ctx.input(|i| i.time)));
-                        if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                            prompt.saving = false;
-                        }
+                        self.notice = Some(format!("저장하지 못했어요. 편집 내용은 아직 남아 있어요.\n{reason}"));
+                        self.end_marker_save(ctx, slot, Some(format!("Save · {reason}")));
                     }
                     Ok(SaveMessage::Done(Err(SaveFailure::ChoosePath))) => {
                         if let Some(path) = self.choose_marker_save_path(slot) {
                             self.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent::new(Some(path), close_after)));
-                        } else if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                            prompt.saving = false;
+                        } else {
+                            self.end_marker_save(ctx, slot, None);
                         }
                     }
                     Ok(SaveMessage::Done(Ok(saved))) => {
@@ -581,13 +537,7 @@ impl TakViewerApp {
                         });
                         if !same {
                             drop_later(Some(saved));
-                            self.takm_note = Some((
-                                "저장 중 편집 상태가 바뀌어 파일을 닫지 않았어요.".into(),
-                                ctx.input(|i| i.time),
-                            ));
-                            if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                                prompt.saving = false;
-                            }
+                            self.end_marker_save(ctx, slot, Some("저장 중 편집 상태가 바뀌어 파일을 닫지 않았어요.".into()));
                             continue;
                         }
                         let old = self.views[slot].path().map(Path::to_path_buf);
@@ -606,13 +556,7 @@ impl TakViewerApp {
                         }
                         self.views[slot].edit_refresh = Some(saved.snapshot.revision());
                         if let Err(error) = self.publish_marker_view(slot, saved.view) {
-                            self.takm_note = Some((
-                                format!("Save · {}", edit_error(error)),
-                                ctx.input(|i| i.time),
-                            ));
-                            if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                                prompt.saving = false;
-                            }
+                            self.end_marker_save(ctx, slot, Some(format!("Save · {}", edit_error(error))));
                             continue;
                         }
                         if let Some(stamp) = &self.views[slot].source_stamp {
@@ -625,7 +569,7 @@ impl TakViewerApp {
                         }
                         // Comments that could not be written before are in this file now.
                         let tag = self.views[slot].file_id;
-                        self.comment_failed.retain(|(id, _, _)| *id != tag);
+                        self.comments.failed.retain(|(id, _, _)| *id != tag);
                         self.views[slot].comments.failed = None;
                         self.views[slot].comments.take_load(saved.comments);
                         self.views[slot].comments.blocks = Default::default();
@@ -640,11 +584,8 @@ impl TakViewerApp {
                                     view.sync_shared();
                                 }
                             };
-                            for view in &mut self.views { sync(view); }
-                            for tab in self.layout_tabs.tabs_mut() {
-                                if let Some(layout) = &mut tab.layout {
-                                    for view in &mut layout.views { sync(view); }
-                                }
+                            for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+                                sync(view);
                             }
                         }
                         let emg_warning = self.install_saved_deferred_emg(slot, document, saved.deferred_emg);
@@ -668,8 +609,8 @@ impl TakViewerApp {
                             if self.dirty_prompt.as_ref().is_some_and(|prompt| prompt.slot == slot) {
                                 if let Some(prompt) = self.dirty_prompt.take() { self.finish_transition(ctx, prompt.transition); }
                             }
-                        } else if let Some(prompt) = self.dirty_prompt.as_mut().filter(|prompt| prompt.slot == slot) {
-                            prompt.saving = false;
+                        } else {
+                            self.end_marker_save(ctx, slot, None);
                         }
                     }
                 },

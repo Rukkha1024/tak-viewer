@@ -6,6 +6,7 @@
 use crate::app::*;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use super::takm::End;
 
 #[derive(Default)]
 pub(in crate::app) struct Batch {
@@ -31,7 +32,6 @@ pub(in crate::app) struct RemoteConvert {
 impl TakViewerApp {
     /// Queue `paths` for conversion: TAK files without a sibling `.takm`. Disk checks (sibling
     /// exists) run when each file's turn comes, on the conversion's own worker path.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn save_takm_many(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         let now = ctx.input(|i| i.time);
         if self.takm_batch.is_some() || self.takm_job.is_some() {
@@ -46,31 +46,26 @@ impl TakViewerApp {
         }
         batch.total = batch.pending.len();
         self.takm_batch = Some(batch);
-        self.advance_takm_batch(ctx);
+        self.advance_takm_batch(ctx, None);
     }
 
     /// `Save All TAK as .takm` on a folder: the TAK files directly inside it (not subfolders).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn save_folder_takm(&mut self, ctx: &egui::Context, dir: PathBuf) {
         if self.takm_batch.is_some() || self.takm_job.is_some() {
             self.takm_note = Some(("다른 파일을 .takm으로 만드는 중이에요. 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
+        let rx = work_queue::spawn(ctx, move || {
             let mut found: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
                 .map(|e| e.path()).filter(|p| tak_core::tak::is_take_path(p) && p.is_file()).collect();
             found.sort();
-            let _ = tx.send(found);
-            wake.request_repaint();
+            found
         });
         self.takm_batch = Some(Batch { listing: Some(rx), ..Batch::default() });
     }
 
     /// `Save as .takm` on a server TAK: an open one uses the open file's server save; an unopened
     /// one is converted by the server helper. An existing `.takm` there is never overwritten.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn save_remote_takm(&mut self, ctx: &egui::Context, location: crate::storage::ssh::RemoteLocation) {
         let now = ctx.input(|i| i.time);
         if !tak_core::tak::is_take_path(Path::new(&location.path)) {
@@ -90,7 +85,7 @@ impl TakViewerApp {
             self.takm_note = Some(("서버에서 다른 파일을 .takm으로 만드는 중이에요. 끝난 뒤 다시 해 주세요.".into(), now));
             return;
         }
-        match self.ssh.convert(location.clone()) {
+        match self.remote.manager.convert(location.clone()) {
             Ok(rx) => {
                 self.takm_note = Some((format!("Saving {} as .takm on the server…", crate::storage::file_ops::name_of(Path::new(&location.path))), now));
                 self.remote_convert = Some(RemoteConvert { location, rx });
@@ -110,7 +105,7 @@ impl TakViewerApp {
         let line = match result {
             Ok(outcome) if outcome.existing => format!("Already on the server: {name}"),
             Ok(_) => {
-                let _ = self.ssh.refresh(&job.location.host);
+                let _ = self.remote.manager.refresh(&job.location.host);
                 format!("Saved {name} on the server")
             }
             Err(why) => {
@@ -132,9 +127,9 @@ impl TakViewerApp {
         Some(format!("Saving {k}/{} as .takm… {}", b.total, crate::storage::file_ops::name_of(current)))
     }
 
-    /// Each frame after the conversion poll: count the finished file, start the next one, or
-    /// show the summary when all are done.
-    pub(in crate::app) fn advance_takm_batch(&mut self, ctx: &egui::Context) {
+    /// Each frame after the conversion poll, with how it ended if it did: count the finished
+    /// file, start the next one, or show the summary when all are done.
+    pub(in crate::app) fn advance_takm_batch(&mut self, ctx: &egui::Context, ended: Option<End>) {
         let Some(mut batch) = self.takm_batch.take() else { return };
         if let Some(rx) = &batch.listing {
             match rx.try_recv() {
@@ -153,12 +148,11 @@ impl TakViewerApp {
         }
         let now = ctx.input(|i| i.time);
         if let Some(done) = batch.current.take() {
-            // The conversion wrote its own line (`Saved …` or the reason) into the note.
-            let line = self.takm_note.as_ref().map_or("", |(line, _)| line.as_str());
-            if line.starts_with("Saved ") { batch.saved += 1; }
-            else if line.starts_with("Already .takm: ") { batch.skipped += 1; }
-            else {
-                batch.failed.push(format!("{}: {line}", crate::storage::file_ops::name_of(&done)));
+            match ended {
+                Some(End::Made) => batch.saved += 1,
+                Some(End::Exists) => batch.skipped += 1,
+                Some(End::Refused(reason)) => batch.failed.push(format!("{}: {reason}", crate::storage::file_ops::name_of(&done))),
+                None => batch.failed.push(format!("{}: ", crate::storage::file_ops::name_of(&done))),
             }
         }
         while let Some(next) = batch.pending.pop_front() {

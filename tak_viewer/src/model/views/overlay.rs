@@ -1,5 +1,6 @@
 //! The files laid over a view: their loads, shared document and cleanup.
 use super::*;
+use crate::platform::bench_timing::ms_since;
 
 /// The second file laid over a view's 3D (plan step 7, Explorer "이 화면에 얹기"): its markers
 /// are drawn as white rings at the view's frame with the view's camera. Display only: no
@@ -20,6 +21,7 @@ pub struct Overlay {
 impl Overlay {
     /// Synthetic/already prepared marker data. Normal disk loads use `from_reader` so their
     /// source stamp, Comment read and deferred device jobs survive an overlay-to-view open.
+    #[cfg(test)]
     pub fn from_data(path: PathBuf, data: ViewData) -> Self {
         let (_tx, rx) = channel();
         Self::from_reader(path, data, rx, Box::new(View::default()))
@@ -32,7 +34,7 @@ impl Overlay {
         Self { path, data: owner.data.as_ref().expect("shown overlay data").clone(), owner, shown_document }
     }
 
-    pub fn from_shared(_path: PathBuf, shared: SharedFile) -> Result<Self, String> {
+    pub fn from_shared(shared: SharedFile) -> Result<Self, String> {
         let mut owner = Box::new(View::default());
         drop_later(owner.show_shared_file(shared, 0, 1.0, 0.0));
         let data = owner.data.as_ref().cloned().ok_or_else(|| "공유 중인 파일을 열 수 없어요".to_owned())?;
@@ -106,7 +108,7 @@ pub struct OverlayLoad {
 /// Why file `b` cannot be laid over file `a` (plain Korean, both numbers), or None: the two must
 /// have the same frame count and frame rate (plan step 7).
 pub fn overlay_mismatch(a: &ViewData, b: &ViewData) -> Option<String> {
-    let name = |d: &ViewData| d.take.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = ViewData::file_name;
     let count = |d: &ViewData| d.end_frame - d.start_frame + 1;
     let mut why = Vec::new();
     if count(a) != count(b) {
@@ -252,7 +254,7 @@ impl View {
         if pending.waiting_shared { return None; }
         if let Some(shared) = pending.shared.clone() {
             let load = self.overlay_loads[index].take()?;
-            let result = Overlay::from_shared(load.path.clone(), shared);
+            let result = Overlay::from_shared(shared);
             if result.is_ok() { self.overlay_ms[index] = Some(ms_since(load.started)); }
             return Some((load.path, result, load.quiet));
         }
@@ -303,15 +305,6 @@ impl View {
         let Some(index) = self.document_id().and_then(|id| target.overlay_index(id)) else { return false };
         let owner = target.overlays[index].as_mut().expect("matching overlay").owner_mut();
         !self.owns_shared_file_work() || self.transfer_shared_loads(owner)
-    }
-
-    pub fn overlay_analog_work_pending(&self) -> bool {
-        self.overlay_owners().any(|owner| owner.analog_work_pending()
-            || owner.data.as_ref().is_some_and(|data| data.analog_pending))
-    }
-
-    pub fn poll_overlay_file_work(&mut self, ctx: &egui::Context) {
-        self.poll_overlay_file_work_gated(ctx, |_| false);
     }
 
     pub fn poll_overlay_file_work_gated(&mut self, ctx: &egui::Context, allow_emg: impl Fn(Option<DocumentId>) -> bool) {

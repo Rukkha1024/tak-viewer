@@ -78,7 +78,7 @@
         let mut d = data(&[&["keep A", "skip", "Keep B", "Rkeep C"], &["other"], &["keep D"]]);
         d.groups[2].kind = GroupKind::Unlabeled;
         let mut st = LabelsState::default();
-        st.reset(&d, 7);
+        st.reset(&d);
         assert!(st.collapsed.contains(&2), "Unlabeled still starts collapsed");
         st.collapsed.insert(0);
         assert_eq!(rows(&d, &st, 2), [Row::Header(0), Row::Header(1), Row::Markers(4, None), Row::Header(2)]);
@@ -124,7 +124,7 @@
         fn new(groups: &[&[&str]]) -> Self {
             let data = data(groups);
             let mut state = LabelsState::default();
-            state.reset(&data, 7);
+            state.reset(&data);
             Self { ctx: egui::Context::default(), data, state, selected: BTreeSet::new(), primary: None, frame: 0, width: 380.0, height: 220.0, spacing: 3.0 }
         }
 

@@ -576,15 +576,8 @@ fn paint_row(
         p.galley(pos2(percent_left - badge.size().x, rect.center().y - badge.size().y * 0.5), badge, theme::ACCENT);
     }
     let name_width = (name_right - left).max(0.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        name.to_owned(),
-        FontId::proportional(13.0),
-        color,
-    );
-    job.wrap.max_width = name_width;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let name = p.layout_job(job);
+    let job = egui::text::LayoutJob::simple_singleline(name.to_owned(), FontId::proportional(13.0), color);
+    let name = p.layout_job(theme::one_line(job, name_width));
     let clip = Rect::from_min_size(pos2(left, rect.top()), vec2(name_width, rect.height()))
         .intersect(rect);
     p.with_clip_rect(clip).galley(

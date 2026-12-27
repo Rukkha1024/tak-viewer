@@ -3,7 +3,7 @@
 use super::theme;
 use eframe::egui::{self, RichText, Ui};
 use tak_core::edit::fill::{FillMethod, DEFAULT_MAX_GAP_FRAMES};
-use tak_core::edit::smooth::{ui_cutoff_to_design_hz, DEFAULT_UI_CUTOFF_HZ};
+use tak_core::edit::smooth::DEFAULT_UI_CUTOFF_HZ;
 use tak_core::tak::{uid_hex, Uid};
 
 const FILL_TARGET_HELP: &str = "Fill Target is used by Pattern Based.";
@@ -71,19 +71,11 @@ impl EditToolsState {
         self.max_gap.trim().parse::<u32>().ok().filter(|&v| v > 0)
     }
 
-    /// Return the entered UI value. The core maps it once to the design cutoff.
+    /// The entered Hz, which is the design cutoff.
     pub fn parsed_ui_cutoff(&self) -> Option<f64> {
-        let ui_hz = self.max_frequency.trim().parse::<f64>().ok()?;
+        let hz = self.max_frequency.trim().parse::<f64>().ok()?;
         let rate = self.sample_rate_hz?;
-        let design_hz = ui_cutoff_to_design_hz(ui_hz);
-        (ui_hz.is_finite()
-            && ui_hz > 0.0
-            && rate.is_finite()
-            && rate > 0.0
-            && design_hz.is_finite()
-            && design_hz > 0.0
-            && design_hz < rate / 2.0)
-            .then_some(ui_hz)
+        (hz.is_finite() && hz > 0.0 && rate.is_finite() && rate > 0.0 && hz < rate / 2.0).then_some(hz)
     }
 
     /// The method is explicit so the C / Shift+C shortcuts can ignore the dropdown.
@@ -516,10 +508,8 @@ mod tests {
         let mut st = state();
         assert_eq!(st.parsed_max_gap(), Some(1000));
         assert_eq!(st.parsed_ui_cutoff(), Some(6.0));
-        assert_eq!(ui_cutoff_to_design_hz(6.0), 6.0);
         st.max_frequency = "5".into();
         assert_eq!(st.parsed_ui_cutoff(), Some(5.0));
-        assert_eq!(ui_cutoff_to_design_hz(5.0), 5.0);
         for value in ["0", "-1", "NaN", "inf", "50", "51", "broken"] {
             st.max_frequency = value.into();
             assert_eq!(st.parsed_ui_cutoff(), None, "{value}");

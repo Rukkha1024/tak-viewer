@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc::channel;
 use tak_core::view_data::ViewData;
 use tak_core::edit::delete::{delete_samples, DeleteRequest};
 
@@ -447,6 +448,52 @@ fn deferred_emg_owner_survives_conversion_undo_redo_in_an_unchanged_original_ove
         && owner.data.as_ref().unwrap().take.analog[index].channels.iter().any(|channel| !channel.values.is_empty())));
     let after = std::fs::metadata(&recording).unwrap();
     assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
+}
+
+/// A refused file in the middle of a queue. Its line in the summary has no reason yet, because the
+/// reason stands in a window of its own.
+#[test]
+fn a_file_the_queue_may_not_switch_counts_as_not_made_whatever_the_status_bar_says() {
+    for status in [None, Some("Saved other.takm"), Some("Already .takm: other.takm")] {
+        let ctx = egui::Context::default();
+        let dir = fixture("queue_refusal");
+        let paths = ["a.tak", "walk.tak", "z.tak"].map(|name| dir.join(name));
+        for path in &paths { std::fs::write(path, tak_core::sample_tak::sample_tak()).unwrap(); }
+        let output = paths[1].with_extension("takm");
+        let mut app = app(&ctx, &paths[1]);
+        app.views[0].overlays[0] = Some(crate::model::views::Overlay::from_data(output.clone(), crate::model::views::sample_data(&output.to_string_lossy(), &["A", "B"])));
+        app.save_takm_many(&ctx, paths.to_vec());
+        let watchdog = crate::platform::work_queue::TestWatchdog::new();
+        while app.takm_batch.is_some() {
+            // Something else saved in the meantime writes its own line.
+            if app.takm_job.as_ref().is_some_and(|job| job.tak == paths[1]) {
+                app.takm_note = status.map(|line| (line.into(), 0.0));
+            }
+            let ended = app.poll_takm(&ctx);
+            app.advance_takm_batch(&ctx, ended);
+            watchdog.pause(|| format!("queue did not end: {:?}", app.takm_working()));
+        }
+        assert_eq!(app.takm_note.as_ref().unwrap().0, "Saved 2 · 못 만든 파일 1개: walk.tak: ", "{status:?}");
+        assert_eq!(app.notice.as_deref(), Some("바꾸려는 .takm을 이미 이 화면에 얹어 보고 있어요. 그 파일을 내린 뒤 다시 바꿔 주세요."));
+        assert_eq!([0, 1, 2].map(|k| paths[k].with_extension("takm").exists()), [true, false, true]);
+    }
+}
+
+#[test]
+fn both_conversion_workers_answer_before_they_wake_the_window() {
+    use crate::platform::work_queue::TestWakes;
+    let ui = egui::Context::default();
+    let dir = fixture("conversion_wakes");
+    let source = dir.join("source.tak");
+    std::fs::write(&source, tak_core::sample_tak::sample_tak()).unwrap();
+    let mut app = TakViewerApp::build(&ui, None, vec![], None, None);
+    let ((names, named), (convert, converted)) = (TestWakes::new(), TestWakes::new());
+    app.save_takm(&names, source);
+    assert_eq!(named.next(|| { app.poll_takm(&convert); }), None);
+    assert!(matches!(app.takm_job.as_ref().unwrap().phase, Phase::Convert(_)), "the names were there");
+    assert_eq!(converted.next(|| { app.poll_takm(&ui); }), None);
+    assert!(app.takm_job.is_none() && dir.join("source.takm").is_file());
+    assert!(app.takm_note.as_ref().unwrap().0.starts_with("Saved source.takm · "));
 }
 
 #[test]

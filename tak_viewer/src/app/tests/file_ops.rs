@@ -1,6 +1,9 @@
 use crate::app::*;
 use super::support::*;
 
+mod open_file;
+mod progress_target;
+
 // EXPLORER file changes in the whole app (backend; no menu yet): background work, one undo step
 // each, Ctrl+Z / Ctrl+Y run the inverse, open files are refused.
 

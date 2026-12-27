@@ -1,8 +1,8 @@
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use crate::model::camera::Preset;
 use crate::ui::comment_list::Field;
+use tak_core::frame_ranges::parse_dashed;
 use tak_core::view_data::PlateView;
 
 /// `--edit-comment` value: `<id>` (markers) or `<id>:markers|frames|comment`.
@@ -44,10 +44,10 @@ pub struct AutoShot {
     pub comment_types: bool,
     /// `--shot-c3d-export`: the export window of the active file open.
     pub c3d_export: bool,
-    /// `--type-strip <id>` (step 5): the type strip shown for that comment of the active view,
+    /// `--type-strip <id>`: the type strip shown for that comment of the active view,
     /// as right after it was made (a command run writes nothing, so it is only looked at).
     pub type_strip: Option<u64>,
-    /// `--overlay <b.tak>` (plan step 7, may repeat): the n-th file laid over the n-th view.
+    /// `--overlay <b.tak>` (may repeat): the n-th file laid over the n-th view.
     pub overlays: Vec<PathBuf>,
     /// `--hide 1|2` (may repeat): in views with a file laid over them, that file's markers hidden
     /// (1 = the view's own file, 2 = the laid-over one); stored from 0.
@@ -68,7 +68,7 @@ pub enum ShotSelection {
     Visible,
 }
 
-/// `--overlay <file>` pairs taken out of `args` (plan step 7; for `--screenshot` and `--bench`):
+/// `--overlay <file>` pairs taken out of `args` (for `--screenshot` and `--bench`):
 /// the files, in order, and what is left.
 pub fn take_overlays(args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     let (mut files, mut rest) = (Vec::new(), Vec::new());
@@ -89,13 +89,6 @@ pub fn take_overlays(args: &[String]) -> (Vec<PathBuf>, Vec<String>) {
 /// (from 0).
 pub fn find_plate(plates: &[PlateView], want: &str) -> Option<usize> {
     plates.iter().position(|p| p.name == want).or_else(|| want.parse::<usize>().ok().filter(|&k| k < plates.len()))
-}
-
-/// `--range` value `<a>-<b>` (frame numbers from 0, either order). None when it is not that.
-pub fn parse_range(s: &str) -> Option<(i64, i64)> {
-    let (a, b) = s.trim().split_once('-')?;
-    let num = |t: &str| t.trim().parse::<u64>().ok().and_then(|n| i64::try_from(n).ok());
-    Some((num(a)?, num(b)?))
 }
 
 /// Parse screenshot output options and the existing frame/layout options.
@@ -209,14 +202,14 @@ pub fn parse(args: &[String]) -> (Option<AutoShot>, Vec<String>) {
                 i += 2;
             }
             "--range" if i + 1 < args.len() => {
-                range = parse_range(&args[i + 1]);
+                range = parse_dashed(&args[i + 1]);
                 if range.is_none() {
                     eprintln!("--range: '{}' is not <a>-<b> (e.g. 300-900); no range", args[i + 1]);
                 }
                 i += 2;
             }
             "--working-range" if i + 1 < args.len() => {
-                working_range = parse_range(&args[i + 1]);
+                working_range = parse_dashed(&args[i + 1]);
                 if working_range.is_none() {
                     eprintln!("--working-range: '{}' is not <a>-<b> (e.g. 300-900)", args[i + 1]);
                 }
@@ -311,68 +304,9 @@ pub fn parse(args: &[String]) -> (Option<AutoShot>, Vec<String>) {
     (shot, rest)
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}
-
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let mut c = Vec::with_capacity(4 + data.len());
-    c.extend_from_slice(kind);
-    c.extend_from_slice(data);
-    out.extend_from_slice(&c);
-    out.extend_from_slice(&crc32(&c).to_be_bytes());
-}
-
-/// RGBA8 -> PNG bytes (zlib stored blocks, no compression).
-pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((width * 4 + 1) * height);
-    for y in 0..height {
-        raw.push(0);
-        raw.extend_from_slice(&rgba[y * width * 4..(y + 1) * width * 4]);
-    }
-    let mut z = vec![0x78, 0x01];
-    let mut pos = 0;
-    while pos < raw.len() || raw.is_empty() {
-        let n = (raw.len() - pos).min(65535);
-        let last = pos + n >= raw.len();
-        z.push(last as u8);
-        z.extend_from_slice(&(n as u16).to_le_bytes());
-        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
-        z.extend_from_slice(&raw[pos..pos + n]);
-        pos += n;
-        if raw.is_empty() {
-            break;
-        }
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in &raw {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
-    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &ihdr);
-    chunk(&mut png, b"IDAT", &z);
-    chunk(&mut png, b"IEND", &[]);
-    png
-}
-
+/// Save an RGBA picture, compressed. Same writer as crops and captures.
 pub fn save_png(path: &Path, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
-    tak_core::take_paths::replace_output(path, |file| {
-        file.write_all(&encode_png(width, height, rgba))
-    })
+    super::capture::write_png(path, [width, height], png::ColorType::Rgba, rgba)
 }
 
 /// Optional review picture of a 440 × 900 side pane, `name` inside `TAK_W2_2D_SNAPSHOT_DIR`. Writes nothing when that is unset.
@@ -383,24 +317,23 @@ pub(crate) fn save_pane_snapshot(ctx: &eframe::egui::Context, output: eframe::eg
     textures.set(&output.textures_delta);
     let prims = ctx.tessellate(output.shapes, output.pixels_per_point);
     let image = super::soft_render::paint(&prims, &textures, [440, 900], output.pixels_per_point, eframe::egui::Color32::BLACK);
-    let rgba: Vec<_> = image.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
-    save_png(&PathBuf::from(dir).join(name), 440, 900, &rgba).unwrap_or_else(|e| panic!("{name}: {e}"));
+    save_png(&PathBuf::from(dir).join(name), 440, 900, &super::pixels::rgba_bytes(&image)).unwrap_or_else(|e| panic!("{name}: {e}"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Points and file parts: `shot_output::tests::full_and_cropped_pictures_read_back_every_byte`.
     #[test]
-    fn crc_known_value() {
-        assert_eq!(crc32(b"IEND"), 0xae42_6082);
-    }
-
-    #[test]
-    fn png_has_signature_and_iend() {
-        let png = encode_png(2, 2, &[255u8; 16]);
-        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    fn a_screenshot_is_saved_compressed() {
+        let temp = tak_core::test_support::TempDir::new("shot_compressed");
+        let path = temp.join("picture.png");
+        let rgba = [30, 30, 30, 255].repeat(400 * 300);
+        save_png(&path, 400, 300, &rgba).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(size < rgba.len() / 20, "{size} of {} bytes", rgba.len());
+        crate::pictures::shot_output::verify_png(&path, [400, 300]).unwrap();
     }
 
     #[test]
@@ -480,11 +413,12 @@ mod tests {
         assert_eq!(s.frame, Some(5));
         assert_eq!(rest, args(&["a.tak", "b.tak"]));
         // Either order is kept as given here (ordered and clamped when applied to a view).
-        assert_eq!(parse_range("900-300"), Some((900, 300)));
-        assert_eq!(parse_range(" 7 - 7 "), Some((7, 7)));
+        assert_eq!(parse_dashed("900-300"), Some((900, 300)));
+        assert_eq!(parse_dashed(" 7 - 7 "), Some((7, 7)));
+        assert_eq!(parse_dashed("+0-9223372036854775807"), Some((0, i64::MAX)));
         // Bad values: no range, and the value is not taken for a file.
-        for bad in ["300", "a-b", "300-", "-300", "1-2-3", "", "-5-10", "3.5-9"] {
-            assert_eq!(parse_range(bad), None, "{bad:?}");
+        for bad in ["300", "a-b", "300-", "-300", "1-2-3", "", "-5-10", "3.5-9", "5--1", "3:9", "0-9223372036854775808"] {
+            assert_eq!(parse_dashed(bad), None, "{bad:?}");
             let (s, rest) = parse(&args(&["--screenshot", "o.png", "--range", bad, "x.tak"]));
             assert_eq!(s.unwrap().range, None, "{bad:?}");
             assert_eq!(rest, args(&["x.tak"]), "{bad:?}");

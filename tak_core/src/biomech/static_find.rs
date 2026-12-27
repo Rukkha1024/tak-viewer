@@ -6,8 +6,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
+use crate::file_stamp::{self, FileStamp};
 use crate::tak::{self, Take};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,11 +219,8 @@ impl fmt::Display for StaticUnavailable {
 }
 
 type Choice = Result<PathBuf, StaticUnavailable>;
-type Stamp = Option<(u64, Option<SystemTime>)>;
-
-fn stamp(path: &Path) -> Stamp {
-    fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok()))
-}
+/// A file that is not there is remembered as such.
+fn stamp(path: &Path) -> Option<FileStamp> { file_stamp::at(path).ok() }
 
 /// Keep the ranked search and its I/O warnings for the command report.
 pub(super) fn choose_local(
@@ -297,7 +294,7 @@ pub struct StaticLookup {
 struct Cached {
     take: PathBuf,
     day: Option<CaptureDay>,
-    files: Vec<(PathBuf, Stamp)>,
+    files: Vec<(PathBuf, Option<FileStamp>)>,
     choice: Choice,
 }
 

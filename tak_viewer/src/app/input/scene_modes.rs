@@ -1,22 +1,6 @@
 use crate::app::*;
+use crate::app::keys::plain_key_once;
 use crate::model::camera::Preset;
-
-/// A toggle uses the first key-down, never OS repeat or modified G/L.
-pub(in crate::app) fn plain_scene_press(ctx: &egui::Context, key: Key) -> bool {
-    ctx.input_mut(|input| {
-        let mut pressed = false;
-        input.events.retain(|event| match event {
-            egui::Event::Key { key: actual, pressed: true, repeat, modifiers, .. }
-                if *actual == key && modifiers.is_none() =>
-            {
-                pressed |= !repeat;
-                false
-            }
-            _ => true,
-        });
-        pressed
-    })
-}
 
 impl TakViewerApp {
     pub(in crate::app) fn follow_scene_key(&mut self, ctx: &egui::Context) {
@@ -26,7 +10,7 @@ impl TakViewerApp {
             return;
         }
         if let key_focus::Target::Scene(slot) = key_focus::target(ctx) {
-            if plain_scene_press(ctx, Key::G) {
+            if plain_key_once(ctx, Key::G).is_some() {
                 self.views[slot].toggle_follow();
                 ctx.request_repaint();
             }

@@ -94,7 +94,7 @@ impl TakViewerApp {
                         ui.close_menu();
                         self.save_markers(ctx, self.active, true, false);
                     }
-                    // `.takm` step ③: the active view's TAK as `.takm` (dim, with the reason).
+                    // The active view's TAK as `.takm` (dim, with the reason).
                     if !self.current_path().is_some_and(tak_core::c3d::command::is_c3d) {
                         let takm = self.takm_allowed(self.current_path());
                         if ui.add_enabled(takm.is_ok(), egui::Button::new("Save as .takm")).clicked() {
@@ -237,7 +237,7 @@ impl TakViewerApp {
                 let menu = crate::platform::update::help_menu(ui, !self.no_persist, update_preview);
                 if menu.controls { self.log_menu("Help", "Controls"); self.show_help = true; }
                 if menu.check { self.log_menu("Help", "Check for Updates"); self.updater.open(ctx); }
-                if menu.about { self.show_anatomy_about = true; }
+                if menu.about { self.anatomy.show_about = true; }
                 self.panel_bar(ui);
                 // Side toggles at the right end (VS Code layout controls): left, bottom, right.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -349,7 +349,7 @@ impl TakViewerApp {
                 if let Some(status) = self.pattern_status() {
                     ui.label(text(status.to_owned()));
                 }
-                // Why a file could not be laid over a view (plan step 7), for a few seconds.
+                // Why a file could not be laid over a view, for a few seconds.
                 if let Some((note, t)) = &self.overlay_note {
                     if now - t < overlay::NOTE_S {
                         ui.label(text(note.clone()).strong());

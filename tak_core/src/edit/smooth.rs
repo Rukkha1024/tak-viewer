@@ -9,10 +9,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub const DEFAULT_UI_CUTOFF_HZ: f64 = 6.0;
-/// The entered Hz is the design cutoff; the default is 6 Hz.
-pub fn ui_cutoff_to_design_hz(ui_hz: f64) -> f64 {
-    ui_hz
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmoothScope {
     Selection,
@@ -24,6 +20,7 @@ pub enum SmoothScope {
 pub struct SmoothRequest {
     pub targets: Vec<Uid>,
     pub range: (u32, u32),
+    /// The entered Hz is the design cutoff, without a correction for the second pass.
     pub ui_cutoff_hz: f64,
     pub sample_rate_hz: f64,
     pub selection: EditSelection,
@@ -87,24 +84,8 @@ pub struct SmoothOutcome {
     pub skipped: Vec<SmoothSkip>,
 }
 /// Use complete observed runs as context and output only requested frames.
-pub trait SmoothOperations {
-    fn smooth(
-        &self,
-        input: &DocumentSnapshot,
-        request: &SmoothRequest,
-    ) -> Result<Option<EditPatch>, EditError>;
-}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NumericalSmooth;
-impl SmoothOperations for NumericalSmooth {
-    fn smooth(
-        &self,
-        input: &DocumentSnapshot,
-        request: &SmoothRequest,
-    ) -> Result<Option<EditPatch>, EditError> {
-        Ok(self.smooth_detailed(input, request)?.patch)
-    }
-}
 fn validate_cutoff(rate: f64, cutoff: f64) -> Result<(), EditError> {
     if !rate.is_finite() || !cutoff.is_finite() || cutoff <= 0.0 || cutoff >= rate / 2.0 {
         Err(EditError::Other(
@@ -126,7 +107,7 @@ impl NumericalSmooth {
         if lo > hi || lo < doc.first_frame || hi > doc.last_frame {
             return Err(EditError::InvalidRange);
         }
-        let cutoff = ui_cutoff_to_design_hz(request.ui_cutoff_hz);
+        let cutoff = request.ui_cutoff_hz;
         validate_cutoff(request.sample_rate_hz, cutoff)?;
         if request.targets.is_empty() {
             return Err(EditError::Other("Select at least one marker".into()));
@@ -325,8 +306,8 @@ mod tests {
     #[test]
     fn matches_python_at_literal_six_and_five_and_pins_endpoints() {
         let x = [0.0, 10.0, 0.0, 10.0, 0.0];
-        let y6 = lowpass_full_mirror(&x, ui_cutoff_to_design_hz(6.0), 100.0).unwrap();
-        let y5 = lowpass_full_mirror(&x, ui_cutoff_to_design_hz(5.0), 100.0).unwrap();
+        let y6 = lowpass_full_mirror(&x, 6.0, 100.0).unwrap();
+        let y5 = lowpass_full_mirror(&x, 5.0, 100.0).unwrap();
         assert!((y6[2] - 1.1934285710498673).abs() < 1e-12);
         assert!((y5[2] - 0.8716772568966966).abs() < 1e-12);
         assert_eq!((y6[0], y6[4], y5[0], y5[4]), (0.0, 0.0, 0.0, 0.0));
@@ -393,17 +374,17 @@ mod tests {
             (5.0, -100.0),
         ] {
             assert!(NumericalSmooth
-                .smooth(&snap, &request(vec![uid(1)], (0, 2), cutoff, rate))
+                .smooth_detailed(&snap, &request(vec![uid(1)], (0, 2), cutoff, rate))
                 .is_err());
         }
         assert!(NumericalSmooth
-            .smooth(&snap, &request(vec![uid(1)], (0, 3), 6.0, 100.0))
+            .smooth_detailed(&snap, &request(vec![uid(1)], (0, 3), 6.0, 100.0))
             .is_err());
         assert!(NumericalSmooth
-            .smooth(&snap, &request(vec![uid(2)], (0, 2), 6.0, 100.0))
+            .smooth_detailed(&snap, &request(vec![uid(2)], (0, 2), 6.0, 100.0))
             .is_err());
         assert!(NumericalSmooth
-            .smooth(&snap, &request(vec![uid(1), uid(1)], (0, 2), 6.0, 100.0))
+            .smooth_detailed(&snap, &request(vec![uid(1), uid(1)], (0, 2), 6.0, 100.0))
             .is_err());
     }
     #[test]

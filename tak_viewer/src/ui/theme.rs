@@ -4,7 +4,7 @@
 //! and their screenshots, retrieved 2026-11-09. Hex values are sampled by eye from those
 //! screenshots (implementation choice); documented defaults are noted where they exist.
 
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Rounding, Stroke};
+use eframe::egui::{self, text::{LayoutJob, TextWrapping}, vec2, Color32, FontData, FontDefinitions, FontFamily, Pos2, Rounding, Shape, Stroke};
 use tak_core::view_data::ColorSource;
 
 // Panels / chrome: VS Code Default Dark+ (side bar, editor, tabs, status bar). The inside of
@@ -66,10 +66,9 @@ pub const LABELED_DEFAULT: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xf0);
 pub const SELECT_PRIMARY: Color32 = Color32::from_rgb(0x00, 0xe5, 0xff);
 pub const SELECT_SECONDARY: Color32 = Color32::from_rgb(0xff, 0xe8, 0x2a);
 pub const NAME_TAG_BG: Color32 = Color32::from_rgba_premultiplied(0x10, 0x10, 0x10, 0xc0);
-/// File 2's white overlay color.
+/// The first laid-over file, markers and sticks. The second one is red.
 pub const OVERLAY_RING: Color32 = Color32::WHITE;
 pub const OVERLAY_COLORS: [Color32; 2] = [OVERLAY_RING, Color32::from_rgb(0xFF, 0x3B, 0x3B)];
-/// Sticks of a file laid over a view (plan step 8): thin white lines.
 #[cfg(test)]
 pub const OVERLAY_STICK: Color32 = OVERLAY_COLORS[0];
 /// Left-drag selection box (implementation choice: faint white fill, light grey edge).
@@ -251,6 +250,46 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
+/// The two strokes of a ×, `half` points from `c` to each side: first ↘, then ↙ (`down`) or ↗. The
+/// way a stroke runs is not seen, but it decides how its soft edge rounds, so each × keeps its own.
+pub fn cross(c: Pos2, half: f32, down: bool) -> [[Pos2; 2]; 2] {
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let (upper, lower) = (at(half, -half), at(-half, half));
+    [[at(-half, -half), at(half, half)], if down { [upper, lower] } else { [lower, upper] }]
+}
+
+/// A × painted as two line segments (the font may not have the sign).
+pub fn paint_cross(p: &egui::Painter, c: Pos2, half: f32, down: bool, stroke: Stroke) {
+    for line in cross(c, half, down) {
+        p.line_segment(line, stroke);
+    }
+}
+
+/// Where a filled triangle points.
+#[derive(Clone, Copy)]
+pub enum Arrow {
+    Down,
+    Right,
+    Up,
+}
+
+/// Filled triangle of a list that folds or drops down.
+pub fn triangle(p: &egui::Painter, c: Pos2, to: Arrow, color: Color32) {
+    let points = match to {
+        Arrow::Down => [vec2(-4.0, -2.5), vec2(4.0, -2.5), vec2(0.0, 3.0)],
+        Arrow::Right => [vec2(-2.5, -4.0), vec2(3.0, 0.0), vec2(-2.5, 4.0)],
+        Arrow::Up => [vec2(-4.0, 2.5), vec2(4.0, 2.5), vec2(0.0, -3.0)],
+    };
+    p.add(Shape::convex_polygon(points.map(|v| c + v).to_vec(), color, Stroke::NONE));
+}
+
+/// One line, cut with `…` at `width`, inside a word too. Colors and what a line break does come
+/// with the job.
+pub fn one_line(mut job: LayoutJob, width: f32) -> LayoutJob {
+    job.wrap = TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, ..Default::default() };
+    job
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn installed_font_renders_hangul() {
@@ -263,4 +302,42 @@ fn installed_font_renders_hangul() {
         }
     });
     let _ = ctx.end_pass();
+}
+
+/// What `draw` paints in one frame, shape by shape.
+#[cfg(test)]
+pub(crate) fn drawn(mut draw: impl FnMut(&egui::Ui)) -> Vec<egui::Shape> {
+    let ctx = egui::Context::default();
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        draw(&egui::Ui::new(ctx.clone(), egui::LayerId::background(), egui::Id::new("drawn"), egui::UiBuilder::new()));
+    });
+    out.shapes.into_iter().map(|clipped| clipped.shape).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{pos2, FontId};
+
+    #[test]
+    fn both_ways_of_a_cross_join_the_same_corners() {
+        let c = pos2(10.25, 20.0);
+        let [first, down] = cross(c, 4.0, true);
+        assert_eq!(first, [pos2(6.25, 16.0), pos2(14.25, 24.0)]);
+        assert_eq!(down, [pos2(14.25, 16.0), pos2(6.25, 24.0)]);
+        assert_eq!(cross(c, 4.0, false), [first, [down[1], down[0]]]);
+    }
+
+    #[test]
+    fn one_line_keeps_colors_and_the_rule_for_line_breaks() {
+        let font = FontId::proportional(13.0);
+        let simple = LayoutJob::simple("a\nb".into(), font.clone(), TEXT, 50.0);
+        let single = LayoutJob::simple_singleline("a\nb".into(), font, TEXT_DIM);
+        for (job, breaks, color) in [(simple, true, TEXT), (single, false, TEXT_DIM)] {
+            let cut = one_line(job, 30.0);
+            assert_eq!((cut.wrap.max_width, cut.wrap.max_rows, cut.wrap.break_anywhere), (30.0, 1, true));
+            assert_eq!(cut.wrap.overflow_character, Some('…'));
+            assert_eq!((cut.break_on_newline, cut.sections[0].format.color), (breaks, color));
+        }
+    }
 }

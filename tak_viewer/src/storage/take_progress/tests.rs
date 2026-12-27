@@ -92,6 +92,6 @@ fn changed_stamp_and_unreadable_path_do_not_report_progress() {
     assert_eq!(read_row(&path, stamp(), &|| true), None);
     std::fs::write(&path, b"not a take").unwrap();
     assert_eq!(read_row(&path, stamp(), &|| true), None);
-    let actual = Stamp::of(std::fs::metadata(&path).unwrap()).unwrap();
+    let actual = Stamp::at(&path).unwrap();
     assert_eq!(read_row(&path, actual, &|| true), None);
 }

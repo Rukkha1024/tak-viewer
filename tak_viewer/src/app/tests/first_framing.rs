@@ -400,7 +400,7 @@ fn start_again(app: &mut TakViewerApp) -> (egui::Context, TakViewerApp) {
 }
 
 fn read_by_the_test(view: &mut View) {
-    let (path, spot) = (view.target().unwrap().to_path_buf(), view.restore.take());
+    let (path, spot) = (view.target().unwrap().to_path_buf(), view.restore.spot.take());
     view.hold_load(path, spot);
 }
 
@@ -677,7 +677,7 @@ fn a_saved_position_of_another_file_is_not_used() {
         eframe::set_value(&mut storage, eframe::APP_KEY, &settings);
         let again = TakViewerApp::build(&ctx, Some(&storage), vec![], None, None);
         assert_eq!(again.view().target(), Some(files[1].as_path()));
-        assert_eq!(again.view().restore.as_ref().map(|spot| (spot.path.as_str(), spot.frame)),
+        assert_eq!(again.view().restore.spot.as_ref().map(|spot| (spot.path.as_str(), spot.frame)),
             of_b.map(|(_, frame)| (files[1].to_str().unwrap(), frame)), "seen before {seen_before}");
     }
 }
@@ -806,11 +806,11 @@ fn the_sparse_preview_counts_as_a_preview() {
 fn a_server_file_opened_again_after_a_break_is_not_framed_again() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    let server = app.ssh.fake_open_list();
+    let server = app.remote.manager.fake_open_list();
     let location = crate::storage::ssh::RemoteLocation { host: "CHO_workstation".into(), path: "/data/a.takm".into() };
     let key = location.memory_key();
     app.open_remote_in(&ctx, 0, location.clone(), false);
-    app.ssh.fake_marker_reply(server.opened().0, location.clone(), still(key.to_str().unwrap()));
+    app.remote.manager.fake_marker_reply(server.opened().0, location.clone(), still(key.to_str().unwrap()));
     frame_with(&ctx, &mut app, vec![]);
     let quick = app.view().cam;
     assert!(app.view().remote.is_some() && app.view().is_ssh_preview());
@@ -818,7 +818,7 @@ fn a_server_file_opened_again_after_a_break_is_not_framed_again() {
     app.view_mut().remote_warning = Some("lost".into());
     app.open_remote_in(&ctx, 0, location.clone(), false);
     assert!(server.analog_released().is_some(), "the broken read is let go");
-    app.ssh.fake_marker_reply(server.opened().0, location, full(key.to_str().unwrap()));
+    app.remote.manager.fake_marker_reply(server.opened().0, location, full(key.to_str().unwrap()));
     idle(&ctx, &mut app);
     assert!(!app.view().is_ssh_preview() && app.view().remote.is_some());
     assert_eq!(app.view().cam, quick);
@@ -834,13 +834,13 @@ fn a_server_file_closed_while_it_is_read_does_not_take_the_view_before_it() {
         let dir = comment_dir("server_closed");
         let files = take_files(&dir, &["a.takm"]);
         let mut app = empty_app(&ctx);
-        let server = app.ssh.fake_open_list();
+        let server = app.remote.manager.fake_open_list();
         let next = at("/data/b.takm");
         let of_a = if before_is_local { look_at(&ctx, &mut app, &files[0], 0.4, 7) } else {
             let first = at("/data/a.takm");
             app.open_remote_in(&ctx, 0, first.clone(), false);
             let key = first.memory_key();
-            app.ssh.fake_marker_reply(server.opened().0, first, full(key.to_str().unwrap()));
+            app.remote.manager.fake_marker_reply(server.opened().0, first, full(key.to_str().unwrap()));
             frame_with(&ctx, &mut app, vec![]);
             let view = app.view_mut();
             view.cam.yaw += 0.4;
@@ -860,7 +860,7 @@ fn a_server_file_closed_while_it_is_read_does_not_take_the_view_before_it() {
         assert_eq!(app.view().target(), Some(next.memory_key().as_path()));
         frame_with(&ctx, &mut app, vec![]);
         let key = next.memory_key();
-        app.ssh.fake_marker_reply(server.opened().0, next, full(key.to_str().unwrap()));
+        app.remote.manager.fake_marker_reply(server.opened().0, next, full(key.to_str().unwrap()));
         frame_with(&ctx, &mut app, vec![]);
         assert_eq!(app.view().path(), Some(key.as_path()));
         let name = format!("local file before it {before_is_local}");

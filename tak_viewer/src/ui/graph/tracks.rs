@@ -2,13 +2,13 @@
 use super::{paint_selection, paint_spans, select_drag, theme, RangeDragAxis, ViewRange};
 use super::lanes::SpanCache;
 use crate::ui::panels::{ListSelectionState, SelectionGesture};
-use crate::ui::playback::ordered_range;
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Id, Rect, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use tak_core::comments::Comments;
+use tak_core::frame_ranges::{ordered_range, parse_dashed};
 use tak_core::tak::Uid;
 use tak_core::view_data::{MarkerOrder, ViewData};
 
@@ -512,7 +512,7 @@ pub(crate) struct Probe {
 
 pub(crate) static PROBE: OnceLock<Probe> = OnceLock::new();
 
-pub(crate) fn parse_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
+pub(crate) fn take_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
     // `--graph-cells` puts GRAPH in place itself; the other options then need no layout name.
     let cells = crate::model::graph_cells::GRAPH_PROBE.get().is_some_and(crate::model::graph_cells::GraphProbe::has_cells);
     if cells && !args.iter().any(|a| a == "--graph-layout") {
@@ -538,7 +538,7 @@ pub(crate) fn parse_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
     let zoom = if let Some(index) = args.iter().position(|a| a == "--graph-zoom") {
         let range = args
             .get(index + 1)
-            .and_then(|a| crate::pictures::shot::parse_range(a))
+            .and_then(|a| parse_dashed(a))
             .ok_or("--graph-zoom 뒤에 시작-끝 프레임을 써요. 예: 300-900")?;
         args.drain(index..index + 2);
         Some(range)

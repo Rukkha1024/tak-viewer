@@ -98,25 +98,8 @@ pub struct FillOutcome {
     pub skipped: Vec<FillSkip>,
 }
 
-/// Compatibility contract. Use `fill_detailed` to retain skip reasons even when no patch exists.
-pub trait FillOperations {
-    fn fill(
-        &self,
-        input: &DocumentSnapshot,
-        request: &FillRequest,
-    ) -> Result<Option<EditPatch>, EditError>;
-}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NumericalFill;
-impl FillOperations for NumericalFill {
-    fn fill(
-        &self,
-        input: &DocumentSnapshot,
-        request: &FillRequest,
-    ) -> Result<Option<EditPatch>, EditError> {
-        Ok(self.fill_detailed(input, request)?.patch)
-    }
-}
 
 fn point(sample: RawSample) -> Result<[f64; 3], &'static str> {
     let p = sample.xyz().map(f64::from);
@@ -181,21 +164,11 @@ impl NumericalFill {
         input: &DocumentSnapshot,
         request: &FillRequest,
     ) -> Result<FillOutcome, EditError> {
-        self.fill_detailed_with_patch_events(input, request, |_| {})
-    }
-
-    /// Same fill path with phase boundaries for the viewer action benchmark.
-    #[doc(hidden)]
-    pub fn fill_detailed_with_patch_events(
-        &self,
-        input: &DocumentSnapshot,
-        request: &FillRequest,
-        patch_event: impl FnMut(bool),
-    ) -> Result<FillOutcome, EditError> {
-        self.fill_with_preparation(input, request, None, None, patch_event)
+        self.fill_with_preparation(input, request, None, None, |_| {})
     }
 
     /// Reuse worker-prepared observations if they match the current document exactly.
+    /// `patch_event` marks the start (true) and end of building the patch, for the action benchmark.
     pub fn fill_with_preparation(
         &self,
         input: &DocumentSnapshot,
@@ -650,19 +623,19 @@ mod tests {
         )
         .is_err());
         assert!(NumericalFill
-            .fill(
+            .fill_detailed(
                 &snap,
                 &request(FillMethod::Cubic, vec![uid(1), uid(1)], (0, 2), 1)
             )
             .is_err());
         assert!(NumericalFill
-            .fill(
+            .fill_detailed(
                 &snap,
                 &request(FillMethod::Cubic, vec![uid(1)], (0, 2), 0)
             )
             .is_err());
         assert!(NumericalFill
-            .fill(
+            .fill_detailed(
                 &snap,
                 &request(FillMethod::Cubic, vec![uid(1)], (0, 3), 1)
             )

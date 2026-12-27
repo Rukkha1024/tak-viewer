@@ -138,7 +138,7 @@ fn millis(t: Duration) -> f64 {
 }
 
 fn save_png(path: &Path, image: &ColorImage) -> io::Result<()> {
-    let bytes: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+    let bytes = crate::pictures::pixels::rgba_bytes(image);
     crate::pictures::capture::write_png(path, image.size, png::ColorType::Rgba, &bytes)?;
     crate::pictures::shot_output::verify_png(path, image.size)
 }

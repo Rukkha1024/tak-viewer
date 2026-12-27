@@ -106,3 +106,33 @@ fn playback_working_range_clock_cost_by_span() {
         );
     }
 }
+
+#[test]
+fn playback_working_range_orders_and_clamps_negative_outside_and_one_frame_ends() {
+    let mut pb = Playback::new(-20, 30, 8.0);
+    for (a, b, want) in [
+        (5, -5, (-5, 5)),
+        (-90, -80, (-20, -20)),
+        (90, 40, (30, 30)),
+        (30, 30, (30, 30)),
+        (i64::MAX, i64::MIN, (-20, 30)),
+    ] {
+        pb.set_working_range(a, b, 0.0);
+        assert_eq!(pb.working_range(), want, "{a} {b}");
+    }
+    assert_eq!(pb.controls().bounds(), None, "the whole take is no range");
+    let mut one = Playback::new(7, 3, 8.0);
+    one.set_working_range(-1, 99, 0.0);
+    assert_eq!((one.working_range(), one.controls().bounds()), ((7, 7), None));
+}
+
+#[test]
+fn a_rate_that_is_no_positive_number_plays_at_100_hz() {
+    for rate in [0.0, -0.0, -120.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(Playback::new(0, 9, rate).rate, 100.0, "{rate}");
+    }
+    for rate in [0.5, 29.97, 100.0000005, f64::MIN_POSITIVE] {
+        assert_eq!(Playback::new(0, 9, rate).rate, rate);
+    }
+    assert_eq!(Playback::new(-20, 30, 120.0).time_of(-13).to_bits(), (7.0_f64 / 120.0).to_bits());
+}

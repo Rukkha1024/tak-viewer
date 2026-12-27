@@ -4,7 +4,7 @@ use crate::anatomy::{driver, panel};
 impl TakViewerApp {
     pub(super) fn update_anatomy(&mut self, ctx: &egui::Context) {
         if !self.settings.scene.anatomy {
-            if let Some(mut driver) = self.anatomy_driver.take() {
+            if let Some(mut driver) = self.anatomy.driver.take() {
                 driver.cancel();
                 drop_later(Some(driver));
                 for view in &mut self.views {
@@ -13,52 +13,52 @@ impl TakViewerApp {
                 }
                 self.set_anatomy_joint_focus(None);
             }
-            self.anatomy_panel.pick = None;
+            self.anatomy.panel.pick = None;
             return;
         }
         let active = self.active;
         let file_id = self.views[active].file_id;
-        if self.anatomy_panel.file_id != Some(file_id) {
-            self.anatomy_panel = panel::Panel::default();
-            self.anatomy_panel.file_id = Some(file_id);
-            self.anatomy_panel.search = driver::search().unwrap_or_default().to_owned();
+        if self.anatomy.panel.file_id != Some(file_id) {
+            self.anatomy.panel = panel::Panel::default();
+            self.anatomy.panel.file_id = Some(file_id);
+            self.anatomy.panel.search = driver::search().unwrap_or_default().to_owned();
             let focus = self.views[active].graph.joint_focus.map(panel::JointFocus::from_graph).or_else(driver::joint);
             if let Some(focus) = &focus {
                 self.views[active].graph.joint_focus = focus.graph_joint();
             }
             self.set_anatomy_joint_focus(focus);
-            self.anatomy_cli_pick = driver::pick().map(str::to_owned);
+            self.anatomy.cli_pick = driver::pick().map(str::to_owned);
         }
         let graph_focus = self.views[active].graph.joint_focus;
-        if self.anatomy_panel.joint.as_ref().and_then(panel::JointFocus::graph_joint) != graph_focus {
+        if self.anatomy.panel.joint.as_ref().and_then(panel::JointFocus::graph_joint) != graph_focus {
             self.set_anatomy_joint_focus(graph_focus.map(panel::JointFocus::from_graph));
         }
         for (slot, view) in self.views.iter_mut().enumerate() {
             if slot != active { drop_later(view.anatomy.take()); }
         }
         let open = self.views.each_ref().map(|view| view.file_id);
-        let driver = self.anatomy_driver.get_or_insert_with(Default::default);
+        let driver = self.anatomy.driver.get_or_insert_with(Default::default);
         driver.retain_takes(&open);
         let Some(data) = self.views[active].data.as_ref() else { return };
         let lookup = self.angles.static_lookup(&data.take, self.views[active].remote.is_some());
         driver.update(&mut self.views[active], ctx, lookup, self.settings.scene.anatomy_display.gap_lines);
         let Some(scene) = &mut self.views[active].anatomy else { return };
-        if scene.decoration.is_none() && self.anatomy_cli_expand {
+        if scene.decoration.is_none() && self.anatomy.cli_expand {
             if let Some(name) = driver::expand() {
-                self.anatomy_panel.expand_named(&scene.renderer.catalog, name);
+                self.anatomy.panel.expand_named(&scene.renderer.catalog, name);
             }
-            self.anatomy_cli_expand = false;
+            self.anatomy.cli_expand = false;
         }
-        if let Some(ids) = self.anatomy_cli_hide.take() {
+        if let Some(ids) = self.anatomy.cli_hide.take() {
             self.settings.scene.anatomy_display.hide_ids(&scene.renderer.catalog, ids);
         }
-        if let Some(id) = self.anatomy_cli_pick.take() {
+        if let Some(id) = self.anatomy.cli_pick.take() {
             let catalog = &scene.renderer.catalog;
             if let Some(pick) = catalog.index(&id).and_then(|index| catalog.structure_pick(index)) {
-                self.anatomy_panel.reveal(&scene.renderer.catalog, pick);
+                self.anatomy.panel.reveal(&scene.renderer.catalog, pick);
             }
         }
-        let key = (self.settings.scene.anatomy_display.clone(), self.anatomy_panel.pick, self.anatomy_panel.joint.clone());
+        let key = (self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick, self.anatomy.panel.joint.clone());
         if scene.decoration.as_ref() != Some(&key) {
             scene.frame = panel::decorate(&scene.renderer, &scene.original, &key.0, key.1, key.2.as_ref());
             scene.pick_name = key.1.and_then(|pick| scene.renderer.catalog.rows.get(pick.row)).map(|row| row.name.clone());
@@ -70,10 +70,10 @@ impl TakViewerApp {
     pub(super) fn anatomy_tab(&mut self, ui: &mut egui::Ui) {
         let v = &self.views[self.active];
         let scene = v.anatomy.as_ref().filter(|a| a.file_id == v.file_id);
-        let error = self.anatomy_driver.as_ref().and_then(|d| d.error.as_deref());
-        let notes = self.anatomy_driver.as_ref().and_then(|d| d.notes_for(v));
-        let before = (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy_panel.pick);
-        if self.anatomy_panel.show(ui, &mut self.settings.scene.anatomy, &mut self.settings.scene.anatomy_display,
+        let error = self.anatomy.driver.as_ref().and_then(|d| d.error.as_deref());
+        let notes = self.anatomy.driver.as_ref().and_then(|d| d.notes_for(v));
+        let before = (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick);
+        if self.anatomy.panel.show(ui, &mut self.settings.scene.anatomy, &mut self.settings.scene.anatomy_display,
             scene, error, notes, v.data.is_some()) {
             let file = rfd::FileDialog::new().add_filter("Take", &["tak", "takm"]).pick_file();
             if let Some(path) = file {
@@ -81,7 +81,7 @@ impl TakViewerApp {
                 ui.ctx().request_repaint();
             }
         }
-        if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy_panel.pick) {
+        if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick) {
             ui.ctx().request_repaint();
         }
     }
@@ -91,23 +91,23 @@ impl TakViewerApp {
         let Some(data) = &self.views[slot].data else { return; };
         self.angles.choose_static(&data.take.path, path);
         if slot == self.active && self.settings.scene.anatomy {
-            if let Some(mut driver) = self.anatomy_driver.take() {
+            if let Some(mut driver) = self.anatomy.driver.take() {
                 driver.cancel();
                 drop_later(Some(driver));
             }
             drop_later(self.views[slot].anatomy.take());
-            self.anatomy_panel.pick = None;
+            self.anatomy.panel.pick = None;
         }
     }
 
     /// Connection point for Biomech joint selection. Pass atlas joint names for the
     /// reference and moving segments, or None when joint selection is cleared.
     pub(super) fn set_anatomy_joint_focus(&mut self, focus: Option<panel::JointFocus>) {
-        self.anatomy_panel.joint = focus;
+        self.anatomy.panel.joint = focus;
     }
 
     pub(super) fn anatomy_about(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_anatomy_about;
+        let mut open = self.anatomy.show_about;
         let mut close = false;
         egui::Window::new("About TAK Viewer").open(&mut open).collapsible(false)
             .default_pos(ctx.screen_rect().center()).pivot(egui::Align2::CENTER_CENTER)
@@ -140,6 +140,6 @@ impl TakViewerApp {
                     }
                 });
             });
-        self.show_anatomy_about = open && !close;
+        self.anatomy.show_about = open && !close;
     }
 }

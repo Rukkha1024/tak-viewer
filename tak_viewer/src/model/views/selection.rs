@@ -1,7 +1,7 @@
 //! What is picked and looked at in a view: markers, Comments, range, plate and the saved spot.
 use super::*;
 use serde::{Deserialize, Serialize};
-use tak_core::tak::MarkerKind;
+use tak_core::tak::{MarkerKind, Uid};
 
 /// Remembered files (`Spot`), most recent first.
 pub const MAX_SPOTS: usize = 50;
@@ -59,6 +59,31 @@ impl Spot {
     }
 }
 
+/// What a view gets back when the file it opens arrives. `None` = nothing kept, the file starts there
+/// as a new one. It belongs to that open: taken, handed on and dropped as a whole.
+#[derive(Clone, Default)]
+pub struct Restore {
+    pub spot: Option<Spot>,
+    pub range: Option<Range>,
+    pub playback_controls: Option<PlaybackControls>,
+    pub picked: Option<Option<u64>>,
+    pub comment_selection: Option<crate::model::comment_selection::CommentSelection>,
+    pub list_anchors: Option<[panels::ListSelectionState; 2]>,
+    pub linked_pick: Option<panels::LinkedLabelPick>,
+    /// Exact markers. The names in `spot` stand in for them in a file read anew.
+    pub edit_selection: Option<EditSelection>,
+    pub edit_document: Option<EditSession>,
+}
+
+impl From<Option<Spot>> for Restore {
+    fn from(spot: Option<Spot>) -> Self { Restore { spot, ..Default::default() } }
+}
+
+impl Restore {
+    /// The open failed or was given up. The document can be the last copy of long tracks.
+    pub fn discard(&mut self) { drop_later(std::mem::take(self).edit_document); }
+}
+
 /// Keep `spot` as the newest entry of its file, at most `MAX_SPOTS` files. Without a camera of
 /// its own it does not replace an older view of that file.
 pub fn remember(list: &mut Vec<Spot>, mut spot: Spot) {
@@ -81,7 +106,26 @@ impl View {
     /// still be on screen, and that position is not its own.
     pub fn target_spot(&self) -> Option<Spot> {
         let path = self.target()?.to_string_lossy();
-        self.spot().into_iter().chain(self.restore.clone()).find(|spot| spot.path == path)
+        self.spot().into_iter().chain(self.restore.spot.clone()).find(|spot| spot.path == path)
+    }
+
+    /// An open is broken off here and starts again later: what the view gets back then. A first look at
+    /// the file can be on screen already, with what the user did there.
+    pub fn take_restore(&mut self) -> Restore {
+        let spot = self.target_spot();
+        let restore = std::mem::take(&mut self.restore);
+        if self.path() != self.target() { return Restore { spot, ..restore }; }
+        Restore {
+            spot,
+            range: Some(self.range),
+            playback_controls: Some(self.pb.controls()),
+            picked: Some(self.picked),
+            comment_selection: Some(self.comment_selection.clone()),
+            list_anchors: Some(self.labels.list_selection.clone()),
+            linked_pick: Some(self.labels.linked_pick),
+            edit_selection: Some(self.edit_selection_state()),
+            edit_document: restore.edit_document,
+        }
     }
 
     /// Where this view is looking now (None without a file). No camera while the first fit is
@@ -195,6 +239,11 @@ impl View {
         self.plate = if self.plate == Some(p) { None } else { Some(p) };
     }
 
+    /// Where the marker `uid` is in the list shown. With one id twice, the first.
+    pub fn marker_of(&self, uid: &Uid) -> Option<usize> {
+        self.data.as_ref()?.markers.iter().position(|m| m.uid == *uid)
+    }
+
     pub(super) fn uid_selection(&self) -> EditSelection {
         let data = self.data.as_ref();
         EditSelection {
@@ -213,8 +262,8 @@ impl View {
         self.armed_label = selection.armed_label;
         let Some(data) = &self.data else { return };
         self.selected = data.markers.iter().enumerate().filter_map(|(i, m)| selection.selected.contains(&m.uid).then_some(i)).collect();
-        self.selection_order = selection.order.iter().filter_map(|id| data.markers.iter().position(|m| m.uid == *id)).collect();
-        self.primary = selection.primary.and_then(|id| data.markers.iter().position(|m| m.uid == id)).filter(|i| self.selected.contains(i));
+        self.selection_order = selection.order.iter().filter_map(|id| self.marker_of(id)).collect();
+        self.primary = selection.primary.and_then(|id| self.marker_of(&id)).filter(|i| self.selected.contains(i));
         self.normalize_selection();
         self.labels.scroll_to = self.primary;
     }
@@ -317,6 +366,14 @@ impl View {
     /// The selection now (markers and the selected comment).
     pub fn selection(&self) -> Selection {
         Selection { selected: self.selected.clone(), order: self.ordered_selection(), primary: self.primary, comment: self.picked, comments: self.comment_selection.clone(), list_anchors: self.labels.list_selection.clone(), armed_label: self.armed_label, linked_pick: self.labels.linked_pick }
+    }
+
+    /// `selection() == *s`, compared in place: the undo history asks every frame.
+    pub fn selection_is(&self, s: &Selection) -> bool {
+        let Selection { selected, order, primary, comment, comments, list_anchors, armed_label, linked_pick } = s;
+        self.selected == *selected && self.ordered_selection() == *order && self.primary == *primary && self.picked == *comment
+            && self.comment_selection == *comments && self.labels.list_selection == *list_anchors
+            && self.armed_label == *armed_label && self.labels.linked_pick == *linked_pick
     }
 
     /// Put a selection back (undo / redo) the way a click leaves it: Labels scrolls to the

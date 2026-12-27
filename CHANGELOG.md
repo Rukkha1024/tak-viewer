@@ -1,5 +1,22 @@
 # 변경 사항
 
+## v0.124.1 — 2026-12-27
+
+- On Windows, saving a file could let you rename, move or trash it in the viewer’s Explorer while it was still open. Explorer now blocks all three actions after Save.
+- This protection also covers hidden tabs, overlays and linked folders. One open file stops the whole request.
+- If a linked folder points to a different file when the viewer checks your Progress change, the viewer cancels the change.
+- After Save As, `Ctrl+Z` can undo your latest Comment even when the file is in another tab.
+- When Undo skips a step and reaches a rename or Progress change, it now changes the file and shows how many steps it skipped.
+- A save in a hidden tab no longer stops playback or clears the file tags you picked in front.
+- Reopen two views of the same file and each gets its own camera, frame, ranges and marker selection back.
+- You can edit markers after reopening the same recording through another path.
+- A failed Comment save on one file no longer blocks a marker save on another. A server tab shows `*` while edits still need saving.
+- If a server file is damaged or the server refuses to open it, other files on that server stay connected.
+- Server save refusals now use plain Korean. If a save succeeds but the viewer cannot read the file back, the message explains how to retry.
+- Export to C3D shows a new folder right away, even on a slow disk. The TAKM conversion summary counts files that actually finished.
+- A `.takm` in your WSL home goes to the Linux trash even when Windows uses its long path.
+- Full screenshots use PNG compression, and picture commands skip pop-up fades.
+
 ## v0.124.0 — 2026-12-27
 
 - The viewer opens C3D files that Motive wrote: open window, Explorer, drop, recent files and commands. Markers, force plates and other devices show as for a TAKM.

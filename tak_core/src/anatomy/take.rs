@@ -1,6 +1,6 @@
 //! Read-only observations from the selected Motive skeleton.
 use super::{
-    fit::{self, MarkerAttachment, Sample, Skeleton, Subject},
+    fit::{self, Sample, Subject},
     math::{self, V},
     Model,
 };
@@ -105,55 +105,18 @@ fn selected_tracks(take: &Take, profile: &ProfileReport) -> Result<Vec<(String, 
     Ok(out)
 }
 
-fn skeleton(
-    take: &Take,
-    profile: &biomech::profile::ProfileReport,
-    tracks: &[(String, usize)],
-) -> Result<Skeleton, String> {
+/// The body is sized from the markers alone. A static whose Skeleton could not be read is refused all the same.
+fn check_skeleton(take: &Take, profile: &ProfileReport) -> Result<(), String> {
     let uid = profile
         .selected_asset_uid
         .as_ref()
         .ok_or("정적 촬영의 스켈레톤을 찾을 수 없어요.")?;
-    let asset = take
-        .assets
+    take.assets
         .iter()
         .find(|a| tak::uid_hex(&a.uid) == *uid)
         .and_then(|a| a.model.as_ref())
         .ok_or("정적 촬영의 스켈레톤 정보가 부족해요.")?;
-    let scale = if asset.joints.iter().any(|j| V::from(j.offset).norm() > 5.) {
-        0.001
-    } else {
-        1.
-    };
-    let flip = |v: [f32; 3]| {
-        [
-            v[0] as f64 * scale,
-            v[1] as f64 * scale,
-            -v[2] as f64 * scale,
-        ]
-    };
-    let offsets = asset
-        .joints
-        .iter()
-        .map(|j| (j.id.to_string(), flip(j.offset)))
-        .collect();
-    let markers = tracks
-        .iter()
-        .filter_map(|(name, i)| {
-            let slot = take.trajectories[*i].slot?;
-            let c = asset
-                .constraints
-                .iter()
-                .find(|c| c.primary && c.slot == slot)?;
-            Some((
-                name.clone(),
-                MarkerAttachment {
-                    local: flip(c.local),
-                },
-            ))
-        })
-        .collect();
-    Ok(Skeleton { offsets, markers })
+    Ok(())
 }
 
 fn dense(take: &Take, tracks: &[(String, usize)]) -> Vec<Vec<Option<[f64; 3]>>> {
@@ -370,7 +333,7 @@ fn calibrate_anatomy(
     let window = quiet(&points, still.frame_count())
         .ok_or("정적 촬영에 마커가 모두 보이는 구간이 없어요.")?;
     let mut standing = standing_sample(&static_tracks, &points, &window);
-    let sk = skeleton(&still, &still_profile, &static_tracks)?;
+    check_skeleton(&still, &still_profile)?;
     let mut extras = Vec::new();
     // Identify the inside elbow from distances in the static. Use its recorded identity
     // for a corresponding extra trajectory only after this static role is established.
@@ -434,15 +397,7 @@ fn calibrate_anatomy(
     if cancelled() {
         return Err("취소했어요.".into());
     }
-    let subject = Subject::new(
-        Model::bundled()?,
-        standing,
-        sk,
-        body_mass,
-        None,
-        None,
-        lower,
-    )?;
+    let subject = Subject::new(Model::bundled()?, standing, body_mass, lower)?;
     Ok(Calibration {
         subject,
         skeleton_choice: skeleton_choice.map(str::to_owned),
@@ -495,9 +450,7 @@ mod tests {
             let c = calibrate_anatomy(walk, still, None, None, &|| false).unwrap();
             let frames = prepare_frames(walk, &c, || false).unwrap();
             let mut poses = vec![c.subject.standing_pose().pose.clone()];
-            for (i, f) in frames.iter().enumerate() {
-                poses.push(c.subject.pose_after(f, i.checked_sub(1).map(|j| &frames[j])).pose);
-            }
+            poses.extend(frames.iter().map(|f| c.subject.pose(f).pose));
             assert!(poses.iter().all(|pose| pose.visible.iter().filter(|&&v| v).count() > 10));
             poses
         };
@@ -519,6 +472,19 @@ mod tests {
                 assert_eq!(a.matrices, b.matrices);
             }
         }
+    }
+
+    #[test]
+    fn a_static_without_a_skeleton_or_without_its_offsets_is_refused_in_words() {
+        let (still, walk) = model::tests::anatomy_lower_fixture();
+        let refusal = |still: &Take| calibrate_anatomy(&walk, still, None, None, &|| false).err().unwrap();
+        // The slots are known, so every marker is found. Only the Skeleton itself could not be read.
+        let mut slots_only = still.clone();
+        slots_only.assets[0].slot_comparison_model = slots_only.assets[0].model.take();
+        assert_eq!(refusal(&slots_only), "정적 촬영의 스켈레톤 정보가 부족해요.");
+        let mut none = still;
+        none.assets.clear();
+        assert_eq!(refusal(&none), "정적 촬영에서 스켈레톤을 고를 수 없어요.");
     }
 
     #[test]

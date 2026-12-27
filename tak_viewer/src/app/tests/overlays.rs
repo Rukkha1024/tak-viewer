@@ -181,7 +181,7 @@ fn four_views_with_overlays_obey_the_app_wide_file_limit() {
 fn picked_tags_put_two_open_files_over_the_first_pick_as_one_action() {
     let ctx = egui::Context::default();
     let dir = comment_dir("picked_view_overlay");
-    let (mut app, files) = overlay_app(&ctx, &dir.to_path_buf(), &["one.tak", "two.tak", "three.tak"]);
+    let (mut app, files) = overlay_app(&ctx, dir.as_ref(), &["one.tak", "two.tak", "three.tak"]);
     for file in &files[1..] {
         app.open_side(&ctx, file.clone());
         frame_with(&ctx, &mut app, vec![]);
@@ -231,8 +231,8 @@ fn picked_tags_put_two_open_files_over_the_first_pick_as_one_action() {
 fn explorer_fills_two_slots_then_keys_and_tag_three_close_work_independently() {
     let ctx = egui::Context::default();
     let dir = comment_dir("three_overlay_slots");
-    let (mut app, mut files) = pair_app(&ctx, &dir.to_path_buf());
-    files.extend(take_files(&dir.to_path_buf(), &["c.tak", "d.tak"]));
+    let (mut app, mut files) = pair_app(&ctx, dir.as_ref());
+    files.extend(take_files(dir.as_ref(), &["c.tak", "d.tak"]));
     for (index, file) in files[1..3].iter().enumerate() {
         lay_over(&ctx, &mut app, file);
         overlay_arrive_at(&ctx, &mut app, 0, index, pair_take(file, &["M", "N"], false));
@@ -311,7 +311,7 @@ fn name_tags_and_keys_1_2_hide_and_show_each_file_and_each_is_one_action() {
 }
 
 #[test]
-fn the_x_on_tag_2_and_the_explorer_take_it_off() {
+fn the_x_on_tag_2_takes_it_off_and_it_can_be_laid_over_again() {
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("overlay_off");
     let dir = _dir_guard.to_path_buf();
@@ -333,10 +333,6 @@ fn the_x_on_tag_2_and_the_explorer_take_it_off() {
     lay_over(&ctx, &mut app, &f[1]);
     overlay_arrive(&ctx, &mut app, 0);
     assert_eq!(app.views[0].overlay_path(), Some(f[1].as_path()));
-    // Explorer "얹은 파일 내리기".
-    app.explorer_action(&ctx, WsAction::OverlayOff);
-    frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(app.views[0].overlay_target(), None);
 }
 
 #[test]

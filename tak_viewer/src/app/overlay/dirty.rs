@@ -65,7 +65,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn overlay_prompt(&self) -> Option<(usize, usize)> { self.overlay_dirty.as_ref().map(|state| (state.slot, state.index)) }
 
-    pub(in crate::app) fn finish_overlay_dirty_bridge(&mut self, _ctx: &egui::Context) {
+    pub(in crate::app) fn finish_overlay_dirty_bridge(&mut self) {
         if let Some(state) = &mut self.overlay_dirty { state.complete = true; }
     }
 
@@ -95,28 +95,19 @@ impl TakViewerApp {
         if self.hold.is_some() || self.comment_edit.is_some()
             || (self.typing(ctx) && self.dirty_prompt.is_none()) || ctx.input(|input| input.pointer.any_down()) { return; }
         if self.overlay_marker_ui.is_empty() { return; }
-        let original = self.layout_tabs.active_id();
-        let picks = std::mem::take(&mut self.view_picks);
         let pending = self.overlay_work_locations();
-        let reveal = self.explorer.reveal.clone();
-        let focused = self.focused_tab;
-        let strip = self.type_strip.take();
         let prompt = self.dirty_prompt.take();
         for (tab, slot, document) in pending {
-            if self.layout_tabs.active_id() != Some(tab) { self.switch_layout_tab_internal(tab); }
-            let Some(index) = self.views[slot].overlay_index(document) else { continue };
-            self.with_overlay_owner_at(ctx, slot, index, |app| {
-                app.views[slot].poll_comments();
-                app.views[slot].poll_analog();
-                app.poll_marker_jobs(ctx);
-                app.poll_marker_saves(ctx);
+            self.visit_layout_tab(tab, |app| {
+                let Some(index) = app.views[slot].overlay_index(document) else { return };
+                app.with_overlay_owner_at(ctx, slot, index, |app| {
+                    app.views[slot].poll_comments();
+                    app.views[slot].poll_analog();
+                    app.poll_marker_jobs(ctx);
+                    app.poll_marker_saves(ctx);
+                });
             });
         }
-        if let Some(tab) = original { if self.layout_tabs.active_id() != Some(tab) { self.switch_layout_tab_internal(tab); } }
-        self.view_picks = picks;
-        self.explorer.reveal = reveal;
-        self.focused_tab = focused;
-        self.type_strip = strip;
         self.dirty_prompt = prompt;
         // Save completion above ran without the dialog so it could not resume against a
         // temporary tab/owner. Recheck only its document after restoring the real runtime.
@@ -142,12 +133,12 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn guard_overlay_slot_removal(&mut self, slot: usize, index: usize, transition: PendingTransition) -> bool {
-        self.guard_reference_removal(&[Reference::Overlay(slot, index)], &[], transition)
+        self.guard_reference_removal(&[Reference::Overlay(slot, index)], transition)
     }
 
     pub(in crate::app) fn guard_overlay_removal(&mut self, slot: usize, transition: PendingTransition) -> bool {
         let removed = std::array::from_fn::<_, { views::OVERLAY_LIMIT }, _>(|index| Reference::Overlay(slot, index));
-        self.guard_reference_removal(&removed, &[], transition)
+        self.guard_reference_removal(&removed, transition)
     }
 
     fn view_references(slot: usize) -> impl Iterator<Item = Reference> {
@@ -155,16 +146,15 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn guard_view_removal(&mut self, slot: usize, transition: PendingTransition) -> bool {
-        self.guard_reference_removal(&Self::view_references(slot).collect::<Vec<_>>(), &[], transition)
+        self.guard_reference_removal(&Self::view_references(slot).collect::<Vec<_>>(), transition)
     }
 
     pub(in crate::app) fn guard_tab_removal(&mut self, transition: PendingTransition) -> bool {
         let removed: Vec<_> = self.open_views().into_iter().flat_map(Self::view_references).collect();
-        self.guard_reference_removal(&removed, &[], transition)
+        self.guard_reference_removal(&removed, transition)
     }
 
-    /// `kept_paths` are references in the destination of an undo layout operation.
-    pub(in crate::app) fn guard_reference_removal(&mut self, removed: &[Reference], kept_paths: &[PathBuf], transition: PendingTransition) -> bool {
+    pub(in crate::app) fn guard_reference_removal(&mut self, removed: &[Reference], transition: PendingTransition) -> bool {
         if self.dirty_prompt.is_some() { return true; }
         let ordered = removed.to_vec();
         let removed: HashSet<_> = removed.iter().copied().collect();
@@ -175,22 +165,10 @@ impl TakViewerApp {
                 Reference::Overlay(slot, index) => { let Some(overlay) = &self.views[slot].overlays[index] else { continue }; (slot, overlay.owner()) }
             };
             let Some(document) = owner.document_id() else { continue };
-            let path = owner.shared_target();
-            let survives_target = path.as_ref().is_some_and(|path| kept_paths.iter().any(|kept| Self::same_local_path(path, kept)));
             let survivor = self.reference_survivor(document, &removed);
             if let Some(survivor) = survivor {
                 if !self.handoff_removed_reference(reference, survivor) {
                     self.notice = Some("읽기나 저장을 마친 뒤 다시 닫아 주세요.".into());
-                    return true;
-                }
-            } else if survives_target {
-                let busy = match reference {
-                    Reference::Primary(_) => self.marker_ui[slot].has_pending_work(),
-                    Reference::Overlay(..) => self.overlay_marker_ui.get(&document).is_some_and(marker_edit::MarkerUi::has_pending_work),
-                };
-                let owner = match reference { Reference::Primary(_) => &self.views[slot], Reference::Overlay(_, index) => self.views[slot].overlays[index].as_ref().expect("overlay source").owner() };
-                if busy || (owner.comments.pending > 0 && owner.remote.is_none()) {
-                    self.notice = Some("읽기나 저장을 마친 뒤 다시 시도해 주세요.".into());
                     return true;
                 }
             } else if checked.insert(document) {
@@ -313,7 +291,7 @@ impl TakViewerApp {
     /// reference and the sole device readers can transfer before the source retires.
     pub(in crate::app) fn install_layout_restore_overlay(&mut self, slot: usize, index: usize, path: &Path) -> bool {
         let Some(shared) = self.find_shared_file(path, slot) else { return false };
-        let Ok(overlay) = views::Overlay::from_shared(path.to_path_buf(), shared) else { return false };
+        let Ok(overlay) = views::Overlay::from_shared(shared) else { return false };
         if let Some(why) = self.views[slot].data.as_ref().and_then(|own| views::overlay_mismatch(own, &overlay.data)) {
             drop_later(Some(overlay));
             self.notice = Some(why);

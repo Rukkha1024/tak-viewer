@@ -100,7 +100,7 @@ impl TakViewerApp {
         let view = &self.views[self.active];
         let cell = clicked.cell.as_ref().filter(|&cell| !changed && clicked.slot == self.active
             && clicked.file_id == view.file_id && view.graph.drawn_cell(clicked.at) == Some(cell));
-        let reason = match cell.and_then(|cell| crate::app::graphs::conveniences::cell_markers(view, cell)) {
+        let reason = match cell.and_then(|cell| crate::app::graphs::pane::cell_markers(view, cell)) {
             None => "누른 그래프의 마커를 확인할 수 없어 바꾸지 않았어요.",
             Some(shown) if shown != view.selected => "누른 그래프의 마커와 달라서 바꾸지 않았어요.",
             Some(_) => return false,
@@ -131,18 +131,18 @@ impl TakViewerApp {
             _ => None,
         };
         if let Target::Scene(slot) = focus {
-            if exact_key(ctx, Key::A, true, false, false) && self.open_views().contains(&slot) {
+            if exact_key(ctx, Key::A, true, false, false).is_some() && self.open_views().contains(&slot) {
                 select_visible(&mut self.views[slot], &self.settings.scene);
                 self.views[slot].link_labeling_to_scene(self.settings.labeling_link);
                 ctx.request_repaint();
             }
         } else if let Some((slot, list)) = list {
-            if exact_key(ctx, Key::A, true, false, false) && self.open_views().contains(&slot) {
+            if exact_key(ctx, Key::A, true, false, false).is_some() && self.open_views().contains(&slot) {
                 self.labeling_select_all(ctx, slot, list);
             }
         }
         if !matches!(focus, Target::Comments | Target::Editors | Target::Workspace)
-            && exact_key(ctx, Key::Delete, false, false, false) && !self.edit_key_refused(ctx, "Delete") {
+            && exact_key(ctx, Key::Delete, false, false, false).is_some() && !self.edit_key_refused(ctx, "Delete") {
             let slot = match focus {
                 Target::Markers(slot) | Target::Scene(slot) | Target::Graph(slot, _) | Target::NamedMarkers(slot) | Target::UnlabeledMarkers(slot) => Some(slot),
                 _ => None,
@@ -157,10 +157,10 @@ impl TakViewerApp {
         }
         // An editing list consumes Esc first. Else preserve the existing range-first rule.
         if !self.explorer.is_renaming(ctx.cumulative_pass_nr()) {
-            if !self.view_picks.is_empty() && exact_key(ctx, Key::Escape, false, false, false) {
+            if !self.view_picks.is_empty() && exact_key(ctx, Key::Escape, false, false, false).is_some() {
                 self.log_action("view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
                 self.view_picks.clear();
-            } else if focus != Target::Workspace && exact_key(ctx, Key::Escape, false, false, false) {
+            } else if focus != Target::Workspace && exact_key(ctx, Key::Escape, false, false, false).is_some() {
                 let view = &mut self.views[self.active];
                 if view.range.is_some() { view.range = None; }
                 else { view.clear_selection(); view.picked = None; }

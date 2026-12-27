@@ -2,8 +2,9 @@
 use crate::app::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use tak_core::edit::DocumentId;
+use tak_core::take_paths::file_name;
 use tak_core::takm;
 
 /// How long the result line stays in the status bar (s).
@@ -16,6 +17,17 @@ pub(in crate::app) enum Outcome {
     /// `<stem>.takm` is there already: not touched, opened instead.
     Exists(PathBuf),
     Failed(String),
+}
+
+/// How the conversion of one file ended, for the queue of `takm_batch.rs`. The status bar has its
+/// own line.
+#[derive(Debug)]
+pub(in crate::app) enum End {
+    Made,
+    /// Not touched, its `.takm` is there already.
+    Exists,
+    /// With the reason, empty when it stands in a window of its own.
+    Refused(String),
 }
 
 /// A conversion running in the background.
@@ -49,7 +61,8 @@ type Identities = HashMap<PathBuf, PathBuf>;
 enum Phase {
     Prepare,
     Convert(Receiver<Outcome>),
-    Read { out: PathBuf, line: String, view: Option<Box<View>> },
+    /// `exists`: it was there before, nothing was made.
+    Read { out: PathBuf, line: String, exists: bool, view: Option<Box<View>> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,10 +85,6 @@ fn path_identity(path: &Path, identities: &Identities) -> PathBuf {
 }
 fn same_path(a: &Path, b: &Path, identities: &Identities) -> bool {
     path_identity(a, identities) == path_identity(b, identities)
-}
-
-fn name_of(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// The conversion of one TAK (background thread).
@@ -106,7 +115,7 @@ impl TakViewerApp {
         let Some(tak) = tak else { return Err("지금 화면에 TAK를 열면 쓸 수 있어요.".into()) };
         if remote_ui::is_remote_key(tak) {
             let slot=self.views.iter().position(|view|view.path()==Some(tak)).ok_or("이 원격 TAK를 먼저 화면에 열어 주세요.")?;
-            if self.no_persist && !self.remote_write_probe {return Err("명령 실행은 서버에 쓰지 않아요.".into());}
+            if self.no_persist && !self.remote.write_probe {return Err("명령 실행은 서버에 쓰지 않아요.".into());}
             if !tak_core::tak::is_take_path(tak) {return Err("이미 .takm 파일이에요.".into());}
             if self.remote_saving(slot) {return Err("서버에 저장하는 중이에요.".into());}
             return Ok(tak.to_path_buf());
@@ -118,7 +127,7 @@ impl TakViewerApp {
             return Err("명령 실행은 파일을 만들지 않아요.".into());
         }
         if let Some(j) = &self.takm_job {
-            return Err(format!("{}을(를) .takm으로 만드는 중이에요. 끝난 뒤에 다시 누르세요.", name_of(&j.tak)));
+            return Err(format!("{}을(를) .takm으로 만드는 중이에요. 끝난 뒤에 다시 누르세요.", file_name(&j.tak)));
         }
         Ok(tak.to_path_buf())
     }
@@ -157,18 +166,24 @@ impl TakViewerApp {
     /// Status bar words while a conversion runs.
     pub(in crate::app) fn takm_working(&self) -> Option<String> {
         if let Some(words) = self.takm_batch_working() { return Some(words); }
-        self.takm_job.as_ref().map(|j| format!("Saving {} as .takm…", name_of(&j.tak)))
+        self.takm_job.as_ref().map(|j| format!("Saving {} as .takm…", file_name(&j.tak)))
     }
 
-    /// Complete conversion and the staged marker read before touching any live view.
-    pub(in crate::app) fn poll_takm(&mut self, ctx: &egui::Context) {
-        let Some(mut job) = self.takm_job.take() else { return };
+    fn takm_refused(&mut self, reason: String, now: f64) -> Option<End> {
+        self.takm_note = Some((reason.clone(), now));
+        Some(End::Refused(reason))
+    }
+
+    /// Complete conversion and the staged marker read before touching any live view. `None` = it
+    /// goes on, or nothing is converted.
+    pub(in crate::app) fn poll_takm(&mut self, ctx: &egui::Context) -> Option<End> {
+        let mut job = self.takm_job.take()?;
         let now = ctx.input(|input| input.time);
         // A staged read only polls its own receiver. Hidden tabs and the filesystem are
         // untouched on every waiting frame; full preflight runs on arrivals/topology changes.
         if let Phase::Read { out, view: Some(staged), .. } = &mut job.phase {
             if staged.data.is_none() {
-                let Some(loaded) = staged.poll_markers() else { self.takm_job = Some(job); return };
+                let Some(loaded) = staged.poll_markers() else { self.takm_job = Some(job); return None };
                 match loaded.result {
                     Ok((data, steps)) => {
                         staged.load_steps = steps;
@@ -177,8 +192,8 @@ impl TakViewerApp {
                         staged.poll_comments();
                     }
                     Err(reason) => {
-                        self.takm_note = Some((format!("{}을(를) 읽지 못해 화면은 그대로예요: {reason}", name_of(out)), now));
-                        return;
+                        let line = format!("{}을(를) 읽지 못해 화면은 그대로예요: {reason}", file_name(out));
+                        return self.takm_refused(line, now);
                     }
                 }
             }
@@ -190,95 +205,86 @@ impl TakViewerApp {
                     || view.overlay_loads.iter().flatten().any(|load| same_path(&load.path, out, &job.identities))
             }) {
                 self.takm_job = Some(job);
-                return;
+                return None;
             }
             job.waiting = None;
         }
         if let Phase::Convert(rx) = &job.phase {
             let outcome = match rx.try_recv() {
                 Ok(outcome) => outcome,
-                Err(TryRecvError::Empty) => { self.takm_job = Some(job); return; }
+                Err(TryRecvError::Empty) => { self.takm_job = Some(job); return None; }
                 Err(TryRecvError::Disconnected) => Outcome::Failed("만드는 작업이 중간에 끝났어요.".into()),
             };
             let (out, line, exists) = match outcome {
                 Outcome::Made(c) => {
-                    let mut line = format!("Saved {} · {} → {}", name_of(&c.out), mb(c.tak_size), mb(c.takm_size));
+                    let mut line = format!("Saved {} · {} → {}", file_name(&c.out), mb(c.tak_size), mb(c.takm_size));
                     if c.csv_beside.is_some() { line += &format!(" · Added {} Comments from CSV", c.imported); }
                     if let Some(dir) = c.out.parent() { self.workspace.relist(dir); }
                     (c.out, line, false)
                 }
                 Outcome::Exists(out) => {
                     if self.takm_batch.is_some() {
-                        self.takm_note = Some((format!("Already .takm: {}", name_of(&out)), now));
-                        return;
+                        self.takm_note = Some((format!("Already .takm: {}", file_name(&out)), now));
+                        return Some(End::Exists);
                     }
-                    let line = format!("Opened existing {}.", name_of(&out));
+                    let line = format!("Opened existing {}.", file_name(&out));
                     (out, line, true)
                 }
-                Outcome::Failed(reason) => {
-                    self.takm_note = Some((format!("{}을(를) .takm으로 만들지 못했어요: {reason}", name_of(&job.tak)), now));
-                    return;
-                }
+                Outcome::Failed(reason) => return self.takm_refused(format!("{}을(를) .takm으로 만들지 못했어요: {reason}", file_name(&job.tak)), now),
             };
             if self.takm_locations(&job.tak, &job.identities).is_empty() {
                 if exists && !job.had_source { self.open(ctx, out); }
                 self.takm_note = Some((line, now));
-                return;
+                return Some(if exists { End::Exists } else { End::Made });
             }
-            job.phase = Phase::Read { out, line, view: None };
+            job.phase = Phase::Read { out, line, exists, view: None };
         }
-        if !self.resolve_takm_identities(ctx, &mut job) { self.takm_job = Some(job); return; }
+        if !self.resolve_takm_identities(ctx, &mut job) { self.takm_job = Some(job); return None; }
         let locations = self.takm_locations(&job.tak, &job.identities);
         if let Err(reason) = self.takm_source_ready(&job.tak, &job.identities) {
-            self.takm_note = Some((reason, now));
-            return;
+            return self.takm_refused(reason, now);
         }
         if matches!(job.phase, Phase::Prepare) {
-            if !locations.is_empty() && !self.allow_takm_batch(&locations, &takm::path_for(&job.tak, None), &job.identities, false) { return; }
+            if !locations.is_empty() && !self.allow_takm_batch(&locations, &takm::path_for(&job.tak, None), &job.identities, false) { return Some(End::Refused(String::new())); }
             job.had_source |= !locations.is_empty();
-            let (tx, rx) = channel();
-            let wake = ctx.clone();
             let source = job.tak.clone();
             #[cfg(test)] let gate = self.takm_gate.take();
-            std::thread::spawn(move || {
+            job.phase = Phase::Convert(work_queue::spawn(ctx, move || {
                 #[cfg(test)] if let Some(gate) = gate { let _ = gate.recv(); }
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert(&source)))
-                    .unwrap_or_else(|_| Outcome::Failed("만드는 중 내부 오류가 났어요.".into()));
-                let _ = tx.send(outcome);
-                wake.request_repaint();
-            });
-            job.phase = Phase::Convert(rx);
+                work_queue::or_on_crash(|| convert(&source), || Outcome::Failed("만드는 중 내부 오류가 났어요.".into()))
+            }));
             self.takm_job = Some(job);
-            return;
+            return None;
         }
-        let Phase::Read { out, line, view } = &mut job.phase else { unreachable!() };
-        if locations.is_empty() { self.takm_note = Some((line.clone(), now)); return; }
-        if !self.allow_takm_batch(&locations, out, &job.identities, false) { return; }
+        let Phase::Read { out, line, exists, view } = &mut job.phase else { unreachable!() };
+        let end = Some(if *exists { End::Exists } else { End::Made });
+        if locations.is_empty() { self.takm_note = Some((line.clone(), now)); return end; }
+        if !self.allow_takm_batch(&locations, out, &job.identities, false) { return Some(End::Refused(String::new())); }
         if self.save_destination_reserved(out) {
-            self.takm_note = Some(("이 파일을 저장 중이에요. 끝난 뒤 다시 바꿔 주세요.".into(), now));
-            return;
+            return self.takm_refused("이 파일을 저장 중이에요. 끝난 뒤 다시 바꿔 주세요.".into(), now);
         }
         if let Some(shared) = self.takm_shared_file(out, &job.identities) {
             drop_later(view.take());
             self.apply_takm_switch(ctx, locations, shared, None, job.identities);
             self.takm_note = Some((line.clone(), now));
-            return;
+            return end;
         }
         if let Some(waiting) = self.takm_loading_location(out, &job.identities) {
             job.waiting = Some(waiting);
             self.takm_job = Some(job);
-            return;
+            return None;
         }
         if let Some(staged) = view.as_mut().filter(|staged| staged.data.is_some()) {
             let shared = staged.shared_file().expect("loaded TAKM document");
             self.apply_takm_switch(ctx, locations, shared, view.take().map(|view| *view), job.identities);
             self.takm_note = Some((line.clone(), now));
-            return;
+            return end;
         }
         let mut staged = Box::new(View::default());
         staged.start_load(ctx, out.clone(), None);
         *view = Some(staged);
         self.takm_job = Some(job);
+        None
     }
 
     /// Canonicalization is confined to this worker. In-memory stamps resolve loaded views;
@@ -303,16 +309,10 @@ impl TakViewerApp {
         paths.retain(|path| !job.identities.contains_key(path));
         paths.sort(); paths.dedup();
         if paths.is_empty() { return true; }
-        let (tx, rx) = channel();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let identities = paths.into_iter().map(|path| {
-                let canonical = takm::canonical_target(&path).unwrap_or_else(|_| path.clone());
-                (path, canonical)
-            }).collect();
-            let _ = tx.send(identities); wake.request_repaint();
-        });
-        job.resolving = Some(rx);
+        job.resolving = Some(work_queue::spawn(ctx, move || paths.into_iter().map(|path| {
+            let there = tak_core::take_paths::resolved(&path);
+            (path, there)
+        }).collect()));
         false
     }
 
@@ -431,8 +431,9 @@ impl TakViewerApp {
         false
     }
 
-    /// Staging also serves the old internal transition entry point. A refused switch is
-    /// handled here, so Explorer must not fall through to a destructive single-view open.
+    /// Tests start here, with a `.takm` that is there already: the staged read and the switch
+    /// without a conversion. `true` = handled, also when refused.
+    #[cfg(test)]
     pub(in crate::app) fn switch_to_takm(&mut self, ctx: &egui::Context, tak: &Path, out: &Path) -> bool {
         let identities = self.takm_known_identities();
         let locations = self.takm_locations(tak, &identities);
@@ -442,7 +443,7 @@ impl TakViewerApp {
             return true;
         }
         if self.takm_job.is_some() || self.save_destination_reserved(out) { return true; }
-        self.takm_job = Some(Job { tak: tak.to_path_buf(), had_source: true, phase: Phase::Read { out: out.to_path_buf(), line: format!("Opened {}.", name_of(out)), view: None }, identities, resolving: None, waiting: None });
+        self.takm_job = Some(Job { tak: tak.to_path_buf(), had_source: true, phase: Phase::Read { out: out.to_path_buf(), line: format!("Opened {}.", file_name(out)), exists: true, view: None }, identities, resolving: None, waiting: None });
         self.poll_takm(ctx);
         true
     }
@@ -552,7 +553,7 @@ impl TakViewerApp {
     pub(in crate::app) fn takm_batch_words(&self, batch: &SharedBatch) -> String {
         let Ok(batch) = batch.lock() else { return "Switch TAKM File".into() };
         let Some(first) = batch.occurrences.first() else { return "Switch TAKM File".into() };
-        let name = self.takm_view(first.location).and_then(View::path).map(name_of).unwrap_or_default();
+        let name = self.takm_view(first.location).and_then(View::path).map(file_name).unwrap_or_default();
         if batch.occurrences.len() == 1 { format!("Open {name}") }
         else { format!("Open {name} · {} views", batch.occurrences.len()) }
     }

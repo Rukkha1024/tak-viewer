@@ -22,6 +22,7 @@ impl RemoteEditStreams {
     }
 }
 
+/// A write that the server checked. One it did not check is an error.
 #[derive(Clone, Debug)]
 pub struct RemoteWriteOutcome {
     pub source: RemoteSource,
@@ -30,7 +31,6 @@ pub struct RemoteWriteOutcome {
     pub output_bytes: u64,
     pub fixed_len: u64,
     pub existing: bool,
-    pub verified: bool,
     pub imported_comments: u64,
 }
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ impl RemoteSession {
         self.check_write_host(source)?;
         let maximum = self.config.maximum_payload_bytes;
         if parts.iter().try_fold(0usize, |n,p| n.checked_add(p.len())).is_none_or(|n| n > maximum) {
-            return Err("SSH edit patch exceeds payload limit".into());
+            return Err("payload_too_large: SSH edit patch exceeds payload limit".into());
         }
         self.transport.request(json!({"op":"patch_begin", "path":source.path,"expected_identity":source.identity,"max_bytes":maximum,
             "part_lengths":parts.map(|p|p.len())}), cancel)?;
@@ -141,7 +141,7 @@ impl RemoteSession {
         let path = header["path"].as_str().ok_or("Invalid remote write path")?.to_owned();
         let remote_source = RemoteSource { host:self.host.clone(), path:path.clone(), identity:source_identity(&header)? };
         Ok(RemoteWriteOutcome { source:remote_source, path, source_bytes:number("source_bytes")?,output_bytes:number("output_bytes")?,fixed_len:number("fixed_len")?,
-            existing:header["existing"].as_bool().ok_or("Invalid remote existing status")?,verified:true,imported_comments:header["imported_comments"].as_u64().unwrap_or(0) })
+            existing:header["existing"].as_bool().ok_or("Invalid remote existing status")?,imported_comments:header["imported_comments"].as_u64().unwrap_or(0) })
     }
 }
 

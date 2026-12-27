@@ -1,17 +1,12 @@
 //! Remote files use typed addresses. Their Take.path is an opaque in-memory key, never a disk path.
 use super::*;
-use crate::storage::ssh::{RemoteLocation, SshAction, SshErrorKind, SshEvent};
+use super::layout::view_walk::ViewPlace as RemoteOwner;
+use crate::storage::ssh::{RemoteLocation, SshAction, SshErrorKind, SshEvent, WriteFailure};
 use std::sync::Arc;
 use tak_core::view_data::ViewData;
 
 const LOST: &str = "⚠ 연결이 끊겼어요. 받은 마커는 계속 볼 수 있어요.";
 const CHANGED: &str = "⚠ 서버의 파일이 바뀌었어요. 다시 열면 처음부터 읽어요.";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RemoteOwner {
-    tab: Option<layout_tabs::TabId>,
-    slot: usize,
-}
 
 /// Requests keep their original layout identity while other layouts occupy the same slots.
 #[derive(Clone)]
@@ -91,13 +86,13 @@ impl TakViewerApp {
         eframe::set_value(&mut storage, eframe::APP_KEY, &self.settings);
         let mut restarted = Self::build(ctx, Some(&storage), vec![], None, None);
         restarted.set_command_run();
-        let dormant = !restarted.ssh.workers_running() && !restarted.ssh.is_busy()
+        let dormant = !restarted.remote.manager.workers_running() && !restarted.remote.manager.is_busy()
             && restarted.workspace.listing(&key).is_none() && !restarted.explorer.folds().0.contains(&key);
-        println!("{}", serde_json::json!({"stage":"workspace_restart","alias":host,"path":path,"platform":platform,"root_restored":restarted.workspace.roots().contains(&key),"not_connected":!restarted.ssh.is_connected(host),"collapsed":!restarted.explorer.folds().0.contains(&key),"no_startup_network":dormant}));
+        println!("{}", serde_json::json!({"stage":"workspace_restart","alias":host,"path":path,"platform":platform,"root_restored":restarted.workspace.roots().contains(&key),"not_connected":!restarted.remote.manager.is_connected(host),"collapsed":!restarted.explorer.folds().0.contains(&key),"no_startup_network":dormant}));
         if !dormant || !restarted.workspace.roots().contains(&key) { return Err("WORKSPACE 복원 검사가 맞지 않아요.".into()); }
-        restarted.ssh.add_host(host);
-        restarted.ssh.set_platform(host, platform);
-        restarted.ssh.set_python(host, python)?;
+        restarted.remote.manager.add_host(host);
+        restarted.remote.manager.set_platform(host, platform);
+        restarted.remote.manager.set_python(host, python)?;
         if expand { restarted.explorer.expand(&mut restarted.workspace, &key); }
         *self = restarted;
         Ok(key)
@@ -114,12 +109,8 @@ impl TakViewerApp {
         }
     }
 
-    fn remote_owner(&self, slot: usize) -> RemoteOwner {
-        RemoteOwner { tab: self.layout_tabs.active_id(), slot }
-    }
-
     pub(super) fn relocate_remote_reads(&mut self, from: layout_tabs::TabId, to: layout_tabs::TabId, slot: usize) {
-        for read in self.ssh_reads.values_mut() {
+        for read in self.remote.reads.values_mut() {
             if read.owner == (RemoteOwner { tab: Some(from), slot }) { read.owner.tab = Some(to); }
         }
     }
@@ -135,37 +126,18 @@ impl TakViewerApp {
     }
 
     fn find_remote_owner(&self, mut matches: impl FnMut(RemoteOwner, &View) -> bool) -> Option<RemoteOwner> {
-        let tab = self.layout_tabs.active_id();
-        for (slot, view) in self.views.iter().enumerate() {
-            let owner = RemoteOwner { tab, slot };
-            if matches(owner, view) { return Some(owner); }
-        }
-        for tab in self.layout_tabs.tabs() {
-            let Some(runtime) = &tab.layout else { continue };
-            for (slot, view) in runtime.views.iter().enumerate() {
-                let owner = RemoteOwner { tab: Some(tab.id), slot };
-                if matches(owner, view) { return Some(owner); }
-            }
-        }
-        None
+        self.live_places().find(|&(owner, view)| matches(owner, view)).map(|(owner, _)| owner)
     }
 
     fn visit_remote_views(&mut self, mut visit: impl FnMut(RemoteOwner, &mut View)) {
-        let tab = self.layout_tabs.active_id();
-        for (slot, view) in self.views.iter_mut().enumerate() { visit(RemoteOwner { tab, slot }, view); }
-        for tab in self.layout_tabs.tabs_mut() {
-            let Some(runtime) = &mut tab.layout else { continue };
-            for (slot, view) in runtime.views.iter_mut().enumerate() {
-                visit(RemoteOwner { tab: Some(tab.id), slot }, view);
-            }
-        }
+        for (owner, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) { visit(owner, view); }
     }
 
     fn track_remote_read(&mut self, request: u64, slot: usize, location: RemoteLocation) {
         let view = &self.views[slot];
         let loaded = view.remote_loading.as_ref().map(|load| load.0) != Some(request);
-        self.ssh_reads.insert(request, RemoteRead {
-            owner: self.remote_owner(slot), location,
+        self.remote.reads.insert(request, RemoteRead {
+            owner: self.view_place(slot), location,
             file_id: loaded.then_some(view.file_id),
             resume_frame: None,
             document: loaded.then(|| view.document_id()).flatten(),
@@ -218,18 +190,15 @@ impl TakViewerApp {
             if !waiting && (view.remote.as_ref() != Some(location) || view.remote_loading.is_some()) { return; }
             let selection = (!waiting).then(|| view.edit_selection_state());
             let picked = view.picked;
-            let range = if waiting { view.restore_range } else { Some(view.range) };
-            let playback_controls = if waiting { view.restore_playback_controls } else { Some(view.pb.controls()) };
-            let restore = if waiting { view.restore.clone() } else { view.spot() };
-            view.restore = restore;
-            view.restore_range = range;
-            view.restore_playback_controls = playback_controls;
+            if !waiting {
+                view.restore = views::Restore { spot: view.spot(), range: Some(view.range), playback_controls: Some(view.pb.controls()), ..Default::default() };
+            }
             next += 1;
             drop_later(view.show_shared_file(shared.clone(), next, speed, now));
             view.remote = Some(location.clone());
             view.remote_warning = None;
             view.comments.target = view.path().map(|p| Ok(p.to_path_buf()));
-            view.picked = picked.filter(|id| view.comments.list.get(*id).is_some());
+            if !waiting { view.picked = picked.filter(|id| view.comments.list.get(*id).is_some()); }
             if let (Some(selection), Some(data)) = (selection, view.data.as_ref()) {
                 view.selected = data.markers.iter().enumerate().filter_map(|(index, marker)| selection.selected.contains(&marker.uid).then_some(index)).collect();
                 view.selection_order = selection.order.iter().filter_map(|uid| data.markers.iter().position(|marker| &marker.uid == uid)).collect();
@@ -240,22 +209,22 @@ impl TakViewerApp {
         });
         self.next_file_id = next;
     }
-    pub fn ssh_probe_start(&mut self, _ctx: &egui::Context, probe: &crate::command::ssh_probe::Probe) -> Result<(), String> {
+    pub fn ssh_probe_start(&mut self, probe: &crate::command::ssh_probe::Probe) -> Result<(), String> {
         self.set_command_run();
         if !probe.list_only { dock::set_editor_layout(&mut self.dock, &dock::EditorLayout::Empty); }
-        self.ssh.timeline = probe.timeline.clone();
-        self.ssh.full_analog_probe = probe.dump.is_some() && !probe.markers_only;
-        self.ssh.add_host(&probe.alias);
-        self.ssh.set_platform(&probe.alias, &probe.platform);
-        self.ssh.set_python(&probe.alias, &probe.python)?;
-        self.ssh.connect_at(&probe.alias, &probe.folder())
+        self.remote.manager.timeline = probe.timeline.clone();
+        self.remote.manager.full_analog_probe = probe.dump.is_some() && !probe.markers_only;
+        self.remote.manager.add_host(&probe.alias);
+        self.remote.manager.set_platform(&probe.alias, &probe.platform);
+        self.remote.manager.set_python(&probe.alias, &probe.python)?;
+        self.remote.manager.connect_at(&probe.alias, &probe.folder())
     }
     pub fn ssh_probe_open(&mut self, ctx: &egui::Context, host: &str, path: &str, frame: Option<i64>) {
-        self.ssh_probe_frame = frame;
-        self.ssh_probe_row = Some(SshAction::Open {
+        self.remote.probe_frame = frame;
+        self.remote.probe_row = Some(SshAction::Open {
             location: RemoteLocation { host: host.into(), path: path.into() }, side: false,
         });
-        if let Some(trace) = &self.ssh.timeline { trace.click(); }
+        if let Some(trace) = &self.remote.manager.timeline { trace.click(); }
         ctx.request_repaint();
     }
 
@@ -265,25 +234,25 @@ impl TakViewerApp {
         Some((view.data.as_deref()?, view.scene_rect, view.pb.frame))
     }
     pub fn ssh_probe_state(&self, alias: &str) -> crate::command::ssh_probe::State {
-        let host = self.ssh.hosts.iter().find(|h| h.alias == alias);
+        let host = self.remote.manager.hosts.iter().find(|h| h.alias == alias);
         let view = self.view();
         crate::command::ssh_probe::State {
-            connected: self.ssh.is_connected(alias), listing:self.ssh.listing_json(alias),
+            connected: self.remote.manager.is_connected(alias), listing:self.remote.manager.listing_json(alias),
             error:host.and_then(|h|h.note.clone()).or_else(||self.ssh_note.as_ref().map(|n|n.0.clone())),
             diagnostic:host.and_then(|h|h.diagnostic.clone()), markers:view.remote.is_some() && view.data.is_some(),
             preview: view.is_ssh_preview(),
-            pending:view.data.as_ref().is_some_and(|d|d.analog_pending), busy:self.ssh.is_busy(),
-            workers:self.ssh.workers_running(), bytes:self.ssh.received_bytes(alias),
-            python:self.ssh.python_settings.get(alias).and_then(|s|s.remembered.clone()),
+            pending:view.data.as_ref().is_some_and(|d|d.analog_pending), busy:self.remote.manager.is_busy(),
+            workers:self.remote.manager.workers_running(), bytes:self.remote.manager.received_bytes(alias),
+            python:self.remote.manager.python_settings.get(alias).and_then(|s|s.remembered.clone()),
         }
     }
     pub fn ssh_probe_edit_metadata_ready(&self)->bool {
-        self.view().remote.as_ref().and_then(|location|self.ssh.documents.get(location)).is_some_and(|document|document.next_comment_id>0)
+        self.view().remote.as_ref().and_then(|location|self.remote.manager.documents.get(location)).is_some_and(|document|document.next_comment_id>0)
     }
     pub fn ssh_probe_reconnect(&mut self,alias:&str,folder:&str)->Result<(),String>{
         self.ssh_note=None;
         for view in &mut self.views {if view.remote.as_ref().is_some_and(|location|location.host==alias) {view.remote_warning=None;}}
-        self.ssh.connect_at(alias,folder)
+        self.remote.manager.connect_at(alias,folder)
     }
     #[cfg(test)]
     pub(crate) fn for_dump_test(take: tak_core::tak::Take) -> Self {
@@ -305,11 +274,11 @@ impl TakViewerApp {
         }).map_err(|e| e.to_string())
     }
     pub fn start_headless_screenshot(&mut self, auto: crate::pictures::shot::AutoShot) { self.auto = Some(auto); }
-    pub fn ssh_probe_disconnect(&mut self, alias: &str) { self.ssh.disconnect(alias); }
-    pub fn ssh_probe_workers_running(&self) -> bool { self.ssh.workers_running() }
+    pub fn ssh_probe_disconnect(&mut self, alias: &str) { self.remote.manager.disconnect(alias); }
+    pub fn ssh_probe_workers_running(&self) -> bool { self.remote.manager.workers_running() }
 
     pub(super) fn cache_remote(&mut self, slot: usize) {
-        if self.ssh_reads.values().any(|read| read.owner == self.remote_owner(slot)) {
+        if self.remote.reads.values().any(|read| read.owner == self.view_place(slot)) {
             return;
         }
         let v = &self.views[slot];
@@ -321,27 +290,28 @@ impl TakViewerApp {
         };
         if data.is_preview() || data.analog_pending { return; }
         let key = data.take.path.clone();
-        if let Some(i) = self.ssh_cache.iter().position(|c| c.key == key) {
-            drop_later(self.ssh_cache.remove(i));
+        if let Some(i) = self.remote.cache.iter().position(|c| c.key == key) {
+            drop_later(self.remote.cache.remove(i));
         }
-        self.ssh_cache.push_back(Cached {
+        self.remote.cache.push_back(Cached {
             key,
             data: data.clone(),
             comments: v.comments.list.clone(),
             spot: v.spot(),
         });
-        while self.ssh_cache.len() > MAX_VIEWS {
-            drop_later(self.ssh_cache.pop_front());
+        while self.remote.cache.len() > MAX_VIEWS {
+            drop_later(self.remote.cache.pop_front());
         }
     }
 
     pub(super) fn cancel_remote_load(&mut self, slot: usize) {
-        let owner = self.remote_owner(slot);
+        let owner = self.view_place(slot);
         let pending = self.views[slot].remote_loading.take().map(|load| load.0);
-        let ids: std::collections::HashSet<u64> = self.ssh_reads.iter().filter(|(_, read)| read.owner == owner)
+        if pending.is_some() { self.views[slot].restore.discard(); }
+        let ids: std::collections::HashSet<u64> = self.remote.reads.iter().filter(|(_, read)| read.owner == owner)
             .map(|(&id, _)| id).chain(pending).collect();
         for id in ids {
-            let Some(mut read) = self.ssh_reads.remove(&id) else { continue };
+            let Some(mut read) = self.remote.reads.remove(&id) else { continue };
             let key = read.location.memory_key();
             let next = self.find_remote_owner(|candidate, view| candidate != owner && if read.file_id.is_none() {
                 view.waiting_shared_path() == Some(key.as_path())
@@ -351,17 +321,13 @@ impl TakViewerApp {
             });
             if let Some(next) = next {
                 if let Some(view) = self.remote_view_mut(next) {
-                    if read.file_id.is_none() {
-                        let restore = view.restore.clone();
-                        view.clear_shared_wait();
-                        view.restore = restore;
-                        view.remote_loading = Some((id, read.location.clone(), key));
-                    } else { read.file_id = Some(view.file_id); }
+                    if read.file_id.is_none() { view.own_remote_read(id, read.location.clone(), key); }
+                    else { read.file_id = Some(view.file_id); }
                 }
                 read.owner = next;
-                self.ssh_reads.insert(id, read);
+                self.remote.reads.insert(id, read);
             } else {
-                self.ssh.cancel_request(id);
+                self.remote.manager.cancel_request(id);
             }
         }
     }
@@ -374,17 +340,16 @@ impl TakViewerApp {
             .or_else(|| self.views[slot].remote.as_ref().filter(|_| self.views[slot].data.as_ref()
                 .is_some_and(|data| data.is_preview() || data.analog_pending || (data.emg_pending && self.views[slot].emg_requested)))
                 .map(RemoteLocation::memory_key));
-        // The file before it can still be on screen: its position is not the one of this file.
-        let restore = self.views[slot].target_spot();
+        let restore = unfinished.is_some().then(|| self.views[slot].take_restore());
         self.cancel_remote_load(slot);
-        if let Some(key) = unfinished { self.views[slot].wait_for_shared(key, restore); }
+        if let Some((key, restore)) = unfinished.zip(restore) { self.views[slot].wait_for_shared(key, restore); }
     }
 
     /// True means the key belongs to SSH, including disconnected/unknown addresses. The
     /// controller must never send those keys to its local start_load fallback.
     pub(super) fn promote_remote_shared_waiter(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         if !is_remote_key(path) { return false; }
-        let Some(location) = self.ssh_sources.get(path).cloned() else {
+        let Some(location) = self.remote.sources.get(path).cloned() else {
             self.finish_remote_waiters(path);
             self.ssh_note = Some(("이 원격 파일은 SSH 목록에서 다시 여세요.".into(), ctx.input(|i| i.time)));
             return true;
@@ -393,19 +358,14 @@ impl TakViewerApp {
             self.attach_remote_waiters(ctx, &location);
             return true;
         }
-        if self.ssh_reads.values().any(|read| read.location == location && read.file_id.is_none()) { return true; }
+        if self.remote.reads.values().any(|read| read.location == location && read.file_id.is_none()) { return true; }
         let Some(owner) = self.find_remote_owner(|_, view| view.waiting_shared_path() == Some(path)) else { return true };
         if !self.allow_open_file(path, None) { return true; }
-        let frame = self.remote_view(owner).and_then(|view| view.restore.as_ref()).map(|spot| spot.frame);
-        match self.ssh.open_at(location.clone(), frame) {
+        let frame = self.remote_view(owner).and_then(|view| view.restore.spot.as_ref()).map(|spot| spot.frame);
+        match self.remote.manager.open_at(location.clone(), frame) {
             Ok(id) => {
-                if let Some(view) = self.remote_view_mut(owner) {
-                    let restore = view.restore.clone();
-                    view.clear_shared_wait();
-                    view.restore = restore;
-                    view.remote_loading = Some((id, location.clone(), path.to_path_buf()));
-                }
-                self.ssh_reads.insert(id, RemoteRead { owner, location, file_id: None, resume_frame: None, document: None });
+                if let Some(view) = self.remote_view_mut(owner) { view.own_remote_read(id, location.clone(), path.to_path_buf()); }
+                self.remote.reads.insert(id, RemoteRead { owner, location, file_id: None, resume_frame: None, document: None });
             }
             Err(reason) => {
                 self.finish_remote_waiters(path);
@@ -447,23 +407,20 @@ impl TakViewerApp {
                 self.log_action("ssh_open", "Opened remote take", ||
                     serde_json::json!({"host": location.host, "path": location.path, "beside": side}));
                 let key = location.memory_key();
-                self.ssh_sources.insert(key.clone(), location.clone());
+                self.remote.sources.insert(key.clone(), location.clone());
                 let mut slot = self.active;
-                if side && !self.open_views().is_empty() && !(self.open_views().len() == 1 && self.view().target().is_none()) {
+                if side && !self.only_empty_view() {
                     if !self.allow_open_file(&key, None) { return; }
-                    let Some(new) = dock::free_slot(&self.dock)
-                    else {
+                    let Ok(new) = self.add_empty_view(None) else {
                         self.ssh_note = Some((
                             "한 탭에는 3D 화면을 4개까지 열 수 있어요.".into(),
                             ctx.input(|i| i.time),
                         ));
                         return;
                     };
-                    dock::add_view(&mut self.dock, new, self.dock_area);
-                    slot = usize::from(new);
-                    self.activate(slot);
+                    slot = new;
                 }
-                self.open_remote_at_frame(ctx, slot, location, false, self.ssh_probe_frame);
+                self.open_remote_at_frame(ctx, slot, location, false, self.remote.probe_frame);
             }
         }
     }
@@ -514,7 +471,7 @@ impl TakViewerApp {
             && self.guard_dirty(slot, marker_edit::PendingTransition::Remote { slot, location: location.clone(), cached }) { return; }
         if shared_elsewhere {
             let work = self.views[slot].owns_shared_file_work() || self.marker_ui[slot].has_pending_work();
-            if (self.comments_unsaved(slot) && self.views[slot].remote.is_none()) || (!self.handoff_shared_owner(slot, false) && work) {
+            if (self.comments_unsaved(slot) && self.views[slot].remote.is_none()) || (!self.handoff_shared_owner(slot) && work) {
                 self.notice = Some("읽기나 편집을 마친 뒤 다시 열어 주세요.".into());
                 return;
             }
@@ -523,7 +480,7 @@ impl TakViewerApp {
         self.ensure_open_view(slot);
         self.cancel_pending_marker_job(slot);
         self.cancel_remote_load(slot);
-        self.ssh_sources.insert(key.clone(), location.clone());
+        self.remote.sources.insert(key.clone(), location.clone());
         self.remember(slot);
         let restore = self.views[slot]
             .spot()
@@ -531,7 +488,7 @@ impl TakViewerApp {
         if !reload {
             if let Some(shared) = self.find_shared_file(&key, slot) {
                 self.next_file_id += 1;
-                self.views[slot].restore = restore;
+                self.views[slot].restore = restore.into();
                 self.remove_view_overlays(slot);
                 drop_later(self.views[slot].show_shared_file(shared, self.next_file_id, self.settings.speed, ctx.input(|i| i.time)));
                 self.views[slot].remote = Some(location);
@@ -539,7 +496,7 @@ impl TakViewerApp {
                 self.record_implicit_file_open(created);
                 return;
             }
-            if self.ssh_reads.values().any(|read| read.location == location && read.file_id.is_none()) {
+            if self.remote.reads.values().any(|read| read.location == location && read.file_id.is_none()) {
                 self.views[slot].wait_for_shared(key, restore);
                 self.record_implicit_file_open(created);
                 return;
@@ -553,21 +510,21 @@ impl TakViewerApp {
             {
                 self.cache_remote(other);
             }
-            if let Some(i) = self.ssh_cache.iter().position(|c| c.key == key) {
-                let c = self.ssh_cache.remove(i).unwrap();
+            if let Some(i) = self.remote.cache.iter().position(|c| c.key == key) {
+                let c = self.remote.cache.remove(i).unwrap();
                 self.remove_view_overlays(slot);
                 self.views[slot].cancel_load();
-                self.views[slot].restore = c.spot.or(restore);
+                self.views[slot].restore = c.spot.or(restore).into();
                 self.show_remote(ctx, slot, location, c.data, c.comments);
                 self.record_implicit_file_open(created);
                 return;
             }
         }
         let frame = frame.or_else(|| restore.as_ref().map(|spot| spot.frame));
-        match self.ssh.open_at(location.clone(), frame) {
+        match self.remote.manager.open_at(location.clone(), frame) {
             Ok(id) => {
                 self.views[slot].cancel_load();
-                self.views[slot].restore = restore;
+                self.views[slot].restore = restore.into();
                 self.views[slot].remote_loading = Some((id, location.clone(), key));
                 self.track_remote_read(id, slot, location);
                 self.ssh_note = None;
@@ -593,7 +550,7 @@ impl TakViewerApp {
         data: Arc<ViewData>,
         list: comments::Comments,
     ) {
-        self.show_remote_at(ctx, self.remote_owner(slot), location, data, list);
+        self.show_remote_at(ctx, self.view_place(slot), location, data, list);
     }
 
     fn show_remote_at(&mut self, ctx: &egui::Context, owner: RemoteOwner, location: RemoteLocation,
@@ -602,12 +559,12 @@ impl TakViewerApp {
         let file_id = self.next_file_id;
         let speed = self.settings.speed;
         let (_, rx) = std::sync::mpsc::channel();
-        let comment_label=self.ssh.documents.get(&location).map(|document|remote_comment_label(&location,document.fixed_len,data.take.file_size));
-        let frame = self.ssh_probe_frame;
+        let comment_label=self.remote.manager.documents.get(&location).map(|document|remote_comment_label(&location,document.fixed_len,data.take.file_size));
+        let frame = self.remote.probe_frame;
         let v = self.remote_view_mut(owner)?;
         let promotions: Vec<_> = v.overlay_reading_paths().map(|path| Self::bound_overlay_identity(v, path)).collect();
         drop_later(Some(v.take_overlays()));
-        let requested = v.restore.is_none().then(|| data.preview_initial_frame().or(frame)).flatten();
+        let requested = v.restore.spot.is_none().then(|| data.preview_initial_frame().or(frame)).flatten();
         drop_later(v.show_shared(
             data,
             rx,
@@ -629,13 +586,13 @@ impl TakViewerApp {
         let document=v.document_id();
         let saved=v.comments.list.clone();
         self.pending_shared_promotions.extend(promotions);
-        if let Some(document)=document {self.remote_edits.entry(document).or_default().saved=saved;}
+        if let Some(document)=document {self.remote.edits.entry(document).or_default().saved=saved;}
         Some(file_id)
     }
 
     pub(super) fn poll_ssh(&mut self, ctx: &egui::Context) {
-        let mut queued = std::mem::take(&mut self.ssh_next_frame);
-        let mut events = self.ssh.drain_events();
+        let mut queued = std::mem::take(&mut self.remote.next_frame);
+        let mut events = self.remote.manager.drain_events();
         if !queued.is_empty() {
             // Apply cancellation and disconnect before a stage buffered last frame.
             let mut delayed = Vec::new();
@@ -660,12 +617,12 @@ impl TakViewerApp {
             if !self.views[slot].graph.request_emg { continue; }
             self.views[slot].graph.request_emg = false;
             if self.views[slot].emg_requested || !self.views[slot].data.as_ref().is_some_and(|data| data.emg_pending) { continue; }
-            if self.ssh_reads.values().any(|read| read.location == location) {
+            if self.remote.reads.values().any(|read| read.location == location) {
                 self.views[slot].graph.request_emg = true;
                 continue;
             }
             let target = self.views[slot].data.as_ref().unwrap().analog_target();
-            let failure = match self.ssh.request_analog(location.clone(), target) {
+            let failure = match self.remote.manager.request_analog(location.clone(), target) {
                 Ok(id) => { self.track_remote_read(id, slot, location.clone()); None }
                 Err(why) => {
                     self.log_ssh_failure(&location.host, "Read analog channels", &why);
@@ -696,6 +653,7 @@ impl TakViewerApp {
                 }
                 if view.remote_loading.as_ref().map(|load| load.0) == Some(request) {
                     view.remote_loading = None;
+                    view.restore.discard();
                     failed_initial = true;
                 }
             }
@@ -718,7 +676,7 @@ impl TakViewerApp {
         for event in events {
             if matches!(&event, SshEvent::Markers { request_id, .. } | SshEvent::ExactMarkers { request_id, .. }
                 if installed_early.contains(request_id)) {
-                self.ssh_next_frame.push(event);
+                self.remote.next_frame.push(event);
                 ctx.request_repaint();
                 continue;
             }
@@ -729,15 +687,15 @@ impl TakViewerApp {
                     data,
                     comments,
                 } => {
-                    let Some(mut read) = self.ssh_reads.get(&request_id).cloned() else {
+                    let Some(mut read) = self.remote.reads.get(&request_id).cloned() else {
                         drop_later(Some(data));
                         continue;
                     };
                     let owner = self.resolve_remote_read(request_id, &read);
                     if read.location != location || owner.is_none() {
                         drop_later(Some(data));
-                        self.ssh_reads.remove(&request_id);
-                        self.ssh.cancel_request(request_id);
+                        self.remote.reads.remove(&request_id);
+                        self.remote.manager.cancel_request(request_id);
                         continue;
                     }
                     let owner = owner.unwrap();
@@ -752,7 +710,7 @@ impl TakViewerApp {
                             drop_later(Some(data));
                             continue;
                         }
-                        let label = self.ssh.documents.get(&location)
+                        let label = self.remote.manager.documents.get(&location)
                             .map(|doc| remote_comment_label(&location, doc.fixed_len, data.take.file_size));
                         let now = ctx.input(|i| i.time);
                         let view = self.remote_view_mut(owner).unwrap();
@@ -766,39 +724,39 @@ impl TakViewerApp {
                             view.pb.set_frame(frame, now);
                         }
                         if let Some(document) = document {
-                            self.remote_edits.entry(document).or_default().saved = saved;
+                            self.remote.edits.entry(document).or_default().saved = saved;
                         }
-                        if let Some(trace) = &self.ssh.timeline {
+                        if let Some(trace) = &self.remote.manager.timeline {
                             trace.record(milestone, serde_json::json!(proof));
                         }
                         if preview { installed_early.insert(request_id); }
-                        if !preview && !pending { self.ssh_reads.remove(&request_id); }
+                        if !preview && !pending { self.remote.reads.remove(&request_id); }
                         continue;
                     }
                     if first_pose {
-                        read.resume_frame = self.remote_view(owner).and_then(|view| view.restore.as_ref())
-                            .map(|spot| spot.frame).or(self.ssh_probe_frame);
+                        read.resume_frame = self.remote_view(owner).and_then(|view| view.restore.spot.as_ref())
+                            .map(|spot| spot.frame).or(self.remote.probe_frame);
                     }
                     read.owner = owner;
                     read.file_id = self.show_remote_at(ctx, owner, location.clone(), data, comments);
-                    if let Some(trace) = &self.ssh.timeline {
+                    if let Some(trace) = &self.remote.manager.timeline {
                         trace.record(milestone, serde_json::json!(proof));
                     }
                     read.document = self.remote_view(owner).and_then(View::document_id);
                     if preview { installed_early.insert(request_id); }
                     if preview || pending {
                         self.remote_view_mut(owner).unwrap().wait_for_remote_first_paint(request_id);
-                        self.ssh_reads.insert(request_id, read);
+                        self.remote.reads.insert(request_id, read);
                     } else {
-                        self.ssh_reads.remove(&request_id);
+                        self.remote.reads.remove(&request_id);
                     }
-                    let older: Vec<_> = self.ssh_reads.iter().filter(|(id, read)| **id != request_id && read.location == location)
+                    let older: Vec<_> = self.remote.reads.iter().filter(|(id, read)| **id != request_id && read.location == location)
                         .map(|(&id, _)| id).collect();
-                    for id in older { self.ssh_reads.remove(&id); self.ssh.cancel_request(id); }
+                    for id in older { self.remote.reads.remove(&id); self.remote.manager.cancel_request(id); }
                     self.publish_remote_aliases(ctx, owner, &location);
                 }
                 SshEvent::ExactMarkers { request_id, location, data } => {
-                    let Some(read) = self.ssh_reads.get(&request_id) else {
+                    let Some(read) = self.remote.reads.get(&request_id) else {
                         drop_later(Some(data));
                         continue;
                     };
@@ -808,18 +766,18 @@ impl TakViewerApp {
                         drop_later(Some(data));
                         continue;
                     }
-                    let label = self.ssh.documents.get(&location)
+                    let label = self.remote.manager.documents.get(&location)
                         .map(|doc| remote_comment_label(&location, doc.fixed_len, data.take.file_size));
                     let pending = data.analog_pending;
                     let proof = data.ssh_marker_proof.clone();
                     let view = self.remote_view_mut(owner.unwrap()).unwrap();
                     view.comments.label = label;
                     view.install_remote_saved(data);
-                    if let Some(trace) = &self.ssh.timeline {
+                    if let Some(trace) = &self.remote.manager.timeline {
                         trace.record("exact_installed", serde_json::json!(proof));
                     }
                     if !pending {
-                        self.ssh_reads.remove(&request_id);
+                        self.remote.reads.remove(&request_id);
                     }
                 }
                 SshEvent::Analog {
@@ -827,7 +785,7 @@ impl TakViewerApp {
                     location,
                     part,
                 } => {
-                    let Some(read) = self.ssh_reads.remove(&request_id) else {
+                    let Some(read) = self.remote.reads.remove(&request_id) else {
                         drop_later(Some(part));
                         continue;
                     };
@@ -839,7 +797,7 @@ impl TakViewerApp {
                     }
                 }
                 SshEvent::Cancelled { request_id } => {
-                    if let Some(read) = self.ssh_reads.remove(&request_id) {
+                    if let Some(read) = self.remote.reads.remove(&request_id) {
                         self.finish_remote_read(request_id, read, "Stopped SSH loading. Loaded markers and plates stay visible.");
                     }
                     if !self.views.iter().any(|v| v.remote_warning.is_some()) {
@@ -865,7 +823,7 @@ impl TakViewerApp {
                         _ => None,
                     };
                     let changed = request_id
-                        .and_then(|id| self.ssh_reads.get(&id))
+                        .and_then(|id| self.remote.reads.get(&id))
                         .map(|read| read.location.clone());
                     self.visit_remote_views(|_, v| {
                         let applies = match kind {
@@ -885,13 +843,13 @@ impl TakViewerApp {
                         }
                     });
                     if let Some(id) = request_id {
-                        if let Some(read) = self.ssh_reads.remove(&id) {
+                        if let Some(read) = self.remote.reads.remove(&id) {
                             self.finish_remote_read(id, read, warning.unwrap_or(&message));
                         }
                     } else if kind == SshErrorKind::Lost {
-                        let ids: Vec<_> = self.ssh_reads.iter().filter(|(_, read)| read.location.host == host).map(|(&id, _)| id).collect();
+                        let ids: Vec<_> = self.remote.reads.iter().filter(|(_, read)| read.location.host == host).map(|(&id, _)| id).collect();
                         for id in ids {
-                            if let Some(read) = self.ssh_reads.remove(&id) { self.finish_remote_read(id, read, LOST); }
+                            if let Some(read) = self.remote.reads.remove(&id) { self.finish_remote_read(id, read, LOST); }
                         }
                     }
                     self.ssh_note = Some((
@@ -907,12 +865,12 @@ impl TakViewerApp {
     pub(super) fn ssh_section(&mut self, ui: &mut egui::Ui) -> Vec<SshAction> {
         let current = self.view().remote.clone();
         let beside = self.open_views().len() < MAX_VIEWS;
-        crate::ui::explorer::ssh::show(ui, &mut self.ssh, current.as_ref(), &self.workspace, beside)
+        crate::ui::explorer::ssh::show(ui, &mut self.remote.manager, current.as_ref(), &self.workspace, beside)
     }
 
     pub(super) fn ssh_status(&self, ui: &mut egui::Ui) -> bool {
         let text = |s: String| RichText::new(s).size(12.0).color(theme::STATUS_TEXT);
-        if let Some(note) = self.ssh.progress_note() {
+        if let Some(note) = self.remote.manager.progress_note() {
             ui.label(text(note).strong());
             ui.label(text("Esc to cancel".into()));
             return true;
@@ -924,7 +882,7 @@ impl TakViewerApp {
                     "{} · {} · Loading markers… {:.1} MB",
                     remote_name(location),
                     location.host,
-                    self.ssh.received_bytes(&location.host) as f64 / 1e6
+                    self.remote.manager.received_bytes(&location.host) as f64 / 1e6
                 ))
                 .strong(),
             );
@@ -949,12 +907,12 @@ impl TakViewerApp {
             }
             ui.label(text(format!("{} Hz", tak_core::summary::rate_text(data.take.frame_rate))));
             let pending = self
-                .ssh_reads
+                .remote.reads
                 .values()
-                .any(|read| read.owner == self.remote_owner(self.active) && &read.location == location);
+                .any(|read| read.owner == self.view_place(self.active) && &read.location == location);
             let demo_pending = crate::storage::ssh::demo_state().as_deref() == Some("markers_ready");
             if data.analog_pending && pending || demo_pending {
-                ui.label(text(format!("Loading plates and EMG… {:.1} MB", self.ssh.received_bytes(&location.host) as f64 / 1e6)).strong());
+                ui.label(text(format!("Loading plates and EMG… {:.1} MB", self.remote.manager.received_bytes(&location.host) as f64 / 1e6)).strong());
                 ui.label(text("Esc to cancel".into()));
             } else {
                 let r = ui.add(
@@ -971,7 +929,7 @@ impl TakViewerApp {
     }
 
     pub(super) fn apply_ssh_demo(&mut self, ctx: &egui::Context) {
-        if self.ssh_demo_applied {
+        if self.remote.demo_applied {
             return;
         }
         let Some(state) = crate::storage::ssh::demo_state() else {
@@ -983,7 +941,7 @@ impl TakViewerApp {
         if self.views[0].busy() || self.views[0].data.is_none() {
             return;
         }
-        self.ssh.set_demo(&state);
+        self.remote.manager.set_demo(&state);
         if matches!(state.as_str(), "connected" | "markers_ready" | "lost") {
             let location = RemoteLocation {
                 host: "CHO_workstation".into(),
@@ -1014,9 +972,9 @@ impl TakViewerApp {
             }
             v.remote = Some(location.clone());
             v.remote_warning = (state == "lost").then(|| LOST.to_owned());
-            self.ssh_sources.insert(key, location);
+            self.remote.sources.insert(key, location);
         }
-        self.ssh_demo_applied = true;
+        self.remote.demo_applied = true;
         ctx.request_repaint();
     }
 }
@@ -1024,34 +982,43 @@ impl TakViewerApp {
 #[cfg(test)]
 mod tests;
 
+const SAVED_UNREAD: &str = "서버에 저장했지만 다시 읽지 못했어요. 그래서 *가 남아 있어요. 연결을 확인하고 Ctrl+S를 한 번 더 눌러 주세요.";
+
 /// Remote Comments and save requests stay in memory; no opaque SSH identity reaches a disk API.
 #[derive(Default)]
 pub(super) struct RemoteEdits {
     queued: Vec<comments::Event>,
     saved: comments::Comments,
     job: Option<RemoteWriteJob>,
+    /// The last save is on the server and only its file was not read again.
+    unread: bool,
 }
 struct RemoteWriteJob {
     location: RemoteLocation,
-    rx: std::sync::mpsc::Receiver<Result<crate::storage::ssh::RemoteWritten, String>>,
+    rx: std::sync::mpsc::Receiver<Result<crate::storage::ssh::RemoteWritten, WriteFailure>>,
     snapshot: Option<tak_core::edit::DocumentSnapshot>,
     count: usize,
     discard: bool,
 }
 impl TakViewerApp {
     pub(super) fn remote_saving(&self, slot: usize) -> bool {
-        self.views.get(slot).and_then(View::document_id).and_then(|id| self.remote_edits.get(&id))
+        self.views.get(slot).and_then(View::document_id).and_then(|id| self.remote.edits.get(&id))
             .is_some_and(|state| state.job.is_some())
+    }
+    /// Whether the last failure of this file was only the reading after a save.
+    pub(super) fn remote_saved_unread(&self, slot: usize) -> bool {
+        self.views.get(slot).and_then(View::document_id).and_then(|id| self.remote.edits.get(&id)).is_some_and(|state| state.unread)
     }
     pub(super) fn queue_remote_comments(&mut self, ctx: &egui::Context, slot:usize, events:Vec<comments::Event>) {
         let Some(document) = self.views[slot].document_id() else { return };
-        let state = self.remote_edits.entry(document).or_default();
+        let state = self.remote.edits.entry(document).or_default();
         self.views[slot].comments.pending += events.len();
         self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
         state.queued.extend(events);
+        state.unread = false;
         self.views[slot].publish_shared_file();
         if self.views[slot].remote.as_ref().is_some_and(|r| !r.path.to_ascii_lowercase().ends_with(".takm")) {
-            let note = if self.remote_write_probe {
+            let note = if self.remote.write_probe {
                 "Comment를 화면에 두었어요. Ctrl+S로 서버에 저장해 주세요."
             } else {
                 "Comment added. Ctrl+S saves it to the server."
@@ -1062,7 +1029,7 @@ impl TakViewerApp {
     }
     pub(super) fn discard_remote_comments(&mut self, slot:usize) {
         let Some(id) = self.views[slot].document_id() else { return };
-        let saved=if let Some(state) = self.remote_edits.get_mut(&id) {
+        let saved=if let Some(state) = self.remote.edits.get_mut(&id) {
             state.queued.clear();
             if let Some(job) = &mut state.job { job.discard = true; }
             Some(state.saved.clone())
@@ -1074,7 +1041,7 @@ impl TakViewerApp {
             self.takm_note = Some(("전체 마커를 읽은 뒤 저장해 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        if (self.no_persist && !self.remote_write_probe) || self.remote_saving(slot) || self.marker_job_running(slot)
+        if (self.no_persist && !self.remote.write_probe) || self.remote_saving(slot) || self.marker_job_running(slot)
             || self.views[slot].path().is_some_and(|path| self.progress_writing(path))
             || self.views[slot].edit_refresh.is_some() || self.views[slot].remote_loading.is_some()
             || self.comment_edit.is_some() || self.hold.is_some() {
@@ -1086,7 +1053,7 @@ impl TakViewerApp {
         }
         let Some(location) = self.views[slot].remote.clone() else { return };
         let Some(id) = self.views[slot].document_id() else { return };
-        if self.ssh_reads.values().any(|read|read.document==Some(id)) {
+        if self.remote.reads.values().any(|read|read.document==Some(id)) {
             self.takm_note=Some(("서버의 아날로그를 읽는 중이에요. 잠시 뒤 저장해 주세요.".into(),ctx.input(|i|i.time)));return;
         }
         let Some(data) = self.views[slot].data.clone() else { return };
@@ -1096,11 +1063,12 @@ impl TakViewerApp {
     }
     fn start_remote_write(&mut self, ctx:&egui::Context, id:tak_core::edit::DocumentId, location:RemoteLocation,
                           data:Arc<ViewData>, snapshot:Option<tak_core::edit::DocumentSnapshot>, close_after:bool) {
-        let state = self.remote_edits.entry(id).or_default();
+        let state = self.remote.edits.entry(id).or_default();
         if state.job.is_some() { return; }
+        state.unread = false;
         let events = state.queued.clone();
         let count = events.len();
-        match self.ssh.write(location.clone(),snapshot.clone(),events,data) {
+        match self.remote.manager.write(location.clone(),snapshot.clone(),events,data) {
             Ok(rx) => {
                 state.job = Some(RemoteWriteJob {location:location.clone(),rx,snapshot,count,discard:false});
                 self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=None;view.publish_shared_file();}});
@@ -1111,15 +1079,16 @@ impl TakViewerApp {
             }
             Err(reason) => {
                 self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=Some(reason.clone());view.publish_shared_file();}});
-                self.remote_save_failure(ctx, &location.host, &reason);
+                self.remote_save_failure(ctx, &location.host, &reason, &reason);
                 if let Some(prompt)=&mut self.dirty_prompt {prompt.saving=false;}
             }
         }
         ctx.request_repaint_after(Duration::from_millis(30));
     }
 
-    fn remote_save_failure(&mut self, ctx: &egui::Context, host: &str, reason: &str) {
-        self.ssh_failure_note(host, "Save take", reason, format!("서버에 저장 못 했어요: {reason}"), ctx.input(|i| i.time));
+    /// `words` for the person, `error` for the record.
+    fn remote_save_failure(&mut self, ctx: &egui::Context, host: &str, words: &str, error: &str) {
+        self.ssh_failure_note(host, "Save take", error, format!("서버에 저장 못 했어요: {words}"), ctx.input(|i| i.time));
     }
     fn reconcile_remote_write_prompt(&mut self,ctx:&egui::Context,id:tak_core::edit::DocumentId){
         let matches=self.dirty_prompt.as_ref().is_some_and(|prompt|self.views.get(prompt.slot).and_then(View::document_id)==Some(id));
@@ -1129,32 +1098,38 @@ impl TakViewerApp {
         if !dirty {if let Some(prompt)=self.dirty_prompt.take(){self.finish_transition(ctx,prompt.transition);}}
     }
     pub(super) fn poll_remote_writes(&mut self,ctx:&egui::Context) {
-        let ids:Vec<_> = self.remote_edits.keys().copied().collect();
+        let ids:Vec<_> = self.remote.edits.keys().copied().collect();
         for id in ids {
-            let Some(job) = self.remote_edits.get_mut(&id).and_then(|state|state.job.take()) else { continue };
+            let Some(job) = self.remote.edits.get_mut(&id).and_then(|state|state.job.take()) else { continue };
             match job.rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.remote_edits.get_mut(&id).unwrap().job=Some(job);
+                    self.remote.edits.get_mut(&id).unwrap().job=Some(job);
                     ctx.request_repaint_after(Duration::from_millis(30));
                 }
                 result => {
-                    let result=result.unwrap_or_else(|_|Err("SSH 저장 작업이 중단됐어요.".into()));
+                    const ENDED: &str = "SSH 저장 작업이 중단됐어요.";
+                    let result=result.unwrap_or_else(|_|Err(WriteFailure::NotSaved { words: ENDED.into(), error: ENDED.into() }));
                     match result {
-                        Err(reason) => {
-                            let reason = if reason.contains("source_changed") || reason.contains("Source changed") || reason.contains("Source differs") {
-                                "파일을 연 뒤 서버의 원본이 바뀌었어요. 다시 열어 주세요.".into()
-                            } else if reason.starts_with("codec_unavailable:") {
-                                "서버에 TAKM 압축 패키지가 없어요.".into()
-                            } else {
-                                reason
+                        Err(failure) => {
+                            let host = &job.location.host;
+                            let unread = matches!(failure, WriteFailure::NotShown(_));
+                            let words = match failure {
+                                WriteFailure::NotSaved { words, error } => {
+                                    self.remote_save_failure(ctx, host, &words, &error);
+                                    words
+                                }
+                                WriteFailure::NotShown(error) => {
+                                    self.ssh_failure_note(host, "Read take", &error, SAVED_UNREAD.into(), ctx.input(|i| i.time));
+                                    SAVED_UNREAD.into()
+                                }
                             };
-                            self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=Some(reason.clone());view.publish_shared_file();}});
-                            self.remote_save_failure(ctx, &job.location.host, &reason);
+                            self.remote.edits.get_mut(&id).unwrap().unread = unread;
+                            self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=Some(words.clone());view.publish_shared_file();}});
                             if let Some(prompt)=&mut self.dirty_prompt {prompt.saving=false;}
                         }
                         Ok(written) if written.outcome.existing => {
                             let next=RemoteLocation{host:job.location.host.clone(),path:written.outcome.path.clone()};
-                            let note = if self.remote_write_probe {
+                            let note = if self.remote.write_probe {
                                 "서버에 같은 이름의 .takm이 있어 그 파일을 열어요. 원본의 편집은 저장하지 않고 남겨 둬요."
                             } else {
                                 "같은 이름의 .takm이 있어 편집을 저장하지 못했어요. 기존 파일을 열어요."
@@ -1170,12 +1145,12 @@ impl TakViewerApp {
                             let next=RemoteLocation{host:job.location.host.clone(),path:written.outcome.path.clone()};
                             let key=next.memory_key();
                             let old=job.location.memory_key();
-                            self.ssh_sources.insert(key.clone(),next.clone());
+                            self.remote.sources.insert(key.clone(),next.clone());
                             let mut parsed=written.comments;
                             let fixed=written.outcome.fixed_len;
                             let label=remote_comment_label(&next,fixed,written.outcome.output_bytes);
                             let now=ctx.input(|i|i.time);
-                            let remaining={let state=self.remote_edits.get_mut(&id).unwrap();
+                            let remaining={let state=self.remote.edits.get_mut(&id).unwrap();
                                 if !job.discard {state.queued.drain(..job.count.min(state.queued.len())); state.saved=parsed.clone();}
                                 for event in &state.queued {parsed.apply(event);}
                                 state.queued.len()};
@@ -1203,12 +1178,10 @@ impl TakViewerApp {
                             let name = remote_name(&next);
                             let source_mb = written.outcome.source_bytes as f64 / 1e6;
                             let output_mb = written.outcome.output_bytes as f64 / 1e6;
-                            let note = if self.remote_write_probe {
-                                let state = if written.outcome.verified { " 완료" } else { " 못 함" };
-                                format!("서버에 {name} 저장했어요 · {source_mb:.1} MB → {output_mb:.1} MB · SHA-256 확인{state}")
+                            let note = if self.remote.write_probe {
+                                format!("서버에 {name} 저장했어요 · {source_mb:.1} MB → {output_mb:.1} MB · SHA-256 확인 완료")
                             } else {
-                                let state = if written.outcome.verified { "SHA-256 checked" } else { "SHA-256을 확인하지 못했어요." };
-                                format!("Saved {name} to server · {source_mb:.1} MB → {output_mb:.1} MB · {state}")
+                                format!("Saved {name} to server · {source_mb:.1} MB → {output_mb:.1} MB · SHA-256 checked")
                             };
                             self.takm_note=Some((note,now));
                             drop_later(Some(written.loaded));
@@ -1219,13 +1192,13 @@ impl TakViewerApp {
             }
         }
         // Auto-append only TAKM tails. TAK Comments remain staged until explicit Save.
-        let requests:Vec<_>=self.remote_edits.iter().filter(|(_,state)|state.job.is_none()&&!state.queued.is_empty())
+        let requests:Vec<_>=self.remote.edits.iter().filter(|(_,state)|state.job.is_none()&&!state.queued.is_empty())
             .filter_map(|(&id,_)|self.find_remote_owner(|_,v|v.document_id()==Some(id)&&v.remote.as_ref().is_some_and(|r|r.path.to_ascii_lowercase().ends_with(".takm"))
                 &&v.comments.failed.is_none()&&!v.analog_work_pending()&&!v.data.as_ref().is_some_and(|d|d.analog_pending)).and_then(|owner|self.remote_view(owner).and_then(|v|Some((id,v.remote.clone()?,v.data.clone()?))))).collect();
         for (id,location,data) in requests {
             let computing=self.views.iter().zip(&self.marker_ui).any(|(view,ui)|view.document_id()==Some(id)&&ui.has_marker_job())
                 || self.hidden_document_work(id,hidden_work::DocumentWork::Marker);
-            if !computing && !self.ssh_reads.values().any(|read|read.document==Some(id)) {self.start_remote_write(ctx,id,location,data,None,false);}
+            if !computing && !self.remote.reads.values().any(|read|read.document==Some(id)) {self.start_remote_write(ctx,id,location,data,None,false);}
         }
     }
 }
@@ -1249,7 +1222,7 @@ fn doc_revision(view:&View)->Option<tak_core::edit::Revision>{view.edit_document
 
 impl TakViewerApp {
     /// Explicit write-test hooks are the sole exception to command-run remote read-only mode.
-    pub fn ssh_probe_enable_writes(&mut self) { self.remote_write_probe=true; }
+    pub fn ssh_probe_enable_writes(&mut self) { self.remote.write_probe=true; }
     pub fn ssh_probe_add_comment(&mut self,ctx:&egui::Context,text:&str)->Result<(),String>{
         let slot=self.active;
         self.comment_writable(slot)?;
@@ -1290,7 +1263,7 @@ mod remote_edit_tests {
         let mut app=TakViewerApp::build(ctx,None,vec![],None,None);
         let location=RemoteLocation{host:"offline-test".into(),path:"/data/a.tak".into()};
         let key=location.memory_key();
-        app.ssh_sources.insert(key.clone(),location.clone());
+        app.remote.sources.insert(key.clone(),location.clone());
         app.show_remote(ctx,0,location,Arc::new(views::sample_data(key.to_str().unwrap(),&["M"])),comments::Comments::default());
         app.history=History::default();app.observe(false);
         app
@@ -1306,7 +1279,7 @@ mod remote_edit_tests {
         assert_eq!(app.views[0].comments.list.len(),1);
         assert_eq!(app.views[1].comments.list.len(),1);
         assert_eq!(app.views[1].comments.pending,1);
-        assert!(app.comments_unsaved(0));assert!(app.comment_writer.is_none());
+        assert!(app.comments_unsaved(0));assert!(app.comments.writer.is_none());
         app.undo_redo(&ctx,false);
         assert!(app.views[0].comments.list.is_empty());
         app.undo_redo(&ctx,true);
@@ -1318,7 +1291,7 @@ mod remote_edit_tests {
         app.discard_remote_comments(0);
         app.views[1].sync_shared();
         assert!(app.views[0].comments.list.is_empty());assert!(app.views[1].comments.list.is_empty());
-        assert_eq!(app.views[0].comments.pending,0);assert!(app.comment_writer.is_none());
+        assert_eq!(app.views[0].comments.pending,0);assert!(app.comments.writer.is_none());
     }
     #[test]
     fn failed_remote_save_keeps_pending_comment_for_retry_and_close_cancel(){
@@ -1334,7 +1307,7 @@ mod remote_edit_tests {
         assert!(app.views[0].data.is_some());assert!(app.comments_unsaved(0));
         app.retry_comments_and_transition(&ctx,0);
         assert_eq!(app.views[0].comments.pending,1);
-        assert!(app.comment_writer.is_none());
+        assert!(app.comments.writer.is_none());
     }
     #[test]
     fn append_completion_resolves_a_close_waiting_on_the_last_document(){
@@ -1344,7 +1317,7 @@ mod remote_edit_tests {
         app.dirty_prompt.as_mut().unwrap().saving=true;
         let id=app.views[0].document_id().unwrap();
         app.views[0].comments.pending=0;
-        app.remote_edits.get_mut(&id).unwrap().queued.clear();
+        app.remote.edits.get_mut(&id).unwrap().queued.clear();
         app.reconcile_remote_write_prompt(&ctx,id);
         assert!(app.dirty_prompt.is_none());
         assert!(app.views[0].data.is_none(),"the completed append must not leave Saving disabled forever");

@@ -45,13 +45,7 @@ impl State {
                 let response = ui.add_sized([width, 25.0], egui::TextEdit::singleline(text).id(id));
                 if std::mem::take(first) {
                     response.request_focus();
-                    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(text.chars().count()),
-                        )));
-                        state.store(ui.ctx(), id);
-                    }
+                    crate::ui::input::select_all(ui.ctx(), id, text);
                 }
                 ui.painter()
                     .rect_stroke(response.rect, 1.0, (1.5, Color32::from_rgb(209, 180, 0)));
@@ -169,7 +163,7 @@ impl TakViewerApp {
             ui.label("Open a take to start.");
             return;
         };
-        let ready = view.remote.is_none() && self.marker_command_block(slot, false, true).is_none();
+        let ready = view.remote.is_none() && self.marker_command_block(slot, false).is_none();
         let panel = &mut self.marker_ui[slot];
         let state = &mut panel.definitions;
         let assets = &panel.labeling.assets;

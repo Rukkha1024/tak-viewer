@@ -16,7 +16,7 @@ mod filter;
 pub(super) use self::content::CellGraph;
 
 use self::content::{cell_name, chip_text, device_title, display_badge, Content, CurveGraph, Shown};
-use self::controls::{elided, filter_box, list, toolbar, triangle};
+use self::controls::{elided, filter_box, list, toolbar};
 use crate::ui::{
     graph::{self, conveniences::ValueZoom, lanes::{LaneCache, SpanCache}, tracks},
     graph_float::LaneSet,
@@ -257,12 +257,6 @@ impl State {
     /// Compared every frame, so without copies.
     pub fn is(&self, a: &Arrangement) -> bool {
         self.layout == a.layout && self.list_open == a.list_open && self.enlarged == a.enlarged
-    }
-    pub fn restore(&mut self, next: &Arrangement) {
-        self.layout = next.layout.clone();
-        self.list_open = next.list_open;
-        self.enlarged = next.enlarged;
-        self.retain_joint_focus();
     }
     fn retain_joint_focus(&mut self) {
         if let Some((joint, side)) = self.joint_focus {
@@ -960,7 +954,7 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
             let word = right - x.get() - after >= 46.0;
             if let Some(rect) = place(if word { 46.0 } else { MARK_W }) {
                 let response = small_button(ui, rect, id.with("lanes_button"), if word { "Lanes" } else { "" }, open).on_hover_text("Lines of this plate");
-                triangle(&painter, pos2(rect.right() - 8.0, rect.center().y), false, theme::TEXT);
+                theme::triangle(&painter, pos2(rect.right() - 8.0, rect.center().y), theme::Arrow::Down, theme::TEXT);
                 st.menus.push(list_id);
                 if response.clicked() { ui.memory_mut(|m| m.toggle_popup(list_id)); }
                 let offer = LaneSet::first(p.data.devices[*di].channels.len());

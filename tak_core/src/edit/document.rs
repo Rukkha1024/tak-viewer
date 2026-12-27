@@ -2,7 +2,6 @@ use crate::tak::{Take, Uid};
 mod definitions;
 pub use definitions::DefinitionEdit;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -193,7 +192,10 @@ impl PreparedInput {
     /// Run on a worker after analog attachment, before installing records for an already shown
     /// file. Detect changes in displayed marker data; this is not a whole-file identity check.
     pub fn matches_shown_take(&self, shown: &Take) -> bool {
-        if self.source_path.as_ref().is_some_and(|p| p != &shown.path)
+        // A fresh view can reuse a closed document under another spelling of the same file.
+        if self.source_path.as_ref().is_some_and(|p| {
+            p != &shown.path && !crate::take_paths::same_existing(p, &shown.path)
+        })
             || shown.start_frame != self.input.first_frame as i64
             || shown.end_frame != self.input.last_frame as i64
             || self.pattern_source.as_ref().is_some_and(|source| !source.matches(shown))
@@ -285,10 +287,6 @@ pub enum EditError {
     FileChangedOnDisk,
     Other(String),
 }
-impl fmt::Display for EditError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self:?}") }
-}
-impl std::error::Error for EditError {}
 
 #[derive(Clone, Debug)]
 struct State {

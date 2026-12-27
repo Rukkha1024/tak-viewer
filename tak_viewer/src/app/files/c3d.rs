@@ -44,7 +44,7 @@ impl Done {
     }
 }
 
-fn name_of(path: &Path) -> String { path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
+use tak_core::take_paths::file_name as name_of;
 
 impl TakViewerApp {
     pub(in crate::app) fn open_c3d_export(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
@@ -82,7 +82,7 @@ impl TakViewerApp {
     /// The open view of `file`, the active one first.
     fn c3d_view(&self, file: &Path) -> Option<&View> {
         std::iter::once(self.active).chain(self.open_views()).map(|slot| &self.views[slot])
-            .chain(self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|layout| layout.views.iter()))
+            .chain(view_walk::hidden(&self.layout_tabs).flat_map(|(_, layout)| &layout.views))
             .flat_map(|view| std::iter::once(view).chain(view.overlay_owners()))
             .find(|view| view.remote.is_none() && view.path() == Some(file)
                 && view.shared_target().as_deref() == Some(file)

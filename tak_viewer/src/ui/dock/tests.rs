@@ -553,3 +553,47 @@ fn views_are_numbered_in_reading_order_not_by_slot() {
     assert_eq!(views_reading_order(&d), vec![1, 0, 2, 3], "top row left to right, then the row below, tabs in tab order");
     assert_eq!(views_reading_order(&default_layout()), vec![0]);
 }
+
+/// The × of a shown tab is two paths on purpose: scene tests count white line segments as sticks.
+#[test]
+fn tab_rows_draw_their_lines_underline_and_close_mark() {
+    let tab = Rect::from_min_max(pos2(10.25, 0.0), pos2(90.5, TAB_H));
+    let grey = Stroke::new(1.0_f32, theme::TAB_LINE);
+    let edges = [
+        egui::Shape::hline(tab.x_range(), 29.5, grey),
+        egui::Shape::vline(90.0, 8.0..=22.0, grey),
+    ];
+    let underline = |bottom: f32| egui::Shape::rect_filled(
+        Rect::from_min_max(pos2(10.25, bottom - 3.0), pos2(90.5, bottom)), 0.0, theme::TAB_UNDERLINE);
+    let white = Stroke::new(1.0_f32, theme::TAB_TEXT_ACTIVE);
+    let close = [
+        egui::Shape::line(vec![pos2(74.0, 10.5), pos2(83.0, 19.5)], white),
+        egui::Shape::line(vec![pos2(83.0, 10.5), pos2(74.0, 19.5)], white),
+    ];
+    let file = |shown, closeable| theme::drawn(|ui| paint_file_tab_edge(ui.painter(), tab, shown, closeable));
+    let title = |shown, closeable| theme::drawn(|ui| paint_pane_title_edge(ui.painter(), tab, shown, closeable));
+    assert_eq!(file(false, true), edges);
+    assert_eq!(file(true, false), [&edges[..], &[underline(29.0)]].concat());
+    assert_eq!(file(true, true), [&edges[..], &[underline(29.0)], &close].concat());
+    assert_eq!(title(false, true), []);
+    assert_eq!(title(true, true), [&[underline(30.0)][..], &close].concat());
+    let row_line = theme::drawn(|ui| paint_file_row_line(ui.painter(), tab.translate(egui::vec2(0.0, TAB_H))));
+    assert_eq!(row_line, edges[..1]);
+}
+
+#[test]
+fn a_name_tag_over_the_3d_draws_its_close_mark_as_line_segments() {
+    let tag = ViewTag { rect: Rect::from_min_max(pos2(10.25, 0.0), pos2(90.5, TAB_H)), label: "walk".into(), hovered: false, dragged: false };
+    let marks = |chosen, closeable| -> Vec<egui::Shape> {
+        theme::drawn(|ui| paint_view_tag(ui, ui.painter(), &tag, chosen, closeable)).into_iter()
+            .filter(|shape| matches!(shape, egui::Shape::LineSegment { .. })).collect()
+    };
+    for (chosen, color) in [(true, theme::TAB_TEXT_ACTIVE), (false, theme::TAB_TEXT_DIM)] {
+        let stroke = Stroke::new(1.0_f32, color);
+        assert_eq!(marks(chosen, true), [
+            egui::Shape::line_segment([pos2(74.0, 10.5), pos2(83.0, 19.5)], stroke),
+            egui::Shape::line_segment([pos2(83.0, 10.5), pos2(74.0, 19.5)], stroke),
+        ]);
+        assert_eq!(marks(chosen, false), []);
+    }
+}

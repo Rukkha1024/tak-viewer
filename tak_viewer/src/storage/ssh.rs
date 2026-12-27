@@ -15,8 +15,6 @@ use tak_core::{
     view_data::{AnalogPart, AnalogTarget, ViewData},
 };
 
-pub const REMOTE_OVERLAY_NOTE: &str =
-    "원격 파일은 이 화면에 얹을 수 없어요. 눌러서 다른 화면에 열어 주세요.";
 pub const REMOTE_DRAG_NOTE: &str =
     "원격 파일은 끌어 놓을 수 없어요. 눌러서 열거나 Ctrl+클릭으로 옆 화면에 열어 주세요.";
 pub const LOST_NOTE: &str = "연결이 끊겼어요. 받은 마커는 계속 볼 수 있어요.";
@@ -331,6 +329,14 @@ pub struct RemoteDocument {
     pub file_size: usize,
     pub next_comment_id:u64,
 }
+/// Why a save to the server has nothing to show.
+#[derive(Debug)]
+pub enum WriteFailure {
+    /// Not saved. `words` are for the person, `error` is what the worker heard, for the record.
+    NotSaved { words: String, error: String },
+    /// The server has the save, but the file could not be read again.
+    NotShown(String),
+}
 pub struct RemoteWritten {
     pub outcome: tak_core::remote::RemoteWriteOutcome,
     pub loaded: RemoteTake,
@@ -372,7 +378,7 @@ enum Command {
     },
     Write {
         id: u64, location: RemoteLocation, snapshot: Option<tak_core::edit::DocumentSnapshot>,
-        events: Vec<comments::Event>, data: Arc<ViewData>, document:RemoteDocument, reply: Sender<Result<RemoteWritten, String>>, cancel: CancelToken,
+        events: Vec<comments::Event>, data: Arc<ViewData>, document:RemoteDocument, reply: Sender<Result<RemoteWritten, WriteFailure>>, cancel: CancelToken,
     },
     ReleaseAnalog(u64),
     Stop,
@@ -697,7 +703,7 @@ impl SshManager {
         Ok(id)
     }
 
-    /// Queue a write on the same SSH worker as reads; the caller only polls this receiver.
+    /// Forget which rows were on screen; the lists of this frame name them again.
     pub fn begin_progress_frame(&mut self) {
         for host in &mut self.hosts { host.progress_visible.clear(); }
     }
@@ -753,7 +759,6 @@ impl SshManager {
 
     /// Save a server TAK (open or not) as a sibling `.takm` on that server. An existing `.takm` is
     /// never overwritten (`existing` in the outcome).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn convert(&mut self, location: RemoteLocation) -> Result<Receiver<Result<tak_core::remote::RemoteWriteOutcome, String>>, String> {
         let id = self.id();
         let worker = self.hosts.iter_mut().find(|h| h.alias == location.host && h.state == HostState::Connected)
@@ -769,8 +774,9 @@ impl SshManager {
         }
     }
 
+    /// Queue a write on the same SSH worker as reads; the caller only polls this receiver.
     pub fn write(&mut self, location: RemoteLocation, snapshot: Option<tak_core::edit::DocumentSnapshot>,
-                 events: Vec<comments::Event>, data:Arc<ViewData>) -> Result<Receiver<Result<RemoteWritten, String>>, String> {
+                 events: Vec<comments::Event>, data:Arc<ViewData>) -> Result<Receiver<Result<RemoteWritten, WriteFailure>>, String> {
         let id = self.id();
         let document=self.documents.get(&location).cloned().ok_or("원격 편집 자료가 없어요. 파일을 다시 열어 주세요.")?;
         let worker = self.hosts.iter_mut().find(|h| h.alias == location.host && h.state == HostState::Connected)
@@ -1309,32 +1315,23 @@ fn send(
     result
 }
 
+/// The server's word for its refusal, before the first `:`. What follows can hold any path or
+/// system message. None: a word of this computer.
+fn server_code(error: &str) -> Option<&str> {
+    let (code, _) = error.split_once(':')?;
+    (!code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && code.contains('_')).then_some(code)
+}
+
 fn classify_error(error: &str) -> (SshErrorKind, String) {
-    if error.contains("source_changed") || error.starts_with("progress_changed:") {
-        (SshErrorKind::Changed, CHANGED_NOTE.into())
-    } else if error.contains("SSH")
-        || error.contains("EOF")
-        || error.contains("timed out")
-        || error.contains("Broken pipe")
-        || error.contains("transport")
-    {
-        (SshErrorKind::Lost, LOST_NOTE.into())
-    } else if error.contains("payload_too_large") {
-        (
-            SshErrorKind::Failed,
-            "서버가 보내는 데이터가 너무 커서 읽지 못했어요.".into(),
-        )
-    } else if error.contains("io_error") {
-        (
-            SshErrorKind::Failed,
-            "서버의 파일이나 폴더를 읽을 수 없어요. 경로와 읽기 권한을 확인해 주세요.".into(),
-        )
-    } else {
-        (
-            SshErrorKind::Failed,
-            "원격 파일을 읽을 수 없어요. TAK · TAKM 파일인지 확인해 주세요.".into(),
-        )
-    }
+    let (kind, words) = match server_code(error) {
+        Some("source_changed" | "progress_changed") => (SshErrorKind::Changed, CHANGED_NOTE),
+        Some("payload_too_large") => (SshErrorKind::Failed, "서버가 보내는 데이터가 너무 커서 읽지 못했어요."),
+        Some("io_error") => (SshErrorKind::Failed, "서버의 파일이나 폴더를 읽을 수 없어요. 경로와 읽기 권한을 확인해 주세요."),
+        None if ["SSH", "EOF", "timed out", "Broken pipe", "transport"].iter().any(|word| error.contains(word)) =>
+            (SshErrorKind::Lost, LOST_NOTE),
+        _ => (SshErrorKind::Failed, "원격 파일을 읽을 수 없어요. TAK · TAKM 파일인지 확인해 주세요."),
+    };
+    (kind, words.into())
 }
 
 /// Answer one folder request. `false` ends the worker: cancelled, lost, or nobody listens.
@@ -1373,6 +1370,24 @@ fn finish_error(emit: &impl Fn(WorkerEvent) -> bool, id: u64, cancel: &CancelTok
         emit(WorkerEvent::Stopped { cancelled: false });
     }
     !ended
+}
+
+/// Why the server did not take a save, in words. `connected`: the session goes on.
+fn write_refusal(error: &str, cancel: &CancelToken, connected: bool) -> String {
+    let words = match server_code(error) {
+        _ if cancel.is_cancelled() => "저장을 취소했어요.",
+        Some("source_changed") => "파일을 연 뒤 서버의 원본이 바뀌었어요. 다시 열어 주세요.",
+        Some("codec_unavailable") => "서버에 TAKM 압축 패키지가 없어요.",
+        Some("comment_conflict") => "서버 파일의 Comment가 화면과 달라요. 다시 열어 주세요.",
+        Some("io_error") => "서버의 파일이나 폴더에 쓸 수 없어요. 쓰기 권한과 남은 공간을 확인해 주세요.",
+        Some("payload_too_large") => "저장할 내용이 너무 커요.",
+        Some("verification_failed") => "서버에 쓴 내용이 보낸 것과 달라요. 서버의 파일을 확인해 주세요.",
+        _ if !connected => LOST_NOTE,
+        // A refusal of this app, before anything was sent.
+        None if !error.is_ascii() => error,
+        _ => return format!("서버에서 저장을 마치지 못했어요. ({error})"),
+    };
+    words.to_owned()
 }
 
 fn host_worker(
@@ -1417,6 +1432,22 @@ fn host_worker(
     if let Some(trace) = timeline {
         session.observe_reads(Arc::new(move |moment, bytes| trace.read(moment, bytes)));
     }
+    serve_host(session, &Outgoing { alias, generation, events, ctx }, initial_path, connect_id, connect_cancel, commands);
+}
+
+/// Where the worker of one connection sends its events.
+struct Outgoing {
+    alias: String,
+    generation: u64,
+    events: Sender<Envelope>,
+    ctx: egui::Context,
+}
+
+/// Answer the requests to one connected host until it is stopped, lost or a file changed.
+fn serve_host(mut session: RemoteSession, out: &Outgoing, initial_path: String, connect_id: u64,
+    connect_cancel: CancelToken, commands: Receiver<Command>) {
+    let ctx = &out.ctx;
+    let emit = |event| send(&out.events, ctx, &out.alias, out.generation, event);
     if let Some(counter) = session.received_counter() { emit(WorkerEvent::Progress(counter)); }
     emit(WorkerEvent::Metrics(session.received_bytes()));
     if !emit(WorkerEvent::Connected(session.python_command().to_owned())) {
@@ -1655,7 +1686,7 @@ fn host_worker(
             }
             Some(Command::Write { id, location, snapshot, events, data, document, reply, cancel }) => {
                 editable.entry(location.clone()).or_insert(document);
-                let mut run = || -> Result<RemoteWritten, String> {
+                let mut save = || -> Result<tak_core::remote::RemoteWriteOutcome, String> {
                     let mut document = editable.get(&location).cloned().ok_or("파일을 다시 열어 저장 정보를 준비해 주세요.")?;
                     let parts=snapshot.as_ref().map(|snapshot|document.streams.serialize(snapshot)).transpose()?;
                     let outcome = if let Some(snapshot) = snapshot.as_ref() {
@@ -1674,8 +1705,12 @@ fn host_worker(
                         editable.insert(location.clone(),document.clone());
                         emit(WorkerEvent::Editable(location.clone(),document));
                     }
-                    let loaded = session.open(&outcome.path, &cancel).map_err(|error|format!("서버 저장은 끝났지만 다시 읽지 못했어요: {error}"))?;
-                    let mut view = if let Some(snapshot) = snapshot.as_ref() { data.rebuild_markers(snapshot).map_err(|e| format!("{e:?}"))? } else { (*data).clone() };
+                    Ok(outcome)
+                };
+                let saved = save();
+                let mut show = |outcome: tak_core::remote::RemoteWriteOutcome| -> Result<RemoteWritten, String> {
+                    let loaded = session.open(&outcome.path, &cancel)?;
+                    let mut view = if let Some(snapshot) = snapshot.as_ref() { data.rebuild_markers(snapshot).map_err(|e| e.to_string())? } else { (*data).clone() };
                     view.take.path = RemoteLocation {host:location.host.clone(),path:outcome.path.clone()}.memory_key();
                     view.take.file_size = outcome.output_bytes;
                     let prepared = if snapshot.is_none() && !loaded.edit_streams.channels.is_empty() {
@@ -1685,7 +1720,15 @@ fn host_worker(
                     let creation=Arc::new(tak_core::edit::label::CreationStreams::from_streams(loaded.edit_streams.nodes.to_vec(),loaded.edit_streams.channels.to_vec()));
                     Ok(RemoteWritten { outcome, loaded, view, prepared, comments, creation })
                 };
-                let result = run();
+                let result = match saved {
+                    Ok(outcome) => {
+                        let existing = outcome.existing;
+                        show(outcome).map_err(|error| if existing {
+                            WriteFailure::NotSaved { words: "같은 이름의 .takm이 이미 있고, 그 파일을 읽지 못했어요.".into(), error }
+                        } else { WriteFailure::NotShown(error) })
+                    }
+                    Err(error) => Err(WriteFailure::NotSaved { words: write_refusal(&error, &cancel, session.is_alive()), error }),
+                };
                 if let Ok(written) = &result {
                     let next = RemoteLocation { host:location.host.clone(), path:written.outcome.path.clone() };
                     let document = RemoteDocument { source:written.loaded.source.clone(), streams:written.loaded.edit_streams.clone(),
@@ -1983,6 +2026,9 @@ pub fn is_drive_root(path: &str) -> bool {
     bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\')
 }
+
+#[cfg(test)]
+mod worker_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2388,6 +2434,33 @@ mod tests {
                 assert_eq!(answers(listening, |emit| finish_error(&emit, 5, &cancel, error)), (goes_on, expected), "{error}");
             }
         }
+    }
+
+    /// The server's own word decides, never a path or a system message behind it.
+    #[test]
+    fn the_code_of_the_server_decides_what_an_error_is() {
+        let read = "원격 파일을 읽을 수 없어요. TAK · TAKM 파일인지 확인해 주세요.";
+        let place = "서버의 파일이나 폴더를 읽을 수 없어요. 경로와 읽기 권한을 확인해 주세요.";
+        let large = "서버가 보내는 데이터가 너무 커서 읽지 못했어요.";
+        for (code, kind, words) in [
+            ("source_changed", SshErrorKind::Changed, CHANGED_NOTE), ("progress_changed", SshErrorKind::Changed, CHANGED_NOTE),
+            ("payload_too_large", SshErrorKind::Failed, large), ("io_error", SshErrorKind::Failed, place),
+            ("invalid_file", SshErrorKind::Failed, read), ("invalid_request", SshErrorKind::Failed, read),
+            ("unsupported_format", SshErrorKind::Failed, read), ("verification_failed", SshErrorKind::Failed, read),
+            ("comment_conflict", SshErrorKind::Failed, read), ("codec_unavailable", SshErrorKind::Failed, read),
+            ("remote_error", SshErrorKind::Failed, read),
+        ] {
+            for detail in ["denied", "[Errno 13] Permission denied: '/data/SSH_test/EOF.tak'", "[Errno 110] Connection timed out",
+                "Response header exceeds the 1 MiB transport limit", "Broken pipe", "source_changed", "payload_too_large", "io_error"] {
+                assert_eq!(classify_error(&format!("{code}: {detail}")), (kind, words.into()), "{code}: {detail}");
+            }
+        }
+        // Without a code it is a word of this computer about the connection or the answer.
+        for lost in ["SSH pipe closed unexpectedly", "SSH transport closed unexpectedly: Connection reset", "Write SSH request: Broken pipe (os error 32)"] {
+            assert_eq!(classify_error(lost), (SshErrorKind::Lost, LOST_NOTE.into()), "{lost}");
+        }
+        assert_eq!(classify_error("source_changed: SSH preview belongs to another open").0, SshErrorKind::Changed);
+        assert_eq!(classify_error("Metadata XML missing"), (SshErrorKind::Failed, read.into()));
     }
 
     #[test]

@@ -168,7 +168,7 @@ impl Inventory {
                     self.declare(file, t, format!("Layout.{}", label.to_string().trim_matches('"')));
                 }
             }
-            if matches!(prev(1), "key_pressed" | "key_down" | "key_released" | "consume_key" | "count_and_consume_key") {
+            if matches!(prev(1), "key_pressed" | "key_down" | "key_released" | "consume_key" | "count_and_consume_key" | "loose_key") {
                 let args: Vec<_> = inner.clone().into_iter().map(|x| x.to_string()).collect();
                 for key in args.windows(4).filter(|w| w[..3] == ["Key", ":", ":"]) {
                     let owner = match function {

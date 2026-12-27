@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli_args::{self, CommandError, ValuePolicy};
 use crate::cli_json::{pretty_line, replace_file, Envelope};
+use crate::frame_ranges::parse_colon;
 use crate::summary::{
     self, Coordinates, Coverage, FrameRange, MarkerGaps, SummaryError, SummaryOptions, TakeSummary,
 };
@@ -125,15 +126,8 @@ fn parse(args: &[String]) -> Result<Command<'_>, SummaryError> {
             selected.dedup();
             frame_list = Some(selected);
         } else {
-            let range = frames
-                .split_once(':')
-                .and_then(|(a, b)| {
-                    Some(FrameRange {
-                        first: a.parse().ok()?,
-                        last: b.parse().ok()?,
-                    })
-                })
-                .filter(|range| range.first <= range.last)
+            let range = parse_colon(frames)
+                .map(|(first, last)| FrameRange { first, last })
                 .ok_or_else(|| {
                     SummaryError::Argument(
                         "--frames는 시작:끝 형식으로 써 주세요. 시작은 끝보다 클 수 없어요.".into(),
@@ -511,6 +505,23 @@ mod tests {
                 matches!(parse(&args(words)), Err(SummaryError::Argument(_))),
                 "{words:?}"
             );
+        }
+    }
+
+    #[test]
+    fn frames_take_first_colon_last_in_that_order_only() {
+        for (text, first, last) in [
+            ("-5:-1", -5, -1),
+            ("7:7", 7, 7),
+            ("+1:2", 1, 2),
+            ("0:9223372036854775807", 0, i64::MAX),
+        ] {
+            let words = args(&["a.tak", "--frames", text]);
+            assert_eq!(parse(&words).unwrap().options.frames, Some(FrameRange { first, last }), "{text}");
+        }
+        for text in ["", ":", "1:", ":1", "2:1", "-1:-5", " 1:2", "1 :2", "1:2 ", "1.0:2", "1-2", "0:9223372036854775808"] {
+            let error = parse(&args(&["a.tak", "--frames", text])).unwrap_err();
+            assert_eq!(error.to_string(), "--frames는 시작:끝 형식으로 써 주세요. 시작은 끝보다 클 수 없어요.", "{text:?}");
         }
     }
 

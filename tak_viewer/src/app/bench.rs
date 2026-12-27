@@ -1,5 +1,6 @@
 //! What `--bench` and the anatomy probe read and drive in the app.
 use super::*;
+use crate::ui::graph::{conveniences, tracks::{self, Layout}};
 
 impl TakViewerApp {
     pub(crate) fn bench_com_times(&self) -> Vec<(usize, Duration)> {
@@ -8,6 +9,64 @@ impl TakViewerApp {
 
     pub(crate) fn bench_angle_times(&self) -> Vec<(usize, Duration)> {
         self.open_views().into_iter().filter_map(|slot| self.angles.elapsed(slot).map(|time| (slot + 1, time))).collect()
+    }
+
+    pub(crate) fn bench_graph_pane(&mut self, ctx: &egui::Context, layout: Layout, detached: bool, window: [usize; 2], count: usize, pan: bool) -> Option<usize> {
+        let view = &mut self.views[self.active];
+        let data = view.data.as_ref()?;
+        let mut markers: Vec<_> = data.groups.iter().flat_map(|g| g.members.iter().copied()).take(count).collect();
+        if count == 1 && !data.markers.is_empty() {
+            markers = vec![0];
+        }
+        if markers.len() != count { return None; }
+        let file_id = view.file_id;
+        if pan {
+            let quarter = (data.end_frame - data.start_frame) / 4;
+            tracks::set_zoom(ctx, file_id, (data.start_frame + quarter, data.end_frame - quarter), data);
+        }
+        view.select_many(markers, None, false);
+        view.primary = view.selected.first().copied();
+        view.graph.layout = Some(crate::model::graph_cells::Layout::of(layout));
+        if let (Some(probe), Some(data)) = (crate::model::graph_cells::GRAPH_PROBE.get(), view.data.clone()) {
+            view.graph.apply_probe(probe, &data);
+        }
+        self.set_graph_float(false);
+        if detached {
+            crate::app::dock::hide(&mut self.dock, Pane::Graph);
+            let surface = self.dock.add_window(vec![Pane::Graph]);
+            self.dock.get_window_state_mut(surface).unwrap()
+                .set_position(egui::pos2(365.0, 325.0))
+                .set_size(egui::vec2(window[0] as f32 - 750.0, window[1] as f32 - 580.0).max(egui::vec2(850.0, 380.0)));
+        }
+        Some(file_id)
+    }
+
+    pub(crate) fn bench_first_frame(&self) -> Option<i64> {
+        self.view().data.as_ref().map(|data| data.start_frame)
+    }
+
+    pub(crate) fn bench_graph_zoom(&mut self) -> conveniences::ValueZoom {
+        self.view_mut().graph.zoom_mut(0).map(|zoom| zoom.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn bench_run(&mut self, speed: f64, now: f64) {
+        let pb = &mut self.view_mut().pb;
+        pb.set_speed(speed, now);
+        pb.play(now);
+    }
+
+    pub(crate) fn bench_pause(&mut self) { self.view_mut().pb.pause(); }
+
+    pub(crate) fn bench_presence(&mut self) -> Vec<(usize, Vec<crate::ui::graph::Presence>)> {
+        self.view_mut().graph.take_presence()
+    }
+
+    pub(crate) fn bench_graph_ready(&self) -> bool {
+        let view = self.view();
+        // An EMG cell counts once its samples are read.
+        let reading = view.data.as_ref().is_some_and(|data| data.emg_pending)
+            && view.graph.layout.iter().flat_map(|l| l.cells.iter().flatten()).any(|c| matches!(c, crate::model::graph_cells::Cell::Channel { .. } | crate::model::graph_cells::Cell::ChannelIndex { .. }));
+        !reading && !view.graph.preparing() && !self.graph_put_off
     }
 }
 
@@ -19,7 +78,7 @@ pub struct BenchState {
     pub markers_shown: bool,
     /// Force plates / EMG still coming in some view.
     pub analog_pending: bool,
-    /// A file to lay over a view (plan step 7) still coming.
+    /// A file to lay over a view still coming.
     pub overlay_pending: bool,
     pub error: Option<String>,
     pub views: Vec<BenchView>,
@@ -36,7 +95,7 @@ pub struct BenchView {
     pub fallback: Option<String>,
     /// Step times of the open in ms (container, channels, markers, view, analog).
     pub steps: Vec<(&'static str, f64)>,
-    /// The file laid over this view and ms from asking until it was on screen (plan step 7).
+    /// The file laid over this view and ms from asking until it was on screen.
     pub overlays: Vec<(String, Option<f64>)>,
 }
 
@@ -100,7 +159,7 @@ impl TakViewerApp {
         }
         self.settings.scene.anatomy = true;
         self.settings.scene.anatomy_display.xray = xray;
-        self.anatomy_panel.file_id = Some(self.views[self.active].file_id);
+        self.anatomy.panel.file_id = Some(self.views[self.active].file_id);
         self.choose_body_static(self.active, static_path);
     }
 
@@ -130,7 +189,7 @@ impl TakViewerApp {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_anatomy_frame(&self) -> Result<(egui::Rect, Camera, crate::anatomy::Status), String> {
-        if let Some(error) = self.anatomy_driver.as_ref().and_then(|d| d.error.as_ref()) {
+        if let Some(error) = self.anatomy.driver.as_ref().and_then(|d| d.error.as_ref()) {
             return Err(error.clone());
         }
         let v = self.view();
@@ -162,7 +221,7 @@ impl TakViewerApp {
     /// Poses for the whole take, a few a second, are there. How many are kept.
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_poses_kept(&self) -> (bool, usize) {
-        self.anatomy_driver.as_ref().map_or((false, 0), |d| d.kept())
+        self.anatomy.driver.as_ref().map_or((false, 0), |d| d.kept())
     }
 
     /// The frame of the shown body, and how far the ankle and wrist markers (then any marker) are
@@ -184,12 +243,12 @@ impl TakViewerApp {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_gap_lines_ready(&self) -> bool {
-        self.anatomy_driver.as_ref().is_some_and(|d| d.error.is_none() && d.gaps_ready(self.view()))
+        self.anatomy.driver.as_ref().is_some_and(|d| d.error.is_none() && d.gaps_ready(self.view()))
     }
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_drag_state(&self) -> Result<Option<(egui::Rect, Camera)>, String> {
-        if let Some(error) = self.anatomy_driver.as_ref().and_then(|d| d.error.as_ref()) {
+        if let Some(error) = self.anatomy.driver.as_ref().and_then(|d| d.error.as_ref()) {
             return Err(error.clone());
         }
         let v = self.view();

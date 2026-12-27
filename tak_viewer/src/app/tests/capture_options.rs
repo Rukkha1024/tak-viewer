@@ -20,6 +20,30 @@ fn capture_takes_precedence_over_path_and_tab_shortcuts() {
     assert_eq!(app.layout_tabs.tabs().len(), count);
 }
 
+/// Fades follow the clock, so a picture taken by a command would not be the same twice.
+#[test]
+fn a_picture_command_shows_no_half_finished_fade_and_a_person_keeps_them() {
+    let fades = |ctx: &egui::Context| ctx.style().animation_time > 0.0;
+    for command in [false, true] {
+        let dir = comment_dir("capture_fades");
+        let ctx = egui::Context::default();
+        let mut app = views_with_plates(&ctx, 1);
+        app.start_menu_capture();
+        let plan = &mut app.capture.as_mut().unwrap().plan;
+        (plan.exit_when_done, plan.out) = (command, Some(dir.to_path_buf()));
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+        assert!(app.capture.as_ref().is_some_and(|run| run.started));
+        assert_eq!(fades(&ctx), !command, "capture by a command: {command}");
+    }
+    let ctx = egui::Context::default();
+    let args = ["--screenshot", "out.png"].map(String::from);
+    let (auto, _) = crate::pictures::shot::parse_command(&args).unwrap();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], auto, None);
+    assert!(fades(&ctx));
+    frame_with(&ctx, &mut app, vec![]);
+    assert!(!fades(&ctx), "off while the files are still read: nothing starts to fade");
+}
+
 #[test]
 fn no_floating_graph_while_capturing() {
     // Pictures show the 3D only.

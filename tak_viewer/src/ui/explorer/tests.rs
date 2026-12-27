@@ -284,6 +284,29 @@ fn painted(ctx: &egui::Context, ws: &mut Workspace, st: &mut ExplorerState) -> V
 }
 
 #[test]
+fn rows_of_a_long_list_and_a_free_folder_name_are_there_before_the_window_wakes() {
+    use crate::platform::work_queue::TestWakes;
+    let root = temp("explorer_wakes");
+    let files = (0..600).map(|n| f(&root, &format!("{n}.tak"))).collect();
+    let mut ws = Workspace::from_listings(vec![root.to_path_buf()], [(root.to_path_buf(), Listing::Ready { dirs: vec![], files })].into());
+    let mut st = ExplorerState::default();
+    st.expand(&mut ws, &root);
+    let ui = egui::Context::default();
+    let (ctx, wakes) = TestWakes::new();
+    assert!(cached_rows(&ctx, &ws, &mut st, "", None).rows.is_empty(), "a worker builds them");
+    assert_eq!(wakes.next(|| assert_eq!(cached_rows(&ui, &ws, &mut st, "", None).files.len(), 600)), None);
+
+    std::fs::create_dir(root.join("New Folder")).unwrap();
+    let mut ws = Workspace::from_listings(vec![root.to_path_buf()], HashMap::new());
+    let mut st = ExplorerState::default();
+    let (ctx, wakes) = TestWakes::new();
+    st.start_disk_edit(&ctx, EditKind::NewFolder, root.to_path_buf());
+    assert_eq!(st.draft(), Some(("", None, false)));
+    assert_eq!(wakes.next(|| { painted(&ui, &mut ws, &mut st); }), None);
+    assert_eq!(st.draft(), Some(("New Folder 2", None, false)));
+}
+
+#[test]
 fn a_saved_folder_gone_from_disk_stays_dim_with_a_note_and_comes_back_by_itself() {
     let _root_guard = temp("gone_root");
     let root = _root_guard.to_path_buf();
@@ -317,4 +340,14 @@ fn a_saved_folder_gone_from_disk_stays_dim_with_a_note_and_comes_back_by_itself(
     round(&mut ws, &mut st);
     st.remove_root(&mut ws, &root);
     assert!(ws.roots().is_empty() && !ws.is_missing(&root));
+}
+
+#[test]
+fn remove_mark_keeps_its_two_strokes() {
+    let place = Rect::from_center_size(pos2(20.25, 10.0), vec2(20.0, 20.0));
+    let stroke = Stroke::new(1.2_f32, ICON_FG);
+    assert_eq!(crate::ui::theme::drawn(|ui| draw_icon(ui.painter(), place, Icon::Remove, ICON_FG)), [
+        Shape::line_segment([pos2(16.25, 6.0), pos2(24.25, 14.0)], stroke),
+        Shape::line_segment([pos2(16.25, 14.0), pos2(24.25, 6.0)], stroke),
+    ]);
 }

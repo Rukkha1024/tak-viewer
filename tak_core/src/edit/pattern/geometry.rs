@@ -1,5 +1,6 @@
 //! Frozen F2B position geometry on the F2C structural set projection.
 use super::math::{add, center_residual, det, dot, eye, matmul, mean_with_count, norm, scale, sub, svd3, transpose};
+use super::rows::Rows;
 use super::{finite, measured, Gap, Mat3, Packet, Point, Prediction, Profile, MISSING};
 
 mod calibration;
@@ -483,14 +484,8 @@ pub(super) fn fill(
     if gaps.is_empty() {
         return Vec::new();
     }
-    let mut spans: Vec<_> = gaps.iter().map(|g| (g.first, g.stop)).collect();
-    spans.sort_unstable();
-    let mut frames = Vec::new();
-    let mut end = 0;
-    for (first, stop) in spans {
-        frames.extend(first.max(end)..stop);
-        end = end.max(stop);
-    }
+    let union = Rows::union(gaps.iter().map(|g| g.first..g.stop).collect());
+    let frames: Vec<_> = union.runs().iter().cloned().flatten().collect();
     let mut tracks: Vec<_> = gaps.iter().map(|g| g.track).collect();
     tracks.sort_unstable();
     tracks.dedup();

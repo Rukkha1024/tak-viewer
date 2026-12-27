@@ -1,4 +1,11 @@
-//! Destination checks for dump and picture writers. Folder policy stays with the caller.
+//! File paths of recordings: which spellings mean one file, the name to show, and destination
+//! checks for dump and picture writers. Folder policy stays with the caller.
+//!
+//! One file, by rule. A hard link counts as another file in all of them.
+//! - [`same_target`]: where both lead, also for a file that is not there yet.
+//! - [`resolved`]: the same per path, to keep as a key.
+//! - [`same_existing`]: both must be there.
+//! - [`letters_key`]: by text, letter case ignored. Two real files can share it: only to refuse.
 
 use std::fs;
 use std::io;
@@ -90,9 +97,131 @@ fn replace_checked(path: &Path, c3d_writer: bool, write: impl FnOnce(&mut fs::Fi
     crate::cli_json::replace_file_with(&target, write)
 }
 
+/// Do both paths lead to one place? Links are followed and missing last parts kept. When the disk
+/// gives no answer for one of them, both are compared as typed.
+pub fn same_target(a: &Path, b: &Path) -> bool {
+    match (crate::takm::canonical_target(a), crate::takm::canonical_target(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Where the path leads, or the path as typed when the disk gives no answer.
+pub fn resolved(path: &Path) -> PathBuf {
+    crate::takm::canonical_target(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// One file that is there, under two spellings. A missing file is nobody's twin.
+pub fn same_existing(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The path as text without letter case and slash direction. Never proof of one file.
+pub fn letters_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// The last part of a path to show. Empty for `/` or `..`.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The last part of a path to show, or the whole path when it has none.
+pub fn file_name_or_path(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// `a.b.takm` → (`a.b`, `.takm`). A leading dot starts no ending: `.takm` → (`.takm`, empty).
+pub fn split_ending(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_rule_for_one_file_answers_its_own_question() {
+        let dir = crate::test_support::TempDir::new("one_file");
+        let there = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, b"same").unwrap();
+            path
+        };
+        let (a, b) = (there("a.takm"), there("b.takm"));
+        fs::create_dir(dir.join("sub")).unwrap();
+        let a_again = dir.join("sub").join("..").join("a.takm");
+        let hard = dir.join("hard.takm");
+        fs::hard_link(&a, &hard).unwrap();
+        let (gone, gone_again) = (dir.join("gone.takm"), dir.join("sub").join("..").join("gone.takm"));
+        let gone_loud = dir.join("GONE.takm");
+        let rules = |a: &Path, b: &Path| {
+            (same_target(a, b), resolved(a) == resolved(b), same_existing(a, b), letters_key(a) == letters_key(b))
+        };
+        for (what, one, two, want) in [
+            ("same text", &a, &a, (true, true, true, true)),
+            ("other spelling", &a, &a_again, (true, true, true, false)),
+            ("same bytes", &a, &b, (false, false, false, false)),
+            ("hard link", &a, &hard, (false, false, false, false)),
+            ("not there", &gone, &gone, (true, true, false, true)),
+            ("not there, other spelling", &gone, &gone_again, (true, true, false, false)),
+            ("not there, other letters", &gone, &gone_loud, (false, false, false, true)),
+            ("one there", &a, &gone, (false, false, false, false)),
+        ] {
+            assert_eq!(rules(one, two), want, "{what}");
+            assert_eq!(rules(two, one), want, "{what}, turned round");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_lead_to_their_file_and_an_unanswered_path_is_taken_as_typed() {
+        let dir = crate::test_support::TempDir::new("one_file_links");
+        fs::create_dir(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("folder")).unwrap();
+        let file = dir.join("real/a.takm");
+        fs::write(&file, b"takm").unwrap();
+        std::os::unix::fs::symlink(&file, dir.join("alias.takm")).unwrap();
+        for other in ["alias.takm", "folder/a.takm"].map(|name| dir.join(name)) {
+            assert!(same_target(&file, &other) && same_existing(&file, &other), "{other:?}");
+            assert_eq!(resolved(&file), resolved(&other));
+        }
+        // A link to nothing is not the file it names.
+        std::os::unix::fs::symlink(dir.join("gone.takm"), dir.join("dangling.takm")).unwrap();
+        assert!(!same_target(&dir.join("gone.takm"), &dir.join("dangling.takm")));
+        // Nothing lies below a file, so the disk gives no answer.
+        let (below, below_link) = (dir.join("folder/a.takm/x"), dir.join("real/a.takm/x"));
+        assert_eq!(resolved(&below), below);
+        assert!(same_target(&below, &below) && !same_target(&below, &below_link));
+        // As typed, `a.takm/` and `a.takm` are equal. Kept as keys they are two, except on a Mac, which answers for both.
+        let (plain, slash) = (dir.join("folder/a.takm"), dir.join("folder/a.takm/"));
+        assert!(same_target(&plain, &slash));
+        assert_eq!(resolved(&plain) == resolved(&slash), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn a_name_to_show_falls_back_to_nothing_or_to_the_path() {
+        for (path, name, or_path) in [
+            ("/data/a.takm", "a.takm", "a.takm"),
+            ("a/b/", "b", "b"),
+            ("a/.", "a", "a"),
+            ("/", "", "/"),
+            ("..", "", ".."),
+            ("", "", ""),
+        ] {
+            assert_eq!((file_name(Path::new(path)).as_str(), file_name_or_path(Path::new(path)).as_str()), (name, or_path), "{path}");
+        }
+        for (name, want) in [("a.b.takm", ("a.b", ".takm")), (".takm", (".takm", "")), ("..takm", (".", ".takm")), ("x.", ("x", ".")),
+            ("한글.tak", ("한글", ".tak")), ("plain", ("plain", "")), ("", ("", ""))] {
+            assert_eq!(split_ending(name), want, "{name}");
+        }
+    }
 
     #[test]
     fn take_names_include_windows_aliases() {

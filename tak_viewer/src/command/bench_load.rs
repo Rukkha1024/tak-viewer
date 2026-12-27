@@ -13,6 +13,7 @@ use tak_core::tak::{AnalogDevice, Take};
 use tak_core::view_data::{AnalogPart, AnalogTarget, ViewData};
 
 use crate::model::views::{MAX_OPEN_FILES, MAX_VIEWS};
+use crate::platform::bench_timing::ms_since as elapsed_ms;
 
 pub fn usage() -> String {
     format!("tak_viewer --bench-load <a.tak|a.takm|a.c3d> [more files …] (1–{MAX_OPEN_FILES} files; load only, maximum {MAX_VIEWS} views per layout tab)")
@@ -126,9 +127,6 @@ struct StartupPlan {
     indices: Option<Vec<usize>>,
 }
 
-// BASELINE_ADAPT_START: On v0.32.7 replace these three helper bodies as noted. Everything
-// else (barrier, retained ViewData, timings and native memory) stays identical.
-// Baseline: StartupPlan { job, lazy: None, deferred_devices: 0, fallback: None, indices: None }
 fn startup_plan(job: AnalogJob) -> StartupPlan {
     let (job, lazy) = job.split();
     let deferred_devices = lazy.as_ref().map_or(0, |j| j.device_indices().len());
@@ -137,7 +135,6 @@ fn startup_plan(job: AnalogJob) -> StartupPlan {
     StartupPlan { job, lazy, deferred_devices, fallback, indices }
 }
 
-// Baseline: ViewData::build(take)
 fn marker_view(take: Take, job: Option<&AnalogJob>) -> ViewData {
     let pending = job.is_some_and(|j| j.plate_devices().is_some_and(|plates| j.device_indices().iter().any(|i| !plates.contains(i))));
     let mut data = ViewData::build_with_plate_devices(take, job.and_then(|j| j.plate_devices()).map(<[usize]>::to_vec));
@@ -145,14 +142,12 @@ fn marker_view(take: Take, job: Option<&AnalogJob>) -> ViewData {
     data
 }
 
-// Baseline: AnalogPart::prepare(analog, warning, target)
 fn prepare_startup(analog: Vec<AnalogDevice>, warning: Option<String>, target: &AnalogTarget, indices: Option<Vec<usize>>) -> AnalogPart {
     match indices {
         Some(indices) => AnalogPart::prepare_selected(analog, warning, target, indices, true),
         None => AnalogPart::prepare(analog, warning, target),
     }
 }
-// BASELINE_ADAPT_END
 
 #[derive(Serialize)]
 struct FileReport {
@@ -184,7 +179,7 @@ fn load_one(path: PathBuf, opened: Instant, pending: Arc<AtomicUsize>, marker_gu
     let view_started = Instant::now();
     let mut data = marker_view(fast.take, fast.analog.as_ref());
     let plan = fast.analog.map(startup_plan);
-    let full_read_fallback = plan.is_none() && fast.times.iter().any(|(name, _)| name.contains("fallback"));
+    let full_read_fallback = fast.fallback.is_some();
     data.analog_pending = plan.is_some();
     let mut steps_ms = fast.times;
     steps_ms.push(("view", elapsed_ms(view_started)));
@@ -217,8 +212,6 @@ fn load_one(path: PathBuf, opened: Instant, pending: Arc<AtomicUsize>, marker_gu
     };
     Ok((report, Retained { data, _lazy: lazy }))
 }
-
-fn elapsed_ms(start: Instant) -> f64 { start.elapsed().as_secs_f64() * 1000.0 }
 
 /// The process exits directly after this function; no UI, preferences or data are written.
 pub fn run(files: Vec<PathBuf>) -> i32 {

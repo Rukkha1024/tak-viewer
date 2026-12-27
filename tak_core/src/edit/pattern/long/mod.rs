@@ -194,6 +194,8 @@ pub fn refine_prepared(
 }
 
 /// Run the two independent parts of one press, then join them in request order.
+/// Only the parity check comes here, through `replay_press`. The app runs `composition` instead.
+/// Every `unwrap` takes an answer of the two jobs started just before it. A crash in a job passes through.
 #[doc(hidden)]
 pub fn press(
     packet: &Packet,

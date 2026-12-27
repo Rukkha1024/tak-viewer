@@ -1,6 +1,7 @@
 //! Text of a new Comment, typed in the strip over the 3D. It opens on Enter only, so `M` during
 //! playback, `T` and every other key keep working right after the Comment is made.
 use crate::app::*;
+use crate::app::keys::plain_key_once;
 
 /// The text being typed. Enter sets `store`, done after drawing, so letters of the same frame
 /// are still taken. Esc goes through `app/input/escape.rs`.
@@ -10,21 +11,6 @@ pub(in crate::app) struct StripNote {
     pub store: bool,
     /// The Comment's own text when typing began.
     base: String,
-}
-
-/// Plain presses of `key` are used up, auto-repeats too. True for a real press.
-fn take_press(ctx: &egui::Context, wanted: Key) -> bool {
-    ctx.input_mut(|i| {
-        let mut hit = false;
-        i.events.retain(|e| match e {
-            egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if *key == wanted && modifiers.is_none() => {
-                hit |= !repeat;
-                false
-            }
-            _ => true,
-        });
-        hit
-    })
 }
 
 impl TakViewerApp {
@@ -37,7 +23,7 @@ impl TakViewerApp {
         let Some(s) = &self.type_strip else { return false };
         if s.note.is_some() {
             let rect = s.rect;
-            if take_press(ctx, Key::Enter) {
+            if plain_key_once(ctx, Key::Enter).is_some() {
                 if let Some(note) = self.type_strip.as_mut().and_then(|s| s.note.as_mut()) { note.store = true; }
             }
             // A click elsewhere stores what was typed, then does what it always does.
@@ -49,7 +35,7 @@ impl TakViewerApp {
         let free = !s.shot && self.hold.is_none() && self.comment_edit.is_none() && self.dirty_prompt.is_none()
             && !self.hotkey_window.open && !self.scene_marker_menu.is_open() && !self.typing(ctx)
             && !ctx.memory(|m| m.any_popup_open()) && ctx.input(|i| i.focused);
-        if free && take_press(ctx, Key::Enter) {
+        if free && plain_key_once(ctx, Key::Enter).is_some() {
             if let Some(s) = &mut self.type_strip { s.note = Some(StripNote::default()); }
             return true;
         }

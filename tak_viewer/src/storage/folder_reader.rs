@@ -242,6 +242,7 @@ impl Reader {
         });
     }
 
+    /// An answer on its way is enough. For the tree, which asks every time it is built.
     pub fn read(&mut self, dir: &Path) {
         if let Some(reading) = self.reading.get_mut(dir) {
             // Told to stop before: `poll` starts it again.
@@ -256,6 +257,13 @@ impl Reader {
             if stop.load(Ordering::Relaxed) { return Message::ReadStopped(dir); }
             Message::Answer(Answer::Folder(dir, result.map(Arc::new)))
         });
+    }
+
+    /// What is in the folder from now on: an answer on its way may be older than a new folder in
+    /// it, so it does not count and `poll` reads once more.
+    pub fn read_again(&mut self, dir: &Path) {
+        if let Some(reading) = self.reading.get(dir) { reading.stop.store(true, Ordering::Relaxed); }
+        self.read(dir);
     }
 
     /// Stop reading every folder that is not `needed` any more.
@@ -306,15 +314,21 @@ impl Reader {
 
     pub fn this_pc(&self) { self.ask(|disk| Message::Answer(Answer::ThisPc(disk.this_pc()))); }
 
+    fn read_stopped(&mut self, dir: &Path) {
+        if self.reading.remove(dir).is_some_and(|reading| reading.wanted) { self.read(dir); }
+    }
+
     /// The next finished answer. Never waits.
     pub fn poll(&mut self) -> Option<Answer> {
         while let Ok(message) = self.rx.try_recv() {
             match message {
+                // Also an answer that was sent before its read was told to stop.
+                Message::Answer(Answer::Folder(dir, _)) if self.reading.get(&dir).is_some_and(|reading| reading.stop.load(Ordering::Relaxed)) => self.read_stopped(&dir),
                 Message::Answer(answer) => {
                     if let Answer::Folder(dir, _) = &answer { self.reading.remove(dir); }
                     return Some(answer);
                 }
-                Message::ReadStopped(dir) => if self.reading.remove(&dir).is_some_and(|reading| reading.wanted) { self.read(&dir); }
+                Message::ReadStopped(dir) => self.read_stopped(&dir),
                 Message::SearchEnded(dir, found) => {
                     self.searching.remove(&dir);
                     if found.is_some() { return found; }

@@ -31,7 +31,7 @@ pub fn hide_console(command: &mut std::process::Command) {
 
 /// Local Python is used only by backend tests of the server helper, never at runtime.
 /// Fail clearly if unavailable; silently skipping these checks would hide regressions.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn test_python() -> &'static str {
     static PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PYTHON.get_or_init(|| {
@@ -59,6 +59,14 @@ fn test_python() -> &'static str {
         }
         panic!("SSH helper tests require local Python 3. Tried {candidates:?}; set TAK_SSH_TEST_PYTHON to its executable path.");
     })
+}
+
+/// The helper with `setup` run just before it starts to answer.
+#[cfg(any(test, feature = "test-support"))]
+fn test_helper(setup: &str) -> String {
+    let start = "if __name__ == \"__main__\":\n    main()";
+    assert!(HELPER.contains(start));
+    HELPER.replace(start, &format!("{setup}\nmain()"))
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +140,21 @@ pub struct RemoteTake {
     archive: Option<std::sync::Arc<archive::Base>>,
 }
 impl RemoteTake {
+    /// Memory-only reply for viewer tests. No transport or device streams.
+    #[cfg(feature = "test-support")]
+    pub fn synthetic(take: Take, host: String, path: String) -> Self {
+        Self {
+            take, source: RemoteSource { host, path, identity: Value::Null },
+            comments: vec![], edit_streams: RemoteEditStreams {
+                nodes: Default::default(), channels: Default::default(), metadata: Default::default(),
+            },
+            fixed_len: 0, next_comment_id: 1, analog_pending: false,
+            marker_channels: vec![], channel_order: vec![], plate_devices: None, device_types: None,
+            fallback_reason: None, initial_read: false, channel_manifest: vec![],
+            marker_proof: None, plate_proof: None, archive: None,
+        }
+    }
+
     pub fn analog_pending(&self) -> bool {
         self.analog_pending
     }
@@ -254,6 +277,17 @@ impl RemoteSession {
         Ok(Self { host: host.into(), config, transport: Box::new(transport), python_command, progressive, first_pose, motion_codecs, archive_writes, read_observer: None })
     }
 
+    /// The real helper on this computer in place of a server, for tests. It opens in stages like
+    /// a new server and writes layout 1, which needs no extra Python packages.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn local_for_test(setup: &str) -> Self {
+        let config = RemoteConfig::default();
+        let transport = transport::Transport::local_python(test_python(), &test_helper(setup),
+            Duration::from_secs(30), config.maximum_payload_bytes).unwrap();
+        Self { host: "lab".into(), config, transport: Box::new(transport), python_command: test_python().into(),
+            progressive: true, first_pose: true, motion_codecs: true, archive_writes: false, read_observer: None }
+    }
+
     pub fn observe_reads(&mut self, observer: ReadObserver) {
         self.transport.enable_packet_timing();
         self.read_observer = Some(observer);
@@ -317,7 +351,8 @@ impl RemoteSession {
         mut publish: impl FnMut(RemoteStage)) -> Result<RemoteTake> {
         if !self.progressive { return self.open(path, cancel); }
         let result = self.read_staged(path, frame, cancel, &mut publish);
-        if result.is_err() { self.transport.abort(); }
+        // A file that is refused or damaged is no reason to lose the connection of all the others.
+        if result.is_err() && !self.transport.settle(cancel) { self.transport.abort(); }
         result
     }
 

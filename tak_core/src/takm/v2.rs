@@ -1446,11 +1446,6 @@ fn rebuild(manifest: &Manifest, channels: &[u8], recovery: &[u8]) -> Result<Vec<
     Ok(raw)
 }
 
-/// Decode a restored opaque layout without a staging file. Use the archive path and size.
-pub fn decode_legacy_take(path: &Path, len: u64, raw: &[u8]) -> Result<Take> {
-    with_legacy_streams(len, raw, |size, nodes, channels, meta| crate::tak::decode_streams(path, size, nodes, channels, meta))
-}
-
 fn with_legacy_streams<R>(
     len: u64,
     raw: &[u8],

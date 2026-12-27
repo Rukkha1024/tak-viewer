@@ -3,11 +3,11 @@ use super::support::*;
 
 pub(super) fn multi_drain(ctx: &egui::Context, app: &mut TakViewerApp) {
     let watchdog = crate::platform::work_queue::TestWatchdog::new();
-    while app.comment_outstanding > 0 {
+    while app.comments.outstanding > 0 {
         app.poll_comment_writes(ctx);
-        if app.comment_outstanding == 0 { break; }
+        if app.comments.outstanding == 0 { break; }
         watchdog.pause(|| format!("Comment writer did not finish. Outstanding={}, queued={}, registration={}, error={:?}",
-            app.comment_outstanding, app.comment_waiting.len(), app.comment_registration.is_some(), app.comment_registration_error));
+            app.comments.outstanding, app.comments.waiting.len(), app.comments.writer_start.is_some(), app.comments.writer_start_error));
     }
 }
 fn multi_frame(ctx: &egui::Context, app: &mut TakViewerApp, modifiers: Modifiers, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -157,9 +157,30 @@ fn multicomment_conflict_reloads_all_batch_rows_without_partial_delete() {
     assert!(app.views[0].comments.list.get(1).is_some());
     assert_eq!(app.views[0].selection(), prior);
     assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
-    assert!(app.comment_failed.is_empty());
+    assert!(app.comments.failed.is_empty());
     assert!(app.views[0].comments.failed.is_none());
     assert!(!app.history.kinds().iter().any(|kind| kind.contains("Comment")), "conflicting batch must not remain replayable");
+}
+
+/// Two rows of a batch met a change of another window, and the file could not be read again. Then
+/// nothing was reloaded, whatever words the reason has.
+#[test]
+fn a_conflict_without_a_new_reading_does_not_say_reloaded() {
+    let row = |text: &str| Comment { id: 7, markers: vec!["M".into()], start: 1, end: 2,
+        comment_type: String::new(), type_meaning: None, text: text.into() };
+    let conflict = tak_core::takm::CommentConflict { id: 7, latest: Some(row("theirs")) };
+    let say = |reload_failed: bool, reason: &str, mine: &str| {
+        let event = Event { expected: Some(row("before")), ..Event::of(EventKind::Edit, &row(mine), "t".into(), "a".into()) };
+        crate::app::comment::conflict_message(&comments::Done {
+            tag: 1, path: "a.takm".into(), event, result: Err(reason.into()), conflict: Some(conflict.clone()),
+            batch_latest: None, reload_failed, cancelled: false, source_stamp: None,
+        }, &conflict, 3)
+    };
+    let today = "Comment changed in another window; 저장된 Comment를 다시 읽지 못했어요: gone";
+    assert_eq!(say(true, today, "mine"), format!("{today}\nNot saved: mine"));
+    assert_eq!(say(true, "other words", "theirs"), "other words");
+    assert_eq!(say(false, "Comment changed in another window", "mine"), "Comment 3 changed in another window · reloaded\nNot saved: mine");
+    assert_eq!(say(false, today, "before"), "Comment 3 changed in another window · reloaded");
 }
 
 fn multi_real_wait(

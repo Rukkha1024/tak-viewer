@@ -221,8 +221,8 @@ pub(super) fn pending_view(v: &View) -> bool {
     v.loading.is_some() || v.remote_loading.is_some() || v.waiting_shared_path().is_some()
 }
 
-pub(super) fn layout_spot(v: &View) -> Option<Spot> {
-    if pending_view(v) { v.restore.clone() } else { v.spot() }
+fn layout_spot(v: &View) -> Option<Spot> {
+    if pending_view(v) { v.restore.spot.clone() } else { v.spot() }
 }
 
 pub(super) fn layout_overlays(v: &View) -> [Option<&Path>; views::OVERLAY_LIMIT] {
@@ -231,23 +231,39 @@ pub(super) fn layout_overlays(v: &View) -> [Option<&Path>; views::OVERLAY_LIMIT]
 }
 
 pub(super) fn layout_document(v: &View) -> Option<crate::model::views::EditSession> {
-    if pending_view(v) { v.restore_edit_document.clone().or_else(|| v.fresh_open_document()) } else { v.edit_document.clone() }
+    if pending_view(v) { v.restore.edit_document.clone().or_else(|| v.fresh_open_document()) } else { v.edit_document.clone() }
 }
 
-pub(super) fn layout_source_stamp(v: &View) -> Option<crate::model::views::SourceStamp> {
+fn layout_source_stamp(v: &View) -> Option<crate::model::views::SourceStamp> {
     if pending_view(v) { v.fresh_open_source_stamp().or_else(|| v.source_stamp.clone()) } else { v.source_stamp.clone() }
 }
 
-pub(super) fn layout_edit_selection(v: &View) -> Option<EditSelection> {
-    if pending_view(v) { v.restore_edit_selection.clone() } else { v.data.as_ref().map(|_| v.edit_selection_state()) }
+fn layout_edit_selection(v: &View) -> Option<EditSelection> {
+    if pending_view(v) { v.restore.edit_selection.clone() } else { v.data.as_ref().map(|_| v.edit_selection_state()) }
 }
 
-pub(super) fn layout_range(v: &View, shown: Range) -> Range {
-    if pending_view(v) { v.restore_range.unwrap_or(None) } else { shown }
+fn layout_picked(v: &View) -> Option<u64> {
+    if pending_view(v) { v.restore.picked.flatten() } else { v.picked }
 }
 
-pub(super) fn layout_playback_controls(v: &View) -> PlaybackControls {
-    if pending_view(v) { v.restore_playback_controls.unwrap_or_default() } else { v.pb.controls() }
+fn layout_comments(v: &View) -> crate::model::comment_selection::CommentSelection {
+    if pending_view(v) { v.restore.comment_selection.clone().unwrap_or_default() } else { v.comment_selection.clone() }
+}
+
+fn layout_list_anchors(v: &View) -> [crate::ui::panels::ListSelectionState; 2] {
+    if pending_view(v) { v.restore.list_anchors.clone().unwrap_or_default() } else { v.labels.list_selection.clone() }
+}
+
+fn layout_linked_pick(v: &View) -> crate::ui::panels::LinkedLabelPick {
+    if pending_view(v) { v.restore.linked_pick.unwrap_or_default() } else { v.labels.linked_pick }
+}
+
+fn layout_range(v: &View) -> Range {
+    if pending_view(v) { v.restore.range.unwrap_or(None) } else { v.range }
+}
+
+fn layout_playback_controls(v: &View) -> PlaybackControls {
+    if pending_view(v) { v.restore.playback_controls.unwrap_or_default() } else { v.pb.controls() }
 }
 
 /// Display options and floating graph places (saved in the settings).
@@ -384,8 +400,7 @@ pub(in crate::app) enum Part {
     Speed { file: PathBuf, before: f64, after: f64 },
     Folds { file: PathBuf, before: HashSet<FoldKey>, after: HashSet<FoldKey> },
     /// Cells of the GRAPH pane, its list and the enlarged cell.
-    /// `start`: what was remembered for the next file before; `None` when the cells stayed.
-    GraphCells { file: PathBuf, before: crate::ui::graph::cells::Arrangement, after: crate::ui::graph::cells::Arrangement, start: Option<Box<graph_conveniences::Remembered>> },
+    GraphCells { file: PathBuf, before: crate::ui::graph::cells::Arrangement, after: crate::ui::graph::cells::Arrangement },
     /// A comment added or deleted; `cleared` = the picked range adding it cleared.
     Comment { file: PathBuf, change: Change, cleared: Range },
     /// One entire marker command, including selection / armed label, in global order.
@@ -714,6 +729,8 @@ pub(in crate::app) struct History {
     #[cfg(test)]
     pub(in crate::app) actions: Vec<String>,
     pub(super) base: Option<Box<Base>>,
+    /// Steps the last Ctrl+Z or Ctrl+Y passed over. Kept here because a worker can end it.
+    pub(super) skipped: usize,
     /// The app changed the layout on its own (a file could not be read): no action for it.
     pub(in crate::app) quiet_layout: bool,
     /// Take everything as it is (a capture ended).
@@ -757,6 +774,39 @@ impl History {
         if !self.redo.is_empty() { drop_later(Some(std::mem::take(&mut self.redo))); }
         self.merge_open = true;
         self.pushed += 1;
+    }
+
+    /// The actions Ctrl+Z (`redo` false) or Ctrl+Y takes from, newest last.
+    pub(super) fn stack(&self, redo: bool) -> &Vec<Vec<Part>> { if redo { &self.redo } else { &self.undo } }
+
+    /// The stack a replayed action leaves and the one it goes to.
+    pub(super) fn stacks(&mut self, redo: bool) -> (&mut Vec<Vec<Part>>, &mut Vec<Vec<Part>>) {
+        if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) }
+    }
+
+    /// Background work of one replayed action is done: it changes sides. An undone action that got
+    /// a newer one above it meanwhile goes: a new change clears redo.
+    pub(super) fn finish_replay(&mut self, redo: bool, is_it: impl Fn(&[Part]) -> bool) {
+        let (from, to) = self.stacks(redo);
+        let Some(index) = from.iter().rposition(|action| is_it(action)) else { return };
+        let action = from.remove(index);
+        if redo || index == from.len() { to.push(action); }
+    }
+
+    /// " · 1 skipped" for the note of the step taken instead.
+    pub(in crate::app) fn skipped_words(&self) -> String {
+        match self.skipped { 0 => String::new(), n => format!(" · {n} skipped") }
+    }
+
+    /// The file `old` goes by `new` now. `edits_of`: marker edits of this document only.
+    pub(super) fn rename(&mut self, old: &Path, new: &Path, edits_of: Option<DocumentId>) {
+        for part in self.undo.iter_mut().chain(&mut self.redo).flatten() {
+            match part.inner_mut() {
+                Part::Frame { file, .. } | Part::Selection { file, .. } | Part::Comment { file, .. } if file == old => *file = new.to_path_buf(),
+                Part::MarkerEdit { file, patch } if file == old && edits_of.is_none_or(|id| patch.document_id() == id) => *file = new.to_path_buf(),
+                _ => {}
+            }
+        }
     }
 
     /// Discarded marker states cannot be reached again; unrelated files and other parts stay.
@@ -877,6 +927,11 @@ impl TakViewerApp {
         self.action_log.tracks(*slot, kind)
     }
 
+    /// The newest action runs on a worker: it is logged when that starts.
+    pub(super) fn log_newest_replay(&self, redo: bool) {
+        if let Some(action) = self.history.stack(redo).last() { self.log_history_replay(action, redo); }
+    }
+
     pub(super) fn log_history_replay(&self, parts: &[Part], redo: bool) {
         if self.action_log.on() {
             self.log_history_parts(if redo { "redo" } else { "undo" }, if redo { "Redo" } else { "Undo" }.into(),
@@ -906,14 +961,14 @@ impl TakViewerApp {
         Some(Box::new(TabSnapshot {
             name: tab.name.clone(),
             index: self.layout_tabs.tabs().iter().position(|tab| tab.id == id)?,
-            layout: self.layout_now(std::array::from_fn(|slot| self.views[slot].range)),
+            layout: self.layout_now(),
             graph_boxes: self.settings.graph_boxes.clone(),
             plate_boxes: self.settings.plate_boxes.clone(),
             plate_channels: self.settings.plate_channels.clone(),
         }))
     }
 
-    pub(super) fn layout_now(&self, ranges: [Range; MAX_VIEWS]) -> LayoutSnap {
+    pub(super) fn layout_now(&self) -> LayoutSnap {
         LayoutSnap {
             tab: self.layout_tabs.active_id(),
             dock: self.dock.clone(),
@@ -923,14 +978,14 @@ impl TakViewerApp {
             files: std::array::from_fn(|k| self.views[k].target().map(Path::to_path_buf)),
             file_ids: std::array::from_fn(|k| self.views[k].file_id),
             spots: std::array::from_fn(|k| layout_spot(&self.views[k])),
-            picked: std::array::from_fn(|k| if pending_view(&self.views[k]) { self.views[k].restore_picked.unwrap_or(None) } else { self.views[k].picked }),
-            comments: std::array::from_fn(|k| self.views[k].restore_comment_selection.clone().unwrap_or_else(|| self.views[k].comment_selection.clone())),
-            list_anchors: std::array::from_fn(|k| self.views[k].restore_list_anchors.clone().unwrap_or_else(|| self.views[k].labels.list_selection.clone())),
-            linked_picks: std::array::from_fn(|k| self.views[k].restore_linked_pick.unwrap_or(self.views[k].labels.linked_pick)),
+            picked: std::array::from_fn(|k| layout_picked(&self.views[k])),
+            comments: std::array::from_fn(|k| layout_comments(&self.views[k])),
+            list_anchors: std::array::from_fn(|k| layout_list_anchors(&self.views[k])),
+            linked_picks: std::array::from_fn(|k| layout_linked_pick(&self.views[k])),
             documents: std::array::from_fn(|k| layout_document(&self.views[k])),
             source_stamps: std::array::from_fn(|k| layout_source_stamp(&self.views[k])),
             edit_selections: std::array::from_fn(|k| layout_edit_selection(&self.views[k])),
-            ranges: std::array::from_fn(|k| layout_range(&self.views[k], ranges[k])),
+            ranges: std::array::from_fn(|k| layout_range(&self.views[k])),
             playback_controls: std::array::from_fn(|k| layout_playback_controls(&self.views[k])),
             active: self.active,
             overlays: std::array::from_fn(|k| layout_overlays(&self.views[k]).map(|path| path.map(Path::to_path_buf))),

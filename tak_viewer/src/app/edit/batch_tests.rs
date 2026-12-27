@@ -32,7 +32,7 @@ fn fixture() -> EditDocument {
 fn compare(doc: &mut EditDocument, row: Value, command: MarkerCommand) {
     let session = PreparedSession {
         creation: Arc::new(CreationStreams::from_streams(vec![], vec![])),
-        _original_version: None, current_version: None, rescue: None,
+        current_version: None, rescue: None,
     };
     let (patch, _, _) = run_marker_command(&doc.snapshot(), &session, command, None, None).unwrap();
     let window = patch.expect("window must change samples").after_snapshot();

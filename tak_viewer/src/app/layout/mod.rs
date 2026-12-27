@@ -8,4 +8,5 @@ pub(in crate::app) mod panel_bar;
 pub(in crate::app) mod panes;
 pub(crate) mod tab_shot;
 pub(in crate::app) mod tabs;
+pub(in crate::app) mod view_walk;
 pub(in crate::app) mod window_launch;

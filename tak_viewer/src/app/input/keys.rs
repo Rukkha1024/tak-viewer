@@ -1,55 +1,84 @@
-//! Keyboard shortcuts of the main window and exact key matching.
+//! Keyboard shortcuts of the main window, and how every key rule takes its key.
 use crate::app::*;
+use crate::app::hotkeys::Stroke;
 
-/// Use up presses of Ctrl + `key` with no Shift or Alt (exact, unlike egui's `consume_key`,
-/// which also takes Ctrl+Shift + `key`). True when there was one.
-fn ctrl_key(ctx: &egui::Context, key: Key) -> bool {
-    ctx.input_mut(|i| {
-        let mut found = false;
-        i.events.retain(|e| match e {
-            egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && m.command && !m.shift && !m.alt => {
-                found = true;
-                false
-            }
-            _ => true,
+/// A press that a key rule used up.
+struct Press {
+    key: Key,
+    modifiers: Modifiers,
+    /// The system repeats a held key.
+    repeat: bool,
+    stroke: Stroke,
+}
+
+/// The stroke behind an event, also for a held key, a key-up and a clipboard action.
+/// `raw_input_hook` turns Ctrl+Tab into Ctrl+PageDown and leaves Tab as the physical key.
+pub(in crate::app) fn stroke_that_ran(event: &egui::Event) -> Option<Stroke> {
+    match event {
+        egui::Event::Key { key: key @ (Key::PageUp | Key::PageDown), physical_key: Some(Key::Tab), modifiers, .. } =>
+            Some(Stroke::new(Key::Tab, Modifiers { shift: *key == Key::PageUp, ..*modifiers })),
+        _ => hotkeys::event_stroke(event),
+    }
+}
+
+/// Take the events that `wanted` knows out of this frame, in order. All others stay for the
+/// rules that come later.
+pub(in crate::app) fn take_events<T>(ctx: &egui::Context, mut wanted: impl FnMut(&egui::Event) -> Option<T>) -> Vec<T> {
+    ctx.input_mut(|input| {
+        let mut taken = Vec::new();
+        input.events.retain(|event| {
+            let value = wanted(event);
+            let stays = value.is_none();
+            taken.extend(value);
+            stays
         });
-        found
+        taken
     })
 }
 
-/// Consume a pressed key only when all shortcut modifiers match exactly.
-pub(in crate::app) fn exact_key(ctx: &egui::Context, key: Key, control: bool, shift: bool, alt: bool) -> bool {
-    ctx.input_mut(|input| {
-        let mut found = false;
-        input.events.retain(|event| match event {
-            egui::Event::Key { key: actual, pressed: true, modifiers, .. }
-                if *actual == key
-                    && (modifiers.command || modifiers.ctrl) == control
-                    && modifiers.shift == shift
-                    && modifiers.alt == alt => {
-                found = true;
-                false
-            }
-            _ => true,
-        });
-        found
+fn take_presses(ctx: &egui::Context, wanted: impl Fn(Key, Modifiers) -> bool) -> Vec<Press> {
+    take_events(ctx, |event| match *event {
+        egui::Event::Key { key, pressed: true, repeat, modifiers, .. } if wanted(key, modifiers) =>
+            Some(Press { key, modifiers, repeat, stroke: stroke_that_ran(event)? }),
+        _ => None,
     })
+}
+
+/// The stroke when `key` was pressed with modifiers that fit. A held key runs its function again.
+fn take_key(ctx: &egui::Context, key: Key, fits: impl Fn(Modifiers) -> bool) -> Option<Stroke> {
+    take_presses(ctx, |pressed, modifiers| pressed == key && fits(modifiers)).first().map(|press| press.stroke)
+}
+
+/// All shortcut modifiers must match (egui's `consume_key` also takes extra Shift and Alt).
+pub(in crate::app) fn exact_key(ctx: &egui::Context, key: Key, control: bool, shift: bool, alt: bool) -> Option<Stroke> {
+    take_key(ctx, key, |m| (m.command || m.ctrl) == control && m.shift == shift && m.alt == alt)
+}
+
+/// Ctrl + `key`, on macOS Cmd + `key`, with no Shift or Alt.
+fn ctrl_key(ctx: &egui::Context, key: Key) -> Option<Stroke> {
+    take_key(ctx, key, |m| m.command && !m.shift && !m.alt)
 }
 
 /// Ctrl+W uses physical Ctrl alone; egui's platform `command` also accepts Cmd/Meta.
-fn close_view_key(ctx: &egui::Context) -> bool {
-    ctx.input_mut(|input| {
-        let mut found = false;
-        input.events.retain(|event| match event {
-            egui::Event::Key { key: Key::W, pressed: true, modifiers, .. }
-                if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd => {
-                found = true;
-                false
-            }
-            _ => true,
-        });
-        found
-    })
+fn close_view_key(ctx: &egui::Context) -> Option<Stroke> {
+    take_key(ctx, Key::W, |m| m.ctrl && !m.shift && !m.alt && !m.mac_cmd)
+}
+
+/// `key` with nothing else held.
+pub(in crate::app) fn plain_key(ctx: &egui::Context, key: Key) -> Option<Stroke> {
+    take_key(ctx, key, |m| m.is_none())
+}
+
+/// Like `plain_key`, for a function that must run once per press: the repeats of a held key are
+/// used up and do nothing.
+pub(in crate::app) fn plain_key_once(ctx: &egui::Context, key: Key) -> Option<Stroke> {
+    take_presses(ctx, |pressed, m| pressed == key && m.is_none()).into_iter()
+        .find(|press| !press.repeat).map(|press| press.stroke)
+}
+
+/// egui's own rule, for keys of lists and fields: extra Shift and Alt do not matter.
+pub(in crate::app) fn loose_key(ctx: &egui::Context, key: Key) -> Option<Stroke> {
+    take_key(ctx, key, |m| m.matches_logically(Modifiers::NONE))
 }
 
 impl TakViewerApp {
@@ -70,7 +99,7 @@ impl TakViewerApp {
         // A focused 3D tab takes precedence, including the final view;
         // a panel keeps the last chosen 3D view as the shortcut's target.
         if self.hold.is_none() && self.comment_edit.is_none() && !ctx.input(|i| i.key_down(Key::M))
-            && close_view_key(ctx)
+            && close_view_key(ctx).is_some()
         {
             let open = self.open_views();
             if !open.is_empty() {
@@ -88,35 +117,24 @@ impl TakViewerApp {
             return;
         }
         self.marker_keys(ctx);
-        // `T` (step 5): the selected comment's next type. A real press only (an auto-repeat
+        // `T`: the selected comment's next type. A real press only (an auto-repeat
         // of a held T is used up and does nothing more).
-        let t = ctx.input_mut(|i| {
-            let mut hit = false;
-            i.events.retain(|e| match e {
-                egui::Event::Key { key: Key::T, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {
-                    hit |= !repeat;
-                    false
-                }
-                _ => true,
-            });
-            hit
-        });
-        if t {
+        if plain_key_once(ctx, Key::T).is_some() {
             self.cycle_type(ctx);
         }
         let edit_keys_allowed = self.hold.is_none() && self.comment_edit.is_none();
-        if edit_keys_allowed && !key_focus::keys_blocked(ctx) && scene_modes::plain_scene_press(ctx, Key::L) {
+        if edit_keys_allowed && !key_focus::keys_blocked(ctx) && plain_key_once(ctx, Key::L).is_some() {
             self.settings.scene.names = !self.settings.scene.names;
         }
         let slot = self.active;
         // Consume keys before widgets so a focused button/slider never steals Space or arrows.
         let pressed = |key: Key| exact_key(ctx, key, false, false, false);
-        if pressed(Key::Space) {
+        if pressed(Key::Space).is_some() {
             self.views[slot].pb.toggle(now);
         }
         for (key, delta) in [(Key::ArrowRight, 1), (Key::ArrowLeft, -1), (Key::ArrowUp, 10),
             (Key::ArrowDown, -10), (Key::Home, i64::MIN / 2), (Key::End, i64::MAX / 2)] {
-            if pressed(key) {
+            if pressed(key).is_some() {
                 let before = self.views[slot].pb.frame;
                 self.views[slot].pb.step(delta, now);
                 self.log_step_key(slot, key, before);
@@ -124,8 +142,8 @@ impl TakViewerApp {
         }
         let v = &mut self.views[slot];
         // Motive live2 §2: replace both flags and seek to the earlier middle frame.
-        let shift_z = edit_keys_allowed && exact_key(ctx, Key::Z, false, true, false);
-        let z = edit_keys_allowed && pressed(Key::Z);
+        let shift_z = edit_keys_allowed && exact_key(ctx, Key::Z, false, true, false).is_some();
+        let z = edit_keys_allowed && pressed(Key::Z).is_some();
         let mut no_gap = false;
         if z || shift_z {
             if let Some((first, last)) = v.next_selected_gap(z) {
@@ -139,15 +157,15 @@ impl TakViewerApp {
                 no_gap = true;
             }
         }
-        if edit_keys_allowed && pressed(Key::V) { v.range_start_here(); }
-        if edit_keys_allowed && pressed(Key::B) { v.range_end_here(); }
-        if edit_keys_allowed && exact_key(ctx, Key::B, false, true, false) { v.range = None; }
-        if edit_keys_allowed && exact_key(ctx, Key::V, false, true, false) {
+        if edit_keys_allowed && pressed(Key::V).is_some() { v.range_start_here(); }
+        if edit_keys_allowed && pressed(Key::B).is_some() { v.range_end_here(); }
+        if edit_keys_allowed && exact_key(ctx, Key::B, false, true, false).is_some() { v.range = None; }
+        if edit_keys_allowed && exact_key(ctx, Key::V, false, true, false).is_some() {
             if let Some(data) = &v.data { v.range = Some((data.start_frame, data.end_frame)); }
         }
         // Keys and file tags toggle the same numbered slots.
         for (key, which) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2)] {
-            if pressed(key) && v.has_overlays() && (which == 0 || v.overlays[which - 1].is_some()) {
+            if pressed(key).is_some() && v.has_overlays() && (which == 0 || v.overlays[which - 1].is_some()) {
                 v.shown[which] = !v.shown[which];
             }
         }
@@ -160,35 +178,19 @@ impl TakViewerApp {
     }
 
     fn working_range_keys(&mut self, ctx: &egui::Context, now: f64) {
-        let presses = ctx.input_mut(|input| {
-            let mut presses = Vec::new();
-            input.events.retain(|event| {
-                let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event else {
-                    return true;
-                };
-                if !matches!(key, Key::OpenBracket | Key::CloseBracket)
-                    || !matches!(*modifiers, Modifiers::NONE | Modifiers::SHIFT)
-                {
-                    return true;
-                }
-                if !repeat {
-                    presses.push((*key, modifiers.shift));
-                }
-                false
-            });
-            presses
-        });
+        let presses: Vec<_> = take_presses(ctx, |key, modifiers| matches!(key, Key::OpenBracket | Key::CloseBracket)
+            && matches!(modifiers, Modifiers::NONE | Modifiers::SHIFT)).into_iter().filter(|press| !press.repeat).collect();
         if presses.is_empty() {
             return;
         }
         // Two presses can arrive in one UI frame. Record each changed range separately.
         self.observe(true);
-        for (key, reset) in presses {
+        for press in presses {
             let pb = &mut self.views[self.active].pb;
             let (start, end) = pb.working_range();
-            let bounds = if reset {
+            let bounds = if press.modifiers.shift {
                 (pb.first, pb.last)
-            } else if key == Key::OpenBracket {
+            } else if press.key == Key::OpenBracket {
                 (pb.frame, end)
             } else {
                 (start, pb.frame)
@@ -202,15 +204,15 @@ impl TakViewerApp {
 
     /// Exact modifiers separate global history shortcuts from gap jumps.
     pub(in crate::app) fn undo_keys(&mut self, ctx: &egui::Context) {
-        let redo = exact_key(ctx, Key::Z, true, true, false) | ctrl_key(ctx, Key::Y);
-        let undo = ctrl_key(ctx, Key::Z) || exact_key(ctx, Key::Z, true, false, true);
+        let redo = exact_key(ctx, Key::Z, true, true, false).or(ctrl_key(ctx, Key::Y));
+        let undo = ctrl_key(ctx, Key::Z).or_else(|| exact_key(ctx, Key::Z, true, false, true));
         // Not while a cell of the COMMENTS pane is edited (Enter / Esc first; its line at the
         // top says so).
         if self.hold.is_none() && self.comment_edit.is_none() {
-            if undo {
+            if undo.is_some() {
                 self.undo_redo(ctx, false);
             }
-            if redo {
+            if redo.is_some() {
                 self.undo_redo(ctx, true);
             }
         }
@@ -219,9 +221,6 @@ impl TakViewerApp {
     pub(in crate::app) fn apply(&mut self, action: Option<Action>, now: f64) {
         if self.dirty_prompt.is_some() { return; }
         match action {
-            Some(Action::Select { marker, additive }) => {
-                self.view_mut().select(marker, additive);
-            }
             Some(Action::GotoFrame(f)) => {
                 let v = self.view_mut();
                 v.pb.playing = false;
@@ -233,3 +232,6 @@ impl TakViewerApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

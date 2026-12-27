@@ -1,14 +1,15 @@
 
+use crate::file_stamp::{self, FileStamp};
 use crate::takm::v2::{self, AnalogKind, Archive, Decoder};
 
 use super::channels::{decode_header, device_groups, Header, HeaderError, Numbering, CHANNELS_HEADER};
 use super::container::{follow, sparse_fat, u16_at, u32_at, words, Container, MAGIC};
 use super::nodes::{device_of_channels, shared_uid};
 use super::{decode_analog, decode_markers, err, AnalogChannel, AnalogDevice, Result, Take, Uid};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 /// Largest single positional read; big ranges are cut into pieces of this size.
 const CHUNK: usize = 2 << 20;
@@ -23,6 +24,8 @@ pub struct FastRead {
     pub take: Take,
     /// Stage 2 work; None when the analog part is already in `take` (full-read fallback).
     pub analog: Option<AnalogJob>,
+    /// Why the whole file was read at once, analog included. None: read in parts.
+    pub fallback: Option<String>,
     /// Stage timings in ms (for `--bench`).
     pub times: Vec<(&'static str, f64)>,
 }
@@ -86,7 +89,7 @@ pub fn read_take_staged(
 pub struct AnalogJob {
     path: PathBuf,
     packed: Option<Arc<PackedAnalog>>,
-    before: (u64, Option<SystemTime>),
+    before: FileStamp,
     /// `.takm`: the file may grow (Comment tail); `before.0` is the least length it must keep.
     grows: bool,
     map: StreamMap,
@@ -114,12 +117,9 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-fn stat_key(m: &Metadata) -> (u64, Option<SystemTime>) {
-    (m.len(), m.modified().ok())
-}
-
-fn unchanged(path: &Path, before: (u64, Option<SystemTime>), grows: bool) -> Result<()> {
-    let now = stat_key(&std::fs::metadata(path)?);
+/// A `.takm` may grow by Comments while it is read, a `.tak` may not change at all.
+fn unchanged(path: &Path, before: FileStamp, grows: bool) -> Result<()> {
+    let now = file_stamp::at(path)?;
     if grows {
         if now.0 < before.0 {
             return err(".takm became shorter than its fixed part while reading");
@@ -145,7 +145,7 @@ pub(crate) fn read_take_fast_with_fallback(
 ) -> Result<FastRead> {
     let t0 = Instant::now();
     if crate::c3d::command::is_c3d(path) {
-        return Ok(FastRead { take: crate::c3d::read(path)?, analog: None, times: vec![("C3D", ms(t0))] });
+        return Ok(FastRead { take: crate::c3d::read(path)?, analog: None, fallback: None, times: vec![("C3D", ms(t0))] });
     }
     let first = if crate::takm::is_takm_path(path) { markers_first_takm(path, sha) } else { markers_first(path, sha) };
     match first {
@@ -155,11 +155,12 @@ pub(crate) fn read_take_fast_with_fallback(
                 Err(e) => e.to_string(),
                 _ => "unsupported container or marker layout".into(),
             };
-            on_fallback(reason);
+            on_fallback(reason.clone());
             let take = super::read_take(path)?;
             Ok(FastRead {
                 take,
                 analog: None,
+                fallback: Some(reason),
                 times: vec![("full read (fallback)", ms(t0))],
             })
         }
@@ -170,7 +171,7 @@ pub(crate) fn read_take_fast_with_fallback(
 /// still checks plate/channel identity by UID.
 pub(crate) fn biomech_full_plate_streams(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let file = File::open(path)?;
-    let before = stat_key(&file.metadata()?);
+    let before = file_stamp::of(&file.metadata()?);
     let len = before.0;
     let is_takm = crate::takm::is_takm_path(path);
     let missing = || super::TakError("Nodes.dat or Channels.dat is missing".into());
@@ -406,7 +407,7 @@ impl AnalogJob {
 /// `Ok(None)` = not the expected layout (caller falls back to `read_take`).
 fn markers_first(path: &Path, sha: bool) -> Result<Option<FastRead>> {
     let t0 = Instant::now();
-    let before = stat_key(&std::fs::metadata(path)?);
+    let before = file_stamp::at(path)?;
     let len = before.0;
     let file = File::open(path)?;
     if len < 512 {
@@ -522,7 +523,7 @@ fn finish_packed_markers(
     fill_device_metadata(&mut take, &typed, &job.records, &job.device_records, true);
     take.analog = job.manifest.clone();
     Ok(FastRead {
-        take, analog: Some(job), times: vec![("TAKM2 exact markers", ms(start))],
+        take, analog: Some(job), fallback: None, times: vec![("TAKM2 exact markers", ms(start))],
     })
 }
 
@@ -533,7 +534,7 @@ fn finish_packed_markers(
 fn markers_from(
     path: &Path,
     file: &File,
-    guard: ((u64, Option<SystemTime>), bool),
+    guard: (FileStamp, bool),
     len: u64,
     nodes: &[u8],
     meta: &[u8],
@@ -595,6 +596,7 @@ fn markers_from(
     Ok(Some(FastRead {
         take,
         analog: Some(job),
+        fallback: None,
         times,
     }))
 }
@@ -1112,29 +1114,7 @@ pub(crate) mod read_trace {
     type Key = (u64, u64);
     type Ranges = Arc<Mutex<Vec<(u64, u64)>>>;
     static ACTIVE: Mutex<Vec<(Key, Ranges)>> = Mutex::new(Vec::new());
-    #[cfg(unix)]
-    fn identity(file: &File) -> std::io::Result<Key> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        Ok((metadata.dev(), metadata.ino()))
-    }
-    #[cfg(windows)]
-    fn identity(file: &File) -> std::io::Result<Key> {
-        use std::os::windows::io::AsRawHandle;
-        // std's volume/file-index accessors are unstable. The native structure consists of
-        // 13 DWORDs: attributes, 3 FILETIMEs, volume, size high/low, links, index high/low.
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut [u32; 13]) -> i32;
-        }
-        let mut info = [0u32; 13];
-        // SAFETY: this open File owns a valid handle; info has exactly the documented layout
-        // and remains writable for the duration of this synchronous call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok((info[7] as u64, (info[11] as u64) << 32 | info[12] as u64))
-    }
+    use crate::file_stamp::number as identity;
     pub fn start(file: &File) -> Ranges {
         let ranges = Arc::new(Mutex::new(Vec::new()));
         ACTIVE.lock().unwrap().push((identity(file).expect("trace file identity"), ranges.clone()));

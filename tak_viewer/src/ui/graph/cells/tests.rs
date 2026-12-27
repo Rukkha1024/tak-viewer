@@ -757,3 +757,22 @@ fn a_cell_without_a_static_says_why_and_offers_to_pick_one() {
     let out = bench.draw();
     assert_eq!(text_rects(&out, "Pick Static…").len(), 1);
 }
+
+#[test]
+fn list_arrows_and_cut_names_keep_their_shape() {
+    let at = egui::pos2(20.25, 10.0);
+    let arrow = |points: [egui::Pos2; 3]| egui::Shape::convex_polygon(points.to_vec(), theme::TEXT, Stroke::NONE);
+    assert_eq!(theme::drawn(|ui| theme::triangle(ui.painter(), at, theme::Arrow::Down, theme::TEXT)),
+        [arrow([pos2(16.25, 7.5), pos2(24.25, 7.5), pos2(20.25, 13.0)])], "open: down");
+    assert_eq!(theme::drawn(|ui| theme::triangle(ui.painter(), at, theme::Arrow::Right, theme::TEXT)),
+        [arrow([pos2(17.75, 6.0), pos2(23.25, 10.0), pos2(17.75, 14.0)])], "closed: right");
+    theme::drawn(|ui| {
+        let parts = [("LKNE and more".to_owned(), theme::TEXT), (" Z".to_owned(), theme::TEXT_DIM)];
+        for (width, limit) in [(30.0, 30.0), (0.0, 1.0), (f32::INFINITY, f32::INFINITY)] {
+            let name = elided(ui.painter(), &parts, 10.5, width);
+            assert_eq!((name.job.wrap.max_width, name.job.wrap.max_rows, name.job.wrap.break_anywhere), (limit, 1, true));
+            assert_eq!((name.rows.len(), name.elided), (1, width.is_finite()));
+            assert_eq!(name.job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>(), [theme::TEXT, theme::TEXT_DIM]);
+        }
+    });
+}

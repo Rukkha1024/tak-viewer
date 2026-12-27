@@ -262,7 +262,7 @@ pub enum Section { Workspace, Editors, Ssh }
 
 static PREVIEW: std::sync::OnceLock<(Section, Vec<String>)> = std::sync::OnceLock::new();
 
-pub fn parse_preview(args: &mut Vec<String>, headless: bool) -> Result<(), &'static str> {
+pub fn take_preview(args: &mut Vec<String>, headless: bool) -> Result<(), &'static str> {
     let Some(i) = args.iter().position(|arg| arg == "--context-menu") else { return Ok(()) };
     let Some(value) = args.get(i + 1).filter(|word| !word.starts_with("--")
         && headless && args.iter().any(|arg| arg == "--screenshot")) else {

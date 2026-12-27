@@ -6,12 +6,15 @@
 //! - Nothing inside a repository's `input/` (originals).
 //! - Trash only where a trash exists: Mac Trash, Windows Recycle Bin for drive paths, Linux home
 //!   trash for Linux paths and WSL paths under `/home/<user>` (read from Windows as
-//!   `\\wsl.localhost\<distro>\home\<user>\…`). Elsewhere nothing is removed.
+//!   `\\wsl.localhost\<distro>\home\<user>\…`, also as `\\?\UNC\wsl.localhost\…`). Elsewhere nothing is removed.
 //!
 //! Every change returns a [`Done`] record. [`undo`] performs its inverse and returns the record
 //! that undoes that again (redo), so the app keeps one record per history step.
 
 use std::path::{Path, PathBuf};
+
+pub use tak_core::take_paths::file_name_or_path as name_of;
+use tak_core::take_paths::{same_existing, split_ending};
 
 /// One requested change.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,10 +108,6 @@ impl Op {
     }
 }
 
-pub fn name_of(p: &Path) -> String {
-    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
-}
-
 fn editable_file(p: &Path) -> bool {
     tak_core::takm::is_takm_path(p) || tak_core::c3d::command::is_c3d(p)
 }
@@ -146,23 +145,12 @@ pub fn free_folder_name(parent: &Path, base: &str) -> String {
 
 /// `a.takm` → `a copy.takm`, `a copy 2.takm`, … the first free name in `dest`.
 pub fn free_copy_name(dest: &Path, name: &str) -> PathBuf {
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-        _ => (name.to_owned(), String::new()),
-    };
+    let (stem, ext) = split_ending(name);
     if !dest.join(name).exists() {
         return dest.join(name);
     }
     (1..).map(|k| dest.join(if k == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {k}{ext}") }))
         .find(|p| !p.exists()).unwrap()
-}
-
-/// The same file under two spellings (a case-only rename on Windows / macOS).
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
 }
 
 /// Do one change. Disk work: call from a worker thread.
@@ -214,7 +202,8 @@ fn rename(from: &Path, name: &str) -> Outcome {
     if to == from {
         return Outcome::default();
     }
-    if to.exists() && !same_file(from, &to) {
+    // A rename that only changes letters finds itself on Windows and Mac.
+    if to.exists() && !same_existing(from, &to) {
         return Outcome::refused(format!("같은 이름의 파일이 이미 있어요: {name}"));
     }
     match std::fs::rename(from, &to) {
@@ -341,7 +330,7 @@ pub fn undo(done: &Done) -> Outcome {
             let mut back = vec![];
             let mut skipped = vec![];
             for (from, to) in pairs.iter().rev() {
-                let case_only = from != to && same_file(from, to);
+                let case_only = from != to && same_existing(from, to);
                 let result = if case_only { std::fs::rename(to, from) } else { move_file(to, from) };
                 match result {
                     Ok(()) => back.push((to.clone(), from.clone())),
@@ -411,7 +400,6 @@ pub fn find_in_folder(dir: &Path, needle: &str, cap: usize) -> (Vec<PathBuf>, bo
 
 /// Open the system file manager at `path` with it selected (Windows `explorer /select`, macOS
 /// `open -R`, Linux the folder). Runs off the drawing thread; a failure to start is ignored.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn show_in_files(path: &Path) {
     #[cfg(test)]
     SHOWN.with(|s| s.borrow_mut().push(path.to_path_buf()));
@@ -446,7 +434,6 @@ pub fn take_shown() -> Vec<PathBuf> {
 }
 
 /// `host:path` of a server file or folder (its `Copy Path` text).
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn remote_path_text(host: &str, path: &str) -> String {
     format!("{host}:{path}")
 }
@@ -466,7 +453,8 @@ pub struct Trashed {
 pub mod trash {
     //! Where a removed file goes. Home trash = the freedesktop.org Trash spec (`files/` +
     //! `info/*.trashinfo`) inside the Linux home the file lives in; one rename on the same disk.
-    use super::{name_of, Trashed};
+    use super::{name_of, split_ending, Trashed};
+    use crate::storage::workspace::{plain_unc, wsl_parts};
     use std::path::{Path, PathBuf};
 
     #[derive(Clone, Debug, PartialEq)]
@@ -486,19 +474,19 @@ pub mod trash {
     /// The Linux home holding `p` and `p` as a Linux path: (home folder as this program reaches
     /// it, `/home/<user>`-style Linux path of `p`).
     pub(crate) fn home_of(p: &Path) -> Option<(PathBuf, String)> {
-        // Windows reaching WSL: \\wsl.localhost\<distro>\home\<user>\… or \\wsl$\….
-        let s = p.to_string_lossy().replace('/', "\\");
-        for host in [r"\\wsl.localhost\", r"\\wsl$\"] {
-            if s.get(..host.len()).is_some_and(|h| h.eq_ignore_ascii_case(host)) {
-                let rest = &s[host.len()..];
-                let parts: Vec<&str> = rest.split('\\').collect();
-                if parts.len() > 3 && parts[1] == "home" && !parts[2].is_empty() {
-                    let home = PathBuf::from(format!("{}{}\\home\\{}", &s[..host.len()], parts[0], parts[2]));
-                    let linux = format!("/{}", parts[1..].join("/"));
-                    return Some((home, linux));
-                }
-                return None;
+        // Windows reaching WSL: \\wsl.localhost\<distro>\home\<user>\… or \\wsl$\…, also in the
+        // long form \\?\UNC\…. A saved file has it. Windows does not resolve `..` there.
+        let typed = p.to_string_lossy().replace('/', "\\");
+        let s = plain_unc(typed.clone());
+        if let Some((host, rest)) = wsl_parts(&s) {
+            let parts: Vec<&str> = rest.split('\\').collect();
+            let resolved = s == typed || !parts.iter().any(|part| matches!(*part, "." | ".."));
+            if resolved && parts.len() > 3 && parts[1] == "home" && !parts[2].is_empty() {
+                let home = PathBuf::from(format!("{host}{}\\home\\{}", parts[0], parts[2]));
+                let linux = format!("/{}", parts[1..].join("/"));
+                return Some((home, linux));
             }
+            return None;
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -537,18 +525,22 @@ pub mod trash {
         format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", c[0], c[1], c[2], c[3], c[4], c[5])
     }
 
-    fn put_home(p: &Path, home: &Path, linux: &str) -> Result<Trashed, String> {
+    pub(super) fn put_home(p: &Path, home: &Path, linux: &str) -> Result<Trashed, String> {
         let root = home.join(".local").join("share").join("Trash");
         let (files, info) = (root.join("files"), root.join("info"));
         std::fs::create_dir_all(&files).and_then(|_| std::fs::create_dir_all(&info))
             .map_err(|e| format!("휴지통 폴더를 만들지 못했어요 ({e})"))?;
         let name = name_of(p);
-        let (stem, ext) = match name.rsplit_once('.') { Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")), _ => (name.clone(), String::new()) };
+        let (stem, ext) = split_ending(&name);
         for k in 1..10_000 {
             let trashed = if k == 1 { name.clone() } else { format!("{stem}.{k}{ext}") };
             let info_path = info.join(format!("{trashed}.trashinfo"));
             // Claim the name with the info file first (spec), then move the file.
-            let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&info_path) else { continue };
+            let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&info_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("휴지통 기록을 쓰지 못했어요 ({e})")),
+            };
             let text = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", encode(linux), now_text());
             use std::io::Write;
             if let Err(e) = f.write_all(text.as_bytes()) {
@@ -943,6 +935,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_trash_that_takes_no_record_says_so_at_once_and_a_taken_name_gets_a_number() {
+        let d = Dir::new("trash_record");
+        let info = d.0.join(".local/share/Trash/info");
+        std::fs::create_dir_all(&info).unwrap();
+        write(&info.join("a.takm.trashinfo"), b"of another file");
+        let short = d.0.join("a.takm");
+        write(&short, b"takm bytes");
+        let put = trash::put_home(&short, &d.0, "/home/user/a.takm").unwrap();
+        assert!(matches!(&put.place, trash::Place::Home { file, .. } if file.ends_with("files/a.2.takm") && file.is_file()), "{put:?}");
+        // The disk takes this name, but not the longer one of its record.
+        let long = d.0.join(format!("{}.takm", "a".repeat(245)));
+        write(&long, b"takm bytes");
+        let reason = trash::put_home(&long, &d.0, "/home/user/long.takm").unwrap_err();
+        assert!(reason.starts_with("휴지통 기록을 쓰지 못했어요 ("), "{reason}");
+        assert!(long.is_file(), "the file stays where it was");
+        assert_eq!(std::fs::read_dir(&info).unwrap().count(), 2, "no record without a file");
+    }
+
+    #[test]
     fn a_wsl_path_seen_from_windows_uses_that_users_linux_home_trash() {
         let (home, linux) = trash::home_of(Path::new(r"\\wsl.localhost\Ubuntu\home\user\w\a.takm")).unwrap();
         assert_eq!((home, linux.as_str()), (PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user"), "/home/user/w/a.takm"));
@@ -950,6 +961,71 @@ pub(crate) mod tests {
         assert_eq!(home, PathBuf::from(r"\\wsl$\Ubuntu\home\x"));
         assert_eq!(trash::home_of(Path::new(r"\\wsl.localhost\Ubuntu\mnt\data\a.takm")), None, "outside a home: no trash");
         assert_eq!(trash::home_of(Path::new(r"\\server\share\a.takm")), None);
+    }
+
+    #[test]
+    fn the_home_trash_is_found_for_the_same_wsl_spellings_and_nothing_outside_a_home() {
+        let home = |home: &str, linux: &str| Some((PathBuf::from(home), linux.to_owned()));
+        for (path, want) in [
+            (r"\\WSL.LocalHost\Ubuntu\home\user\a.takm", home(r"\\WSL.LocalHost\Ubuntu\home\user", "/home/user/a.takm")),
+            ("//wsl.localhost/Ubuntu/home/user/w/a.takm", home(r"\\wsl.localhost\Ubuntu\home\user", "/home/user/w/a.takm")),
+            (r"\\wsl$\Ubuntu\home\user\한글 a.takm", home(r"\\wsl$\Ubuntu\home\user", "/home/user/한글 a.takm")),
+            (r"\\wsl.localhost\Ubuntu\home\1.takm", None),
+            (r"\\wsl.localhost\Ubuntu\home\\1.takm", None),
+            (r"\\wsl.localhost\Ubuntu\Home\user\a.takm", None),
+            (r"\\wsl.localhost\Ubuntu\root\a.takm", None),
+            (r"\\wsl.localhost\Ubuntu\a.takm", None),
+            (r"\\wsl.localhost\", None),
+            // The long form names the same place.
+            (r"\\?\UNC\wsl.localhost\Ubuntu\home\user\w\a.takm", home(r"\\wsl.localhost\Ubuntu\home\user", "/home/user/w/a.takm")),
+            (r"\\?\UNC\wsl$\Ubuntu\home\user\a.takm", home(r"\\wsl$\Ubuntu\home\user", "/home/user/a.takm")),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\mnt\data\a.takm", None),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\home\1.takm", None),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\home\user\..\..\mnt\a.takm", None),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\home\..\etc\a.takm", None),
+            (r"\\?\UNC\server\share\home\user\a.takm", None),
+            (r"\\?\wsl.localhost\Ubuntu\home\user\a.takm", None),
+        ] {
+            assert_eq!(trash::home_of(Path::new(path)), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_rename_that_only_changes_letters_works_and_a_second_name_of_the_file_is_taken() {
+        let d = Dir::new("letters");
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        write(&d.0.join("a.takm"), b"takm");
+        let out = run(&Op::Rename { from: d.0.join("a.takm"), name: "A.takm".into() });
+        assert_eq!(out.done, Some(Done::Moved(vec![(d.0.join("a.takm"), d.0.join("A.takm"))])), "{out:?}");
+        assert_eq!(names(), ["A.takm"]);
+        assert!(undo(out.done.as_ref().unwrap()).skipped.is_empty());
+        assert_eq!(names(), ["a.takm"]);
+        // A hard link is another name of the same bytes, still never replaced.
+        std::fs::hard_link(d.0.join("a.takm"), d.0.join("b.takm")).unwrap();
+        let refused = run(&Op::Rename { from: d.0.join("a.takm"), name: "b.takm".into() });
+        assert_eq!(refused.skipped, ["같은 이름의 파일이 이미 있어요: b.takm"]);
+        assert_eq!(names(), ["a.takm", "b.takm"]);
+        #[cfg(unix)]
+        {
+            // A link to the file itself gives way.
+            std::os::unix::fs::symlink(d.0.join("a.takm"), d.0.join("c.takm")).unwrap();
+            assert!(run(&Op::Rename { from: d.0.join("a.takm"), name: "c.takm".into() }).skipped.is_empty());
+            assert_eq!(names(), ["b.takm", "c.takm"]);
+            assert!(!d.0.join("c.takm").is_symlink());
+        }
+    }
+
+    #[test]
+    fn a_copy_keeps_the_last_ending_and_a_leading_dot_is_no_ending() {
+        let d = Dir::new("endings");
+        for (name, copy) in [("a.b.takm", "a.b copy.takm"), (".takm", ".takm copy"), ("x.", "x copy."), ("plain", "plain copy")] {
+            write(&d.0.join(name), b"1");
+            assert_eq!(free_copy_name(&d.0, name), d.0.join(copy), "{name}");
+        }
     }
 
     #[test]
@@ -988,6 +1064,8 @@ pub(crate) mod tests {
         write(&f, b"orig");
         assert_eq!(run(&Op::Rename { from: f.clone(), name: "b".into() }).skipped, vec![INPUT_REFUSED.to_owned()]);
         assert_eq!(run(&Op::Trash { paths: vec![f.clone()] }).skipped, vec![format!("a.takm: {INPUT_REFUSED}")]);
+        // Windows gives a file its long spelling here.
+        assert_eq!(run(&Op::Trash { paths: vec![std::fs::canonicalize(&f).unwrap()] }).skipped, vec![format!("a.takm: {INPUT_REFUSED}")]);
         assert_eq!(run(&Op::Paste { sources: vec![f.clone()], dest: d.0.clone(), cut: true }).skipped, vec![format!("a.takm: {INPUT_REFUSED}")]);
         assert_eq!(run(&Op::Paste { sources: vec![f.clone()], dest: d.0.join("input"), cut: false }).skipped, vec![INPUT_REFUSED.to_owned()]);
         assert_eq!(run(&Op::NewFolder { parent: d.0.join("input"), name: "n".into() }).skipped, vec![INPUT_REFUSED.to_owned()]);

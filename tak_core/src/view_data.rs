@@ -3,6 +3,7 @@
 //! Colors are recorded as a [`ColorSource`] only; the viewer theme turns them into screen colors.
 
 use crate::shared_vec::SharedVec;
+use crate::frame_ranges::missing_runs;
 use crate::geom::{v3, Vec3};
 use crate::edit::{DocumentSnapshot, EditError, EditPatch, Revision};
 use crate::marker_sets;
@@ -340,18 +341,7 @@ pub fn gaps(frames: &[u32], first: i64, last: i64) -> Vec<(i64, i64)> {
         .copied()
         .filter(|&f| first <= f as i64 && f as i64 <= last)
         .collect();
-    let mut out = Vec::new();
-    let mut cursor = first;
-    for (s, e) in segments(&inside) {
-        if cursor < s {
-            out.push((cursor, s - 1));
-        }
-        cursor = e + 1;
-    }
-    if cursor <= last {
-        out.push((cursor, last));
-    }
-    out
+    missing_runs(segments(&inside), first, last)
 }
 
 /// Same complete-gap search for saved trajectories and cached screen ranges.
@@ -376,7 +366,7 @@ pub fn closest_gap<G: AsRef<[(i64, i64)]>>(
 pub(crate) fn selected_gaps(take: &Take, indices: &[usize], frame: i64) -> [Option<(i64, i64)>; 2] {
     let mut best = [None, None];
     for &i in indices {
-        let ranges = gaps_from_segments(&segments(&take.trajectories[i].frames), take.start_frame, take.end_frame);
+        let ranges = missing_runs(segments(&take.trajectories[i].frames), take.start_frame, take.end_frame);
         for (slot, forward) in best.iter_mut().zip([false, true]) {
             *slot = closest_gap([slot.as_slice(), ranges.as_slice()].into_iter(), frame, forward);
         }
@@ -443,8 +433,21 @@ impl MarkerView {
     }
 }
 
+/// A sample is shown when its X is a number. Gaps, coverage and fill ask another question:
+/// is there a record at this frame at all (`Trajectory::frames`)?
 pub(crate) fn display_sample_present(xyz: &[f32; 3]) -> bool {
     !xyz[0].is_nan()
+}
+
+/// Keep even invalid coordinates so number reports can distinguish them from missing records.
+pub(crate) fn recorded_sample(track: &Trajectory, frame: i64) -> Option<[f32; 3]> {
+    let at = track.frames.binary_search(&u32::try_from(frame).ok()?).ok()?;
+    Some(track.xyz[at])
+}
+
+/// The shown sample of a trajectory at `frame`, in file units.
+pub(crate) fn shown_sample(track: &Trajectory, frame: i64) -> Option<[f32; 3]> {
+    recorded_sample(track, frame).filter(display_sample_present)
 }
 
 /// Per-trajectory display tables (independent of the other trajectories).
@@ -490,25 +493,14 @@ fn track(t: &Trajectory, start: i64, end: i64, scale: f32, runs: Option<&SharedV
         }
     }
     let segments = runs.cloned().unwrap_or_else(|| segments(&t.frames).into());
-    let gap_list = gaps_from_segments(&segments, start, end);
+    let gaps = missing_runs(segments.iter().copied(), start, end);
     let in_range = if preview {
         segments.iter().map(|&(a, b)| (b - a + 1) as usize).sum()
     } else {
         t.frames.iter().filter(|&&f| start <= f as i64 && f as i64 <= end).count()
     };
-    let max_gap = gap_list.iter().map(|(a, b)| b - a + 1).max().unwrap_or(0);
-    Track { span, dense: dense.into(), bounds, in_range, gaps: gap_list, max_gap, segments }
-}
-
-fn gaps_from_segments(segments: &[(i64, i64)], start: i64, end: i64) -> Vec<(i64, i64)> {
-    let mut cursor = start;
-    let mut gap_list = Vec::new();
-    for &(first, last) in segments.iter().skip_while(|&&(_, last)| last < start).take_while(|&&(first, _)| first <= end) {
-        if cursor < first { gap_list.push((cursor, first - 1)); }
-        cursor = last + 1;
-    }
-    if cursor <= end { gap_list.push((cursor, end)); }
-    gap_list
+    let max_gap = gaps.iter().map(|(a, b)| b - a + 1).max().unwrap_or(0);
+    Track { span, dense: dense.into(), bounds, in_range, gaps, max_gap, segments }
 }
 
 /// Preserve the original finite-value summation order without allocating one vector per row.
@@ -1181,11 +1173,7 @@ impl ViewData {
     }
 
     pub fn file_name(&self) -> String {
-        self.take
-            .path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        crate::take_paths::file_name(&self.take.path)
     }
 
     pub fn present_count(&self, frame: i64, kind: Option<MarkerKind>) -> usize {

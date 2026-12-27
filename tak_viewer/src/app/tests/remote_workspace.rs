@@ -22,10 +22,10 @@ fn remote_workspace_ron_restore_is_collapsed_and_never_starts_network() {
     assert_eq!(workspace::remote_address(&key).unwrap().0, root);
     assert!(!restored.explorer.folds().0.contains(&key));
     assert!(restored.workspace.listing(&key).is_none());
-    restored.workspace.poll_remote(&mut restored.ssh);
-    assert!(!restored.ssh.is_busy());
-    assert!(!restored.ssh.workers_running());
-    assert!(restored.ssh.hosts.is_empty());
+    restored.workspace.poll_remote(&mut restored.remote.manager);
+    assert!(!restored.remote.manager.is_busy());
+    assert!(!restored.remote.manager.workers_running());
+    assert!(restored.remote.manager.hosts.is_empty());
     restored.workspace.start_test_watch();
     restored.workspace.watch(&[key.clone()]);
     restored.workspace.round_now();

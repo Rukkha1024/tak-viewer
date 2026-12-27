@@ -16,6 +16,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use tak_core::geom::{v3, Vec3};
+use tak_core::playback::{seconds, valid_rate};
 use tak_core::tak::MarkerKind;
 use tak_core::view_data::{GroupKind, ViewData};
 
@@ -348,7 +349,7 @@ fn sticks(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, sta
 }
 
 /// The sticks of `data` at `frame`; a stick whose end marker is missing is not drawn. `one` =
-/// one stroke for all of them (the laid-over file's thin white lines, plan step 8), else each in
+/// one stroke for all of them (the thin lines of a laid-over file), else each in
 /// its own color.
 fn sticks_in(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, standard: bool, one: Option<Stroke>, opacity: f32) {
     for s in data.sticks.iter().filter(|s| standard || !s.standard) {
@@ -362,7 +363,7 @@ fn sticks_in(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, 
     }
 }
 
-/// Line width of the laid-over file's sticks (plan step 8, points).
+/// Line width of the laid-over files' sticks (points).
 pub const OVERLAY_STICK_W: f32 = 1.0;
 
 fn history(painter: &egui::Painter, view: &View, data: &ViewData, m: usize, frame: i64, length: i64) {
@@ -399,7 +400,7 @@ fn asset_pill(painter: &egui::Painter, center: Pos2, text: &str) {
     painter.galley(rect.center() - size * 0.5, galley, theme::ASSET_TAG_TEXT);
 }
 
-/// What of the two files of a view with a file laid over it (plan step 7) is drawn.
+/// What is drawn of a view's own file and of the files laid over it.
 #[derive(Clone, Copy)]
 pub struct Layers<'a> {
     pub playing: bool,
@@ -407,8 +408,7 @@ pub struct Layers<'a> {
     /// The view's own file: its markers (and sticks, trail, names, asset tags) are drawn.
     pub own: bool,
     pub anatomy: Option<&'a crate::anatomy::SceneFrame>,
-    /// The laid-over file shown, and its frame: its markers as white rings (and its sticks as
-    /// thin white lines, plan step 8).
+    /// The laid-over files shown, each with its frame: markers as rings, sticks as thin lines.
     pub overlays: [Option<(&'a ViewData, i64)>; 2],
 }
 
@@ -418,7 +418,7 @@ impl Default for Layers<'_> {
     }
 }
 
-/// A marker of a file laid over the view (plan step 7): a white ring, same radius as a dot.
+/// A marker of a file laid over the view: a ring, same radius as a dot.
 fn overlay_ring(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
     painter.circle_stroke(center, r, Stroke::new(OVERLAY_RING_W, color));
 }
@@ -426,18 +426,6 @@ fn overlay_ring(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
 /// Line width of an overlay ring (points).
 pub const OVERLAY_RING_W: f32 = 1.5;
 
-/// Draw the 3D into `rect` and take the mouse in the space `ui` has left and in `row`. `rect`
-/// may reach above that space (a view alone in its place is drawn over its tab row,
-/// `TakViewerApp::scene_tab`); `row` = the part of that tab row right of the name tag, where
-/// the 3D takes the mouse too (`Rect::NOTHING` = none; the tab under the name tag keeps its own).
-/// `tag` = size of the name tag at its top-left corner, kept free of HUD text (zero = none).
-/// `covers` = the open floating graphs over this 3D (`ui/graph/float.rs`): HUD items at the
-/// bottom that one would hide are drawn just above it. `plate` = the chosen force plate
-/// (bright edge). `layers` = a second file laid over this one (plan step 7): whether this file's
-/// markers are shown (hidden ones are not drawn and cannot be clicked: no sticks, trail, names
-/// or asset tags either) and the laid-over file's markers at its frame, drawn as white rings
-/// (display only, never clicked); plan step 8 adds its sticks (thin white, under this file's).
-#[allow(clippy::too_many_arguments)]
 fn trail_markers(selected: &BTreeSet<usize>) -> impl Iterator<Item = usize> + '_ {
     selected.iter().copied().take(TRAIL_MARKER_LIMIT)
 }
@@ -446,6 +434,18 @@ fn show_marker_name(names: bool, selected: bool, labeled: bool, hovered: bool) -
     hovered || (names && (selected || labeled))
 }
 
+/// Draw the 3D into `rect` and take the mouse in the space `ui` has left and in `row`. `rect`
+/// may reach above that space (a view alone in its place is drawn over its tab row,
+/// `TakViewerApp::scene_tab`); `row` = the part of that tab row right of the name tag, where
+/// the 3D takes the mouse too (`Rect::NOTHING` = none; the tab under the name tag keeps its own).
+/// `tag` = size of the name tag at its top-left corner, kept free of HUD text (zero = none).
+/// `covers` = the open floating graphs over this 3D (`ui/graph/float.rs`): HUD items at the
+/// bottom that one would hide are drawn just above it. `plate` = the chosen force plate
+/// (bright edge). `layers` = whether this file's markers are shown (hidden ones are not drawn and
+/// cannot be clicked: no sticks, trail, names or asset tags either) and the files laid over it, at
+/// their frames: markers as rings and thin sticks under this file's, the first white, the second
+/// red (`theme::OVERLAY_COLORS`). Display only, never clicked.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     rect: Rect,
@@ -589,7 +589,7 @@ pub(crate) fn show_response(
         }
     });
     let stick_opacity = if anatomy.is_some() { 0.35 } else { 1. };
-    // Plan step 8: the laid-over file's sticks, thin white, under everything of this file.
+    // The laid-over files' sticks, thin, under everything of this file.
     if opts.sticks {
         for ((od, of), color) in layers.overlays.into_iter().zip(theme::OVERLAY_COLORS)
             .filter_map(|(source, color)| source.map(|source| (source, color))) {
@@ -810,8 +810,7 @@ pub(crate) fn show_response(
         FontId::proportional(13.0),
         theme::HUD_TEXT,
     );
-    let rate = if data.take.frame_rate > 0.0 { data.take.frame_rate } else { 100.0 };
-    let secs = (frame - data.start_frame) as f64 / rate;
+    let secs = seconds(frame, data.start_frame, valid_rate(data.take.frame_rate));
     let mid = pos2(rect.center().x, bottom_at(rect.center().x - 60.0, rect.center().x + 60.0));
     painter.text(
         mid + vec2(0.0, -10.0),
@@ -913,6 +912,35 @@ mod tests {
             radius.push(projected);
         }
         assert!((radius[0] / radius[1] - 8.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn time_over_the_scene_is_minutes_and_thousandths_from_the_first_frame() {
+        let clock = |rate: f64, start: i64, frame: i64| {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut take = crate::model::views::sample_take("scene.tak", &["M"]);
+            (take.frame_rate, take.start_frame) = (rate, start);
+            let data = ViewData::build(take);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    show(ui, rect, Rect::NOTHING, vec2(0.0, 0.0), &[], Some(&data), frame, &mut Camera::default(),
+                        &SceneOptions::default(), &BTreeSet::new(), None, None, None, None, false, None, Layers::default(), None);
+                });
+            });
+            let is_clock = |text: &str| text.len() == 9 && text.as_bytes()[2] == b':' && text.as_bytes()[5] == b'.';
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if is_clock(&text.galley.job.text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            }).expect("the time is on screen")
+        };
+        assert_eq!((clock(100.0, 0, 0), clock(100.0, 0, 9)), ("00:00.000".into(), "00:00.090".into()));
+        assert_eq!((clock(120.0, 0, 7), clock(0.1, 0, 9)), ("00:00.058".into(), "01:30.000".into()));
+        assert_eq!(clock(100.0, -5, 2), "00:00.070");
+        for unknown in [0.0, -120.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(clock(unknown, 0, 7), "00:00.070", "{unknown}");
+        }
     }
 
     #[test]

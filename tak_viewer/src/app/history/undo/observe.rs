@@ -1,7 +1,8 @@
 //! The state last recorded, and the comparison that finds what a person changed.
 use super::*;
+use super::records::{layout_document, layout_overlays};
 use crate::ui::panels::fold_keys;
-use tak_core::edit::{EditError, LabelKey};
+use tak_core::edit::EditError;
 
 /// What a person can change about a shown file, as last recorded (the view's own types).
 #[derive(Clone)]
@@ -10,15 +11,7 @@ pub(super) struct FileBase {
     file_id: usize,
     frame: i64,
     cam: Camera,
-    selected: BTreeSet<usize>,
-    order: Vec<usize>,
-    primary: Option<usize>,
-    /// The selected comment (v0.17.1).
-    picked: Option<u64>,
-    comments: crate::model::comment_selection::CommentSelection,
-    list_anchors: [panels::ListSelectionState; 2],
-    armed_label: Option<LabelKey>,
-    linked_pick: panels::LinkedLabelPick,
+    selection: Selection,
     range: Range,
     playback_controls: PlaybackControls,
     plate: Option<usize>,
@@ -34,14 +27,7 @@ impl FileBase {
             file_id: v.file_id,
             frame: v.pb.frame,
             cam: v.cam,
-            selected: v.selected.clone(),
-            order: v.ordered_selection(),
-            primary: v.primary,
-            picked: v.picked,
-            comments: v.comment_selection.clone(),
-            list_anchors: v.labels.list_selection.clone(),
-            armed_label: v.armed_label,
-            linked_pick: v.labels.linked_pick,
+            selection: v.selection(),
             range: v.range,
             playback_controls: v.pb.controls(),
             plate: v.plate,
@@ -65,8 +51,7 @@ impl TakViewerApp {
     /// The state now, all of it (first frame, or taken as it is).
     fn base_now(&self) -> Base {
         let views: [Option<FileBase>; MAX_VIEWS] = std::array::from_fn(|k| FileBase::of(&self.views[k]));
-        let ranges = std::array::from_fn(|k| self.views[k].range);
-        Base { layout: self.layout_now(ranges), views, options: Options::of(&self.settings), folders: Folders::of(&self.workspace, &self.explorer), sort: self.comment_sort }
+        Base { layout: self.layout_now(), views, options: Options::of(&self.settings), folders: Folders::of(&self.workspace, &self.explorer), sort: self.comment_sort }
     }
 
     /// Explicit list gestures share any layout action (plain overlay row click) in this gesture.
@@ -84,25 +69,13 @@ impl TakViewerApp {
         if let Some(base) = &mut self.history.base { base.layout.editor_selection = self.editor_selection.clone(); }
     }
 
-    /// Closing a playing view keeps the exact last displayed frame too. Snapshot only small
-    /// viewing state; files and buffers still retire off the drawing thread.
-    pub(in crate::app) fn remember_layout_spot(&mut self, slot: usize) {
+    /// A view about to close: the log tells which overlays it had, and a save that ends before the
+    /// next `observe` finds its file by the document (`rebind_saved_history`).
+    pub(in crate::app) fn remember_closing(&mut self, slot: usize) {
         let v = &self.views[slot];
         if let Some(base) = self.history.base.as_mut().filter(|b| b.layout.files[slot].as_deref() == v.target()) {
-            base.layout.spots[slot] = layout_spot(v);
-            base.layout.picked[slot] = if pending_view(v) { v.restore_picked.unwrap_or(None) } else { v.picked };
-            base.layout.comments[slot] = v.restore_comment_selection.clone().unwrap_or_else(|| v.comment_selection.clone());
-            base.layout.list_anchors[slot] = v.restore_list_anchors.clone().unwrap_or_else(|| v.labels.list_selection.clone());
-            base.layout.linked_picks[slot] = v.restore_linked_pick.unwrap_or(v.labels.linked_pick);
             base.layout.documents[slot] = layout_document(v);
-            base.layout.source_stamps[slot] = layout_source_stamp(v);
-            base.layout.edit_selections[slot] = layout_edit_selection(v);
-            base.layout.ranges[slot] = layout_range(v, v.range);
-            base.layout.playback_controls[slot] = layout_playback_controls(v);
             base.layout.overlays[slot] = layout_overlays(v).map(|path| path.map(Path::to_path_buf));
-            if let Some(file) = base.views[slot].as_mut().filter(|file| Some(file.file.as_path()) == v.target()) {
-                file.range = base.layout.ranges[slot];
-            }
         }
     }
 
@@ -140,19 +113,17 @@ impl TakViewerApp {
         }
         let mut file_parts = Vec::new();
         let mut app_parts = Vec::new();
-        // The document arrives after a markers-first open. Retain its handle in the existing
-        // layout snapshot, so a later close can restore it without a full data snapshot.
+        // The document arrives after a markers-first open. `rebind_saved_history` tells by it
+        // which files of the layout a save renamed.
         for k in 0..MAX_VIEWS {
             let v = &self.views[k];
             if base.layout.files[k].as_deref() == v.path() && v.edit_document.is_some()
                 && !base.layout.documents[k].as_ref().zip(v.edit_document.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
                 base.layout.documents[k] = v.edit_document.clone();
-                base.layout.source_stamps[k] = v.source_stamp.clone();
             }
         }
         let marker_edit = self.marker_edit();
         let frame_edit = self.frame_edit();
-        // Layout and files first: their "before" takes each file's range as last recorded.
         let quiet_layout = std::mem::take(&mut self.history.quiet_layout);
         let shape = dock::shape(&self.dock);
         let same_files = (0..MAX_VIEWS).all(|k| {
@@ -160,18 +131,8 @@ impl TakViewerApp {
             v.target() == base.layout.files[k].as_deref() && layout_overlays(v) == base.layout.overlays[k].each_ref().map(|path| path.as_deref()) && v.shown == base.layout.shown[k]
         });
         if shape != base.layout.shape || self.hidden != base.layout.hidden || !same_files {
-            let ranges = std::array::from_fn(|k| match &base.views[k] {
-                Some(b) if Some(b.file.as_path()) == self.views[k].target() => b.range,
-                _ => self.views[k].range,
-            });
-            let after = self.layout_now(ranges);
-            let mut before = std::mem::replace(&mut base.layout, after.clone());
-            for k in 0..MAX_VIEWS {
-                if let Some(b) = base.views[k].as_ref().filter(|b| Some(&b.file) == before.files[k].as_ref()) {
-                    before.ranges[k] = b.range;
-                    before.playback_controls[k] = b.playback_controls;
-                }
-            }
+            let after = self.layout_now();
+            let before = std::mem::replace(&mut base.layout, after.clone());
             if record && !quiet_layout {
                 app_parts.push(Part::Layout { before: Box::new(before), after: Box::new(after) });
             }
@@ -191,13 +152,11 @@ impl TakViewerApp {
                 if !v.fit_pending {
                     v.fresh = false;
                     base.views[k] = FileBase::of(v);
-                    if base.layout.files[k].as_deref() == v.path() { base.layout.edit_selections[k] = Some(v.edit_selection_state()); }
                 }
                 continue;
             }
             let Some(b) = base.views[k].as_mut().filter(|b| b.file_id == v.file_id) else {
                 base.views[k] = FileBase::of(v);
-                if base.layout.files[k].as_deref() == v.path() { base.layout.edit_selections[k] = Some(v.edit_selection_state()); }
                 continue;
             };
             let mut parts = Vec::new();
@@ -215,17 +174,10 @@ impl TakViewerApp {
             // The marker edit of a comment (v0.17.1): the selection is its draft until Enter
             // (one action with the comment) or Esc (put back), so it is not compared meanwhile.
             let drafting = marker_edit == Some((k, v.file_id));
-            let order = v.ordered_selection();
-            if !drafting && (v.selected != b.selected || order != b.order || v.primary != b.primary || v.picked != b.picked || v.comment_selection != b.comments || v.labels.list_selection != b.list_anchors || v.armed_label != b.armed_label || v.labels.linked_pick != b.linked_pick) {
-                let before = Selection { selected: std::mem::replace(&mut b.selected, v.selected.clone()), order: std::mem::replace(&mut b.order, order), primary: b.primary, comment: b.picked, comments: b.comments.clone(), list_anchors: b.list_anchors.clone(), armed_label: b.armed_label, linked_pick: b.linked_pick };
-                b.primary = v.primary;
-                b.picked = v.picked;
-                b.comments = v.comment_selection.clone();
-                b.list_anchors = v.labels.list_selection.clone();
-                b.armed_label = v.armed_label;
-                b.linked_pick = v.labels.linked_pick;
-                parts.push(Part::Selection { file: b.file.clone(), before, after: v.selection() });
-                if base.layout.files[k].as_deref() == v.path() { base.layout.edit_selections[k] = Some(v.edit_selection_state()); }
+            if !drafting && !v.selection_is(&b.selection) {
+                let after = v.selection();
+                let before = std::mem::replace(&mut b.selection, after.clone());
+                parts.push(Part::Selection { file: b.file.clone(), before, after });
             }
             if v.range != b.range {
                 parts.push(Part::Range { file: b.file.clone(), before: b.range, after: v.range });
@@ -254,21 +206,16 @@ impl TakViewerApp {
                 let before = std::mem::replace(&mut b.cells, after.clone());
                 // The first arrangement of a file is no action, and not the user's choice.
                 if before.layout.is_some() {
-                    let start = (record && before.layout != after.layout)
-                        .then(|| Box::new(graph_conveniences::remember(&mut self.settings, &mut self.graph_source, v)));
-                    parts.push(Part::GraphCells { file: b.file.clone(), before, after, start });
+                    if record && before.layout != after.layout {
+                        graph_conveniences::remember(&mut self.settings, &mut self.graph_source, v);
+                    }
+                    parts.push(Part::GraphCells { file: b.file.clone(), before, after });
                 }
             }
             if record {
                 file_parts.extend(parts.into_iter().map(|part| Part::View {
                     tab: base.layout.tab, slot: k, part: Box::new(part),
                 }));
-            }
-        }
-        for k in 0..MAX_VIEWS {
-            let v = &self.views[k];
-            if v.loading.is_none() && v.remote_loading.is_none() && base.layout.files[k].as_deref() == v.path() {
-                base.layout.spots[k] = v.spot();
             }
         }
         if !base.options.same(&self.settings) {
@@ -313,12 +260,8 @@ impl TakViewerApp {
                 parts.push(Part::Frame { file: file.clone(), before: b.frame, after: v.pb.frame });
                 b.frame = v.pb.frame;
             }
-            let before = Selection { selected: b.selected.clone(), order: b.order.clone(), primary: b.primary, comment: b.picked, comments: b.comments.clone(), list_anchors: b.list_anchors.clone(), armed_label: b.armed_label, linked_pick: b.linked_pick };
-            if before != now {
-                (b.selected, b.order, b.primary, b.picked, b.armed_label) = (now.selected.clone(), now.order.clone(), now.primary, now.comment, now.armed_label);
-                b.comments = now.comments.clone();
-                b.list_anchors = now.list_anchors.clone();
-                b.linked_pick = now.linked_pick;
+            if b.selection != now {
+                let before = std::mem::replace(&mut b.selection, now.clone());
                 parts.push(Part::Selection { file, before, after: now });
             }
         }
@@ -340,7 +283,7 @@ impl TakViewerApp {
     }
 
     fn commit_marker_edit_ref(&mut self, slot: usize, patch: &Arc<EditPatch>) -> Result<(), EditError> {
-        let explicit_remote_probe=self.remote_write_probe && self.views.get(slot).is_some_and(|view|view.remote.is_some());
+        let explicit_remote_probe=self.remote.write_probe && self.views.get(slot).is_some_and(|view|view.remote.is_some());
         if self.no_persist && !explicit_remote_probe && !self.label_shot_in_progress(slot)
             && !self.edit_benchmark_view(slot)
         {

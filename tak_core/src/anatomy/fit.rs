@@ -8,19 +8,6 @@ pub(super) const HEAD: [&str; 4] = ["LFHD", "RFHD", "LBHD", "RBHD"];
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Sample {
     pub markers: BTreeMap<String, [f64; 3]>,
-    pub centres: BTreeMap<String, [f64; 3]>,
-    /// Rotation matrices in row order, columns left/up/front.
-    pub axes: BTreeMap<String, [[f64; 3]; 3]>,
-}
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub struct MarkerAttachment {
-    pub local: [f64; 3],
-}
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub struct Skeleton {
-    /// Motive local coordinates after parity correction (as in extract_people.py).
-    pub markers: BTreeMap<String, MarkerAttachment>,
-    pub offsets: BTreeMap<String, [f64; 3]>,
 }
 #[derive(Clone, Deserialize)]
 struct AxisSpec {
@@ -73,7 +60,6 @@ pub struct Fitted {
     pub places: Vec<[f64; 3]>,
     pub turns: Vec<[[f64; 3]; 3]>,
     pub head_beyond_neck_m: f64,
-    seed: landmark::Seed,
 }
 
 /// Supporting points are selected on the immutable originals. A synthetic point
@@ -142,10 +128,7 @@ impl Subject {
     pub fn new(
         model: Model,
         standing: Sample,
-        _skeleton: Skeleton,
         mass: Option<f64>,
-        _knee_width: Option<f64>,
-        _ankle_width: Option<f64>,
         lower_only: bool,
     ) -> Result<Self, String> {
         let spec: RigSpec =
@@ -304,31 +287,17 @@ impl Subject {
         (q, World { r, t }, visible)
     }
 
+    /// The pose of one frame. It depends on that frame alone, so any order of frames gives the same poses.
     pub fn pose(&self, f: &Sample) -> Fitted {
-        self.pose_seeded(f, None)
+        self.pose_profiled(f, || {})
     }
 
-    pub fn pose_seeded(&self, f: &Sample, previous: Option<&Fitted>) -> Fitted {
-        self.pose_seeded_profiled(f, previous, || {})
-    }
-
-    /// Mark the boundary between the fit and the display-pose finishing work.
-    pub fn pose_seeded_profiled(
-        &self,
-        f: &Sample,
-        previous: Option<&Fitted>,
-        fitted: impl FnOnce(),
-    ) -> Fitted {
-        let state = self.fit.pose(f, previous.map(|p| &p.seed));
+    /// `fitted` marks the boundary between the fit and the display-pose finishing work.
+    pub fn pose_profiled(&self, f: &Sample, fitted: impl FnOnce()) -> Fitted {
+        let state = self.fit.pose(f);
         fitted();
         let (q, world, visible) = self.world(&state);
         self.finish_pose(q, world, visible, state)
-    }
-
-    /// Diagnostic callers with a previous observation can build its seed here.
-    pub fn pose_after(&self, f: &Sample, previous: Option<&Sample>) -> Fitted {
-        let previous = previous.map(|p| self.pose(p));
-        self.pose_seeded(f, previous.as_ref())
     }
 
     pub fn standing_pose(&self) -> &Fitted {
@@ -476,7 +445,6 @@ impl Subject {
             places: w.t.iter().map(|v| v.0).collect(),
             turns: q.iter().map(|r| r.0).collect(),
             head_beyond_neck_m: state.head_slide.norm(),
-            seed: state.seed,
         }
     }
     fn skin_point(&self, vertex: u32, world: &World) -> V {

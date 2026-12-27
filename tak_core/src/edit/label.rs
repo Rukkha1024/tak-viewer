@@ -99,21 +99,6 @@ pub fn next_label_in_order(
     Ok(order.get(at + 1).copied())
 }
 
-/// Existing phase-1 interface. Use `LabelEditor::{label_with_outcome, unlabel_with_outcome}`
-/// when the caller needs skip reasons and the explicit increment result.
-pub trait LabelOperations {
-    fn label(
-        &self,
-        input: &DocumentSnapshot,
-        request: &LabelRequest,
-    ) -> Result<Option<EditPatch>, EditError>;
-    fn unlabel(
-        &self,
-        input: &DocumentSnapshot,
-        request: &UnlabelRequest,
-    ) -> Result<Option<EditPatch>, EditError>;
-}
-
 /// Proof for creating nodes, obtained off-thread from this document's exact original streams.
 /// Phase 1 retains record fragments but does not retain or prove the complete node suffix, so
 /// creation is refused unless the caller supplies and validates both complete source streams.
@@ -1332,16 +1317,17 @@ impl<'a> LabelEditor<'a> {
             already_assigned: false,
         })
     }
-}
-impl LabelOperations for LabelEditor<'_> {
-    fn label(
+
+    /// `label_with_outcome` without the skip reasons and the increment result.
+    pub fn label(
         &self,
         input: &DocumentSnapshot,
         request: &LabelRequest,
     ) -> Result<Option<EditPatch>, EditError> {
         Ok(self.label_with_outcome(input, request)?.patch)
     }
-    fn unlabel(
+    /// `unlabel_with_outcome` without the skip reasons.
+    pub fn unlabel(
         &self,
         input: &DocumentSnapshot,
         request: &UnlabelRequest,

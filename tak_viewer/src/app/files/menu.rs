@@ -2,6 +2,7 @@
 
 use crate::app::*;
 use crate::app::history::undo::Part;
+use crate::app::hotkeys::Stroke;
 use crate::storage::file_ops::{self, Op};
 use crate::storage::take_progress::{Pick, State, Target};
 use crate::ui::explorer::{Clipboard, EditKind};
@@ -13,6 +14,36 @@ pub(in crate::app) struct ProgressRead {
     picks: Vec<Pick>,
     after: State,
     total: usize,
+}
+
+/// Ctrl+C, X and V. The window backend sends Copy, Cut and Paste events in place of the presses.
+#[derive(Default)]
+pub(in crate::app) struct ClipboardKeys {
+    pub copy: Option<Stroke>,
+    pub cut: Option<Stroke>,
+    pub paste: Option<Stroke>,
+    /// The `V` key went up, with its stroke only when Ctrl alone was held. An empty clipboard
+    /// sends no Paste event, only this.
+    pub v_up: Option<Option<Stroke>>,
+}
+
+pub(in crate::app) fn clipboard_keys(ctx: &egui::Context) -> ClipboardKeys {
+    let mut taken = ClipboardKeys::default();
+    keys::take_events(ctx, |event| {
+        let stroke = keys::stroke_that_ran(event);
+        match event {
+            egui::Event::Copy => taken.copy = stroke,
+            egui::Event::Cut => taken.cut = stroke,
+            egui::Event::Paste(_) => taken.paste = stroke,
+            egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
+                let ctrl = (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift;
+                taken.v_up = Some(stroke.filter(|_| ctrl));
+            }
+            _ => return None,
+        }
+        Some(())
+    });
+    taken
 }
 
 impl TakViewerApp {
@@ -153,12 +184,8 @@ impl TakViewerApp {
         }
         let total = paths.len() + remote.len();
         let after = State(Some(value));
-        let (tx, local) = std::sync::mpsc::channel();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(paths.into_iter().filter_map(|path| crate::storage::take_progress::read_pick(path, after)).collect());
-            wake.request_repaint();
-        });
+        let local = work_queue::spawn(ctx, move ||
+            paths.into_iter().filter_map(|path| crate::storage::take_progress::read_pick(path, after)).collect());
         self.explorer_progress_read = Some(ProgressRead { local: Some(local), remote: remote.into(), picks: vec![], after, total });
     }
 
@@ -174,7 +201,7 @@ impl TakViewerApp {
         }
         for _ in 0..read.remote.len().min(8) {
             let (location, before) = read.remote.pop_front().unwrap();
-            match before.map(|value| Some(Some(value))).unwrap_or_else(|| self.ssh.queued_progress(&location)) {
+            match before.map(|value| Some(Some(value))).unwrap_or_else(|| self.remote.manager.queued_progress(&location)) {
                 Some(Some(before)) => read.picks.push(Pick {
                     target: Target::Remote(location), before, after: read.after, stamp: None,
                 }),
@@ -203,8 +230,8 @@ impl TakViewerApp {
             return;
         }
         let hit = |key, ctrl, shift, alt| exact_key(ctx, key, ctrl, shift, alt);
-        let all = hit(Key::A, true, false, false);
-        let clear = hit(Key::Escape, false, false, false);
+        let all = hit(Key::A, true, false, false).is_some();
+        let clear = hit(Key::Escape, false, false, false).is_some();
         if all || clear {
             let before = self.explorer.selection.clone();
             if all && !clear {
@@ -216,36 +243,20 @@ impl TakViewerApp {
             }
             self.record_workspace_selection(before);
         }
-        let mut clipboard_events = [false; 4];
-        let mut released_with_command = false;
-        ctx.input_mut(|input| input.events.retain(|event| {
-            let index = match event {
-                egui::Event::Copy => 0,
-                egui::Event::Cut => 1,
-                egui::Event::Paste(_) => 2,
-                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
-                    released_with_command = (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift;
-                    3
-                }
-                _ => return true,
-            };
-            clipboard_events[index] = true;
-            false
-        }));
-        let [copy, cut, paste_event, paste_released] = clipboard_events;
-        let paste_pressed = paste_event || hit(Key::V, true, false, false);
-        let paste = paste_pressed || (released_with_command && !self.explorer_paste_seen);
-        self.explorer_paste_seen = !paste_released && (self.explorer_paste_seen || paste_pressed);
-        let command = if hit(Key::Enter, true, false, false) { Command::Beside }
-            else if hit(Key::Enter, false, false, false) { Command::Open }
-            else if hit(Key::F2, false, false, false) { Command::Rename }
-            else if hit(Key::Delete, false, false, false) { Command::Delete }
-            else if hit(Key::C, false, true, true) { Command::CopyPath }
-            else if hit(Key::R, false, true, true) { Command::ShowFiles }
-            else if hit(Key::F, false, true, true) { Command::Find }
-            else if cut || hit(Key::X, true, false, false) { Command::Cut }
-            else if copy || hit(Key::C, true, false, false) { Command::Copy }
-            else if paste { Command::Paste }
+        let ClipboardKeys { copy, cut, paste: pasted, v_up } = clipboard_keys(ctx);
+        let paste_pressed = pasted.or_else(|| hit(Key::V, true, false, false));
+        let paste = paste_pressed.or_else(|| v_up.flatten().filter(|_| !self.explorer_paste_seen));
+        self.explorer_paste_seen = v_up.is_none() && (self.explorer_paste_seen || paste_pressed.is_some());
+        let command = if hit(Key::Enter, true, false, false).is_some() { Command::Beside }
+            else if hit(Key::Enter, false, false, false).is_some() { Command::Open }
+            else if hit(Key::F2, false, false, false).is_some() { Command::Rename }
+            else if hit(Key::Delete, false, false, false).is_some() { Command::Delete }
+            else if hit(Key::C, false, true, true).is_some() { Command::CopyPath }
+            else if hit(Key::R, false, true, true).is_some() { Command::ShowFiles }
+            else if hit(Key::F, false, true, true).is_some() { Command::Find }
+            else if cut.or_else(|| hit(Key::X, true, false, false)).is_some() { Command::Cut }
+            else if copy.or_else(|| hit(Key::C, true, false, false)).is_some() { Command::Copy }
+            else if paste.is_some() { Command::Paste }
             else { return };
         let paths = if let Some(folder) = &self.explorer.focused_folder {
             if !matches!(command, Command::Find | Command::Paste | Command::CopyPath | Command::ShowFiles) { return; }

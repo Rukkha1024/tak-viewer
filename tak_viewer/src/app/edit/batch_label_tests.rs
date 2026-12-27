@@ -14,7 +14,7 @@ fn fixture() -> (View, EditDocument, PreparedSession) {
     let (input, take) = PreparedInput::read_from_path(&path).unwrap();
     let session = PreparedSession {
         creation: Arc::new(CreationStreams::read_from_path(&path).unwrap()),
-        _original_version: None, current_version: None, rescue: None,
+        current_version: None, rescue: None,
     };
     let mut doc = EditDocument::unloaded(path);
     doc.install_prepared(doc.revision(), input).unwrap();

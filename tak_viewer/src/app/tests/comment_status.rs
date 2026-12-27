@@ -48,7 +48,7 @@ fn command_runs_read_comment_files_but_never_write_them() {
     app.delete_comment(&ctx, 0, 1);
     frame_with(&ctx, &mut app, vec![]);
     assert_eq!(ids(&app), vec![1, 2]);
-    assert!(app.comment_writer.is_none());
+    assert!(app.comments.writer.is_none());
     assert_eq!(std::fs::read(dir.join("a.takm")).unwrap(), before);
     // A screenshot run is a command run too.
     let shot = AutoShot { out: PathBuf::from("x.png"), output: Default::default(), frame: None, select: None, plate: None, range: None, working_range: None, reverse_playing: false, menu_capture: false, edit_tools: false, edit_pattern: false, edit_layout: 0, labeling_link: false, comments: false, pick_comment: None, edit_comment: None, comment_types: false, c3d_export: false, type_strip: None, overlays: vec![], hide: vec![], hover: None, scene_view: None, scene_follow: false, stage: 0 };

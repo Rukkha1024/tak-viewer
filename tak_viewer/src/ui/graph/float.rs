@@ -190,7 +190,7 @@ pub struct Graph<'a> {
     pub last: i64,
     pub frame: i64,
     pub selection: Option<(i64, i64)>,
-    /// Comment bands behind the lanes (marker graph, step 6; empty for a plate graph).
+    /// Comment bands behind the lanes (marker graph; empty for a plate graph).
     pub spans: &'a [graph::Span],
     /// v0.27.0, a marker graph of several markers: their names, shown in the name tag instead of
     /// `name` (`multi_tag`). Empty = one marker or a plate: the tag as before.
@@ -363,6 +363,7 @@ fn plain_tag_w(name_w: f32) -> f32 {
 }
 
 /// Width of the name tag with its buttons.
+#[cfg(test)]
 fn full_tag_w(kind: Kind, name_w: f32) -> f32 {
     plain_tag_w(name_w) + kind.button_ws().iter().map(|w| w + BTN_GAP).sum::<f32>()
 }
@@ -418,16 +419,11 @@ fn panel_icon(p: &egui::Painter, r: Rect, color: Color32) {
 
 /// ▼ (fold) on the open graph, ▲ (unfold) on the folded tag.
 fn fold_icon(p: &egui::Painter, r: Rect, color: Color32, open: bool) {
-    let (c, s) = (r.center(), if open { 1.0 } else { -1.0 });
-    p.add(Shape::convex_polygon(vec![c + vec2(-4.0, -2.5 * s), c + vec2(4.0, -2.5 * s), c + vec2(0.0, 3.0 * s)], color, Stroke::NONE));
+    theme::triangle(p, r.center(), if open { theme::Arrow::Down } else { theme::Arrow::Up }, color);
 }
 
-/// ✕ painted as two lines (the font may not have it).
 fn close_icon(p: &egui::Painter, r: Rect, color: Color32) {
-    let x = Rect::from_center_size(r.center(), Vec2::splat(7.0));
-    let stroke = Stroke::new(1.3_f32, color);
-    p.line_segment([x.left_top(), x.right_bottom()], stroke);
-    p.line_segment([x.right_top(), x.left_bottom()], stroke);
+    theme::paint_cross(p, r.center(), 3.5, true, Stroke::new(1.3_f32, color));
 }
 
 /// "줄" and a small ▼ (painted: the font may not have it): opens the list of lanes.
@@ -868,5 +864,20 @@ mod tests {
         for kind in [M, plate(LaneSet::default())] {
             assert_eq!(open_rect(kind, &bad, AREA), open_rect(kind, &GraphBox::default(), AREA));
         }
+    }
+
+    #[test]
+    fn title_marks_keep_their_points() {
+        let place = Rect::from_center_size(pos2(20.25, 10.0), vec2(16.0, 16.0));
+        let triangle = |points: [Pos2; 3]| Shape::convex_polygon(points.to_vec(), theme::TEXT, Stroke::NONE);
+        assert_eq!(theme::drawn(|ui| fold_icon(ui.painter(), place, theme::TEXT, true)),
+            [triangle([pos2(16.25, 7.5), pos2(24.25, 7.5), pos2(20.25, 13.0)])], "open: down");
+        assert_eq!(theme::drawn(|ui| fold_icon(ui.painter(), place, theme::TEXT, false)),
+            [triangle([pos2(16.25, 12.5), pos2(24.25, 12.5), pos2(20.25, 7.0)])], "folded: up");
+        let stroke = Stroke::new(1.3_f32, theme::TEXT);
+        assert_eq!(theme::drawn(|ui| close_icon(ui.painter(), place, theme::TEXT)), [
+            Shape::line_segment([pos2(16.75, 6.5), pos2(23.75, 13.5)], stroke),
+            Shape::line_segment([pos2(23.75, 6.5), pos2(16.75, 13.5)], stroke),
+        ]);
     }
 }

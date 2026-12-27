@@ -1,18 +1,13 @@
 //! Fileless editor and panes. No view data, playback, or editing controls are drawn here.
 
 use super::{dock::Pane, theme};
-use eframe::egui::{self, FontId, RichText, Sense, Ui};
+use eframe::egui::{self, FontId, RichText, Ui};
 
 pub const EDITOR_HINT: &str = "Open a file from the Explorer (or drop a .tak, .takm or .c3d here)";
 pub const REOPEN_HINT: &str = "Ctrl+Shift+T   Reopen the last closed view or tab";
 
 /// Keep a neutral editor canvas when the last file is closed, without a 3D scene or deck.
-pub fn editor(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-    editor_at(ui, rect);
-}
-
-/// Cover the empty dock leaf's otherwise-unused internal tab row too.
+/// `rect` covers the empty dock leaf's otherwise-unused internal tab row too.
 pub fn editor_at(ui: &Ui, rect: egui::Rect) {
     let mut painter = ui.painter().clone();
     painter.set_clip_rect(rect.intersect(ui.ctx().screen_rect()));
@@ -69,7 +64,7 @@ mod tests {
                         .frame(egui::Frame::none())
                         .show(ctx, |ui| {
                             canvas = ui.available_rect_before_wrap();
-                            editor(ui);
+                            editor_at(ui, canvas);
                         });
                 },
             );

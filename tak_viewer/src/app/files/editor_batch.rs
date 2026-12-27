@@ -231,7 +231,7 @@ impl TakViewerApp {
         let Some(owner) = pending.current.filter(|owner| owner.slot == slot) else { return false };
         pending.discards.insert(owner);
         self.dirty_prompt = None;
-        if self.overlay_owner_scope { self.finish_overlay_dirty_bridge(ctx); }
+        if self.overlay_owner_scope { self.finish_overlay_dirty_bridge(); }
         else { self.advance_editor_batch(ctx); }
         true
     }

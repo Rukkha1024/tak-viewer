@@ -3,7 +3,7 @@ use super::curves::{Drawn, DrawnLane, Map, COLUMN_W};
 use super::Curve;
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 
-/// The hit rule (orchestrator's choice, user not asked yet): a curve is under the mouse when it
+/// The hit rule (`docs/behavior_graphs.md`): a curve is under the mouse when it
 /// passes within this many points (vertically) of the pointer at the pointer's x, in the lane
 /// under the pointer; the nearest wins, ties go to the earlier marker.
 pub const HOVER_REACH: f32 = 5.0;

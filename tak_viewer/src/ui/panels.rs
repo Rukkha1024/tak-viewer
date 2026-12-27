@@ -21,7 +21,7 @@ use super::{
         Lane,
     },
     playback::{
-        block_row_rect, blocks, blocks_flat, deck_is_wide, frame_at_x, heat_columns, ordered_range, x_of_frame,
+        block_row_rect, blocks, blocks_flat, deck_is_wide, frame_at_x, heat_columns, x_of_frame,
         BlockCache, HeatCache, BAND_H, BAND_ROWS, BLOCK_MIN_W, DECK_H, SEEK_H, TIMELINE_H, WIDE_DECK_MIN,
     },
 };
@@ -30,7 +30,6 @@ use {eframe::egui::Id, std::path::Path, tak_core::comments::Comments, tak_core::
 
 /// User action produced by a pane.
 pub enum Action {
-    Select { marker: usize, additive: bool },
     GotoFrame(i64),
     /// GRAPH pane button "3D 위로": the graph floats over the 3D views again.
     GraphOver3d,
@@ -244,7 +243,7 @@ pub(crate) const LABELS_TWO_COL_MIN: f32 = 260.0;
 
 impl LabelsState {
     /// New file: Unlabeled collapsed by default (Motive default layout shows labeled only).
-    pub fn reset(&mut self, data: &ViewData, _file_id: usize) {
+    pub fn reset(&mut self, data: &ViewData) {
         self.collapsed.clear();
         self.filter.clear();
         self.scroll_to = None;
@@ -412,6 +411,18 @@ mod lane_tests {
         assert_eq!(s.runs.as_slice(), &[vec![[10.0, 1.0]]]);
         assert_eq!(s.gaps.as_slice(), &[(11, 12)]);
         assert_eq!(merged([&[(1, 3), (8, 9)][..], &[(2, 5), (6, 6), (12, 12)][..]].into_iter()), vec![(1, 6), (8, 9), (12, 12)]);
+    }
+
+    #[test]
+    fn missing_frames_of_several_markers_join_when_no_frame_is_between() {
+        let last = i64::from(u32::MAX);
+        let one = |list: &[(i64, i64)]| merged([list].into_iter());
+        assert_eq!(one(&[(4, 5), (0, 2), (3, 3)]), [(0, 5)], "touching, in any order");
+        assert_eq!(one(&[(0, 2), (4, 5)]), [(0, 2), (4, 5)], "one frame between");
+        assert_eq!(one(&[(0, 9), (2, 3), (9, 9)]), [(0, 9)], "inside another");
+        assert_eq!(one(&[(-4, -1), (0, 0), (last - 1, last - 1), (last, last)]), [(-4, 0), (last - 1, last)]);
+        assert_eq!(one(&[(7, 7)]), [(7, 7)]);
+        assert!(merged(std::iter::empty()).is_empty() && one(&[]).is_empty());
     }
 
     #[test]

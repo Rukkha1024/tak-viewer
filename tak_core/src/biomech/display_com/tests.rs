@@ -216,7 +216,7 @@ fn sample_people_open_without_the_full_read_fallback() {
 #[test]
 fn unlabel_rebuild_and_undo_change_only_the_overlaid_result() {
     use crate::edit::{
-        label::{CreationStreams, LabelEditor, LabelOperations, LabelScope, UnlabelRequest},
+        label::{CreationStreams, LabelEditor, LabelScope, UnlabelRequest},
         EditDocument, PreparedInput,
     };
     use crate::view_data::ViewData;

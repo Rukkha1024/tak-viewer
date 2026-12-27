@@ -14,6 +14,7 @@ mod menus;
 mod pictures;
 mod scene_tab;
 mod settings;
+mod windows;
 
 // Moved to the parts and still named through `app`.
 pub use self::bench::BenchState;
@@ -21,8 +22,10 @@ pub use self::settings::Settings;
 #[cfg(test)]
 pub use self::bench::BenchView;
 use self::comment::{Hold, TypeStrip};
-use self::files::open::{OPEN_FILTERS, push_recent};
-use self::input::keys::exact_key;
+use self::files::open::push_recent;
+#[cfg(test)]
+use self::files::open::OPEN_FILTERS;
+use self::input::keys::{self, exact_key, loose_key};
 use self::layout::panes::{ClosedLayoutView, LayoutRuntime};
 use self::menus::CHANGE_NOTE_S;
 use self::scene_tab::OrbitFrame;
@@ -44,11 +47,11 @@ use crate::ui::playback::{self, DeckAction};
 use crate::ui::scene::{self, SceneOptions};
 use crate::ui::theme;
 use crate::model::views::{self, Change, Spot, View, MAX_OPEN_FILES, MAX_VIEWS};
-use crate::platform::work_queue::drop_later;
+use crate::platform::work_queue::{self, drop_later};
 use crate::command::window::{self as window_command, StartupTab};
 
 use self::input::escape;
-use self::graphs::conveniences as graph_conveniences;
+use self::graphs::pane as graph_conveniences;
 
 use self::history::undo;
 use undo::History;
@@ -79,10 +82,10 @@ use self::edit::scene_menu as scene_marker_menu;
 use self::layout::tabs as layout_tabs;
 use self::layout::controller as layout_controller;
 use self::layout::hidden_work;
+use self::layout::view_walk;
 #[cfg(test)]
 use self::input::desktop_drop;
 use self::layout::window_launch;
-use self::input::scene_modes;
 mod anatomy;
 use crate::storage::workspace::{self, AddRoot, Workspace, MAX_ROOTS};
 use eframe::egui::{self, Key, Modifiers, RichText};
@@ -102,14 +105,63 @@ const OTHERS_CHECK: Duration = Duration::from_secs(5);
 /// so it does not sit exactly on top of the first one.
 const NEW_WINDOW_SHIFT: f32 = 40.0;
 
+struct AppRemote {
+    manager: crate::storage::ssh::SshManager,
+    sources: std::collections::HashMap<PathBuf, crate::storage::ssh::RemoteLocation>,
+    cache: std::collections::VecDeque<remote_ui::Cached>,
+    reads: std::collections::HashMap<u64, remote_ui::RemoteRead>,
+    next_frame: Vec<crate::storage::ssh::SshEvent>,
+    edits: std::collections::HashMap<tak_core::edit::DocumentId, remote_ui::RemoteEdits>,
+    write_probe: bool,
+    probe_row: Option<crate::storage::ssh::SshAction>,
+    probe_frame: Option<i64>,
+    demo_applied: bool,
+}
+
+struct AppComments {
+    /// Appends comment events on its own thread (started with the first comment).
+    writer: Option<comments::Writer>,
+    writer_start: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    writer_start_error: Option<String>,
+    waiting: Vec<(usize, PathBuf, Vec<Event>)>,
+    failed: Vec<(usize, PathBuf, Event)>,
+    batches: Vec<comment_multi::PendingBatch>,
+    outstanding: usize,
+}
+
+struct AppAnatomy {
+    driver: Option<crate::anatomy::driver::Driver>,
+    panel: crate::anatomy::panel::Panel,
+    cli_pick: Option<String>,
+    cli_hide: Option<&'static str>,
+    cli_expand: bool,
+    show_about: bool,
+}
+
+struct AppWindow {
+    /// This window in the open-window list (`instances.rs`). None for command line runs.
+    registration: Option<Registration>,
+    control: Option<crate::platform::control::Inbox>,
+    registry_checked: Option<Instant>,
+    /// Named-file launches read settings but never write back their temporary layout.
+    settings_read_only: bool,
+    launch: Option<window_launch::LaunchProgress>,
+    failures: BTreeMap<(layout_tabs::TabId, usize), crate::platform::instances::WindowView>,
+    /// Another viewer window is open: no periodic save; the last window to close saves.
+    others_open: bool,
+    /// When `others_open` was last checked.
+    others_checked: Option<Instant>,
+    /// Move the window a little once it exists (another window was open at start).
+    shift_on_open: bool,
+    /// Counts saves; part of the value under `SAVED_KEY`.
+    settings_saves: u64,
+    /// Window title last sent.
+    title_shown: String,
+}
+
 pub struct TakViewerApp {
     orbit: Option<OrbitFrame>,
-    anatomy_driver: Option<crate::anatomy::driver::Driver>,
-    anatomy_panel: crate::anatomy::panel::Panel,
-    anatomy_cli_pick: Option<String>,
-    anatomy_cli_hide: Option<&'static str>,
-    anatomy_cli_expand: bool,
-    show_anatomy_about: bool,
+    anatomy: AppAnatomy,
     /// The 3D views by slot; the ones on screen are the `Pane::View` tabs in `dock`.
     views: [View; MAX_VIEWS],
     marker_ui: [marker_edit::MarkerUi; MAX_VIEWS],
@@ -149,8 +201,6 @@ pub struct TakViewerApp {
     /// An Explorer file let go over a 3D view this frame: (view, where in it, file).
     file_drop: Option<(usize, dock::DropZone, PathBuf)>,
     desktop_hover: crate::platform::desktop_drop::Hover,
-    /// Window title last sent.
-    title_shown: String,
     /// Pane area of the last frame (where new views are placed).
     dock_area: egui::Rect,
     settings: Settings,
@@ -176,17 +226,8 @@ pub struct TakViewerApp {
     command_output: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     label_shot: label_shot::Progress,
     workspace: Workspace,
-    ssh: crate::storage::ssh::SshManager,
-    ssh_sources: std::collections::HashMap<PathBuf, crate::storage::ssh::RemoteLocation>,
-    ssh_cache: std::collections::VecDeque<remote_ui::Cached>,
-    ssh_reads: std::collections::HashMap<u64, remote_ui::RemoteRead>,
-    ssh_next_frame: Vec<crate::storage::ssh::SshEvent>,
-    remote_edits: std::collections::HashMap<tak_core::edit::DocumentId, remote_ui::RemoteEdits>,
-    remote_write_probe: bool,
+    remote: AppRemote,
     ssh_note: Option<(String, f64)>,
-    ssh_probe_row: Option<crate::storage::ssh::SshAction>,
-    ssh_probe_frame: Option<i64>,
-    ssh_demo_applied: bool,
     explorer: ExplorerState,
     /// Pane layout (saved into `settings.layout` on save).
     dock: DockState<Pane>,
@@ -214,17 +255,9 @@ pub struct TakViewerApp {
     /// What the static dialog answers next.
     #[cfg(test)]
     test_static_answer: Option<PathBuf>,
-    /// Appends comment events on its own thread (started with the first comment).
-    comment_writer: Option<comments::Writer>,
-    comment_registration: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
-    comment_registration_error: Option<String>,
-    comment_waiting: Vec<(usize, PathBuf, Vec<Event>)>,
-    comment_failed: Vec<(usize, PathBuf, Event)>,
-    comment_batches: Vec<comment_multi::PendingBatch>,
+    comments: AppComments,
     editor_selection: crate::ui::explorer::open_editors::EditorSelection,
     editor_batch: editor_batch::EditorBatchState,
-    comment_outstanding: usize,
-    exit_waiting_comments: bool,
     /// A playback bar's comment request this frame: (view, what), applied after drawing.
     deck_action: Option<(usize, DeckAction)>,
     /// `M` is being held: a comment from its start frame to the frame where it goes up.
@@ -256,7 +289,7 @@ pub struct TakViewerApp {
     /// after drawing).
     type_strip: Option<TypeStrip>,
     strip_pick: Option<String>,
-    /// Why a file could not be laid over a view (plan step 7, plain Korean) and when: shown in
+    /// Why a file could not be laid over a view (plain Korean) and when: shown in
     /// the status bar for a few seconds (`app/overlay/mod.rs`).
     overlay_note: Option<(String, f64)>,
     /// A click on a view's overlay name tag this frame: (view, which file, ✕), applied after
@@ -309,22 +342,7 @@ pub struct TakViewerApp {
     /// A lane picture was still being made or waited for its turn in the frame before
     /// (`graph::start_frame`), so a graph on screen is not complete yet; `--screenshot` waits.
     pub graph_put_off: bool,
-    /// This window in the open-window list (`instances.rs`). None for command line runs.
-    registration: Option<Registration>,
-    control: Option<crate::platform::control::Inbox>,
-    registry_checked: Option<Instant>,
-    /// Named-file launches read settings but never write back their temporary layout.
-    only: bool,
-    launch: Option<window_launch::LaunchProgress>,
-    window_failures: BTreeMap<(layout_tabs::TabId, usize), crate::platform::instances::WindowView>,
-    /// Another viewer window is open: no periodic save; the last window to close saves.
-    others_open: bool,
-    /// When `others_open` was last checked.
-    others_checked: Option<Instant>,
-    /// Move the window a little once it exists (another window was open at start).
-    shift_window: bool,
-    /// Counts saves; part of the value under `SAVED_KEY`.
-    saves: u64,
+    window: AppWindow,
 }
 
 impl TakViewerApp {
@@ -335,7 +353,7 @@ impl TakViewerApp {
         }
         let interactive = auto.is_none() && capture_plan.is_none();
         let mut app = Self::build_window(&cc.egui_ctx, cc.storage, initial, auto, capture_plan, startup);
-        if interactive { app.control = Some(crate::platform::control::Inbox::start(&cc.egui_ctx)); }
+        if interactive { app.window.control = Some(crate::platform::control::Inbox::start(&cc.egui_ctx)); }
         #[cfg(windows)] app.desktop_hover.set_window(cc);
         app
     }
@@ -343,17 +361,17 @@ impl TakViewerApp {
     /// A window the user works in (not a command line run): remember its open-window entry.
     /// `others_at_start` = another window was already open (this one moves aside once).
     pub fn set_registration(&mut self, registration: Option<Registration>, others_at_start: bool) {
-        self.registration = registration;
-        self.others_open = others_at_start;
-        self.others_checked = Some(Instant::now());
-        self.shift_window = others_at_start;
+        self.window.registration = registration;
+        self.window.others_open = others_at_start;
+        self.window.others_checked = Some(Instant::now());
+        self.window.shift_on_open = others_at_start;
     }
 
     /// The window the user works in: WORKSPACE follows the disk (folder watcher thread,
     /// `workspace.rs`). Command runs never call this.
     pub fn start_folder_watch(&mut self) {
         self.workspace.start_watch();
-        self.ssh.discover_hosts();
+        self.remote.manager.discover_hosts();
     }
 
     #[cfg(test)]
@@ -373,18 +391,18 @@ impl TakViewerApp {
 
     /// Look for other open windows every few seconds; move a new window off the first one.
     fn watch_other_windows(&mut self, ctx: &egui::Context) {
-        if let Some(r) = &self.registration {
+        if let Some(r) = &self.window.registration {
             let now = Instant::now();
-            if self.others_checked.map_or(true, |t| now.duration_since(t) >= OTHERS_CHECK) {
-                self.others_open = r.others_alive();
-                self.others_checked = Some(now);
+            if self.window.others_checked.map_or(true, |t| now.duration_since(t) >= OTHERS_CHECK) {
+                self.window.others_open = r.others_alive();
+                self.window.others_checked = Some(now);
             }
         }
-        if self.shift_window {
+        if self.window.shift_on_open {
             if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
                 let to = rect.min + egui::vec2(NEW_WINDOW_SHIFT, NEW_WINDOW_SHIFT);
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(to));
-                self.shift_window = false;
+                self.window.shift_on_open = false;
             }
         }
     }
@@ -433,18 +451,19 @@ impl TakViewerApp {
             settings.workspace_names.clear();
         }
         let (mut dock, mut hidden) = settings.take_layout();
-        const RESET_PANELS_ON_START: bool = true;
-        if RESET_PANELS_ON_START { settings.reset_panels(&mut dock, &mut hidden); }
+        settings.reset_panels(&mut dock, &mut hidden);
         let settings_python = settings.ssh_python.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         let settings_ssh = settings.ssh_platforms.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         let mut app = TakViewerApp {
             orbit: None,
-            anatomy_driver: None,
-            anatomy_panel: Default::default(),
-            anatomy_cli_pick: None,
-            anatomy_cli_hide: crate::anatomy::driver::hide(),
-            anatomy_cli_expand: crate::anatomy::driver::expand().is_some(),
-            show_anatomy_about: crate::anatomy::driver::about_open(),
+            anatomy: AppAnatomy {
+                driver: None,
+                panel: Default::default(),
+                cli_pick: None,
+                cli_hide: crate::anatomy::driver::hide(),
+                cli_expand: crate::anatomy::driver::expand().is_some(),
+                show_about: crate::anatomy::driver::about_open(),
+            },
             views: std::array::from_fn(|_| View::default()),
             marker_ui: std::array::from_fn(|_| marker_edit::MarkerUi::default()),
             layout_tabs: layout_tabs::TabModel::new(None),
@@ -475,7 +494,6 @@ impl TakViewerApp {
             dock_drag: None,
             file_drop: None,
             desktop_hover: Default::default(),
-            title_shown: String::new(),
             dock_area: dock::NOMINAL_AREA,
             settings,
             error: None,
@@ -495,17 +513,19 @@ impl TakViewerApp {
             command_output: None,
             label_shot: label_shot::Progress::default(),
             workspace: Workspace::new(ctx.clone()),
-            ssh: { let mut ssh = crate::storage::ssh::SshManager::new(ctx, settings_ssh); ssh.python_settings = settings_python; ssh },
-            ssh_sources: Default::default(),
-            ssh_cache: Default::default(),
-            ssh_reads: Default::default(),
-            ssh_next_frame: Vec::new(),
-            remote_edits: Default::default(),
-            remote_write_probe: false,
+            remote: AppRemote {
+                manager: { let mut ssh = crate::storage::ssh::SshManager::new(ctx, settings_ssh); ssh.python_settings = settings_python; ssh },
+                sources: Default::default(),
+                cache: Default::default(),
+                reads: Default::default(),
+                next_frame: Vec::new(),
+                edits: Default::default(),
+                write_probe: false,
+                probe_row: None,
+                probe_frame: None,
+                demo_applied: false,
+            },
             ssh_note: None,
-            ssh_probe_row: None,
-            ssh_probe_frame: None,
-            ssh_demo_applied: false,
             explorer: ExplorerState::default(),
             dock,
             hidden,
@@ -522,16 +542,17 @@ impl TakViewerApp {
             angles: Default::default(),
             #[cfg(test)]
             test_static_answer: None,
-            comment_writer: None,
-            comment_registration: None,
-            comment_registration_error: None,
-            comment_waiting: Vec::new(),
-            comment_failed: Vec::new(),
-            comment_batches: Vec::new(),
+            comments: AppComments {
+                writer: None,
+                writer_start: None,
+                writer_start_error: None,
+                waiting: Vec::new(),
+                failed: Vec::new(),
+                batches: Vec::new(),
+                outstanding: 0,
+            },
             editor_selection: Default::default(),
             editor_batch: Default::default(),
-            comment_outstanding: 0,
-            exit_waiting_comments: false,
             deck_action: None,
             hold: None,
             history: History::default(),
@@ -579,16 +600,19 @@ impl TakViewerApp {
             failed: false,
             native_command_result: None,
             graph_put_off: false,
-            registration: None,
-            control: None,
-            registry_checked: None,
-            only: startup.is_some(),
-            launch: None,
-            window_failures: BTreeMap::new(),
-            others_open: false,
-            others_checked: None,
-            shift_window: false,
-            saves: 0,
+            window: AppWindow {
+                registration: None,
+                control: None,
+                registry_checked: None,
+                settings_read_only: startup.is_some(),
+                launch: None,
+                failures: BTreeMap::new(),
+                others_open: false,
+                others_checked: None,
+                shift_on_open: false,
+                settings_saves: 0,
+                title_shown: String::new(),
+            },
         };
         // Saved folders come back; only the ones that were expanded are read (one level).
         for r in app.settings.workspace_roots.clone() {
@@ -648,29 +672,27 @@ impl TakViewerApp {
         self.focused_tab = Some(Pane::View(slot as u8));
     }
 
-    fn view_label(&self, slot: usize, open: &[usize]) -> Option<String> {
-        let name = |p: &Path| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        if let Some((_, location, _)) = &self.views[slot].remote_loading {
-            return Some(format!("{} · {}", remote_ui::remote_name(location), location.host));
-        }
-        if let Some(location) = &self.views[slot].remote {
-            return Some(format!("{} · {}", remote_ui::remote_name(location), location.host));
-        }
-        let path = self.views[slot].target()?;
-        let same = open.iter().any(|&k| k != slot && self.views[k].target().is_some_and(|q| q != path && name(q) == name(path)));
-        let folder = path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned());
-        let mut label = match folder {
-            Some(f) if same => format!("{} · {f}", name(path)),
-            _ => name(path),
-        };
-        if self.views[slot].marker_dirty() || (self.views[slot].remote.is_some() && self.views[slot].comments.pending > 0) { label.push('*'); }
-        Some(label)
-    }
+    /// Name of a view's file for the window and the status bar.
+    fn view_label(&self, slot: usize, open: &[usize]) -> Option<String> { self.file_title(slot, open, false) }
 
-    /// The view showing or reading this file, as its own file or laid over it (plan step 7: no
-    /// file twice, overlays included).
-    fn view_of(&self, path: &Path) -> Option<usize> {
-        self.open_views().into_iter().find(|&k| self.views[k].target() == Some(path) || self.views[k].overlay_paths().any(|p| p == path))
+    fn file_title(&self, slot: usize, open: &[usize], on_tab: bool) -> Option<String> {
+        let name = |p: &Path| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let view = &self.views[slot];
+        let server = view.remote_loading.as_ref().map(|(_, location, _)| location).or(view.remote.as_ref());
+        let mut title = if let Some(location) = server {
+            format!("{} · {}", remote_ui::remote_name(location), location.host)
+        } else {
+            let path = view.target()?;
+            let same = open.iter().any(|&k| k != slot && self.views[k].target().is_some_and(|q| q != path && name(q) == name(path)));
+            let folder = path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned());
+            match folder {
+                Some(f) if same => format!("{} · {f}", name(path)),
+                _ => name(path),
+            }
+        };
+        let marked = server.is_none() || (on_tab && view.remote_loading.is_none() && view.loading.is_none());
+        if marked && view.unsaved() { title.push('*'); }
+        Some(title)
     }
 }
 
@@ -703,7 +725,8 @@ impl eframe::App for TakViewerApp {
                 if *key == Key::Tab && (modifiers.ctrl || modifiers.command) && !modifiers.alt {
                     if typing || !*pressed { return false; }
                     *key = if modifiers.shift { Key::PageUp } else { Key::PageDown };
-                    *physical_key = None;
+                    // Which key it was: `keys::stroke_that_ran` gives the stroke back.
+                    *physical_key = Some(Key::Tab);
                     modifiers.shift = false;
                     // A synthetic tap must not leave PageUp/Down held if Ctrl or Shift
                     // is released before the physical Tab key-up arrives.
@@ -718,9 +741,9 @@ impl eframe::App for TakViewerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let Some((batch, session)) = self.control.as_ref().and_then(|inbox| inbox.next()) {
+        if let Some((batch, session)) = self.window.control.as_ref().and_then(|inbox| inbox.next()) {
             let now = ctx.input(|i| i.time);
-            batch.apply(&session, self.only, |id, kind, request| {
+            batch.apply(&session, self.window.settings_read_only, |id, kind, request| {
                 self.agent_request(id, kind, request, now, ctx)
             });
             ctx.request_repaint();
@@ -747,15 +770,15 @@ impl eframe::App for TakViewerApp {
         if self.persist_egui_memory() {
             self.sync_settings();
             eframe::set_value(storage, eframe::APP_KEY, &self.settings);
-            self.saves += 1;
+            self.window.settings_saves += 1;
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            storage.set_string(SAVED_KEY, format!("{}-{}-{nanos}", std::process::id(), self.saves));
+            storage.set_string(SAVED_KEY, format!("{}-{}-{nanos}", std::process::id(), self.window.settings_saves));
         }
     }
 
     /// Periodic saves run only in a normal window while it is alone.
     fn auto_save_interval(&self) -> Duration {
-        if !self.persist_egui_memory() || self.others_open {
+        if !self.persist_egui_memory() || self.window.others_open {
             Duration::MAX
         } else {
             AUTO_SAVE
@@ -764,7 +787,7 @@ impl eframe::App for TakViewerApp {
 
     /// Only normal windows write the app's settings and eframe's UI memory.
     fn persist_egui_memory(&self) -> bool {
-        !self.no_persist && !self.only
+        !self.no_persist && !self.window.settings_read_only
     }
 }
 

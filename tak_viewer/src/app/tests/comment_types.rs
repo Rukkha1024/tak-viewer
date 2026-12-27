@@ -505,7 +505,7 @@ fn no_type_strip_where_comments_cannot_be_written_and_a_picture_strip_writes_not
     let at = strip_button(&ctx, &mut app, 0);
     tap(&ctx, &mut app, at);
     assert_eq!(type_of(&app, 1), "");
-    assert!(app.comment_writer.is_none());
+    assert!(app.comments.writer.is_none());
     // T in a command run: nothing either.
     app.views[0].picked = Some(1);
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::T)]);

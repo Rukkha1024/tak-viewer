@@ -30,10 +30,6 @@ pub(in crate::app) enum PendingTransition {
         quiet: bool,
     },
     OverlayBridgeComplete,
-    SwitchTakm {
-        tak: PathBuf,
-        takm: PathBuf,
-    },
     Undo {
         redo: bool,
     },
@@ -115,35 +111,6 @@ impl TakViewerApp {
         }
     }
 
-    pub(in crate::app) fn poll_exit_wait(&mut self, ctx: &egui::Context) {
-        if !self.exit_waiting_comments {
-            return;
-        }
-        if self.comment_registration.is_some()
-            || self.comment_outstanding > 0
-            || !self.comment_waiting.is_empty()
-        {
-            ctx.request_repaint_after(Duration::from_millis(30));
-            return;
-        }
-        self.exit_waiting_comments = false;
-        if let Some(reason) = self
-            .comment_registration_error
-            .as_ref()
-            .or_else(|| self.views.iter().find_map(|v| {
-                v.comments.failed.as_ref().filter(|_| v.remote.is_none())
-            }))
-        {
-            self.notice = Some(format!("Comment를 저장하지 못해 닫지 않았어요: {reason}"));
-            return;
-        }
-        if self.views.iter().any(|v| v.remote.is_some() && v.comments.failed.is_some()) {
-            self.notice = Some("서버에 Comment를 저장하지 못해 닫지 않았어요.".into());
-            return;
-        }
-        self.request_exit(ctx);
-    }
-
     pub(in crate::app) fn finish_transition(&mut self, ctx: &egui::Context, transition: PendingTransition) {
         match transition {
             PendingTransition::EditorBatch => self.advance_editor_batch(ctx),
@@ -158,10 +125,7 @@ impl TakViewerApp {
             PendingTransition::OverlayOff { slot, index: None } => self.overlay_off(slot),
             PendingTransition::OverlayOff { slot, index: Some(index) } => self.overlay_off_at(slot, index),
             PendingTransition::ReplaceOverlay { slot, index, path, quiet } => self.start_overlay_at(ctx, slot, index, path, quiet),
-            PendingTransition::OverlayBridgeComplete => self.finish_overlay_dirty_bridge(ctx),
-            PendingTransition::SwitchTakm { tak, takm } => {
-                self.switch_to_takm(ctx, &tak, &takm);
-            }
+            PendingTransition::OverlayBridgeComplete => self.finish_overlay_dirty_bridge(),
             PendingTransition::Undo { redo } => self.undo_redo(ctx, redo),
             PendingTransition::Exit => self.request_exit(ctx),
         }
@@ -201,21 +165,21 @@ impl TakViewerApp {
             if let Some(mut ui) = self.overlay_marker_ui.remove(&document) { ui.discard_work(); drop_later(Some(ui)); }
         }
         let tag = self.views[slot].file_id;
-        let old_waiting: usize = self.comment_waiting.iter().map(|(_, _, events)| events.len()).sum();
-        self.comment_waiting.retain(|(id, _, _)| *id != tag);
-        self.comment_outstanding = self.comment_outstanding.saturating_sub(old_waiting - self.comment_waiting.iter().map(|(_, _, events)| events.len()).sum::<usize>());
-        if let Some(writer) = &self.comment_writer { writer.cancel_tag(tag); }
+        let old_waiting: usize = self.comments.waiting.iter().map(|(_, _, events)| events.len()).sum();
+        self.comments.waiting.retain(|(id, _, _)| *id != tag);
+        self.comments.outstanding = self.comments.outstanding.saturating_sub(old_waiting - self.comments.waiting.iter().map(|(_, _, events)| events.len()).sum::<usize>());
+        if let Some(writer) = &self.comments.writer { writer.cancel_tag(tag); }
         self.views[slot].comments.pending = 0;
         self.views[slot].comments.pending_since = None;
         let paths: Vec<_> = self
-            .comment_failed
+            .comments.failed
             .iter()
             .filter(|(id, _, _)| *id == tag)
             .map(|(_, path, _)| path.clone())
             .collect();
-        self.comment_failed.retain(|(id, _, _)| *id != tag);
-        self.comment_batches.retain(|batch| batch.tag != tag);
-        if let Some(writer) = &self.comment_writer {
+        self.comments.failed.retain(|(id, _, _)| *id != tag);
+        self.comments.batches.retain(|batch| batch.tag != tag);
+        if let Some(writer) = &self.comments.writer {
             for path in paths {
                 writer.retry(path);
             }
@@ -324,7 +288,7 @@ impl TakViewerApp {
             view.comments.pending > 0
                 || view.comments.failed.is_some()
                 || self
-                    .comment_failed
+                    .comments.failed
                     .iter()
                     .any(|(tag, _, _)| *tag == view.file_id)
         })
@@ -333,13 +297,13 @@ impl TakViewerApp {
     pub(in crate::app) fn retry_comments_and_transition(&mut self, ctx: &egui::Context, slot: usize) {
         if self.views[slot].remote.is_some() { self.save_remote(ctx, slot, true); return; }
         let tag = self.views[slot].file_id;
-        if self.comment_registration_error.take().is_some() {
-            drop_later(self.comment_writer.take());
-            self.comment_registration = None;
+        if self.comments.writer_start_error.take().is_some() {
+            drop_later(self.comments.writer.take());
+            self.comments.writer_start = None;
         }
         self.ensure_comment_writer(ctx);
         let mut retry = Vec::new();
-        self.comment_failed.retain(|entry| {
+        self.comments.failed.retain(|entry| {
             if entry.0 == tag {
                 retry.push(entry.clone());
                 false
@@ -356,7 +320,7 @@ impl TakViewerApp {
         let mut cleared = HashSet::new();
         for (_, path, _) in &retry {
             if cleared.insert(path.clone()) {
-                if let Some(writer) = &self.comment_writer { writer.retry(path.clone()); }
+                if let Some(writer) = &self.comments.writer { writer.retry(path.clone()); }
             }
         }
         self.retry_comment_events(ctx, slot, retry);

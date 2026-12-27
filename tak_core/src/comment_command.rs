@@ -170,20 +170,7 @@ fn link_count(file: &fs::File) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-fn link_count(file: &fs::File) -> io::Result<u64> {
-    use std::os::windows::io::AsRawHandle;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut [u32; 13]) -> i32;
-    }
-    let mut info = [0u32; 13];
-    // SAFETY: file owns the handle for the call. BY_HANDLE_FILE_INFORMATION
-    // spans 13 DWORDs, with nNumberOfLinks immediately before the file index.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(u64::from(info[10]))
-}
+use crate::file_stamp::link_count;
 
 #[cfg(not(any(unix, windows)))]
 fn link_count(_: &fs::File) -> io::Result<u64> {

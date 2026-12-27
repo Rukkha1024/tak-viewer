@@ -359,7 +359,7 @@ fn where_comments_cannot_be_written_m_is_no_action_and_a_comment_step_is_skipped
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::M)]);
     assert_eq!((app.history.actions.len(), steps(&app, 0)), (2, (0, 0)), "M made no comment and no action");
     assert_eq!((sel(&app), app.views[0].range), ((vec![0], Some(0)), Some((1, 4))));
-    assert!(app.comment_writer.is_none() && no_events(&root.join("input").join("raw").join("a.takm")), "nothing written");
+    assert!(app.comments.writer.is_none() && no_events(&root.join("input").join("raw").join("a.takm")), "nothing written");
     // A comment step that cannot be done now is dropped and the next one is taken.
     app.settings.marker_order = vec!["M".into()];
     app.observe(true);

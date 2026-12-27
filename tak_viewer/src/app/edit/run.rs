@@ -9,11 +9,11 @@ use super::pattern::{is_wsl_share, open_pattern_source, PatternReadGuard};
 use tak_core::edit::fill::{FillRequest, NumericalFill};
 use tak_core::edit::label::LabelEditor;
 use tak_core::edit::smooth::{NumericalSmooth, SmoothRequest};
-use tak_core::edit::{EditPatch, EditSelection};
+use tak_core::edit::{edit_reason, EditPatch, EditSelection};
+pub(in crate::app) use tak_core::edit::SOURCE_CHANGED;
 
 #[derive(Clone)]
 pub(in crate::app) struct PreparedSession {
-    pub(super) _original_version: Option<FileVersion>,
     pub(in crate::app) current_version: Option<FileVersion>,
     pub(super) creation: Arc<CreationStreams>,
     /// Everything a full Save As needs when the source is gone or rewritten.
@@ -97,65 +97,14 @@ pub(super) enum MarkerJob {
     },
 }
 
-fn edit_reason(message: &str) -> &str {
-    match message {
-        "non-finite input" => "점 좌표에 쓸 수 없는 값이 있어요.",
-        "non-finite result" => "계산한 좌표를 쓸 수 없어요.",
-        "non-finite filtering result" => "계산한 좌표를 쓸 수 없어요.",
-        "result exceeds float32 range" => "계산한 좌표가 너무 커요.",
-        "gap not wholly inside selection" => "빈 구간 전체가 선택 범위에 들어와야 해요.",
-        "gap exceeds Max. Gap Size" => "빈 구간이 Max. Gap Size보다 길어요.",
-        "boundary gap has no two-sided anchors" => "빈 구간 앞과 뒤에 점이 있어야 해요.",
-        "marker layout is not verified for editing" => "이 마커 기록의 형식은 편집할 수 없어요.",
-        "missing spline anchors" => "빈 구간 앞과 뒤에 점이 있어야 해요.",
-        "no measured marker relation for some frames" => "다른 마커로 위치를 계산할 수 없는 프레임이 있어요.",
-        "fewer than three contiguous samples" => "이어진 점이 세 개 이상 있어야 해요.",
-        "Selected marker is not in the active document" => "선택한 마커가 이 파일에 없어요.",
-        "Select at least one marker" => "마커를 하나 이상 선택해 주세요.",
-        "Target is not in the active document" => "바꿀 마커가 이 파일에 없어요.",
-        "Fill Selected requires a range" => "채울 프레임 범위를 선택해 주세요.",
-        "Pattern Based requires a valid frame rate" => "파일의 프레임 속도를 확인할 수 없어요.",
-        "Pattern Based could not allocate observations" => "기록이 커서 채우기에 필요한 메모리를 확보할 수 없어요.",
-        "Pattern Fill Everything is disabled" => "Pattern Based에서는 Fill Everything을 쓸 수 없어요.",
-        "Max. Gap Size must be positive" => "Max. Gap Size에 1 이상의 정수를 써 주세요.",
-        "No marker tracks selected" => "마커 줄을 선택해 주세요.",
-        "Smoothing this scope requires a range" => "프레임 범위를 선택해 주세요.",
-        "Require finite 0 < cutoff < sampling rate / 2" =>
-            "Max. Freq는 0보다 크고 프레임 속도의 절반보다 작아야 해요.",
-        "Save cancelled" => "저장을 취소했어요.",
-        other => other,
-    }
-}
-
-/// Also true before any edit, when only opening again helps.
-pub(in crate::app) const SOURCE_CHANGED: &str = "파일을 연 뒤 원본이 바뀌었거나 옮겨졌어요. File → Save As…로 새 이름에 저장하면 편집한 내용을 모두 남길 수 있어요. 편집한 것이 없으면 다시 열어 주세요.";
-
-pub(super) fn edit_error(error: EditError) -> String {
-    match error {
-        EditError::FileChangedOnDisk => SOURCE_CHANGED.into(),
-        EditError::UnverifiedMarkers(count) => format!("마커 기록 {count}개를 확인할 수 없어 바꿀 수 없어요."),
-        EditError::Other(message) => edit_reason(&message).to_owned(),
-        EditError::NotLoaded => "파일을 먼저 열어 주세요.".into(),
-        EditError::AlreadyLoaded => "이 파일은 이미 열려 있어요.".into(),
-        EditError::StaleRevision | EditError::BeforeMismatch =>
-            "파일이나 편집 내용이 바뀌었어요. 다시 시도해 주세요.".into(),
-        EditError::WrongDocument => "이 파일에 적용할 수 없어요.".into(),
-        EditError::DuplicateUid => "마커 번호가 겹쳐요.".into(),
-        EditError::DuplicateLabel | EditError::AmbiguousLabel =>
-            "같은 라벨이 여러 개 있어요.".into(),
-        EditError::MissingDeclaration => "붙일 라벨을 찾을 수 없어요.".into(),
-        EditError::InvalidRange | EditError::InvalidFrameOrder =>
-            "선택한 프레임 범위를 확인해 주세요.".into(),
-        EditError::UnsupportedLayout => "이 마커 기록의 형식은 편집할 수 없어요.".into(),
-        EditError::NoChange => "바꿀 내용이 없어요.".into(),
-    }
-}
+/// The words are in core, the same for a server file.
+pub(super) fn edit_error(error: EditError) -> String { error.to_string() }
 
 pub(in crate::app) fn trace_timing(label: &str, start: Instant) {
     if std::env::var_os("TAK_EDIT_TIMING").is_some() {
         eprintln!(
             "marker timing · {label} · {:.2} ms",
-            start.elapsed().as_secs_f64() * 1000.0
+            crate::platform::bench_timing::ms_since(start)
         );
     }
 }
@@ -199,9 +148,6 @@ pub(super) fn run_marker_command(
                 .label_with_outcome(snapshot, &request)
                 .map_err(|error| match error {
                     EditError::AmbiguousLabel => "마커가 여러 개여서 라벨을 붙일 수 없어요.".into(),
-                    EditError::MissingDeclaration => "붙일 라벨을 찾을 수 없어요.".into(),
-                    EditError::UnsupportedLayout => "이 마커 기록의 형식은 편집할 수 없어요.".into(),
-                    EditError::InvalidRange => "선택한 프레임 범위를 확인해 주세요.".into(),
                     other => edit_error(other),
                 })?;
             if let Some(patch) = outcome.patch.as_mut().filter(|_| keep_armed) {
@@ -334,7 +280,7 @@ pub(super) fn read_marker_input(
         ));
         return Ok(Prepared {
             input,
-            session: PreparedSession { _original_version: None, current_version: None, creation, rescue: None },
+            session: PreparedSession { current_version: None, creation, rescue: None },
             content: None,
         });
     }
@@ -343,7 +289,7 @@ pub(super) fn read_marker_input(
         let (input, streams) = opened.prepare().map_err(|e| e.to_string())?;
         return Ok(Prepared {
             input, content: None,
-            session: PreparedSession { _original_version: None, current_version: None,
+            session: PreparedSession { current_version: None,
                 creation: Arc::new(streams), rescue: None },
         });
     }
@@ -368,7 +314,6 @@ fn read_local_marker_input(
         input,
         content,
         session: PreparedSession {
-            _original_version: Some(before.clone()),
             current_version: Some(before),
             creation: rescue.creation().clone(),
             rescue: Some(Arc::new(rescue)),
@@ -389,7 +334,7 @@ fn validate_initial_marker_source(
 }
 
 impl TakViewerApp {
-    pub(super) fn marker_command_block(&self, slot: usize, allow_capture: bool, legacy_notice: bool) -> Option<&'static str> {
+    pub(super) fn marker_command_block(&self, slot: usize, allow_capture: bool) -> Option<&'static str> {
         if self.views[slot].path().is_some_and(|path| self.progress_writing(path)) {
             return Some("진행 상태 저장이 끝난 뒤 편집해 주세요.");
         }
@@ -399,7 +344,7 @@ impl TakViewerApp {
             return Some("이 파일은 편집할 수 없어요.");
         }
         if view.edit_refresh.is_some() { return Some(PATTERN_REFRESH); }
-        if (self.no_persist && !(self.remote_write_probe && view.remote.is_some()) && !allow_capture)
+        if (self.no_persist && !(self.remote.write_probe && view.remote.is_some()) && !allow_capture)
             || self.dirty_prompt.is_some()
             || self.hold.is_some()
             || self.comment_edit.is_some()
@@ -409,18 +354,10 @@ impl TakViewerApp {
             || self.marker_job_running(slot)
             || self.marker_saving(slot)
         {
-            return Some(if legacy_notice {
-                "지금은 마커를 편집할 수 없어요."
-            } else {
-                "지금은 마커를 편집할 수 없어요."
-            });
+            return Some("지금은 마커를 편집할 수 없어요.");
         }
         if view.analog_rx.is_some() || view.data.as_ref().is_some_and(|data| data.analog_pending) {
-            return Some(if legacy_notice {
-                "파일을 읽는 중이에요. 잠시 뒤 다시 해 주세요."
-            } else {
-                "파일을 읽는 중이에요. 잠시 뒤 다시 해 주세요."
-            });
+            return Some("파일을 읽는 중이에요. 잠시 뒤 다시 해 주세요.");
         }
         None
     }
@@ -449,8 +386,7 @@ impl TakViewerApp {
             matches!(command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
         });
         let allow_capture = (is_label && self.label_shot_in_progress(slot)) || benchmark.is_some();
-        let legacy_notice = !is_label;
-        if let Some(reason) = self.marker_command_block(slot, allow_capture, legacy_notice) {
+        if let Some(reason) = self.marker_command_block(slot, allow_capture) {
             self.takm_note = Some((reason.into(), now));
             return;
         }
@@ -485,7 +421,7 @@ impl TakViewerApp {
             self.start_prepared_command(ctx, slot, id, command, solve);
             return;
         }
-        let remote = view.remote.as_ref().and_then(|location| self.ssh.documents.get(location)).cloned();
+        let remote = view.remote.as_ref().and_then(|location| self.remote.manager.documents.get(location)).cloned();
         if view.remote.is_some() && remote.is_none() {
             drop_later(ready);
             self.takm_note=Some(("서버 편집 자료가 없어요. SSH 목록에서 파일을 다시 열어 주세요.".into(),now));

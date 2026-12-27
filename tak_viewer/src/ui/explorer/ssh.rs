@@ -93,11 +93,8 @@ fn fitted(
     font: FontId,
     color: Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, f32::INFINITY);
-    job.wrap.max_width = width.max(0.0);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    ui.fonts(|fonts| fonts.layout_job(job))
+    let job = egui::text::LayoutJob::simple(text.to_owned(), font, color, f32::INFINITY);
+    ui.fonts(|fonts| fonts.layout_job(crate::ui::theme::one_line(job, width.max(0.0))))
 }
 
 fn label(ui: &Ui, text: &str, rect: Rect, font: FontId, color: Color32) {
@@ -427,5 +424,18 @@ mod tests {
     fn drive_click_navigates_and_normal_folders_still_expand() {
         assert!(matches!(folder_input("lab", "", "E:\\"), Input::Navigate(host, path) if host == "lab" && path == "E:\\"));
         assert!(matches!(folder_input("lab", "E:\\", "E:\\raw"), Input::Folder(_, path) if path == "E:\\raw"));
+    }
+
+    #[test]
+    fn a_long_name_is_cut_on_one_line_and_a_line_break_ends_it() {
+        crate::ui::theme::drawn(|ui| {
+            for (text, width, cut) in [("walk.tak", 200.0, false), ("a long folder name", 40.0, true),
+                ("walk\n.tak", 200.0, true), ("walk.tak", -5.0, true)] {
+                let name = fitted(ui, text, width, FontId::proportional(12.0), FG);
+                assert_eq!((name.rows.len(), name.elided), (1, cut), "{text:?} in {width}");
+                assert_eq!(name.job.wrap.max_width, width.max(0.0));
+                assert!(name.job.wrap.break_anywhere && name.job.break_on_newline);
+            }
+        });
     }
 }

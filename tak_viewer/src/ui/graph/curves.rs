@@ -546,7 +546,7 @@ pub struct Drawn {
     /// Frame range in view and the number of columns of the lanes below.
     pub(super) key: Option<ThinKey>,
     pub(super) lanes: Vec<DrawnLane>,
-    /// A second file laid over the view (plan step 9), set by the caller (`set_pair`): its
+    /// A second file laid over the view, set by the caller (`set_pair`): its
     /// curves are drawn dashed in the same lanes.
     pub(super) pair: Option<Pair>,
     /// Its lanes as drawn (`thin`), worked out with `lanes`; empty when it has none.
@@ -603,8 +603,8 @@ pub struct Drawn {
     pub(super) hover_jobs: Vec<Option<HoverJob>>,
 }
 
-/// The second file laid over a view, for the graph of the selected marker (plan step 9,
-/// "겹쳐 보기"): its marker of the same name is drawn as a dashed line of the lane's color under
+/// The second file laid over a view, for the graph of the selected marker
+/// ("겹쳐 보기"): its marker of the same name is drawn as a dashed line of the lane's color under
 /// the first file's solid line. Each lane's vertical range covers both curves whether they are
 /// shown or hidden, so hiding one (name tag 1 / 2, key 1 / 2) does not move the other.
 #[derive(Clone, Default)]
@@ -631,7 +631,7 @@ pub struct Drew {
     /// v0.27.0, per lane: the color of each marker's solid curve and of each dashed one drawn.
     pub colors: Vec<Vec<Color32>>,
     pub dash_colors: Vec<Vec<Color32>>,
-    /// Comment bands given to `show` (step 6).
+    /// Comment bands given to `show`.
     pub bands: usize,
     /// Lanes whose curves were made again in this `show` (`LaneShapes`).
     pub remade: usize,
@@ -894,7 +894,7 @@ impl Drawn {
     }
 }
 
-/// Dashed line of the second file (plan step 9): dash and gap along the line, in points.
+/// Dashed line of the second file: dash and gap along the line, in points.
 const DASH: f32 = 6.0;
 const DASH_GAP: f32 = 4.0;
 
@@ -1183,7 +1183,7 @@ pub(super) fn covered(reach: Reach, vr: &ViewRange, take: (i64, i64)) -> f64 {
 }
 
 /// Value range of lane `li` (before its padding): one over every curve drawn in it, both files
-/// (plan step 9) and every marker of a graph of several (v0.27.0), shown or not.
+/// and every marker of a graph of several (v0.27.0), shown or not.
 pub(super) fn lane_range(drawn: &Drawn, li: usize, vr: &ViewRange) -> (f64, f64) {
     let own = drawn.lanes.get(li).into_iter().chain(drawn.pair_lanes.get(li));
     let others = drawn.more_lanes.iter().chain(&drawn.more_pair_lanes).chain(&drawn.third_lanes).filter_map(|m| m.lanes.get(li));

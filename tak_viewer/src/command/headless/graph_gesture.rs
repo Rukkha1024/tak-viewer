@@ -177,12 +177,7 @@ fn capture(
     let ppp = out.pixels_per_point;
     let primitives = ctx.tessellate(out.shapes, ppp);
     let image = crate::pictures::soft_render::paint(&primitives, textures, size, ppp, CLEAR);
-    let rgba: Vec<_> = image
-        .pixels
-        .iter()
-        .flat_map(|pixel| pixel.to_array())
-        .collect();
-    crate::pictures::shot::save_png(path, size[0], size[1], &rgba)
+    crate::pictures::shot::save_png(path, size[0], size[1], &crate::pictures::pixels::rgba_bytes(&image))
 }
 
 #[cfg(test)]

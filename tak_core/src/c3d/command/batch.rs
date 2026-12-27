@@ -38,7 +38,7 @@ fn export(args: &[String], resolve: fn(&str) -> PathBuf) -> Result<(Envelope<Vec
         if !tak::is_take_path(&source) && !takm::is_takm_path(&source) && !super::is_c3d(&source) {
             return Err(CommandError::Argument(format!(".tak, .takm 또는 .c3d 파일을 지정해 주세요. ({arg})")));
         }
-        wanted.push(source.with_extension("c3d").file_name().unwrap_or_default().to_string_lossy().into_owned());
+        wanted.push(crate::take_paths::file_name(&source.with_extension("c3d")));
         files.push(source);
     }
 

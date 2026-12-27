@@ -6,7 +6,7 @@ use super::editor_batch::editor_batch_prepare_dirty;
 fn overlay_review_move_transfers_dirty_and_loading_overlays() {
     let ctx = egui::Context::default();
     let dir = comment_dir("overlay_review_move");
-    let (mut app, paths) = overlay_app(&ctx, &dir.to_path_buf(), &["base.tak", "host.tak", "pending.tak", "dirty.tak"]);
+    let (mut app, paths) = overlay_app(&ctx, dir.as_ref(), &["base.tak", "host.tak", "pending.tak", "dirty.tak"]);
     app.open_side(&ctx, paths[1].clone());
     arrive_all(&ctx, &mut app);
     let original = app.layout_tabs.active_id().unwrap();
@@ -16,7 +16,7 @@ fn overlay_review_move_transfers_dirty_and_loading_overlays() {
     let document = app.views[1].overlays[1].as_ref().unwrap().document_id();
     app.start_overlay_at(&ctx, 1, 0, paths[2].clone(), false);
     app.observe(false);
-    app.move_view_to_new_tab(&ctx, 1);
+    app.move_view_to_new_tab(1);
     assert!(app.dirty_prompt.is_none(), "moving a live owner is not a close");
     let destination = app.layout_tabs.active_id().unwrap();
     assert_ne!(destination, original);
@@ -33,7 +33,7 @@ fn overlay_review_move_transfers_dirty_and_loading_overlays() {
 fn overlay_review_recent_batch_refuses_a_duplicate_in_another_slot() {
     let ctx = egui::Context::default();
     let dir = comment_dir("overlay_review_duplicate");
-    let (mut app, paths) = overlay_app(&ctx, &dir.to_path_buf(), &["a.tak", "b.tak", "c.tak"]);
+    let (mut app, paths) = overlay_app(&ctx, dir.as_ref(), &["a.tak", "b.tak", "c.tak"]);
     for (index, path) in paths[1..].iter().enumerate() {
         lay_over(&ctx, &mut app, path);
         overlay_arrive_at(&ctx, &mut app, 0, index, overlay_take(path, 9, 100.0));
@@ -55,7 +55,7 @@ fn overlay_review_recent_batch_refuses_a_duplicate_in_another_slot() {
 fn overlay_review_visibility_keeps_the_other_slots_pending_reader() {
     let ctx = egui::Context::default();
     let dir = comment_dir("overlay_review_visibility");
-    let (mut app, paths) = overlay_app(&ctx, &dir.to_path_buf(), &["a.tak", "b.tak", "c.tak"]);
+    let (mut app, paths) = overlay_app(&ctx, dir.as_ref(), &["a.tak", "b.tak", "c.tak"]);
     lay_over(&ctx, &mut app, &paths[1]);
     overlay_arrive(&ctx, &mut app, 0);
     app.overlay_on(&ctx, paths[2].clone());
@@ -73,7 +73,7 @@ fn overlay_review_visibility_keeps_the_other_slots_pending_reader() {
 fn overlay_review_cancelled_overlay_promotes_waiting_primary() {
     let ctx = egui::Context::default();
     let dir = comment_dir("overlay_review_promote");
-    let (mut app, paths) = overlay_app(&ctx, &dir.to_path_buf(), &["a.tak", "b.tak", "c.tak"]);
+    let (mut app, paths) = overlay_app(&ctx, dir.as_ref(), &["a.tak", "b.tak", "c.tak"]);
     lay_over(&ctx, &mut app, &paths[1]);
     overlay_arrive(&ctx, &mut app, 0);
     app.overlay_on(&ctx, paths[2].clone());

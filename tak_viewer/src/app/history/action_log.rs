@@ -689,7 +689,6 @@ impl TakViewerApp {
                     .as_ref()
                     .filter(|(_, t)| now - t < takm_save::NOTE_S)
                     .filter(|note| Some(*note) != self.action_log.private_save_notice.as_ref())
-                    .filter(|note| self.action_log.private_save_notice.as_ref() != Some(*note))
                     .map(|(s, _)| s.clone()),
             ),
             (

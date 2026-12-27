@@ -14,6 +14,7 @@
 //! - `c3d_export` and `folder_browser`: the export window, its lower and its folder part.
 //! - `dock`: pane layout (VS Code arrangement, side toggles, drag titles to move panes; saved
 //!   with the settings) and the tab look.
+//! - `input`: drags and wheel of the 3D and the graphs, whole-text selection of name fields.
 //! - `key_focus`: the region clicked last, which owns Delete and the list keys, and open popups.
 //! - `action_queue`: widget events on their way to the action log.
 //! - `theme`: all colors and fonts (VS Code frame, Motive inside; `apps/docs/design.md`).
@@ -29,7 +30,7 @@ pub(crate) mod folder_browser;
 pub mod graph;
 use self::graph::float as graph_float;
 pub(crate) mod help_window;
-mod input;
+pub(crate) mod input;
 pub(crate) mod key_focus;
 pub mod labeling;
 pub mod marker_order;

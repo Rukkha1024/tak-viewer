@@ -38,6 +38,8 @@ pub(crate) struct Context {
 impl Context {
     #[cfg(target_os = "macos")]
     unsafe fn create() -> Result<(*mut c_void, glow::Context), String> {
+        // SAFETY: CGL fills the out pointers, which are checked before use. The format is released once,
+        // the context here on failure or else in `drop`.
         unsafe {
             let mut native = ptr::null_mut();
             let mut format = ptr::null_mut();
@@ -68,6 +70,7 @@ impl Context {
         Self::sharing(size, None)
     }
     pub(super) fn sharing(size: [usize; 2], _share: Option<Share>) -> Result<Self, String> {
+        // SAFETY: the new context is current on this thread, and everything below is made in it.
         unsafe {
             #[cfg(target_os = "macos")]
             let (native, gl) = Self::create()?;
@@ -98,6 +101,7 @@ impl Context {
         }
     }
     pub fn draw(&mut self, ctx: &egui::Context, output: egui::FullOutput) {
+        // SAFETY: a caller keeps one context per thread, so the one made in `sharing` is still current.
         unsafe {
             self.target.bind(&self.gl, self.size.map(|v| v as i32));
             self.gl.disable(glow::SCISSOR_TEST);
@@ -111,6 +115,7 @@ impl Context {
             &primitives,
             &output.textures_delta,
         );
+        // SAFETY: as above.
         unsafe {
             self.gl.finish();
         }
@@ -118,6 +123,7 @@ impl Context {
     pub fn image(&self) -> egui::ColorImage {
         let [w, h] = self.size;
         let mut bytes = vec![0; w * h * 4];
+        // SAFETY: as in `draw`. The buffer has room for four bytes per pixel of the target.
         unsafe {
             self.gl
                 .bind_framebuffer(glow::FRAMEBUFFER, Some(self.target.fbo));
@@ -142,6 +148,7 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         self.painter.destroy();
+        // SAFETY: the context is still current, `_native` releases it after this.
         #[cfg(windows)]
         unsafe {
             // The share group can outlive this scratch framebuffer.
@@ -149,6 +156,7 @@ impl Drop for Context {
             self.gl.delete_renderbuffer(self.target.depth);
             self.gl.delete_framebuffer(self.target.fbo);
         }
+        // SAFETY: `native` came from `create`, and nothing uses it after this one release.
         #[cfg(target_os = "macos")]
         unsafe {
             // Target and other GL objects are reclaimed when the context is released.
@@ -164,6 +172,7 @@ pub(super) use wgl::{current, Connection, Share};
 pub(super) fn enter_driver() {
     // This is the first WGL call on this thread. Keep no window or context
     // and allocate no model data until an actual request passes the timer test.
+    // SAFETY: so no other context is current here.
     unsafe { drop(wgl::Native::new(None)); }
 }
 #[cfg(not(windows))]
@@ -239,6 +248,7 @@ mod wgl {
                 Err(mpsc::TryRecvError::Empty) => false,
                 Err(mpsc::TryRecvError::Disconnected) => true,
                 Ok(empty) => {
+                    // SAFETY: plain handles. The worker keeps `empty` alive until the reply below.
                     let ok = unsafe {
                         wglGetCurrentContext() == self.context && wglShareLists(self.context, empty) != 0
                     };
@@ -250,6 +260,7 @@ mod wgl {
     }
 
     pub(crate) fn current(wake: egui::Context) -> Option<(Connection, Share)> {
+        // SAFETY: only asks for the handles of this thread, 0 without a context.
         unsafe {
             let context = wglGetCurrentContext();
             let format = GetPixelFormat(wglGetCurrentDC());
@@ -277,6 +288,8 @@ mod wgl {
     }
 
     impl Native {
+        /// # Safety
+        /// The new context becomes the current one of this thread. No other may be in use on it.
         pub unsafe fn new(share: Option<Share>) -> Result<(Self, glow::Context), String> {
             // WGL picks a display from the private DC. Never change display preferences.
             let (x, y) = match std::env::var("TAK_ANATOMY_PROBE_ORIGIN") {
@@ -351,6 +364,8 @@ mod wgl {
 
     impl Drop for Native {
         fn drop(&mut self) {
+            // SAFETY: every handle is 0 or was made in `new` for this value alone. Each is released once,
+            // the context before the window it draws to.
             unsafe {
                 if self.rc != 0 {
                     wglMakeCurrent(0, 0);

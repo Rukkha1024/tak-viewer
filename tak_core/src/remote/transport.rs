@@ -28,6 +28,11 @@ pub(super) trait Connection: Send {
     }
 
     fn abort(&mut self) {}
+
+    /// Take in what the server still sends for the last request, so that the next answer is the
+    /// one to the next request. False: this connection cannot go on.
+    fn settle(&mut self, _cancel: &CancelToken) -> bool { false }
+
     fn enable_packet_timing(&mut self) {}
     fn first_byte(&self) -> Option<Instant> { None }
 
@@ -63,6 +68,8 @@ pub(super) struct Transport {
     reads: Option<mpsc::SyncSender<(PayloadLimit, bool)>>,
     timestamp_packets: bool,
     first_byte: Option<Instant>,
+    /// Another packet of the last answer is still to come, with this limit.
+    rest: Option<PayloadLimit>,
     closed: bool,
     received: Arc<AtomicU64>,
     #[cfg(test)]
@@ -118,7 +125,7 @@ impl Transport {
         Self::spawn(command, helper_source, connect_timeout, max_payload, cancel)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn local_python(
         python: &str,
         helper_source: &str,
@@ -221,6 +228,7 @@ impl Transport {
             reads: Some(reads),
             timestamp_packets: false,
             first_byte: None,
+            rest: None,
             closed: false,
             received,
             #[cfg(test)]
@@ -265,6 +273,7 @@ impl Transport {
         match result {
             Ok(((header, buffers), first_byte)) => {
                 self.first_byte = first_byte;
+                self.rest = more_follows(&header).then(|| header["identity"][2].as_u64().map(PayloadLimit::Analog)).flatten();
                 if header["ok"] == false {
                     let kind = header["error"].as_str().unwrap_or("remote_error");
                     let message = header["message"]
@@ -357,6 +366,12 @@ impl Connection for Transport {
         self.receive(PayloadLimit::Analog(source_size), None, cancel, None)
     }
     fn abort(&mut self) { self.shutdown(); }
+    fn settle(&mut self, cancel: &CancelToken) -> bool {
+        while let Some(limit) = self.rest.filter(|_| !self.closed) {
+            let _ = self.receive(limit, None, cancel, None);
+        }
+        !self.closed
+    }
 
     fn is_alive(&mut self) -> bool {
         !self.closed && matches!(self.child.try_wait(), Ok(None))
@@ -464,6 +479,13 @@ fn windows_quote(value: &str) -> String {
     out.extend(std::iter::repeat('\\').take(slashes * 2));
     out.push('\"');
     out
+}
+
+/// Whether the helper sends another packet for the same request: after the first pose, after the
+/// preview, and after the first two stages of layout 2. A refusal is always the last one.
+fn more_follows(header: &Value) -> bool {
+    header["ok"] == true && (header.get("first_pose").is_some() || header.get("exact_bytes").is_some()
+        || matches!(header["archive_stage"].as_str(), Some("first" | "preview")))
 }
 
 const FILE_MARGIN: usize = 64 << 10;

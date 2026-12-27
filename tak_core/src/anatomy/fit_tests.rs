@@ -96,16 +96,7 @@ fn lower_body_uses_named_markers_and_hides_unsupported_leg() {
         }),
     });
     let mut f = Sample::default();
-    f.axes.insert("pelvis".into(), super::math::M::ID.0);
-    for (long, letter, sign) in [("right", "R", -1.), ("left", "L", 1.)] {
-        for (n, p) in [
-            ("hip", [0.09, 0.90, 0.]),
-            ("knee", [0.09, 0.50, 0.]),
-            ("ankle", [0.09, 0.10, 0.]),
-        ] {
-            f.centres
-                .insert(format!("{n}.{long}"), [p[0] * sign, p[1], p[2]]);
-        }
+    for (letter, sign) in [("R", -1.), ("L", 1.)] {
         for (n, p) in [
             ("ASI", [0.14, 0.98, 0.09]),
             ("PSI", [0.11, 0.98, -0.08]),
@@ -119,29 +110,9 @@ fn lower_body_uses_named_markers_and_hides_unsupported_leg() {
             f.markers
                 .insert(format!("{letter}{n}"), [p[0] * sign, p[1], p[2]]);
         }
-        for n in ["thigh", "shank", "foot"] {
-            f.axes.insert(format!("{long}_{n}"), super::math::M::ID.0);
-        }
     }
-    let subject = Subject::new(
-        model,
-        f.clone(),
-        Skeleton::default(),
-        None,
-        Some(0.11),
-        None,
-        true,
-    )
-    .unwrap();
+    let subject = Subject::new(model, f.clone(), None, true).unwrap();
     let pose = subject.pose(&f);
-    let mut changed_roll = f.clone();
-    for long in ["right", "left"] {
-        for segment in ["thigh", "shank"] {
-            changed_roll.axes.insert(format!("{long}_{segment}"), super::math::M::rot(super::math::V([0., 0.7, 0.])).0);
-        }
-    }
-    changed_roll.centres.values_mut().for_each(|point| point[1] += 0.5);
-    assert_eq!(subject.pose(&changed_roll).pose.matrices, pose.pose.matrices);
     assert!(pose.pose.visible[kneecap] && pose.pose.visible[band]);
     let want = super::math::M(pose.turns[shin]).share(0.70);
     assert!((want.tr() * super::math::M(pose.turns[kneecap])).log().norm() < 1e-10);
@@ -169,7 +140,7 @@ fn lower_body_uses_named_markers_and_hides_unsupported_leg() {
             "{missing}"
         );
         assert!(!hidden.pose.visible[kneecap] && !hidden.pose.visible[band]);
-        let resumed = subject.pose_seeded(&f, Some(&hidden));
+        let resumed = subject.pose(&f);
         assert_eq!(resumed.pose.matrices, pose.pose.matrices);
     }
 }
@@ -205,15 +176,7 @@ fn unsupported_wrist_gap_hides_the_arm_until_the_point_returns() {
             standing.markers.insert(format!("{side}{name}"), [sign * x, y, z]);
         }
     }
-    let subject = Subject::new(
-        Model::bundled().unwrap(),
-        standing.clone(),
-        Skeleton::default(),
-        None,
-        None,
-        None,
-        false,
-    ).unwrap();
+    let subject = Subject::new(Model::bundled().unwrap(), standing.clone(), None, false).unwrap();
     let index = |name: &str| subject.model.joints.iter().position(|j| j.name == name).unwrap();
     let (hand, other, shin) = (index("hand_r"), index("hand_l"), index("shin_r"));
     let complete = subject.pose(&standing);
@@ -221,9 +184,9 @@ fn unsupported_wrist_gap_hides_the_arm_until_the_point_returns() {
     for missing in ["RWRA", "RWRB"] {
         let mut sample = standing.clone();
         sample.markers.remove(missing);
-        let hidden = subject.pose_seeded(&sample, Some(&complete));
+        let hidden = subject.pose(&sample);
         assert!(!hidden.pose.visible[hand] && hidden.pose.visible[other] && hidden.pose.visible[shin]);
-        assert!(subject.pose_seeded(&standing, Some(&hidden)).pose.visible[hand]);
+        assert!(subject.pose(&standing).pose.visible[hand]);
     }
 }
 
@@ -237,9 +200,7 @@ struct GateCase {
 #[derive(serde::Deserialize)]
 struct GatePerson {
     standing: Sample,
-    skeleton: Skeleton,
     mass: Option<f64>,
-    knee_width: Option<f64>,
     cases: Vec<GateCase>,
     mesh: Vec<(usize, [f64; 3])>,
 }
@@ -253,16 +214,7 @@ fn reference_gate() {
     let people: Vec<GatePerson> = serde_json::from_str(&raw).unwrap();
     for (i, person) in people.into_iter().enumerate() {
         let start = Instant::now();
-        let subject = Subject::new(
-            super::Model::bundled().unwrap(),
-            person.standing,
-            person.skeleton,
-            person.mass,
-            person.knee_width,
-            None,
-            false,
-        )
-        .unwrap();
+        let subject = Subject::new(super::Model::bundled().unwrap(), person.standing, person.mass, false).unwrap();
         let setup = start.elapsed().as_secs_f64() * 1000.;
         let mesh_error = person
             .mesh
@@ -282,8 +234,6 @@ fn reference_gate() {
             let at = Instant::now();
             let got = if index == 0 {
                 subject.standing_pose().clone()
-            } else if person.cases.len() > 30 && index > 1 {
-                subject.pose_after(&c.sample, Some(&person.cases[index - 1].sample))
             } else {
                 subject.pose(&c.sample)
             };
@@ -364,10 +314,9 @@ fn reference_gate() {
             let mut jump = 0_f64;
             for index in [person.cases.len() - 1, 2, person.cases.len() / 2, 3] {
                 let f = &person.cases[index].sample;
-                let prev = &person.cases[index - 1].sample;
-                let a = subject.pose_after(f, Some(prev));
+                let a = subject.pose(f);
                 let at = Instant::now();
-                let b = subject.pose_after(f, Some(prev));
+                let b = subject.pose(f);
                 jump = jump.max(at.elapsed().as_secs_f64() * 1000.);
                 assert_eq!(a.places, b.places);
                 assert_eq!(a.turns, b.turns);

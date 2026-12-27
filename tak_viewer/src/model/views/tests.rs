@@ -7,7 +7,7 @@ fn local_stages_keep_state_until_exact_and_gate_initial_analog() {
     let path = "stage.takm";
     let mut view = View::default();
     view.hold_load(path.into(), None);
-    view.restore = Some(Spot {
+    view.restore.spot = Some(Spot {
         path: path.into(), frame: 3, pivot: [0.0; 3], yaw: 0.0, pitch: 0.0,
         distance: 4.0, fov_y: 0.7, camera_mode: (Preset::Perspective, false),
         selected: vec!["A".into()], primary: Some("A".into()), plate: None,
@@ -359,7 +359,7 @@ fn overlay_emg_demand_is_not_started_while_controller_gates_a_save() {
     owner.lazy_job_rx = Some(rx);
     owner.graph.request_emg = true;
     let shared = owner.shared_file().unwrap();
-    host.poll_overlay_file_work(&ctx);
+    host.poll_overlay_file_work_gated(&ctx, |_| false);
     assert!(!shared.0.lock().unwrap().emg_demand);
     assert!(!host.overlay_owner().unwrap().emg_requested);
     host.poll_overlay_file_work_gated(&ctx, |_| true);
@@ -471,7 +471,7 @@ fn shared_waiter_keeps_previous_view_until_attach_without_a_second_reader() {
     assert!(previous.busy());
     assert!(!previous.file_work_pending(), "a waiter owns no polling work");
     assert!(previous.shared_file().is_none(), "old visible data cannot satisfy the new target");
-    assert_eq!(previous.clear_shared_wait(), Some(PathBuf::from("new.tak")));
+    assert_eq!(previous.take_shared_wait().map(|(path, _)| path), Some(PathBuf::from("new.tak")));
     assert_eq!(previous.target(), previous.path());
     assert_eq!((previous.pb.frame, previous.primary), (4, Some(1)));
 
@@ -486,6 +486,107 @@ fn shared_waiter_keeps_previous_view_until_attach_without_a_second_reader() {
     assert_eq!(previous.path(), Some(Path::new("new.tak")));
     assert_eq!(previous.pb.frame, 6);
     assert!(previous.shares_document(&owner));
+}
+
+/// `selection_view` after its first picture: the camera is its own.
+fn drawn_view() -> View {
+    let mut view = selection_view();
+    view.fit_pending = false;
+    view
+}
+
+/// The file `new.tak`, read by another view, with or without its Comments.
+fn reader(names: &[&str], comments: bool) -> View {
+    let mut owner = View::default();
+    let (_tx, rx) = channel();
+    owner.show(sample_data("new.tak", names), rx, 3, 1.0, 0.0);
+    if comments {
+        let text = format!("{}2026-11-23T00:00:00+09:00,add,1,B,1,1,,note,1,,new.tak|512,\r\n", comments::header_line());
+        owner.comments.take_load(CommentsLoad { target: Ok("new.tak".into()), parsed: Some(comments::parse(&text)), label: None });
+    }
+    owner
+}
+
+#[test]
+fn a_waiting_view_gets_all_of_its_restore_back_however_the_wait_ends_well() {
+    for comments_first in [true, false] {
+        let mut owner = reader(&["A", "B"], comments_first);
+        let mut view = drawn_view();
+        view.wait_for_shared("new.tak".into(), sample_restore("new.tak", "B"));
+        view.show_shared_file(owner.shared_file().unwrap(), 4, 1.0, 0.0);
+        assert_restored(&view, "B");
+        if !comments_first {
+            let read = reader(&["A", "B"], true).comments;
+            owner.comments.list = read.list;
+            owner.comments.target = read.target;
+            owner.publish_shared_file();
+            assert!(view.sync_shared());
+            assert_restored(&view, "B");
+        }
+    }
+
+    // The reader closed: this view reads the file itself. The document is a new one, so names find the markers.
+    let mut view = drawn_view();
+    view.wait_for_shared("new.tak".into(), sample_restore("new.tak", "B"));
+    let (path, restore) = view.take_shared_wait().unwrap();
+    view.hold_load(path, restore);
+    let (_tx, rx) = channel();
+    view.show(sample_data("new.tak", &["A", "B"]), rx, 5, 1.0, 0.0);
+    assert_restored(&view, "B");
+
+    // Broken off while it reads, or with a first look at the file on screen, and begun again.
+    for looked in [false, true] {
+        let mut view = drawn_view();
+        view.hold_load("new.tak".into(), sample_restore("new.tak", "B"));
+        if looked {
+            let rx = view.loading.take().unwrap().1;
+            let (_tx, none) = channel();
+            view.show(sample_data("new.tak", &["A", "B"]), none, 6, 1.0, 0.0);
+            view.loading = Some(("new.tak".into(), rx));
+        }
+        let restore = view.take_restore();
+        view.wait_for_shared("new.tak".into(), restore);
+        view.show_shared_file(reader(&["A", "B"], true).shared_file().unwrap(), 7, 1.0, 0.0);
+        assert_restored(&view, "B");
+    }
+}
+
+#[test]
+fn nothing_kept_for_a_file_that_did_not_come_reaches_another_one() {
+    let untouched = |view: &View| {
+        assert_eq!(view.path(), Some(Path::new("selection.tak")));
+        assert_eq!((view.pb.frame, view.primary, view.picked, view.range), (4, Some(1), None, None));
+    };
+    let shown = || { let mut view = drawn_view(); view.pb.set_frame(4, 0.0); view.select(1, false); view };
+    let mut waiter = shown();
+    waiter.wait_for_shared("new.tak".into(), sample_restore("new.tak", "B"));
+    waiter.clear_shared_wait();
+    let mut failed = shown();
+    failed.hold_load("new.tak".into(), sample_restore("new.tak", "B"));
+    failed.held.as_ref().unwrap().send(LoadMsg::Markers(Err("damaged".into()))).unwrap();
+    assert!(failed.poll_markers().unwrap().result.is_err());
+    let mut given_up = shown();
+    given_up.hold_load("new.tak".into(), sample_restore("new.tak", "B"));
+    given_up.cancel_load();
+    for mut view in [waiter, failed, given_up] {
+        untouched(&view);
+        view.show_shared_file(reader(&["A", "B"], true).shared_file().unwrap(), 8, 1.0, 0.0);
+        assert_eq!((view.pb.frame, view.primary, view.picked, view.range), (0, None, None, None));
+        assert_eq!(view.labels.list_selection, <[panels::ListSelectionState; 2]>::default());
+        assert_eq!((view.comment_selection.len(), view.labels.linked_pick), (0, panels::LinkedLabelPick::default()));
+    }
+}
+
+#[test]
+fn a_waiting_view_finds_renumbered_markers_by_name_and_forgets_a_deleted_comment() {
+    // `B` has the second number in the kept state and the first one in the file as it is now.
+    let mut owner = reader(&["B"], true);
+    owner.comments.list = Default::default();
+    let mut view = View::default();
+    view.wait_for_shared("new.tak".into(), sample_restore("new.tak", "B"));
+    view.show_shared_file(owner.shared_file().unwrap(), 4, 1.0, 0.0);
+    assert_eq!(view.primary, Some(0));
+    assert_eq!((view.picked, view.comment_selection.len()), (None, 0));
 }
 
 #[test]
@@ -701,6 +802,24 @@ fn uid_selection_keeps_chronology_when_an_edited_view_reorders_markers() {
     assert_eq!(view.edit_selection_state().primary, Some([1; 16]));
 }
 
+/// Two markers with one id: the id picks both, order and primary take the first of them.
+#[test]
+fn a_repeated_marker_id_picks_both_markers_and_the_first_is_the_primary() {
+    let mut take = sample_take("twice.tak", &["A", "B", "C", "D"]);
+    take.trajectories[2].uid = [1; 16];
+    let mut view = View::default();
+    let (_tx, rx) = channel();
+    view.show(ViewData::build(take), rx, 1, 1.0, 0.0);
+    let selection = EditSelection {
+        selected: [[1; 16], [2; 16], [9; 16]].into_iter().collect(), order: vec![[1; 16], [9; 16], [2; 16]],
+        primary: Some([1; 16]), armed_label: None,
+    };
+    view.apply_uid_selection(&selection);
+    assert_eq!((view.selected.iter().copied().collect::<Vec<_>>(), view.ordered_selection(), view.primary), (vec![0, 1, 2], vec![1, 2, 0], Some(0)));
+    view.apply_uid_selection(&EditSelection { primary: Some([9; 16]), ..selection });
+    assert_eq!((view.ordered_selection(), view.primary), (vec![0, 1, 2], Some(2)), "an unknown primary: the last in order");
+}
+
 #[test]
 fn later_user_selection_keeps_its_order_after_a_pending_view_rebuild() {
     let mut view = selection_view();
@@ -908,11 +1027,11 @@ fn cancelling_a_reopen_does_not_apply_its_edit_selection_to_another_file() {
     let (_tx, rx) = channel();
     view.show(sample_data("a.tak", &["M"]), rx, 1, 1.0, 0.0);
     view.select(0, false);
-    view.restore_edit_document = view.edit_document.clone();
-    view.restore_edit_selection = Some(view.edit_selection_state());
+    view.restore.edit_document = view.edit_document.clone();
+    view.restore.edit_selection = Some(view.edit_selection_state());
     view.hold_load("b.tak".into(), None);
-    assert!(view.restore_edit_document.is_none());
-    assert!(view.restore_edit_selection.is_none());
+    assert!(view.restore.edit_document.is_none());
+    assert!(view.restore.edit_selection.is_none());
     let (_tx, rx) = channel();
     view.show(sample_data("b.tak", &["M"]), rx, 2, 1.0, 0.0);
     assert!(view.selected.is_empty());
@@ -938,7 +1057,7 @@ fn the_range_is_ordered_kept_inside_the_file_and_cleared_by_a_new_file() {
     // The same file read again (a remembered spot) also starts without a range.
     v.set_range(1, 2);
     let (_tx, rx) = channel();
-    v.restore = Some(spot("b.tak", 6));
+    v.restore.spot = Some(spot("b.tak", 6));
     v.show(sample_data("b.tak", &["M"]), rx, 9, 1.0, 0.0);
     assert_eq!(v.range, None);
     assert_eq!(v.pb.frame, 6);
@@ -1006,7 +1125,7 @@ fn a_file_read_again_comes_back_to_its_spot() {
     let mut s = spot("a.tak", 6);
     s.selected = vec!["LKNE".into(), "GONE".into()];
     s.primary = Some("LKNE".into());
-    v.restore = Some(s);
+    v.restore.spot = Some(s);
     let (_tx, rx) = channel();
     let old = v.show(sample_data("a.tak", &["RKNE", "LKNE"]), rx, 7, 1.0, 0.0);
     assert!(old.is_none());
@@ -1016,7 +1135,7 @@ fn a_file_read_again_comes_back_to_its_spot() {
     assert_eq!(v.primary, Some(1));
     assert_eq!(v.labels.scroll_to, Some(1), "Labels scrolls to it");
     assert!(!v.fit_pending);
-    assert!(v.restore.is_none());
+    assert!(v.restore.spot.is_none());
     // Without a remembered spot a new file is framed.
     let (_tx, rx) = channel();
     let old = v.show(sample_data("b.tak", &["X"]), rx, 8, 1.0, 0.0);
@@ -1051,14 +1170,14 @@ fn the_chosen_plate_is_remembered_by_name_and_old_spots_without_it_still_read() 
     let s = v.spot().unwrap();
     assert_eq!(s.plate.as_deref(), Some("P2"));
     // The file again: the plate comes back with the markers.
-    v.restore = Some(s.clone());
+    v.restore.spot = Some(s.clone());
     let (_tx, rx) = channel();
     v.show(sample_with_plates("a.tak", &["LKNE"]), rx, 8, 1.0, 0.0);
     assert_eq!((v.plate, v.primary), (Some(1), Some(0)));
     v.toggle_plate(1);
     assert_eq!(v.plate, None, "choosing the chosen plate again un-chooses it");
     // A file without that plate: nothing is chosen.
-    v.restore = Some(s.clone());
+    v.restore.spot = Some(s.clone());
     let (_tx, rx) = channel();
     v.show(sample_data("a.tak", &["LKNE"]), rx, 9, 1.0, 0.0);
     assert_eq!(v.plate, None);
@@ -1105,4 +1224,38 @@ fn bad_camera_in_a_spot_is_replaced_by_framing() {
     v.apply_spot(&spot("a.tak", 0), 0.0);
     assert!(!v.fit_pending);
     assert_eq!(v.cam.distance, 4.0);
+}
+
+#[test]
+fn files_lie_over_each_other_when_their_rates_differ_by_a_millionth_at_most() {
+    let at = |rate: f64| {
+        let mut take = sample_take("a.tak", &["M"]);
+        take.frame_rate = rate;
+        ViewData::build(take)
+    };
+    for (rate, fits) in [(100.0, true), (100.0000005, true), (99.9999995, true), (100.00001, false), (0.0, false)] {
+        assert_eq!(overlay_mismatch(&at(100.0), &at(rate)).is_none(), fits, "{rate}");
+    }
+    assert!(overlay_mismatch(&at(f64::NAN), &at(f64::NAN)).is_none(), "two unknown rates are not compared");
+}
+
+#[test]
+fn a_view_that_joins_an_open_file_without_a_rate_keeps_the_100_hz_clock() {
+    for (rate, clock) in [(0.0, 100.0), (f64::NAN, 100.0), (f64::INFINITY, 100.0), (120.0, 120.0)] {
+        let shown = || {
+            let mut take = sample_take("rate.tak", &["A"]);
+            take.frame_rate = rate;
+            let mut view = View::default();
+            let (_tx, rx) = channel();
+            view.show(ViewData::build(take), rx, 1, 1.0, 0.0);
+            view
+        };
+        let (mut closed, mut open) = (shown(), shown());
+        assert_eq!(closed.pb.rate, clock, "{rate}");
+        assert!(closed.adopt_shared_preserving_state(open.shared_file().unwrap(), 0.0));
+        assert_eq!((closed.pb.rate, open.pb.rate), (clock, clock), "{rate}");
+        closed.pb.play(0.0);
+        assert!(closed.pb.tick(0.05), "{rate}: the view plays");
+        assert_eq!((closed.pb.frame, closed.pb.time_of(9)), (if clock == 120.0 { 6 } else { 5 }, 9.0 / clock));
+    }
 }

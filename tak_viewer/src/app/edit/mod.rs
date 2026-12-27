@@ -111,7 +111,7 @@ impl MarkerUi {
 
 impl TakViewerApp {
     pub(super) fn install_remote_marker_session(&mut self,id:DocumentId,creation:Arc<CreationStreams>){
-        self.marker_sessions.entry(id).or_insert(PreparedSession{_original_version:None,current_version:None,creation,rescue:None});
+        self.marker_sessions.entry(id).or_insert(PreparedSession{current_version:None,creation,rescue:None});
     }
     pub(super) fn select_pattern_for_capture(&mut self, slot: usize) {
         self.refresh_marker_ui(slot);
@@ -121,6 +121,9 @@ impl TakViewerApp {
 
 #[cfg(test)]
 mod labeling_additions_tests;
+
+#[cfg(test)]
+mod save_poll_tests;
 
 #[cfg(test)]
 mod integration_tests;

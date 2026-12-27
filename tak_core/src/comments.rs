@@ -1,14 +1,17 @@
-//! Comments (주석) on a take: the selected markers + a frame range, saved next to the TAK in
-//! `<TAK stem>.comments.csv` (`path_for`). No GUI code here: the viewer draws and asks.
+//! Comments (주석) on a take: the selected markers + a frame range. No GUI code here: the viewer
+//! draws and asks.
 //!
-//! The file is a log: one CSV line per event (`add` / `edit` / `delete`), only ever appended
-//! (`append`), never rewritten. So a save is instant and a crash can only cut the line being
+//! They live in the tail of the `.takm` (`takm::append_events` and the like), never beside it.
+//! `<TAK stem>.comments.csv` (`path_for`) is how v0.14.0 to v0.24.x kept them: a conversion and a
+//! save still read it (`read`), nothing in the app writes it any more.
+//!
+//! Tail and CSV hold the same log: one CSV line per event (`add` / `edit` / `delete`), only ever
+//! appended, never rewritten. So a save is instant and a crash can only cut the line being
 //! written; earlier lines stay as they were. Reading (`read`, `parse`) folds the events into the
 //! live comments (`Comments`): `add` adds, `edit` replaces that id's fields, `delete` removes it.
 //! A last line cut off in the middle is ignored, other bad lines are skipped, extra columns after
 //! the known ones are ignored.
 //!
-//! Refusals (`check_target`): never a `.tak` path, never inside the repository's `input/`.
 //! Writing happens on one background thread (`Writer`), never on the drawing thread.
 
 use std::fs::OpenOptions;
@@ -68,7 +71,7 @@ pub struct Event {
     pub markers: Vec<String>,
     pub start: i64,
     pub end: i64,
-    /// Filled from step 3 (type popup); empty now.
+    /// Name of the type picked for the Comment, empty without one.
     pub comment_type: String,
     pub text: String,
     /// "1" / "0" / "" (step 6 on: which file was shown); kept as written.
@@ -318,8 +321,8 @@ pub fn path_for(tak: &Path) -> PathBuf {
     tak.with_file_name(format!("{stem}{SUFFIX}"))
 }
 
-/// Why the app may not write `csv`, in plain Korean (None = it may). Looks at the disk (finds the
-/// repository above it): call it off the drawing thread.
+/// Err: why the app may not write `csv`, in plain Korean. Looks at the disk (finds the
+/// repository above it): call it off the drawing thread. Only `append` asks.
 pub fn check_target(csv: &Path) -> Result<(), String> {
     if crate::takm::in_input(csv) {
         return Err("input/ 폴더 안 원본 파일이라 Comment를 쓰지 않아요.".into());
@@ -670,6 +673,7 @@ pub(crate) fn ends_in_quote(text: &str) -> bool {
 /// changed. When the file does not end with a line break (a line was cut off), a line break
 /// (after a closing quote when the cut was inside one) goes first, so the new line stands alone.
 /// Refuses `.tak` paths and the repository's `input/` (`check_target`).
+/// The viewer writes only to a `.takm`, so today only tests get here (`Writer` with a CSV path).
 pub fn append(path: &Path, events: &[Event]) -> io::Result<()> {
     check_target(path).map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
     let target = crate::takm::canonical_target(path)?;
@@ -721,6 +725,8 @@ pub struct Done {
     /// completions share one snapshot; a missing row is absent here even after a partial retry.
     /// None on non-conflicts, single-event conflicts, or a failed reload (reported in result).
     pub batch_latest: Option<std::sync::Arc<Comments>>,
+    /// A conflict in a batch, and the file could not be read again: nothing here was reloaded.
+    pub reload_failed: bool,
     pub cancelled: bool,
     pub source_stamp: Option<crate::takm::CommentWriteStamp>,
 }
@@ -728,7 +734,15 @@ pub struct Done {
 enum Job {
     Events { tag: usize, path: PathBuf, events: Vec<Event>, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool> },
     Retry(PathBuf),
-    Barrier(Sender<Result<(), String>>),
+    /// Report failed writes to these files. None: to any file.
+    Barrier(Option<Vec<PathBuf>>, Sender<Result<(), String>>),
+}
+
+/// How the writer remembers a file whose write failed: by its lock key, or as typed while the
+/// disk cannot say which file it is.
+fn failure_keys(path: &Path) -> [String; 2] {
+    let typed = path.to_string_lossy().into_owned();
+    [crate::takm::path_lock_key(path).unwrap_or_else(|_| typed.clone()), typed]
 }
 
 /// One thread that appends events in the order they were sent (`append`, or
@@ -790,15 +804,18 @@ impl Writer {
                 };
                 let (tag, path, events, cancelled) = match job {
                     Job::Events { tag, path, events, cancelled } => (tag, path, events, cancelled),
-                    Job::Barrier(done) => {
-                        let result = if let Some(e) = &registration_error { Err(e.clone()) }
-                                     else { failed.values().next().cloned().map_or(Ok(()), Err) };
+                    Job::Barrier(files, done) => {
+                        let failure = match (&registration_error, files) {
+                            (Some(reason), _) => Some(reason),
+                            (None, None) => failed.values().next(),
+                            (None, Some(files)) => files.iter().flat_map(|path| failure_keys(path)).find_map(|key| failed.get(&key)),
+                        };
+                        let result = failure.cloned().map_or(Ok(()), Err);
                         let _ = done.send(result);
                         continue;
                     }
                     Job::Retry(path) => {
-                        let key = crate::takm::path_lock_key(&path).unwrap_or_else(|_| path.to_string_lossy().into_owned());
-                        failed.remove(&key);
+                        for key in failure_keys(&path) { failed.remove(&key); }
                         continue;
                     }
                 };
@@ -823,7 +840,7 @@ impl Writer {
                     append(&path, &events).map_err(|e| e.to_string())
                 };
                 let mut batch_latest = None;
-                let mut conflict_reload_failed = false;
+                let mut reload_failed = false;
                 if let Some(found) = conflict.as_mut().filter(|_| events.len() > 1) {
                     // An earlier failed attempt can have left a complete prefix. Reload actual
                     // persisted rows rather than assuming every optimistic change was refused.
@@ -838,19 +855,19 @@ impl Writer {
                             batch_latest = Some(std::sync::Arc::new(latest));
                         }
                         Err(reason) => {
-                            conflict_reload_failed = true;
+                            reload_failed = true;
                             result = Err(format!("Comment changed in another window; 저장된 Comment를 다시 읽지 못했어요: {reason}"));
                         }
                     }
                 }
                 let was_cancelled = cancelled.load(std::sync::atomic::Ordering::Acquire);
-                if (conflict.is_none() || conflict_reload_failed) && !was_cancelled {
+                if (conflict.is_none() || reload_failed) && !was_cancelled {
                     if let Err(reason) = &result {
                         failed.entry(key).or_insert_with(|| format!("{}: {reason}", path.display()));
                     }
                 }
                 for event in events {
-                    let _ = done_tx.send(Done { tag, path: path.clone(), event, result: result.clone(), conflict: conflict.clone(), batch_latest: batch_latest.clone(), cancelled: was_cancelled, source_stamp: source_stamp.clone() });
+                    let _ = done_tx.send(Done { tag, path: path.clone(), event, result: result.clone(), conflict: conflict.clone(), batch_latest: batch_latest.clone(), reload_failed, cancelled: was_cancelled, source_stamp: source_stamp.clone() });
                 }
                 wake();
             }
@@ -902,9 +919,18 @@ impl Writer {
     /// The first successful barrier also proves this instance is registered; enable Comment
     /// submission only after that acknowledgement. Earlier failures also remain in `poll()`.
     pub fn barrier(&self) -> io::Result<Receiver<Result<(), String>>> {
+        self.queue_barrier(None)
+    }
+
+    /// `barrier` for the save of `files`: a failed Comment of another file does not count.
+    pub fn barrier_for(&self, files: Vec<PathBuf>) -> io::Result<Receiver<Result<(), String>>> {
+        self.queue_barrier(Some(files))
+    }
+
+    fn queue_barrier(&self, files: Option<Vec<PathBuf>>) -> io::Result<Receiver<Result<(), String>>> {
         let (done, wait) = channel();
         self.tx.as_ref().ok_or_else(|| io::Error::other("Comment writer stopped"))?
-            .send(Job::Barrier(done)).map_err(|_| io::Error::other("Comment writer stopped"))?;
+            .send(Job::Barrier(files, done)).map_err(|_| io::Error::other("Comment writer stopped"))?;
         Ok(wait)
     }
 

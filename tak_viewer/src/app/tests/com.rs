@@ -431,7 +431,7 @@ fn fill_grid_finds_the_static_of_the_day_and_draws_six_joints() {
     assert!(!app.settings.scene.anatomy);
     click_at(&ctx, &mut app, text_rects(&out, "L Hip")[0].center());
     assert_eq!(cells_layout(&app), before);
-    assert!(app.views[0].graph.joint_focus.is_none() && app.anatomy_panel.joint.is_none());
+    assert!(app.views[0].graph.joint_focus.is_none() && app.anatomy.panel.joint.is_none());
 }
 
 #[test]

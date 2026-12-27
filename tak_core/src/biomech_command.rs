@@ -23,6 +23,7 @@ use crate::biomech::registry::{
 use crate::biomech::roles::{role_error, MarkerReport};
 use crate::cli_args::{self, CommandError, ValuePolicy};
 use crate::cli_json::{replace_file_with, Producer, PRODUCER};
+use crate::frame_ranges::parse_colon;
 use crate::summary::FrameRange;
 use crate::{tak, takm};
 
@@ -160,14 +161,8 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
 }
 
 fn parse_range(value: &str) -> Result<FrameRange, CommandError> {
-    let parsed = value.split_once(':').and_then(|(first, last)| {
-        Some(FrameRange {
-            first: first.parse().ok()?,
-            last: last.parse().ok()?,
-        })
-    });
-    parsed
-        .filter(|range| range.first <= range.last)
+    parse_colon(value)
+        .map(|(first, last)| FrameRange { first, last })
         .ok_or_else(|| {
             CommandError::Argument("--frames 뒤에 시작:끝 순서로 프레임 번호를 써 주세요.".into())
         })

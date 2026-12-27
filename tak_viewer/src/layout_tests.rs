@@ -1018,14 +1018,11 @@ model/views.rs, ui::graph::lanes::LaneCache, default, graph state on the view
 model/views.rs, ui::graph::lanes::PlateCache, default, graph state on the view
 model/views.rs, ui::graph::tracks, State, graph state on the view
 model/views.rs, ui::panels, LabelsState, list state on the view
-model/views.rs, ui::panels, LinkedLabelPick, list state on the view
-model/views.rs, ui::panels, ListSelectionState, list state on the view
 model/views.rs, ui::panels, fold_indices, list state on the view
 model/views.rs, ui::panels, fold_keys, list state on the view
 model/views.rs, ui::panels::FoldKey, group, list state on the view
 model/views.rs, ui::panels::LabelsState, default, list state on the view
 model/views.rs, ui::playback, HeatCache, playback bar state on the view
-model/views.rs, ui::playback, ordered_range, playback bar state on the view
 model/views.rs, ui::playback::HeatCache, default, playback bar state on the view
 model/views/load.rs, command::headless, BENCH_TRACE, benchmark trace switch
 model/views/load.rs, ui::graph::lanes, SpanCache, graph state on the view
@@ -1041,5 +1038,4 @@ platform/desktop_drop.rs, ui::dock, DropZone, file drop target
 platform/desktop_drop.rs, ui::dock, drop_zone, file drop target
 platform/update.rs, app::history::action_log, ui_action, T13
 storage/ssh.rs, command::ssh_timeline, Timeline, SSH timing shared with probe
-storage/ssh.rs, ui::explorer::menu, Command, menu command kept with its server answer
-ui/graph/tracks.rs, pictures::shot, parse_range, graph startup options");
+storage/ssh.rs, ui::explorer::menu, Command, menu command kept with its server answer");

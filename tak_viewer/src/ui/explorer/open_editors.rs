@@ -5,6 +5,7 @@ use crate::ui::{scene, theme};
 use eframe::egui::{self, pos2, text::LayoutJob, vec2, Align2, Color32, FontId, Rect, ScrollArea, Sense, Stroke, Ui};
 use std::path::{Path, PathBuf};
 use std::collections::BTreeSet;
+use tak_core::take_paths::{file_name_or_path, split_ending};
 
 const HEADER_H: f32 = 22.0;
 const GROUP_H: f32 = 20.0;
@@ -126,13 +127,6 @@ impl EditorSelection {
         self.range_basis = self.range_basis.as_ref().map(|basis| basis.iter().map(update).collect());
     }
 
-    pub fn remap_slots(&mut self, remap: &std::collections::BTreeMap<usize, usize>) {
-        let update = |id: &EditorRowId| { let mut id = id.clone(); if let Some(slot) = remap.get(&id.slot) { id.slot = *slot; } id };
-        self.selected = self.selected.iter().map(update).collect();
-        self.anchor = self.anchor.as_ref().map(update);
-        self.range_basis = self.range_basis.as_ref().map(|basis| basis.iter().map(update).collect());
-    }
-
     pub fn rebind(&mut self, old: &Path, new: &Path) {
         let update = |id: &EditorRowId| { let mut id = id.clone(); if id.path == old { id.path = new.to_path_buf(); } id };
         self.selected = self.selected.iter().map(update).collect();
@@ -180,10 +174,6 @@ pub fn group_title(group: &Group) -> String {
     format!("{} · View {}", group.tab_name, group.view_index + 1)
 }
 
-fn name_of(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
-}
-
 /// A row's text in pieces: (file name, " …" / " · Hidden" suffix, folder name).
 fn row_parts(e: &Entry) -> (String, String, String) {
     let mut suffix = String::new();
@@ -195,7 +185,7 @@ fn row_parts(e: &Entry) -> (String, String, String) {
         suffix.push_str(" · Hidden");
     }
     let folder = e.host.clone().unwrap_or_else(|| e.path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-    (name_of(&e.path), suffix, folder)
+    (file_name_or_path(&e.path), suffix, folder)
 }
 
 /// A row's text: (name with " …" / " · Hidden", folder name).
@@ -203,14 +193,6 @@ fn row_parts(e: &Entry) -> (String, String, String) {
 pub fn row_text(e: &Entry) -> (String, String) {
     let (name, suffix, folder) = row_parts(e);
     (name + &suffix, folder)
-}
-
-/// "a_b.takm" → ("a_b", ".takm"); no ending → (name, "").
-fn split_ending(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(i) if i > 0 => name.split_at(i),
-        _ => (name, ""),
-    }
 }
 
 /// `name` with only `keep` characters of the part before its ending: the first two thirds and
@@ -313,7 +295,7 @@ fn entry_name(entry: &Entry) -> String {
     if let Some(location) = &entry.remote {
         return location.path.rsplit(['/', '\\']).next().unwrap_or(&location.path).to_owned();
     }
-    name_of(&entry.path)
+    file_name_or_path(&entry.path)
 }
 
 fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &EditorSelection) -> menu::Menu {
@@ -366,10 +348,7 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
     if x_resp.hovered() {
         p.rect_filled(x_rect.shrink(2.0), 3.0, Color32::from_rgba_unmultiplied(0x5a, 0x5d, 0x5e, 0x50));
     }
-    let c = x_rect.center();
-    let s = Stroke::new(1.2_f32, CLOSE_FG);
-    p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], s);
-    p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], s);
+    theme::paint_cross(&p, x_rect.center(), 4.0, false, Stroke::new(1.2_f32, CLOSE_FG));
 
     let dim = |c: Color32| if e.hidden { c.gamma_multiply(0.35) } else { c };
     let mark = pos2(rect.left() + MARK_X, cy);

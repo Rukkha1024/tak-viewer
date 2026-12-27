@@ -68,7 +68,7 @@ impl TakViewerApp {
             AppWindow::Settings => self.show_settings,
             AppWindow::Help => self.show_help,
             AppWindow::Updates => self.updater.is_open(),
-            AppWindow::AnatomyAbout => self.show_anatomy_about,
+            AppWindow::AnatomyAbout => self.anatomy.show_about,
             AppWindow::C3dExport => self.c3d_window.is_some(),
         }
     }
@@ -96,7 +96,7 @@ impl TakViewerApp {
             }
             AppWindow::Help => self.show_help = false,
             AppWindow::Updates => self.updater.close(),
-            AppWindow::AnatomyAbout => self.show_anatomy_about = false,
+            AppWindow::AnatomyAbout => self.anatomy.show_about = false,
             AppWindow::C3dExport => self.close_c3d_export(),
         }
     }
@@ -143,7 +143,7 @@ impl TakViewerApp {
                 self.close_window(window);
             } else if self.view_picks.is_empty() && self.shrink_graph_cell(ctx) {
                 take(ctx);
-            } else if self.anatomy_panel.pick.take().is_some() {
+            } else if self.anatomy.panel.pick.take().is_some() {
                 take(ctx);
             } else {
                 return;

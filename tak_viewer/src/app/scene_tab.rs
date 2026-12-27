@@ -100,7 +100,7 @@ impl TakViewerApp {
         // Pictures show the 3D only: no name tag or blue edge while capturing.
         let tag = tag.filter(|t| !capturing && !t.dragged);
         let mut tag_size = tag.as_ref().map_or(egui::Vec2::ZERO, |t| t.rect.max - rect.min);
-        // A file laid over this view (plan step 7): name tags 1 / 2 next to the file name tag (not
+        // A file laid over this view: name tags 1 / 2 next to the file name tag (not
         // in pictures of a capture). The HUD and the floating graphs' tags keep clear of them.
         let overlay_tags = if capturing { None } else { self.overlay_tags(ui.ctx(), slot, rect, tag.as_ref().map(|t| t.rect)) };
         let mut name_tag = name_tag;
@@ -161,7 +161,7 @@ impl TakViewerApp {
         v.plate_rect = graph_plate.filter(|_| !pbox.collapsed).map(|(_, kind)| graph_float::open_rect(kind, pbox, rect));
         let strip_rect = strip.as_ref().map(|(_, b, note)| playback::type_strip_rect(b).union(playback::type_strip_rect(&[*note])));
         let covers: Vec<egui::Rect> = v.graph_rect.into_iter().chain(v.plate_rect).chain(strip_rect).collect();
-        // Plan step 7: whose markers are drawn (the laid-over file at the same place from the
+        // Whose markers are drawn (the laid-over file at the same place from the
         // first frame, `View::overlay_frame`).
         let follow_target = if capturing { None } else { v.update_follow_target() };
         let overlay_frames = std::array::from_fn::<_, { views::OVERLAY_LIMIT }, _>(|i| v.overlay_frame_at(i));
@@ -196,14 +196,14 @@ impl TakViewerApp {
             })
             .inner;
         if own_shown {
-            draw_marker_gaps(self.anatomy_driver.as_ref(), v, scene_opts, display_frame, follow_target, rect, export, ui.painter());
+            draw_marker_gaps(self.anatomy.driver.as_ref(), v, scene_opts, display_frame, follow_target, rect, export, ui.painter());
         }
         if let Some((owner, start)) = out.orbit.filter(|_| slot == self.active && !capturing
             && !v.has_overlays() && v.data.is_some() && !v.cam.follow
             && self.dirty_prompt.is_none() && self.auto.is_none()
             && (!scene_opts.anatomy || layers.anatomy.is_some())
             // Drawing the scene alone does not ask for a pose or lines that are still being worked out.
-            && !(scene_opts.anatomy && self.anatomy_driver.as_ref().is_some_and(|d|
+            && !(scene_opts.anatomy && self.anatomy.driver.as_ref().is_some_and(|d|
                 !d.ready(v) || (scene_opts.anatomy_display.gap_lines && !d.gaps_ready(v))))) {
             let end = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(start, |l| l.next_idx().0));
             self.orbit = Some(OrbitFrame {
@@ -213,7 +213,7 @@ impl TakViewerApp {
             });
         }
         if scene_opts.anatomy && slot == self.active {
-            if let Some(reason)=self.anatomy_driver.as_ref().and_then(|driver|driver.error.as_deref()) {
+            if let Some(reason)=self.anatomy.driver.as_ref().and_then(|driver|driver.error.as_deref()) {
                 ui.painter().text(rect.left_top()+egui::vec2(12.,40.),egui::Align2::LEFT_TOP,reason,egui::FontId::proportional(13.),theme::TEXT);
             } else if v.anatomy.as_ref().is_some_and(|a| a.frame.lower_only) {
                 ui.painter().text(rect.left_top()+egui::vec2(12.,40.),egui::Align2::LEFT_TOP,"윗몸 마커가 없어 다리와 골반만 그립니다.",egui::FontId::proportional(13.),theme::TEXT_DIM);
@@ -244,7 +244,7 @@ impl TakViewerApp {
         let v = &mut self.views[slot];
         if let Some(id) = out.anatomy_pick {
             if let Some(anatomy) = &v.anatomy {
-                self.anatomy_panel.click(&anatomy.renderer.catalog, &id);
+                self.anatomy.panel.click(&anatomy.renderer.catalog, &id);
                 ui.ctx().request_repaint();
             }
         }
@@ -346,7 +346,7 @@ impl TakViewerApp {
             let m = &d.markers[mi];
             // v0.27.0: every selected marker (up to `graph::lanes::GRAPH_MAX`) in the same lanes.
             let (graphed, total) = graph::lanes::graphed(d, &v.selected, mi);
-            // Plan step 9: the file laid over the view, dashed in the same lanes.
+            // The file laid over the view, dashed in the same lanes.
             v.lanes.prepare_arc(d, v.file_id, &graphed, v.overlays.each_ref().map(|o| o.as_ref().map(|o| (o.path.as_path(), &o.data))), v.shown, ui.ctx(), false);
             let (lanes, gaps, drawn) = v.lanes.get();
             let names: Vec<&str> = graphed.iter().map(|&k| d.markers[k].name.as_str()).collect();
@@ -485,7 +485,7 @@ impl TakViewerApp {
         scene::show_response(&mut ui, response, drag.rect, drag.tag, &drag.covers,
             Some(data), frame, &mut view.cam, scene, &view.selected, view.primary, measurement,
             view.plate, None, false, None, layers, com);
-        draw_marker_gaps(self.anatomy_driver.as_ref(), view, scene, frame, None, drag.rect, false, ui.painter());
+        draw_marker_gaps(self.anatomy.driver.as_ref(), view, scene, frame, None, drag.rect, false, ui.painter());
         ctx.graphics_mut(|layers| {
             let list = layers.entry(drag.layer);
             for item in &drag.foreground { list.add(item.clip_rect, item.shape.clone()); }

@@ -36,7 +36,7 @@ pub fn command_enabled() -> bool {
     COMMAND.load(Ordering::Relaxed)
 }
 
-pub fn parse_command(args: &mut Vec<String>) -> Result<(), &'static str> {
+pub fn take_command(args: &mut Vec<String>) -> Result<(), &'static str> {
     if args.iter().any(|arg| arg == "--com-auto-dir") {
         args.retain(|arg| arg != "--com-auto-dir");
         AUTO_DIR.store(true, Ordering::Relaxed);

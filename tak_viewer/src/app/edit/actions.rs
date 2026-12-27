@@ -52,36 +52,33 @@ pub(super) fn label_marker_source(view: &View) -> Result<Uid, &'static str> {
 
 impl TakViewerApp {
     pub(in crate::app) fn labeling_action(&mut self, ctx: &egui::Context, slot: usize, action: LabelingAction) {
-        match &action {
+        match action {
             LabelingAction::SetReorder(enabled) => {
                 self.log_action("label_reorder", "Changed label order editing",
                     || serde_json::json!({"enabled": enabled, "view": slot + 1}));
-                self.labeling_reorder = *enabled;
-                if *enabled {
+                self.labeling_reorder = enabled;
+                if enabled {
                     let pane = &mut self.marker_ui[slot].labeling;
                     pane.definition_order = false;
                     pane.coverage_sort = [None; 2];
                 }
-                return;
             }
             LabelingAction::MoveColumn { parent, name, side, before } => {
                 let pane = &self.marker_ui[slot].labeling;
-                if let Some(columns) = pane.move_column(*parent, name, *side, before.as_deref()) {
+                if let Some(columns) = pane.move_column(parent, &name, side, before.as_deref()) {
                     let mut orders = self.settings.marker_orders.clone();
                     orders.extend(marker_order::SIDES.map(String::from).into_iter().zip(columns));
                     self.set_marker_orders(orders, false);
                 }
-                return;
             }
             LabelingAction::MoveLabel { group, source, boundary } => {
-                let Some(group) = self.marker_ui[slot].labeling.groups.iter().find(|g| g.id == *group) else { return };
+                let Some(group) = self.marker_ui[slot].labeling.groups.iter().find(|g| g.id == group) else { return };
                 let Some(scope) = &group.order_scope else { return };
-                let Some(order) = marker_order::drop_order(self.settings.marker_order_for(scope), group, *source, *boundary) else { return };
+                let Some(order) = marker_order::drop_order(self.settings.marker_order_for(scope), group, source, boundary) else { return };
                 let mut orders = self.settings.marker_orders.clone();
                 let key = marker_order::saved_scope(&orders, scope).cloned().unwrap_or_else(|| scope.clone());
                 orders.insert(key, order);
                 self.set_marker_orders(orders, false);
-                return;
             }
             LabelingAction::UseFileOrder => {
                 let mut orders = self.settings.marker_orders.clone();
@@ -99,7 +96,6 @@ impl TakViewerApp {
                     }
                 }
                 self.set_marker_orders(orders, false);
-                return;
             }
             LabelingAction::AddOpenNames => {
                 let mut orders = self.settings.marker_orders.clone();
@@ -113,121 +109,73 @@ impl TakViewerApp {
                     }
                 }
                 self.set_marker_orders(orders, false);
-                return;
             }
-            LabelingAction::SetMode(mode) => {
-                self.set_labeling_mode(*mode);
-                return;
-            }
+            LabelingAction::SetMode(mode) => self.set_labeling_mode(mode),
             LabelingAction::SetIncrement(mode) => {
                 self.observe(true);
-                self.settings.labeling_increment = *mode;
+                self.settings.labeling_increment = mode;
                 self.observe(true);
-                return;
             }
             LabelingAction::SetLinkTo3d(link) => {
                 self.observe(true);
-                self.settings.labeling_link = *link;
+                self.settings.labeling_link = link;
                 self.observe(true);
-                return;
             }
             LabelingAction::LabelMarker(target) => {
                 match label_marker_source(&self.views[slot]) {
-                    Ok(source) => self.assign_point_label(ctx, slot, source, *target, true),
+                    Ok(source) => self.assign_point_label(ctx, slot, source, target, true),
                     Err(reason) => self.takm_note = Some((reason.into(), ctx.input(|i| i.time))),
                 }
-                return;
             }
             LabelingAction::EditContextTrack { uid, unlabel } => {
                 let view = &mut self.views[slot];
-                if let Some(index) = view.data.as_ref().and_then(|data| data.markers.iter().position(|m| m.uid == *uid)) {
+                if let Some(index) = view.marker_of(&uid) {
                     view.select(index, false);
-                    if *unlabel { self.unlabel_selected(ctx, slot); }
+                    if unlabel { self.unlabel_selected(ctx, slot); }
                     else { self.delete_selected(ctx, slot); }
                 }
-                return;
             }
             LabelingAction::SelectTracks { list, uid, gesture } => {
-                self.select_labeling_tracks(slot, *list, *uid, *gesture);
-                return;
+                self.select_labeling_tracks(slot, list, uid, gesture);
             }
             // Older callers use additive=true for a modifier click too.
             LabelingAction::SelectLabel { track_uid, additive: true, .. } => {
-                self.select_labeling_tracks(slot, MarkerList::Named, *track_uid, SelectionGesture::Toggle);
-                return;
+                self.select_labeling_tracks(slot, MarkerList::Named, track_uid, SelectionGesture::Toggle);
             }
             LabelingAction::SelectUnlabeled { uid, additive: true } => {
-                self.select_labeling_tracks(slot, MarkerList::Unlabeled, Some(*uid), SelectionGesture::Toggle);
-                return;
+                self.select_labeling_tracks(slot, MarkerList::Unlabeled, Some(uid), SelectionGesture::Toggle);
             }
-            _ => {}
-        }
-        if let LabelingAction::SetFilter(filter) = action {
-            self.views[slot].labels.filter = filter;
-            return;
-        }
-        if let LabelingAction::ToggleGroup(id) = action {
-            self.observe(true);
-            let folds = &mut self.views[slot].labels.collapsed;
-            if !folds.remove(&(id as usize)) {
-                folds.insert(id as usize);
+            LabelingAction::SetFilter(filter) => self.views[slot].labels.filter = filter,
+            LabelingAction::ToggleGroup(id) => {
+                self.observe(true);
+                let folds = &mut self.views[slot].labels.collapsed;
+                if !folds.remove(&(id as usize)) {
+                    folds.insert(id as usize);
+                }
+                self.refresh_marker_ui(slot);
+                self.observe(true);
             }
-            self.refresh_marker_ui(slot);
-            self.observe(true);
-            return;
-        }
-        if action == LabelingAction::RemoveMarker {
-            self.delete_selected(ctx, slot);
-            return;
-        }
-        if action == LabelingAction::Unlabel {
-            self.unlabel_selected(ctx, slot);
-            return;
-        }
-        let setting = match &action {
-            LabelingAction::SortColumn(column) => {
-                self.marker_ui[slot].labeling.sort_column(*column);
-                return;
+            LabelingAction::RemoveMarker => self.delete_selected(ctx, slot),
+            LabelingAction::Unlabel => self.unlabel_selected(ctx, slot),
+            LabelingAction::SortColumn(column) => self.marker_ui[slot].labeling.sort_column(column),
+            LabelingAction::SortUnlabeled => self.marker_ui[slot].labeling.cycle_unlabeled_sort(),
+            LabelingAction::SetBackward(v) => {
+                let forward = !v || self.marker_ui[slot].labeling.forward;
+                self.change_panel_setting(slot, PanelSetting::Directions(v, forward));
             }
-            LabelingAction::SortUnlabeled => {
-                self.marker_ui[slot].labeling.cycle_unlabeled_sort();
-                return;
+            LabelingAction::SetForward(v) => {
+                let backward = !v || self.marker_ui[slot].labeling.backward;
+                self.change_panel_setting(slot, PanelSetting::Directions(backward, v));
             }
-            LabelingAction::SetBackward(v) => Some(PanelSetting::Directions(*v, !*v || self.marker_ui[slot].labeling.forward)),
-            LabelingAction::SetForward(v) => Some(PanelSetting::Directions(!*v || self.marker_ui[slot].labeling.backward, *v)),
-            LabelingAction::SetFragment(v) => Some(PanelSetting::Fragment(*v)),
-            LabelingAction::SetSpikeLimit(v) => Some(PanelSetting::SpikeLimit(*v)),
-            LabelingAction::SetGapLimit(v) => Some(PanelSetting::GapLimit(*v)),
-            LabelingAction::SetAssetFilter(_) if self.settings.labeling_link => return,
-            LabelingAction::SetAssetFilter(v) => Some(PanelSetting::Asset(*v)),
-            _ => None,
-        };
-        if let Some(value) = setting {
-            self.change_panel_setting(slot, value);
-            return;
-        }
-        let ui = &mut self.marker_ui[slot].labeling;
-        let view = &mut self.views[slot];
-        match action {
-            LabelingAction::SortColumn(_) | LabelingAction::SortUnlabeled | LabelingAction::SetReorder(_)
-            | LabelingAction::MoveLabel { .. }
-            | LabelingAction::MoveColumn { .. }
-            | LabelingAction::UseFileOrder
-            | LabelingAction::AddOpenNames
-            | LabelingAction::SetMode(_)
-            | LabelingAction::SetIncrement(_)
-            | LabelingAction::SetLinkTo3d(_)
-            | LabelingAction::LabelMarker(_)
-            | LabelingAction::EditContextTrack { .. }
-            | LabelingAction::SetBackward(_)
-            | LabelingAction::SetForward(_)
-            | LabelingAction::SetFragment(_)
-            | LabelingAction::SetSpikeLimit(_)
-            | LabelingAction::SetGapLimit(_)
-            | LabelingAction::SetAssetFilter(_) => unreachable!(),
-            LabelingAction::ToggleGroup(_) | LabelingAction::SetFilter(_) | LabelingAction::SelectTracks { .. } => unreachable!(),
-            LabelingAction::FrameSelected => view.focus_selected(),
+            LabelingAction::SetFragment(v) => self.change_panel_setting(slot, PanelSetting::Fragment(v)),
+            LabelingAction::SetSpikeLimit(v) => self.change_panel_setting(slot, PanelSetting::SpikeLimit(v)),
+            LabelingAction::SetGapLimit(v) => self.change_panel_setting(slot, PanelSetting::GapLimit(v)),
+            // The asset comes from the 3D selection then.
+            LabelingAction::SetAssetFilter(_) if self.settings.labeling_link => {}
+            LabelingAction::SetAssetFilter(v) => self.change_panel_setting(slot, PanelSetting::Asset(v)),
+            LabelingAction::FrameSelected => self.views[slot].focus_selected(),
             LabelingAction::StepLabel { forward } => {
+                let (ui, view) = (&mut self.marker_ui[slot].labeling, &mut self.views[slot]);
                 view.labels.list_selection[MarkerList::Named.index()].end_range();
                 let keys: Vec<_> = ui.displayed_order(false).into_iter().filter_map(|row| row.key).collect();
                 let next = match view.armed_label.and_then(|key| keys.iter().position(|k| *k == key)) {
@@ -250,45 +198,32 @@ impl TakViewerApp {
                         .flat_map(|g| &g.labels)
                         .find(|row| row.key == Some(key))
                         .and_then(|row| row.track_uid);
-                    if let Some(index) = track.and_then(|uid| {
-                        view.data
-                            .as_ref()?
-                            .markers
-                            .iter()
-                            .position(|m| m.uid == uid)
-                    }) {
+                    if let Some(index) = track.and_then(|uid| view.marker_of(&uid)) {
                         view.select(index, false);
                     }
                 }
             }
-            LabelingAction::SelectLabel {
-                key,
-                track_uid,
-                additive,
-            } => {
+            LabelingAction::SelectLabel { key, track_uid, additive: false } => {
+                let (ui, view) = (&self.marker_ui[slot].labeling, &mut self.views[slot]);
                 view.labels.list_selection[MarkerList::Named.index()].end_range();
                 view.armed_label = key;
-                if let (Some(uid), Some(data)) = (track_uid, &view.data) {
-                    if let Some(index) = data.markers.iter().position(|m| m.uid == uid) {
-                        view.select(index, additive);
+                if let Some(uid) = track_uid {
+                    if let Some(index) = view.marker_of(&uid) {
+                        view.select(index, false);
                         let order = ui.track_order(MarkerList::Named);
                         view.labels.list_selection[MarkerList::Named.index()].apply(&order, &[uid], Some(uid), SelectionGesture::Plain);
                     }
                 }
             }
-            LabelingAction::SelectUnlabeled { uid, additive } => {
-                if let Some(index) = view
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.markers.iter().position(|m| m.uid == uid))
-                {
-                    view.select(index, additive);
+            LabelingAction::SelectUnlabeled { uid, additive: false } => {
+                let (ui, view) = (&self.marker_ui[slot].labeling, &mut self.views[slot]);
+                if let Some(index) = view.marker_of(&uid) {
+                    view.select(index, false);
                     view.labels.scroll_to = None;
                     let order = ui.track_order(MarkerList::Unlabeled);
                     view.labels.list_selection[MarkerList::Unlabeled.index()].apply(&order, &[uid], Some(uid), SelectionGesture::Plain);
                 }
             }
-            LabelingAction::Unlabel | LabelingAction::RemoveMarker => {}
         }
     }
 
@@ -518,13 +453,13 @@ impl TakViewerApp {
         let model_copy = ctx.input_mut(|input| {
             let m = input.modifiers;
             if !(m.command || m.ctrl) || !m.shift || m.alt {
-                return false;
+                return None;
             }
             let count = input.events.len();
             input.events.retain(|e| !matches!(e, egui::Event::Copy));
-            input.events.len() != count
+            (input.events.len() != count).then(|| hotkeys::Stroke::new(Key::C, m))
         });
-        if model_copy || exact_key(ctx, Key::C, true, true, false) {
+        if model_copy.or_else(|| exact_key(ctx, Key::C, true, true, false)).is_some() {
             self.takm_note = Some((edit_tools::MODEL_UNAVAILABLE.into(), ctx.input(|i| i.time)));
         }
         if !ctx.input(|i| {
@@ -544,20 +479,20 @@ impl TakViewerApp {
         let slot = self.active;
         self.refresh_marker_ui(slot);
         // Motive live row MOT-Q2: D toggles like Q.
-        if exact_key(ctx, Key::Q, false, false, false) || exact_key(ctx, Key::D, false, false, false) {
+        if exact_key(ctx, Key::Q, false, false, false).or_else(|| exact_key(ctx, Key::D, false, false, false)).is_some() {
             let mode = self.labeling_mode.toggled();
             self.labeling_action(ctx, slot, LabelingAction::SetMode(mode));
         }
-        if exact_key(ctx, Key::D, false, true, false) && !self.edit_key_refused(ctx, "Unlabel") {
+        if exact_key(ctx, Key::D, false, true, false).is_some() && !self.edit_key_refused(ctx, "Unlabel") {
             self.unlabel_selected(ctx, slot);
         }
-        if exact_key(ctx, Key::S, false, false, false) {
+        if exact_key(ctx, Key::S, false, false, false).is_some() {
             self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: true });
         }
-        if exact_key(ctx, Key::A, false, false, false) {
+        if exact_key(ctx, Key::A, false, false, false).is_some() {
             self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: false });
         }
-        if exact_key(ctx, Key::C, false, true, false) && !self.edit_key_refused(ctx, "Fill") {
+        if exact_key(ctx, Key::C, false, true, false).is_some() && !self.edit_key_refused(ctx, "Fill") {
             self.fill_markers(
                 ctx,
                 slot,
@@ -565,7 +500,7 @@ impl TakViewerApp {
                 FillMethod::PatternBased,
             );
         }
-        if exact_key(ctx, Key::C, false, false, false) && !self.edit_key_refused(ctx, "Fill") {
+        if exact_key(ctx, Key::C, false, false, false).is_some() && !self.edit_key_refused(ctx, "Fill") {
             self.fill_markers(
                 ctx,
                 slot,
@@ -573,13 +508,13 @@ impl TakViewerApp {
                 FillMethod::Cubic,
             );
         }
-        if exact_key(ctx, Key::X, true, false, true) && !self.edit_key_refused(ctx, "Smooth") {
+        if exact_key(ctx, Key::X, true, false, true).is_some() && !self.edit_key_refused(ctx, "Smooth") {
             self.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksAllFrames);
         }
-        if exact_key(ctx, Key::X, false, true, false) && !self.edit_key_refused(ctx, "Smooth") {
+        if exact_key(ctx, Key::X, false, true, false).is_some() && !self.edit_key_refused(ctx, "Smooth") {
             self.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksSelectedRange);
         }
-        if exact_key(ctx, Key::X, false, false, false) && !self.edit_key_refused(ctx, "Smooth") {
+        if exact_key(ctx, Key::X, false, false, false).is_some() && !self.edit_key_refused(ctx, "Smooth") {
             self.smooth_markers(ctx, slot, edit_tools::SmoothScope::SelectedRange);
         }
     }

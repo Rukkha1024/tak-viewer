@@ -1,12 +1,12 @@
 //! Screenshot output options and rectangles from the frame sent to the renderer.
 
+use crate::pictures::pixels;
 use crate::{capture, shot, workspace};
 use eframe::egui::{Rect, pos2, vec2};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{self, BufReader};
 use std::path::Path;
-use std::sync::mpsc;
 
 pub const USAGE: &str =
     "tak_viewer [--headless] --screenshot OUT.png [options] <file.tak|file.takm> …
@@ -249,6 +249,9 @@ impl Regions {
     pub fn freeze(&mut self) {
         self.collecting = false;
     }
+
+    #[cfg(test)]
+    pub fn rect(&self, name: &str) -> Option<Rect> { self.rects.get(name).copied() }
 }
 
 /// Round outwards to cover all painted pixels, then clip against the image.
@@ -270,34 +273,6 @@ fn scaled_size(w: usize, h: usize, scale: usize) -> Result<[usize; 2], String> {
         .filter(|&(w, h)| w.checked_mul(h).is_some_and(|n| n <= MAX_PIXELS));
     size.map(|(w, h)| [w, h])
         .ok_or_else(|| "확대한 그림이 너무 커요. --scale을 줄여 주세요.".into())
-}
-
-fn crop_pixels(
-    rgba: &[u8],
-    stride: usize,
-    [x, y, w, h]: [usize; 4],
-    scale: usize,
-    [sw, sh]: [usize; 2],
-) -> Vec<u8> {
-    let mut result = Vec::with_capacity(sw * sh * 4);
-    for row in y..y + h {
-        let start = (row * stride + x) * 4;
-        let pixels = &rgba[start..start + w * 4];
-        let dest = result.len();
-        if scale == 1 {
-            result.extend_from_slice(pixels);
-        } else {
-            for pixel in pixels.chunks_exact(4) {
-                for _ in 0..scale {
-                    result.extend_from_slice(pixel);
-                }
-            }
-            for _ in 1..scale {
-                result.extend_from_within(dest..dest + sw * 4);
-            }
-        }
-    }
-    result
 }
 
 /// Reopen the output and decode through IEND. Read rows without allocating a second image.
@@ -377,7 +352,7 @@ pub fn write(
             }
         }
     }
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+    let rgba = pixels::rgba_bytes(image);
     if !options.crop_only {
         check(
             &out,
@@ -386,10 +361,10 @@ pub fn write(
         print_saved(&out, Some([w, h]));
     }
     if let Some((path, rect, size)) = crop {
-        let pixels = crop_pixels(&rgba, w, rect, options.scale, size);
+        let cut = pixels::crop(&rgba, w, rect, options.scale);
         check(
             &path,
-            capture::write_png(&path, size, png::ColorType::Rgba, &pixels)
+            capture::write_png(&path, size, png::ColorType::Rgba, &cut)
                 .and_then(|_| verify_png(&path, size)),
         )?;
         print_saved(&path, Some(size));
@@ -405,20 +380,6 @@ pub fn write(
         print_saved(&path, None);
     }
     Ok(())
-}
-
-/// Only command runs use this worker. Wake the event loop after posting the result.
-pub fn spawn<T: Send + 'static>(
-    ctx: &eframe::egui::Context,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> mpsc::Receiver<T> {
-    let (sender, receiver) = mpsc::channel();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let _ = sender.send(work());
-        ctx.request_repaint();
-    });
-    receiver
 }
 
 fn print_saved(path: &Path, size: Option<[usize; 2]>) {
@@ -511,7 +472,7 @@ mod tests {
         assert!(scaled_size(8000, 8000, 2).is_err());
         assert!(scaled_size(2, 2, usize::MAX).is_err());
         let rgba: Vec<u8> = (1..=6).flat_map(|v| [v, v, v, 255]).collect();
-        let out = crop_pixels(&rgba, 3, [1, 0, 2, 2], 2, [4, 4]);
+        let out = pixels::crop(&rgba, 3, [1, 0, 2, 2], 2);
         let values: Vec<_> = out.chunks_exact(4).map(|p| p[0]).collect();
         assert_eq!(values, [2, 2, 3, 3, 2, 2, 3, 3, 5, 5, 6, 6, 5, 5, 6, 6]);
     }
@@ -569,8 +530,8 @@ mod tests {
         assert!(verify_png(&path, [2, 1]).is_err());
         std::fs::write(&path, []).unwrap();
         assert!(verify_png(&path, [2, 1]).is_err());
-        let png = shot::encode_png(2, 1, &[255; 8]);
-        std::fs::write(&path, &png).unwrap();
+        shot::save_png(&path, 2, 1, &[255; 8]).unwrap();
+        let png = std::fs::read(&path).unwrap();
         verify_png(&path, [2, 1]).unwrap();
         assert!(verify_png(&path, [1, 2]).is_err());
         std::fs::write(&path, &png[..png.len() - 12]).unwrap();
@@ -606,5 +567,62 @@ mod tests {
             serde_json::from_slice(&std::fs::read(temp.join("picture.regions.json")).unwrap())
                 .unwrap();
         assert_eq!(json["regions"]["COMMENTS"], serde_json::json!([2, 4, 6, 3]));
+    }
+
+    /// Colors go into the file as painted, with alpha multiplied in, and come back byte for byte.
+    #[test]
+    fn full_and_cropped_pictures_read_back_every_byte() {
+        // 201 x 103 pixels: longer than one block of 65,535 bytes.
+        let size = [201, 103];
+        let mut state = 0x5515_0001_u32;
+        let mut byte = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        let mut image = ColorImage::new(size, Color32::BLACK);
+        for pixel in &mut image.pixels {
+            *pixel = Color32::from_rgba_premultiplied(byte(), byte(), byte(), byte());
+        }
+        image.pixels[0] = Color32::from_rgba_premultiplied(128, 0, 0, 128);
+        image.pixels[1] = Color32::TRANSPARENT;
+        let temp = TempDir::new("shot_bytes");
+        let path = temp.join("picture.png");
+        for scale in [1, 3] {
+            let (shot, _) = shot::parse_command(&args(&["--screenshot", path.to_str().unwrap(),
+                "--crop", "197,99,20,20", "--scale", &scale.to_string()])).unwrap();
+            write(&shot.unwrap(), &image, 1.0, Regions::default()).unwrap();
+            let full = read_rgba(&path);
+            assert_eq!(full.0, size);
+            assert!(full.1.iter().copied().eq(image.pixels.iter().flat_map(|p| p.to_array())), "full picture");
+            assert_eq!(full.1[..8], [128, 0, 0, 128, 0, 0, 0, 0]);
+            let (cut_size, cut) = read_rgba(&temp.join("picture.crop.png"));
+            assert_eq!(cut_size, [4 * scale, 4 * scale]);
+            assert_eq!(cut.len(), (4 * scale).pow(2) * 4);
+            for i in 0..(4 * scale).pow(2) {
+                let (x, y) = (197 + i % (4 * scale) / scale, 99 + i / (4 * scale) / scale);
+                assert_eq!(cut[i * 4..i * 4 + 4], image.pixels[y * 201 + x].to_array(), "{x}, {y} at {scale}");
+            }
+        }
+    }
+
+    /// Size and bytes of an 8-bit RGBA file that holds nothing but the picture.
+    fn read_rgba(path: &Path) -> ([usize; 2], Vec<u8>) {
+        let file = std::fs::read(path).unwrap();
+        let (mut at, mut kinds) = (8, vec![]);
+        while at < file.len() {
+            let length = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            kinds.push(file[at + 4..at + 8].to_vec());
+            at += length + 12;
+        }
+        kinds.dedup();
+        assert_eq!(kinds, [b"IHDR", b"IDAT", b"IEND"], "no gamma or color profile");
+        let mut reader = png::Decoder::new(io::Cursor::new(file)).read_info().unwrap();
+        assert_eq!(reader.output_color_type(), (png::ColorType::Rgba, png::BitDepth::Eight));
+        let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut bytes).unwrap();
+        reader.finish().unwrap();
+        ([info.width as usize, info.height as usize], bytes)
     }
 }

@@ -1,5 +1,6 @@
 //! Verify a prepared native source without reparsing its container or channels.
 use super::source::Source;
+use crate::file_stamp;
 use crate::tak::fast_read::read_exact_at;
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
@@ -82,8 +83,6 @@ impl NativeContentCheck {
                 return false;
             }
         }
-        file.metadata().is_ok_and(|after| {
-            after.len() == before.len() && after.modified().ok() == before.modified().ok()
-        })
+        file.metadata().is_ok_and(|after| file_stamp::of(&after) == file_stamp::of(&before))
     }
 }

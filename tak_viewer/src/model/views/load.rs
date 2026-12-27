@@ -1,8 +1,12 @@
 //! Reading a file into a view: markers first, then its Comments, force plates and EMG.
 use super::*;
+use crate::platform::bench_timing::ms_since;
+use crate::platform::work_queue::{answer, or_on_crash};
 use crate::ui::graph::lanes::SpanCache;
 use crate::ui::playback::BlockCache;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::PoisonError;
+use tak_core::file_stamp::{self, TimedStamp};
 
 /// Messages from a background open. Initial forceplate samples wait for a 3D paint
 /// of the installed markers and for all current local marker reads to finish.
@@ -80,6 +84,12 @@ pub struct CommentState {
 }
 
 impl CommentState {
+    /// This many writes ended, well or not.
+    pub fn settle(&mut self, count: usize) {
+        self.pending = self.pending.saturating_sub(count);
+        if self.pending == 0 { self.pending_since = None; }
+    }
+
     /// Put in what the loading thread read.
     pub fn take_load(&mut self, load: CommentsLoad) {
         let parsed = load.parsed.unwrap_or_default();
@@ -97,6 +107,23 @@ impl CommentState {
 /// markers of every file being opened come first.
 static MARKER_LOADS: AtomicUsize = AtomicUsize::new(0);
 
+/// Tests: one more file reads its markers until this is dropped.
+#[cfg(test)]
+pub struct HeldMarkers(());
+
+#[cfg(test)]
+impl HeldMarkers {
+    pub fn new() -> Self {
+        MARKER_LOADS.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeldMarkers {
+    fn drop(&mut self) { MARKER_LOADS.fetch_sub(1, Ordering::SeqCst); }
+}
+
 /// One gate per fresh marker read, shared by all views and overlays of that publication.
 #[derive(Default)]
 pub struct FirstPaint {
@@ -105,6 +132,7 @@ pub struct FirstPaint {
     local_analog: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+/// The job is only put in or taken out, so a crash of another holder leaves it whole.
 impl FirstPaint {
     pub fn pending(&self) -> bool {
         !self.complete.load(Ordering::Acquire)
@@ -113,14 +141,14 @@ impl FirstPaint {
     /// Return the SSH request to wake, once. The local reader observes the same flag.
     pub fn finish(&self) -> Option<u64> {
         if self.complete.swap(true, Ordering::AcqRel) { return None; }
-        let start = self.local_analog.lock().unwrap().take();
+        let start = self.local_analog.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(start) = start { std::thread::spawn(start); }
         self.remote_request
     }
 
     /// The marker worker can exit while a hidden or closed tab waits for a scene.
     fn defer_local_analog(&self, start: impl FnOnce() + Send + 'static) {
-        let mut pending = self.local_analog.lock().unwrap();
+        let mut pending = self.local_analog.lock().unwrap_or_else(PoisonError::into_inner);
         if self.pending() {
             *pending = Some(Box::new(start));
         } else {
@@ -131,13 +159,29 @@ impl FirstPaint {
 }
 
 impl Drop for FirstPaint {
+    /// Also runs while a crash takes the window down, where a second panic would end the program on the spot.
     fn drop(&mut self) {
-        drop_later(self.local_analog.get_mut().unwrap().take());
+        drop_later(self.local_analog.get_mut().unwrap_or_else(PoisonError::into_inner).take());
     }
 }
 
-pub fn ms_since(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1000.0
+/// The last part of both device workers, force plates after the first paint and EMG on demand.
+/// Markers of every file come first. A cancelled load gets no answer and no wake-up. The time sent
+/// covers `read` alone.
+fn send_devices(
+    cancel: &AtomicBool,
+    sender: &Sender<LoadMsg>,
+    ctx: &egui::Context,
+    crashed: &str,
+    read: impl FnOnce() -> Result<AnalogPart, String>,
+) {
+    while MARKER_LOADS.load(Ordering::SeqCst) > 0 && !cancel.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if cancel.load(Ordering::SeqCst) { return; }
+    let t = Instant::now();
+    let result = or_on_crash(read, || Err(crashed.to_owned()));
+    answer(sender, ctx, LoadMsg::Analog(result, ms_since(t)));
 }
 
 /// A finished marker load, handed to the app (`TakViewerApp::finish_load`).
@@ -150,27 +194,22 @@ pub struct Loaded {
 impl View {
     /// Read markers and Comments off the UI thread. Initial forceplates wait for the
     /// marker scene. The other analog job remains deferred until a device requests it.
-    pub fn start_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: Option<Spot>) {
-        self.start_local_load(ctx, path, restore, false);
+    pub fn start_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: impl Into<Restore>) {
+        self.start_local_load(ctx, path, restore.into(), false);
     }
 
-    pub fn start_primary_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: Option<Spot>) {
-        self.start_local_load(ctx, path, restore, true);
+    pub fn start_primary_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: impl Into<Restore>) {
+        self.start_local_load(ctx, path, restore.into(), true);
     }
 
-    fn start_local_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: Option<Spot>, allow_stages: bool) {
+    fn start_local_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: Restore, allow_stages: bool) {
         self.stop_local_stages();
         if self.data.is_some() && self.loading.is_none() && self.waiting_shared.is_none() {
             self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref()).or(self.shown_identity.take());
         }
         self.waiting_shared = None;
         self.set_fresh_open_candidate(None);
-        drop_later(self.restore_edit_document.take());
-        self.restore_edit_selection = None;
-        self.restore_picked = None;
-        self.restore_comment_selection = None;
-        self.restore_list_anchors = None;
-        self.restore_linked_pick = None;
+        self.restore.discard();
         let (tx, rx) = channel();
         let (comments_tx, comments_rx) = channel();
         let (lazy_tx, lazy_rx) = channel();
@@ -200,12 +239,13 @@ impl View {
         let started = Instant::now();
         MARKER_LOADS.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            let panic_msg = || "읽는 중 내부 오류(panic)가 났어요.".to_owned();
-            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            const CRASHED: &str = "읽는 중 내부 오류(panic)가 났어요.";
+            let read = or_on_crash(|| {
                 if let Ok(identity) = tak_core::takm::canonical_target(&p) {
                     if let Ok(meta) = std::fs::metadata(&identity) {
+                        let (size, modified) = file_stamp::of(&meta);
                         if let Ok(mut initial) = stamp.lock() {
-                            *initial = Some((identity, meta.len(), meta.modified().ok()));
+                            *initial = Some((identity, size, modified));
                         }
                     }
                 }
@@ -226,8 +266,7 @@ impl View {
                 let t = Instant::now();
                 let mapping = fast.analog.as_ref().and_then(|j| j.plate_devices()).map(<[usize]>::to_vec);
                 let fallback = fast.analog.as_ref().and_then(|j| j.fallback_reason()).map(str::to_owned)
-                    .or_else(|| fast.times.iter().any(|(stage, _)| *stage == "full read (fallback)")
-                        .then(|| "파일 구조를 안전하게 나누어 읽을 수 없어요".to_owned()));
+                    .or_else(|| fast.fallback.is_some().then(|| "파일 구조를 안전하게 나누어 읽을 수 없어요".to_owned()));
                 let (initial, lazy) = fast.analog.map(|job| { let (first, lazy) = job.split(); (Some(first), lazy) }).unwrap_or((None, None));
                 let mut data = ViewData::build_with_plate_devices(fast.take, mapping);
                 data.analog_pending = initial.is_some();
@@ -237,8 +276,7 @@ impl View {
                 let mut steps = fast.times;
                 steps.push(("view", ms_since(t)));
                 Ok((data, steps, initial))
-            }))
-            .unwrap_or_else(|_| Err(panic_msg()));
+            }, || Err(CRASHED.to_owned()));
             MARKER_LOADS.fetch_sub(1, Ordering::SeqCst);
             let (msg, job) = match read {
                 Ok((data, steps, job)) => {
@@ -248,40 +286,25 @@ impl View {
                 Err(e) => (LoadMsg::Markers(Err(e)), None),
             };
             let markers_ok = matches!(msg, LoadMsg::Markers(Ok(_)));
-            let sent = tx.send(msg).is_ok();
-            ctx2.request_repaint();
+            let sent = answer(&tx, &ctx2, msg);
             if !sent || !markers_ok {
                 return;
             }
             // The markers are on their way to the screen; now the comment file (none = nothing
             // to read). It waits for nothing else, so `--screenshot` shows the blocks too.
-            let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| CommentsLoad::read(&p)))
-                .unwrap_or_else(|_| CommentsLoad { target: Err(panic_msg()), parsed: None, label: None });
-            let _ = comments_tx.send(load);
-            ctx2.request_repaint();
+            let load = or_on_crash(|| CommentsLoad::read(&p), || CommentsLoad { target: Err(CRASHED.to_owned()), parsed: None, label: None });
+            answer(&comments_tx, &ctx2, load);
             let Some((job, target)) = job else { return };
             let Some(paint) = paint.upgrade() else { return; };
-            paint.defer_local_analog(move || {
-                while MARKER_LOADS.load(Ordering::SeqCst) > 0 && !cancel.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                if cancel.load(Ordering::SeqCst) { return; }
-                let t = Instant::now();
-                let analog = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let indices = job.device_indices().to_vec();
-                    let selective = job.plate_devices().is_some();
-                    job.run().map(|(analog, warning)| if selective { AnalogPart::prepare_selected(analog, warning, &target, indices, true) } else { AnalogPart::prepare(analog, warning, &target) }).map_err(|e| e.to_string())
-                }))
-                .unwrap_or_else(|_| Err(panic_msg()));
-                let _ = tx.send(LoadMsg::Analog(analog, ms_since(t)));
-                ctx2.request_repaint();
-            });
+            paint.defer_local_analog(move || send_devices(&cancel, &tx, &ctx2, CRASHED, || {
+                let indices = job.device_indices().to_vec();
+                let selective = job.plate_devices().is_some();
+                job.run().map(|(analog, warning)| if selective { AnalogPart::prepare_selected(analog, warning, &target, indices, true) } else { AnalogPart::prepare(analog, warning, &target) }).map_err(|e| e.to_string())
+            }));
         });
         self.loading = Some((path, rx));
         self.comments_rx = Some(comments_rx);
         self.restore = restore;
-        self.restore_range = None;
-        self.restore_playback_controls = None;
         self.open_started = Some(started);
         self.markers_ms = None;
         self.analog_ms = None;
@@ -290,12 +313,12 @@ impl View {
     /// Tests: like `start_load`, but no thread reads the file: the test sends the markers
     /// through `held` when it wants them to arrive.
     #[cfg(test)]
-    pub fn hold_load(&mut self, path: PathBuf, restore: Option<Spot>) {
+    pub fn hold_load(&mut self, path: PathBuf, restore: impl Into<Restore>) {
         self.cancel_load();
         let (tx, rx) = channel();
         self.held = Some(tx);
         self.loading = Some((path, rx));
-        self.restore = restore;
+        self.restore = restore.into();
     }
 
     /// Tests: the first pose or the sparse preview of a held load is ready.
@@ -320,12 +343,7 @@ impl View {
         self.set_fresh_open_candidate(None);
         self.pending_first_paint = None;
         self.load_cancel.store(true, Ordering::SeqCst);
-        drop_later(self.restore_edit_document.take());
-        self.restore_edit_selection = None;
-        self.restore_picked = None;
-        self.restore_comment_selection = None;
-        self.restore_list_anchors = None;
-        self.restore_linked_pick = None;
+        self.restore.discard();
         self.remote_loading = None;
         drop_later(self.loading.take());
         drop_later(self.analog_rx.take());
@@ -338,9 +356,6 @@ impl View {
         self.emg_failure = None;
         self.analog_fallback = None;
         self.comments_rx = None;
-        self.restore = None;
-        self.restore_range = None;
-        self.restore_playback_controls = None;
     }
 
     /// The markers of the file being read, once.
@@ -354,6 +369,7 @@ impl View {
         if msg.is_err() {
             self.pending_first_paint = None;
             self.set_fresh_open_candidate(None);
+            self.restore.discard();
         }
         if !self.local_stage_shown { self.markers_ms = self.open_started.map(ms_since); }
         Some(Loaded { path, result: msg, rx })
@@ -436,17 +452,19 @@ impl View {
         };
         self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref()).or(self.pending_identity.take());
         self.pending_identity = None;
+        let mut restore = std::mem::take(&mut self.restore);
         let mut verified_restore = false;
         if let Some(candidate) = self.fresh_open_candidate.take() {
             let current = self.source_stamp.as_ref().and_then(|stamp| stamp.lock().ok().and_then(|stamp| stamp.clone()));
             // Unknown timestamps cannot prove freshness. Comparing captured values performs
             // no filesystem work on the drawing thread, including for hidden/overlay loads.
             let unchanged = candidate.stamp.as_ref().zip(current.as_ref()).is_some_and(|(old, new)| {
-                old.2.is_some() && new.2.is_some() && old == new
+                let time = |stamp: &(PathBuf, u64, Option<SystemTime>)| TimedStamp::known((stamp.1, stamp.2));
+                old.0 == new.0 && time(old).is_some() && time(old) == time(new)
             });
             if unchanged {
                 verified_restore = true;
-                self.restore_edit_document = Some(candidate.document);
+                drop_later(restore.edit_document.replace(candidate.document));
                 // Existing undo snapshots keep this handle. Later own saves/Comment appends
                 // must advance the same stamp rather than strand those snapshots on an old one.
                 self.source_stamp = candidate.source_stamp;
@@ -467,7 +485,7 @@ impl View {
         self.emg_failure = None;
         let mut pb = Playback::new(data.start_frame, data.end_frame, data.take.frame_rate);
         pb.speed = speed;
-        if let Some(controls) = self.restore_playback_controls.take() {
+        if let Some(controls) = restore.playback_controls {
             pb.restore_controls(controls, now);
         }
         self.pb = pb;
@@ -477,8 +495,8 @@ impl View {
         self.selected.clear();
         self.selection_order.clear();
         self.primary = None;
-        self.picked = self.restore_picked.take().flatten();
-        self.comment_selection = self.restore_comment_selection.take().unwrap_or_default();
+        self.picked = restore.picked.flatten();
+        self.comment_selection = restore.comment_selection.unwrap_or_default();
         if self.comment_selection.len() == 0 { if let Some(id) = self.picked { self.comment_selection.single(id); } }
         self.comment_marker_draft = false;
         self.plate = None;
@@ -490,7 +508,7 @@ impl View {
         self.file_id = file_id;
         self.graph_view = Default::default();
         let mut rebuild = false;
-        let restored = self.restore_edit_document.take().filter(|session| {
+        let restored = restore.edit_document.filter(|session| {
             let Ok(doc) = session.lock() else { return false };
             let path = &data.take.path;
             if !verified_restore && doc.source_path() != path && doc.save_path() != Some(path.as_path()) {
@@ -513,7 +531,7 @@ impl View {
             }
         });
         let path = &data.take.path;
-        let restored_selection = if restored.is_some() { self.restore_edit_selection.take() } else { self.restore_edit_selection = None; None };
+        let restored_selection = restore.edit_selection.filter(|_| restored.is_some());
         let session = restored.unwrap_or_else(|| {
             let mut doc = EditDocument::unloaded(path.clone());
             doc.c3d = data.c3d.clone();
@@ -534,13 +552,13 @@ impl View {
         self.graph.reset();
         drop_later(Some(std::mem::replace(&mut self.filters, Arc::default())));
         drop_later(Some(std::mem::take(&mut self.plate_lanes)));
-        self.labels.reset(&data, file_id);
-        if let Some(anchors) = self.restore_list_anchors.take() { self.labels.list_selection = anchors; }
-        if let Some(pick) = self.restore_linked_pick.take() { self.labels.linked_pick = pick; }
+        self.labels.reset(&data);
+        if let Some(anchors) = restore.list_anchors { self.labels.list_selection = anchors; }
+        if let Some(pick) = restore.linked_pick { self.labels.linked_pick = pick; }
         let still = data.is_first_pose().then(|| data.preview_initial_frame()).flatten();
         let old = self.data.replace(data);
         self.preview_fit = None;
-        match self.restore.take() {
+        match restore.spot {
             Some(spot) => self.apply_spot(&spot, now),
             None => self.fit_pending = true,
         }
@@ -548,7 +566,7 @@ impl View {
             self.apply_uid_selection(&selection);
             if self.edit_refresh.is_none() { self.edit_selection = None; }
         }
-        if let Some(range) = self.restore_range.take() {
+        if let Some(range) = restore.range {
             self.range = range.map(|(a, b)| ordered_range(a, b, self.pb.first, self.pb.last));
         }
         // The layout-2 still is fixed in the archive. Keep a restored local cursor
@@ -613,10 +631,10 @@ impl View {
             std::thread::spawn(move || {
                 let start=trace.then(Instant::now);
                 let mut updated = source.as_ref().clone();
-                let cloned=start.map_or(0.0,|s|s.elapsed().as_secs_f64()*1000.0);
+                let cloned=start.map_or(0.0, ms_since);
                 let merge=trace.then(Instant::now);
                 drop(updated.swap_prepared(part.clone()));
-                let merged=merge.map_or(0.0,|s|s.elapsed().as_secs_f64()*1000.0);
+                let merged=merge.map_or(0.0, ms_since);
                 let _ = tx.send((source, updated, part, [cloned,merged]));
             });
         }
@@ -650,6 +668,17 @@ impl View {
         // A restored clean view may have retired an old reader via cancel_load().
         if self.load_cancel.load(Ordering::SeqCst) {
             self.load_cancel = Arc::new(AtomicBool::new(false));
+        }
+    }
+
+    /// A save rewrote the file, so the places this reader knew are old. The view gets the new
+    /// reader, or shows why there is none.
+    pub fn refresh_emg(&mut self, job: Option<tak_core::tak::fast_read::AnalogJob>, failure: Option<&str>) {
+        self.clear_deferred_emg_reader();
+        if let Some(job) = job { self.install_deferred_emg_reader(job); }
+        if let Some(reason) = failure {
+            self.emg_requested = true;
+            self.emg_failure = Some(reason.to_owned());
         }
     }
 
@@ -697,16 +726,9 @@ impl View {
         self.emg_rx = Some((self.file_id, rx));
         let wake = ctx.clone();
         let cancel = self.load_cancel.clone();
-        std::thread::spawn(move || {
-            while MARKER_LOADS.load(Ordering::SeqCst) > 0 && !cancel.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
-            if cancel.load(Ordering::SeqCst) { return; }
-            let t = Instant::now();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                job.run().map(|(analog, warning)| AnalogPart::prepare_selected(analog, warning, &target, indices, false)).map_err(|e| e.to_string())
-            })).unwrap_or_else(|_| Err("EMG 읽는 중 내부 오류가 났어요.".into()));
-            let _ = tx.send(LoadMsg::Analog(result, ms_since(t)));
-            wake.request_repaint();
-        });
+        std::thread::spawn(move || send_devices(&cancel, &tx, &wake, "EMG 읽는 중 내부 오류가 났어요.", || {
+            job.run().map(|(analog, warning)| AnalogPart::prepare_selected(analog, warning, &target, indices, false)).map_err(|e| e.to_string())
+        }));
     }
 
     /// Forceplate startup and explicitly requested EMG arrive independently.
@@ -783,5 +805,33 @@ impl View {
 
     pub fn preview_graph_status(&self) -> &'static str {
         if self.remote_warning.is_some() || self.local_stage_incomplete { "Full motion incomplete" } else { "Loading full motion…" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_while_the_first_paint_gate_is_held_is_not_followed_by_a_second_one() {
+        let gate = |job: Box<dyn FnOnce() + Send>| Arc::new(FirstPaint {
+            complete: AtomicBool::new(false), remote_request: None, local_analog: Mutex::new(Some(job)),
+        });
+        let crash = |paint: Arc<FirstPaint>| std::thread::spawn(move || {
+            let _held = paint.local_analog.lock();
+            panic!("planted crash");
+        }).join().is_err();
+        // The last owner goes down with the crash: its waiting job is freed and never starts.
+        let (started, starts) = std::sync::mpsc::channel::<()>();
+        assert!(crash(gate(Box::new(move || started.send(()).unwrap()))));
+        assert!(starts.recv_timeout(Duration::from_secs(60)) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        // Another owner lives on: the gate still opens, for the job that waits and for a later one.
+        let (started, starts) = std::sync::mpsc::channel();
+        let paint = gate(Box::new({ let started = started.clone(); move || started.send("waiting").unwrap() }));
+        assert!(crash(paint.clone()) && paint.local_analog.is_poisoned());
+        assert_eq!(paint.finish(), None);
+        assert_eq!(starts.recv_timeout(Duration::from_secs(60)), Ok("waiting"));
+        paint.defer_local_analog(move || started.send("later").unwrap());
+        assert_eq!(starts.recv_timeout(Duration::from_secs(60)), Ok("later"));
     }
 }

@@ -7,6 +7,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sc
 use tak_core::comments;
 use tak_core::comment_types::TypeList;
 use tak_core::comments::{Comment, Comments};
+use tak_core::frame_ranges::{inside, ordered_range};
 
 /// Height of a row (and of the column names, and of the line at the top).
 pub const ROW_H: f32 = 22.0;
@@ -18,7 +19,7 @@ pub enum SortKey {
     Id,
     Markers,
     Frames,
-    /// The comment type (Comment plan step 5).
+    /// The comment type.
     Type,
     Text,
 }
@@ -278,8 +279,8 @@ impl Edit {
 /// The two frame boxes as numbers, for dragging and for the band: a box that is not a whole
 /// number counts as the comment's value, both inside `first..=last`, in the order typed.
 fn box_frames(start: &str, end: &str, c: &Comment, first: i64, last: i64) -> (i64, i64) {
-    let num = |s: &str, old: i64| s.trim().parse::<i64>().unwrap_or(old).clamp(first, last.max(first));
-    (num(start, c.start), num(end, c.end))
+    let num = |s: &str, old: i64| s.trim().parse::<i64>().unwrap_or(old);
+    (inside(num(start, c.start), first, last), inside(num(end, c.end), first, last))
 }
 
 /// The frames typed in the boxes for comment `c`: a box that is not a whole number keeps the
@@ -287,7 +288,7 @@ fn box_frames(start: &str, end: &str, c: &Comment, first: i64, last: i64) -> (i6
 /// (Also what the band shows during the edit, v0.17.3.)
 pub fn typed_frames(start: &str, end: &str, c: &Comment, first: i64, last: i64) -> (i64, i64) {
     let (a, b) = box_frames(start, end, c, first, last);
-    (a.min(b), a.max(b))
+    ordered_range(a, b, first, last)
 }
 
 /// The widget id of a box (`which`: 0 start, 1 end, 2 note) of a comment of a file.
@@ -655,15 +656,6 @@ pub fn top_line(edit: Option<(usize, Field)>, picked: Option<usize>, write: &Res
 /// Draw the list. `edit` is the cell being edited (if it is one of this file's comments, its
 /// boxes are drawn here and take the typing).
 pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edit>) -> ListOut {
-    show_inner(ui, input, order, edit, false)
-}
-
-/// The remote pane already shows its two-line read-only explanation above the table.
-pub fn show_remote(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edit>) -> ListOut {
-    show_inner(ui, input, order, edit, true)
-}
-
-fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edit>, remote: bool) -> ListOut {
     let mut out = ListOut { drawn: true, ..ListOut::default() };
     // The pane: the type list stays inside it.
     let room = ui.max_rect().intersect(ui.clip_rect());
@@ -680,14 +672,12 @@ fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<E
     let writable = input.write.is_ok();
     let mut edit = edit.as_mut().filter(|e| e.file_id == input.file_id);
     // The line at the top (a long reason wraps; never a hover text).
-    if !remote {
     let (line, color) = top_line(edit.as_ref().map(|e| (input.list.number(e.id), e.field)), input.picked.map(|id| input.list.number(id)), &input.write);
     ui.horizontal(|ui| {
         ui.set_min_height(ROW_H);
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new(line).size(LINE_FONT).color(color)).wrap());
     });
-    }
     let picked = input.picked.and_then(|id| {
         let idx = list.partition_point(|c| c.id < id);
         list.get(idx).filter(|c| c.id == id)
@@ -849,7 +839,7 @@ fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<E
                         let hot = ui.interact(r, id.with("hot"), sense).on_hover_cursor(super::scrub::CURSOR);
                         // A double click selects the whole number (as a word in a plain box).
                         let caret = if hot.double_clicked() {
-                            Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(s.chars().count())))
+                            Some(super::input::whole(s))
                         } else if hot.clicked() {
                             let at = hot.interact_pointer_pos().unwrap_or(r.center()) - shown.galley_pos;
                             Some(egui::text::CCursorRange::one(shown.galley.cursor_from_pos(at).ccursor))
@@ -888,11 +878,7 @@ fn show_inner(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<E
             } else {
                 theme::TEXT_DIM
             };
-            // Two lines (the font may not have ✕), like the floating graph's close button.
-            let x = Rect::from_center_size(col.del.center(), vec2(7.0, 7.0));
-            let stroke = Stroke::new(1.3_f32, x_color);
-            ui.painter().line_segment([x.left_top(), x.right_bottom()], stroke);
-            ui.painter().line_segment([x.right_top(), x.left_bottom()], stroke);
+            theme::paint_cross(ui.painter(), col.del.center(), 3.5, true, Stroke::new(1.3_f32, x_color));
             // The Type box over the row (only where comments can be written).
             let sense = if writable { Sense::click() } else { Sense::hover() };
             let tb = ui.interact(tbox, ui.id().with(("comment_type_box", k)), sense);
@@ -971,6 +957,24 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn typed_boxes_are_clamped_in_the_order_typed_and_saved_in_frame_order() {
+        let old = c(1, &[], 2, 8, "");
+        for (start, end, first, last, boxes, saved) in [
+            ("7", "3", 0, 9, (7, 3), (3, 7)),
+            (" 4 ", "x", 0, 9, (4, 8), (4, 8)),
+            ("", "1", 0, 9, (2, 1), (1, 2)),
+            ("99", "-5", 0, 9, (9, 0), (0, 9)),
+            ("20", "30", 0, 9, (9, 9), (9, 9)),
+            ("-3", "-9", -5, 9, (-3, -5), (-5, -3)),
+            ("0", "9", 4, 4, (4, 4), (4, 4)),
+            ("0", "9", 4, 1, (4, 4), (4, 4)),
+        ] {
+            assert_eq!(box_frames(start, end, &old, first, last), boxes, "{start:?} {end:?}");
+            assert_eq!(typed_frames(start, end, &old, first, last), saved, "{start:?} {end:?}");
+        }
     }
 
     #[test]

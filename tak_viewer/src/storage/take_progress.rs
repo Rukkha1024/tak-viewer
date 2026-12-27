@@ -1,14 +1,17 @@
 //! EXPLORER progress reads: one lazy worker, one visible batch outstanding, no UI-thread I/O.
 
 use eframe::egui;
+use tak_core::edit::save::ProgressSource;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::SystemTime;
+
+/// A row without a time is never read or remembered.
+pub use tak_core::file_stamp::TimedStamp as Stamp;
 
 const BATCH: usize = 16;
 const CACHE: usize = 1024;
@@ -47,13 +50,15 @@ pub fn saved(take: &tak_core::tak::Take) -> Option<State> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Local(PathBuf),
+    /// WORKSPACE spelling and the recording from which the badge or batch was read.
+    Row(PathBuf, ProgressSource),
     Remote(crate::storage::ssh::RemoteLocation),
 }
 
 impl Target {
     pub fn path(&self) -> &Path {
         match self {
-            Self::Local(path) => path,
+            Self::Local(path) | Self::Row(path, _) => path,
             Self::Remote(location) => Path::new(&location.path),
         }
     }
@@ -67,23 +72,8 @@ pub struct Pick {
     pub stamp: Option<Stamp>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub size: u64,
-    pub modified: SystemTime,
-}
-
-impl Stamp {
-    pub fn of(meta: Metadata) -> Option<Self> {
-        Some(Self {
-            size: meta.len(),
-            modified: meta.modified().ok()?,
-        })
-    }
-}
-
 type Request = (PathBuf, Stamp);
-type Answer = (Request, Option<State>);
+type Answer = (Request, Option<(State, ProgressSource)>);
 
 struct Worker {
     send: mpsc::SyncSender<Vec<Request>>,
@@ -93,6 +83,7 @@ struct Worker {
 #[derive(Default)]
 pub struct Cache {
     entries: HashMap<PathBuf, (Stamp, Option<State>, Option<Stamp>)>,
+    sources: HashMap<PathBuf, ProgressSource>,
     insertion_order: VecDeque<PathBuf>,
     visible: bool,
     running: bool,
@@ -115,7 +106,10 @@ impl Cache {
                         .get(&path)
                         .is_some_and(|(_, _, old)| *old == Some(stamp))
                     {
-                        self.remember(path, stamp, value);
+                        self.remember(path.clone(), stamp, value.as_ref().map(|(state, _)| *state));
+                        if let Some((_, source)) = value {
+                            self.sources.insert(path, source);
+                        }
                     }
                 }
             }
@@ -191,23 +185,33 @@ impl Cache {
         self.worker.is_some()
     }
 
-    pub fn written(&mut self, path: PathBuf, stamp: Stamp, state: State, previous: Option<Stamp>) {
+    pub fn target(&self, path: &Path) -> Target {
+        match self.sources.get(path) {
+            Some(source) => Target::Row(path.to_owned(), source.clone()),
+            None => Target::Local(path.to_owned()),
+        }
+    }
+
+    pub fn written(&mut self, path: PathBuf, stamp: Stamp, state: State, previous: Option<Stamp>, source: ProgressSource) {
         let previous = self
             .entries
             .get(&path)
             .and_then(|(current, _, old)| previous.or(*old).or(Some(*current)))
             .or(previous);
         self.remember(path.clone(), stamp, Some(state));
+        self.sources.insert(path.clone(), source);
         if let Some(entry) = self.entries.get_mut(&path) {
             entry.2 = previous;
         }
     }
 
     fn remember(&mut self, path: PathBuf, stamp: Stamp, value: Option<State>) {
+        self.sources.remove(&path);
         if !self.entries.contains_key(&path) {
             if self.entries.len() == CACHE {
-                self.entries
-                    .remove(&self.insertion_order.pop_front().unwrap());
+                let oldest = self.insertion_order.pop_front().unwrap();
+                self.entries.remove(&oldest);
+                self.sources.remove(&oldest);
             }
             self.insertion_order.push_back(path.clone());
         }
@@ -239,11 +243,11 @@ fn start_worker(ctx: egui::Context, paused: Arc<AtomicBool>) -> Option<Worker> {
     Some(Worker { send, receive })
 }
 
-fn read_batch(
+fn read_batch<T>(
     batch: Vec<Request>,
     paused: &AtomicBool,
-    mut read: impl FnMut(&Path, Stamp, &dyn Fn() -> bool) -> Option<State>,
-) -> Vec<Answer> {
+    mut read: impl FnMut(&Path, Stamp, &dyn Fn() -> bool) -> Option<T>,
+) -> Vec<(Request, Option<T>)> {
     let mut answers = Vec::new();
     for (path, stamp) in batch {
         let interrupted = Cell::new(false);
@@ -263,25 +267,25 @@ fn read_batch(
     answers
 }
 
-fn read_row(path: &Path, expected: Stamp, can_read: &dyn Fn() -> bool) -> Option<State> {
+fn read_row(path: &Path, expected: Stamp, can_read: &dyn Fn() -> bool) -> Option<(State, ProgressSource)> {
     if tak_core::c3d::command::is_c3d(path) { return None; }
-    let file = File::open(path).ok()?;
-    if !can_read() || Stamp::of(file.metadata().ok()?)? != expected {
+    let (source, file) = ProgressSource::open(path).ok()?;
+    if !can_read() || Stamp::of(&file.metadata().ok()?)? != expected {
         return None;
     }
     let (value, _) = tak_core::tak::progress::read(&file, expected.size, can_read).ok()?;
     // A concurrent replacement must not publish progress against the old listing.
-    if !can_read() || Stamp::of(std::fs::metadata(path).ok()?)? != expected {
+    if !can_read() || Stamp::at(path)? != expected {
         return None;
     }
-    Some(State(value))
+    Some((State(value), source))
 }
 
 /// Read the starting value for an explicit batch pick, including rows off screen.
 pub fn read_pick(path: PathBuf, after: State) -> Option<Pick> {
-    let stamp = Stamp::of(std::fs::metadata(&path).ok()?)?;
-    let before = read_row(&path, stamp, &|| true)?;
-    Some(Pick { target: Target::Local(path), before, after, stamp: Some(stamp) })
+    let stamp = Stamp::at(&path)?;
+    let (before, source) = read_row(&path, stamp, &|| true)?;
+    Some(Pick { target: Target::Row(path, source), before, after, stamp: Some(stamp) })
 }
 
 pub fn bench(paths: &[String]) -> i32 {
@@ -310,7 +314,7 @@ pub fn bench(paths: &[String]) -> i32 {
                 "{} | {size} file bytes | {} | {bytes} read bytes | {:.3} ms",
                 path.display(),
                 State(number).label(),
-                start.elapsed().as_secs_f64() * 1000.0,
+                crate::platform::bench_timing::ms_since(start),
             ),
             Err(error) => {
                 eprintln!("{} | {error}", path.display());

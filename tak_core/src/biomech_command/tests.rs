@@ -19,6 +19,25 @@ fn in_folder(folder: &Path, words: &[&str], out: &mut Vec<u8>) -> Result<(), Com
 }
 
 #[test]
+fn frames_take_first_colon_last_in_that_order_only() {
+    for (text, first, last) in [
+        ("-5:-1", -5, -1),
+        ("7:7", 7, 7),
+        ("+1:2", 1, 2),
+        ("0:9223372036854775807", 0, i64::MAX),
+    ] {
+        let words = args(&["walk.tak", "--frames", text]);
+        assert_eq!(parse(&words).unwrap().frames, Some(FrameRange { first, last }), "{text}");
+    }
+    for text in [":", "1:", ":1", "2:1", "-1:-5", " 1:2", "1 :2", "1:2 ", "1.0:2", "1-2", "0:9223372036854775808"] {
+        let CommandError::Argument(reason) = parse(&args(&["walk.tak", "--frames", text])).unwrap_err() else {
+            panic!("{text:?}")
+        };
+        assert_eq!(reason, "--frames 뒤에 시작:끝 순서로 프레임 번호를 써 주세요.", "{text:?}");
+    }
+}
+
+#[test]
 fn refuses_unknown_duplicate_and_empty_marker_designations_with_role_inventory() {
     for flags in [
         &["--marker", "MISS=some point"][..],

@@ -33,13 +33,6 @@ fn prepare(app: &TakViewerApp, slot: usize, value: f32) -> Arc<EditPatch> {
 }
 fn app(ctx: &egui::Context) -> TakViewerApp { TakViewerApp::build(ctx, None, vec![], None, None) }
 
-fn shared_view(app: &mut TakViewerApp, from: usize, to: usize, id: usize) {
-    let shared = app.views[from].shared_file().unwrap();
-    app.views[to].show_shared_file(shared, id, 1.0, 0.0);
-    app.views[to].fresh = false;
-    app.views[to].fit_pending = false;
-}
-
 fn another_tab(app: &mut TakViewerApp) -> layout_tabs::TabId {
     let before = app.layout_tabs.active_id().unwrap();
     let id = app.layout_tabs.add(Some(LayoutRuntime::default()));
@@ -63,7 +56,7 @@ fn command_marker_commit_requires_explicit_remote_write_probe(){
         let key=location.memory_key();
         show(&mut app,0,if remote {key.to_str().unwrap()} else {"local.tak"},1);
         if remote {app.views[0].remote=Some(location);}
-        app.set_command_run();app.remote_write_probe=enabled;
+        app.set_command_run();app.remote.write_probe=enabled;
         let patch=prepare(&app,0,9.0);let written=patch.after_revision();
         let result=app.commit_marker_edit(0,patch);
         assert_eq!(result.is_ok(),remote&&enabled,"remote={remote}, explicit={enabled}");
@@ -201,7 +194,7 @@ fn a_batch_without_its_closed_tab_reuses_a_hidden_shared_source_and_restores_the
     assert!(Arc::ptr_eq(app.views[0].data.as_ref().unwrap(), &data));
     assert!(Arc::ptr_eq(app.views[0].edit_document.as_ref().unwrap(), &document));
     assert!(app.views[0].held.is_none());
-    assert!(app.views[0].restore.is_none());
+    assert!(app.views[0].restore.spot.is_none());
     assert!(!app.views[0].fit_pending);
     let other = &app.layout_tabs.tab(second).unwrap().layout.as_ref().unwrap().views[0];
     assert_eq!(other.pb.frame, 3);
@@ -562,7 +555,7 @@ fn reopening_the_original_after_save_requests_the_saved_marker_state() {
         doc.mark_saved(&saved, "a.takm".into()).unwrap();
     }
     drop(app.views[0].clear());
-    app.views[0].restore_edit_document = Some(session);
+    app.views[0].restore.edit_document = Some(session);
     let (_tx, rx) = channel();
     app.views[0].show(crate::model::views::sample_data("a.tak", &["M"]), rx, 2, 1.0, 0.0);
     assert_eq!(app.views[0].edit_refresh, Some(patch.after_revision()));
@@ -607,4 +600,126 @@ fn later_user_selection_survives_delayed_refresh_and_is_no_step() {
     app.publish_marker_view(0, rebuilt).unwrap();
     assert_eq!(app.views[0].selected.iter().copied().collect::<Vec<_>>(), vec![1]);
     assert_eq!(app.history.kinds(), vec!["MarkerEdit"]);
+}
+
+/// Nothing of a selection is forgotten: a change of any part goes with the Comment made beside it,
+/// both sides whole, and is seen once.
+#[test]
+fn every_part_of_a_selection_is_recorded_once() {
+    type Pick = fn(&mut View);
+    let changes: [(&str, Pick); 8] = [
+        ("markers", |v| { v.selected.remove(&0); }),
+        ("order", |v| v.selection_order = vec![1, 0, 2]),
+        ("primary", |v| v.primary = None),
+        ("Comment", |v| v.picked = Some(4)),
+        ("Comments", |v| v.comment_selection.single(4)),
+        ("list anchors", |v| { v.labels.list_selection[0].apply(&[[1; 16], [2; 16]], &[], Some([2; 16]), panels::SelectionGesture::Plain); }),
+        ("armed label", |v| v.armed_label = Some(LabelKey { parent: [8; 16], slot: 2 })),
+        ("linked pick", |v| v.labels.linked_pick = panels::LinkedLabelPick { asset: None, track: Some([3; 16]) }),
+    ];
+    let comment = |text: &str| Comment { id: 4, markers: vec![], start: 1, end: 2, comment_type: String::new(), type_meaning: None, text: text.into() };
+    for (what, change) in changes {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        show_names(&mut app, 0, "a.tak", 1, &["M", "N", "O"]);
+        app.views[0].select_many(vec![0, 1, 2], None, false);
+        app.observe(false);
+        let before = app.views[0].selection();
+        // The marker edit of a Comment is a draft: not seen before it ends.
+        app.comment_edit = Some(crate::ui::comment_list::Edit::new(0, 1, &comment("old"), 1, crate::ui::comment_list::Field::Markers, before.clone()));
+        change(&mut app.views[0]);
+        let after = app.views[0].selection();
+        assert_ne!(before, after, "{what}");
+        app.observe(true);
+        assert!(app.history.actions.is_empty(), "{what}: {:?}", app.history.actions);
+        app.comment_edit = None;
+        app.push_comment(0, Change::Edited { before: comment("old"), after: comment("new") }, None);
+        assert_eq!(app.history.kinds(), ["Comment+Selection"], "{what}");
+        let Part::Selection { before: from, after: to, .. } = app.history.undo[0][1].inner() else { panic!("{what}") };
+        assert_eq!((from, to), (&before, &after), "{what}");
+        app.observe(true);
+        assert_eq!(app.history.actions.len(), 1, "{what} is seen once");
+        // Without a Comment it is an action for the log, once.
+        app.views[0].set_selection(before);
+        app.observe(true);
+        app.observe(true);
+        assert_eq!(app.history.actions, ["Comment+Selection", "Selection"], "{what}");
+        assert_eq!(app.history.kinds(), ["Comment+Selection"], "{what}");
+    }
+}
+
+/// A replayed action whose writing ends later: it changes sides, wherever it stands by then. An
+/// undone one below a newer change goes, as a new change clears redo.
+#[test]
+fn an_action_replayed_in_the_background_changes_sides_when_it_ends() {
+    use crate::storage::take_progress::{Pick, State, Target};
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let pick = Pick { target: Target::Local("a.takm".into()), before: State(None), after: State(Some(2)), stamp: None };
+    let types = app.comment_types.types.clone();
+    let types = crate::model::comment_types::Change { before: types.clone(), after: types };
+    let newer = || vec![Part::TabRename { id: 1, before: "a".into(), after: "b".into() }];
+    for redo in [false, true] {
+        for progress in [false, true] {
+            let step = || vec![if progress { Part::Progress(pick.clone()) } else { Part::CommentTypes(types.clone()) }];
+            let name = if progress { "Progress" } else { "Comment types" };
+            for (what, from, left, moved) in [
+                ("newest", vec![step()], vec![], true),
+                ("below a newer one", vec![newer(), step(), newer()], vec!["TabRename", "TabRename"], redo),
+                ("gone", vec![newer()], vec!["TabRename"], false),
+            ] {
+                app.history = History::default();
+                app.history.merge_open = true;
+                if redo { app.history.redo = from; } else { app.history.undo = from; }
+                if progress {
+                    let mut done = pick.clone();
+                    if !redo { std::mem::swap(&mut done.before, &mut done.after); }
+                    app.finish_progress_history(done, Some(redo), 0.0);
+                } else {
+                    app.finish_comment_types_history(types.clone(), Some((types.clone(), redo)), 0.0);
+                }
+                let undo = app.history.kinds();
+                std::mem::swap(&mut app.history.undo, &mut app.history.redo);
+                let redone = app.history.kinds();
+                let (from, to) = if redo { (redone, undo) } else { (undo, redone) };
+                let wanted = if moved { vec![name] } else { vec![] };
+                assert!(from == left && to == wanted, "{name}, {what}, redo {redo}: {from:?}, {to:?}");
+                assert_eq!(app.history.merge_open, !progress, "{name}, {what}, redo {redo}");
+            }
+        }
+    }
+}
+
+/// `docs/behavior_undo.md`, "Replay and status": what cannot go back is skipped and said, the step
+/// before it is taken.
+#[test]
+fn a_tab_whose_old_name_is_taken_keeps_its_new_one_and_the_step_before_is_undone() {
+    use layout_tabs::TabAction;
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let first = app.layout_tabs.active_id().unwrap();
+    app.observe(false);
+    app.settings.marker_order = vec!["M".into()];
+    app.observe(true);
+    let old = app.layout_tabs.tab(first).unwrap().name.clone();
+    app.layout_strip_action(&ctx, TabAction::Rename { id: first, name: "walk".into() });
+    let second = app.new_layout_tab();
+    assert_eq!(app.layout_tabs.tab(second).unwrap().name, old, "a new tab takes the free name");
+    assert_eq!(app.history.kinds(), ["Options", "TabRename"]);
+    app.undo_redo(&ctx, false);
+    let note = app.history.note.as_ref().unwrap().0.clone();
+    assert_eq!((app.layout_tabs.tab(first).unwrap().name.as_str(), app.layout_tabs.tab(second).unwrap().name.as_str()), ("walk", old.as_str()));
+    assert!(app.settings.marker_order.is_empty(), "{note}");
+    assert_eq!(note, "Undo · Marker order · 1 skipped");
+    // The same for redo, and with nothing else to do.
+    app.history = History::default();
+    app.observe(false);
+    app.layout_strip_action(&ctx, TabAction::Rename { id: first, name: "tab2".into() });
+    app.undo_redo(&ctx, false);
+    assert_eq!(app.layout_tabs.tab(first).unwrap().name, "walk");
+    let third = app.new_layout_tab();
+    assert_eq!(app.layout_tabs.tab(third).unwrap().name, "tab2");
+    app.undo_redo(&ctx, true);
+    assert_eq!(app.layout_tabs.tab(first).unwrap().name, "walk");
+    assert_eq!(app.history.note.as_ref().unwrap().0, "Redo · 1 skipped");
 }

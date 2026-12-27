@@ -8,7 +8,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 |---|---|---|---|
 | `--headless --save-c3d` | Fresh OUT.c3d only. JSON object with producer, schema, dry_run, output, frames, markers | 1 | 0 saved or previewed, 1 read/write failure, 2 arguments |
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
-| `--send PID` | JSON with `pid`, ordered `results` entries (`id`, `ok` and `state`, `state_omitted` or `error`), or top-level `error` on input/connection failure. `ids` available even after transport failure. Live control | 1 | 0 all succeeded, 1 request/connection failed, 2 invalid input |
+| `--send PID` | JSON with `pid`, ordered `results` entries (`id`, `ok` and `state`, `state_omitted` or `error`), or top-level `error` on input/connection failure. `ids` available even after transport failure. [Live control](../tak_viewer/README.md#control-an-open-window) | 1 | 0 all succeeded, 1 request/connection failed, 2 invalid input |
 | `--dump`, `--dump-fast`, `tak_dump` | Reader object in requested file. Motive C3D sets `file_kind` to `c3d`. | 1 | 0 exported, 1 read/write failure, 2 arguments or protected extension |
 | `--numbers` | stdout JSON Lines, one object per frame with producer, schema, frame, coordinate_units, markers (name, kind, uid_hex, xyz_mm), missing (timeline names), missing_count. Optional distance_mm, angle_deg, gap_from, previous_gap and next_gap (inclusive pairs), display_com_8_xyz_mm, front_back (X/Z), facing (Along/Back/Turning). Missing values null. Along means +X or −Z. Separate from `--biomech` com_model = nine_segment. | 1 | 0 done, 1 I/O, 2 arguments |
 | `--numbers` sample fields | sample_status = valid, absent (no frame record), invalid (unusable coordinate). Only valid samples have xyz_mm. Both other states count toward missing for timeline markers. | 1 | As above |
@@ -236,7 +236,7 @@ Print `capture: N shots -> PATH` and a WSL spelling when available. Shot PNGs us
 
 Repeat `--overlay FILE` in view order. A second pass fills slot 3. Use `--hide 1|2|3` for the corresponding file. `--shot-overlay-picks` takes a headless PNG of 2–4 file tags with pick order and the first tag's menu.
 
-Standalone screenshot writes the requested full PNG unless `--crop-only` is set. A requested crop writes `<stem>.crop.png`. Empty or hidden crop → exit 1. Full and crop PNG sizes are checked after writing. Print `screenshot saved: PATH (WxH)` per image and `screenshot (WSL): PATH (WxH)` where available. Help-window and SSH screenshot hooks have their own printers and options.
+Standalone screenshot writes the requested full PNG unless `--crop-only` is set. A requested crop writes `<stem>.crop.png`. Empty or hidden crop → exit 1. Every PNG is compressed. Older builds saved full pictures uncompressed: file bytes differ, points do not, so compare with `checks/compare_png.py`. Full and crop PNG sizes are checked after writing. Print `screenshot saved: PATH (WxH)` per image and `screenshot (WSL): PATH (WxH)` where available. Help-window and SSH screenshot hooks have their own printers and options.
 
 | Region sidecar field | Meaning |
 |---|---|

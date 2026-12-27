@@ -301,6 +301,6 @@ fn where_comments_cannot_be_written_the_boxes_are_dim_and_a_click_is_a_row_click
     let at = item_at(&ctx, &mut app, "Range OK");
     tap(&ctx, &mut app, at);
     assert_eq!(type_of(&app, 1), "Jitter");
-    assert!(app.comment_writer.is_none());
+    assert!(app.comments.writer.is_none());
     assert_eq!(std::fs::read(dir.join("a.takm")).unwrap(), before, "nothing written");
 }

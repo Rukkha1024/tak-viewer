@@ -48,6 +48,10 @@ fn execute(args: &[String], mut out: impl Write) -> Result<(), (i32, String)> {
     }
     let (dir, find) = parse(args).map_err(|e| (2, format!("{e}\n{USAGE}")))?;
     let items = paths(&dir, find).map_err(|e| (1, e))?;
+    write_items(items, out)
+}
+
+fn write_items(items: Vec<PathBuf>, mut out: impl Write) -> Result<(), (i32, String)> {
     if let Some(path) = items.iter().find(|p| p.to_str().is_none()) {
         return Err((1, format!("파일 이름을 글자로 표시할 수 없어요. ({path:?})")));
     }
@@ -108,10 +112,13 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let dir = TempDir::new("byte_takes");
         let invalid = dir.join(std::ffi::OsStr::from_bytes(b"\xff.takm"));
+        let mut out = Vec::new();
+        assert_eq!(write_items(vec![dir.join("valid.takm"), invalid.clone()], &mut out).unwrap_err().0, 1);
+        assert!(out.is_empty());
+        // Some Mac volumes reject this name before the directory reader can see it.
         if let Err(error) = std::fs::write(&invalid, b"x") {
             #[cfg(target_os = "macos")]
             if error.raw_os_error() == Some(libc::EILSEQ) {
-                eprintln!("Skipped because this volume rejects non-UTF-8 names.");
                 return;
             }
             panic!("Cannot create the non-UTF-8 test file: {error}");

@@ -5,6 +5,7 @@ pub mod ssh;
 
 use crate::model::views::MAX_VIEWS;
 use self::menu::{Command, Section};
+use crate::ui::input::select_all;
 use crate::ui::key_focus;
 use crate::storage::workspace::{ancestors_between, folder_name, to_wsl_path, Listing, WsFile, Workspace, MAX_ROOTS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui};
@@ -13,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod interaction;
-pub(in crate::ui) use interaction::select_all;
 pub use interaction::{Clipboard, EditKind, Selection};
 
 // VS Code Default Dark+ theme values.
@@ -51,12 +51,8 @@ pub enum WsAction {
     PickFolder,
     /// Add a folder or open a file by pasting a path.
     EnterPath,
-    /// Lay this file over the active 3D view (right-click menu "이 화면에 얹기", plan step 7).
+    /// Lay this file over the active 3D view (right-click menu "이 화면에 얹기").
     Overlay(PathBuf),
-    /// Take the file laid over the active view off ("얹은 파일 내리기").
-    OverlayOff,
-    /// Save this TAK as `<stem>.takm` next to it (right-click menu ".takm으로 저장").
-    ToTakm(PathBuf),
     Select { path: PathBuf, ctrl: bool, shift: bool, open: bool, plain: bool },
     Command(Command, Vec<PathBuf>),
     CommitName(crate::storage::file_ops::Op),
@@ -368,13 +364,7 @@ fn cached_rows(ctx: &egui::Context, ws: &Workspace, st: &mut ExplorerState, need
         if st.row_job.is_none() {
             let snapshot = ws.explorer_snapshot();
             let expanded = st.expanded.clone();
-            let wake = ctx.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(build_rows(key, &snapshot, &expanded, None, edit));
-                wake.request_repaint();
-            });
-            st.row_job = Some(rx);
+            st.row_job = Some(crate::platform::work_queue::spawn(ctx, move || build_rows(key, &snapshot, &expanded, None, edit)));
         }
         return st.rows.clone().unwrap_or_else(|| Arc::new(Rows { key: RowsKey::default(),
             rows: vec![], files: vec![], positions: HashMap::new(), indices: HashMap::new() }));
@@ -534,10 +524,7 @@ fn draw_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             p.add(Shape::line(vec![c + vec2(-6.0, 3.0), c + vec2(-6.0, -6.0), c + vec2(3.0, -6.0)], s));
             p.line_segment([pos2(b.left() + 2.5, b.center().y), pos2(b.right() - 2.5, b.center().y)], s);
         }
-        Icon::Remove => {
-            p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], s);
-            p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], s);
-        }
+        Icon::Remove => crate::ui::theme::paint_cross(p, c, 4.0, false, s),
         Icon::Rename => {
             // Pencil: tip lower-left, body up to the right.
             let pts = vec![
@@ -924,7 +911,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             let cached = file.modified.and_then(|modified| st.progress.visible_row(
                                 &file.path, crate::storage::take_progress::Stamp { size: file.size, modified }
                             ));
-                            (crate::storage::take_progress::Target::Local(file.path.clone()),
+                            (st.progress.target(&file.path),
                              cached.map(|(_, value)| value), cached.map(|(stamp, _)| stamp), true)
                         };
                         if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, label_x, resp.id.with("progress"),

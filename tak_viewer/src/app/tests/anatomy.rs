@@ -3,6 +3,16 @@ use super::support::*;
 use super::close_wait_until;
 
 #[test]
+fn exiting_the_app_cancels_the_parked_anatomy_job() {
+    let mut app = window_app();
+    let (driver, stopped) = crate::anatomy::driver::Driver::parked_job();
+    app.anatomy.driver = Some(driver);
+    assert!(matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    drop(app);
+    stopped.recv_timeout(Duration::from_secs(10)).expect("exit must cancel and wake the pose worker");
+}
+
+#[test]
 #[ignore = "requires a real converted walk and same-day static as test arguments"]
 fn anatomy_real_edit_and_jump() {
     let paths: Vec<PathBuf> = std::env::args().filter(|arg| arg.ends_with(".takm")).map(PathBuf::from).collect();
@@ -21,10 +31,10 @@ fn anatomy_real_edit_and_jump() {
     app.views[0].pb.set_frame(frame, 0.);
     app.settings.scene.anatomy = true;
     app.show_pane(Pane::Anatomy);
-    app.anatomy_panel.file_id = Some(app.views[0].file_id);
+    app.anatomy.panel.file_id = Some(app.views[0].file_id);
     app.choose_body_static(0, paths[1].clone());
     let ready = |a: &TakViewerApp| {
-        a.anatomy_driver.as_ref().is_some_and(|d| d.ready(&a.views[0]))
+        a.anatomy.driver.as_ref().is_some_and(|d| d.ready(&a.views[0]))
             && !a.marker_job_running(0) && a.views[0].edit_refresh.is_none()
     };
     close_wait_until(&ctx, &mut app, ready);
@@ -39,15 +49,15 @@ fn anatomy_real_edit_and_jump() {
     let out = frame_with(&ctx, &mut app, vec![]);
     let glutes = text_rects(&out, "Glutes")[0];
     click_at(&ctx, &mut app, glutes.center());
-    let both = app.anatomy_panel.pick.expect("name picked both sides");
+    let both = app.anatomy.panel.pick.expect("name picked both sides");
     assert_eq!(both.side, None);
     let out = frame_with(&ctx, &mut app, vec![]);
     let left = text_rects(&out, "L").into_iter()
         .find(|rect| (rect.center().y - glutes.center().y).abs() < 4.).unwrap();
     click_at(&ctx, &mut app, left.center());
-    assert_eq!(app.anatomy_panel.pick, Some(crate::anatomy::panel::Pick { row: both.row, side: Some(0) }));
+    assert_eq!(app.anatomy.panel.pick, Some(crate::anatomy::panel::Pick { row: both.row, side: Some(0) }));
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
-    assert!(app.anatomy_panel.pick.is_none());
+    assert!(app.anatomy.panel.pick.is_none());
     let (point, group, muscle, marker_point, marker_index) = {
         let v = &app.views[0];
         let rect = v.scene_rect;
@@ -75,16 +85,16 @@ fn anatomy_real_edit_and_jump() {
         (point, group, muscle, marker.pos, scene::pick(&projected, marker.pos).unwrap())
     };
     click_at(&ctx, &mut app, point);
-    assert_eq!(app.anatomy_panel.pick, group, "first real scene click picks a group");
+    assert_eq!(app.anatomy.panel.pick, group, "first real scene click picks a group");
     let scene = app.views[0].anatomy.as_ref().unwrap();
     assert_eq!(scene.pick_name.as_deref(), Some(scene.renderer.catalog.rows[group.unwrap().row].name.as_str()));
     click_at(&ctx, &mut app, point);
-    assert_eq!(app.anatomy_panel.pick, muscle, "second real scene click picks a structure");
+    assert_eq!(app.anatomy.panel.pick, muscle, "second real scene click picks a structure");
     click_at(&ctx, &mut app, point);
-    assert_eq!(app.anatomy_panel.pick, None, "third real scene click clears the pick");
+    assert_eq!(app.anatomy.panel.pick, None, "third real scene click clears the pick");
     click_at(&ctx, &mut app, marker_point);
     assert!(app.views[0].selected.contains(&marker_index), "marker priority");
-    assert_eq!(app.anatomy_panel.pick, None);
+    assert_eq!(app.anatomy.panel.pick, None);
     app.views[0].clear_selection();
     println!("anatomy real panel name/L, Esc, three scene clicks and marker priority passed");
     app.show_pane(Pane::Graph);
@@ -105,7 +115,7 @@ fn anatomy_real_edit_and_jump() {
     click_at(&ctx, &mut app, hip);
     let scene = app.views[0].anatomy.as_ref().unwrap();
     assert_eq!(scene.frame.layer_visible, [true; 4]);
-    assert!(app.anatomy_panel.joint.is_none());
+    assert!(app.anatomy.panel.joint.is_none());
     assert!(app.views[1].anatomy.is_none());
     println!("angle graph click tints pelvis and left thigh; second click restores layers");
     let far = app.views[0].pb.last - 20;
@@ -216,7 +226,7 @@ fn anatomy_real_gpu_timing() {
         app.settings.scene.anatomy_display.xray = mode == "xray";
         if mode != "off" {
             app.show_pane(Pane::Anatomy);
-            app.anatomy_panel.file_id = Some(app.views[0].file_id);
+            app.anatomy.panel.file_id = Some(app.views[0].file_id);
         }
         for view in app.views.iter_mut().take(panes) {
             view.pb.set_frame(380.clamp(view.pb.first, view.pb.last), 0.);
@@ -228,7 +238,7 @@ fn anatomy_real_gpu_timing() {
             draw(&mut app);
             first_use_max = first_use_max.max(at.elapsed().as_secs_f64() * 1000.);
             if mode == "off" || app.views[0].anatomy.as_ref().is_some_and(|a| a.frame_index == 380) { break; }
-            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", app.anatomy_driver.as_ref().and_then(|d| d.error.as_ref()));
+            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", app.anatomy.driver.as_ref().and_then(|d| d.error.as_ref()));
             std::thread::sleep(Duration::from_millis(1));
         }
         println!("GPU actual app {panes} pane(s) {mode} first ready {:.2} ms, largest draw {:.2} ms",

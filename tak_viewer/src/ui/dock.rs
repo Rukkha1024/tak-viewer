@@ -891,19 +891,31 @@ pub fn shown_tabs(dock: &DockState<Pane>) -> Vec<Pane> {
 }
 
 /// Underline under a shown tab, `lift` points above the tab's bottom edge.
-fn paint_underline(painter: &egui::Painter, r: Rect, lift: f32) {
+pub(crate) fn paint_underline(painter: &egui::Painter, r: Rect, lift: f32) {
     let bottom = r.bottom() - lift;
     painter.rect_filled(Rect::from_min_max(pos2(r.left(), bottom - theme::TAB_UNDERLINE_W), pos2(r.right(), bottom)), 0.0, theme::TAB_UNDERLINE);
 }
 
+/// Grey 1 pt line along the bottom of a tab row, whose lower edge is `bottom`.
+pub(crate) fn paint_row_line(painter: &egui::Painter, x: egui::Rangef, bottom: f32) {
+    painter.hline(x, bottom - 0.5, Stroke::new(1.0_f32, theme::TAB_LINE));
+}
+
+/// Grey 1 pt line at the right edge of a tab, `height` points high in its middle.
+pub(crate) fn paint_tab_divider(painter: &egui::Painter, tab: Rect, height: f32) {
+    let half = height / 2.0;
+    painter.vline(tab.right() - 0.5, (tab.center().y - half)..=(tab.center().y + half), Stroke::new(1.0_f32, theme::TAB_LINE));
+}
+
 /// egui_dock paints every tab's × in one color (`close_tab_color`); a shown tab's is white.
 fn paint_close_bright(painter: &egui::Painter, r: Rect) {
-    let close = Rect::from_center_size(pos2(r.right() - TAB_CLOSE_W.min(TAB_H) / 2.0, r.center().y), egui::Vec2::splat(TAB_CLOSE_X));
+    let center = pos2(r.right() - TAB_CLOSE_W.min(TAB_H) / 2.0, r.center().y);
     // Two-point paths, not line segments: scene tests count white 1 pt segments as the laid-over
     // file's sticks, and these marks are not sticks. Same look.
     let stroke = Stroke::new(1.0_f32, theme::TAB_TEXT_ACTIVE);
-    painter.add(egui::Shape::line(vec![close.left_top(), close.right_bottom()], stroke));
-    painter.add(egui::Shape::line(vec![close.right_top(), close.left_bottom()], stroke));
+    for line in theme::cross(center, TAB_CLOSE_X / 2.0, true) {
+        painter.add(egui::Shape::line(line.to_vec(), stroke));
+    }
 }
 
 /// Pane title edge (draft 4): underline on the row's bottom edge under the shown title, no
@@ -918,9 +930,8 @@ pub fn paint_pane_title_edge(painter: &egui::Painter, r: Rect, shown: bool, clos
 /// File tab edge (draft 4): bottom line, divider at the right edge, and on the shown tab an
 /// underline 1 pt above the bottom line (clear of the active view's blue edge below the row).
 pub fn paint_file_tab_edge(painter: &egui::Painter, r: Rect, shown: bool, closeable: bool) {
-    painter.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, theme::TAB_LINE));
-    let half = theme::FILE_TAB_DIVIDER_H / 2.0;
-    painter.vline(r.right() - 0.5, (r.center().y - half)..=(r.center().y + half), Stroke::new(1.0_f32, theme::TAB_LINE));
+    paint_row_line(painter, r.x_range(), r.bottom());
+    paint_tab_divider(painter, r, theme::FILE_TAB_DIVIDER_H);
     if shown {
         paint_underline(painter, r, 1.0);
         if closeable { paint_close_bright(painter, r); }
@@ -930,7 +941,7 @@ pub fn paint_file_tab_edge(painter: &egui::Painter, r: Rect, shown: bool, closea
 /// Bottom line of a file tab row past its last tab, painted from the 3D body below (`body` =
 /// the view's place under the row).
 pub fn paint_file_row_line(painter: &egui::Painter, body: Rect) {
-    painter.hline(body.x_range(), body.top() - 0.5, Stroke::new(1.0_f32, theme::TAB_LINE));
+    paint_row_line(painter, body.x_range(), body.top());
 }
 
 /// Width of egui_dock's close-button square at the right end of a tab
@@ -1048,10 +1059,8 @@ pub fn paint_view_tag(ui: &egui::Ui, painter: &egui::Painter, tag: &ViewTag, cho
         if hot {
             painter.rect_filled(c.shrink(4.0), 3.0, Color32::from_white_alpha(28));
         }
-        let x = Rect::from_center_size(c.center(), egui::Vec2::splat(TAB_CLOSE_X));
-        let stroke = Stroke::new(1.0_f32, if hot || chosen { theme::TAB_TEXT_ACTIVE } else { theme::TAB_TEXT_DIM });
-        painter.line_segment([x.left_top(), x.right_bottom()], stroke);
-        painter.line_segment([x.right_top(), x.left_bottom()], stroke);
+        let color = if hot || chosen { theme::TAB_TEXT_ACTIVE } else { theme::TAB_TEXT_DIM };
+        theme::paint_cross(painter, c.center(), TAB_CLOSE_X / 2.0, true, Stroke::new(1.0_f32, color));
     }
 }
 

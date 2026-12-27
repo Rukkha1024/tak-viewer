@@ -145,9 +145,6 @@ fn probe(options: Options<'_>) -> Result<(), String> {
             return Err("TAKM의 진행 상태가 예상한 값과 달라요.".into());
         }
         let written = session.write_progress(&saved.source, Some(previous), Some(next), &cancel)?;
-        if !written.verified {
-            return Err("서버가 저장한 진행 상태를 확인할 수 없어요.".into());
-        }
         let reread = session.progress_batch(&paths, &cancel)?;
         if !reread[0]
             .as_ref()

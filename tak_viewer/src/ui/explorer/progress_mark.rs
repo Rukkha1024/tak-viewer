@@ -26,7 +26,7 @@ impl State {
 
 static DEMO_MENU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-pub fn parse_demo(args: &mut Vec<String>, headless: bool) -> Result<(), &'static str> {
+pub fn take_demo(args: &mut Vec<String>, headless: bool) -> Result<(), &'static str> {
     let Some(i) = args.iter().position(|arg| arg == "--progress-menu") else {
         return Ok(());
     };

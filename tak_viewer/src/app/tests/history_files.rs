@@ -71,13 +71,13 @@ fn a_step_of_a_file_waits_until_the_file_is_open_and_read_again() {
     undo_key(&ctx, &mut app);
     assert_eq!((ids(&app), note(&app).as_str()), (vec![1, 2], "Undo · Comment 3 removed"));
     until_saved(&ctx, &mut app);
-    assert!(app.comment_failed.is_empty(), "the undo event must be saved");
+    assert!(app.comments.failed.is_empty(), "the undo event must be saved");
     // And forward again.
     redo_key(&ctx, &mut app);
     assert_eq!(steps(&app, 0), (1, 0));
     assert_eq!((app.views[0].pb.frame, sel(&app), ids(&app)), (3, (vec![0], Some(0)), vec![1, 2, 3]));
     until_saved(&ctx, &mut app);
-    assert!(app.comment_failed.is_empty(), "the redo event must be saved");
+    assert!(app.comments.failed.is_empty(), "the redo event must be saved");
     let kinds: Vec<String> = file_events(&dir).iter().map(|e| format!("{} {}", e.kind.as_str(), e.id)).collect();
     assert_eq!(kinds, vec!["add 1", "add 2", "add 3", "delete 3", "add 3"]);
 }

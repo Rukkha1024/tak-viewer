@@ -254,6 +254,52 @@ mod tests {
         }
     }
 
+    /// A file the server refuses, and one that turns out to be damaged here, are the trouble of
+    /// that file alone. The next answer still belongs to the next request.
+    #[test]
+    fn a_refused_or_damaged_file_leaves_the_connection_to_the_next_file() {
+        let dir = crate::test_support::TempDir::new("ssh_refused");
+        let write = |name: &str, bytes: &[u8]| { let path = dir.join(name); std::fs::write(&path, bytes).unwrap(); path };
+        let take = crate::sample_tak::sample_tak_for_label_assignments();
+        let good = write("good.tak", &take);
+        let packed = crate::takm::convert(&good, None).unwrap().out;
+        let whole = std::fs::read(&packed).unwrap();
+        // One byte in the middle of each part of layout 2. The server sends the parts unread.
+        let part = |member: &str| {
+            let mut bytes = whole.clone();
+            let file = std::fs::File::open(&packed).unwrap();
+            let packed_part = crate::takm::v2::Archive::open(&file, whole.len() as u64).unwrap().member(member).unwrap();
+            let at = bytes.windows(packed_part.len()).position(|bytes| bytes == packed_part).unwrap();
+            bytes[at + packed_part.len() / 2] ^= 0xff;
+            bytes
+        };
+        std::fs::create_dir(dir.join("folder.tak")).unwrap();
+        let broken = [
+            (write("junk.tak", b"This is not a take."), 0),
+            (write("empty.tak", b""), 0),
+            (write("cut.tak", &take[..take.len() / 2]), 0),
+            (dir.join("gone.tak"), 0),
+            (dir.join("folder.tak"), 0),
+            (write("cut.takm", &whole[..whole.len() / 2]), 0),
+            (write("first.takm", &part("first.pco.parts")), 0),
+            (write("preview.takm", &part("preview.pco.parts")), 1),
+            (write("exact.takm", &part("exact.pco.parts")), 2),
+        ];
+        let mut session = RemoteSession::local_for_test("");
+        for (path, pictures) in &broken {
+            let mut shown = 0;
+            let error = session.open_staged(path.to_str().unwrap(), None, &CancelToken::default(), |_| shown += 1).err().unwrap();
+            assert_eq!(shown, *pictures, "{}: {error}", path.display());
+            assert!(session.is_alive(), "{}: {error}", path.display());
+            let next = session.open_staged(good.to_str().unwrap(), None, &CancelToken::default(), |_| {}).unwrap();
+            assert_eq!(next.source.path, good.to_str().unwrap());
+        }
+        // Esc while the rest of a damaged file comes in ends the connection, as it does in a good file.
+        let cancel = CancelToken::default();
+        assert!(session.open_staged(broken[7].0.to_str().unwrap(), None, &cancel, |_| cancel.cancel()).is_err());
+        assert!(!session.is_alive());
+    }
+
     #[test]
     fn local_helper_batches_and_atomically_updates_progress_without_touching_tak() {
         let takm = Fixture::new(true);
@@ -276,7 +322,6 @@ mod tests {
         assert!(session.write_progress(&rows[1].as_ref().unwrap().source, None, Some(1), &cancel).is_err());
 
         let saved = session.write_progress(&rows[0].as_ref().unwrap().source, None, Some(2), &cancel).unwrap();
-        assert!(saved.verified);
         assert_eq!(crate::tak::read_take(&takm.0).unwrap().meta("Progress"), Some("2"));
         crate::takm::verify_fixed(&takm.0).unwrap();
         let reviewed = std::fs::read(&takm.0).unwrap();
@@ -298,8 +343,7 @@ mod tests {
     }
 
     fn helper_with_setup(setup: &str) -> transport::Transport {
-        let source = HELPER.replace("if __name__ == \"__main__\":\n    main()", &format!("{setup}\nmain()"));
-        transport::Transport::local_python(test_python(), &source, Duration::from_secs(10), 1 << 20).unwrap()
+        transport::Transport::local_python(test_python(), &test_helper(setup), Duration::from_secs(10), 1 << 20).unwrap()
     }
 
     #[test]
@@ -596,7 +640,7 @@ os.scandir = scan
         let mut remote = session(); let cancel = CancelToken::default();
         let loaded = remote.open(fixture.0.to_str().unwrap(), &cancel).unwrap();
         let outcome = remote.convert(&loaded.source, &cancel).unwrap();
-        assert!(outcome.verified && !outcome.existing);
+        assert!(!outcome.existing);
         let output = std::path::Path::new(&outcome.path);
         assert_eq!(outcome.imported_comments, 2);
         assert_eq!(crate::takm::read_tail_text(output).unwrap(), expected_tail);
@@ -616,6 +660,34 @@ os.scandir = scan
         std::fs::OpenOptions::new().append(true).open(&fixture.0).unwrap().write_all(b"changed").unwrap();
         assert!(remote.convert(&loaded.source,&cancel).unwrap_err().contains("source_changed"));
         assert_eq!(std::fs::read(output).unwrap(), raw);
+    }
+
+    /// The server has the save, only its answer was not shown: the same save once more changes nothing.
+    #[test]
+    fn a_save_sent_again_from_its_own_result_adds_nothing() {
+        let dir = crate::test_support::TempDir::new("ssh_again");
+        let path = dir.join("a.tak");
+        std::fs::write(&path, crate::sample_tak::sample_tak()).unwrap();
+        let mut remote = session();
+        let cancel = CancelToken::default();
+        let loaded = remote.open(path.to_str().unwrap(), &cancel).unwrap();
+        let mut document = crate::edit::EditDocument::unloaded(path.clone());
+        let (prepared, _) = loaded.edit_streams.prepare(&path, loaded.take.file_size as usize).unwrap();
+        document.install_prepared(document.revision(), prepared).unwrap();
+        crate::edit::shift_first_sample(&mut document, 0.125);
+        let (edited, events) = (document.snapshot(), [write_event(1), write_event(2)]);
+        let saved = remote.save_patch(&loaded.source, &edited, &loaded.edit_streams, &events, &cancel).unwrap();
+        let once = std::fs::read(&saved.path).unwrap();
+        // As the worker goes on after a save: the new source and the streams that were written.
+        let (nodes, channels) = loaded.edit_streams.serialize(&edited).unwrap();
+        let mut streams = loaded.edit_streams.clone();
+        (streams.nodes, streams.channels) = (nodes.into(), channels.into());
+        let again = remote.save_patch(&saved.source, &edited, &streams, &events, &cancel).unwrap();
+        assert!(!again.existing && again.path == saved.path);
+        assert_eq!(std::fs::read(&saved.path).unwrap(), once);
+        let appended = remote.append(&again.source, &events, &cancel).unwrap();
+        assert_eq!(std::fs::read(&appended.path).unwrap(), once);
+        assert_eq!(crate::takm::read_comments(Path::new(&saved.path)).unwrap().comments().len(), 2);
     }
 
     #[test]
@@ -638,7 +710,7 @@ os.scandir = scan
         document.apply(&patch,true).unwrap();
         let state=document.snapshot();
         let saved=remote.save_patch(&loaded.source,&state,&loaded.edit_streams,&[write_event(1)],&cancel).unwrap();
-        assert!(saved.verified && !saved.existing);
+        assert!(!saved.existing);
         let reopened=remote.open(&saved.path,&cancel).unwrap();
         let (prepared,_)=reopened.edit_streams.prepare(Path::new(&saved.path),saved.output_bytes as usize).unwrap();
         let mut doc=EditDocument::unloaded(saved.path.clone().into());doc.install_prepared(doc.revision(),prepared).unwrap();
@@ -660,10 +732,18 @@ os.scandir = scan
         crate::takm::verify_fixed(Path::new(&saved.path)).unwrap();
     }
 
+    /// A refusal of an edit reads the same for a server file as for a file on this computer.
+    #[test]
+    fn a_server_edit_is_refused_in_plain_words() {
+        let streams = RemoteEditStreams { nodes: Vec::new().into(), channels: Vec::new().into(), metadata: Vec::new().into() };
+        let nothing = crate::edit::EditDocument::unloaded("a.tak".into()).snapshot();
+        assert_eq!(streams.serialize(&nothing).unwrap_err(), "파일을 먼저 열어 주세요.");
+    }
+
     #[test]
     fn server_unlabel_created_node_roundtrip_and_undo_save() {
         use crate::edit::{EditDocument, EditSelection};
-        use crate::edit::label::{CreationStreams, LabelEditor, LabelOperations, LabelScope, UnlabelRequest};
+        use crate::edit::label::{CreationStreams, LabelEditor, LabelScope, UnlabelRequest};
         let fixture=Fixture::new(true);
         // The general display fixture intentionally has an invalid creation envelope.
         // Construct a strict marker suffix with one assigned structural parent/slot.

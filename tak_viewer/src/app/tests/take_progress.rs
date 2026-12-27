@@ -54,7 +54,7 @@ fn picked_progress_writes_unopened_and_clean_open_takm_with_undo_redo() {
     let path = temp.join("progress.takm");
     make_takm(&path);
     let saved = || tak_core::tak::read_take(&path).unwrap().meta("Progress").map(str::to_owned);
-    let stamp = || Stamp::of(std::fs::metadata(&path).unwrap()).unwrap();
+    let stamp = || Stamp::at(&path).unwrap();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     let pick = |before, after| Pick { target: Target::Local(path.clone()), before: State(before), after: State(after), stamp: Some(stamp()) };
 

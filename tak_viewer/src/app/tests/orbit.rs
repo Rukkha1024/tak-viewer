@@ -37,7 +37,7 @@ fn marker_gap_lines_turn_with_the_view() {
     let marker = v.data.as_ref().unwrap().markers[0].position(v.pb.frame).unwrap();
     let above = |m: f64| [marker.x as f64, marker.y as f64 + m, marker.z as f64];
     v.anatomy = Some(crate::anatomy::SceneFrame::sample(v.file_id, v.pb.frame));
-    app.anatomy_driver = Some(crate::anatomy::driver::Driver::with_lines(v, vec![tak_core::anatomy::gap::Line {
+    app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(v, vec![tak_core::anatomy::gap::Line {
         name: "M".into(), marker: above(0.), surface: above(0.2), usual_end: above(0.1),
     }]));
     // The marker's end of the line, only where the marker itself is now.
@@ -53,13 +53,13 @@ fn marker_gap_lines_turn_with_the_view() {
         ends.len()
     };
     // A frame without the pose worker, which would look for a static of this made-up take.
-    let mut frame = |app: &mut TakViewerApp, events| {
+    let frame = |app: &mut TakViewerApp, events| {
         for state in &mut app.marker_ui { state.pattern_painted_file = None; }
         frame_with(&ctx, app, events)
     };
     // The lines are still being worked out when the turn starts.
     let mut late = None;
-    app.anatomy_driver.as_mut().unwrap().swap_lines(&mut late);
+    app.anatomy.driver.as_mut().unwrap().swap_lines(&mut late);
     let first = frame(&mut app, vec![]);
     assert_eq!(attached(&app, &first), 0, "no picture of the body yet, no lines to it");
     let start = Instant::now();
@@ -77,7 +77,7 @@ fn marker_gap_lines_turn_with_the_view() {
         frame(&mut app, vec![egui::Event::PointerMoved(at - egui::vec2(8. * i as f32, 0.))]);
     }
     assert!(app.orbit.is_none(), "drawing the scene alone never asks for the late lines");
-    app.anatomy_driver.as_mut().unwrap().swap_lines(&mut late);
+    app.anatomy.driver.as_mut().unwrap().swap_lines(&mut late);
     let mut turned = 0;
     for i in 1..=30 {
         let out = frame(&mut app, vec![egui::Event::PointerMoved(at + egui::vec2(8. * i as f32, 0.))]);

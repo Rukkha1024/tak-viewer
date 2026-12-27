@@ -4,6 +4,7 @@
 pub(in crate::app) mod dirty;
 
 use super::*;
+use tak_core::take_paths::file_name;
 use views::{FILE_SLOTS, OVERLAY_LIMIT};
 
 pub(super) const VIEW_OVERLAY_MENU: &str = "겹쳐 보기";
@@ -32,10 +33,6 @@ const PAD: f32 = 8.0;
 const ICON_W: f32 = 16.0;
 const CLOSE_W: f32 = 20.0;
 const TAG_FONT: f32 = 12.5;
-
-fn name_of(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-}
 
 #[cfg(test)]
 mod shared_overlay_tests {
@@ -292,32 +289,33 @@ impl TakViewerApp {
             let identity = Self::bound_primary_identity(view, &path);
             self.overlay_allowed(base, &path, &identity)?;
             if !identities.insert(identity) {
-                return Err(format!("얹을 수 없어요: {}을(를) 두 번 골랐어요.", name_of(&path)));
+                return Err(format!("얹을 수 없어요: {}을(를) 두 번 골랐어요.", file_name(&path)));
             }
             if let Some(why) = views::overlay_mismatch(host.data.as_ref().expect("base has markers"), data) { return Err(why); }
             new.push((slot, path));
         }
         for &(slot, ref path) in &new {
             if self.save_destination_reserved(path) || self.progress_writing(path) {
-                return Err(format!("{}을(를) 저장 중이에요. 저장이 끝난 뒤 다시 눌러 주세요.", name_of(path)));
+                return Err(format!("{}을(를) 저장 중이에요. 저장이 끝난 뒤 다시 눌러 주세요.", file_name(path)));
             }
-            if self.views[slot].data.is_none() { return Err(format!("{}을(를) 먼저 열어 주세요.", name_of(path))); }
+            if self.views[slot].data.is_none() { return Err(format!("{}을(를) 먼저 열어 주세요.", file_name(path))); }
         }
         let mut prepared = Vec::with_capacity(new.len());
         for (index, (slot, path)) in free.into_iter().zip(new) {
-            let shared = self.views[slot].shared_file().ok_or_else(|| format!("{}을(를) 먼저 열어 주세요.", name_of(&path)))?;
-            prepared.push((index, views::Overlay::from_shared(path, shared)?));
+            let shared = self.views[slot].shared_file().ok_or_else(|| format!("{}을(를) 먼저 열어 주세요.", file_name(&path)))?;
+            prepared.push((index, views::Overlay::from_shared(shared)?));
         }
         Ok(prepared)
     }
 
     fn overlay_full(path: Option<&Path>) -> String {
         let reason = "얹을 수 없어요: 한 화면에 파일을 3개까지만 볼 수 있어요.";
-        path.map_or_else(|| reason.into(), |path| format!("{reason} ({})", name_of(path)))
+        path.map_or_else(|| reason.into(), |path| format!("{reason} ({})", file_name(path)))
     }
 
     /// Files on screen or coming: each open view's file and the file laid over it (at most
     /// `MAX_VIEWS` together).
+    #[cfg(test)]
     pub(super) fn file_count(&self) -> usize {
         self.open_views().iter().map(|&k| usize::from(self.views[k].target().is_some()) + (0..OVERLAY_LIMIT).filter(|&i| self.views[k].overlay_target_at(i).is_some()).count()).sum()
     }
@@ -328,7 +326,7 @@ impl TakViewerApp {
         if v.remote.is_some() || v.remote_loading.is_some() || remote_ui::is_remote_key(path) {
             return Err("원격 파일의 겹쳐 보기는 아직 지원하지 않아요.".into());
         }
-        let name = name_of(path);
+        let name = file_name(path);
         let Some(own) = v.shared_target() else { return Err("얹을 수 없어요: 이 화면에 먼저 파일을 여세요.".into()) };
         if Self::bound_primary_identity(v, &own) == wanted {
             return Err(format!("얹을 수 없어요: {name}은(는) 이 화면에 열린 파일이에요."));
@@ -382,7 +380,7 @@ impl TakViewerApp {
         let identity = self.known_identity(&path);
         if self.views[slot].shared_target().is_some_and(|own| Self::bound_primary_identity(&self.views[slot], &own) == identity) {
             self.discard_identity_candidate();
-            self.overlay_say(ctx, format!("얹을 수 없어요: {}은(는) 이 화면에 열린 파일이에요.", name_of(&path)));
+            self.overlay_say(ctx, format!("얹을 수 없어요: {}은(는) 이 화면에 열린 파일이에요.", file_name(&path)));
             return;
         }
         if self.save_destination_reserved(&path) {
@@ -428,7 +426,7 @@ impl TakViewerApp {
 
     pub(super) fn overlay_off_at(&mut self, slot: usize, index: usize) {
         if !self.restoring_layout && self.guard_overlay_slot_removal(slot, index, marker_edit::PendingTransition::OverlayOff { slot, index: Some(index) }) { return; }
-        self.handoff_overlay_slot_work(slot, index, false);
+        self.handoff_overlay_slot_work(slot, index);
         self.cancel_overlay_reader(slot, index);
         drop_later(self.views[slot].take_overlay_at(index));
     }
@@ -460,8 +458,7 @@ impl TakViewerApp {
 
     pub(super) fn find_shared_overlay_file(&mut self, path: &Path) -> Option<views::SharedFile> {
         let wanted = self.known_identity(path);
-        for view in self.views.iter_mut().chain(self.layout_tabs.tabs_mut().iter_mut()
-            .filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut())) {
+        for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
             let existing = view.overlays.iter().flatten().find_map(|overlay| {
                 let owner = overlay.owner();
                 owner.shared_target().filter(|p| Self::bound_primary_identity(owner, p) == wanted)
@@ -476,43 +473,22 @@ impl TakViewerApp {
 
     pub(super) fn overlay_file_is_loading(&self, path: &Path) -> bool {
         let wanted = self.known_identity(path);
-        self.views.iter().chain(self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref())
-            .flat_map(|runtime| runtime.views.iter())).any(|view| {
-                view.overlay_reading_paths().any(|path| Self::bound_overlay_identity(view, path) == wanted)
-            })
+        self.live_views().any(|view| view.overlay_reading_paths().any(|path| Self::bound_overlay_identity(view, path) == wanted))
     }
 
     pub(super) fn handoff_overlay_file_work(&mut self, slot: usize) -> bool {
-        self.handoff_overlay_file_work_impl(slot, false)
-    }
-
-    pub(super) fn handoff_overlay_file_work_outside_tab(&mut self, slot: usize) -> bool {
-        self.handoff_overlay_file_work_impl(slot, true)
-    }
-
-    fn handoff_overlay_file_work_impl(&mut self, slot: usize, outside_tab: bool) -> bool {
         let mut moved = false;
         for index in 0..OVERLAY_LIMIT {
-            moved |= self.handoff_overlay_slot_work(slot, index, outside_tab);
+            moved |= self.handoff_overlay_slot_work(slot, index);
         }
         moved
     }
 
-    fn handoff_overlay_slot_work(&mut self, slot: usize, index: usize, outside_tab: bool) -> bool {
+    fn handoff_overlay_slot_work(&mut self, slot: usize, index: usize) -> bool {
         let Some(mut source) = self.views[slot].overlays[index].take() else { return false };
-        let mut moved = false;
-        for (other, target) in self.views.iter_mut().enumerate() {
-            if !outside_tab && other != slot && source.transfer_work_to(target) {
-                moved = true;
-                break;
-            }
-        }
-        if !moved {
-            for target in self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut())
-                .flat_map(|runtime| runtime.views.iter_mut()) {
-                if source.transfer_work_to(target) { moved = true; break; }
-            }
-        }
+        let own = self.view_place(slot);
+        let moved = view_walk::live_mut(&mut self.views, &mut self.layout_tabs)
+            .any(|(place, target)| place != own && source.transfer_work_to(target));
         self.views[slot].overlays[index] = Some(source);
         moved
     }
@@ -547,13 +523,13 @@ impl TakViewerApp {
         let mut launch_results = Vec::new();
         let mut retired = Vec::new();
         let mut quiet_layout = false;
-        let report_launch = self.launch.is_some();
+        let report_launch = self.window.launch.is_some();
         let mut poll = |tab, slot, v: &mut View| {
             v.poll_overlay_file_work_gated(ctx, |document| !document.is_some_and(|id| saving_documents.contains(&id)));
             for index in 0..OVERLAY_LIMIT {
                 let identity = v.overlay_loads[index].as_ref().and_then(|load| load.identity.clone());
                 let Some((path, result, quiet)) = v.poll_overlay_at(index) else { continue };
-                let result = result.map_err(|e| format!("얹을 수 없어요: {}을(를) 읽지 못했어요 ({e})", name_of(&path)))
+                let result = result.map_err(|e| format!("얹을 수 없어요: {}을(를) 읽지 못했어요 ({e})", file_name(&path)))
                     .and_then(|overlay| {
                         let own = v.data.as_ref().expect("overlay poll requires a primary");
                         if let Some(why) = views::overlay_mismatch(own, &overlay.data) {
@@ -606,9 +582,7 @@ impl TakViewerApp {
         }
         self.history.quiet_layout |= quiet_layout;
         for mut old in retired {
-            for view in self.views.iter_mut().chain(self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut())) {
-                if old.transfer_work_to(view) { break; }
-            }
+            view_walk::live_mut(&mut self.views, &mut self.layout_tabs).any(|(_, view)| old.transfer_work_to(view));
             drop_later(Some(old));
         }
         for why in notes { self.overlay_say(ctx, why); }
@@ -633,8 +607,7 @@ impl TakViewerApp {
         let wanted = self.known_identity(path);
         let shared = self.find_shared_file(path, usize::MAX);
         if shared.is_none() && self.file_is_loading_elsewhere(path, usize::MAX) { return; }
-        for view in self.views.iter_mut().chain(self.layout_tabs.tabs_mut().iter_mut()
-            .filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut())) {
+        for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
             for index in 0..OVERLAY_LIMIT {
                 let Some(requested) = view.overlay_waiting_path_at(index) else { continue };
                 if Self::bound_overlay_identity(view, requested) != wanted { continue; }
@@ -683,7 +656,7 @@ impl TakViewerApp {
         let v = &self.views[slot];
         if !v.has_overlays() { return None; }
         let paths = [v.path(), v.overlay_path_at(0), v.overlay_path_at(1)];
-        let names = paths.map(|p| p.map(name_of).unwrap_or_default());
+        let names = paths.map(|p| p.map(file_name).unwrap_or_default());
         let width = |s: &str| ctx.fonts(|f| f.layout_no_wrap(s.to_owned(), egui::FontId::proportional(TAG_FONT), egui::Color32::WHITE).size().x);
         let mut x = name_tag.map_or(rect.left() + GAP, |tag| tag.right() + GAP);
         let mut top = name_tag.map_or(rect.top() + 4.0, |tag| tag.center().y - TAG_H / 2.0);
@@ -709,7 +682,7 @@ impl TakViewerApp {
             }
             placed += 1;
             let duplicate = names.iter().enumerate().any(|(j, name)| j != i && *name == names[i]);
-            let folder = if duplicate { format!(" · {}", path.parent().map(name_of).unwrap_or_default()) } else { String::new() };
+            let folder = if duplicate { format!(" · {}", path.parent().map(file_name).unwrap_or_default()) } else { String::new() };
             let hidden = if v.shown[i] { "" } else { " · Hidden" };
             let dirty = if if i == 0 { v.marker_dirty() } else { v.overlays[i - 1].as_ref().is_some_and(views::Overlay::marker_dirty) } { " *" } else { "" };
             let label = |name: &str| format!("{} {name}{folder}{dirty}{hidden}", i + 1);
@@ -768,10 +741,7 @@ impl TakViewerApp {
                 let close = child.interact(bounds, child.id().with(("close", i)), egui::Sense::click());
                 if close.clicked() { self.overlay_click = Some((slot, i, true)); }
                 if close.hovered() { painter.rect_filled(bounds.shrink(3.0), 3.0, egui::Color32::from_white_alpha(28)); }
-                let x = egui::Rect::from_center_size(bounds.center(), egui::Vec2::splat(8.0));
-                let stroke = egui::Stroke::new(1.0, theme::TEXT);
-                painter.line_segment([x.left_top(), x.right_bottom()], stroke);
-                painter.line_segment([x.right_top(), x.left_bottom()], stroke);
+                theme::paint_cross(painter, bounds.center(), 4.0, true, egui::Stroke::new(1.0_f32, theme::TEXT));
             }
         }
     }

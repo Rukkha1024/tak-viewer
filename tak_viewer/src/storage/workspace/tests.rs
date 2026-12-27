@@ -28,6 +28,30 @@ fn to_wsl_roundtrip() {
     assert_eq!(to_wsl_path(Path::new("relative")), None);
 }
 
+#[test]
+fn a_linux_path_is_read_from_every_spelling_of_the_wsl_share() {
+    for (path, want) in [
+        (r"\\WSL.LocalHost\Ubuntu\home\a\x.takm", Some("/home/a/x.takm")),
+        (r"\\WSL$\Ubuntu\home\a", Some("/home/a")),
+        ("//wsl.localhost/Ubuntu/home/a", Some("/home/a")),
+        (r"\\?\UNC\wsl$\Ubuntu\home\a", Some("/home/a")),
+        ("//?/UNC/wsl.localhost/Ubuntu/home/a", Some("/home/a")),
+        (r"\\wsl.localhost\Ubuntu\mnt\c\a.takm", Some("/mnt/c/a.takm")),
+        (r"\\wsl.localhost\Ubuntu\home\..\etc\a.takm", Some("/home/../etc/a.takm")),
+        (r"\\wsl.localhost\Ubuntu\", Some("/")),
+        (r"\\wsl.localhost\Ubuntu", Some("/")),
+        (r"\\wsl.localhost\", Some("/")),
+        (r"\\?\D:\a\x.takm", Some("/mnt/d/a/x.takm")),
+        (r"\\?\unc\wsl.localhost\Ubuntu\home\a", None),
+        (r"\\wsl.localhost.example\Ubuntu\home\a", None),
+        (r"\\server\share\home\a", None),
+        (r"\\?\UNC\server\share\home\a", None),
+        ("", None),
+    ] {
+        assert_eq!(to_wsl_path(Path::new(path)).as_deref(), want, "{path}");
+    }
+}
+
 fn raw(name: &str, is_dir: bool) -> RawEntry {
     RawEntry { name: name.into(), is_dir, size: 7, modified: None }
 }
@@ -360,6 +384,19 @@ fn listed(root: &Path) -> Workspace {
     ws.request(root);
     assert!(poll_until(&mut ws));
     ws
+}
+
+#[test]
+fn a_folder_is_listed_before_the_window_wakes() {
+    let root = temp("listed_first");
+    touch(&root.join("a.takm"));
+    let (ctx, wakes) = crate::platform::work_queue::TestWakes::new();
+    let mut ws = Workspace::new(ctx);
+    ws.add_root(root.to_path_buf());
+    ws.request(&root);
+    assert!(ws.is_loading());
+    assert_eq!(wakes.next(|| assert!(ws.poll())), None);
+    assert_eq!(ws.loaded_files().len(), 1);
 }
 
 #[test]

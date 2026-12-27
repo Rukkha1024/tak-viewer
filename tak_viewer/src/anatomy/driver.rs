@@ -1,6 +1,7 @@
 //! One on-demand pose owner. The drawing thread reads completed frame handles.
 use super::{Frame, Renderer, SceneFrame};
 use crate::model::views::View;
+use crate::platform::bench_timing::ms_since;
 use eframe::egui;
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,6 +15,7 @@ use std::{
 };
 use tak_core::anatomy::{fit::Fitted, gap};
 use tak_core::biomech::static_find::StaticLookup;
+use tak_core::file_stamp::TimedStamp;
 
 const CACHE_FRAMES: usize = 96;
 
@@ -130,7 +132,7 @@ type Calibration = tak_core::anatomy::take::Calibration;
 #[derive(Clone)]
 struct Person {
     static_path: PathBuf,
-    static_stamp: Option<(u64, std::time::SystemTime)>,
+    static_stamp: Option<TimedStamp>,
     calibration: Arc<Calibration>,
     renderer: Arc<Renderer>,
     surface: Arc<OnceLock<gap::Surface>>,
@@ -323,7 +325,7 @@ fn gap_worker(
             let lines = sampler.lines(&pose, &sample.markers, subject.body_scale());
             #[cfg(test)]
             if let Some(trace) = GAP_TRACE.lock().unwrap().as_mut() {
-                trace.push((index, at.elapsed().as_secs_f64() * 1000.));
+                trace.push((index, ms_since(at)));
             }
             if stop.load(Ordering::Acquire) {
                 break;
@@ -414,7 +416,7 @@ fn solve_poses(job: &PoseJob, worker: usize) {
                     drop(guard);
                     eprintln!(
                         "anatomy pose {}",
-                        serde_json::json!({"frame":current,"setup_ms":setup_ms,"ready_ms":start.elapsed().as_secs_f64()*1000.,"compute_ms":ms,"joint_positions":model.joints.iter().map(|j|j.position).collect::<Vec<_>>(),"pose":pose})
+                        serde_json::json!({"frame":current,"setup_ms":setup_ms,"ready_ms":ms_since(start),"compute_ms":ms,"joint_positions":model.joints.iter().map(|j|j.position).collect::<Vec<_>>(),"pose":pose})
                     );
                     reported = Some(current);
                     continue;
@@ -452,7 +454,7 @@ fn solve_poses(job: &PoseJob, worker: usize) {
             });
             let packed = trace.then(Instant::now);
             let head_beyond_neck_m = fitted.head_beyond_neck_m;
-            let elapsed = at.elapsed().as_secs_f64() * 1000.;
+            let elapsed = ms_since(at);
             if cancelled() {
                 break;
             }
@@ -517,6 +519,24 @@ fn key(view: &View) -> Key {
     )
 }
 impl Driver {
+    /// Observe the real Work destructor without loading a model or a recording.
+    #[cfg(test)]
+    pub(crate) fn parked_job() -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let thread = thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) { thread::park(); }
+            let _ = tx.send(());
+        });
+        let work = Work {
+            key: (1, None), cancel, thread, request: Default::default(), reverse: Default::default(),
+            pace: Default::default(), gaps_enabled: Default::default(),
+            ready: Default::default(), error: Default::default(),
+        };
+        (Self { work: Some(work), ..Default::default() }, rx)
+    }
+
     pub fn draw_gaps(
         &self, view: &View, frame: i64, camera: &crate::model::camera::View, painter: &egui::Painter,
     ) {
@@ -728,8 +748,7 @@ impl Driver {
                 }
             };
             let static_path = static_path.canonicalize().unwrap_or(static_path);
-            let static_stamp = std::fs::metadata(&static_path).ok()
-                .and_then(|m| Some((m.len(), m.modified().ok()?)));
+            let static_stamp = TimedStamp::at(&static_path);
             let reuse = known.iter().find(|person| {
                 static_stamp.is_some() && person.static_stamp == static_stamp
                     && person.static_path == static_path
@@ -758,7 +777,7 @@ impl Driver {
                 .unwrap_or_else(|| Renderer::new(prepared.calibration.subject.model.clone()));
             let surface = reuse.map(|person| person.surface.clone()).unwrap_or_default();
             drop(known);
-            let setup_ms = start.elapsed().as_secs_f64() * 1000.;
+            let setup_ms = ms_since(start);
             let capture = config.is_some_and(|c| c.capture);
             let store = Arc::new(Store::new(prepared.first, prepared.frames.len(), rate));
             *out.lock().unwrap() = Some(Ready {
@@ -842,7 +861,7 @@ fn complete_profiled(
 ) -> (Frame, Fitted) {
     let subject = &p.calibration.subject;
     let index = (frame - p.first) as usize;
-    let f = subject.pose_seeded_profiled(&p.frames[index], None, fit_done);
+    let f = subject.pose_profiled(&p.frames[index], fit_done);
     finish_done();
     let mut frame = Frame::new(&subject.model, Arc::new(f.pose.clone()));
     frame.lower_only = subject.lower_only;

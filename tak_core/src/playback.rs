@@ -1,5 +1,7 @@
 //! Frame cursor and real-time playback (FrameRate based). Pure logic, unit-tested.
 
+use crate::frame_ranges::ordered_range;
+
 /// In-memory controls owned by one view. None means the entire take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlaybackControls {
@@ -31,12 +33,11 @@ pub struct Playback {
 
 impl Playback {
     pub fn new(first: i64, last: i64, rate: f64) -> Self {
-        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 100.0 };
         Playback {
             frame: first,
             first,
             last: last.max(first),
-            rate,
+            rate: valid_rate(rate),
             speed: 1.0,
             looping: true,
             playing: false,
@@ -67,7 +68,7 @@ impl Playback {
     }
 
     pub fn set_working_range(&mut self, a: i64, b: i64, now: f64) {
-        let bounds = (self.clamp(a.min(b)), self.clamp(a.max(b)));
+        let bounds = ordered_range(a, b, self.first, self.last);
         if bounds != self.working_range() {
             self.controls.range = (bounds != (self.first, self.last)).then_some(bounds);
             self.set_frame(self.frame, now);
@@ -182,8 +183,18 @@ impl Playback {
 
     /// Seconds from the first frame.
     pub fn time_of(&self, f: i64) -> f64 {
-        (f - self.first) as f64 / self.rate
+        seconds(f, self.first, self.rate)
     }
+}
+
+/// Frames per second of the clock. A file without a usable rate counts as 100 Hz.
+pub fn valid_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 { rate } else { 100.0 }
+}
+
+/// Seconds from frame `first` to `frame`. Each surface rounds and writes them its own way.
+pub fn seconds(frame: i64, first: i64, rate: f64) -> f64 {
+    (frame - first) as f64 / rate
 }
 
 #[cfg(test)]

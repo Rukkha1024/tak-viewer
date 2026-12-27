@@ -4,8 +4,8 @@
 
 use crate::app::history::undo::Part;
 use crate::app::*;
-use crate::storage::take_progress::Pick;
-use std::collections::VecDeque;
+use crate::storage::take_progress::{Pick, Target};
+use std::collections::{HashSet, VecDeque};
 
 pub(in crate::app) struct Batch {
     pending: VecDeque<Pick>,
@@ -20,9 +20,15 @@ pub(in crate::app) struct Batch {
 
 impl TakViewerApp {
     /// Set Progress on many files. TAK files are left out (Progress lives only in TAKM).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn set_progress_many(&mut self, ctx: &egui::Context, picks: Vec<Pick>) {
-        let picks: Vec<Pick> = picks.into_iter().filter(|p| tak_core::takm::is_takm_path(p.target.path())).collect();
+        // A linked folder and the real folder may both be in WORKSPACE.
+        let mut seen = HashSet::new();
+        let picks: Vec<Pick> = picks.into_iter()
+            .filter(|p| tak_core::takm::is_takm_path(p.target.path()))
+            .filter(|p| match &p.target {
+                Target::Row(_, source) => seen.insert(source.path().to_owned()),
+                _ => true,
+            }).collect();
         let Some(after) = picks.first().map(|p| p.after) else {
             self.takm_note = Some(("진행 상태는 TAKM에서만 바꿀 수 있어요.".into(), ctx.input(|i| i.time)));
             return;
@@ -116,7 +122,8 @@ impl TakViewerApp {
                     to.push(action);
                 }
                 let word = if redo { "Redo" } else { "Undo" };
-                self.history.note = Some((format!("{word} · {line}"), now));
+                let more = self.history.skipped_words();
+                self.history.note = Some((format!("{word} · {line}{more}"), now));
                 self.history.merge_open = false;
             }
         }

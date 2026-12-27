@@ -21,7 +21,7 @@ fn until_converted(ctx: &egui::Context, app: &mut TakViewerApp) {
         }
         assert!(Instant::now() < deadline,
             "conversion not finished after {:?}: working={:?}, note={:?}, error={:?}, notice={:?}, outstanding_comments={}",
-            started.elapsed(), app.takm_working(), app.takm_note, app.error, app.notice, app.comment_outstanding);
+            started.elapsed(), app.takm_working(), app.takm_note, app.error, app.notice, app.comments.outstanding);
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -173,7 +173,7 @@ fn a_tak_has_no_comments_and_m_the_button_and_t_write_nothing_and_say_why() {
     assert!(text_rects(&out, "No Comments yet. Press M to add one.").is_empty());
     // Nothing written anywhere.
     frame_with(&ctx, &mut app, vec![]);
-    assert!(app.views[0].comments.list.is_empty() && app.comment_writer.is_none());
+    assert!(app.views[0].comments.list.is_empty() && app.comments.writer.is_none());
     assert_eq!(std::fs::read(dir.join("a.comments.csv")).unwrap(), csv);
     assert!(!dir.join("a.takm").exists());
     assert_eq!(sha(&tak), tak_sha);
@@ -228,7 +228,7 @@ fn the_comments_pane_button_saves_the_tak_as_takm_without_blocking_and_the_view_
     // Ctrl+Z: the comment, then the switch (the TAK again at its place; the .takm stays).
     undo_key(&ctx, &mut app);
     until_saved(&ctx, &mut app);
-    assert!(app.comment_failed.is_empty(), "the undo event must be saved before switching files");
+    assert!(app.comments.failed.is_empty(), "the undo event must be saved before switching files");
     undo_key(&ctx, &mut app);
     assert_eq!((app.views[0].target(), note(&app).as_str()), (Some(tak.as_path()), "Undo · Open a.tak"));
     arrive(&ctx, &mut app, 0);

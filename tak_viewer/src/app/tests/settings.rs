@@ -103,7 +103,7 @@ fn only_window_saves_and_undoes_the_type_list_without_writing_app_ron() {
         }
     };
     wait(&mut app);
-    assert!(app.only && !types_path.exists());
+    assert!(app.window.settings_read_only && !types_path.exists());
     app.show_settings = true;
     frame_with(&ctx, &mut app, vec![]);
     let click = |app: &mut TakViewerApp, name: &str, index: usize| {
@@ -149,7 +149,7 @@ fn periodic_save_only_while_no_other_window_is_open() {
     assert_eq!(app.auto_save_interval(), AUTO_SAVE);
     app.set_registration(None, true);
     assert_eq!(app.auto_save_interval(), Duration::MAX);
-    assert!(app.shift_window, "a window opened next to another moves aside once");
+    assert!(app.window.shift_on_open, "a window opened next to another moves aside once");
     app.set_registration(None, false);
     assert_eq!(app.auto_save_interval(), AUTO_SAVE);
 }

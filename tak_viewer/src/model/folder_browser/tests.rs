@@ -1,5 +1,7 @@
 use super::*;
 use crate::storage::folder_reader::tests::{write, Gate};
+use crate::storage::folder_reader::{Disk, Folder};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tak_core::test_support::TempDir;
 
@@ -16,6 +18,38 @@ fn start(dir: &Path, here: &str) -> Start {
         workspace: vec![(dir.join("Gait"), "Gait".into()), (dir.join("Balance"), "Balance".into())],
         recent: vec![dir.join("Gait/Walk/Day 1")], here: dir.join(here), fallback: None, wanted: vec!["walk_01.c3d".into()],
     }
+}
+
+/// A slow folder: its first answer tells what was there when it was asked, and comes only after `release`.
+struct Late { slow: &'static str, gate: Arc<Gate>, answered: AtomicBool, released: AtomicBool }
+
+impl Late {
+    fn new(slow: &'static str) -> Arc<Self> {
+        Arc::new(Late { slow, gate: Gate::new(true), answered: AtomicBool::new(false), released: AtomicBool::new(false) })
+    }
+
+    fn until(flag: &AtomicBool) {
+        let begin = Instant::now();
+        while !flag.load(Ordering::SeqCst) {
+            assert!(begin.elapsed() < Duration::from_secs(20), "the slow folder");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_for_its_answer(&self) { Self::until(&self.answered); }
+    fn release(&self) { self.released.store(true, Ordering::SeqCst); }
+}
+
+impl Disk for Late {
+    fn read(&self, dir: &Path, stop: &AtomicBool) -> Result<Folder, String> {
+        let result = self.gate.read(dir, stop);
+        if dir.ends_with(self.slow) && !self.answered.swap(true, Ordering::SeqCst) { Self::until(&self.released); }
+        result
+    }
+    fn search(&self, dir: &Path, needle: &str, stop: &AtomicBool) -> Result<Folder, String> { self.gate.search(dir, needle, stop) }
+    fn refuses(&self, dir: &Path) -> Option<String> { self.gate.refuses(dir) }
+    fn free_names(&self, dir: &Path, wanted: &[String]) -> Vec<String> { self.gate.free_names(dir, wanted) }
+    fn this_pc(&self) -> Vec<(PathBuf, String)> { self.gate.this_pc() }
 }
 
 fn open(gate: &Arc<Gate>, start: Start) -> Browser { Browser::new(gate.clone(), egui::Context::default(), start) }
@@ -164,6 +198,42 @@ fn a_slow_folder_shows_loading_and_the_person_can_go_on() {
 }
 
 #[test]
+fn a_slow_folder_entered_again_shows_what_is_in_it_now() {
+    let dir = gait("browser_again");
+    let disk = Late::new("Balance");
+    let mut browser = Browser::new(disk.clone(), egui::Context::default(), start(&dir, "Balance"));
+    disk.wait_for_its_answer();
+    browser.go(None, dir.join("Gait"));
+    browser.poll();
+    std::fs::create_dir(dir.join("Balance/Newer")).unwrap();
+    browser.go_back();
+    browser.poll();
+    disk.release();
+    wait(&mut browser, "the slow folder", listed);
+    assert_eq!(shown(&browser), ["Newer", "Old"]);
+    assert_eq!(disk.gate.count("read Balance"), 2, "once more, not more often");
+}
+
+#[test]
+fn a_new_folder_is_in_the_tree_also_when_its_parent_was_still_being_read() {
+    let dir = gait("browser_new_slow");
+    let disk = Late::new("Balance");
+    let mut browser = Browser::new(disk.clone(), egui::Context::default(), start(&dir, "Balance"));
+    disk.wait_for_its_answer();
+    wait(&mut browser, "takes files", Browser::can_name_folder);
+    assert!(browser.rows().is_none(), "New Folder works before the list is there");
+    browser.start_draft();
+    browser.draft.as_mut().unwrap().name = "Exports".into();
+    let op = browser.commit_draft().unwrap();
+    assert!(crate::storage::file_ops::run(&op).done.is_some());
+    browser.draft_done(Ok(dir.join("Balance/Exports")));
+    browser.poll();
+    disk.release();
+    wait(&mut browser, "the new folder", |b| listed(b) && tree(b).contains(&"    Exports <".to_owned()));
+    assert_eq!(disk.gate.count("read Balance"), 2, "once more, not more often");
+}
+
+#[test]
 fn a_lost_folder_says_so_and_the_last_export_folder_gives_way_to_the_one_of_the_take() {
     let dir = gait("browser_lost");
     let gate = Gate::new(true);
@@ -175,6 +245,8 @@ fn a_lost_folder_says_so_and_the_last_export_folder_gives_way_to_the_one_of_the_
     // It is there again.
     browser.go(None, dir.join("Balance"));
     std::fs::create_dir(dir.join("Exports")).unwrap();
+    // The window draws at least one frame between two clicks.
+    browser.poll();
     browser.go_back();
     wait(&mut browser, "back again", listed);
     assert!(shown(&browser).is_empty() && browser.problem().is_none() && browser.progress().is_none(), "an empty folder is just empty and takes files");

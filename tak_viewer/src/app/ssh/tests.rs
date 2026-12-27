@@ -8,7 +8,7 @@ fn ssh_failures_keep_diagnostics_out_of_action_lines_and_visible_notices() {
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.start_test_action_log(&ctx, temp.join("record"));
     let diagnostic = "Permission denied: private-key-path /synthetic/confidential";
-    app.remote_save_failure(&ctx, "lab", diagnostic);
+    app.remote_save_failure(&ctx, "lab", diagnostic, diagnostic);
     app.remote_action(&ctx, SshAction::Failure {
         host: "lab".into(), action: "Change Python", message: diagnostic.into(),
     });
@@ -72,7 +72,7 @@ fn click_fake_ssh_row(ctx: &egui::Context, app: &mut TakViewerApp,
 fn ssh_list_empty_tab_paints_marker_pixels_before_forceplates() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    let server = app.ssh.fake_open_list();
+    let server = app.remote.manager.fake_open_list();
     let mut textures = crate::pictures::soft_render::Textures::default();
     click_fake_ssh_row(&ctx, &mut app, &mut textures);
     let (id, location, _) = server.opened();
@@ -81,7 +81,7 @@ fn ssh_list_empty_tab_paints_marker_pixels_before_forceplates() {
     let mut data = views::sample_data(location.memory_key().to_str().unwrap(), &["M"]);
     data.markers[0].color = tak_core::view_data::ColorSource::File(marker_color.map(|value| f32::from(value) / 255.0));
     data.analog_pending = true;
-    app.ssh.fake_marker_reply(id, location, data);
+    app.remote.manager.fake_marker_reply(id, location, data);
     app.poll_ssh(&ctx);
     assert!(app.views[0].data.is_some());
     assert_eq!(server.analog_released(), None, "install alone cannot start forceplates");
@@ -108,12 +108,12 @@ fn headless_timeline_uses_the_list_open_and_proves_first_pose_pixels() {
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.set_command_run();
     dock::set_editor_layout(&mut app.dock, &dock::EditorLayout::Empty);
-    let server = app.ssh.fake_open_list();
+    let server = app.remote.manager.fake_open_list();
     let directory = tak_core::test_support::TempDir::new("ssh_timeline");
     let output = directory.join("timeline.json");
     let shots = directory.join("shots");
     let trace = crate::command::ssh_timeline::Timeline::new(output.clone(), Some(shots.clone())).unwrap();
-    app.ssh.timeline = Some(trace.clone());
+    app.remote.manager.timeline = Some(trace.clone());
     let mut textures = crate::pictures::soft_render::Textures::default();
     let mut measured = crate::command::ssh_timeline::Evidence::default();
     app.ssh_probe_open(&ctx, "CHO_workstation", "~/data/2_gait/gait_001.tak", Some(5));
@@ -132,8 +132,8 @@ fn headless_timeline_uses_the_list_open_and_proves_first_pose_pixels() {
     let pose = ViewData::build_archive_first_pose(still,
         tak_core::remote::PreviewMotion::synthetic(3, vec![vec![(3, 9)]]));
     let list = comments::parse("t,add,1,M,3,6,,review,1,,file,\r\n").comments();
-    app.ssh.fake_marker_reply_with_comments(id, location.clone(), pose, list.clone());
-    app.ssh.fake_marker_reply_with_comments(id, location.clone(), preview_at_five(take.clone()), list);
+    app.remote.manager.fake_marker_reply_with_comments(id, location.clone(), pose, list.clone());
+    app.remote.manager.fake_marker_reply_with_comments(id, location.clone(), preview_at_five(take.clone()), list);
     let first_pose = painted_frame(&ctx, &mut app, vec![]);
     textures.set(&first_pose.textures_delta);
     measured.frame(&trace, &app, &ctx, &first_pose, &textures, Duration::ZERO, egui::Color32::BLACK);
@@ -157,7 +157,7 @@ fn headless_timeline_uses_the_list_open_and_proves_first_pose_pixels() {
     let (yaw, file_id) = (view.cam.yaw, view.file_id);
     let mut exact = ViewData::build(take);
     exact.ssh_marker_proof = Some(tak_core::remote::ChannelProof { sha256: "abc".into(), samples: 10 });
-    app.ssh.fake_exact_reply(id, location, exact);
+    app.remote.manager.fake_exact_reply(id, location, exact);
     let preview = painted_frame(&ctx, &mut app, vec![]);
     textures.set(&preview.textures_delta);
     measured.frame(&trace, &app, &ctx, &preview, &textures, Duration::ZERO, egui::Color32::BLACK);
@@ -199,12 +199,12 @@ fn headless_timeline_uses_the_list_open_and_proves_first_pose_pixels() {
 fn ssh_preview_swaps_in_place_and_releases_plates_after_exact_paint() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    let server = app.ssh.fake_open_list();
+    let server = app.remote.manager.fake_open_list();
     click_fake_ssh_row(&ctx, &mut app, &mut crate::pictures::soft_render::Textures::default());
     let (id, location, _) = server.opened();
     let exact = views::sample_take(location.memory_key().to_str().unwrap(), &["M"]);
     let preview = preview_at_five(exact.clone());
-    app.ssh.fake_marker_reply(id, location.clone(), preview);
+    app.remote.manager.fake_marker_reply(id, location.clone(), preview);
     let out = painted_frame(&ctx, &mut app, vec![]);
     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
         if t.galley.text() == "Preview · loading full motion")));
@@ -225,7 +225,7 @@ fn ssh_preview_swaps_in_place_and_releases_plates_after_exact_paint() {
 
     let mut exact = ViewData::build(exact);
     exact.analog_pending = true;
-    app.ssh.fake_exact_reply(id, location, exact);
+    app.remote.manager.fake_exact_reply(id, location, exact);
     app.poll_ssh(&ctx);
     let v = app.view();
     assert!(!v.is_ssh_preview());
@@ -267,14 +267,14 @@ fn ssh_preview_keeps_cancelled_data_and_rejects_closed_or_replaced_remainder() {
     for end in ["cancel", "close", "replace"] {
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-        let server = app.ssh.fake_open_list();
+        let server = app.remote.manager.fake_open_list();
         click_fake_ssh_row(&ctx, &mut app, &mut crate::pictures::soft_render::Textures::default());
         let (id, location, cancel) = server.opened();
         let exact = views::sample_take(location.memory_key().to_str().unwrap(), &["M"]);
-        app.ssh.fake_marker_reply(id, location.clone(), preview_at_five(exact.clone()));
+        app.remote.manager.fake_marker_reply(id, location.clone(), preview_at_five(exact.clone()));
         app.poll_ssh(&ctx);
         match end {
-            "cancel" => app.ssh.cancel_request(id),
+            "cancel" => app.remote.manager.cancel_request(id),
             "close" => app.close_view(0),
             "replace" => app.open_remote_in(&ctx, 0, RemoteLocation {
                 host: location.host.clone(),
@@ -283,9 +283,9 @@ fn ssh_preview_keeps_cancelled_data_and_rejects_closed_or_replaced_remainder() {
             _ => unreachable!(),
         }
         assert!(cancel.is_cancelled());
-        app.ssh.fake_exact_reply(id, location, ViewData::build(exact));
+        app.remote.manager.fake_exact_reply(id, location, ViewData::build(exact));
         app.poll_ssh(&ctx);
-        assert!(!app.ssh_reads.contains_key(&id));
+        assert!(!app.remote.reads.contains_key(&id));
         if end == "cancel" {
             assert_eq!(app.view().preview_status(), Some("Preview · incomplete"));
             assert!(!app.quick_label_available(&ctx, 0));
@@ -302,22 +302,22 @@ fn ssh_preview_keeps_cancelled_data_and_rejects_closed_or_replaced_remainder() {
 fn cancelling_ssh_first_pose_rejects_a_preview_already_queued_for_the_next_frame() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    let server = app.ssh.fake_open_list();
+    let server = app.remote.manager.fake_open_list();
     click_fake_ssh_row(&ctx, &mut app, &mut crate::pictures::soft_render::Textures::default());
     let (id, location, cancel) = server.opened();
     let take = views::sample_take(location.memory_key().to_str().unwrap(), &["M"]);
-    app.ssh.fake_marker_reply(id, location.clone(), first_pose_at_five(take.clone()));
-    app.ssh.fake_marker_reply(id, location, preview_at_five(take));
+    app.remote.manager.fake_marker_reply(id, location.clone(), first_pose_at_five(take.clone()));
+    app.remote.manager.fake_marker_reply(id, location, preview_at_five(take));
     app.poll_ssh(&ctx);
     assert!(app.view().is_first_pose());
-    assert_eq!(app.ssh_next_frame.len(), 1);
-    app.ssh.cancel_request(id);
+    assert_eq!(app.remote.next_frame.len(), 1);
+    app.remote.manager.cancel_request(id);
     assert!(cancel.is_cancelled());
     app.poll_ssh(&ctx);
     assert!(app.view().is_first_pose());
     assert_eq!(app.view().preview_status(), Some("Preview · incomplete"));
     assert!(!app.quick_label_available(&ctx, 0));
-    assert!(!app.ssh_reads.contains_key(&id));
+    assert!(!app.remote.reads.contains_key(&id));
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn hidden_ssh_open_waits_for_first_paint_or_close() {
     for close in [false, true] {
         let ctx = egui::Context::default();
         let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-        let server = app.ssh.fake_open_list();
+        let server = app.remote.manager.fake_open_list();
         click_fake_ssh_row(&ctx, &mut app, &mut crate::pictures::soft_render::Textures::default());
         let original = app.layout_tabs.active_id().unwrap();
         let (id, location, cancel) = server.opened();
@@ -334,7 +334,7 @@ fn hidden_ssh_open_waits_for_first_paint_or_close() {
         // No samples at the first frame still counts as a paint once the tab is shown.
         let mut data = views::sample_data(location.memory_key().to_str().unwrap(), &[]);
         data.analog_pending = true;
-        app.ssh.fake_marker_reply(id, location, data);
+        app.remote.manager.fake_marker_reply(id, location, data);
         painted_frame(&ctx, &mut app, vec![]);
         painted_frame(&ctx, &mut app, vec![]);
         assert_eq!(server.analog_released(), None);
@@ -365,7 +365,7 @@ fn markers_and_cancel_route_to_original_hidden_tab_despite_reused_slot() {
     app.show_remote(&ctx, 0, other.clone(), Arc::new(views::sample_data(key.to_str().unwrap(), &["B"])), comments::Comments::default());
     let visible = app.views[0].data.clone().unwrap();
     app.cancel_remote_load(0);
-    assert!(app.ssh_reads.contains_key(&91), "cancelling reused slot must not cancel another tab");
+    assert!(app.remote.reads.contains_key(&91), "cancelling reused slot must not cancel another tab");
     let key = location.memory_key();
     let mut data = views::sample_data(key.to_str().unwrap(), &["A"]);
     data.analog_pending = true;
@@ -395,7 +395,7 @@ fn duplicate_remote_open_shares_force_data_and_editable_comment_target() {
     next_empty_tab(&mut app);
     app.open_remote_in(&ctx, 0, location.clone(), false);
     assert_eq!(app.views[0].waiting_shared_path(), Some(location.memory_key().as_path()));
-    assert_eq!(app.ssh_reads.len(), 1);
+    assert_eq!(app.remote.reads.len(), 1);
     assert!(app.views[0].loading.is_none(), "opaque keys never reach the local reader");
     let key = location.memory_key();
     let mut data = views::sample_data(key.to_str().unwrap(), &["A"]);
@@ -425,7 +425,7 @@ fn duplicate_remote_open_shares_force_data_and_editable_comment_target() {
     assert_eq!(app.views[0].data.as_ref().unwrap().take.analog[0].channels[0].values, [42.0]);
     assert_eq!(app.views[0].pb.frame, 7);
     assert_eq!(app.views[0].primary, Some(0));
-    assert!(app.ssh_reads.is_empty());
+    assert!(app.remote.reads.is_empty());
 }
 
 #[test]
@@ -440,11 +440,47 @@ fn closing_initial_remote_owner_hands_request_to_waiting_tab() {
     app.switch_layout_tab_internal(first);
     app.cancel_remote_load(0);
     drop_later(app.views[0].clear());
-    assert_eq!(app.ssh_reads[&93].owner.tab, Some(second));
+    assert_eq!(app.remote.reads[&93].owner.tab, Some(second));
     let key = location.memory_key();
     app.apply_ssh_events(&ctx, vec![SshEvent::Markers { request_id: 93, location: location.clone(), data: Arc::new(views::sample_data(key.to_str().unwrap(), &["A"])), comments: comments::Comments::default() }]);
     assert!(app.views[0].data.is_none());
     assert_eq!(app.remote_view(RemoteOwner { tab: Some(second), slot: 0 }).unwrap().remote.as_ref(), Some(&location));
+}
+
+/// The read goes to the waiting view when its owner closes, or is asked for anew, or a reread answers for all.
+#[test]
+fn a_view_that_waits_for_a_server_file_gets_everything_back() {
+    for way in ["owner closed", "asked anew", "reread elsewhere", "first pose before the Comments"] {
+        let ctx = egui::Context::default();
+        let mut app = remote(&ctx);
+        let location = app.views[0].remote.clone().unwrap();
+        let key = location.memory_key();
+        let (data, list) = (app.views[0].data.clone().unwrap(), app.views[0].comments.list.clone());
+        let first = app.layout_tabs.active_id().unwrap();
+        if way != "reread elsewhere" { drop_later(app.views[0].clear()); }
+        let second = next_empty_tab(&mut app);
+        app.views[0].wait_for_shared(key.clone(), views::sample_restore(key.to_str().unwrap(), "RKNE"));
+        app.switch_layout_tab_internal(first);
+        let request_id = if way == "asked anew" {
+            let server = app.remote.manager.fake_open_list();
+            assert!(app.promote_remote_shared_waiter(&ctx, &key));
+            server.opened().0
+        } else {
+            pending(&mut app, 98, &location);
+            if way == "owner closed" { app.cancel_remote_load(0); }
+            98
+        };
+        if way == "first pose before the Comments" {
+            let pose = ViewData::build_ssh_first_pose(views::sample_take(key.to_str().unwrap(), &["LKNE", "RKNE"]), 4);
+            app.apply_ssh_events(&ctx, vec![SshEvent::Markers { request_id, location: location.clone(), data: Arc::new(pose), comments: comments::Comments::default() }]);
+        }
+        app.apply_ssh_events(&ctx, vec![SshEvent::Markers { request_id, location: location.clone(), data, comments: list }]);
+        app.visit_remote_views(|_, view| { view.sync_shared(); });
+        let view = app.remote_view(RemoteOwner { tab: Some(second), slot: 0 }).unwrap();
+        assert_eq!(view.remote.as_ref(), Some(&location), "{way}");
+        println!("{way}");
+        views::assert_restored(view, "RKNE");
+    }
 }
 
 #[test]
@@ -456,13 +492,18 @@ fn hidden_initial_failure_clears_waiters_without_touching_their_previous_file() 
     let location = RemoteLocation { host: "host".into(), path: "/missing.takm".into() };
     pending(&mut app, 94, &location);
     let second = next_empty_tab(&mut app);
-    app.open_remote_in(&ctx, 0, location, false);
+    app.open_remote_in(&ctx, 0, location.clone(), false);
+    let kept = || views::sample_restore(location.memory_key().to_str().unwrap(), "RKNE");
+    app.views[0].restore = kept();
+    app.layout_tabs.tab_mut(first).unwrap().layout.as_mut().unwrap().views[0].restore = kept();
     app.apply_ssh_events(&ctx, vec![SshEvent::Error { request_id: Some(94), host: "host".into(), message: "읽지 못했어요".into(), kind: SshErrorKind::Failed }]);
     assert!(app.views[0].waiting_shared_path().is_none());
-    assert!(app.ssh_reads.is_empty());
+    assert!(app.views[0].restore.spot.is_none() && app.views[0].restore.picked.is_none());
+    assert!(app.remote.reads.is_empty());
     assert_eq!(app.layout_tabs.active_id(), Some(second));
     let owner = app.remote_view(RemoteOwner { tab: Some(first), slot: 0 }).unwrap();
     assert!(owner.remote_loading.is_none());
+    assert!(owner.restore.spot.is_none() && owner.restore.picked.is_none());
     assert!(Arc::ptr_eq(owner.data.as_ref().unwrap(), &previous));
 }
 
@@ -472,10 +513,10 @@ fn prepared_close_and_remote_promotion_keep_opaque_keys_out_of_local_reader() {
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     let location = RemoteLocation { host: "host".into(), path: "/a.takm".into() };
     let key = location.memory_key();
-    app.ssh_sources.insert(key.clone(), location.clone());
+    app.remote.sources.insert(key.clone(), location.clone());
     pending(&mut app, 95, &location);
     app.prepare_close_remote_view(0);
-    assert!(app.ssh_reads.is_empty());
+    assert!(app.remote.reads.is_empty());
     assert!(app.views[0].remote_loading.is_none());
     assert_eq!(app.views[0].waiting_shared_path(), Some(key.as_path()));
     assert!(app.promote_remote_shared_waiter(&ctx, &key));
@@ -505,7 +546,7 @@ fn remote_distinct_cap_includes_hidden_tabs_and_allows_repeated_shared_file() {
     let extra = RemoteLocation { host: "host".into(), path: "/source_31.takm".into() };
     app.open_remote_in(&ctx, 0, extra.clone(), false);
     assert!(app.notice.as_ref().unwrap().contains("30개까지"));
-    assert!(app.views[0].data.is_none() && app.ssh_reads.is_empty());
+    assert!(app.views[0].data.is_none() && app.remote.reads.is_empty());
     app.open_remote_in(&ctx, 0, first.clone(), false);
     assert_eq!(app.views[0].remote.as_ref(), Some(&first));
     let opened = app.open_views().len();
@@ -552,7 +593,7 @@ fn remote_emg_completion_in_hidden_requester_updates_every_shared_view() {
     let hidden = app.remote_view(RemoteOwner { tab: Some(second), slot: 0 }).unwrap();
     assert!(Arc::ptr_eq(app.views[0].data.as_ref().unwrap(), hidden.data.as_ref().unwrap()));
     assert_eq!(app.views[0].data.as_ref().unwrap().take.analog[0].channels[0].values, [17.0]);
-    assert!(app.ssh_reads.is_empty());
+    assert!(app.remote.reads.is_empty());
 }
 
 #[test]
@@ -594,9 +635,9 @@ fn first_remote_open_from_zero_tabs_is_one_tab_action() {
     assert_eq!(app.layout_tabs.tabs().len(), 1);
     assert_eq!(app.views[0].remote.as_ref(), Some(&location));
     assert_eq!(app.history.actions, ["TabLifecycle"]);
-    assert!(app.ssh_reads.is_empty());
+    assert!(app.remote.reads.is_empty());
     assert!(app.views[0].data.is_some());
-    assert!(app.views[0].loading.is_none() && app.ssh_reads.is_empty());
+    assert!(app.views[0].loading.is_none() && app.remote.reads.is_empty());
     assert!(app.comment_writable(0).is_ok());
 }
 fn remote(ctx: &egui::Context) -> TakViewerApp {
@@ -618,9 +659,47 @@ fn remote(ctx: &egui::Context) -> TakViewerApp {
     };
     let mut list = comments::Comments::default();
     list.apply(&Event::of(EventKind::Add, &c, String::new(), String::new()));
-    app.ssh_sources.insert(key, location.clone());
+    app.remote.sources.insert(key, location.clone());
     app.show_remote(ctx, 0, location, data, list);
     app
+}
+
+#[test]
+fn server_save_answer_after_a_painted_frame_clears_the_pending_comment() {
+    use crate::storage::ssh::RemoteWritten;
+    use tak_core::remote::{RemoteTake, RemoteWriteOutcome};
+
+    let ctx = egui::Context::default();
+    let mut app = remote(&ctx);
+    app.make_comment(&ctx, 0);
+    let id = app.views[0].document_id().unwrap();
+    let location = app.views[0].remote.clone().unwrap();
+    let view = views::sample_data(location.memory_key().to_str().unwrap(), &["LKNE", "RKNE"]);
+    let loaded = RemoteTake::synthetic(view.take.clone(), location.host.clone(), location.path.clone());
+    let answer = RemoteWritten {
+        outcome: RemoteWriteOutcome {
+            source: loaded.source.clone(), path: location.path.clone(), source_bytes: 100,
+            output_bytes: 150, fixed_len: 100, existing: false, imported_comments: 0,
+        },
+        loaded, view, prepared: None, comments: app.views[0].comments.list.clone(),
+        creation: Arc::new(tak_core::edit::label::CreationStreams::from_streams(vec![], vec![])),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state = app.remote.edits.get_mut(&id).unwrap();
+    assert_eq!(state.queued.len(), 1);
+    state.job = Some(RemoteWriteJob { location, rx, snapshot: None, count: 1, discard: false });
+    assert!(!painted_frame(&ctx, &mut app, vec![]).shapes.is_empty());
+    assert!(app.views[0].unsaved());
+    assert!(app.remote_saving(0));
+    assert_eq!(app.views[0].comments.pending, 1);
+    assert!(tx.send(Ok(answer)).is_ok());
+    painted_frame(&ctx, &mut app, vec![]);
+    assert!(!app.views[0].unsaved());
+    assert!(!app.remote_saving(0));
+    assert!(app.remote.edits[&id].queued.is_empty());
+    assert_eq!(app.views[0].comments.pending, 0);
+    assert_eq!(app.views[0].comments.list.len(), 2);
+    assert!(app.views[0].comments.failed.is_none());
 }
 
 #[test]
@@ -638,7 +717,7 @@ fn remote_edits_use_memory_queue_and_never_local_writer_or_persistence() {
     assert!(app.views[0].comments.list.is_empty());
     assert_eq!(app.views[0].comments.pending,1);
     assert!(app.comments_unsaved(0));
-    assert!(app.comment_writer.is_none());
+    assert!(app.comments.writer.is_none());
     app.start_menu_capture();
     assert!(app.capture.is_none());
     app.sync_settings();
@@ -648,7 +727,7 @@ fn remote_edits_use_memory_queue_and_never_local_writer_or_persistence() {
     app.set_command_run();
     assert!(app.comment_writable(0).is_err(),"ordinary headless runs remain read-only");
     assert!(app.comment_target(0).is_none());
-    assert!(app.comment_writer.is_none() && app.takm_job.is_none());
+    assert!(app.comments.writer.is_none() && app.takm_job.is_none());
 }
 
 #[test]
@@ -690,7 +769,7 @@ fn saving_settings_does_not_cancel_a_remote_read() {
     app.track_remote_read(99, 0, location);
     app.sync_settings();
     assert_eq!(app.views[0].remote_loading.as_ref().unwrap().0, 99);
-    assert!(app.ssh_reads.contains_key(&99));
+    assert!(app.remote.reads.contains_key(&99));
     assert!(app.settings.views.is_empty());
 }
 #[test]
@@ -719,7 +798,7 @@ fn staged_events_keep_marker_allocation_and_ignore_late_analog() {
     let target = app.views[0].data.as_ref().unwrap().analog_target();
     app.cache_remote(0);
     assert!(
-        app.ssh_cache.is_empty(),
+        app.remote.cache.is_empty(),
         "an active analog read keeps its Arc unique"
     );
     let part = tak_core::view_data::AnalogPart::prepare(vec![], None, &target);
@@ -794,7 +873,7 @@ fn disconnected_emg_access_reports_once_and_preserves_cached_markers() {
     app.poll_remote_emg(&ctx);
     assert!(app.views[0].emg_requested);
     assert!(app.views[0].emg_failure.as_ref().unwrap().contains("연결"));
-    assert!(app.ssh_reads.is_empty());
+    assert!(app.remote.reads.is_empty());
     assert_eq!(tak_core::remote::verification_data(&app.views[0].data.as_ref().unwrap().take), before);
     app.ssh_note = None;
     app.views[0].graph.request_emg = true;
@@ -840,7 +919,7 @@ fn initial_remote_analog_error_or_cancel_finishes_wait_and_preserves_samples() {
             assert_eq!(format!("{:?}", data.plates), plates);
             assert!(!data.take.warnings.is_empty());
             assert!(app.views[0].remote_warning.is_some());
-            assert!(app.ssh_reads.is_empty());
+            assert!(app.remote.reads.is_empty());
         }
     }
 }
@@ -874,4 +953,122 @@ fn old_remote_failure_never_finishes_the_current_files_initial_wait() {
         assert!(app.views[0].data.as_ref().unwrap().take.warnings.is_empty());
         assert!(app.views[0].remote_warning.is_none());
     }
+}
+
+/// One frame, then the titles of view 0's server file: tab, status bar, window, and the star of its OPEN EDITORS row.
+fn server_titles(ctx: &egui::Context, app: &mut TakViewerApp) -> [String; 4] {
+    let out = painted_frame(ctx, app, vec![]);
+    let mut painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text().contains(" · lab") => Some((text.pos.y, text.galley.text().to_owned())),
+        _ => None,
+    }).collect();
+    painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The tag over the 3D repeats the text of the tab under it.
+    let Some(((_, status), tabs)) = painted.split_last() else { panic!("no title") };
+    assert!(!tabs.is_empty() && tabs.iter().all(|tab| *tab == tabs[0]), "{painted:?}");
+    let row = if app.editor_groups(&[0])[0].entries[0].dirty { "*" } else { "" };
+    [tabs[0].1.clone(), status.clone(), app.window.title_shown.clone(), row.into()]
+}
+
+#[test]
+fn a_server_tab_keeps_its_star_until_everything_of_the_file_is_saved() {
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    let location = RemoteLocation { host: "lab".into(), path: "/data/a.tak".into() };
+    let key = location.memory_key();
+    app.remote.sources.insert(key.clone(), location.clone());
+    app.show_remote(&ctx, 0, location.clone(), Arc::new(views::sample_data(key.to_str().unwrap(), &["M"])), comments::Comments::default());
+    let window = |name: &str| crate::platform::version::window_title(Some(name));
+    // The status bar and the window name the file without a star.
+    let saved = ["a.tak · lab".to_owned(), "a.tak · lab".into(), window("a.tak · lab"), "".into()];
+    let unsaved = ["a.tak · lab*".to_owned(), "a.tak · lab".into(), window("a.tak · lab"), "*".into()];
+    assert_eq!(server_titles(&ctx, &mut app), saved);
+
+    app.make_comment(&ctx, 0);
+    assert_eq!(server_titles(&ctx, &mut app), unsaved, "a Comment waits for Ctrl+S");
+    app.save_remote(&ctx, 0, false);
+    assert!(app.views[0].comments.failed.is_some(), "no server is connected");
+    assert_eq!(server_titles(&ctx, &mut app), unsaved, "a failed save keeps the star");
+
+    // A title of a file being read stays as it is.
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[0].loading = Some((PathBuf::from("here.tak"), rx));
+    assert_eq!(server_titles(&ctx, &mut app)[0], "a.tak · lab …");
+    app.views[0].loading = None;
+    let next = RemoteLocation { host: "lab".into(), path: "/data/next.tak".into() };
+    app.views[0].remote_loading = Some((99, next.clone(), next.memory_key()));
+    let shown = server_titles(&ctx, &mut app);
+    assert_eq!((shown[0].as_str(), &shown[2]), ("next.tak · lab", &window("next.tak · lab")));
+    app.views[0].remote_loading = None;
+
+    // Markers are edited too. Each answer of the server clears only what it wrote.
+    let view = &mut app.views[0];
+    let input = views::sample_document(&view.data.as_ref().unwrap().take);
+    let mut document = view.edit_document.as_ref().unwrap().lock().unwrap();
+    let revision = document.revision();
+    document.install_input(revision, input).unwrap();
+    let before = document.snapshot();
+    drop(document);
+    let patch = tak_core::edit::delete::delete_samples(&before, &tak_core::edit::delete::DeleteRequest {
+        selection: tak_core::edit::EditSelection { selected: BTreeSet::from([before.track_order()[0]]), ..Default::default() },
+        range: None, current_frame: 0,
+    }).unwrap().patch.unwrap();
+    view.apply_marker_patch(&patch, true).unwrap();
+    let edited = view.edit_document.as_ref().unwrap().lock().unwrap().snapshot();
+    let data = Arc::new(view.data.as_ref().unwrap().rebuild_markers(&edited).unwrap());
+    let answer = |app: &mut TakViewerApp, markers: Option<&tak_core::edit::DocumentSnapshot>, waiting: usize| {
+        let view = &mut app.views[0];
+        apply_remote_saved_markers(view, markers, &key, false, &mut None, &data);
+        view.comments.pending = waiting;
+        view.comments.failed = None;
+        view.publish_shared_file();
+    };
+    answer(&mut app, None, 0);
+    assert_eq!(server_titles(&ctx, &mut app), unsaved, "Comments saved, markers not yet");
+    answer(&mut app, Some(&edited), 1);
+    assert_eq!(server_titles(&ctx, &mut app), unsaved, "markers saved, a newer Comment not yet");
+    answer(&mut app, None, 0);
+    assert_eq!(server_titles(&ctx, &mut app), saved);
+}
+
+/// The answer of the server to a save of view 0, as the worker sends it.
+fn save_answered(ctx: &egui::Context, app: &mut TakViewerApp, failure: WriteFailure) {
+    let (id, location) = (app.views[0].document_id().unwrap(), app.views[0].remote.clone().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(tx.send(Err(failure)).is_ok());
+    let state = app.remote.edits.entry(id).or_default();
+    state.job = Some(RemoteWriteJob { location, rx, snapshot: None, count: state.queued.len(), discard: false });
+    app.poll_remote_writes(ctx);
+}
+
+#[test]
+fn a_save_that_did_not_come_back_is_not_called_a_failed_save() {
+    let ctx = egui::Context::default();
+    let temp = tak_core::test_support::TempDir::new("ssh_save_unread_note");
+    let mut app = remote(&ctx);
+    app.start_test_action_log(&ctx, temp.join("record"));
+    app.make_comment(&ctx, 0);
+    for error in ["io_error: [Errno 13] Permission denied: '/data/a.takm'", "source_changed: Source changed since open", "SSH pipe closed unexpectedly"] {
+        save_answered(&ctx, &mut app, WriteFailure::NotShown(error.into()));
+        let note = app.takm_note.clone().unwrap().0;
+        assert!(note.starts_with("서버에 저장했지만") && !note.contains("못 했어요") && !note.contains("바뀌었어요"), "{note}");
+        let (text, tip, warn) = app.comment_status(0, 0.0).unwrap();
+        assert!(warn && !text.contains("저장 못 함") && !tip.contains("저장하지 못했어요") && tip.contains(&note), "{text}, {tip}");
+        // Nothing is taken out of the queue: the next save sends it again, the server knows what it has.
+        assert!(app.comments_unsaved(0));
+        assert_eq!((app.views[0].comments.pending, app.remote.edits.values().next().unwrap().queued.len()), (1, 1));
+    }
+    let refused = |words: &str| WriteFailure::NotSaved { words: words.into(), error: "io_error: [Errno 13] Permission denied".into() };
+    save_answered(&ctx, &mut app, refused("서버의 파일이나 폴더에 쓸 수 없어요."));
+    assert_eq!(app.takm_note.as_ref().unwrap().0, "서버에 저장 못 했어요: 서버의 파일이나 폴더에 쓸 수 없어요.");
+    let (text, tip, warn) = app.comment_status(0, 0.0).unwrap();
+    assert!(warn && text.contains("저장 못 함") && tip.contains("이유: 서버의 파일이나 폴더에 쓸 수 없어요."), "{text}, {tip}");
+    // The record tells a save that failed from a file that did not come back.
+    let path = app.finish_action_log().unwrap().unwrap();
+    let kept: Vec<(String, String)> = std::fs::read_to_string(path).unwrap().lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["details"]["data"]["channel"] == "ssh")
+        .map(|line| ["action", "reason"].map(|key| line["details"]["data"][key].as_str().unwrap().to_owned()).into()).collect();
+    assert_eq!(kept.first(), Some(&("Read take".into(), "접근 권한이 없어요.".into())), "{kept:?}");
+    assert_eq!(kept.last(), Some(&("Save take".into(), "접근 권한이 없어요.".into())), "{kept:?}");
 }

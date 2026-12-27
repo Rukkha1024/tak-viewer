@@ -13,7 +13,7 @@ use eframe::egui::{self, pos2, vec2, Color32, Event, RawInput, Rect, ViewportCom
 
 use crate::app::TakViewerApp;
 use crate::command::bench_load::ProcessMemory;
-use crate::platform::bench_timing::{BenchTrace, FrameTiming, PatternTrace};
+use crate::platform::bench_timing::{ms_since as ms, BenchTrace, FrameTiming, PatternTrace};
 use crate::pictures::capture::CapturePlan;
 use crate::pictures::shot::AutoShot;
 use crate::pictures::soft_render::{self, Textures};
@@ -46,10 +46,6 @@ pub(crate) fn frame_input(screen: Rect, start: Instant, events: Vec<Event>) -> R
         },
     );
     raw
-}
-
-fn ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1000.0
 }
 
 pub(crate) fn run_help_shot(request: &crate::command::help_shot::Request) -> i32 {
@@ -90,8 +86,7 @@ pub(crate) fn run_help_shot(request: &crate::command::help_shot::Request) -> i32
     textures.set(&out.textures_delta);
     let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
     let image = soft_render::paint(&prims, &textures, request.pixels, out.pixels_per_point, CLEAR);
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-    match crate::pictures::shot::save_png(&request.out, width, height, &rgba) {
+    match crate::pictures::shot::save_png(&request.out, width, height, &crate::pictures::pixels::rgba_bytes(&image)) {
         Ok(()) => {
             println!("screenshot saved: {} ({width}x{height})", request.out.display());
             0
@@ -517,7 +512,7 @@ fn run_with_probe(mut initial: Vec<PathBuf>, mut auto: Option<AutoShot>, capture
         app.open_shot_tabs(&ctx, &tab_files);
         shot.seed(&mut app);
     }
-    if let Some(p) = &mut probe { if let Err(e) = p.start(&mut app, &ctx) { eprintln!("{e}"); return 1; } }
+    if let Some(p) = &mut probe { if let Err(e) = p.start(&mut app) { eprintln!("{e}"); return 1; } }
     let mut textures = Textures::default();
     let mut evidence = crate::command::ssh_timeline::Evidence::default();
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]));

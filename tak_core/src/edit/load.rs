@@ -25,15 +25,7 @@ impl PreparedInput {
 
     /// Read the raw edit records and creation streams from the same source.
     /// The caller checks the source stamp and captures a second version before install.
-    pub fn read_local_edit(
-        path: &Path,
-        canonical: std::path::PathBuf,
-    ) -> Result<(PreparedInput, super::save::FileVersion, std::sync::Arc<super::label::CreationStreams>), EditError> {
-        let (input, version, rescue, _) = Self::read_local_edit_with_check(path, canonical, false)?;
-        Ok((input, version, rescue.creation().clone()))
-    }
-
-    /// Keep a native read plan only for a prepared press. Save still uses the ordinary version.
+    /// `check` keeps a native read plan, only for a prepared press. Save still uses the ordinary version.
     pub fn read_local_edit_with_check(
         path: &Path,
         canonical: std::path::PathBuf,
@@ -140,7 +132,7 @@ mod tests {
         for path in [&tak_path, &takm_path] {
             let (input, take) = PreparedInput::read_from_path(path).unwrap();
             let canonical = crate::takm::canonical_target(path).unwrap();
-            let (shared, version, _) = PreparedInput::read_local_edit(path, canonical).unwrap();
+            let (shared, version, _, _) = PreparedInput::read_local_edit_with_check(path, canonical, false).unwrap();
             assert_eq!(version, super::super::save::FileVersion::capture(path).unwrap());
             assert!(shared.matches_shown_take(&take));
             assert!(take.analog.is_empty(), "edit preparation decoded analog samples: {}", path.display());

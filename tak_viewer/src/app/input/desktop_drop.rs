@@ -38,19 +38,15 @@ impl TakViewerApp {
     /// Preview only: use worker-resolved incoming identities and already bound source IDs.
     /// No canonicalization, metadata or file reads on the drawing thread.
     fn desktop_preview_identities(&self) -> HashSet<PathBuf> {
-        fn add(views: &[View; MAX_VIEWS], ids: &mut HashSet<PathBuf>) {
-            for v in views {
-                for p in [v.path().map(Path::to_path_buf), v.shared_target()] .into_iter().flatten() {
-                    ids.insert(v.bound_identity(&p).unwrap_or(p));
-                }
-                for p in v.overlay_paths().map(Path::to_path_buf).chain(v.overlay_owners().filter_map(View::shared_target)) {
-                    ids.insert(v.overlay_bound_identity(&p).unwrap_or(p));
-                }
+        let mut ids = HashSet::new();
+        for v in self.live_views() {
+            for p in [v.path().map(Path::to_path_buf), v.shared_target()] .into_iter().flatten() {
+                ids.insert(v.bound_identity(&p).unwrap_or(p));
+            }
+            for p in v.overlay_paths().map(Path::to_path_buf).chain(v.overlay_owners().filter_map(View::shared_target)) {
+                ids.insert(v.overlay_bound_identity(&p).unwrap_or(p));
             }
         }
-        let mut ids = HashSet::new();
-        add(&self.views, &mut ids);
-        for tab in self.layout_tabs.tabs() { if let Some(runtime) = &tab.layout { add(&runtime.views, &mut ids); } }
         if let Some((_, destination)) = self.takm_reserved_replacement() { ids.insert(destination); }
         ids
     }
@@ -68,12 +64,7 @@ impl TakViewerApp {
         };
         if count > MAX_VIEWS { return Some(Refusal::Views); }
         let mut ids = self.desktop_preview_identities();
-        ids.extend(identities.unwrap_or(paths).iter().map(|path| {
-            let bound = |views: &[View; MAX_VIEWS]| views.iter().find_map(|v|
-                v.bound_identity(path).or_else(|| v.overlay_bound_identity(path)));
-            bound(&self.views).or_else(|| self.layout_tabs.tabs().iter()
-                .filter_map(|t| t.layout.as_ref()).find_map(|r| bound(&r.views))).unwrap_or_else(|| path.clone())
-        }));
+        ids.extend(identities.unwrap_or(paths).iter().map(|path| self.bound_in_views(path).unwrap_or_else(|| path.clone())));
         (ids.len() > MAX_OPEN_FILES).then_some(Refusal::Files)
     }
 

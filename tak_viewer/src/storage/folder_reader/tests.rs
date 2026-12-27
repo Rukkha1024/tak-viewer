@@ -178,3 +178,26 @@ fn a_read_nobody_needs_stops_and_starts_again_when_it_is_needed_again() {
     assert_eq!(gate.count("read"), 2);
     assert!(!reader.is_reading(&dir));
 }
+
+/// The answer is in the queue, and nobody took it before the folder is asked again.
+#[test]
+fn an_answer_older_than_the_question_is_dropped_and_the_folder_read_once_more() {
+    let dir = TempDir::new("reader_again");
+    let gate = Gate::new(true);
+    let mut reader = Reader::new(gate.clone(), egui::Context::default());
+    reader.read(&dir);
+    let older = reader.rx.recv().unwrap();
+    reader.tx.send(older).unwrap();
+    write(&dir, "new.c3d", 1);
+    reader.read_again(&dir);
+    assert_eq!(gate.count("read"), 1, "one thread per folder");
+    let begin = Instant::now();
+    let answer = loop {
+        if let Some(answer) = reader.poll() { break answer; }
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(matches!(answer, Answer::Folder(_, Ok(folder)) if names(&folder) == ["new.c3d"]));
+    assert_eq!(gate.count("read"), 2);
+    assert!(!reader.is_reading(&dir) && reader.poll().is_none());
+}

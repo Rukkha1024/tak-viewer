@@ -5,7 +5,7 @@ use super::support::*;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tak_core::edit::{delete::{delete_samples, DeleteRequest}, save::{FileVersion, SaveOperation, SaveRequest, TakmSave}, EditDocument, EditPatch, EditSelection, PreparedInput};
+use tak_core::edit::{delete::{delete_samples, DeleteRequest}, save::{FileVersion, SaveRequest, TakmSave}, EditDocument, EditPatch, EditSelection, PreparedInput};
 
 fn wait(ctx: &egui::Context, app: &mut TakViewerApp, ready: impl Fn(&TakViewerApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -280,7 +280,7 @@ fn a_batch_reopened_in_another_slot_verifies_source_before_restoring_edit_docume
             }
             assert!(app.error.is_some());
             assert!(app.views[2].fresh_open_document().is_none());
-            assert!(app.views[2].restore_edit_document.is_none());
+            assert!(app.views[2].restore.edit_document.is_none());
         } else {
             wait(&ctx, &mut app, |app| !app.views[2].busy());
             assert_eq!(app.views[2].pb.frame, 17);

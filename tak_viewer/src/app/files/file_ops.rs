@@ -8,6 +8,7 @@ use crate::storage::file_ops::{Done, Op, Outcome};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use tak_core::take_paths;
 
 pub(in crate::app) struct Job {
     rx: Receiver<Outcome>,
@@ -45,6 +46,10 @@ enum Work {
     Undo(Arc<Change>),
 }
 
+fn open_file_reason(path: &Path) -> String {
+    format!("열려 있는 파일은 닫은 뒤 해 주세요: {}", crate::storage::file_ops::name_of(path))
+}
+
 impl TakViewerApp {
     /// Start a file change (new folder, rename, paste, trash). The result, or why not, goes to
     /// the status bar.
@@ -52,7 +57,7 @@ impl TakViewerApp {
         let cut = matches!(&op, Op::Paste { sources, cut: true, .. }
             if self.explorer.clipboard.as_ref().is_some_and(|clip| clip.cut && &clip.paths == sources));
         let files = op.files();
-        let started = self.start_file_work(ctx, &files, Work::Run(op), None);
+        let started = self.start_file_work(ctx, files, Work::Run(op), None);
         if started && cut {
             self.file_job.as_mut().unwrap().cut_clipboard = self.explorer.clipboard.clone();
         }
@@ -65,10 +70,8 @@ impl TakViewerApp {
 
     /// Include both the displayed path and its admission-time identity. No disk I/O.
     pub(in crate::app) fn open_file_paths(&self) -> Vec<PathBuf> {
-        let hidden = self.layout_tabs.tabs().iter().filter_map(|t| t.layout.as_ref())
-            .flat_map(|layout| layout.views.iter());
         let mut paths = Vec::new();
-        for view in self.views.iter().chain(hidden)
+        for view in self.live_views()
             .flat_map(|v| std::iter::once(v).chain(v.overlay_owners())).filter(|v| v.remote.is_none()) {
             for p in view.target().into_iter().chain(view.path()) {
                 paths.push(p.to_owned());
@@ -78,50 +81,54 @@ impl TakViewerApp {
         paths
     }
 
-    /// Why `files` cannot change now (plain Korean), or None.
-    fn file_busy_reason(&self, files: &[PathBuf]) -> Option<String> {
+    /// Keep immediate refusals, then hand the worker only identities already known to live views.
+    fn check_file_work(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         if self.no_persist {
-            return Some("명령 실행은 파일을 바꾸지 않아요.".into());
+            return Err("명령 실행은 파일을 바꾸지 않아요.".into());
         }
         if self.file_job.is_some() || self.takm_job.is_some() || self.progress_job.is_some() || self.dirty_prompt.is_some() {
-            return Some("진행 중인 작업이 끝난 뒤 다시 해 주세요.".into());
+            return Err("진행 중인 작업이 끝난 뒤 다시 해 주세요.".into());
         }
-        let key = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-        let open: HashSet<String> = self.open_file_paths().iter().map(|p| key(p)).collect();
-        files.iter().find(|f| open.contains(&key(f)))
-            .map(|f| format!("열려 있는 파일은 닫은 뒤 해 주세요: {}", crate::storage::file_ops::name_of(f)))
+        if files.is_empty() { return Ok(Vec::new()); }
+        let open = self.open_file_paths();
+        let names: HashSet<_> = open.iter().map(|path| take_paths::letters_key(path)).collect();
+        if let Some(file) = files.iter().find(|f| names.contains(&take_paths::letters_key(f))) {
+            return Err(open_file_reason(file));
+        }
+        Ok(open)
     }
 
-    fn start_file_work(&mut self, ctx: &egui::Context, files: &[PathBuf], work: Work, replay: Option<bool>) -> bool {
+    fn start_file_work(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, work: Work, replay: Option<bool>) -> bool {
         let now = ctx.input(|i| i.time);
-        if let Some(why) = self.file_busy_reason(files) {
-            if replay.is_some() { self.history.note = Some((why, now)); } else { self.takm_note = Some((why, now)); }
-            return false;
-        }
-        let record = match &work { Work::Undo(done) => Some(done.clone()), Work::Run(_) => None };
-        let open = self.open_file_paths();
-        let files = files.to_vec();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = ctx.clone();
-        let started = std::thread::Builder::new().name("explorer-files".into()).spawn(move || {
-            if let Some(path) = files.iter().find(|p| open.iter().any(|q|
-                TakViewerApp::same_local_path(p, q) || same_file::is_same_file(p, q).unwrap_or(false))) {
-                let why = format!("열려 있는 파일은 닫은 뒤 해 주세요: {}", crate::storage::file_ops::name_of(path));
-                let _ = tx.send(Outcome { done: None, skipped: vec![why] });
-                wake.request_repaint();
-                return;
+        let open = match self.check_file_work(&files) {
+            Ok(open) => open,
+            Err(why) => {
+                if replay.is_some() { self.history.note = Some((why, now)); } else { self.takm_note = Some((why, now)); }
+                return false;
             }
-            let out = match work {
+        };
+        let record = match &work { Work::Undo(done) => Some(done.clone()), Work::Run(_) => None };
+        let started = work_queue::try_spawn("explorer-files", ctx, move || {
+            // Check the entire batch before its first write. Path components include the file
+            // itself and its ancestors, never a sibling with the same name prefix.
+            if !open.is_empty() {
+                for file in files {
+                    let target = take_paths::resolved(&file);
+                    if let Some(path) = open.iter().find(|path| path.starts_with(&target)
+                        || take_paths::same_target(path, &file) || same_file::is_same_file(path, &file).unwrap_or(false)) {
+                        return Outcome { done: None, skipped: vec![open_file_reason(if *path == target { &file } else { path })] };
+                    }
+                }
+            }
+            match work {
                 Work::Run(op) => crate::storage::file_ops::run(&op),
                 Work::Undo(change) => crate::storage::file_ops::undo(&change.done),
-            };
-            let _ = tx.send(out);
-            wake.request_repaint();
+            }
         });
-        if started.is_err() {
+        let Ok(rx) = started else {
             self.takm_note = Some(("파일 작업을 시작할 수 없어요.".into(), now));
             return false;
-        }
+        };
         if replay.is_none() {
             self.observe(true);
         }
@@ -132,7 +139,7 @@ impl TakViewerApp {
     /// Ctrl+Z / Ctrl+Y on a file change: run its inverse (`file_ops::undo`) on the worker.
     pub(in crate::app) fn replay_file_change(&mut self, ctx: &egui::Context, change: Arc<Change>, redo: bool) {
         let files = change.done.files();
-        self.start_file_work(ctx, &files, Work::Undo(change), Some(redo));
+        self.start_file_work(ctx, files, Work::Undo(change), Some(redo));
     }
 
     pub(in crate::app) fn poll_file_job(&mut self, ctx: &egui::Context) {
@@ -184,7 +191,8 @@ impl TakViewerApp {
                     }
                     to.push(vec![Part::Files(Arc::new(Change { done, cut_clipboard }))]);
                     let word = if redo { "Redo" } else { "Undo" };
-                    self.history.note = Some((skipped.map_or_else(|| format!("{word} · {label}"), |s| format!("{word} · {label} · {s}")), now));
+                    let more = self.history.skipped_words();
+                    self.history.note = Some((skipped.map_or_else(|| format!("{word} · {label}{more}"), |s| format!("{word} · {label} · {s}{more}")), now));
                 } else {
                     // Nothing went back: the step stays where it is, the reason is shown.
                     self.history.note = Some((skipped.unwrap_or_else(|| "되돌릴 것이 없어요.".into()), now));
@@ -221,15 +229,9 @@ pub(in crate::app) struct FolderFind {
 pub(in crate::app) const FIND_CAP: usize = 2000;
 
 impl TakViewerApp {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::app) fn find_in_folder(&mut self, ctx: &egui::Context, dir: PathBuf, needle: String) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = ctx.clone();
         let (d, n) = (dir.clone(), needle.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::storage::file_ops::find_in_folder(&d, &n, FIND_CAP));
-            wake.request_repaint();
-        });
+        let rx = work_queue::spawn(ctx, move || crate::storage::file_ops::find_in_folder(&d, &n, FIND_CAP));
         // A new search replaces the old one (its worker's answer is dropped).
         self.folder_find = Some(FolderFind { dir, needle, rx: Some(rx), found: vec![], cut: false });
     }

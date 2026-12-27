@@ -205,6 +205,11 @@ fn explorer_inline_rename_and_new_folder_validate_commit_cancel_and_keep_duplica
     explorer_key(&ctx, &mut app, Key::A, ctrl());
     frame_with(&ctx, &mut app, vec![egui::Event::Text("taken".into())]);
     assert_eq!(app.explorer.draft().map(|draft| draft.0), Some("taken"));
+    explorer_key(&ctx, &mut app, Key::Enter, ctrl());
+    until_files_done(&ctx, &mut app);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert!(matches!(app.explorer.draft(), Some(("taken", _, false))), "Ctrl+Enter does not end the field: {:?}", app.explorer.draft());
+    assert!(text_rects(&out, "같은 이름의 파일이 이미 있어요: taken.takm").is_empty() && key_focus::text_input_focused(&ctx));
     explorer_key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
     until_files_done(&ctx, &mut app);
     let out = frame_with(&ctx, &mut app, vec![]);
@@ -263,6 +268,36 @@ fn explorer_cut_paste_with_empty_system_clipboard_clears_and_undo_restores_file_
     until_files_done(&ctx, &mut app);
     assert!(destination.exists() && !source.exists());
     assert!(app.explorer.clipboard.is_none());
+}
+
+/// The window sends Paste when `V` goes down. The release that follows is the sign for a paste only
+/// when no Paste came, with an empty system clipboard.
+#[test]
+fn explorer_ctrl_v_pastes_once_although_v_also_goes_up() {
+    let dir = comment_dir("explorer_paste_once");
+    make_takm(&dir.join("copy-me.takm"));
+    let folder = dir.join("second-home");
+    std::fs::create_dir(&folder).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = explorer_test_workspace(&ctx, &dir);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    click_with(&ctx, &mut app, explorer_point(&out, "copy-me.takm"), Modifiers::CTRL);
+    frame_with(&ctx, &mut app, vec![egui::Event::Copy]);
+    click_at(&ctx, &mut app, explorer_point(&out, "second-home"));
+    let v_up = || egui::Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: false, repeat: false, modifiers: Modifiers::CTRL };
+    let copies = || {
+        let mut names: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    for (round, wanted) in [vec!["copy-me.takm"], vec!["copy-me copy.takm", "copy-me.takm"]].into_iter().enumerate() {
+        frame_with(&ctx, &mut app, vec![egui::Event::Paste("text".into())]);
+        // The copy is done before the finger leaves the key: a second one would not be refused as busy.
+        until_files_done(&ctx, &mut app);
+        frame_with(&ctx, &mut app, vec![v_up()]);
+        until_files_done(&ctx, &mut app);
+        assert_eq!(copies(), wanted, "press {}", round + 1);
+    }
 }
 
 #[test]
@@ -349,7 +384,7 @@ fn explorer_editor_menus_copy_overlay_close_others_saved_and_batch() {
 fn explorer_ssh_menu_routes_remote_paths_and_server_conversion() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    let ssh = app.ssh.fake_open_list();
+    let ssh = app.remote.manager.fake_open_list();
     let out = frame_with(&ctx, &mut app, vec![]);
     let at = explorer_point(&out, "gait_001.tak");
     let menu = right_click_explorer(&ctx, &mut app, at);
@@ -404,8 +439,8 @@ fn explorer_saved_root_menu_renames_resets_converts_and_removes() {
 fn explorer_ssh_folder_menu_copies_the_address_and_saves_the_root() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
-    app.ssh.set_demo("top_linux");
-    app.ssh.collapsed = false;
+    app.remote.manager.set_demo("top_linux");
+    app.remote.manager.collapsed = false;
     let out = frame_with(&ctx, &mut app, vec![]);
     let at = explorer_point(&out, "home");
     let menu = right_click_explorer(&ctx, &mut app, at);

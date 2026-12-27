@@ -326,11 +326,8 @@ impl TakViewerApp {
     }
 
     pub(super) fn open_marker_names(&self) -> BTreeMap<String, Vec<String>> {
-        let background = self.layout_tabs.tabs().iter()
-            .filter_map(|tab| tab.layout.as_ref())
-            .flat_map(|layout| layout.views.iter());
         let mut names = BTreeMap::new();
-        for data in self.views.iter().chain(background).filter_map(|view| view.data.as_ref()) {
+        for data in self.live_views().filter_map(|view| view.data.as_ref()) {
             marker_order::collect_names(data, &mut names);
         }
         names
@@ -389,8 +386,6 @@ impl TakViewerApp {
             });
             if target.is_some() {
                 self.marker_ui[slot].labeling.scroll_to_track = target;
-            }
-            if !reorder.enabled && !ui.is_sizing_pass() {
             }
             labeling::show_with_split(ui, &self.marker_ui[slot].labeling, reorder, &mut self.settings.label_split)
         };

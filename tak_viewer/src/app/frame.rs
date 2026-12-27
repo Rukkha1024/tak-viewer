@@ -29,9 +29,18 @@ struct Tabs<'a> {
 impl Tabs<'_> {
     /// A 3D view's tab text: its file name ("…" while reading).
     fn view_title(&self, k: usize) -> Option<String> {
-        let label = self.app.view_label(k, &self.open)?;
+        let label = self.app.file_title(k, &self.open, true)?;
         Some(if self.app.views[k].loading.is_some() { format!("{label} …") } else { label })
     }
+}
+
+/// What a pane of the active view says before its file is read.
+fn no_take(ui: &mut egui::Ui) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Open a take to start.").color(theme::TEXT_DIM));
+    });
 }
 
 impl egui_dock::TabViewer for Tabs<'_> {
@@ -77,7 +86,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
             return;
         }
         match tab {
-            Pane::LayoutTabs => return,
+            Pane::LayoutTabs => {}
             Pane::Empty => {
                 let body = ui.available_rect_before_wrap();
                 let rect = egui::Rect::from_min_max(body.min - egui::vec2(0.0, dock::TAB_H), body.max);
@@ -93,7 +102,6 @@ impl egui_dock::TabViewer for Tabs<'_> {
                         }
                     }
                 }
-                return;
             }
             Pane::View(k) => {
                 let k = usize::from(*k);
@@ -108,7 +116,6 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 if app.scene_tab(ui, k, self.open.len() > 1, tag) {
                     self.pressed_view = Some(k);
                 }
-                return;
             }
             Pane::Explorer => {
                 // OPEN EDITORS on top (`ui/explorer/open_editors.rs`), the WORKSPACE tree under it.
@@ -140,11 +147,11 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 // WORKSPACE keeps its existing height when short; a long tree reserves room
                 // for the SSH section, so all three section headers remain reachable.
                 let available = ui.available_height();
-                let reserve = crate::ui::explorer::ssh::desired_height(&app.ssh).min((available * 0.7).max(22.0));
+                let reserve = crate::ui::explorer::ssh::desired_height(&app.remote.manager).min((available * 0.7).max(22.0));
                 let workspace_h = (available - reserve).max(26.0);
                 let max = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), workspace_h));
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(max), |ui| {
-                    if let Some(a) = explorer::show(ui, &mut app.workspace, current.as_deref(), &others, &mut app.explorer, &mut app.ssh, options) {
+                    if let Some(a) = explorer::show(ui, &mut app.workspace, current.as_deref(), &others, &mut app.explorer, &mut app.remote.manager, options) {
                         self.ws_action = Some(a);
                     }
                 });
@@ -155,7 +162,6 @@ impl egui_dock::TabViewer for Tabs<'_> {
                     let added: Vec<PathBuf> = app.explorer.folds().0.difference(&before).cloned().collect();
                     app.history.absorb_expanded(added);
                 }
-                return;
             }
             Pane::Comments => {
                 // Leave enough room for the toolbar and list inside a short dock.
@@ -167,38 +173,27 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 } else {
                     app.comments_tab(ui);
                 }
-                return;
             }
             Pane::Markersets => {
                 app.markersets_tab(ui);
-                return;
             }
             Pane::Labels | Pane::Labeling => {
                 app.labeling_tab(ui);
-                return;
             }
             Pane::EditTools => {
                 app.edit_tools_tab(ui);
-                return;
             }
-            _ => {}
-        }
-        let v = &mut app.views[app.active];
-        let Some(d) = &v.data else {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Open a take to start.").color(theme::TEXT_DIM));
-            });
-            return;
-        };
-        let frame = v.pb.frame;
-        let action = match tab {
             Pane::Selected => {
+                let v = &app.views[app.active];
+                let Some(d) = &v.data else { no_take(ui); return };
                 ui.add_space(4.0);
-                panels::selected_pane(ui, d, frame, &v.selected, v.primary, v.measurement(app.settings.scene.measurements))
+                let action = panels::selected_pane(ui, d, v.pb.frame, &v.selected, v.primary, v.measurement(app.settings.scene.measurements));
+                if action.is_some() {
+                    self.action = action;
+                }
             }
             Pane::Graph => {
+                if app.view().data.is_none() { no_take(ui); return }
                 // `--device-pane-size`: only this much of the pane.
                 let action = if let Some(size) = crate::model::graph_cells::PROBE.get().and_then(|p| p.pane) {
                     let rect = egui::Rect::from_min_size(ui.cursor().min, size.into());
@@ -206,15 +201,14 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 } else {
                     app.graph_tab(ui)
                 };
-                if let Some(action) = action {
-                    self.action = Some(action);
+                if action.is_some() {
+                    self.action = action;
                 }
-                return;
             }
-            Pane::Empty | Pane::LayoutTabs | Pane::View(_) | Pane::Explorer | Pane::Comments | Pane::Labels | Pane::Labeling | Pane::Markersets | Pane::EditTools | Pane::Devices | Pane::Anatomy => None,
-        };
-        if action.is_some() {
-            self.action = action;
+            // Only in saved layouts of older versions, `ui/dock/devices.rs` takes it out.
+            Pane::Devices => if app.view().data.is_none() { no_take(ui) },
+            // Drawn above, also without an open file.
+            Pane::Anatomy => {}
         }
     }
 
@@ -325,14 +319,14 @@ impl TakViewerApp {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
-            self.updater.show(ctx, self.others_open, false, None);
+            self.updater.show(ctx, self.window.others_open, false, None);
             return;
         }
         // A subsequent frame starts only after the preceding frame was handed to the
         // renderer. A repeated sizing pass instead replaces the previous pass's candidates.
         if ctx.output(|output| output.num_completed_passes == 0) {
             for paint in self.painted_markers.drain(..) {
-                if let Some(request) = paint.finish() { self.ssh.markers_painted(request); }
+                if let Some(request) = paint.finish() { self.remote.manager.markers_painted(request); }
             }
         } else {
             self.painted_markers.clear();
@@ -382,39 +376,38 @@ impl TakViewerApp {
             && self.capture.is_none() && !self.scene_marker_menu.is_open()
             && !crate::ui::explorer::menu::is_open(ctx)
             && !ctx.input(|input| input.key_down(Key::M)) && !ctx.memory(|m| m.any_popup_open());
-        if global_keys && exact_key(ctx, Key::O, true, true, false) {
+        if global_keys && exact_key(ctx, Key::O, true, true, false).is_some() {
             self.pick_folder();
         }
-        if global_keys && exact_key(ctx, Key::O, true, false, false) {
+        if global_keys && exact_key(ctx, Key::O, true, false, false).is_some() {
             self.pick_file(ctx, false);
         }
-        if global_keys && exact_key(ctx, Key::L, true, false, false) {
+        if global_keys && exact_key(ctx, Key::L, true, false, false).is_some() {
             self.open_path_dialog();
         }
-        let tab_keys = global_keys && self.capture.is_none();
-        if tab_keys && exact_key(ctx, Key::T, true, true, false) { self.reopen_layout_item_with_context(ctx); }
-        if tab_keys && exact_key(ctx, Key::T, true, false, false) { self.new_layout_tab(); }
-        if tab_keys && (exact_key(ctx, Key::Tab, true, true, false) || exact_key(ctx, Key::PageUp, true, false, false)) {
+        if global_keys && exact_key(ctx, Key::T, true, true, false).is_some() { self.reopen_layout_item_with_context(ctx); }
+        if global_keys && exact_key(ctx, Key::T, true, false, false).is_some() { self.new_layout_tab(); }
+        if global_keys && exact_key(ctx, Key::Tab, true, true, false).or_else(|| exact_key(ctx, Key::PageUp, true, false, false)).is_some() {
             self.step_layout_tab(-1);
         }
-        if tab_keys && (exact_key(ctx, Key::Tab, true, false, false) || exact_key(ctx, Key::PageDown, true, false, false)) {
+        if global_keys && exact_key(ctx, Key::Tab, true, false, false).or_else(|| exact_key(ctx, Key::PageDown, true, false, false)).is_some() {
             self.step_layout_tab(1);
         }
-        if tab_keys && key_focus::target(ctx) != key_focus::Target::Workspace
-            && !ctx.input(|i| i.pointer.any_pressed()) && exact_key(ctx, Key::F2, false, false, false) {
+        if global_keys && key_focus::target(ctx) != key_focus::Target::Workspace
+            && !ctx.input(|i| i.pointer.any_pressed()) && exact_key(ctx, Key::F2, false, false, false).is_some() {
             if let Some(id) = self.layout_tabs.active_id() { self.layout_strip.begin_rename(&self.layout_tabs, id); }
         }
         // Side toggles (VS Code keys). Ctrl+Alt+B first: Ctrl+B also matches it.
         for (key, alt, side) in [(Key::B, true, Side::Right), (Key::B, false, Side::Left), (Key::J, false, Side::Bottom)] {
-            if global_keys && exact_key(ctx, key, true, false, alt) && self.capture.is_none() {
+            if global_keys && exact_key(ctx, key, true, false, alt).is_some() {
                 self.toggle_side(side);
             }
         }
         if global_keys {
-            if exact_key(ctx, Key::PageDown, false, false, false) {
+            if exact_key(ctx, Key::PageDown, false, false, false).is_some() {
                 self.step_file(ctx, 1);
             }
-            if exact_key(ctx, Key::PageUp, false, false, false) {
+            if exact_key(ctx, Key::PageUp, false, false, false).is_some() {
                 self.step_file(ctx, -1);
             }
         }
@@ -423,28 +416,28 @@ impl TakViewerApp {
         // then the watcher gets the folders shown expanded (only when they changed) and whether
         // the window is minimized (no re-reading then; egui `None` = not minimized).
         self.workspace.poll();
-        self.workspace.poll_remote(&mut self.ssh);
+        self.workspace.poll_remote(&mut self.remote.manager);
         if self.workspace.is_watching() {
             let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
             self.workspace.set_minimized(minimized);
             explorer::keep_watch(&mut self.explorer, &mut self.workspace);
         }
-        if self.workspace.is_loading() || self.ssh.is_busy() {
+        if self.workspace.is_loading() || self.remote.manager.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         if !hotkey_open && self.labeling_reorder && self.dirty_prompt.is_none() && self.hold.is_none()
             && self.comment_edit.is_none() && !self.scene_marker_menu.is_open()
-            && exact_key(ctx, Key::Escape, false, false, false)
+            && exact_key(ctx, Key::Escape, false, false, false).is_some()
         {
             self.log_action("label_reorder", "Finished label order editing", || serde_json::json!({"enabled": false}));
             self.labeling_reorder = false;
             ctx.memory_mut(|memory| memory.close_popup());
             egui::DragAndDrop::clear_payload(ctx);
-        } else if !hotkey_open && self.ssh.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        } else if !hotkey_open && self.remote.manager.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)
+            && loose_key(ctx, Key::Escape).is_some() {
             self.log_action("ssh", "Canceled SSH work", || serde_json::json!({"command": "Cancel"}));
-            self.ssh.cancel_all();
+            self.remote.manager.cancel_all();
         }
         // Background loads: markers ready? Then force plates / EMG.
         self.start_next_launch_tab(ctx);
@@ -461,7 +454,6 @@ impl TakViewerApp {
         self.poll_hidden_marker_work(ctx);
         for slot in self.open_views() { self.views[slot].sync_shared(); }
         self.apply_startup_views(now);
-        self.poll_exit_wait(ctx);
         self.update_body_values(ctx);
 
         self.apply_ssh_demo(ctx);
@@ -470,7 +462,7 @@ impl TakViewerApp {
             self.drive_capture(ctx, now);
         }
         self.explorer.progress.begin_frame();
-        self.ssh.begin_progress_frame();
+        self.remote.manager.begin_progress_frame();
         self.poll_explorer_progress(ctx);
         if let Some(note) = self.pending_graph_refusal.take() {
             self.takm_note = Some(note);
@@ -488,7 +480,7 @@ impl TakViewerApp {
                 self.handle_keys(ctx, now);
             }
         }
-        if global_keys && exact_key(ctx, Key::S, true, true, false) {
+        if global_keys && exact_key(ctx, Key::S, true, true, false).is_some() {
             self.start_menu_capture();
         }
         self.log_playback_edges(ctx);
@@ -507,7 +499,7 @@ impl TakViewerApp {
         self.close_hold_on_wrap(ctx);
         if (self.settings.scene.anatomy && (self.auto.is_some() || self.capture.is_some()
             || self.marker_ui[self.active].pattern_painted_file == Some(self.views[self.active].file_id)))
-            || (!self.settings.scene.anatomy && self.anatomy_driver.is_some()) {
+            || (!self.settings.scene.anatomy && self.anatomy.driver.is_some()) {
             self.update_anatomy(ctx);
             #[cfg(windows)]
             if self.auto.is_none() && self.capture.is_none() && self.settings.scene.anatomy {
@@ -649,7 +641,7 @@ impl TakViewerApp {
             self.close_view(k);
         }
         if let Some(k) = view_to_new_tab {
-            self.move_view_to_new_tab(ctx, k);
+            self.move_view_to_new_tab(k);
         }
         if std::mem::take(&mut self.graph_to_panel) {
             self.set_graph_float(false);
@@ -683,11 +675,11 @@ impl TakViewerApp {
         if let Some(a) = ed_action {
             self.editor_action(ctx, a);
         }
-        let probe_row = self.ssh_probe_row.take();
+        let probe_row = self.remote.probe_row.take();
         for action in ssh_actions.into_iter().chain(probe_row) {
             self.remote_action(ctx, action);
         }
-        // A name tag of a laid-over view clicked (plan step 7): hide / show, ✕ = take it off.
+        // A name tag of a laid-over view clicked: hide / show, ✕ = take it off.
         // (The press on the tag chose its view above, `pressed_view`.)
         if std::mem::take(&mut self.apply_view_overlays) { self.lay_picked_views(ctx); }
         if let Some((slot, which, close)) = self.overlay_click.take() {
@@ -709,249 +701,12 @@ impl TakViewerApp {
         }
         let label = self.view().data.as_ref().and_then(|_| self.view_label(self.active, &self.open_views()));
         let title = crate::platform::version::window_title(label.as_deref());
-        if title != self.title_shown {
+        if title != self.window.title_shown {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.title_shown = title;
+            self.window.title_shown = title;
         }
 
-        if let Some(e) = self.error.clone() {
-            let mut open = true;
-            egui::Window::new("파일을 열 수 없어요").open(&mut open).order(egui::Order::Tooltip).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).collapsible(false).show(ctx, |ui| {
-                ui.label(e);
-            });
-            if !open {
-                self.error = None;
-            }
-        }
-        if self.show_warnings {
-            let mut open = true;
-            egui::Window::new("Read Warnings").id(egui::Id::new("읽기 경고")).open(&mut open).default_width(520.0).show(ctx, |ui| {
-                if let Some(d) = &self.views[self.active].data {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        for w in &d.take.warnings {
-                            ui.label(w);
-                        }
-                    });
-                }
-            });
-            self.show_warnings = open;
-        }
-        if let Some(mut text) = self.path_input.take() {
-            let mut open = true;
-            let mut submit = false;
-            let locked = self.dirty_prompt.is_some();
-            let (focus, name) = (&mut self.path_focus, &mut self.path_name);
-            egui::Window::new("Open by Path").id(egui::Id::new("경로로 열기")).open(&mut open).collapsible(false).default_width(620.0).show(ctx, |ui| {
-                if locked { ui.disable(); }
-                let (instruction, example) = if cfg!(target_os = "macos") {
-                    ("Paste a file or folder path.", "Example: /Users/your-name/Documents/session.takm")
-                } else {
-                    ("Paste a file or folder path. WSL paths work too.",
-                    "Example: /home/user/workspace/tak-viewer · /mnt/c/Users/User/… · \\\\wsl.localhost\\Ubuntu\\… · C:\\…")
-                };
-                ui.label(instruction);
-                ui.label(RichText::new(example).small().color(theme::TEXT_DIM));
-                let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
-                if !locked && std::mem::take(focus) {
-                    resp.request_focus();
-                }
-                let enter = |ui: &egui::Ui| ui.input(|i| i.key_pressed(Key::Enter));
-                if resp.lost_focus() && enter(ui) {
-                    submit = true;
-                }
-                if !text.trim().is_empty() {
-                    let p = workspace::resolve_path(&text);
-                    let (kind, color) = if p.is_dir() {
-                        ("Folder · Add to Workspace", theme::LABEL_TRACKED)
-                    } else if p.is_file() {
-                        ("File · Open now", theme::LABEL_TRACKED)
-                    } else {
-                        ("찾을 수 없어요", theme::WARN)
-                    };
-                    ui.label(RichText::new(format!("{}  ({kind})", p.display())).color(color));
-                    if p.is_dir() {
-                        // Optional display name for the saved folder (the folder keeps its name).
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Display Name (Optional)");
-                            let r = ui.add(egui::TextEdit::singleline(name).hint_text(workspace::folder_name(&p)).desired_width(280.0));
-                            if r.lost_focus() && enter(ui) {
-                                submit = true;
-                            }
-                        });
-                        ui.label(
-                            RichText::new("Leave blank to use the folder name. Use the pencil to rename it later.")
-                                .small()
-                                .color(theme::TEXT_DIM),
-                        );
-                    }
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Open").clicked() {
-                        submit = true;
-                    }
-                });
-            });
-            if submit && !text.trim().is_empty() {
-                let p = workspace::resolve_path(&text);
-                if p.is_dir() {
-                    let name = std::mem::take(&mut self.path_name);
-                    if self.open_workspace(p.clone()) && !name.trim().is_empty() {
-                        self.workspace.set_name(&p, &name);
-                    }
-                } else if p.exists() {
-                    self.open_any(ctx, p);
-                } else {
-                    self.error = Some(format!("경로를 찾을 수 없어요:\n{}", p.display()));
-                }
-            } else if open {
-                self.path_input = Some(text);
-            }
-        }
-        if let Some((dir, lines)) = self.capture_done.clone() {
-            let mut open = true;
-            egui::Window::new("Captures Saved").id(egui::Id::new("캡처를 저장했어요")).open(&mut open).collapsible(false).default_width(560.0).show(ctx, |ui| {
-                for l in &lines {
-                    ui.label(l);
-                }
-                if let Some(dir) = &dir {
-                    ui.horizontal(|ui| {
-                        if ui.button("Open Folder").clicked() {
-                            self.log_action("capture_open_folder", "Opened capture folder", ||
-                                serde_json::json!({"folder": action_queue::path_text(dir)}));
-                            #[cfg(target_os = "macos")]
-                            match std::process::Command::new("/usr/bin/open").arg(dir).spawn() {
-                                Ok(mut child) => {
-                                    std::thread::spawn(move || {
-                                        let _ = child.wait();
-                                    });
-                                }
-                                Err(error) => self.notice = Some(format!("캡처 폴더를 열 수 없어요. {error}")),
-                            }
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                        }
-                        if let Some(w) = workspace::to_wsl_path(dir) {
-                            if ui.button("Copy WSL Path").clicked() {
-                                ctx.output_mut(|o| o.copied_text = w);
-                            }
-                        }
-                    });
-                }
-            });
-            if !open {
-                self.capture_done = None;
-            }
-        }
-        if let Some(msg) = self.notice.clone() {
-            let mut open = true;
-            egui::Window::new("Notice").id(egui::Id::new("알림")).open(&mut open).order(egui::Order::Tooltip).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).collapsible(false).default_width(460.0).show(ctx, |ui| {
-                ui.label(msg);
-            });
-            if !open {
-                self.notice = None;
-            }
-        }
-        if hotkey_open {
-            let locked = self.dirty_prompt.is_some();
-            let can_edit = eframe::App::persist_egui_memory(self);
-            let before = self.action_log.on().then(|| self.settings.comment_hotkeys.clone());
-            self.show_settings |= self.hotkey_window.show(
-                ctx, area, &self.comment_types.types, &mut self.settings.comment_hotkeys, can_edit, locked,
-            );
-            if let Some(before) = before.filter(|before| before != &self.settings.comment_hotkeys) {
-                self.log_action("hotkey_settings", "Changed Comment shortcuts",
-                    || serde_json::json!({"before": before, "after": self.settings.comment_hotkeys}));
-            }
-        }
-        self.show_c3d_export(ctx, area);
-        if self.show_settings {
-            let names_before = self.settings.channel_names.clone();
-            let can_reset_order = !self.settings.marker_orders.is_empty() || !self.settings.marker_order.is_empty();
-            let order_summary = if self.view().data.is_some() {
-                self.refresh_marker_ui(self.active);
-                crate::model::marker_order::summary(&self.marker_ui[self.active].labeling.groups, &self.settings)
-            } else {
-                Vec::new()
-            };
-            let mut marker_order_action = None;
-            let mut open = true;
-            let mut hotkey_opened = false;
-            let mut channel_catalog = BTreeMap::<String, (String, usize)>::new();
-            let all_views = self.views.iter().chain(
-                self.layout_tabs.tabs().iter().filter_map(|tab| tab.layout.as_ref()).flat_map(|layout| layout.views.iter()),
-            );
-            for data in all_views.filter_map(|view| view.data.as_ref()) {
-                for (index, device) in data.devices.iter().enumerate().filter(|(_, device)| device.plate.is_none()) {
-                    let entry = channel_catalog.entry(device.title.clone()).or_insert_with(|| {
-                        let name = data.take.device_names.get(index).and_then(Option::as_ref);
-                        let caption = name.cloned().unwrap_or_else(|| format!("Analog device {}", index + 1));
-                        (caption, 0)
-                    });
-                    entry.1 = entry.1.max(device.channels.len());
-                }
-            }
-            let order_preview = self.auto.as_ref()
-                .and_then(|shot| shot.output.marker_order.as_ref())
-                .is_some_and(|order| order.pane == crate::pictures::shot_output::MarkerOrderPane::Settings);
-            let window = egui::Window::new("Settings").id(egui::Id::new("설정")).open(&mut open)
-                .fade_in(!order_preview)
-                .collapsible(false).resizable(false).default_width(500.0)
-                .default_pos(egui::pos2((area.center().x - 250.0).max(area.left()), area.top() + 42.0))
-                .vscroll(true).show(ctx, |ui| {
-                if self.dirty_prompt.is_some() { ui.disable(); }
-                ui.horizontal_wrapped(|ui| {
-                    hotkey_opened = ui.button("Hotkey…").clicked();
-                    ui.label(RichText::new("Open keyboard shortcuts for Comment types and viewer.").size(11.0).color(theme::TEXT_DIM));
-                });
-                ui.separator();
-                ui.label(RichText::new("Floating Graphs").color(theme::TEXT_DIM));
-                ui.horizontal(|ui| {
-                    ui.label("Graph Background");
-                    ui.add(egui::Slider::new(&mut self.settings.graph_opacity, 0..=100).suffix(" %"));
-                });
-                ui.label(RichText::new("0% is clear. 100% hides what is behind. Click the number to type.").small().color(theme::TEXT_DIM));
-                ui.add_space(4.0);
-                if ui.button(format!("Reset ({}%)", graph_float::DEFAULT_OPACITY)).clicked() {
-                    self.settings.graph_opacity = graph_float::DEFAULT_OPACITY;
-                }
-                self.show_comment_type_settings(ui);
-                crate::ui::channel_names::show(ui, channel_catalog, &mut self.settings.channel_names);
-                marker_order_action = crate::ui::marker_order::show(ui, &order_summary, can_reset_order);
-                if order_preview {
-                    ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
-                }
-            });
-            if let (Some(window), Some(regions)) = (window, &mut self.shot_regions) {
-                regions.record("Settings", window.response.rect);
-            }
-            if names_before != self.settings.channel_names { self.observe(true); }
-            match marker_order_action {
-                Some(crate::ui::marker_order::Action::GoToLabeling) => {
-                    self.start_labeling_reorder();
-                    open = false;
-                }
-                Some(crate::ui::marker_order::Action::UseFileOrder) => self.clear_marker_orders(),
-                None => {}
-            }
-            if hotkey_opened {
-                self.log_menu("Settings", "Hotkey…");
-                self.hotkey_window.open();
-                self.hold = None;
-                open = false;
-            }
-            if !open { self.close_comment_type_settings(); }
-            self.show_settings = open;
-        }
-        if self.show_help {
-            crate::ui::help_window::show(ctx, &mut self.show_help, area);
-        }
-        if self.show_anatomy_about { self.anatomy_about(ctx); }
-        let update_preview = self.update_preview();
-        let can_restart = self.dirty_prompt.is_none() && self.progress_job.is_none();
-        if self.updater.show(ctx, self.others_open, can_restart, update_preview) {
-            self.request_exit(ctx);
-        }
+        self.small_windows(ctx, area, hotkey_open);
         if !self.desktop_hover.paths.is_empty() { self.paint_desktop_drop(ctx); }
         if let Some(regions) = &mut self.shot_regions {
             regions.freeze();
@@ -966,13 +721,13 @@ impl TakViewerApp {
         self.editor_list_keys(ctx);
         self.workspace_list_keys(ctx);
         let focus = key_focus::target(ctx);
-        if tab_keys && focus != key_focus::Target::Workspace && !key_focus::keys_blocked(ctx)
-            && exact_key(ctx, Key::F2, false, false, false) {
+        if global_keys && focus != key_focus::Target::Workspace && !key_focus::keys_blocked(ctx)
+            && exact_key(ctx, Key::F2, false, false, false).is_some() {
             if let Some(id) = self.layout_tabs.active_id() { self.layout_strip.begin_rename(&self.layout_tabs, id); }
         }
         if global_keys && focus != key_focus::Target::Editors && !key_focus::keys_blocked(ctx)
             && self.view().data.is_some() && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()
-            && exact_key(ctx, Key::S, true, false, false) {
+            && exact_key(ctx, Key::S, true, false, false).is_some() {
             self.save_markers(ctx, self.active, false, false);
         }
         self.marker_focus_keys(ctx);
@@ -982,14 +737,14 @@ impl TakViewerApp {
         self.observe_frame(ctx);
         self.suspend_pattern_build_if_busy();
         let local_progress = self.explorer.progress.has_work();
-        if local_progress || self.ssh.progress_visible() {
+        if local_progress || self.remote.manager.progress_visible() {
             let minimized = ctx.input(|input| input.viewport().minimized).unwrap_or(false);
             let opening = self.views.iter().any(|v| v.loading.is_some() || v.overlay_loading()
                 || v.waiting_shared_path().is_some()) || self.hidden_file_work_pending();
             if local_progress {
                 self.explorer.progress.finish_frame(ctx, minimized || opening);
             }
-            self.ssh.finish_progress_frame(minimized || opening);
+            self.remote.manager.finish_progress_frame(minimized || opening);
         }
         self.finish_launch_frame(ctx);
         self.publish_window(ctx);

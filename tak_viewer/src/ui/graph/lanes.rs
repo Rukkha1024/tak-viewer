@@ -7,6 +7,7 @@ use eframe::egui;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tak_core::comments::Comments;
+use tak_core::frame_ranges::merge;
 use tak_core::tak::MarkerKind;
 use tak_core::view_data::{DeviceView, ViewData, FZ_CHANNEL};
 
@@ -80,7 +81,7 @@ struct PreparedMarkers {
     names: Vec<String>,
 }
 
-/// The marker of `other` with the name of `data`'s marker `mi` (plan step 9, dashed lanes): none
+/// The marker of `other` with the name of `data`'s marker `mi` (dashed lanes): none
 /// for an unlabeled marker (its name is no label) and none among `other`'s unlabeled ones; of
 /// several, the one in a group of the same title (the same asset), else the first.
 fn same_name(data: &ViewData, mi: usize, other: &ViewData) -> Option<usize> {
@@ -427,7 +428,7 @@ pub fn left_out_text(drawn: usize, total: usize) -> String {
     format!("Showing {drawn} of {total}")
 }
 
-/// The Comment bands of a marker graph (Comment plan step 6, `graph::Span`): the frames of each
+/// The Comment bands of a marker graph (`graph::Span`): the frames of each
 /// Comment that names the graphed marker (by name, as the band strip and the COMMENTS pane do),
 /// in list order, the selected one (`View::picked`) marked. Comments without markers are not
 /// here (they are about the whole frame; the band strip shows them). Made again only when the
@@ -514,6 +515,7 @@ pub struct PlateCache {
 impl PlateCache {
     /// The lanes `set` (`LaneSet::shown`) of plate `pi`, the frames where one of them has no
     /// value, and what the graph worked out for them.
+    #[cfg(test)]
     pub fn get(&mut self, data: &ViewData, file_id: usize, pi: usize, set: LaneSet) -> (&[Lane], &[(i64, i64)], &mut graph::Drawn) {
         self.get_processed(data,file_id,pi,set,&Display::default())
     }
@@ -590,16 +592,7 @@ impl PlateCache {
 
 /// Frame ranges of several lists as one sorted list without overlaps.
 pub(in crate::ui) fn merged<'a>(lists: impl Iterator<Item = &'a [(i64, i64)]>) -> Vec<(i64, i64)> {
-    let mut all: Vec<(i64, i64)> = lists.flatten().copied().collect();
-    all.sort_unstable();
-    let mut out: Vec<(i64, i64)> = Vec::with_capacity(all.len());
-    for (a, b) in all {
-        match out.last_mut() {
-            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
-        }
-    }
-    out
+    merge(lists.flatten().map(|&(a, b)| a..b + 1).collect()).into_iter().map(|range| (range.start, range.end - 1)).collect()
 }
 
 pub(in crate::ui) fn marker_lanes(data: &ViewData, mi: usize, axes: [bool; 3]) -> Vec<Lane> {

@@ -44,6 +44,10 @@ pub(super) fn settled(app: &TakViewerApp) -> bool {
 #[test]
 fn c3d_failed_save_retains_edits() { c3d_return("changed"); }
 #[test]
+fn c3d_undo_follows_save_as() { c3d_return("save_as_undo"); }
+#[test]
+fn c3d_rename_after_save_is_refused() { c3d_return("rename"); }
+#[test]
 fn c3d_save_as_cannot_adopt_a_new_file_while_queued() { c3d_return("occupied"); }
 #[test]
 fn c3d_save_as_cannot_adopt_an_identical_replacement() { c3d_return("replaced"); }
@@ -122,6 +126,27 @@ fn c3d_return(mode: &str) {
         wait_for(&ctx, &mut app, settled);
         assert!(app.views[0].marker_dirty());
     } else if mode != "copy" { delete(&mut app, 1); assert!(app.views[0].marker_dirty()); }
+    if mode == "save_as_undo" {
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(host.clone())), false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert_eq!(app.views[0].path(), Some(host.as_path()));
+        assert!(!app.views[0].marker_dirty());
+        let saved = std::fs::read(&host).unwrap();
+        assert!(!tak_core::c3d::read(&host).unwrap().trajectories[0].frames.contains(&1));
+        app.undo_redo(&ctx, false);
+        wait_for(&ctx, &mut app, settled);
+        assert!(app.views[0].marker_dirty());
+        assert_eq!(app.views[0].path(), Some(host.as_path()));
+        assert!(app.views[0].data.as_ref().unwrap().markers[0].present(1));
+        assert_eq!(std::fs::read(&host).unwrap(), saved);
+        assert_eq!(std::fs::read(&source).unwrap(), first_open);
+        app.save_markers(&ctx, 0, false, false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        assert!(!app.views[0].marker_dirty());
+        assert!(tak_core::c3d::read(&host).unwrap().trajectories[0].frames.contains(&1));
+        assert_eq!(std::fs::read(&source).unwrap(), first_open);
+        return;
+    }
     if matches!(mode, "occupied" | "replaced") {
         if mode == "replaced" { std::fs::copy(&source, &host).unwrap(); }
         app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(host.clone())), false);
@@ -166,6 +191,17 @@ fn c3d_return(mode: &str) {
     app.save_markers(&ctx, 0, false, false);
     wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
     assert_eq!(app.views[0].path(), Some(output.as_path()));
+    if mode == "rename" {
+        use crate::storage::file_ops::Op;
+        assert!(!app.views[0].marker_dirty());
+        let saved = std::fs::read(&source).unwrap();
+        app.file_op(&ctx, Op::Rename { from: source.clone(), name: "renamed".into() });
+        wait_for(&ctx, &mut app, |a| !a.file_working());
+        assert_eq!(app.takm_note.as_ref().unwrap().0, "열려 있는 파일은 닫은 뒤 해 주세요: walk.c3d");
+        assert_eq!(std::fs::read(&source).unwrap(), saved);
+        assert!(!dir.join("renamed.c3d").exists());
+        return;
+    }
     let session = app.views[0].document_id();
     if mode == "overlay" {
         let added = app.views[0].data.as_ref().unwrap().markers.last().unwrap().uid;
@@ -491,13 +527,13 @@ fn marker_refresh_without_undo_blocks_edit_tools_and_labeling_with_a_neutral_mes
     app.refresh_marker_ui(0);
     let wait = Some("마커 화면을 갱신 중이에요. 끝나면 다시 눌러 주세요.");
     assert_eq!(app.pattern_status(), wait);
-    assert_eq!(app.marker_command_block(0, false, false), wait);
+    assert_eq!(app.marker_command_block(0, false), wait);
     assert_eq!(app.marker_ui[0].labeling.blocked_reason.as_deref(), wait);
     assert_eq!(app.marker_ui[0].tools.fill_reason_for(edit_tools::FillScope::SelectedRange, FillMethod::PatternBased), wait);
     assert_eq!(app.marker_ui[0].tools.smooth_reason(edit_tools::SmoothScope::SelectedRange), wait);
 }
 
-fn prepared_app(ctx: &egui::Context) -> TakViewerApp {
+pub(super) fn prepared_app(ctx: &egui::Context) -> TakViewerApp {
     let app = labeling_app(ctx);
     let input = views::sample_document(&app.views[0].data.as_ref().unwrap().take);
     {
@@ -817,7 +853,7 @@ fn pattern_review_publishes_frozen_coordinates_and_a_current_status() {
     }
 }
 
-fn dirty_prepared_app(ctx: &egui::Context) -> TakViewerApp {
+pub(super) fn dirty_prepared_app(ctx: &egui::Context) -> TakViewerApp {
     let mut app = prepared_app(ctx);
     app.views[0].select(0, false);
     let before = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().snapshot();
@@ -831,7 +867,7 @@ fn dirty_prepared_app(ctx: &egui::Context) -> TakViewerApp {
     app
 }
 
-fn add_overlay_host(ctx: &egui::Context, app: &mut TakViewerApp) {
+pub(super) fn add_overlay_host(ctx: &egui::Context, app: &mut TakViewerApp) {
     let path = app.views[0].shared_target().unwrap();
     let mut data = (**app.views[0].data.as_ref().unwrap()).clone();
     data.take.path = "host.tak".into();
@@ -907,7 +943,7 @@ fn dirty_shared_overlay_remote_replacement_checks_overlay_even_when_primary_is_s
     assert!(app.file_has_other_view(1, Path::new("host.tak")));
     app.open_remote_in(&ctx, 1, crate::storage::ssh::RemoteLocation { host: "test.invalid".into(), path: "/next.tak".into() }, false);
     assert!(app.dirty_prompt.is_some());
-    assert!(!app.ssh.is_busy(), "dirty checking runs before any remote request");
+    assert!(!app.remote.manager.is_busy(), "dirty checking runs before any remote request");
     assert_eq!(app.views[1].path(), Some(Path::new("host.tak")));
     assert!(app.views[1].overlays[0].as_ref().unwrap().marker_dirty());
     app.cancel_dirty_transition(&ctx);
@@ -1026,6 +1062,62 @@ fn saved_deferred_emg_error_reaches_closed_primary_and_overlay_aliases() {
     assert!(closed.views[0].emg_requested);
     assert_eq!(closed.views[1].overlay_owner().unwrap().emg_failure.as_deref(), Some("descriptor refresh failed"));
     assert!(closed.views[1].overlay_owner().unwrap().emg_requested);
+}
+
+/// After a marker save the saving view alone reads the EMG, wherever else the file is shown. When
+/// that read could not be prepared, every view of the file says so and the save warns.
+#[test]
+fn after_a_save_the_saving_view_reads_the_emg_and_every_view_hears_of_a_failure() {
+    let ctx = egui::Context::default();
+    let dir = tak_core::test_support::TempDir::new("save_emg_everywhere");
+    let path = dir.join("emg.takm");
+    crate::app::tests::hidden_work_write_emg(&path, 0, &[1.0, 2.0]);
+    let job = || tak_core::tak::fast_read::read_take_fast(&path, false).unwrap().analog.unwrap().split().1.unwrap();
+    let mut app = prepared_app(&ctx);
+    app.views[0].analog_rx = None;
+    Arc::make_mut(app.views[0].data.as_mut().unwrap()).emg_pending = true;
+    add_overlay_host(&ctx, &mut app);
+    let document = app.views[0].document_id().unwrap();
+    let shared = app.views[0].shared_file().unwrap();
+    // Closed alone, closed with its tab, behind another tab, and the saving view in place 2.
+    app.views[2].show_shared_file(shared.clone(), 50, 1.0, 0.0);
+    dock::add_view(&mut app.dock, 2, dock::NOMINAL_AREA);
+    app.close_view(2);
+    let active = app.layout_tabs.active_id().unwrap();
+    let hidden = next_empty_tab(&mut app);
+    app.ensure_open_view(0);
+    app.views[0].show_shared_file(shared.clone(), 51, 1.0, 0.0);
+    let closed = next_empty_tab(&mut app);
+    app.ensure_open_view(3);
+    app.views[3].show_shared_file(shared.clone(), 52, 1.0, 0.0);
+    app.close_layout_tab(closed);
+    app.switch_layout_tab_internal(active);
+    app.views[2].show_shared_file(shared, 53, 1.0, 0.0);
+    dock::add_view(&mut app.dock, 2, dock::NOMINAL_AREA);
+    assert!(app.dirty_prompt.is_none() && app.notice.is_none(), "{:?}", app.notice);
+
+    app.views[0].install_deferred_emg_reader(job());
+    assert!(app.views[0].owns_shared_file_work());
+    assert_eq!(app.install_saved_deferred_emg(2, document, Ok(Some(job()))), None);
+    let everyone = |app: &TakViewerApp, wanted: &dyn Fn(&View) -> bool| -> Vec<bool> {
+        let hidden = &app.layout_tabs.tab(hidden).unwrap().layout.as_ref().unwrap().views[0];
+        let mut seen: Vec<_> = [&app.views[0], app.views[1].overlay_owner().unwrap(), &app.views[2], hidden].map(wanted).into();
+        for item in app.layout_tabs.closed_items() {
+            seen.push(match item {
+                layout_tabs::ClosedItem::View { view, .. } => wanted(&view.view),
+                layout_tabs::ClosedItem::Tab(closed) => wanted(&closed.tab.layout.as_ref().unwrap().views[3]),
+                layout_tabs::ClosedItem::Batch { .. } => unreachable!(),
+            });
+        }
+        seen
+    };
+    assert_eq!(everyone(&app, &View::owns_shared_file_work), [false, false, true, false, false, false]);
+
+    let why = "descriptor refresh failed";
+    assert_eq!(app.install_saved_deferred_emg(2, document, Err(why.into())).as_deref(), Some(why));
+    assert_eq!(everyone(&app, &|view| view.emg_requested && view.emg_failure.as_deref() == Some(why)), [true; 6]);
+    assert_eq!(everyone(&app, &View::owns_shared_file_work), [false; 6], "no reader with old places stays");
+    assert_eq!(app.views[1].emg_failure, None, "the file under the laid-over one is another file");
 }
 
 #[test]
@@ -1281,8 +1373,8 @@ fn shared_save_waits_for_sibling_analog_in_active_hidden_primary_and_overlay_own
             assert!(!app.views[slot].analog_work_pending(), "the save view owns no analog worker");
             assert!(!app.views[slot].data.as_ref().unwrap().analog_pending, "only deferred EMG is running");
             app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { destination: None, choice: None, close_after: false }));
-            app.comment_registration = None;
-            app.comment_registration_error = Some("passed analog barrier".into());
+            app.comments.writer_start = None;
+            app.comments.writer_start_error = Some("passed analog barrier".into());
             app.poll_marker_saves(&ctx);
             assert!(matches!(app.marker_ui[slot].save, Some(SaveJob::Waiting(_))), "hidden={hidden}, overlay={overlay}");
             tx.send(views::LoadMsg::Analog(Ok(tak_core::view_data::AnalogPart::prepare_selected(
@@ -1290,13 +1382,13 @@ fn shared_save_waits_for_sibling_analog_in_active_hidden_primary_and_overlay_own
             )), 1.0)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while app.document_analog_work_pending(slot) {
-                for view in &mut app.views { view.poll_analog(); view.poll_overlay_file_work(&ctx); }
+                for view in &mut app.views { view.poll_analog(); view.poll_overlay_file_work_gated(&ctx, |_| false); }
                 app.poll_hidden_file_work(&ctx);
                 assert!(Instant::now() < deadline, "hidden={hidden}, overlay={overlay}");
                 std::thread::yield_now();
             }
             app.poll_marker_saves(&ctx);
-            assert!(app.marker_ui[slot].save.is_none(), "the save proceeds after analog completes: hidden={hidden}, overlay={overlay}, registration={}, pending={}, note={:?}", app.comment_registration.is_some(), app.document_analog_work_pending(slot), app.takm_note);
+            assert!(app.marker_ui[slot].save.is_none(), "the save proceeds after analog completes: hidden={hidden}, overlay={overlay}, registration={}, pending={}, note={:?}", app.comments.writer_start.is_some(), app.document_analog_work_pending(slot), app.takm_note);
             assert!(app.takm_note.as_ref().unwrap().0.contains("passed analog barrier"));
         }
     }
@@ -1574,6 +1666,7 @@ fn pane1214_last_arrow_probe33() {
         (LabelingAction::SetForward(false), (true, false)),
         (LabelingAction::SetBackward(false), (false, true)),
         (LabelingAction::SetForward(false), (true, false)),
+        (LabelingAction::SetBackward(true), (true, false)),
         (LabelingAction::SetForward(true), (true, true)),
     ] {
         app.labeling_action(&ctx, 0, action);
@@ -2322,11 +2415,11 @@ fn exact_shortcuts_do_not_alias_shift_or_alt() {
         ..Default::default()
     };
     let _ = ctx.run(input, |ctx| {
-        assert!(!exact_key(ctx, Key::C, false, false, false));
-        assert!(exact_key(ctx, Key::C, false, true, false));
-        assert!(!exact_key(ctx, Key::Z, false, false, false));
-        assert!(exact_key(ctx, Key::Z, true, false, true));
-        assert!(!exact_key(ctx, Key::OpenBracket, false, false, false));
+        assert!(exact_key(ctx, Key::C, false, false, false).is_none());
+        assert!(exact_key(ctx, Key::C, false, true, false).is_some());
+        assert!(exact_key(ctx, Key::Z, false, false, false).is_none());
+        assert!(exact_key(ctx, Key::Z, true, false, true).is_some());
+        assert!(exact_key(ctx, Key::OpenBracket, false, false, false).is_none());
     });
 }
 

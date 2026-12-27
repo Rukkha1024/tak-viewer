@@ -60,7 +60,7 @@ pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
 
     let mut raw = std::ptr::null_mut();
-    // The shell returns an allocated, NUL-terminated path. Free it even on failure.
+    // SAFETY: the shell returns an allocated, NUL-terminated path. It is copied, then freed once, also on failure.
     unsafe {
         let hr = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, 0, &mut raw);
         let path = if hr >= 0 && !raw.is_null() {

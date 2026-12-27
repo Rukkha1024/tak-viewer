@@ -232,9 +232,7 @@ impl Settings {
                 self.workspace_open = vec![old];
             }
         }
-        self.graph_boxes.resize(MAX_VIEWS, GraphBox::default());
-        self.plate_boxes.resize(MAX_VIEWS, GraphBox::default());
-        self.plate_channels.resize(MAX_VIEWS, LaneSet::default());
+        super::layout::panes::fit_graph_places(&mut self.graph_boxes, &mut self.plate_boxes, &mut self.plate_channels);
         self.graph_opacity = self.graph_opacity.min(100);
         crate::model::marker_order::remove_old_defaults(self);
         crate::model::marker_order::clean(&mut self.marker_order);
@@ -289,8 +287,8 @@ impl TakViewerApp {
             .filter(|&&k| self.views[k].remote.is_none())
             .filter_map(|&k| self.views[k].path().map(|p| (k as u8, p.to_string_lossy().into_owned())))
             .collect();
-        self.settings.ssh_python = self.ssh.python_settings.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
-        self.settings.ssh_platforms = self.ssh.platform_overrides.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
+        self.settings.ssh_python = self.remote.manager.python_settings.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
+        self.settings.ssh_platforms = self.remote.manager.platform_overrides.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         self.settings.active_view = self.active as u8;
         let active = self.active;
         for k in open.into_iter().filter(|&k| k != active).chain([active]) {

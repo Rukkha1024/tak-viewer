@@ -295,7 +295,7 @@ impl Look {
     }
 }
 
-/// A Comment's frames in a marker graph (Comment plan step 6): a pale orange band behind the
+/// A Comment's frames in a marker graph: a pale orange band behind the
 /// curves, across the lanes, for each Comment that names the graphed marker
 /// (`lanes::SpanCache`). Display only: no click, no hover text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,7 +443,7 @@ fn nav_gap_spans(gaps: &[(i64, i64)], vr: ViewRange, plot: Rect, mut emit: impl 
 /// Returns a frame to jump to when the user clicked / dragged in the graph. Devices and 3D
 /// overlays retain scrubbing; the GRAPH panel opts into `show_select` instead.
 /// `drawn`: see `Drawn`. `spans`: Comment bands behind
-/// the lanes (`Span`; empty = none, the graph as before step 6).
+/// the lanes (`Span`; empty = none).
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
@@ -621,7 +621,7 @@ fn select_drag(ui: &mut Ui, resp: &egui::Response, id: Id, plot: Rect, axis: Ran
                         drag.selecting |= distance > RANGE_DRAG_THRESHOLD;
                         selecting |= drag.selecting;
                         if drag.selecting {
-                            *range = Some(super::playback::ordered_range(drag.first, frame_at(pos.x), first, last));
+                            *range = Some(tak_core::frame_ranges::ordered_range(drag.first, frame_at(pos.x), first, last));
                         }
                     }
                     if matches!(event, egui::Event::PointerButton { .. }) { drag = None; }
@@ -837,7 +837,7 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, drawn: &mut Drawn
     WORK.with(|cell| { let mut work = cell.get(); work.lanes += lanes.len(); cell.set(work); });
     let wide = flow.map_or(Wide::exactly(vr, cols), |flow| Wide::new(vr, cols, flow, (first, last)));
     drawn.prepare_background(lanes, key, wide, ui.ctx());
-    // Plan step 9: the second file's dashed lines, and which files are shown.
+    // The second file's dashed lines, and which files are shown.
     let shown = drawn.marker_slots.unwrap_or_else(|| {
         let [a, b] = drawn.pair.as_ref().map_or([true, false], |p| p.shown);
         [a, b, false]
@@ -1209,7 +1209,7 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, drawn: &mut Drawn
             drew.values.push(_parts);
         }
     }
-    // Plan step 9: which line is which file, over everything (only with the dashed curves).
+    // Which line is which file, over everything (only with the dashed curves).
     if with_legend && !lanes.is_empty() {
         let legend_rect = legend(&painter, Rect::from_min_size(plot.min, vec2(plot.width(), lane_h)), shown, present);
         crate::ui::key_focus::region(ui, legend_rect, crate::ui::key_focus::Target::Blocked);

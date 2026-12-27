@@ -627,7 +627,7 @@ fn save_as_takes_along_a_comment_that_could_not_be_written() {
     save_as(&ctx, &mut app, out.clone());
     assert!(!app.views[0].marker_dirty(), "{:?}", app.notice);
     assert_eq!(tak_core::takm::read_comments(&out).unwrap().comments().list()[0].markers, ["A"]);
-    assert!(app.comment_failed.is_empty() && app.views[0].comments.failed.is_none());
+    assert!(app.comments.failed.is_empty() && app.views[0].comments.failed.is_none());
     // New Comments go to the new file.
     wait_comment_ids(&ctx, &mut app, 0);
     app.add_comment(&ctx, 0, vec!["B".into()], 5, 5);

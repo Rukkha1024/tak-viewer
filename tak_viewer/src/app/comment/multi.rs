@@ -11,15 +11,12 @@ pub(in crate::app) struct PendingBatch {
 impl TakViewerApp {
     pub(in crate::app) fn set_comment_sort(&mut self, sort: comment_list::Sort) {
         self.comment_sort = sort;
-        let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
-        for host in self.views.iter_mut().chain(hidden) {
-            let update = |view: &mut View| {
+        for (_, host) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+            view_walk::with_owners(host, |view| {
                 let list = view.comments.list.list();
                 let order: Vec<_> = comment_list::sorted(list, sort, &self.comment_types.types).into_iter().map(|i| list[i].id).collect();
                 view.comment_selection.set_order(&order);
-            };
-            update(host);
-            for owner in host.overlay_owners_mut() { update(owner); }
+            });
         }
     }
 
@@ -46,15 +43,15 @@ impl TakViewerApp {
     pub(in crate::app) fn comment_list_keys(&mut self, ctx: &egui::Context) {
         if key_focus::target(ctx) != key_focus::Target::Comments || key_focus::keys_blocked(ctx) { return; }
         let slot = self.active;
-        if exact_key(ctx, Key::A, true, false, false) {
+        if exact_key(ctx, Key::A, true, false, false).is_some() {
             let ids = self.comment_ids_in_order(slot);
             self.views[slot].comment_selection.all(&ids);
             self.follow_comment_representative(slot);
         }
-        if exact_key(ctx, Key::Escape, false, false, false) {
+        if exact_key(ctx, Key::Escape, false, false, false).is_some() {
             self.views[slot].clear_selection();
         }
-        if exact_key(ctx, Key::Delete, false, false, false) {
+        if exact_key(ctx, Key::Delete, false, false, false).is_some() {
             let ids: Vec<_> = self.views[slot].comment_selection.ids().collect();
             self.delete_comments(ctx, slot, &ids, false);
         }
@@ -105,7 +102,7 @@ impl TakViewerApp {
             Self::record_comment_files(v, &mut event);
             events.push(event);
         }
-        self.comment_batches.push(PendingBatch { tag, tokens: events.iter().filter_map(|e| e.operation.clone()).collect(), before, selection });
+        self.comments.batches.push(PendingBatch { tag, tokens: events.iter().filter_map(|e| e.operation.clone()).collect(), before, selection });
         for event in &events { self.views[slot].comments.list.apply(event); }
         self.send_comment_events(ctx, slot, path, events);
         self.views[slot].publish_shared_file();
@@ -116,21 +113,21 @@ impl TakViewerApp {
         if self.views[slot].remote.is_some() { self.queue_remote_comments(ctx, slot, events); return; }
         let tag = self.views[slot].file_id;
         self.ensure_comment_writer(ctx);
-        if let Some(reason) = self.comment_registration_error.clone() {
+        if let Some(reason) = self.comments.writer_start_error.clone() {
             self.views[slot].comments.failed = Some(reason);
-            self.comment_failed.extend(events.into_iter().map(|event| (tag, path.clone(), event)));
+            self.comments.failed.extend(events.into_iter().map(|event| (tag, path.clone(), event)));
         } else {
-            let sent = self.comment_registration.is_none() && self.comment_writer.as_ref().is_some_and(|w| w.send_batch(tag, path.clone(), events.clone()));
-            if sent || self.comment_registration.is_some() {
+            let sent = self.comments.writer_start.is_none() && self.comments.writer.as_ref().is_some_and(|w| w.send_batch(tag, path.clone(), events.clone()));
+            if sent || self.comments.writer_start.is_some() {
                 let count = events.len();
                 self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
                 self.views[slot].comments.pending += count;
-                self.comment_outstanding += count;
-                if !sent { self.comment_waiting.push((tag, path, events)); }
+                self.comments.outstanding += count;
+                if !sent { self.comments.waiting.push((tag, path, events)); }
                 ctx.request_repaint_after(Duration::from_millis(30));
             } else {
                 self.views[slot].comments.failed = Some("저장 작업이 멈췄어요.".into());
-                self.comment_failed.extend(events.into_iter().map(|event| (tag, path.clone(), event)));
+                self.comments.failed.extend(events.into_iter().map(|event| (tag, path.clone(), event)));
             }
         }
     }
@@ -138,7 +135,7 @@ impl TakViewerApp {
     pub(in crate::app) fn retry_comment_events(&mut self, ctx: &egui::Context, slot: usize, retry: Vec<(usize, PathBuf, Event)>) {
         let mut queue = retry.into_iter().peekable();
         while let Some((_, path, first)) = queue.next() {
-            let group = first.operation.as_ref().and_then(|token| self.comment_batches.iter().find(|b| b.tokens.contains(token))).map(|b| b.tokens.clone());
+            let group = first.operation.as_ref().and_then(|token| self.comments.batches.iter().find(|b| b.tokens.contains(token))).map(|b| b.tokens.clone());
             let mut events = vec![first];
             if let Some(tokens) = group {
                 while queue.peek().is_some_and(|(_, p, e)| *p == path && e.operation.as_ref().is_some_and(|token| tokens.contains(token))) {
@@ -151,12 +148,11 @@ impl TakViewerApp {
 
     pub(in crate::app) fn finish_comment_batch_event(&mut self, done: &comments::Done) {
         let Some(token) = &done.event.operation else { return; };
-        let Some(index) = self.comment_batches.iter().position(|b| b.tag == done.tag && b.tokens.contains(token)) else { return; };
+        let Some(index) = self.comments.batches.iter().position(|b| b.tag == done.tag && b.tokens.contains(token)) else { return; };
         if done.conflict.is_some() {
-            let batch = self.comment_batches.remove(index);
-            let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
-            for host in self.views.iter_mut().chain(hidden) {
-                let v = if host.file_id == batch.tag { host } else if let Some(owner) = host.overlay_owners_mut().find(|owner| owner.file_id == batch.tag) { owner } else { continue };
+            let batch = self.comments.batches.remove(index);
+            for (_, host) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+                let Some(v) = view_walk::owner_in(host, |view| view.file_id == batch.tag) else { continue };
                 v.sync_shared();
                 if let Some(latest) = &done.batch_latest {
                     for (id, _) in &batch.before { v.comments.list.reload_one(*id, latest.get(*id).cloned()); }
@@ -175,8 +171,8 @@ impl TakViewerApp {
             }
             for (id, _) in batch.before { self.history.forget_comment(&done.path, id); }
         } else if done.result.is_ok() || done.cancelled {
-            self.comment_batches[index].tokens.retain(|t| t != token);
-            if self.comment_batches[index].tokens.is_empty() { self.comment_batches.remove(index); }
+            self.comments.batches[index].tokens.retain(|t| t != token);
+            if self.comments.batches[index].tokens.is_empty() { self.comments.batches.remove(index); }
         }
     }
 }

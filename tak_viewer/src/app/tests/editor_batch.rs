@@ -135,6 +135,127 @@ fn editor_batch_reopen_uses_free_slots_and_preserves_a_file_opened_later() {
     assert_eq!(app.editor_selection.selected.len(), 3);
 }
 
+/// What the user sees again in a view that comes back.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    frame: i64,
+    yaw: f32,
+    selected: Vec<usize>,
+    range: Option<(i64, i64)>,
+    playback: tak_core::playback::PlaybackControls,
+    comment: Option<u64>,
+    comments: Vec<u64>,
+    anchors: [crate::ui::panels::ListSelectionState; 2],
+    linked: crate::ui::panels::LinkedLabelPick,
+}
+
+fn seen(view: &View) -> Seen {
+    Seen {
+        frame: view.pb.frame, yaw: view.cam.yaw, selected: view.ordered_selection(), range: view.range,
+        playback: view.pb.controls(), comment: view.picked, comments: view.comment_selection.ids().collect(),
+        anchors: view.labels.list_selection.clone(), linked: view.labels.linked_pick,
+    }
+}
+
+/// `a.takm` twice and `b.tak`, each view of `a.takm` with a state of its own. Both are closed together, a later
+/// file takes the first place, so the batch comes back in other places and must read the file again.
+fn one_file_twice_reopened(ctx: &egui::Context, dir: &Path) -> (TakViewerApp, [Seen; 2]) {
+    comments_on_disk(dir, &[(1, &["M"], 1, 2), (2, &["N"], 3, 4)]);
+    let (mut app, files) = overlay_app(ctx, dir, &["a.takm", "b.tak", "c.tak"]);
+    app.open_side(ctx, files[0].clone());
+    app.open_side(ctx, files[1].clone());
+    frame_with(ctx, &mut app, vec![]);
+    arrive_all(ctx, &mut app);
+    assert_eq!(app.views.each_ref().map(|view| view.path().map(Path::to_path_buf)),
+        [Some(files[0].clone()), Some(files[0].clone()), Some(files[1].clone()), None]);
+    let states = [0, 1].map(|slot| {
+        let view = &mut app.views[slot];
+        view.select(1 - slot, false);
+        view.picked = Some(1 + slot as u64);
+        view.comment_selection.single(1 + slot as u64);
+        view.pb.set_working_range(slot as i64, 8, 0.0);
+        view.pb.set_frame(5 + slot as i64, 0.0);
+        view.range = Some((2, 6 + slot as i64));
+        view.cam.yaw = 0.5 + slot as f32;
+        view.labels.list_selection[slot].anchor = Some([1 + slot as u8; 16]);
+        view.labels.linked_pick = crate::ui::panels::LinkedLabelPick { asset: None, track: Some([2 - slot as u8; 16]) };
+        seen(view)
+    });
+    assert_ne!(states[0], states[1]);
+    app.observe(false);
+    for row in app.editor_rows().into_iter().filter(|row| row.path == files[0]) { app.editor_selection.selected.insert(row); }
+    assert_eq!(app.editor_selection.selected.len(), 2);
+    app.close_selected_editors(ctx);
+    assert_eq!(app.open_views(), [2]);
+    app.open_side(ctx, files[2].clone());
+    frame_with(ctx, &mut app, vec![]);
+    arrive_all(ctx, &mut app);
+    app.reopen_layout_item_with_context(ctx);
+    assert_eq!(app.views[1].loading.as_ref().map(|(path, _)| path), Some(&files[0]), "one view reads, {:?}", app.notice);
+    assert_eq!(app.views[3].waiting_shared_path(), Some(files[0].as_path()), "the other waits for it");
+    (app, states)
+}
+
+#[test]
+fn a_batch_brings_back_both_views_of_one_file_as_they_were() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("editor_batch_same_file");
+    let (mut app, states) = one_file_twice_reopened(&ctx, &dir);
+    arrive(&ctx, &mut app, 1);
+    assert_eq!([1, 3].map(|slot| seen(&app.views[slot])), states);
+}
+
+#[test]
+fn a_file_closed_while_it_is_read_takes_nothing_from_the_one_shown_before() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("editor_batch_unread");
+    comments_on_disk(&dir, &[(1, &["M"], 1, 2)]);
+    std::fs::copy(dir.join("a.takm"), dir.join("b.takm")).unwrap();
+    let (mut app, files) = overlay_app(&ctx, &dir, &["a.takm", "b.takm", "c.tak", "d.tak"]);
+    app.open_side(&ctx, files[2].clone());
+    frame_with(&ctx, &mut app, vec![]);
+    arrive_all(&ctx, &mut app);
+    let view = &mut app.views[0];
+    view.picked = Some(1);
+    view.comment_selection.single(1);
+    view.labels.list_selection[0].anchor = Some([1; 16]);
+    view.labels.linked_pick.track = Some([1; 16]);
+    app.activate(0);
+    app.open(&ctx, files[1].clone());
+    assert!(app.views[0].loading.is_some() && app.views[0].path() == Some(&files[0]));
+    app.observe(false);
+    for row in app.editor_rows().into_iter().filter(|row| row.path == files[1]) { app.editor_selection.selected.insert(row); }
+    app.close_selected_editors(&ctx);
+    app.open_side(&ctx, files[3].clone());
+    frame_with(&ctx, &mut app, vec![]);
+    arrive_all(&ctx, &mut app);
+    app.reopen_layout_item_with_context(&ctx);
+    let slot = (0..MAX_VIEWS).find(|&slot| app.views[slot].target() == Some(&files[1])).unwrap_or_else(|| panic!("{:?}", app.notice));
+    arrive(&ctx, &mut app, slot);
+    let seen = seen(&app.views[slot]);
+    assert_eq!((seen.comment, seen.comments, seen.anchors, seen.linked), (None, vec![], Default::default(), Default::default()));
+}
+
+/// The view that reads closes first: the waiting one reads the file itself, or is closed and opened once more.
+#[test]
+fn a_view_that_waited_for_another_reader_comes_back_as_it_was() {
+    for closed_again in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("editor_batch_waiter");
+        let (mut app, [_, state]) = one_file_twice_reopened(&ctx, &dir);
+        app.close_view(1);
+        frame_with(&ctx, &mut app, vec![]);
+        assert!(app.views[3].loading.is_some(), "the read goes on for the view that waited");
+        if closed_again {
+            app.close_view(3);
+            app.reopen_layout_item_with_context(&ctx);
+            frame_with(&ctx, &mut app, vec![]);
+        }
+        arrive(&ctx, &mut app, 3);
+        assert_eq!(seen(&app.views[3]), state, "closed_again={closed_again}");
+    }
+}
+
 #[test]
 fn editor_batch_hidden_tabs_keep_duplicate_file_occurrences_and_one_recent_entry() {
     let ctx = egui::Context::default();

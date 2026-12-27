@@ -45,6 +45,19 @@ pub(super) struct TypeStrip {
     pub(super) shot: bool,
 }
 
+/// Stroke, pressed and repeat of each `M` event, for a held Comment. Presses with Ctrl / Alt or
+/// into a text field stay for others; key-ups are always taken (they matter only to a hold).
+pub(in crate::app) fn hold_keys(ctx: &egui::Context, typing: bool) -> Vec<(hotkeys::Stroke, bool, bool)> {
+    keys::take_events(ctx, |event| match event {
+        egui::Event::Key { key: Key::M, pressed, repeat, modifiers, .. } => {
+            let plain = !(modifiers.ctrl || modifiers.command || modifiers.alt || modifiers.mac_cmd);
+            if *pressed && (typing || !plain) { return None; }
+            Some((keys::stroke_that_ran(event)?, *pressed, *repeat))
+        }
+        _ => None,
+    })
+}
+
 impl TakViewerApp {
     /// Whether view `slot` can take a new comment now: Ok(hover text of the `Comment` button)
     /// or Err(why not, plain Korean).
@@ -82,19 +95,19 @@ impl TakViewerApp {
     /// show it).
     pub(super) fn comment_writable(&self, slot: usize) -> Result<&Path, String> {
         let v = &self.views[slot];
-        if self.marker_saving(slot) || self.exit_waiting_comments { return Err("저장이 끝날 때까지 기다려 주세요.".into()); }
+        if self.marker_saving(slot) { return Err("저장이 끝날 때까지 기다려 주세요.".into()); }
         if v.data.is_none() {
             return Err("파일을 열면 Comment를 남길 수 있어요.".into());
         }
         if v.remote.is_some() {
             if v.is_ssh_preview() { return Err("전체 마커를 읽은 뒤 Comment를 고칠 수 있어요.".into()); }
-            if self.no_persist && !self.remote_write_probe { return Err("명령 실행은 서버에 쓰지 않아요.".into()); }
-            if v.remote.as_ref().and_then(|location|self.ssh.documents.get(location)).is_some_and(|document|document.next_comment_id==0) {
+            if self.no_persist && !self.remote.write_probe { return Err("명령 실행은 서버에 쓰지 않아요.".into()); }
+            if v.remote.as_ref().and_then(|location|self.remote.manager.documents.get(location)).is_some_and(|document|document.next_comment_id==0) {
                 return Err("서버의 Comment 번호를 준비하는 중이에요. 잠시 뒤 다시 눌러 주세요.".into());
             }
             return v.comments.target.as_ref().ok_or("Comment를 읽는 중이에요.")?.as_ref().map(|p| p.as_path()).map_err(Clone::clone);
         }
-        // A TAK takes no Comments (`.takm` step ③), also in a command run.
+        // A TAK takes no Comments, also in a command run.
         if self.shows_tak(slot) {
             return Err(self.no_comment_reason(slot).into());
         }
@@ -117,14 +130,14 @@ impl TakViewerApp {
     /// None when nothing may be written (command run, no file, its comment file still being read
     /// or refused).
     pub(super) fn comment_target(&self, slot: usize) -> Option<(PathBuf, String)> {
-        if (self.no_persist && !(self.remote_write_probe && self.views[slot].remote.is_some())) || self.marker_saving(slot) || self.exit_waiting_comments {
+        if (self.no_persist && !(self.remote.write_probe && self.views[slot].remote.is_some())) || self.marker_saving(slot) {
             return None;
         }
         let v = &self.views[slot];
         if v.is_ssh_preview() { return None; }
         match (&v.data, &v.comments.target) {
             (Some(d), Some(Ok(p))) => {
-                let remote_label=v.remote.as_ref().and_then(|location|self.ssh.documents.get(location)
+                let remote_label=v.remote.as_ref().and_then(|location|self.remote.manager.documents.get(location)
                     .map(|document|remote_ui::remote_comment_label(location,document.fixed_len,d.take.file_size)));
                 Some((p.clone(),remote_label.or_else(||v.comments.label.clone()).unwrap_or_else(||comments::file_label(&d.take.path,d.take.file_size))))
             },
@@ -222,7 +235,7 @@ impl TakViewerApp {
         comment_type: String, type_meaning: Option<String>,
     ) {
         self.views[slot].sync_shared();
-        let next = if let Some(location)=&self.views[slot].remote { Some(self.views[slot].comments.list.next_id().max(self.ssh.documents.get(location).map_or(1,|doc|doc.next_comment_id))) }
+        let next = if let Some(location)=&self.views[slot].remote { Some(self.views[slot].comments.list.next_id().max(self.remote.manager.documents.get(location).map_or(1,|doc|doc.next_comment_id))) }
             else { self.views[slot].comments.id_pool.as_mut().and_then(Iterator::next) };
         let Some(id) = next else {
             self.notice = Some("Comment 번호를 준비 중이에요. 잠시 뒤 다시 눌러 주세요.".into());
@@ -239,7 +252,7 @@ impl TakViewerApp {
         self.views[slot].picked = Some(c.id);
         self.views[slot].comment_selection.single(c.id);
         self.comment_scroll = Some((self.views[slot].file_id, c.id));
-        // The type strip for it (step 5; only here, where it was written).
+        // The type strip for it (only here, where it was written).
         let file_id = self.views[slot].file_id;
         self.type_strip = Some(TypeStrip { slot, file_id, id: c.id, number: self.views[slot].comments.list.number(c.id), rect: egui::Rect::NOTHING, note: None, #[cfg(test)] buttons: Vec::new(), shot: false });
         self.push_comment(slot, Change::Added(c), cleared);
@@ -573,12 +586,12 @@ impl TakViewerApp {
         }
         // The type list: ↑ ↓ move its highlight (then they do not step frames).
         if e.field == Field::Type {
-            let (up, down) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown)));
+            let (up, down) = (loose_key(ctx, Key::ArrowUp).is_some(), loose_key(ctx, Key::ArrowDown).is_some());
             if let Some(e) = self.comment_edit.as_mut().filter(|_| up != down) {
                 e.choice = comment_list::step_item(&self.comment_types.types, &e.choice, up).to_owned();
             }
         }
-        let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+        let (enter, esc) = (loose_key(ctx, Key::Enter).is_some(), loose_key(ctx, Key::Escape).is_some());
         if enter {
             self.save_comment_edit(ctx);
         } else if esc {
@@ -615,27 +628,10 @@ impl TakViewerApp {
         }
         self.close_hold_on_wrap(ctx);
         let typing = self.typing(ctx);
-        if self.hold.is_some() && !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.hold.is_some() && !typing && loose_key(ctx, Key::Escape).is_some() {
             self.hold = None;
         }
-        // (pressed, repeat) of each M event. Presses with Ctrl / Alt or into a text field stay
-        // for others; releases are always taken (they matter only to a hold).
-        let keys: Vec<(bool, bool)> = ctx.input_mut(|i| {
-            let mut out = Vec::new();
-            i.events.retain(|e| match e {
-                egui::Event::Key { key: Key::M, pressed, repeat, modifiers, .. } => {
-                    let plain = !(modifiers.ctrl || modifiers.command || modifiers.alt || modifiers.mac_cmd);
-                    if *pressed && (typing || !plain) {
-                        return true;
-                    }
-                    out.push((*pressed, *repeat));
-                    false
-                }
-                _ => true,
-            });
-            out
-        });
-        for (pressed, repeat) in keys {
+        for (_, pressed, repeat) in hold_keys(ctx, typing) {
             match (pressed, repeat) {
                 (true, false) if self.hold.is_none() && !lost && self.capture.is_none() => {
                     if !self.edit_key_refused(ctx, "Comment") { self.start_hold(ctx); }
@@ -671,7 +667,7 @@ impl TakViewerApp {
             return;
         }
         let end = if wrapped { v.pb.outgoing_endpoint() } else { v.pb.frame };
-        let (start, end) = if !wrapped && end == h.start { v.range.unwrap_or((end, end)) } else { playback::ordered_range(h.start, end, v.pb.first, v.pb.last) };
+        let (start, end) = if !wrapped && end == h.start { v.range.unwrap_or((end, end)) } else { tak_core::frame_ranges::ordered_range(h.start, end, v.pb.first, v.pb.last) };
         self.add_comment(ctx, h.slot, h.markers, start, end);
     }
 
@@ -687,35 +683,35 @@ impl TakViewerApp {
         if self.views[slot].remote.is_some() { self.queue_remote_comments(ctx, slot, vec![event]); return; }
         self.ensure_comment_writer(ctx);
         let tag = self.views[slot].file_id;
-        if let Some(reason) = self.comment_registration_error.clone() {
+        if let Some(reason) = self.comments.writer_start_error.clone() {
             if event.kind == EventKind::Edit { self.notice = Some(comment_write_failed(&reason)); }
             self.views[slot].comments.failed = Some(reason);
-            self.comment_failed.push((tag, path, event));
-        } else if self.comment_registration.is_some() {
-            self.comment_waiting.push((tag, path, vec![event]));
+            self.comments.failed.push((tag, path, event));
+        } else if self.comments.writer_start.is_some() {
+            self.comments.waiting.push((tag, path, vec![event]));
             self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
             self.views[slot].comments.pending += 1;
-            self.comment_outstanding += 1;
+            self.comments.outstanding += 1;
             ctx.request_repaint_after(Duration::from_millis(30));
-        } else if self.comment_writer.as_ref().is_some_and(|writer| writer.send(tag, path.clone(), event.clone())) {
+        } else if self.comments.writer.as_ref().is_some_and(|writer| writer.send(tag, path.clone(), event.clone())) {
             self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
             self.views[slot].comments.pending += 1;
-            self.comment_outstanding += 1;
+            self.comments.outstanding += 1;
         } else {
             self.views[slot].comments.failed = Some("저장 작업이 멈췄어요.".into());
-            self.comment_failed.push((tag, path, event));
+            self.comments.failed.push((tag, path, event));
         }
     }
 
     pub(super) fn ensure_comment_writer(&mut self, ctx: &egui::Context) {
-        if self.comment_writer.is_some() || self.comment_registration_error.is_some() { return; }
+        if self.comments.writer.is_some() || self.comments.writer_start_error.is_some() { return; }
         let wake = ctx.clone();
         let writer = comments::Writer::spawn(Box::new(move || wake.request_repaint()));
         match writer.barrier() {
-            Ok(rx) => self.comment_registration = Some(rx),
-            Err(error) => self.comment_registration_error = Some(error.to_string()),
+            Ok(rx) => self.comments.writer_start = Some(rx),
+            Err(error) => self.comments.writer_start_error = Some(error.to_string()),
         }
-        self.comment_writer = Some(writer);
+        self.comments.writer = Some(writer);
     }
 
     /// Reserve ids off the drawing thread; the on-disk reservation also covers other windows.
@@ -737,13 +733,7 @@ impl TakViewerApp {
             if state.id_rx.is_some() || state.id_error.is_some() || state.id_pool.as_ref().is_some_and(|ids| !ids.is_empty()) { continue; }
             let Some(Ok(path)) = state.target.clone() else { continue };
             if !tak_core::takm::is_takm_path(&path) { continue; }
-            let (tx, rx) = std::sync::mpsc::channel();
-            let wake = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(comments::reserve_takm_ids(&path, 1024).map_err(|e| e.to_string()));
-                wake.request_repaint();
-            });
-            state.id_rx = Some(rx);
+            state.id_rx = Some(work_queue::spawn(ctx, move || comments::reserve_takm_ids(&path, 1024).map_err(|e| e.to_string())));
         }
     }
 
@@ -757,25 +747,23 @@ impl TakViewerApp {
     /// Writes the writer thread finished: "saved" or the failure, in the view still showing
     /// that file (its `file_id` is the tag).
     pub(super) fn poll_comment_writes(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.comment_registration {
+        if let Some(rx) = &self.comments.writer_start {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
                 result => {
-                    self.comment_registration = None;
+                    self.comments.writer_start = None;
                     let status = result.unwrap_or_else(|_| Err("Comment 저장 준비가 중단됐어요.".into()));
-                    if let Err(reason) = status { self.comment_registration_error = Some(reason); }
-                    for (tag, path, events) in std::mem::take(&mut self.comment_waiting) {
-                        let submitted = self.comment_registration_error.is_none() && self.comment_writer.as_ref().is_some_and(|w| w.send_batch(tag, path.clone(), events.clone()));
+                    if let Err(reason) = status { self.comments.writer_start_error = Some(reason); }
+                    for (tag, path, events) in std::mem::take(&mut self.comments.waiting) {
+                        let submitted = self.comments.writer_start_error.is_none() && self.comments.writer.as_ref().is_some_and(|w| w.send_batch(tag, path.clone(), events.clone()));
                         if !submitted {
-                            self.comment_failed.extend(events.iter().cloned().map(|event| (tag, path.clone(), event)));
-                            self.comment_outstanding = self.comment_outstanding.saturating_sub(events.len());
-                            let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
-                            for host in self.views.iter_mut().chain(hidden) {
-                                let view = if host.file_id == tag { host } else if let Some(owner) = host.overlay_owners_mut().find(|owner| owner.file_id == tag) { owner } else { continue };
+                            self.comments.failed.extend(events.iter().cloned().map(|event| (tag, path.clone(), event)));
+                            self.comments.outstanding = self.comments.outstanding.saturating_sub(events.len());
+                            for (_, host) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+                                let Some(view) = view_walk::owner_in(host, |view| view.file_id == tag) else { continue };
                                 view.sync_shared();
-                                view.comments.pending = view.comments.pending.saturating_sub(events.len());
-                                if view.comments.pending == 0 { view.comments.pending_since = None; }
-                                view.comments.failed = Some(self.comment_registration_error.clone().unwrap_or_else(|| "Comment 저장이 중단됐어요.".into()));
+                                view.comments.settle(events.len());
+                                view.comments.failed = Some(self.comments.writer_start_error.clone().unwrap_or_else(|| "Comment 저장이 중단됐어요.".into()));
                                 view.publish_shared_file();
                             }
                         }
@@ -783,24 +771,22 @@ impl TakViewerApp {
                 }
             }
         }
-        let Some(w) = &self.comment_writer else { return };
+        let Some(w) = &self.comments.writer else { return };
         let done = w.poll();
         let now = ctx.input(|i| i.time);
         for d in done {
             self.finish_comment_batch_event(&d);
-            self.comment_outstanding = self.comment_outstanding.saturating_sub(1);
+            self.comments.outstanding = self.comments.outstanding.saturating_sub(1);
             if d.result.is_err() && d.conflict.is_none() && !d.cancelled {
-                self.comment_failed.push((d.tag, d.path.clone(), d.event.clone()));
+                self.comments.failed.push((d.tag, d.path.clone(), d.event.clone()));
             }
             if let Some(conflict) = &d.conflict {
                 self.history.forget_comment(&d.path, conflict.id);
             }
-            let hidden = self.layout_tabs.tabs_mut().iter_mut().filter_map(|tab| tab.layout.as_mut()).flat_map(|runtime| runtime.views.iter_mut());
-            for host in self.views.iter_mut().chain(hidden) {
-                let v = if host.file_id == d.tag && host.data.is_some() { host } else if let Some(owner) = host.overlay_owners_mut().find(|owner| owner.file_id == d.tag && owner.data.is_some()) { owner } else { continue };
+            for (_, host) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
+                let Some(v) = view_walk::owner_in(host, |view| view.file_id == d.tag && view.data.is_some()) else { continue };
                 v.sync_shared();
-                v.comments.pending = v.comments.pending.saturating_sub(1);
-                if v.comments.pending == 0 { v.comments.pending_since = None; }
+                v.comments.settle(1);
                 if d.cancelled { v.publish_shared_file(); continue; }
                 if let Some(conflict) = &d.conflict {
                     v.comments.list.reload_one(conflict.id, conflict.latest.clone());
@@ -809,11 +795,7 @@ impl TakViewerApp {
                         v.comment_selection.remove(conflict.id, &ids);
                         v.picked = v.comment_selection.representative;
                     }
-                    let mut message = d.result.as_ref().err().filter(|reason| reason.contains("저장된 Comment를 다시 읽지 못")).cloned().unwrap_or_else(|| format!("Comment {} changed in another window · reloaded", v.comments.list.number(conflict.id)));
-                    let was = d.event.expected.as_ref().map_or("", |c| c.text.as_str());
-                    if d.event.kind == EventKind::Edit && d.event.text != was && conflict.latest.as_ref().is_none_or(|c| c.text != d.event.text) {
-                        message += &format!("\nNot saved: {}", d.event.text);
-                    }
+                    let message = conflict_message(&d, conflict, v.comments.list.number(conflict.id));
                     self.history.note = Some((message.clone(), now));
                     self.notice = Some(message);
                     v.publish_shared_file();
@@ -856,7 +838,10 @@ impl TakViewerApp {
             tip += &format!("\nSkipped {} unreadable lines.", c.skipped);
         }
         let warn = c.failed.is_some();
-        if let Some(e) = &c.failed {
+        if let Some(e) = c.failed.as_ref().filter(|_| self.remote_saved_unread(slot)) {
+            text += " · 다시 읽지 못함";
+            tip += &format!("\n\n{e}");
+        } else if let Some(e) = &c.failed {
             text += " · 저장 못 함";
             tip += &format!("\n\n새 Comment를 파일에 저장하지 못했어요. 화면에는 있지만 뷰어를 끄면 사라져요.\n이유: {e}");
         } else if c.pending > 0 {
@@ -1015,6 +1000,19 @@ impl TakViewerApp {
     fn select_row(&mut self, slot: usize, id: u64) {
         self.views[slot].select_comment(id);
     }
+}
+
+/// Another window changed row `number` first: what happened to the row, and the text that was not saved.
+pub(super) fn conflict_message(d: &comments::Done, conflict: &tak_core::takm::CommentConflict, number: usize) -> String {
+    let mut message = match &d.result {
+        Err(reason) if d.reload_failed => reason.clone(),
+        _ => format!("Comment {number} changed in another window · reloaded"),
+    };
+    let was = d.event.expected.as_ref().map_or("", |c| c.text.as_str());
+    if d.event.kind == EventKind::Edit && d.event.text != was && conflict.latest.as_ref().is_none_or(|c| c.text != d.event.text) {
+        message += &format!("\nNot saved: {}", d.event.text);
+    }
+    message
 }
 
 fn comment_write_failed(reason: &str) -> String {

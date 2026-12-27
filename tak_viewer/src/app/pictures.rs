@@ -1,6 +1,13 @@
 //! Pictures for `--screenshot`, `--capture` and the capture menu, taken over several frames.
 use super::*;
 use crate::pictures::capture::{FrameSpec, ViewPreset};
+use crate::pictures::pixels;
+
+/// Windows, scroll bars and highlights fade by the clock, so a picture would show how fast the
+/// computer was. For commands only: the window of a person keeps its fades.
+fn finish_fades_at_once(ctx: &egui::Context) {
+    ctx.style_mut(|style| style.animation_time = 0.0);
+}
 
 impl TakViewerApp {
     fn waiting_for_anatomy_picture(&self, ctx: &egui::Context) -> bool {
@@ -8,7 +15,7 @@ impl TakViewerApp {
         let v = self.view();
         let display = &self.settings.scene.anatomy_display;
         let lines = display.gap_lines && display.layers.iter().any(|&on| on);
-        if !self.anatomy_driver.as_ref().is_some_and(|d| d.ready(v) && (!lines || d.gaps_ready(v))) { return true; }
+        if !self.anatomy.driver.as_ref().is_some_and(|d| d.ready(v) && (!lines || d.gaps_ready(v))) { return true; }
         !crate::anatomy::cpu_capture(ctx) && (v.shown[0] || !v.has_overlays())
             && v.anatomy.as_ref().is_some_and(|a| a.frame.layer_visible.iter().any(|&on| on) && !a.status().exact)
     }
@@ -21,20 +28,16 @@ impl TakViewerApp {
             self.finish_command(ctx, false);
             return;
         }
-        let shot_image = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+        let shot_image = ctx.input(|i| pixels::first_screenshot(&i.raw.events));
         if let (Some(img), true) = (shot_image, auto.stage >= 7) {
             let regions = self.shot_regions.take().unwrap_or_default();
             let ppp = ctx.pixels_per_point();
-            self.command_output = Some(crate::pictures::shot_output::spawn(ctx, move || {
+            self.command_output = Some(work_queue::spawn(ctx, move || {
                 crate::pictures::shot_output::write(&auto, &img, ppp, regions)
             }));
             return;
         }
+        if auto.stage == 0 { finish_fades_at_once(ctx); }
         // Pictures are taken with every view's file and force plates loaded, and every graph
         // complete (its lanes come one per frame).
         let open = self.open_views();
@@ -123,7 +126,7 @@ impl TakViewerApp {
                             eprintln!("--hover: '{want}' is not among the graphed markers");
                         }
                     }
-                    // `--hide 1|2` (plan step 7): that file's markers hidden where a file is laid over.
+                    // `--hide 1|2`: that file's markers hidden where a file is laid over.
                     if v.has_overlays() {
                         for &h in &auto.hide {
                             if h == 0 || v.overlays[h - 1].is_some() { v.shown[h] = false; }
@@ -189,7 +192,7 @@ impl TakViewerApp {
                         self.comment_edit = Some(comment_list::Edit::new(self.active, v.file_id, c, v.comments.list.number(id), field, v.selection()));
                     }
                 }
-                // `--type-strip` (agent pictures, step 5): the strip of that comment shown as
+                // `--type-strip` (agent pictures): the strip of that comment shown as
                 // right after it was made; only looked at.
                 if let Some(id) = auto.type_strip {
                     let slot = self.active;
@@ -203,7 +206,6 @@ impl TakViewerApp {
                     self.start_menu_capture();
                 }
                 if auto.output.overlay_picks {
-                    ctx.style_mut(|style| style.animation_time = 0.0);
                     self.pick_views_for_shot(&open);
                 }
                 self.apply_graph_probe(ctx);
@@ -342,12 +344,7 @@ impl TakViewerApp {
             ctx.request_repaint();
             return;
         }
-        let shot_image = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+        let shot_image = ctx.input(|i| pixels::first_screenshot(&i.raw.events));
         if let (Some(img), 5) = (shot_image, run.stage) {
             self.store_capture_shot(ctx, &mut run, img);
             run.index += 1;
@@ -358,6 +355,7 @@ impl TakViewerApp {
             }
         }
         if !run.started {
+            if run.plan.exit_when_done { finish_fades_at_once(ctx); }
             if let Err(msg) = self.start_capture(&mut run) {
                 self.fail_capture(ctx, &run, msg);
                 return;
@@ -510,7 +508,7 @@ impl TakViewerApp {
         let record = v.data.as_ref().map(|d| capture::shot_record(d, frame, view, &name, &v.cam, &run.selected));
         let command = run.plan.exit_when_done;
         let save = move || {
-            let mut image = capture::Image { w, h, rgba: img.pixels.iter().flat_map(|p| p.to_array()).collect() };
+            let mut image = capture::Image { w, h, rgba: pixels::rgba_bytes(&img) };
             if let Some([x, y, w, h]) = crop {
                 image = image.crop(x, y, w, h);
             }
@@ -518,7 +516,7 @@ impl TakViewerApp {
             Ok(image.shrink(capture::SHEET_CELL_W))
         };
         if command {
-            run.pending_image = Some(capture::PendingImage { record, result: crate::pictures::shot_output::spawn(ctx, save) });
+            run.pending_image = Some(capture::PendingImage { record, result: work_queue::spawn(ctx, save) });
         } else {
             run.image_result(save(), record);
         }
@@ -529,7 +527,7 @@ impl TakViewerApp {
         self.history.quiet_all = true;
         let data = self.view().data.clone();
         if run.plan.exit_when_done {
-            self.command_output = Some(crate::pictures::shot_output::spawn(ctx, move || {
+            self.command_output = Some(work_queue::spawn(ctx, move || {
                 let d = data.ok_or("캡처한 파일을 찾지 못했어요.")?;
                 for line in run.finish(&d, workspace::to_wsl_path(&capture::absolute(&d.take.path))) {
                     println!("{line}");

@@ -1,5 +1,10 @@
 //! Native glow callback. Private layer textures and depth per pane.
+//!
+//! # Safety
+//! What every `unsafe fn` here asks of its caller: the context of `gl` is current on this thread, and the
+//! objects of `self` were made in it or in a context that shares its objects.
 use super::*;
+use crate::platform::bench_timing::ms_since;
 use eframe::egui::PaintCallbackInfo;
 use eframe::glow::{self, HasContext};
 use std::time::{Duration, Instant};
@@ -35,7 +40,7 @@ pub(super) struct Timing {
 }
 
 fn bytes<T>(data: &[T]) -> &[u8] {
-    // All callers pass plain initialized f32 or u32 arrays.
+    // SAFETY: all callers pass plain f32 or u32 values. Those have no padding, and the length is their own.
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
 
@@ -442,6 +447,7 @@ impl Trial {
                         }
                         return;
                     }
+                    // SAFETY: the window paints with this context current. The query was made in it too.
                     unsafe {
                         if let Some(q) = t.timer {
                             if gl.get_query_parameter_u32(q, glow::QUERY_RESULT_AVAILABLE) == 0 {
@@ -509,6 +515,7 @@ impl Trial {
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| {
                 let mut t = r.trial.lock().unwrap();
                 if std::mem::take(&mut t.recording) {
+                    // SAFETY: same context and same picture as the query that began above.
                     unsafe {
                         painter.gl().end_query(glow::TIME_ELAPSED);
                     }
@@ -625,7 +632,7 @@ impl Gpu {
                 if i == 0 {
                     times.push(Vec::with_capacity(3));
                 } else {
-                    times.last_mut().unwrap().push(start.elapsed().as_secs_f64() * 1000.);
+                    times.last_mut().unwrap().push(ms_since(start));
                 }
             }
         }
@@ -981,7 +988,7 @@ impl Gpu {
             timing.reused = reused;
             timing.detail = detail;
             timing.target_allocated = target_allocated;
-            timing.target_ms = start.elapsed().as_secs_f64() * 1000.;
+            timing.target_ms = ms_since(start);
         }
         let mut draw_start = timing.as_ref().map(|_| Instant::now());
         if !reused {
@@ -1045,7 +1052,7 @@ impl Gpu {
             self.move_vertices(gl, self.levels[level].vertices);
             if let (Some(timing), Some(start)) = (timing.as_deref_mut(), upload_start) {
                 timing.level = level;
-                timing.upload_ms = start.elapsed().as_secs_f64() * 1000.;
+                timing.upload_ms = ms_since(start);
             }
             draw_start = timing.as_ref().map(|_| Instant::now());
             gl.disable(glow::SCISSOR_TEST);
@@ -1188,7 +1195,7 @@ impl Gpu {
         }
         self.targets.push((origin, target));
         if let (Some(timing), Some(start)) = (timing, draw_start) {
-            timing.draw_ms = start.elapsed().as_secs_f64() * 1000.;
+            timing.draw_ms = ms_since(start);
         }
     }
 

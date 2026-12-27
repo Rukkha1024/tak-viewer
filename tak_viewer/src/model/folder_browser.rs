@@ -174,7 +174,7 @@ impl Browser {
         self.search.clear();
         if matches!(self.folders.get(&self.here), Some(Err(_))) { self.folders.remove(&self.here); }
         // Also a folder seen before is read again; its old list stays until then.
-        self.reader.read(&self.here);
+        self.reader.read_again(&self.here);
         (self.checked, self.refused) = (false, None);
         self.check();
         self.find_steps();
@@ -282,7 +282,7 @@ impl Browser {
         match made {
             Err(why) => (draft.pending, draft.focus, draft.error) = (false, true, Some(why)),
             Ok(dir) => {
-                if let Some(parent) = dir.parent() { self.reader.read(parent); }
+                if let Some(parent) = dir.parent() { self.reader.read_again(parent); }
                 self.go(Some(self.group).filter(|&group| group != Group::Recent), dir);
             }
         }

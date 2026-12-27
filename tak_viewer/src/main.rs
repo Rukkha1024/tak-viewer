@@ -7,7 +7,7 @@
 //! renders one frame to PNG and exits (verification; several files = views side by side; `--plate`
 //! = a force plate's graph over the 3D, `--range` = a frame range in the playback bars, `shot.rs`;
 //! `--overlay <b.tak>` = that file laid over the first view, again for the next view, `--hide 1|2`
-//! = that file's markers hidden there, plan step 7; `--hover NAME` = the marker graph drawn as if
+//! = that file's markers hidden there; `--hover NAME` = the marker graph drawn as if
 //! the mouse were on that marker's curve, v0.29.0); `--capture <file.tak> [options]` saves
 //! frames x angles as PNG + sheet + JSON in the repo for visual checks (`capture.rs`).
 //! `--headless` (with `--capture` or `--screenshot`) runs the same app without a window and paints
@@ -228,23 +228,23 @@ fn main() -> eframe::Result<()> {
         args.retain(|a| a != "--headless");
     }
     // Before the gesture benches: they take cells of joint angles too.
-    if let Err(error) = angle_display::parse_command(&mut args) {
+    if let Err(error) = angle_display::take_command(&mut args) {
         cli_exit(2, error);
     }
     if let Some(gesture) = args.get(1).and_then(|a| command::headless::graph_gesture::Gesture::parse(a)) {
         std::process::exit(command::headless::graph_gesture::run(gesture, &args[2..]));
     }
-    if let Err(error) = ui::explorer::progress_mark::parse_demo(&mut args, headless) {
+    if let Err(error) = ui::explorer::progress_mark::take_demo(&mut args, headless) {
         eprintln!("{error}");
         std::process::exit(2);
     }
-    if let Err(error) = ui::explorer::menu::parse_preview(&mut args, headless) {
+    if let Err(error) = ui::explorer::menu::take_preview(&mut args, headless) {
         cli_exit(2, error);
     }
-    if let Err(error) = com_display::parse_command(&mut args) {
+    if let Err(error) = com_display::take_command(&mut args) {
         cli_exit(2, error);
     }
-    if let Err(error) = ui::graph::tracks::parse_probe(&mut args) {
+    if let Err(error) = ui::graph::tracks::take_probe(&mut args) {
         eprintln!("{error}");
         std::process::exit(2);
     }
@@ -278,7 +278,7 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--bench") {
         // `--bench [frames] <file.tak>…`: open speed and frame time, up to 4 files side by side
         // (`headless::bench`, never a window).
-        // `--overlay <b.tak>` (plan step 7, may repeat): the n-th laid over the n-th view.
+        // `--overlay <b.tak>` (may repeat): the n-th laid over the n-th view.
         let (overlays, mut args) = shot::take_overlays(&args);
         let mut folder = None;
         if let Some(i) = args.iter().position(|a| a == "--bench-workspace") {

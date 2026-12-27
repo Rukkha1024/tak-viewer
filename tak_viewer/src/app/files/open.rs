@@ -13,6 +13,15 @@ pub(in crate::app) const OPEN_FILTERS: [(&str, &[&str]); 5] = [
     STATIC_FILTERS[1], STATIC_FILTERS[2], ("C3D (.c3d)", &["c3d"]), STATIC_FILTERS[3],
 ];
 
+/// Why no view could be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum NoView {
+    /// Every slot of this tab is on screen.
+    Full,
+    /// The view to go beside is not on screen.
+    NoEdge,
+}
+
 pub(in crate::app) fn push_recent(list: &mut Vec<String>, s: String) {
     list.retain(|r| r != &s);
     list.insert(0, s);
@@ -132,18 +141,33 @@ impl TakViewerApp {
         if self.dirty_prompt.is_some() { return; }
         if !self.allow_open_file(&path, None) { return; }
         // The first file goes into a default view, including after every view was closed.
-        if self.open_views().is_empty() || (self.open_views().len() == 1 && self.view().target().is_none()) {
+        if self.only_empty_view() {
             self.open_in(ctx, self.active, path);
             return;
         }
-        let Some(slot) = dock::free_slot(&self.dock) else {
+        let Ok(slot) = self.add_empty_view(None) else {
             self.full_notice(&path);
             self.discard_identity_candidate();
             return;
         };
-        dock::add_view(&mut self.dock, slot, self.dock_area);
+        self.open_in(ctx, slot, path);
+    }
+
+    /// Nothing is open yet: no view, or one without a file.
+    pub(in crate::app) fn only_empty_view(&self) -> bool {
+        self.open_views().is_empty() || (self.open_views().len() == 1 && self.view().target().is_none())
+    }
+
+    /// Put a view in the first free slot on screen and make it the active one: at this edge of
+    /// another view, else where new views go. The caller says why there is none.
+    pub(in crate::app) fn add_empty_view(&mut self, edge: Option<(usize, dock::DropZone)>) -> Result<usize, NoView> {
+        let slot = dock::free_slot(&self.dock).ok_or(NoView::Full)?;
+        match edge {
+            None => dock::add_view(&mut self.dock, slot, self.dock_area),
+            Some((beside, zone)) => if !dock::add_view_at(&mut self.dock, slot, beside as u8, zone) { return Err(NoView::NoEdge); },
+        }
         self.activate(usize::from(slot));
-        self.open_in(ctx, usize::from(slot), path);
+        Ok(usize::from(slot))
     }
 
     pub(in crate::app) fn full_notice(&mut self, path: &Path) {
@@ -170,17 +194,38 @@ impl TakViewerApp {
             self.open_in(ctx, slot, path);
             return;
         }
-        let Some(new) = dock::free_slot(&self.dock) else {
-            self.full_notice(&path);
-            self.discard_identity_candidate();
-            return;
-        };
-        if dock::add_view_at(&mut self.dock, new, slot as u8, zone) {
-            self.activate(usize::from(new));
-            self.open_in(ctx, usize::from(new), path);
-        } else {
-            self.discard_identity_candidate();
+        match self.add_empty_view(Some((slot, zone))) {
+            Ok(new) => self.open_in(ctx, new, path),
+            Err(why) => {
+                if why == NoView::Full { self.full_notice(&path); }
+                self.discard_identity_candidate();
+            }
         }
+    }
+
+    /// Before a view gives up its files: other views of them take over the running reads, edits
+    /// and saves. `shared_elsewhere` = its own file had another view before the first check.
+    /// Refused with the sentence to show when that work has to end first, then the view may do
+    /// `again`.
+    fn leave_shared_files(&mut self, slot: usize, shared_elsewhere: bool, again: &str) -> Result<(), String> {
+        if shared_elsewhere {
+            if self.comments_unsaved(slot) && self.views[slot].remote.is_none() {
+                return Err(format!("Comment 저장을 마친 뒤 다시 {again} 주세요."));
+            }
+            let needs_handoff = self.views[slot].owns_shared_file_work() || self.marker_ui[slot].has_pending_work();
+            if !self.handoff_shared_owner(slot) && needs_handoff {
+                return Err(format!("읽기나 편집을 마친 뒤 다시 {again} 주세요."));
+            }
+        }
+        if self.views[slot].owns_shared_file_work() && self.has_other_overlay_for_primary(slot)
+            && !self.handoff_primary_to_overlay(slot) {
+            return Err(format!("겹쳐 본 파일의 읽기나 저장을 마친 뒤 다시 {again} 주세요."));
+        }
+        if self.views[slot].overlay_owners().any(View::owns_shared_file_work)
+            && self.has_other_reference_for_overlay(slot) && !self.handoff_overlay_file_work(slot) {
+            return Err(format!("겹쳐 본 파일의 읽기를 마친 뒤 다시 {again} 주세요."));
+        }
+        Ok(())
     }
 
     /// Read a file into a view on a background thread (markers first, `views.rs`). The file
@@ -206,29 +251,9 @@ impl TakViewerApp {
             self.discard_identity_candidate();
             return;
         }
-        if shared_elsewhere {
-            if self.comments_unsaved(slot) && self.views[slot].remote.is_none() {
-                self.discard_identity_candidate();
-                self.notice = Some("Comment 저장을 마친 뒤 다시 열어 주세요.".into());
-                return;
-            }
-            let needs_handoff = self.views[slot].owns_shared_file_work() || self.marker_ui[slot].has_pending_work();
-            if !self.handoff_shared_owner(slot, false) && needs_handoff {
-                self.discard_identity_candidate();
-                self.notice = Some("읽기나 편집을 마친 뒤 다시 열어 주세요.".into());
-                return;
-            }
-        }
-        if self.views[slot].owns_shared_file_work() && self.has_other_overlay_for_primary(slot, false)
-            && !self.handoff_primary_to_overlay(slot, false) {
+        if let Err(why) = self.leave_shared_files(slot, shared_elsewhere, "열어") {
             self.discard_identity_candidate();
-            self.notice = Some("겹쳐 본 파일의 읽기나 저장을 마친 뒤 다시 열어 주세요.".into());
-            return;
-        }
-        if self.views[slot].overlay_owners().any(View::owns_shared_file_work)
-            && self.has_other_reference_for_overlay(slot, false) && !self.handoff_overlay_file_work(slot) {
-            self.discard_identity_candidate();
-            self.notice = Some("겹쳐 본 파일의 읽기를 마친 뒤 다시 열어 주세요.".into());
+            self.notice = Some(why);
             return;
         }
         let previous_load = self.views[slot].loading.as_ref().map(|(path, _)| path.clone());
@@ -237,7 +262,7 @@ impl TakViewerApp {
         let retained = if shared.is_none() && !wait_for_shared { self.find_retained_document(&path) } else { None };
         self.cancel_pending_marker_job(slot);
         self.prepare_close_remote_view(slot);
-        if let Some(location) = self.ssh_sources.get(&path).cloned() {
+        if let Some(location) = self.remote.sources.get(&path).cloned() {
             self.discard_identity_candidate();
             self.open_remote_in(ctx, slot, location, true);
             return;
@@ -248,16 +273,16 @@ impl TakViewerApp {
             return;
         }
         let pending_identity = self.known_identity(&path);
-        if let Some(tab) = self.layout_tabs.active_id() { self.window_failures.remove(&(tab, slot)); }
+        if let Some(tab) = self.layout_tabs.active_id() { self.window.failures.remove(&(tab, slot)); }
         if creating_tab { self.observe(true); }
         self.ensure_open_view(slot);
         self.remember(slot);
-        // A file laid over this view goes with the file it was laid over (plan step 7).
+        // A file laid over this view goes with the file it was laid over.
         self.remove_view_overlays(slot);
         let restore = if self.no_persist { None } else { views::recall(&self.settings.file_memory, &path).cloned() };
         if let Some(shared) = shared {
             self.next_file_id += 1;
-            self.views[slot].restore = restore;
+            self.views[slot].restore = restore.into();
             drop_later(self.views[slot].show_shared_file(shared, self.next_file_id, self.settings.speed, ctx.input(|i| i.time)));
             self.handoff_closed_file_work(slot);
             if let Some(old) = previous_load { self.promote_shared_waiter(ctx, &old); }
@@ -316,7 +341,7 @@ impl TakViewerApp {
     /// frame and camera), and the view leaves its first tab. A tab's only view already is a
     /// one-view tab and stays. Two undo steps: the first puts the view back, the second removes
     /// the new tab.
-    pub(in crate::app) fn move_view_to_new_tab(&mut self, _ctx: &egui::Context, slot: usize) {
+    pub(in crate::app) fn move_view_to_new_tab(&mut self, slot: usize) {
         let open = self.open_views();
         if self.dirty_prompt.is_some() || !open.contains(&slot) || open.len() < 2 { return; }
         let Some(source) = self.layout_tabs.active_id() else { return };
@@ -345,31 +370,16 @@ impl TakViewerApp {
         }
         let shared_elsewhere = self.views[slot].target().is_some_and(|path| self.file_has_other_view(slot, path));
         if !self.restoring_layout && self.guard_view_removal(slot, marker_edit::PendingTransition::CloseView { slot }) { return; }
-        if !self.restoring_layout && shared_elsewhere {
-            if self.comments_unsaved(slot) && self.views[slot].remote.is_none() {
-                self.notice = Some("Comment 저장을 마친 뒤 다시 닫아 주세요.".into());
+        if !self.restoring_layout {
+            if let Err(why) = self.leave_shared_files(slot, shared_elsewhere, "닫아") {
+                self.notice = Some(why);
                 return;
             }
-            let needs_handoff = self.views[slot].owns_shared_file_work() || self.marker_ui[slot].has_pending_work();
-            if !self.handoff_shared_owner(slot, false) && needs_handoff {
-                self.notice = Some("읽기나 편집을 마친 뒤 다시 닫아 주세요.".into());
-                return;
-            }
-        }
-        if !self.restoring_layout && self.views[slot].owns_shared_file_work()
-            && self.has_other_overlay_for_primary(slot, false) && !self.handoff_primary_to_overlay(slot, false) {
-            self.notice = Some("겹쳐 본 파일의 읽기나 저장을 마친 뒤 다시 닫아 주세요.".into());
-            return;
-        }
-        if !self.restoring_layout && self.views[slot].overlay_owners().any(View::owns_shared_file_work)
-            && self.has_other_reference_for_overlay(slot, false) && !self.handoff_overlay_file_work(slot) {
-            self.notice = Some("겹쳐 본 파일의 읽기를 마친 뒤 다시 닫아 주세요.".into());
-            return;
         }
         let previous_layout = dock::editor_layout(&self.dock);
         let previous_load = self.views[slot].loading.as_ref().map(|(path, _)| path.clone());
         self.cancel_pending_marker_job(slot);
-        self.remember_layout_spot(slot);
+        self.remember_closing(slot);
         self.remember(slot);
         let previous_remote = self.views[slot].remote_loading.as_ref().map(|(_, _, path)| path.clone());
         self.prepare_close_remote_view(slot);
@@ -379,7 +389,7 @@ impl TakViewerApp {
         Self::park_overlay_readers(&mut view, &mut self.pending_shared_promotions);
         if let Some(path) = &previous_load {
             // Its preview may be on screen and moved by hand already.
-            let restore = view.target_spot();
+            let restore = view.take_restore();
             view.wait_for_shared(path.clone(), restore);
         }
         let marker_ui = std::mem::take(&mut self.marker_ui[slot]);
@@ -424,9 +434,9 @@ impl TakViewerApp {
         self.poll_overlays(ctx);
         self.poll_remote_writes(ctx);
         self.poll_comment_writes(ctx);
-        self.poll_takm(ctx);
+        let converted = self.poll_takm(ctx);
         self.poll_c3d(ctx);
-        self.advance_takm_batch(ctx);
+        self.advance_takm_batch(ctx, converted);
         self.poll_remote_convert(ctx);
         // Keep the same SSH stage through every sizing pass of one painted frame.
         if ctx.output(|output| output.num_completed_passes == 0) {
@@ -470,13 +480,13 @@ impl TakViewerApp {
     pub(in crate::app) fn explorer_action(&mut self, ctx: &egui::Context, a: WsAction) {
         if self.dirty_prompt.is_some() { return; }
         let remote = match &a {
-            WsAction::Open(p) | WsAction::OpenSide(p) | WsAction::OpenNewTab(p) | WsAction::Overlay(p) | WsAction::ToTakm(p) => workspace::remote_address(p),
+            WsAction::Open(p) | WsAction::OpenSide(p) | WsAction::OpenNewTab(p) | WsAction::Overlay(p) => workspace::remote_address(p),
             _ => None,
         };
         if let Some((root, location)) = remote {
             match a {
                 WsAction::Open(_) | WsAction::OpenSide(_) | WsAction::OpenNewTab(_) => {
-                    if !self.ssh.is_connected(&root.alias) {
+                    if !self.remote.manager.is_connected(&root.alias) {
                         self.ssh_note = Some(("SSH 폴더를 펼쳐 연결한 뒤 열어 주세요.".into(), ctx.input(|i| i.time)));
                         return;
                     }
@@ -508,8 +518,6 @@ impl TakViewerApp {
             WsAction::PickFolder => self.pick_folder(),
             WsAction::EnterPath => self.open_path_dialog(),
             WsAction::Overlay(p) => self.overlay_on(ctx, p),
-            WsAction::OverlayOff => self.overlay_off(self.active),
-            WsAction::ToTakm(p) => self.save_takm(ctx, p),
             WsAction::Progress(pick) => self.pick_progress(ctx, pick),
             WsAction::Select { path, ctrl, shift, open, plain } => self.workspace_pick(ctx, path, ctrl, shift, open, plain),
             WsAction::Command(command, paths) => self.workspace_menu_command(ctx, command, paths),

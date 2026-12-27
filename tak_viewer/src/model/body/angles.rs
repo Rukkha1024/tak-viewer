@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use eframe::egui;
@@ -15,6 +15,7 @@ use tak_core::{
         static_find::{session_key, validate_capture_days, StaticLookup, StaticUnavailable},
     },
     edit::Revision,
+    file_stamp::{self, FileStamp},
     tak::{fast_read, Take, Uid},
     view_data::ViewData,
 };
@@ -28,7 +29,7 @@ const KEPT_STATICS: usize = 4;
 /// `--static`: the static of every take that has no pick of its own.
 static COMMAND: OnceLock<Arc<PathBuf>> = OnceLock::new();
 
-pub fn parse_command(args: &mut Vec<String>) -> Result<(), &'static str> {
+pub fn take_command(args: &mut Vec<String>) -> Result<(), &'static str> {
     if let Some(path) = static_argument(args)? {
         let _ = COMMAND.set(path.into());
     }
@@ -247,15 +248,13 @@ struct Kept {
     take: PathBuf,
     selected: Option<Uid>,
     still: PathBuf,
-    stamp: Stamp,
+    stamp: FileStamp,
     calibration: Result<Calibration, Unavailable>,
 }
 
-type Stamp = (u64, Option<SystemTime>);
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
-    Some((meta.len(), meta.modified().ok()))
+/// Of a file. A folder of that name is no static.
+fn stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().filter(|meta| meta.is_file()).map(|meta| file_stamp::of(&meta))
 }
 
 impl Statics {

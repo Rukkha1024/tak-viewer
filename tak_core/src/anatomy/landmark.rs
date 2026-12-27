@@ -13,7 +13,7 @@ use std::{array::from_fn, collections::BTreeMap, ops::Range};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anatomy::fit::{Skeleton, Subject};
+    use crate::anatomy::fit::Subject;
 
     #[test]
     fn smooth_foot_motion_does_not_flip() {
@@ -30,16 +30,7 @@ mod tests {
                 standing.markers.insert(format!("{side}{name}"), [sign * x, y, z]);
             }
         }
-        let subject = Subject::new(
-            Model::bundled().unwrap(),
-            standing.clone(),
-            Skeleton::default(),
-            None,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
+        let subject = Subject::new(Model::bundled().unwrap(), standing.clone(), None, true).unwrap();
         let foot = subject
             .model
             .joints
@@ -66,10 +57,6 @@ mod tests {
         assert!(
             change < 20.,
             "one degree of pitch produced {change} degrees of rotation"
-        );
-        assert_eq!(
-            subject.pose_seeded(&frame(-31.), Some(&first)).pose.matrices,
-            second.pose.matrices
         );
     }
 }
@@ -225,16 +212,11 @@ struct Targets {
     side: [V; 2],
 }
 
-#[derive(Clone, Copy)]
-// Keep the playback API independent of the current pose solver.
-pub(super) struct Seed;
-
 pub(super) struct State {
     pub rotations: [M; NODES],
     pub root: V,
     pub visible: [bool; NODES],
     pub head_slide: V,
-    pub seed: Seed,
 }
 
 pub(super) struct Fit {
@@ -1096,7 +1078,7 @@ impl Fit {
         m
     }
 
-    pub fn pose(&self, frame: &Sample, _prev: Option<&Seed>) -> State {
+    pub fn pose(&self, frame: &Sample) -> State {
         let observed = &frame.markers;
         let m = self.filled(observed);
         let c = Targets::new(&m, &self.standing.markers);
@@ -1317,7 +1299,6 @@ impl Fit {
             root: V(v3(&x, ROOT_PLACE).0),
             visible,
             head_slide,
-            seed: Seed,
         }
     }
 }

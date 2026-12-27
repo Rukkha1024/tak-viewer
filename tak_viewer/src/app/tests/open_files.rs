@@ -1,5 +1,6 @@
 use crate::app::*;
 use super::support::*;
+use super::close_wait_until;
 
 #[test]
 fn a_name_tag_dropped_near_a_side_of_another_view_goes_there() {
@@ -133,7 +134,6 @@ fn the_explorer_lists_takm_next_to_tak_opens_it_by_click_and_page_keys_step_over
 fn a_takm_dropped_from_the_desktop_opens_and_its_tak_beside_it() {
     let ctx = egui::Context::default();
     let (_dir_guard, f) = takm_dir("drop");
-    let dir = _dir_guard.to_path_buf();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.hold_loads = true;
     frame_with(&ctx, &mut app, vec![]);
@@ -149,7 +149,6 @@ fn a_takm_dropped_from_the_desktop_opens_and_its_tak_beside_it() {
 fn a_takm_lays_over_its_tak_and_a_tak_over_a_takm() {
     let ctx = egui::Context::default();
     let (_dir_guard, f) = takm_dir("overlay");
-    let dir = _dir_guard.to_path_buf();
     let (tak, takm) = (f[0].clone(), f[1].clone());
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.hold_loads = true;
@@ -172,7 +171,6 @@ fn a_takm_lays_over_its_tak_and_a_tak_over_a_takm() {
 #[test]
 fn saved_views_and_spots_of_takm_files_come_back() {
     let (_dir_guard, f) = takm_dir("restore");
-    let dir = _dir_guard.to_path_buf();
     let (tak, takm) = (f[0].clone(), f[1].clone());
     let mut layout = dock::default_layout();
     dock::add_view(&mut layout, 1, dock::NOMINAL_AREA);
@@ -201,8 +199,8 @@ fn saved_views_and_spots_of_takm_files_come_back() {
     let app = TakViewerApp::build(&egui::Context::default(), Some(&st), vec![], None, None);
     assert_eq!(app.open_views(), vec![0, 1]);
     assert_eq!((app.views[0].target(), app.views[1].target()), (Some(tak.as_path()), Some(takm.as_path())));
-    assert_eq!(app.views[1].restore.as_ref(), Some(&spot), "the .takm goes back to its remembered spot");
-    assert!(app.views[0].restore.is_none(), "the TAK has its own spot (none here)");
+    assert_eq!(app.views[1].restore.spot.as_ref(), Some(&spot), "the .takm goes back to its remembered spot");
+    assert!(app.views[0].restore.spot.is_none(), "the TAK has its own spot (none here)");
     assert_eq!(app.active, 1);
 }
 
@@ -268,7 +266,7 @@ fn replaced_file_is_remembered_and_comes_back_to_its_spot() {
     assert_eq!((spot.frame, spot.distance), (3, 2.0));
     assert_eq!(spot.selected, vec!["RKNE".to_owned()]);
     app.open(&ctx, PathBuf::from("a.tak"));
-    assert_eq!(app.view().restore.as_ref(), Some(&spot), "reading a.tak again goes back there");
+    assert_eq!(app.view().restore.spot.as_ref(), Some(&spot), "reading a.tak again goes back there");
     // Saving keeps the views and the active one.
     app.sync_settings();
     assert_eq!(app.settings.views, vec![(0, "a.tak".to_owned())]);
@@ -295,7 +293,7 @@ fn command_line_runs_do_not_use_or_fill_the_memory() {
     }];
     app.views[0].data = Some(std::sync::Arc::new(views::sample_data("b.tak", &["X"])));
     app.open(&ctx, PathBuf::from("a.tak"));
-    assert!(app.view().restore.is_none());
+    assert!(app.view().restore.spot.is_none());
     assert_eq!(app.settings.file_memory.len(), 1, "b.tak not remembered");
 }
 
@@ -336,4 +334,21 @@ fn settings_with_layout_round_trip() {
     assert_eq!(back.workspace_roots, s.workspace_roots);
     assert_eq!(back.workspace_names, s.workspace_names);
     assert_eq!(ron::to_string(&back).unwrap(), text);
+}
+
+#[test]
+fn a_file_that_must_be_read_whole_says_so() {
+    let ctx = egui::Context::default();
+    let dir = tak_core::test_support::TempDir::new("read_whole");
+    let warning = "장치를 확실히 나누지 못해 아날로그를 모두 읽어요: 파일 구조를 안전하게 나누어 읽을 수 없어요";
+    for (name, bytes, whole) in [("whole.tak", tak_core::sample_tak::sample_tak_with_devices(), true),
+        ("parts.tak", tak_core::sample_tak::sample_tak(), false)] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.open_in(&ctx, 0, path.clone());
+        close_wait_until(&ctx, &mut app, |app| app.views[0].path() == Some(&path) && !app.views[0].busy());
+        let warnings = &app.views[0].data.as_ref().unwrap().take.warnings;
+        assert_eq!(warnings.iter().any(|text| text == warning), whole, "{name}: {warnings:?}");
+    }
 }

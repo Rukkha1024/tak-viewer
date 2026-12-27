@@ -393,7 +393,7 @@ pub(super) fn wait_comment_ids(ctx: &egui::Context, app: &mut TakViewerApp, slot
         assert!(Instant::now() < deadline,
             "Comment IDs not ready after {:?}: target={:?}, receiving={}, registration={}, error={:?}",
             started.elapsed(), app.views[slot].comments.target,
-            app.views[slot].comments.id_rx.is_some(), app.comment_registration.is_some(), app.error);
+            app.views[slot].comments.id_rx.is_some(), app.comments.writer_start.is_some(), app.error);
         frame_with(ctx, app, vec![]);
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -414,8 +414,8 @@ pub(super) fn until_saved(ctx: &egui::Context, app: &mut TakViewerApp) {
             "comment writes not confirmed after {:?}: pending={:?}, outstanding={}, queued={}, registration={}, registration_error={:?}, failed={}, error={:?}",
             started.elapsed(), app.views.iter().enumerate().map(|(slot, view)|
                 (slot, view.file_id, view.comments.pending, view.comments.failed.as_deref())).collect::<Vec<_>>(),
-            app.comment_outstanding, app.comment_waiting.len(), app.comment_registration.is_some(),
-            app.comment_registration_error, app.comment_failed.len(), app.error);
+            app.comments.outstanding, app.comments.waiting.len(), app.comments.writer_start.is_some(),
+            app.comments.writer_start_error, app.comments.failed.len(), app.error);
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -520,10 +520,10 @@ pub(super) fn steps(app: &TakViewerApp, _k: usize) -> (usize, usize) {
     (app.history.undo.len(), app.history.redo.len())
 }
 
-/// A click on a marker row of the Labels pane (what it hands the app), then the end of
-/// that frame (where the undo history records it).
+/// A marker selected in the active view, nothing while a question is open, then the end of that
+/// frame (where the undo history records it).
 pub(super) fn label_click(app: &mut TakViewerApp, marker: usize, additive: bool) {
-    app.apply(Some(Action::Select { marker, additive }), 0.0);
+    if app.dirty_prompt.is_none() { app.view_mut().select(marker, additive); }
     app.observe(true);
 }
 

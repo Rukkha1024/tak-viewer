@@ -108,8 +108,7 @@ pub struct CoordinateSample {
 pub(crate) const COORDINATE_UNITS: &str = "mm by viewer convention (coordinate unit unverified)";
 
 pub(crate) fn recorded_xyz(track: &Trajectory, frame: i64, scale: f32) -> Option<[f32; 3]> {
-    let i = track.frames.binary_search(&u32::try_from(frame).ok()?).ok()?;
-    Some(track.xyz[i].map(|v| v * scale))
+    view_data::recorded_sample(track, frame).map(|xyz| xyz.map(|v| v * scale))
 }
 
 impl Coordinates {
@@ -833,6 +832,19 @@ mod tests {
             summarize(&take, &SummaryOptions { markers: vec!["무명".into()], ..Default::default() }),
             Err(SummaryError::Argument(message)) if message == "파일에 \"무명\" 마커가 없어요."
         ));
+    }
+
+    #[test]
+    fn a_recorded_sample_without_x_is_no_gap_and_has_no_position() {
+        let mut take = fixture();
+        let mut xyz = vec![[0.0; 3]; 3];
+        xyz[1][0] = f32::NAN;
+        take.trajectories[0].xyz = xyz.into();
+        let options = SummaryOptions { markers: vec!["A".into()], ..Default::default() };
+        let a = &summarize(&take, &options).unwrap().gaps.template[0];
+        assert_eq!((a.gap_count, a.missing_frames), (3, 3), "frames 100, 102 and 105, not 103");
+        let samples = &Coordinates::read(&take, &["A".into()], &[-1, 101, 102, 103, 104, i64::MAX]).unwrap().trajectories[0].samples;
+        assert_eq!(samples.iter().map(|s| s.present).collect::<Vec<_>>(), [false, true, false, false, true, false]);
     }
 
     #[test]

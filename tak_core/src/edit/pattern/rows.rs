@@ -1,5 +1,6 @@
 //! Exact finite-coordinate runs, shared by every gap in an immutable packet.
 use super::{finite, Packet};
+use crate::frame_ranges::merge;
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default)]
@@ -34,19 +35,9 @@ impl Rows {
         &self.runs
     }
 
-    pub(super) fn union(mut ranges: Vec<Range<usize>>) -> Self {
-        ranges.sort_unstable_by_key(|range| range.start);
-        let mut result = Self::default();
-        for range in ranges {
-            if let Some(last) = result.runs.last_mut().filter(|last| range.start <= last.end) {
-                let end = last.end.max(range.end);
-                result.len += end - last.end;
-                last.end = end;
-            } else if !range.is_empty() {
-                result.push(range);
-            }
-        }
-        result
+    pub(super) fn union(ranges: Vec<Range<usize>>) -> Self {
+        let runs = merge(ranges);
+        Self { len: runs.iter().map(Range::len).sum(), runs }
     }
 
     pub(super) fn without(&self, removed: &Self) -> Self {
@@ -187,4 +178,21 @@ pub(super) fn visibility(packet: &Packet) -> Vec<Rows> {
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn union_joins_touching_and_nested_rows_and_drops_empty_ones() {
+        let rows = Rows::union(vec![9..12, 0..3, 3..4, 1..2, 12..12, 6..6, 20..21, 10..15]);
+        assert_eq!(rows.runs(), [0..4, 9..15, 20..21]);
+        assert_eq!((rows.len(), rows.first(), rows.last()), (11, Some(0), Some(20)));
+        for none in [vec![], vec![5..5, Range { start: 7, end: 2 }]] {
+            let rows = Rows::union(none);
+            assert!(rows.is_empty() && rows.runs().is_empty());
+        }
+        assert_eq!(Rows::union(vec![usize::MAX - 1..usize::MAX, 0..1]).len(), 2);
+    }
 }

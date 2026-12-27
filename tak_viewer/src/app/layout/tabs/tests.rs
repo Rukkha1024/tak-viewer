@@ -1,4 +1,5 @@
 use super::*;
+use eframe::egui::Modifiers;
 
 #[test]
 fn default_numbers_reuse_the_smallest_live_hole() {
@@ -33,19 +34,26 @@ fn name_validation_is_exact_and_preserves_spelling() {
     assert_eq!(model.rename(900, "new"), Err(RenameError::MissingTab));
 }
 
+/// Ctrl+Tab and Ctrl+Shift+Tab.
+fn step(model: &mut TabModel<&'static str>, by: isize) -> Option<TabId> {
+    let id = model.neighbour(by)?;
+    model.activate(id);
+    model.active_id()
+}
+
 #[test]
 fn cycle_and_reorder_follow_visual_order_without_changing_payloads() {
     let mut model: TabModel<_> = TabModel::new("first");
     let first = model.active_id().unwrap();
     let second = model.add("second");
     let third = model.add("third");
-    assert_eq!(model.next(), Some(first));
-    assert_eq!(model.previous(), Some(third));
+    assert_eq!(step(&mut model, 1), Some(first));
+    assert_eq!(step(&mut model, -1), Some(third));
     assert!(model.move_tab(third, 0));
     assert_eq!(model.active_id(), Some(third));
-    assert_eq!(model.next(), Some(first));
-    assert_eq!(model.next(), Some(second));
-    assert_eq!(model.next(), Some(third));
+    assert_eq!(step(&mut model, 1), Some(first));
+    assert_eq!(step(&mut model, 1), Some(second));
+    assert_eq!(step(&mut model, 1), Some(third));
     assert_eq!(model.tab(third).unwrap().layout, "third");
     assert!(!model.move_tab(third, 0));
     assert!(!model.activate(999));
@@ -65,8 +73,7 @@ fn closing_selects_neighbor_and_all_tabs_can_be_closed() {
     model.take_tab(third).unwrap();
     assert!(model.tabs().is_empty());
     assert_eq!(model.active_id(), None);
-    assert_eq!(model.next(), None);
-    assert_eq!(model.previous(), None);
+    assert_eq!((model.neighbour(1), model.neighbour(-1)), (None, None));
     assert!(model.take_tab(third).is_none());
 }
 
@@ -146,17 +153,15 @@ fn identity_takes_leave_other_close_history_in_order() {
     assert!(model.has_closed_tab(second));
     assert_eq!(model.take_closed_tab(second).unwrap().tab.layout, 2);
     assert!(!model.has_closed_tab(second));
-    assert!(model.has_closed_view(first, 0));
     assert_eq!(model.closed_len(), 2);
     assert!(matches!(
         model.take_closed_where(|item| matches!(item, ClosedItem::View { view: "old", .. })),
         Some(ClosedItem::View { view: "old", .. })
     ));
     assert!(matches!(
-        model.take_closed_view(first, 0),
+        model.take_closed_where(|item| matches!(item, ClosedItem::View { tab_id, index: 0, .. } if *tab_id == first)),
         Some(ClosedItem::View { view: "new", .. })
     ));
-    assert!(!model.has_closed_view(first, 0));
     assert!(model.closed_items().next().is_none());
 }
 
@@ -656,4 +661,33 @@ fn click_elsewhere_confirms_valid_rename_and_double_click_does_not_start_it() {
         );
     }
     assert!(!strip.is_renaming());
+}
+
+#[test]
+fn a_tab_draws_its_divider_underline_and_close_mark() {
+    use crate::ui::theme;
+    let ctx = egui::Context::default();
+    let (mut strip, model) = (TabStrip::default(), TabModel::<()>::new(()));
+    let mut out = draw(&ctx, &mut strip, &model, vec![]).1;
+    for _ in 0..3 { out = draw(&ctx, &mut strip, &model, vec![]).1; }
+    let shapes: Vec<_> = out.shapes.into_iter().map(|clipped| clipped.shape).collect();
+    let tab = shapes.iter().find_map(|shape| match shape {
+        egui::Shape::Rect(rect) if rect.fill == theme::TAB_UNDERLINE => Some(rect.rect),
+        _ => None,
+    }).expect("underline of the active tab");
+    assert_eq!(tab.height(), 3.0);
+    let middle = tab.bottom() - TAB_STRIP_HEIGHT / 2.0;
+    let x = tab.right() - 16.0;
+    let grey = Stroke::new(1.0_f32, theme::TAB_LINE);
+    let mark = Stroke::new(1.0_f32, theme::TEXT);
+    let at = |x, y| egui::pos2(x, y);
+    for wanted in [
+        egui::Shape::vline(tab.right() - 0.5, (middle - 8.0)..=(middle + 8.0), grey),
+        egui::Shape::line_segment([at(x - 3.0, middle - 3.0), at(x + 3.0, middle + 3.0)], mark),
+        egui::Shape::line_segment([at(x - 3.0, middle + 3.0), at(x + 3.0, middle - 3.0)], mark),
+    ] {
+        assert_eq!(shapes.iter().filter(|shape| **shape == wanted).count(), 1, "{wanted:?}");
+    }
+    assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::LineSegment { points: [a, b], stroke }
+        if *stroke == egui::epaint::PathStroke::from(grey) && a.y == tab.bottom() - 0.5 && b.x - a.x > 700.0)), "line under the whole bar");
 }

@@ -138,7 +138,7 @@ impl TakViewerApp {
             });
         }
         self.layout_tabs.activate(launch.tabs[0].id);
-        self.launch = Some(launch);
+        self.window.launch = Some(launch);
         self.show_launch_comments();
         self.start_next_launch_tab(ctx);
     }
@@ -146,7 +146,7 @@ impl TakViewerApp {
     /// Queued views already own their slots and canonical identities. Promote their reads
     /// through the same owner/waiter path as normal opens, without changing the active tab.
     pub(in crate::app) fn start_next_launch_tab(&mut self, ctx: &egui::Context) {
-        let Some(launch) = &mut self.launch else {
+        let Some(launch) = &mut self.window.launch else {
             return;
         };
         if !launch.start_next {
@@ -190,7 +190,7 @@ impl TakViewerApp {
         let Some(id) = self.layout_tabs.active_id() else {
             return;
         };
-        let Some(launch) = &mut self.launch else {
+        let Some(launch) = &mut self.window.launch else {
             return;
         };
         if let Some(tab) = launch.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -203,7 +203,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn apply_startup_views(&mut self, now: f64) {
         self.show_launch_comments();
-        let Some(launch) = &mut self.launch else {
+        let Some(launch) = &mut self.window.launch else {
             return;
         };
         let active = self.layout_tabs.active_id();
@@ -260,7 +260,7 @@ impl TakViewerApp {
     /// Wait until the first tab has emitted its marker frame before scheduling hidden I/O.
     /// A user can switch tabs while loads run. Hidden marker completion still advances the queue.
     pub(in crate::app) fn finish_launch_frame(&mut self, ctx: &egui::Context) {
-        let Some(launch) = &mut self.launch else {
+        let Some(launch) = &mut self.window.launch else {
             return;
         };
         // A discarded sizing pass cannot put markers on screen.
@@ -280,7 +280,7 @@ impl TakViewerApp {
                     })
             })
         {
-            launch.first_tab_draw_ms = Some(launch.started.elapsed().as_secs_f64() * 1000.0);
+            launch.first_tab_draw_ms = Some(crate::platform::bench_timing::ms_since(launch.started));
         }
         if launch.next_tab < launch.tabs.len()
             && !launch.start_next
@@ -304,7 +304,7 @@ impl TakViewerApp {
     }
 
     fn advance_launch_overlays(&mut self, ctx: &egui::Context) {
-        let Some(launch) = &mut self.launch else { return };
+        let Some(launch) = &mut self.window.launch else { return };
         let active = self.layout_tabs.active_id();
         let mut release = Vec::new();
         for tab in &mut launch.tabs {
@@ -356,7 +356,7 @@ impl TakViewerApp {
         path: &Path,
         result: Result<Option<f64>, String>,
     ) {
-        let Some(launch) = &mut self.launch else { return };
+        let Some(launch) = &mut self.window.launch else { return };
         let Some(load) = launch.tabs.iter_mut().find(|item| item.id == tab)
             .and_then(|tab| tab.files.get_mut(slot))
             .and_then(|file| file.entry.overlay_loads.get_mut(index))
@@ -379,7 +379,7 @@ impl TakViewerApp {
         path: &Path,
         reason: &str,
     ) {
-        if let Some(launch) = &mut self.launch {
+        if let Some(launch) = &mut self.window.launch {
             let source = launch
                 .tabs
                 .iter()
@@ -397,28 +397,28 @@ impl TakViewerApp {
                     }
                 }
             }
-        } else if self.registration.is_some() {
+        } else if self.window.registration.is_some() {
             let mut failure = WindowView::new(slot, path.to_string_lossy().into_owned(), None)
                 .with_state(LoadState::Failed);
             failure.error = Some(reason.into());
-            self.window_failures.insert((tab, slot), failure);
+            self.window.failures.insert((tab, slot), failure);
         }
     }
 
     pub(in crate::app) fn publish_window(&mut self, ctx: &egui::Context) {
-        let Some(registration) = &self.registration else {
+        let Some(registration) = &self.window.registration else {
             return;
         };
         let now = Instant::now();
         if let Some(remaining) = self
-            .registry_checked
+            .window.registry_checked
             .and_then(|t| SNAPSHOT_INTERVAL.checked_sub(now.duration_since(t)))
         {
             ctx.request_repaint_after(remaining);
             return;
         }
-        self.registry_checked = Some(now);
-        self.window_failures
+        self.window.registry_checked = Some(now);
+        self.window.failures
             .retain(|(tab, _), _| self.layout_tabs.tab(*tab).is_some());
         registration.publish(self.window_tabs(), self.window_loads());
     }
@@ -428,7 +428,7 @@ impl TakViewerApp {
             .tabs()
             .iter()
             .filter_map(|tab| {
-                let launch = self.launch.as_ref()
+                let launch = self.window.launch.as_ref()
                     .and_then(|launch| launch.tabs.iter().find(|item| item.id == tab.id));
                 let views = self
                     .tab_views(tab.id)?
@@ -462,7 +462,7 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn window_loads(&self) -> WindowLoadSnapshot {
-        if let Some(launch) = &self.launch {
+        if let Some(launch) = &self.window.launch {
             return WindowLoadSnapshot {
                 first_tab_draw_ms: launch.first_tab_draw_ms,
                 tabs: launch
@@ -485,7 +485,7 @@ impl TakViewerApp {
                     .iter()
                     .enumerate()
                     .filter_map(|(slot, view)| {
-                        if let Some(failure) = self.window_failures.get(&(tab.id, slot)) {
+                        if let Some(failure) = self.window.failures.get(&(tab.id, slot)) {
                             return Some(failure.clone());
                         }
                         let remote = view

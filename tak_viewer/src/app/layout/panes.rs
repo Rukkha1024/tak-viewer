@@ -35,6 +35,13 @@ impl Default for LayoutRuntime {
     }
 }
 
+/// Every view slot has a place for each floating graph, however many an older file kept.
+pub(in crate::app) fn fit_graph_places(boxes: &mut Vec<GraphBox>, plate_boxes: &mut Vec<GraphBox>, plate_channels: &mut Vec<LaneSet>) {
+    boxes.resize(MAX_VIEWS, GraphBox::default());
+    plate_boxes.resize(MAX_VIEWS, GraphBox::default());
+    plate_channels.resize(MAX_VIEWS, LaneSet::default());
+}
+
 impl TakViewerApp {
     /// Show a pane (top bar, a folder was added): at its first place unless it is open.
     /// It opens where it was closed or hidden. GRAPH the first time beside EXPLORER.

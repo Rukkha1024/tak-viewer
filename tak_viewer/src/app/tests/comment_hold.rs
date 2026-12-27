@@ -212,7 +212,7 @@ fn esc_focus_loss_another_view_or_another_file_cancel_a_hold() {
     app.views[0].comments.take_load(load_c(&dir.join("a.takm")));
     key_up(&ctx, &mut app, Key::M);
     assert!(app.hold.is_none() && app.views[0].comments.list.is_empty());
-    assert!(app.comment_writer.is_none(), "nothing was ever sent");
+    assert!(app.comments.writer.is_none(), "nothing was ever sent");
     assert!(no_events(&dir.join("a.takm")));
 }
 
@@ -246,6 +246,6 @@ fn m_does_nothing_in_a_text_field_or_in_a_command_run() {
     let at = Bar::of(&app, 0).band(4.6);
     right_click_at(&ctx, &mut app, at);
     assert_eq!(ids(&app), vec![1, 2]);
-    assert!(app.comment_writer.is_none());
+    assert!(app.comments.writer.is_none());
     assert_eq!(std::fs::read(dir.join("a.takm")).unwrap(), before);
 }

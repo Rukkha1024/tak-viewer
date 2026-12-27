@@ -67,10 +67,11 @@ impl NativeEditStamp {
                 FileBasicInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
                 BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO,
             };
-            // Each information class writes its matching native structure to the supplied buffer.
             let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
             let mut id = std::mem::MaybeUninit::<FILE_ID_INFO>::zeroed();
             let handle = file.as_raw_handle() as isize;
+            // SAFETY: the open file owns the handle. Each information class writes its matching native
+            // structure to the supplied buffer, which is read only after the call reports success.
             unsafe {
                 if GetFileInformationByHandleEx(handle, FileBasicInfo, basic.as_mut_ptr().cast(),
                     std::mem::size_of::<FILE_BASIC_INFO>() as u32) == 0
@@ -212,8 +213,8 @@ pub(super) fn check_local_edit_stamp(path: &Path, stamp: Option<&views::SourceSt
     let expected = stamp.and_then(|s| s.lock().ok()?.clone())
         .ok_or("파일을 처음 연 시각을 확인할 수 없어요.")?;
     let canonical = tak_core::takm::canonical_target(path).map_err(|e| e.to_string())?;
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if expected != (canonical.clone(), meta.len(), meta.modified().ok()) {
+    let (size, modified) = tak_core::file_stamp::at(path).map_err(|e| e.to_string())?;
+    if expected != (canonical.clone(), size, modified) {
         return Err(SOURCE_CHANGED.into());
     }
     Ok(canonical)
@@ -339,7 +340,7 @@ impl TakViewerApp {
         }
         let data = view.data.as_ref()?;
         if self.marker_ui[slot].pattern_painted_file != Some(view.file_id)
-            || self.marker_command_block(slot, benchmark, false).is_some()
+            || self.marker_command_block(slot, benchmark).is_some()
             || self.pattern_view_busy()
         {
             return None;
@@ -385,6 +386,7 @@ impl TakViewerApp {
         let mut trace = self.bench_pattern_trace.take();
         std::thread::spawn(move || {
             if let Some(trace) = &mut trace { trace.phase("worker_setup"); }
+            // SAFETY: names this thread alone. A refusal leaves its priority.
             #[cfg(windows)]
             unsafe {
                 use windows_sys::Win32::System::Threading::{
@@ -516,6 +518,34 @@ mod pattern_cache_tests {
             assert_eq!(validate_prepared_marker_source(&path, Some(&stamp), None, Some(&version), check),
                 Err(edit_error(EditError::FileChangedOnDisk)));
         }
+    }
+
+    #[test]
+    fn an_edit_needs_the_opened_file_with_its_size_and_time() {
+        let dir = tak_core::test_support::TempDir::new("pattern_open_stamp");
+        let path = dir.join("take.tak");
+        std::fs::write(&path, b"take").unwrap();
+        let canonical = tak_core::takm::canonical_target(&path).unwrap();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let check = |known: Option<(PathBuf, u64, Option<std::time::SystemTime>)>| {
+            check_local_edit_stamp(&path, Some(&Arc::new(std::sync::Mutex::new(known))))
+        };
+        assert_eq!(check(Some((canonical.clone(), 4, Some(time)))), Ok(canonical.clone()));
+        let second = Duration::from_secs(1);
+        for known in [
+            (canonical.clone(), 5, Some(time)),
+            (canonical.clone(), 4, Some(time + second)),
+            (canonical.clone(), 4, Some(time - second)),
+            (canonical.clone(), 4, None),
+            (dir.join("other.tak"), 4, Some(time)),
+        ] {
+            assert_eq!(check(Some(known.clone())), Err(SOURCE_CHANGED.into()), "{known:?}");
+        }
+        assert!(check(None).is_err(), "never opened");
+        assert!(check_local_edit_stamp(&path, None).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let gone = check(Some((canonical, 4, Some(time))));
+        assert!(gone.is_err_and(|why| why != SOURCE_CHANGED), "a missing file is told as such");
     }
 
     #[test]

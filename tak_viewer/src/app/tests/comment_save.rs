@@ -15,7 +15,7 @@ fn failed_comments_block_every_close_path_and_retry_in_order() {
     app.add_comment(&ctx, 0, vec!["M".into()], 1, 1);
     app.add_comment(&ctx, 0, vec!["N".into()], 2, 2);
     until_saved(&ctx, &mut app);
-    assert_eq!(app.comment_failed.len(), 2);
+    assert_eq!(app.comments.failed.len(), 2);
     assert!(app.views[0].comments.failed.is_some());
     app.close_editor(0);
     assert!(app.dirty_prompt.is_some());
@@ -41,12 +41,61 @@ fn failed_comments_block_every_close_path_and_retry_in_order() {
         frame_with(&ctx, &mut app, vec![]);
         if app.views[0].data.is_none() { break; }
         watchdog.pause(|| format!("Comment retry did not close the view. Outstanding={}, failed={}, prompt={}, note={:?}",
-            app.comment_outstanding, app.comment_failed.len(), app.dirty_prompt.is_some(), app.takm_note));
+            app.comments.outstanding, app.comments.failed.len(), app.dirty_prompt.is_some(), app.takm_note));
     }
     assert!(app.views[0].data.is_none(), "successful retry closes the view");
-    assert!(app.comment_failed.is_empty());
+    assert!(app.comments.failed.is_empty());
     let parsed = tak_core::takm::read_comments(&path).unwrap();
     assert_eq!(parsed.events.iter().map(|e| e.markers.clone()).collect::<Vec<_>>(), vec![vec!["M"], vec!["N"]]);
+}
+
+#[test]
+fn a_comment_that_cannot_be_written_stops_only_the_save_of_its_own_file() {
+    use super::undo_save_as::{cut, open_at, recording, settle};
+    let ctx = egui::Context::default();
+    let dir = comment_dir("other_file_saves");
+    let (a, b, c) = (recording(&dir, "a.takm"), recording(&dir, "b.takm"), dir.join("c.takm"));
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    open_at(&ctx, &mut app, 0, &a);
+    open_at(&ctx, &mut app, 1, &b);
+    cut(&ctx, &mut app, 0, 1);
+    settle(&ctx, &mut app);
+    let kept = std::fs::read(&a).unwrap();
+    std::fs::remove_file(&a).unwrap();
+    app.add_comment(&ctx, 0, vec!["A".into()], 1, 2);
+    until_saved(&ctx, &mut app);
+    assert!(app.views[0].comments.failed.is_some() && app.comments.failed.len() == 1);
+
+    // The other file saves, under its own name and under a new one.
+    let before = std::fs::read(&b).unwrap();
+    cut(&ctx, &mut app, 1, 1);
+    settle(&ctx, &mut app);
+    app.save_markers(&ctx, 1, false, false);
+    settle(&ctx, &mut app);
+    assert!(!app.views[1].marker_dirty(), "{:?} {:?}", app.notice, app.takm_note);
+    assert_ne!(std::fs::read(&b).unwrap(), before);
+    cut(&ctx, &mut app, 1, 2);
+    settle(&ctx, &mut app);
+    let chosen = c.clone();
+    app.save_markers_to(&ctx, 1, Some(move |_: &TakViewerApp, _: usize| Some(chosen)), false);
+    settle(&ctx, &mut app);
+    assert!(!app.views[1].marker_dirty() && c.is_file(), "{:?} {:?}", app.notice, app.takm_note);
+    assert_eq!(app.notice, None);
+
+    // Its own file does not, also when the Comment is still on its way as the save starts and the
+    // file is back on the disk. The reason is the Comment, not the file.
+    std::fs::write(&a, &kept).unwrap();
+    assert!(app.views[0].marker_dirty() && app.comments.failed.len() == 1);
+    app.save_markers(&ctx, 0, false, false);
+    assert!(app.takm_note.as_ref().unwrap().0.starts_with("Comment 저장에 실패해"));
+    app.comments.failed.clear();
+    app.views[0].comments.failed = None;
+    app.save_markers(&ctx, 0, false, false);
+    settle(&ctx, &mut app);
+    let notice = app.notice.take().unwrap();
+    assert!(notice.starts_with("저장하지 못했어요. 편집 내용은 아직 남아 있어요.\n") && notice.contains("a.takm: "), "{notice}");
+    assert!(app.views[0].marker_dirty());
+    assert!(std::fs::read(&a).unwrap() == kept);
 }
 
 #[test]
@@ -81,13 +130,13 @@ fn failed_comment_can_be_discarded_after_write_finishes() {
     std::fs::remove_file(&path).unwrap();
     app.add_comment(&ctx, 0, vec!["M".into()], 1, 1);
     until_saved(&ctx, &mut app);
-    assert_eq!(app.comment_failed.len(), 1);
+    assert_eq!(app.comments.failed.len(), 1);
     std::fs::write(&path, original).unwrap();
     app.close_editor(0);
     assert!(app.dirty_prompt.is_some());
     app.discard_pending_transition(&ctx);
     assert!(app.views[0].data.is_none());
-    assert!(app.comment_failed.is_empty());
+    assert!(app.comments.failed.is_empty());
     assert!(tak_core::takm::read_comments(&path).unwrap().events.is_empty());
 }
 
@@ -173,35 +222,64 @@ fn stale_other_window_edit_and_delete_reload_the_latest_comment() {
     until_saved(&ctx, &mut b);
     assert_eq!(b.views[0].comments.list.get(id), Some(&updated));
     assert_eq!(b.notice.as_deref(), Some(format!("Comment {id} changed in another window · reloaded").as_str()));
-    assert!(b.comment_failed.is_empty());
+    assert!(b.comments.failed.is_empty());
     c.delete_comment(&ctx, 0, id);
     until_saved(&ctx, &mut c);
     assert_eq!(c.views[0].comments.list.get(id), Some(&updated));
     assert_eq!(tak_core::takm::read_comments(&dir.join("a.takm")).unwrap().comments().get(id), Some(&updated));
 }
 
+/// Another program holds the write lock of this file: its Comments wait.
+#[cfg(unix)]
+fn hold_write_lock(path: &Path) -> std::fs::File {
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(path).unwrap();
+    let key = format!("{:x}", Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(tak_core::test_support::coordination_root().join(format!(".tak_viewer_{key}.lock"))).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_comment_does_not_start_the_ten_seconds_of_the_next_one() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("close_question_clock");
+    let mut app = comment_app(&ctx, &dir, false);
+    app.add_comment(&ctx, 0, vec![], 1, 1);
+    // Sent long ago, and saved.
+    app.views[0].comments.pending_since = Some(Instant::now() - Duration::from_secs(11));
+    until_saved(&ctx, &mut app);
+    let lock = hold_write_lock(&dir.join("a.takm"));
+    app.add_comment(&ctx, 0, vec![], 2, 2);
+    app.close_editor(0);
+    // The question waits 0.3 s for a write that usually ends by itself.
+    std::thread::sleep(Duration::from_millis(320));
+    frame_with(&ctx, &mut app, vec![]);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert!(!text_rects(&out, "Waiting for Comment writes…").is_empty());
+    assert!(text_rects(&out, "Still saving after 10 seconds.").is_empty(), "the Comment that waits is new");
+    drop(lock);
+    until_saved(&ctx, &mut app);
+}
+
 #[cfg(unix)]
 #[test]
 fn held_lock_shows_stall_and_allows_cancel_then_exit_discard() {
-    use sha2::{Digest, Sha256};
-    use std::fs::OpenOptions;
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("held_lock_discard");
     let dir = _dir_guard.to_path_buf();
     let mut app = comment_app(&ctx, &dir, false);
     app.ensure_comment_writer(&ctx);
     let watchdog = crate::platform::work_queue::TestWatchdog::new();
-    while app.comment_registration.is_some() {
+    while app.comments.writer_start.is_some() {
         app.poll_comment_writes(&ctx);
-        if app.comment_registration.is_none() { break; }
-        watchdog.pause(|| format!("Comment writer registration pending. Error: {:?}", app.comment_registration_error));
+        if app.comments.writer_start.is_none() { break; }
+        watchdog.pause(|| format!("Comment writer registration pending. Error: {:?}", app.comments.writer_start_error));
     }
-    assert!(app.comment_registration.is_none());
+    assert!(app.comments.writer_start.is_none());
     let path = dir.join("a.takm");
-    let canonical = std::fs::canonicalize(&path).unwrap();
-    let key = format!("{:x}", Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
-    let lock = OpenOptions::new().read(true).write(true).open(tak_core::test_support::coordination_root().join(format!(".tak_viewer_{key}.lock"))).unwrap();
-    lock.lock().unwrap();
+    let lock = hold_write_lock(&path);
     app.add_comment(&ctx, 0, vec![], 1, 1);
     assert_eq!(app.views[0].comments.pending, 1);
     app.close_editor(0);
@@ -229,7 +307,7 @@ fn held_lock_shows_stall_and_allows_cancel_then_exit_discard() {
     assert!(app.exit_approved, "exit must not wait for the held lock; prompt={} pending={}", app.dirty_prompt.is_some(), app.views[0].comments.pending);
     drop(lock);
     multi_drain(&ctx, &mut app);
-    assert_eq!(app.comment_outstanding, 0);
+    assert_eq!(app.comments.outstanding, 0);
     assert!(tak_core::takm::read_comments(&path).unwrap().events.is_empty());
 }
 

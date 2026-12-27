@@ -569,6 +569,39 @@ fn writer_batch_failure_completes_all_events_and_holds_the_barrier_until_retry()
     drop(writer);
 }
 
+/// A Comment that cannot be written holds back the save of its own file and of no other.
+#[test]
+fn a_failed_comment_holds_only_the_save_of_its_own_file() {
+    let dir = temp_dir("barrier_files");
+    let source = dir.join("a.tak");
+    std::fs::write(&source, crate::sample_tak::sample_tak()).unwrap();
+    let good = crate::takm::convert(&source, None).unwrap().out;
+    // The folder of the first file is a file for now: the disk cannot even say where it is.
+    let folder = dir.join("folder");
+    std::fs::write(&folder, b"").unwrap();
+    let bad = folder.join("a.takm");
+    let writer = Writer::spawn(Box::new(|| {}));
+    let ask = |paths: &[&Path]| writer.barrier_for(paths.iter().map(|path| path.to_path_buf()).collect()).unwrap().recv().unwrap();
+    let event = ev(Kind::Add, 1, &["A"], 0, 1);
+    assert!(writer.send(1, bad.clone(), event.clone()));
+    assert!(writer.send(2, good.clone(), event.clone()));
+    assert_eq!(ask(&[&good]), Ok(()));
+    assert_eq!(ask(&[]), Ok(()));
+    let reason = ask(&[&bad]).unwrap_err();
+    assert!(reason.contains("a.takm"), "{reason}");
+    assert_eq!(ask(&[&good, &bad]), Err(reason.clone()));
+    assert_eq!(writer.barrier().unwrap().recv().unwrap(), Err(reason.clone()), "without files every failure counts");
+    // The disk answers again. The Comment is still missing, also under another spelling.
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::copy(&good, &bad).unwrap();
+    assert_eq!(ask(&[&bad]), Err(reason));
+    assert!(writer.retry(bad.clone()));
+    assert_eq!(ask(&[&bad]), Ok(()));
+    assert_eq!(writer.barrier().unwrap().recv().unwrap(), Ok(()));
+    assert_eq!(writer.poll().iter().map(|done| (done.tag, done.result.is_ok())).collect::<Vec<_>>(), [(1, false), (2, true)]);
+}
+
 #[test]
 fn writer_batch_cancelled_behind_lock_reports_each_event_and_writes_nothing() {
     let _dir_guard = temp_dir("batch_cancelled");

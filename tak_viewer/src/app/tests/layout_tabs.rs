@@ -435,12 +435,12 @@ fn layout_tabs_saved_names_layouts_and_independent_spots_return() {
     assert_eq!(restored.layout_tabs.active().unwrap().name, "Comparison");
     assert_eq!(restored.open_views(), vec![0, 1]);
     assert_eq!(restored.views[0].target(), Some(paths[0].as_path()));
-    assert_eq!(restored.views[0].restore.as_ref().map(|spot| spot.frame), Some(7));
+    assert_eq!(restored.views[0].restore.spot.as_ref().map(|spot| spot.frame), Some(7));
     let first_id = restored.layout_tabs.tabs()[0].id;
     restored.switch_layout_tab_internal(first_id);
     assert_eq!(restored.open_views(), vec![0]);
     assert_eq!(restored.views[0].target(), Some(paths[0].as_path()));
-    assert_eq!(restored.views[0].restore.as_ref().map(|spot| spot.frame), Some(3));
+    assert_eq!(restored.views[0].restore.spot.as_ref().map(|spot| spot.frame), Some(3));
 }
 
 /// Headless captures of a real file, used to compare the three approved mockups.
@@ -530,7 +530,7 @@ fn layout_tabs_make_review_shots_when_requested() {
             ))],
             ..Default::default()
         });
-        let picture = crate::pictures::soft_render::paint(&primitives, &textures, size, ppp, egui::Color32::from_rgb(25, 25, 25));
+        let picture = crate::pictures::soft_render::paint(&primitives, textures, size, ppp, egui::Color32::from_rgb(25, 25, 25));
         let rgba: Vec<u8> = picture.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
         crate::pictures::shot::save_png(path, size[0], size[1], &rgba).unwrap();
     }

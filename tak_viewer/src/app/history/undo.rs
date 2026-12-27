@@ -7,10 +7,7 @@ pub(in crate::app) use self::records::{EditorBatchArchive, History, Part, MAX_UN
 
 // Shared by the parts through `use super::*`. A name with one user is imported there.
 use self::observe::Base;
-use self::records::{
-    layout_document, layout_edit_selection, layout_overlays, layout_playback_controls, layout_range, layout_source_stamp,
-    layout_spot, pending_view, Folders, LayoutSnap, Options, TabSnapshot,
-};
+use self::records::{Folders, LayoutSnap, Options, TabSnapshot};
 use super::action_log;
 use crate::app::*;
 use crate::model::views::{Range, Selection};

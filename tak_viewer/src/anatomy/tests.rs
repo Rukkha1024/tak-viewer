@@ -296,6 +296,60 @@ fn crossing_triangles_depth_clip_pick_gl_2x() {
     };
 }
 
+#[test]
+fn a_crash_while_drawing_is_not_followed_by_a_second_one_from_the_dropped_body() {
+    let (renderer, _) = crossing();
+    // The drawing thread owns the last body: it is dropped while the crash is on its way out.
+    let crash = std::thread::spawn(move || {
+        let _drawing = renderer.gpu.lock();
+        panic!("planted crash");
+    });
+    assert!(crash.join().is_err());
+}
+
+/// After a crash too, the graphics objects of a dropped body wait for the context that made them.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_body_dropped_after_a_crash_is_cleared_in_its_own_context() {
+    use eframe::glow::{HasContext, NativeBuffer, NativeProgram, NativeTexture};
+    let (renderer, frame) = crossing();
+    let mut gl = offscreen::Context::new([640, 320]).expect("CGL test context");
+    let objects = |gl: &offscreen::Context| (1..2000).filter_map(std::num::NonZeroU32::new).map(|n| unsafe {
+        [gl.gl.is_program(NativeProgram(n)), gl.gl.is_buffer(NativeBuffer(n)), gl.gl.is_texture(NativeTexture(n))]
+            .into_iter().filter(|&made| made).count()
+    }).sum::<usize>();
+    let ctx = egui::Context::default();
+    // The first empty picture makes the font texture of the window itself.
+    let empty = ctx.run(RawInput::default(), |ctx| { ctx.debug_painter().text(Pos2::ZERO, egui::Align2::LEFT_TOP, "a", egui::FontId::default(), Color32::WHITE); });
+    gl.draw(&ctx, empty);
+    let before = objects(&gl);
+    let output = draw(&ctx, &renderer, &frame);
+    gl.draw(&ctx, output);
+    let drawn = objects(&gl);
+    assert!(drawn > before);
+    std::thread::scope(|s| {
+        for lock in 0..3 {
+            let renderer = &renderer;
+            assert!(s.spawn(move || {
+                let _gpu = (lock == 0).then(|| renderer.gpu.lock());
+                let _repaint = (lock == 1).then(|| renderer.repaint.lock());
+                let _retired = (lock == 2).then(|| RETIRED.lock());
+                panic!("planted crash");
+            }).join().is_err());
+        }
+    });
+    assert!(renderer.gpu.is_poisoned() && renderer.repaint.is_poisoned() && RETIRED.is_poisoned());
+    let own = |gl: &offscreen::Context| RETIRED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|gpu| gpu.belongs_to(&gl.gl)).count();
+    assert!(!ctx.has_requested_repaint());
+    // This thread has no context, so it may only hand the objects on and wake the window.
+    std::thread::spawn(move || drop(renderer)).join().unwrap();
+    assert!(ctx.has_requested_repaint());
+    assert_eq!((own(&gl), objects(&gl)), (1, drawn));
+    let output = ctx.run(RawInput::default(), retire_gpu);
+    gl.draw(&ctx, output);
+    assert_eq!((own(&gl), objects(&gl)), (0, before));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn anatomy_wider_rest_surface_is_drawn_and_picked_in_both_panes() {

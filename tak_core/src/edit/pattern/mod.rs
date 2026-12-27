@@ -1,4 +1,26 @@
 //! Frozen same-take reconstruction. Packet frame indices are zero-based.
+//!
+//! The files are named after the research candidates they came from. A code is a folder of the research,
+//! `pattern_fill_20261202/<code>_*`. One press goes through the table from top to bottom. Set markers are those of
+//! the Skeleton, all others are added or unlabeled. `long`, `lookup` and `direction` go by marker names, so they run
+//! only for the conventional set of 39.
+//!
+//! | File | Method in plain words | Length of the gap | Code |
+//! |---|---|---|---|
+//! | `geometry` | Markers that keep their distances form groups, joined at measured joints. A hidden group turns as in the six most similar recorded frames | Set markers: 2 to 15 s mixed with `e1`, above alone | `f2b`, `f2c` |
+//! | `e1` | Four fits to near markers: rigid, linear, linear per shape, linear with motion. From 0.5 s trials on recorded spans weight them | Other markers above 2 s. First guess for `astra` and `sol` | `e1` |
+//! | `astra`, `c1` | Mix of `e1`, the offset to near markers corrected by how these move (`c1`), a smooth fit over similar frames, and the place in the frame of three markers | Up to 2 s, and frames still empty | `i2_router_astra`, `c1` |
+//! | `sol` | `e1` mixed with `c1` or with the most similar recorded shapes | Frames still empty | `i2_router_sol` |
+//! | `long::astra`, `long::sol` | The five most similar frames around virtual joints, and a fit of all bones at once. Mixed by body part and by how many markers of the bone are seen | Above 15 s, most markers from 12.5 s, some groups from 10 s | `n02` |
+//! | `long::triangle` | Place in the frame of three seen markers. Its distance limits also turn down a bad mix | As above | `n02` |
+//! | `composition::lookup` | A whole hidden arm or leg takes the shape of similar recorded moments | 10 to 12.5 s, legs also 17.5 to 25 s | `n07`, `n13` |
+//! | `composition::direction` | A group turned more than 60 degrees from its recorded shape goes back to the first guess, or is rebuilt from that shape | Up to 15 s, and legs from `lookup` | `n06` |
+//! | `composition::viewer`, `substitute` | The fill of v0.82.1 with references it picks itself. Taken where it fits the usual distances clearly better | Seen on both sides | `b0`, `n11` |
+//! | `composition::edge` | Tables by length and number of hidden markers pick a guess from above, or a fit that joins the one seen side | Start or end of the recording | `n12` |
+//! | `composition::choice` | For a whole group one of 23 guesses, if it fits the others and the recorded distances clearly better than the result so far | Three or more markers hidden together for 14.95 s or more | `n16`, `n17` |
+//! | `composition::guard` | A point more than 400 mm outside its recorded distances is replaced or pulled in | All | `n14` |
+//!
+//! `solve_in_uid_order` runs the first four rows (`k01`), `composition::routing` the others (`n19`).
 mod astra;
 mod c1;
 #[doc(hidden)]
