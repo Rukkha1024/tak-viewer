@@ -513,6 +513,22 @@ pub(super) fn motion(out: &mut impl Write, image: &[u8], source: &super::Source,
     finish(out, tail, &catalog, fixed, [("motion.c3d", image)])
 }
 
+/// Seal the same members again around a base journal of another size.
+pub(super) fn with_journal(out: &mut impl Write, catalog: &mut Value, tail: &[u8],
+                           parts: &[(String, Vec<u8>)]) -> Result<()> {
+    check_append_size(0, tail.len())?;
+    let bytes = |catalog: &Value| serde_json::to_vec(catalog).map_err(|e| TakError(e.to_string()));
+    for (key, value) in [("tar_comment_size", json!(tail.len())), ("tar_comment_header", json!(format!("{:012}", 0)))] {
+        if catalog.get(key).is_some() { catalog[key] = value; }
+    }
+    let fixed = span(bytes(catalog)?.len()) + parts.iter().map(|(_, b)| span(b.len())).sum::<usize>();
+    if catalog.get("tar_comment_header").is_some() {
+        catalog["tar_comment_header"] = json!(format!("{:012}", comment_header(fixed as u64)));
+    }
+    finish(out, tail, &bytes(catalog)?, fixed, parts.iter().map(|(name, b)| (name.as_str(), b.as_slice())))?;
+    Ok(())
+}
+
 fn finish<'a>(out: &mut impl Write, tail: &[u8], catalog: &[u8], fixed_identity: usize,
               parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<Written> {
     let comment_header = fixed_identity + span(32);

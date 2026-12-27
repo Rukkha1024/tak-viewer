@@ -37,14 +37,16 @@ impl Job {
     }
 }
 
+/// What all views of one file know, for a job that writes the file again.
 #[derive(Default)]
-struct OpenFile {
-    loaded: bool,
-    busy: bool,
-    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+pub(in crate::app) struct OpenFile {
+    pub loaded: bool,
+    pub busy: bool,
+    pub stamp: Option<(u64, Option<std::time::SystemTime>)>,
     version: Option<FileVersion>,
-    rescue: Option<Arc<Rescue>>,
-    emg: bool,
+    pub rescue: Option<Arc<Rescue>>,
+    pub emg: bool,
+    pub state: Option<State>,
 }
 
 const CHANGED: &str = "파일이 바뀌었어요. 다시 연 뒤 진행 상태를 바꿔 주세요.";
@@ -68,7 +70,7 @@ fn matches(view: &View, target: &Target) -> bool {
 }
 
 impl TakViewerApp {
-    fn progress_open_file(&self, target: &Target) -> OpenFile {
+    pub(in crate::app) fn progress_open_file(&self, target: &Target) -> OpenFile {
         let mut result = OpenFile::default();
         let mut collect = |view: &View, pending: bool| {
             if !matches(view, target) {
@@ -101,6 +103,7 @@ impl TakViewerApp {
                 if let Some(rescue) = &session.rescue { result.rescue = Some(rescue.clone()); }
             }
             result.emg |= view.data.as_ref().is_some_and(|d| d.emg_pending);
+            result.state = result.state.or_else(|| view.take_progress());
         };
         let mut layout = |views: &[View], ui: &[marker_edit::MarkerUi]| {
             for (view, ui) in views.iter().zip(ui) {
@@ -127,7 +130,18 @@ impl TakViewerApp {
         result
     }
 
+    /// A job writes this file again: Progress, or a recording that goes or comes back.
     pub(in crate::app) fn progress_writing(&self, path: &Path) -> bool {
+        self.recording_file_busy(path) || self.progress_job_on(path)
+    }
+
+    /// For a save that already runs. A deletion that still waits comes after it, so it is no reason
+    /// to refuse the save.
+    pub(in crate::app) fn written_by_a_job(&self, path: &Path) -> bool {
+        self.recording_job_runs(path) || self.progress_job_on(path)
+    }
+
+    fn progress_job_on(&self, path: &Path) -> bool {
         self.progress_job
             .as_ref()
             .is_some_and(|job| match &job.pick.target {
@@ -168,6 +182,7 @@ impl TakViewerApp {
         } else if !tak_core::takm::is_takm_path(pick.target.path()) {
             Some("진행 상태는 TAKM에서만 바꿀 수 있어요.")
         } else if self.progress_job.is_some()
+            || self.recording_job()
             || self.takm_job.is_some()
             || open.busy
             || self.dirty_prompt.is_some()
@@ -336,7 +351,7 @@ impl TakViewerApp {
         });
     }
 
-    fn apply_local_progress(
+    pub(in crate::app) fn apply_local_progress(
         &mut self,
         saved: ProgressSaved,
         pick: &Pick,

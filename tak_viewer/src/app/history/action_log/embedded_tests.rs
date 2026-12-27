@@ -79,7 +79,7 @@ fn action_recording_start_to_watch() {
     assert_eq!(picked(None), picked(Some("3")));
     assert_ne!(picked(None), id);
     let reason = open(&archive, Some("0")).err().unwrap();
-    assert!(reason.ends_with("녹화 번호는 1, 2, 3이에요."), "{reason}");
+    assert!(reason.ends_with("녹화 번호 1, 2, 3"), "{reason}");
     for n in [1, 2, 3] {
         let mut output = Vec::new();
         assert_eq!(crate::command::read_actions::run_to(&[archive.to_string_lossy().into_owned(),

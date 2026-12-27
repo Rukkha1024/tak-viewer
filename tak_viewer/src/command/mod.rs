@@ -10,6 +10,7 @@ pub(crate) mod frames;
 pub(crate) mod headless;
 pub(crate) mod help_shot;
 pub(crate) mod read_actions;
+pub(crate) mod remove_recording;
 pub(crate) mod send;
 pub(crate) mod ssh_comments;
 pub(crate) mod ssh_edit;

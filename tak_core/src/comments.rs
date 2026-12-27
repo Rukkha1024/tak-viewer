@@ -530,7 +530,8 @@ pub(crate) fn scan_records<'a>(text: &'a str, mut action: impl FnMut(&'a str) ->
     for line in text.split_inclusive('\n') {
         // Quoted Comments can contain text that looks like a recording.
         // One damaged character in the mark is for the caller to judge.
-        if !started && line.chars().zip("@AR1,".chars()).filter(|(a, b)| a == b).count() >= 4 && line.ends_with('\n')
+        if !started && line.ends_with('\n')
+            && (line.chars().zip("@AR1,".chars()).filter(|(a, b)| a == b).count() >= 4 || line.contains(crate::takm::actions::MARK))
             && action(line.trim_end_matches(['\r', '\n'])) {
             continue;
         }
@@ -606,7 +607,7 @@ pub fn parse_counted(text: &str) -> (Parsed, usize) {
     let text = text.strip_prefix(BOM).unwrap_or(text);
     let mut p = Parsed::default();
     let rows = scan_records(text, |line| {
-        let valid = crate::takm::actions::is_row(line);
+        let valid = crate::takm::actions::is_row(line) || crate::takm::actions::remove::is_mark(text, line);
         action_rows += usize::from(valid);
         valid
     });

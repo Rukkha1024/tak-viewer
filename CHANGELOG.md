@@ -1,5 +1,15 @@
 # 변경 사항
 
+## v0.138.0 — 2026-12-28
+
+- Point at a recording in the `Recordings` list and click × to delete it. It leaves the list at once and the file a moment later, together with its cuts and zooms. Markers, Comments and the other recordings stay, and so do their numbers.
+- Clicked the wrong one? Press `Undo` in the row, or Ctrl+Z. This works until you close the viewer, also after a save or a new recording.
+- × is dim while a recording is running or open in a replay window. Point at it to see why.
+- The list marks recordings that are running or being watched. `Recordings` in the bottom bar now counts the running one too.
+- If a file cannot be changed, the recording stays in the list and the bottom bar tells you the reason.
+- Remove recordings from the command line with `--remove-recording FILE.takm N`. Try it with `--dry-run` first. The command has no undo.
+- A click on `Recordings` or `Watch` right after opening a file no longer misses. Both keep their place while the pointer is on the bottom bar.
+
 ## v0.137.0 — 2026-12-28
 
 - The bottom bar shows how many recordings the open file has. Click `Watch` to play the newest one. Point at it to see its number, start time and length. Files on a server show neither.

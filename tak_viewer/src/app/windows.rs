@@ -297,7 +297,7 @@ impl TakViewerApp {
         }
         if self.anatomy.show_about { self.anatomy_about(ctx); }
         let update_preview = self.update_preview();
-        let can_restart = self.dirty_prompt.is_none() && self.progress_job.is_none();
+        let can_restart = self.dirty_prompt.is_none() && self.progress_job.is_none() && !self.recording_job();
         self.updater.show(ctx, self.window.others_open, can_restart, update_preview)
     }
 }

@@ -9,6 +9,7 @@ mod actions;
 mod strip;
 mod saves;
 pub(in crate::app) mod catalog;
+pub(in crate::app) mod delete;
 pub(in crate::app) mod bar;
 use crate::{ui::replay,model::action_studio::Studio};
 #[cfg(test)]
@@ -30,7 +31,7 @@ pub(in crate::app) fn launch(path: &Path, id: Option<String>) {
     });
 }
 
-#[derive(serde::Serialize, Debug, PartialEq)]
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
 pub(in crate::app) struct RecordingInfo {
     pub number: usize,
     pub id: String,
@@ -55,6 +56,8 @@ pub(in crate::app) struct Recordings {
     /// Save As name that ended a recording, until its writer is done.
     pub(in crate::app) moved_to: Option<PathBuf>,
     pub(in crate::app) list: bar::List,
+    pub(in crate::app) deleting: std::collections::VecDeque<delete::Task>,
+    pub(in crate::app) held: delete::Held,
     #[cfg(test)]
     played: Vec<(PathBuf, Option<String>)>,
 }
@@ -121,6 +124,7 @@ struct Recording {
     storage: String,
     writable: bool,
     id: Option<String>,
+    in_use: Option<tak_core::takm::actions::InUse>,
     edits: edit::watch::Pictures,
     timeline: Timeline,
     files: BTreeMap<String, PathBuf>,
@@ -141,6 +145,7 @@ impl Recording {
         let embedded = tak_core::takm::is_takm_path(path);
         let (reader,id) = crate::storage::recordings::open(path, choice)
             .map_err(|_| "녹화를 열 수 없어요. 파일과 녹화 번호를 확인해 주세요.")?;
+        let in_use = id.as_deref().and_then(|id| tak_core::takm::actions::playing(path, id));
         let mut timeline = Timeline::load(reader)?;
         let mut warning = String::new();
         let mut files = BTreeMap::new();
@@ -200,7 +205,7 @@ impl Recording {
             Some(key) => saves::load_edits(path,key,&mut studio,&mut revision),
             None => (NOT_KEPT.into(),true),
         };
-        Ok(Self { path:path.to_owned(),studio,storage,writable,revision,id,timeline, files, stamps, warning, edits })
+        Ok(Self { in_use,path:path.to_owned(),studio,storage,writable,revision,id,timeline, files, stamps, warning, edits })
     }
 }
 
@@ -237,6 +242,8 @@ fn restore_block(studio:&mut Studio, bytes:&[u8]) -> (String,bool) {
 
 
 struct Player {
+    /// Nobody removes the recording while this window shows it.
+    _in_use: Option<tak_core::takm::actions::InUse>,
     path: PathBuf,
     studio: Studio,
     editor: replay::Editor,
@@ -306,7 +313,7 @@ impl Player {
         app.action_log.recordings.replay = Some(Default::default());
         let writer = recording.id.as_ref().filter(|_| recording.writable)
             .map(|id| saves::Writer::new(recording.path.clone(),id.clone(),recording.revision));
-        Self { path:recording.path, studio:recording.studio, storage:recording.storage,writable:recording.writable,
+        Self { _in_use:recording.in_use, path:recording.path, studio:recording.studio, storage:recording.storage,writable:recording.writable,
             id:recording.id,writer,dirty:None,editor:Default::default(),strip:Default::default(),
             app, files: recording.files, stamps: recording.stamps, opened: Default::default(),
             edits: recording.edits, film: recording.timeline, warning: recording.warning, at: 0., playing: true,

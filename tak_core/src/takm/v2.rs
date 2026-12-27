@@ -1147,7 +1147,7 @@ impl<'a> Archive<'a> {
     }
 
     /// Check the seal and cataloged packed bytes before writing any Comment suffix.
-    pub(super) fn verify_append_body(&self) -> Result<()> {
+    pub(crate) fn verify_append_body(&self) -> Result<()> {
         let catalog = Catalog::parse(self.catalog_bytes())?;
         self.verify_fixed_body(Some(&catalog), None).map(|_| ())
     }
@@ -1234,6 +1234,37 @@ impl<'a> Archive<'a> {
             pos = entry.next as usize;
         }
         Ok((data.len() - pos == 2 * BLOCK && data[pos..].iter().all(|&b| b == 0)).then_some(bytes))
+    }
+
+    /// The same packed members with another journal, of which the bytes before `from` are as here.
+    /// The seal covers the size of the base Comments. It stays when only later members change.
+    pub(crate) fn write_with_journal(&self, out: &mut impl Write, tail: &[u8], from: usize) -> Result<()> {
+        let start = self.directory.seal.next;
+        let base = named_header(BASE, start, self.len, &mut |buf, at| read_exact_at(self.file, buf, at))?;
+        if from as u64 >= base.size {
+            let mut buf = vec![0; IO_CHUNK];
+            let mut wrote = Ok(());
+            read_file_chunks(self.file, 0, base.next, &mut buf, |bytes| {
+                if wrote.is_ok() { wrote = out.write_all(bytes); }
+            })?;
+            wrote?;
+            return super::v2_write::append_member(out, 1, &tail[base.size as usize..]);
+        }
+        let mut catalog: Value = serde_json::from_slice(self.catalog_bytes()).map_err(invalid)?;
+        let parts = Catalog::parse(self.catalog_bytes())?.parts().into_iter().flatten()
+            .map(|part| Ok((part.0.clone(), self.member(&part.0)?))).collect::<Result<Vec<_>>>()?;
+        super::v2_write::with_journal(out, &mut catalog, tail, &parts)
+    }
+
+    /// Whether both archives hold the same packed members and the same facts about the take.
+    /// verify_append_body has checked the members against these digests.
+    pub(crate) fn same_body(&self, other: &Self) -> bool {
+        let facts = |raw| serde_json::from_slice::<Value>(raw).ok().and_then(|mut v| {
+            v.as_object_mut()?.retain(|key, _| !matches!(key.as_str(), "tar_comment_header" | "tar_comment_size"));
+            Some(v)
+        });
+        let own = facts(self.catalog_bytes());
+        own.is_some() && own == facts(other.catalog_bytes())
     }
 
     /// Restore the logical layout-1 header, streams, table and seal.

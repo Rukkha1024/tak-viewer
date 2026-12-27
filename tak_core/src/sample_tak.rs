@@ -505,6 +505,54 @@ pub fn sample_full_body_tak_with_inner(frames: u32, at: impl Fn(&str, u32) -> Op
     full_body(frames, &INNER, at)
 }
 
+/// Layout 1 of a walking person. The TAK writer of the tests ends at 7 MB, so the frames come here.
+pub fn long_takm(frames: u32) -> Vec<u8> {
+    use crate::{comments, tak, takm};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let small = sample_full_body_tak(1, |name, _| Some(standing_marker(name, 0.)));
+    let mut raw = Vec::new();
+    takm::write(&mut raw, &small, "speed.tak", "test").unwrap();
+    let logical = takm::v2_write::Logical::parse(&raw[..raw.len() - comments::header_line().len()]).unwrap();
+    let mut x = 1u64;
+    let mut streams = Vec::new();
+    let mut body = vec![0; takm::HEADER_LEN as usize];
+    for row in &logical.index.streams {
+        let mut bytes = logical.stream(row).to_vec();
+        if row.name == "Channels.dat" {
+            let mut all = bytes[..10].to_vec();
+            for track in tak::channels::iter_channel_inventory(&bytes).unwrap() {
+                all.extend_from_slice(&bytes[track.start..track.data_start - 4]);
+                all.extend_from_slice(&frames.to_le_bytes());
+                let at: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(bytes[track.data_start + 4 + i * 4..][..4].try_into().unwrap()));
+                for frame in 0..frames {
+                    all.extend_from_slice(&frame.to_le_bytes());
+                    for v in at {
+                        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                        all.extend_from_slice(&(v + (frame as f32 / 90.).sin() / 9. + (x % 1000) as f32 / 1e6).to_le_bytes());
+                    }
+                }
+            }
+            bytes = all;
+        }
+        if row.name == "MetaData.dat" { bytes = walk_meta(frames); }
+        streams.push(json!({"name": row.name, "index": row.index, "offset": body.len(), "size": bytes.len()}));
+        body.extend_from_slice(&bytes);
+    }
+    let mut table = logical.table.clone();
+    table["streams"] = streams.into();
+    let (at, text) = (body.len() as u64, serde_json::to_vec(&table).unwrap());
+    body.extend_from_slice(&text);
+    let fixed = body.len() as u64;
+    body[..8].copy_from_slice(&takm::MAGIC);
+    body[8..12].copy_from_slice(&takm::LAYOUT.to_le_bytes());
+    for (n, value) in [at, text.len() as u64, fixed].into_iter().enumerate() { body[16 + n * 8..24 + n * 8].copy_from_slice(&value.to_le_bytes()); }
+    let seal = Sha256::digest(&body);
+    body.extend_from_slice(&seal);
+    body.extend_from_slice(comments::header_line().as_bytes());
+    body
+}
+
 /// The same person standing still, with the inner knee and ankle markers as extra Skeleton markers.
 pub fn sample_full_body_static() -> Vec<u8> {
     full_body(20, &INNER, |name, _| Some(standing_marker(name, 0.0)))
@@ -562,6 +610,10 @@ fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Opti
             channels.extend(xyz.iter().flat_map(|v| v.to_le_bytes()));
         }
     }
+    cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", walk_meta(frames))])
+}
+
+fn walk_meta(frames: u32) -> Vec<u8> {
     let mut meta = vec![0; 6];
     meta.extend(utf16(&format!(
         "<properties><property><name>StartFrame</name><value>0</value></property>\
@@ -569,7 +621,7 @@ fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Opti
          <property><name>FrameRate</name><value>100</value></property></properties>",
         frames - 1
     )));
-    cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", meta)])
+    meta
 }
 
 /// Deterministic synthetic recording with a force plate and an embedded skeleton.

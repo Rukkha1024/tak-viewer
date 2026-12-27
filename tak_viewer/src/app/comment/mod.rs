@@ -823,6 +823,7 @@ impl TakViewerApp {
                     v.publish_shared_file();
                     continue;
                 }
+                if let Some(change) = d.source_stamp.as_ref().filter(|_| d.result.is_ok()) { self.action_log.recordings.comment_written(change); }
                 if d.result.is_ok() {
                     if let (Some(change), Some(stamp)) = (&d.source_stamp, &v.source_stamp) {
                         if let Ok(mut known) = stamp.lock() {
@@ -880,7 +881,8 @@ impl TakViewerApp {
     pub(super) fn comments_tab(&mut self, ui: &mut egui::Ui) {
         self.comment_area = Some((ui.clip_rect(), ui.layer_id()));
         let slot = self.comment_edit.as_ref().map_or(self.active, |e| e.slot);
-        let write = self.comment_writable(slot).map(|_| ());
+        // The replay writes nothing, but the recorded window did.
+        let write = if self.anatomy.replay { Ok(()) } else { self.comment_writable(slot).map(|_| ()) };
         if self.views[slot].remote.as_ref().is_some_and(|r| !r.path.to_ascii_lowercase().ends_with(".takm")) {
             ui.label(RichText::new(concat!(command_key!(), "+S saves Comments to the server.")).size(11.0).color(theme::TEXT_DIM));
         }

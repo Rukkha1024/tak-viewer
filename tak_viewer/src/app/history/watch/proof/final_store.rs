@@ -86,21 +86,21 @@ fn check_watch(run: &mut Run, path: &Path) {
     Recording::load_choice(&saved, None, Some(&format!("id={id}"))).unwrap();
 }
 
-fn notes(app: &TakViewerApp) -> String {
+pub(super) fn notes(app: &TakViewerApp) -> String {
     format!("note={:?} takm={:?} notice={:?} trouble={:?}", app.action_log.note.as_ref().map(|n| &n.0), app.takm_note.as_ref().map(|n| &n.0), app.notice, app.action_log.trouble())
 }
-fn start(run: &mut Run) -> bool {
+pub(super) fn start(run: &mut Run) -> bool {
     let c = run.ctx.clone();
     run.app.toggle_action_log(&c);
     wait(run, "start", |a| a.action_log.converting.is_none() && (a.action_log.elapsed().is_some() || !a.action_log.on()));
     run.app.action_log.on()
 }
-fn stop(run: &mut Run) {
+pub(super) fn stop(run: &mut Run) {
     let c = run.ctx.clone();
     run.app.toggle_action_log(&c);
     wait(run, "stop", |a| a.action_log.finishing_paths().next().is_none());
 }
-fn layout2(dir: &Path) -> PathBuf {
+pub(super) fn layout2(dir: &Path) -> PathBuf {
     let out = dir.join("two.takm");
     takm::write_v2_from_v1(&mut std::fs::File::create(&out).unwrap(), &std::fs::read(dir.join("a.takm")).unwrap()).unwrap();
     out
@@ -270,7 +270,7 @@ fn fs_save_as_during_recording() {
     check_watch(&mut run, &dir.join("a.takm"));
 }
 
-fn plain(dir: &Path) -> PathBuf {
+pub(super) fn plain(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let p = dir.join("walk.tak");
     std::fs::write(&p, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
@@ -578,5 +578,49 @@ fn fs_replay_window_cannot_save() {
         }
         if case == "gone" { std::fs::rename(dir.join("moved.takm"), &path).unwrap(); }
         if case == "read only" { std::fs::set_permissions(&path, permissions).unwrap(); }
+    }
+}
+
+/// Another program removes a recording while windows use the file.
+#[test]
+fn fs_remove_under_an_open_window() {
+    use tak_core::edit::save::{remove_recordings, Refused};
+    for (two, sealed) in [(false, false), (true, false), (true, true)] {
+        let root = TempDir::new("fs_remove"); let dir = root.join("w"); takes(&dir);
+        let name = if two { layout2(&dir); "two.takm" } else { "a.takm" };
+        let path = dir.join(name);
+        let mut run = begin(&dir, name);
+        let c = run.ctx.clone();
+        assert!(start(&mut run));
+        assert!(wait(&mut run, "first part", |a| a.active_recordings().is_some_and(|r| r.len() == 1)));
+        let ids = [actions::list(&path).unwrap()[0].id.clone()];
+        assert_eq!(remove_recordings(&path, &ids, None, false).unwrap_err(), Refused::BeingMade(1));
+        steps(&mut run, 3);
+        stop(&mut run);
+        let mut save = |run: &mut Run| {
+            run.app.save_markers(&c, 0, false, false);
+            assert!(wait(run, "save", |a| !a.marker_saving(0)));
+        };
+        assign(&mut run, 0, 0, 1);
+        if sealed {
+            save(&mut run);
+            assert!(!run.app.views[0].marker_dirty());
+            assign(&mut run, 0, 1, 0);
+        }
+        assert!(run.app.views[0].marker_dirty(), "{}", notes(&run.app));
+
+        let mut player = Player::new(&egui::Context::default(), Recording::load(&path, None).unwrap());
+        assert_eq!(remove_recordings(&path, &ids, None, false).unwrap_err(), Refused::BeingPlayed(1));
+        player.finish();
+        drop(player);
+        remove_recordings(&path, &ids, None, false).unwrap();
+        assert!(wait(&mut run, "list", |a| a.active_recordings() == Some(&[])));
+        save(&mut run);
+        let dirty = run.app.views[0].marker_dirty();
+        println!("two {two} sealed {sealed}: edits still open {dirty} · {}", notes(&run.app));
+        // Only a removal under the seal is a conflict. The edits then stay in the window.
+        assert_eq!(dirty, sealed);
+        assert!(actions::list(&path).unwrap().is_empty());
+        assert!(!std::fs::read(&path).unwrap().windows(48).any(|w| w == ids[0].as_bytes()));
     }
 }

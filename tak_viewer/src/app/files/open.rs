@@ -504,6 +504,7 @@ impl TakViewerApp {
             self.poll_ssh(ctx);
         }
         self.poll_progress_write(ctx);
+        self.poll_recording_jobs(ctx);
         self.advance_progress_batch(ctx);
         self.poll_file_job(ctx);
         self.poll_folder_find();

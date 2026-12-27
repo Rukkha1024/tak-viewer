@@ -338,6 +338,7 @@ fn validate_initial_marker_source(
 
 impl TakViewerApp {
     pub(super) fn marker_command_block(&self, slot: usize, allow_capture: bool) -> Option<&'static str> {
+        if self.views[slot].path().is_some_and(|path| self.recording_file_busy(path)) { return Some(history::watch::delete::BUSY); }
         if self.views[slot].path().is_some_and(|path| self.progress_writing(path)) {
             return Some("진행 상태 저장이 끝난 뒤 편집해 주세요.");
         }

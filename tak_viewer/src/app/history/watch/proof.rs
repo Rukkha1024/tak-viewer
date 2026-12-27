@@ -4,6 +4,7 @@ use egui::{Pos2, Rect, Vec2};
 use std::time::Instant;
 mod storage_tests;
 mod bar_tests;
+mod delete_tests;
 mod final_store;
 mod last;
 

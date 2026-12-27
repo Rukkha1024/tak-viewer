@@ -4,23 +4,23 @@ use super::final_store::wait;
 use tak_core::takm::actions;
 use egui::{Color32, Event, PointerButton, Shape};
 
-type Texts = Vec<(String, Rect)>;
+pub(super) type Texts = Vec<(String, Rect)>;
 
-struct Drawn { texts: Texts, fills: Vec<(Rect, Color32, usize)>, output: egui::FullOutput }
+pub(super) struct Drawn { pub texts: Texts, pub fills: Vec<(Rect, Color32, usize)>, pub lines: Vec<Rect>, pub output: egui::FullOutput }
 
 impl Drawn {
-    fn all(&self, text: &str) -> Vec<Rect> { self.texts.iter().filter(|t| t.0 == text).map(|t| t.1).collect() }
-    fn has(&self, text: &str) -> bool { !self.all(text).is_empty() }
-    fn at(&self, text: &str) -> Rect { *self.all(text).last().unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>())) }
+    pub(super) fn all(&self, text: &str) -> Vec<Rect> { self.texts.iter().filter(|t| t.0 == text).map(|t| t.1).collect() }
+    pub(super) fn has(&self, text: &str) -> bool { !self.all(text).is_empty() }
+    pub(super) fn at(&self, text: &str) -> Rect { *self.all(text).last().unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>())) }
     /// Texts inside an area.
     fn inside(&self, area: Rect) -> Texts { self.texts.iter().filter(|t| area.contains(t.1.center())).cloned().collect() }
     /// Texts of the open list, without those it covers.
-    fn list(&self, run: &Run) -> Texts {
+    pub(super) fn list(&self, run: &Run) -> Texts {
         let rect = list_rect(run);
         let first = self.fills.iter().rfind(|f| f.0 == rect).expect("list background").2;
         self.texts[first..].iter().filter(|t| rect.contains(t.1.center())).cloned().collect()
     }
-    fn fill_at(&self, r: Rect) -> Color32 { self.fills.iter().filter(|f| f.0.contains_rect(r)).last().unwrap().1 }
+    pub(super) fn fill_at(&self, r: Rect) -> Color32 { self.fills.iter().filter(|f| f.0.contains_rect(r)).last().unwrap().1 }
 }
 
 /// One frame on a window of this size.
@@ -30,26 +30,27 @@ pub(super) fn draw(run: &mut Run, size: [f32; 2], events: Vec<Event>, dt: f64) -
     let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, events, time: Some(run.t), ..Default::default() };
     eframe::App::raw_input_hook(&mut run.app, &run.ctx, &mut raw);
     let output = run.ctx.run(raw, |ctx| run.app.frame(ctx));
-    fn walk(s: &Shape, clip: Rect, texts: &mut Texts, fills: &mut Vec<(Rect, Color32, usize)>) {
+    fn walk(s: &Shape, clip: Rect, texts: &mut Texts, fills: &mut Vec<(Rect, Color32, usize)>, lines: &mut Vec<Rect>) {
         match s {
-            Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts, fills)),
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts, fills, lines)),
             Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
             Shape::Rect(r) if r.fill != Color32::TRANSPARENT => fills.push((r.rect, r.fill, texts.len())),
+            Shape::LineSegment { points, .. } => lines.push(Rect::from_two_pos(points[0], points[1])),
             _ => {}
         }
     }
-    let (mut texts, mut fills) = (vec![], vec![]);
-    for s in &output.shapes { walk(&s.shape, s.clip_rect, &mut texts, &mut fills); }
-    Drawn { texts, fills, output }
+    let (mut texts, mut fills, mut lines) = (vec![], vec![], vec![]);
+    for s in &output.shapes { walk(&s.shape, s.clip_rect, &mut texts, &mut fills, &mut lines); }
+    Drawn { texts, fills, lines, output }
 }
 
-const SIZE: [f32; 2] = [1600., 960.];
-fn show(run: &mut Run) -> Drawn { for _ in 0..3 { draw(run, SIZE, vec![], 1. / 60.); } draw(run, SIZE, vec![], 1. / 60.) }
+pub(super) const SIZE: [f32; 2] = [1600., 960.];
+pub(super) fn show(run: &mut Run) -> Drawn { for _ in 0..3 { draw(run, SIZE, vec![], 1. / 60.); } draw(run, SIZE, vec![], 1. / 60.) }
 
-fn press(at: Pos2, pressed: bool) -> Event {
+pub(super) fn press(at: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: mods(0) }
 }
-fn click_at(run: &mut Run, at: Pos2) {
+pub(super) fn click_at(run: &mut Run, at: Pos2) {
     draw(run, SIZE, vec![Event::PointerMoved(at)], 0.5);
     draw(run, SIZE, vec![press(at, true)], 1. / 60.);
     draw(run, SIZE, vec![press(at, false)], 1. / 60.);
@@ -59,7 +60,7 @@ pub(super) fn click_text(run: &mut Run, text: &str) {
     click_at(run, at);
 }
 
-fn record(path: &Path, ms: u64, complete: bool) -> String {
+pub(super) fn record(path: &Path, ms: u64, complete: bool) -> String {
     let mut r = actions::Recording::open(path).unwrap();
     if complete { r.finish(0, ms, b"{}\n").unwrap(); } else { r.append(0, ms, b"{}\n").unwrap(); }
     let id = r.id().to_owned();
@@ -68,7 +69,7 @@ fn record(path: &Path, ms: u64, complete: bool) -> String {
 }
 
 /// `a.takm` open with these recordings, oldest first. Downloads is an empty folder.
-fn opened(root: &TempDir, made: &[(u64, bool)]) -> (Run, PathBuf, Vec<String>) {
+pub(super) fn opened(root: &TempDir, made: &[(u64, bool)]) -> (Run, PathBuf, Vec<String>) {
     let dir = root.join("w");
     takes(&dir);
     let path = dir.join("a.takm");
@@ -80,13 +81,13 @@ fn opened(root: &TempDir, made: &[(u64, bool)]) -> (Run, PathBuf, Vec<String>) {
 }
 
 fn list_state(run: &mut Run) -> Value { run.app.live_view(&Default::default(), 0., &run.ctx).unwrap()["recording_list"].clone() }
-fn list_rect(run: &Run) -> Rect { run.app.action_log.recordings.list.rect.expect("list is open") }
+pub(super) fn list_rect(run: &Run) -> Rect { run.app.action_log.recordings.list.rect.expect("list is open") }
 fn is_open(run: &Run) -> bool { run.app.action_log.recordings.list.open }
 fn name(run: &Run, index: usize) -> String { format!("Recording {}", run.app.active_recordings().unwrap()[index].number) }
 fn bar_top(run: &Run) -> f32 { let _ = run; SIZE[1] - 22. }
 
 /// No two texts of a set touch, and every one lies in the area.
-fn tidy(texts: &Texts, area: Rect) {
+pub(super) fn tidy(texts: &Texts, area: Rect) {
     for (n, (a, r)) in texts.iter().enumerate() {
         assert!(area.expand(1.).contains_rect(*r), "{a:?} {r:?} leaves {area:?}");
         for (b, s) in &texts[n + 1..] { assert!(!r.shrink(0.5).intersects(s.shrink(0.5)), "{a:?} {r:?} over {b:?} {s:?}"); }
@@ -101,6 +102,7 @@ fn bar_list_place_and_rows() {
     let button = before.at("Recordings 4");
     let comments = before.at("Comments 0");
     assert!((button.left() - comments.right() - 16.).abs() < 1.5, "{comments:?} {button:?}");
+    assert!((comments.left() - before.at("100 Hz").right() - 16.).abs() < 1.5 && (before.at("100 Hz").left() - before.at("Empty").right() - 16.).abs() < 1.5);
     assert!((before.at("Watch").left() - button.right() - 7. - 14. - 4. - 19.).abs() < 1.5);
     assert_eq!(list_state(&mut run), json!({"open": false, "old_logs_open": false}));
     click_text(&mut run, "Recordings 4");
@@ -108,7 +110,7 @@ fn bar_list_place_and_rows() {
     let out = show(&mut run);
     assert_eq!(list_state(&mut run), json!({"open": true, "old_logs_open": false}));
     let rect = list_rect(&run);
-    assert_eq!((rect.width(), rect.bottom()), (420., bar_top(&run) - 4.));
+    assert_eq!((rect.width(), rect.bottom()), (444., bar_top(&run) - 4.));
     assert!((rect.left() - button.left() + 6.).abs() < 1.5);
     assert_eq!(rect.height(), 14. + 22. + 4. * 24. + 9. + 22.);
     let texts = out.list(&run);
@@ -119,12 +121,12 @@ fn bar_list_place_and_rows() {
     assert!((0..3).all(|n| (row(n + 1).center().y - row(n).center().y - 24.).abs() < 0.1), "newest on top");
     let lengths: Vec<_> = ["00:17", "01:24", "00:48", "03:05"].map(|s| out.at(s)).into();
     for (n, r) in lengths.iter().enumerate() {
-        assert!((r.right() - rect.right() + 17.).abs() < 1.5, "{r:?}");
+        assert!((r.right() - rect.right() + 41.).abs() < 1.5, "{r:?}");
         assert!((r.center().y - row(n).center().y).abs() < 2.);
     }
     let starts: Vec<_> = texts.iter().filter(|t| t.0.starts_with("20")).map(|t| t.1).collect();
     assert_eq!(starts.len(), 4);
-    assert!(starts.iter().all(|r| (r.left() - rect.right() + 7. + 170.).abs() < 1.5), "{starts:?}");
+    assert!(starts.iter().all(|r| (r.left() - rect.right() + 31. + 170.).abs() < 1.5), "{starts:?}");
     let cut = out.at("끝이 잘렸어요");
     // The fonts of a plain test context differ in height.
     assert!((cut.center().y - row(2).center().y).abs() < 5. && cut.left() > row(2).right(), "{cut:?} {:?}", row(2));
@@ -357,7 +359,7 @@ fn bar_while_recording_and_just_stopped() {
     // The recorder writes its first part after five seconds.
     assert!(wait(&mut run, "part", |a| a.active_recordings().is_some_and(|r| r.len() == 2)));
     let out = show(&mut run);
-    assert!(out.has("Recordings 1") && out.texts.iter().any(|t| t.0.starts_with("● Recording 0")), "red sign and old count");
+    assert!(out.has("Recordings 2") && out.texts.iter().any(|t| t.0.starts_with("● Recording 0")), "red sign, counted from its first part");
     assert_eq!(out.fill_at(out.at("Watch")), crate::ui::explorer::BUTTON_BG);
     run.app.toggle_action_log(&ctx);
     assert!(wait(&mut run, "stop", |a| a.action_log.recordings.saved.is_some() && a.active_recordings().is_some_and(|r| r.len() == 2 && r[0].complete)));
@@ -449,7 +451,8 @@ fn bar_note_names_the_other_file() {
     assert_eq!(out.fill_at(out.at("Watch")), Color32::WHITE);
 }
 
-/// The count, white `Watch` and the note come in the same frame, short recording or long.
+/// White `Watch` and the note come in the same frame. So does the count, unless a first part of the
+/// recording was in the list before.
 #[test]
 fn bar_stop_changes_all_at_once() {
     let root = TempDir::new("bar_once");
@@ -466,8 +469,9 @@ fn bar_stop_changes_all_at_once() {
             let out = draw(&mut run, SIZE, vec![], 1. / 60.);
             let (old, new) = (out.has(&format!("Recordings {n}")), out.has(&format!("Recordings {}", n + 1)));
             let white = out.has("Watch") && out.fill_at(out.at("Watch")) == Color32::WHITE;
-            assert!(old != new && new == white && new == out.has(bar::SAVED_HERE), "{what}: old {old} new {new} white {white}");
-            if new { break; }
+            assert!(old != new && white == out.has(bar::SAVED_HERE) && new == (white || long), "{what}: old {old} new {new} white {white}");
+            assert!(!out.has("끝이 잘렸어요"));
+            if white { break; }
             assert!(begun.elapsed().as_secs() < 20, "{what}");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -693,24 +697,208 @@ fn bar_first_click_opens() {
     }
 }
 
-/// `Comments` arrives before it while the button is down. The item moves, the click still counts.
+/// The same with Comments that are read late: before, between and after press and release, or never.
+/// 1,620 first clicks that move and press in one frame, 1,620 that press in the next. None lost.
 #[test]
-fn bar_click_survives_a_new_item() {
-    let root = TempDir::new("bar_moved");
+fn bar_first_click_with_late_comments() {
+    let counts = tak_core::test_support::lanes(6, |lane| {
+        let root = TempDir::new("bar_late");
+        let dir = root.join("w");
+        takes(&dir);
+        for _ in 0..3 { record(&dir.join("a.takm"), 1000, true); }
+        let (mut clicks, mut lost, mut waited, mut came) = (0, vec![], 0, 0);
+        for round in (0..120).filter(|r| r % 6 == lane) {
+            let moves_first = round >= 60;
+            for (frames_before, apart, step) in [0, 1, 5].into_iter().flat_map(|f| [0, 1, 4].into_iter().flat_map(move |a| [0., 1. / 60., 0.4].map(|s| (f, a, s)))) {
+                let ctx = egui::Context::default();
+                let app = TakViewerApp::build(&ctx, None, vec![dir.join("a.takm")], None, None);
+                let mut run = Run { ctx, app, t: 10. };
+                run.app.action_log.recordings.list.root = Some(root.join("logs"));
+                // Frames from the first one that knows the recordings to the one that gets the Comments.
+                // `Comments …` comes after 0.3 s, which is 18 frames.
+                let mut late = [0, 1, 2, 5, 10, 17, 18, 19, 20, 22, 25, usize::MAX][round / 6 % 10 + usize::from(round % 7 == 0) * 2];
+                let (mut held, mut never) = (None, None);
+                let mut places = vec![];
+                let mut frame = |run: &mut Run, events: Vec<Event>, dt: f64| {
+                    let view = &mut run.app.views[0];
+                    if held.is_none() && never.is_none() {
+                        held = view.comments_rx.take();
+                        if held.is_some() { let (tx, rx) = std::sync::mpsc::channel(); never = Some(tx); view.comments_rx = Some(rx); }
+                    }
+                    if run.app.active_recordings().is_some() {
+                        if late == 0 { if let Some(rx) = held.take() { run.app.views[0].comments_rx = Some(rx); } }
+                        late = late.saturating_sub(usize::from(late != usize::MAX));
+                    }
+                    let out = draw(run, SIZE, events, dt);
+                    let at = out.all("Recordings 3").first().copied();
+                    if let Some(r) = at { places.push((r, out.at("Watch"), out.has("Comments …"))); }
+                    at
+                };
+                let begun = Instant::now();
+                let at = loop {
+                    if let Some(r) = frame(&mut run, vec![], 1. / 60.) { break r.center(); }
+                    assert!(begun.elapsed().as_secs() < 20);
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                for _ in 0..frames_before { frame(&mut run, vec![], 1. / 60.); }
+                if moves_first { frame(&mut run, vec![Event::PointerMoved(at)], 1. / 60.); }
+                let arrived = Event::PointerMoved(at);
+                if apart == 0 {
+                    frame(&mut run, vec![arrived, press(at, true), press(at, false)], step);
+                } else {
+                    frame(&mut run, vec![arrived, press(at, true)], step);
+                    for _ in 1..apart { frame(&mut run, vec![], 1. / 60.); }
+                    frame(&mut run, vec![press(at, false)], step);
+                }
+                clicks += 1;
+                if !is_open(&run) { lost.push((round, frames_before, apart, step)); }
+                for _ in 0..12 { frame(&mut run, vec![], 1. / 60.); }
+                // From the frame before the pointer came.
+                let under = &places[frames_before..];
+                assert!(under.iter().all(|p| (p.0, p.1) == (under[0].0, under[0].1)), "moved: {under:?}");
+                waited += usize::from(places[0].2);
+                came += usize::from(places[0].2 && !places.last().unwrap().2);
+            }
+        }
+        (clicks, lost, waited, came)
+    });
+    println!("{counts:?}");
+    assert_eq!(counts.iter().map(|c| c.0).sum::<usize>(), 3240);
+    let lost: Vec<_> = counts.iter().flat_map(|c| &c.1).collect();
+    assert!(lost.is_empty(), "{} lost: {lost:?}", lost.len());
+    assert!(counts.iter().map(|c| c.2).sum::<usize>() > 500 && counts.iter().map(|c| c.3).sum::<usize>() > 300, "Comments did come late: {counts:?}");
+}
+
+fn bar_texts(run: &mut Run, size: [f32; 2], events: Vec<Event>) -> Texts {
+    draw(run, size, events, 0.);
+    draw(run, size, vec![], 0.);
+    let area = Rect::from_min_max(Pos2::new(0., size[1] - 22.), Pos2::new(size[0], size[1]));
+    let texts = draw(run, size, vec![], 0.).inside(area);
+    tidy(&texts, area);
+    texts
+}
+
+fn left_of(texts: &Texts, text: &str) -> Option<f32> { texts.iter().find(|t| t.0 == text).map(|t| t.1.left()) }
+
+/// 16 between the texts up to `Recordings N`, as in v0.137.0.
+fn normal(texts: &Texts) {
+    let end = texts.iter().position(|t| t.0.starts_with("Recordings ")).expect("in the bar");
+    // The ink of `…` ends 2 before its room.
+    for pair in texts[..=end].windows(2) { assert!((pair[1].1.left() - pair[0].1.right() - 16.).abs() < 3., "{texts:?}"); }
+    assert!((texts[0].1.left() - 10.).abs() < 1.5, "{texts:?}");
+}
+
+/// Under the pointer nothing that comes or goes by itself moves the two items. Away from it the bar
+/// has its normal spacing in the same state, without a gap.
+#[test]
+fn bar_items_keep_their_place() {
+    let root = TempDir::new("bar_place");
     let (mut run, _, _) = opened(&root, &[(1000, true)]);
-    let after = show(&mut run).at("Recordings 1");
-    let target = run.app.views[0].comments.target.take();
-    let out = show(&mut run);
-    let before = out.at("Recordings 1");
-    assert!(!out.has("Comments 0") && before.left() < after.left());
-    let at = Pos2::new(after.left() - 3., after.center().y);
-    assert!(at.x < before.right() + 20., "both places hold the pointer: {before:?} {after:?}");
-    draw(&mut run, SIZE, vec![Event::PointerMoved(at)], 0.5);
-    draw(&mut run, SIZE, vec![press(at, true)], 1. / 60.);
-    run.app.views[0].comments.target = target;
-    assert!(show(&mut run).has("Comments 0"));
-    draw(&mut run, SIZE, vec![press(at, false)], 1. / 60.);
+    assert!(wait(&mut run, "comments", |a| a.views[0].comments.target.is_some()));
+    let target = run.app.views[0].comments.target.clone();
+    let t = run.t;
+    let states: Vec<(&str, Box<dyn Fn(&mut TakViewerApp)>)> = vec![
+        ("refused", Box::new(|a| a.views[0].comments.target = Some(Err("읽을 수 없어요.".into())))),
+        ("saving", Box::new(|a| a.views[0].comments.pending = 1)),
+        ("saved", Box::new(move |a| a.views[0].comments.saved_at = Some(t))),
+        ("not saved", Box::new(|a| a.views[0].comments.failed = Some("디스크가 가득 찼어요.".into()))),
+        ("short note", Box::new(move |a| a.takm_note = Some(("짧아요.".into(), t)))),
+        ("long note", Box::new(move |a| a.takm_note = Some(("행동 기록을 저장할 수 없어요. 파일을 다른 프로그램이 쓰고 있어요. 파일을 닫고 다시 녹화해 주세요.".into(), t)))),
+        ("progress", Box::new(|a| a.views[0].set_take_progress(crate::storage::take_progress::State(Some(1)), 0))),
+        ("update", Box::new(|a| a.updater.set_updating(true))),
+    ];
+    let clear = |a: &mut TakViewerApp| {
+        let c = &mut a.views[0].comments;
+        (c.target, c.pending, c.saved_at, c.failed) = (target.clone(), 0, None, None);
+        a.takm_note = None;
+        a.views[0].set_take_progress(crate::storage::take_progress::State(Some(0)), 0);
+        a.updater.set_updating(false);
+    };
+    let mut shorter = 0;
+    for width in (200..=1600).step_by(20) {
+        let size = [width as f32, 700.];
+        clear(&mut run.app);
+        let plain = bar_texts(&mut run, size, vec![Event::PointerGone]);
+        normal(&plain);
+        let x = |t: &Texts| (left_of(t, "Recordings 1"), left_of(t, "Watch"));
+        for (what, set) in &states {
+            clear(&mut run.app);
+            let first = bar_texts(&mut run, size, vec![Event::PointerGone]);
+            assert_eq!(first, plain, "{width} {what}: back to the same");
+            let at = Pos2::new(left_of(&plain, "Recordings 1").unwrap() + 20., 690.);
+            draw(&mut run, size, vec![Event::PointerMoved(at)], 0.);
+            set(&mut run.app);
+            // The change is there in the first frame that has the pointer, too.
+            let held = bar_texts(&mut run, size, vec![]);
+            assert_eq!(x(&held), x(&plain), "{width} {what}: {held:?}");
+            let away = bar_texts(&mut run, size, vec![Event::PointerGone]);
+            normal(&away);
+            shorter += usize::from(held != away);
+            // It was cleared while the pointer is there: the same place again.
+            draw(&mut run, size, vec![Event::PointerMoved(Pos2::new(x(&away).0.unwrap() + 20., 690.))], 0.);
+            clear(&mut run.app);
+            assert_eq!(x(&bar_texts(&mut run, size, vec![])), x(&away), "{width} {what} ends");
+        }
+    }
+    assert!(shorter > 200, "{shorter}");
+}
+
+/// Another file: its own layout at once, but not between press and release. Another width too. The
+/// open list holds the place without the pointer, and texts stay true for as long as it takes.
+#[test]
+fn bar_place_ends_with_the_file_or_the_window() {
+    let root = TempDir::new("bar_ends");
+    let (mut run, path, _) = opened(&root, &[(1000, true); 9]);
+    let other = path.with_file_name("a_much_longer_name_than_that.takm");
+    std::fs::copy(&path, &other).unwrap();
+    let ctx = run.ctx.clone();
+    run.app.open_side(&ctx, other);
+    run.settle(mods(0));
+    run.app.activate(1);
+    assert!(wait(&mut run, "b", |a| a.active_recordings().is_some_and(|r| r.len() == 9) && a.views[1].comments.target.is_some()));
+    let place = |run: &mut Run, events| left_of(&bar_texts(run, SIZE, events), "Recordings 9").unwrap();
+    let long = place(&mut run, vec![Event::PointerGone]);
+    run.app.activate(0);
+    let short = place(&mut run, vec![Event::PointerGone]);
+    assert!(long > short + 100.);
+    let at = Pos2::new(short + 10., 950.);
+    assert_eq!(place(&mut run, vec![Event::PointerMoved(at)]), short);
+    run.app.activate(1);
+    assert_eq!(place(&mut run, vec![]), long, "another file");
+    run.app.activate(0);
+    assert_eq!(place(&mut run, vec![Event::PointerMoved(at)]), short);
+    draw(&mut run, SIZE, vec![press(at, true)], 0.);
+    run.app.activate(1);
+    assert_eq!(place(&mut run, vec![]), short, "the button is down");
+    draw(&mut run, SIZE, vec![press(at, false)], 0.);
     assert!(is_open(&run));
+    run.app.action_log.recordings.list.open = false;
+    run.app.activate(0);
+    place(&mut run, vec![Event::PointerGone]);
+
+    // Hours later the number is right, `Watch` stands where it was.
+    let watch = |run: &mut Run| left_of(&bar_texts(run, SIZE, vec![]), "Watch").unwrap();
+    draw(&mut run, SIZE, vec![Event::PointerMoved(at)], 0.);
+    let before = watch(&mut run);
+    record(&path, 1000, true);
+    assert!(wait(&mut run, "ten", |a| a.active_recordings().is_some_and(|r| r.len() == 10)));
+    // `wait` draws a window of another size.
+    bar_texts(&mut run, SIZE, vec![Event::PointerGone]);
+    assert!(watch(&mut run) > before + 3.);
+
+    // The open list holds the place. The pointer is on the list, not on the bar.
+    click_text(&mut run, "Recordings 10");
+    let x = left_of(&bar_texts(&mut run, SIZE, vec![Event::PointerMoved(Pos2::new(700., 300.))]), "Recordings 10").unwrap();
+    run.app.updater.set_updating(true);
+    let texts = bar_texts(&mut run, SIZE, vec![]);
+    assert_eq!(left_of(&texts, "Recordings 10"), Some(x));
+    run.app.action_log.recordings.list.open = false;
+    let texts = bar_texts(&mut run, SIZE, vec![]);
+    assert!(left_of(&texts, "Recordings 10").unwrap() > x + 40. && texts.iter().any(|t| t.0 == "Updating…"));
+    normal(&texts);
+    // A narrower window while the pointer is there.
+    bar_texts(&mut run, SIZE, vec![Event::PointerMoved(Pos2::new(x + 10., 950.))]);
+    for width in [600., 400., 260.] { normal(&bar_texts(&mut run, [width, 960.], vec![])); }
 }
 
 /// The replay shows the bar and the list of that moment, not what the file holds today.
@@ -780,6 +968,56 @@ fn bar_replay_shows_the_recorded_moment() {
         assert!(t.iter().any(|t| t.starts_with("Comments")));
         assert!(!t.iter().any(|t| t == "Watch" || t.starts_with("Recordings ") || t.contains("OLD LOGS")), "{t:?}");
     }
+}
+
+/// `-- bar_away_pictures {out}/bar_away` saves the bar with the pointer elsewhere, in every state.
+#[test]
+fn bar_away_pictures() {
+    let Some(out) = std::env::args().find(|s| s.ends_with("/bar_away")).map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&out).unwrap();
+    let root = TempDir::new("bar_away");
+    let dir = root.join("w");
+    takes(&dir);
+    record(&dir.join("a.takm"), 1000, true);
+    let ctx = egui::Context::default();
+    let app = TakViewerApp::build(&ctx, None, vec![dir.join("a.takm")], None, None);
+    let mut run = Run { ctx, app, t: 10. };
+    run.app.action_log.recordings.list.root = Some(root.join("logs"));
+    let mut textures = soft_render::Textures::default();
+    let begun = Instant::now();
+    // The first frames bring the letters.
+    while run.app.active_recordings().is_none() || run.app.views[0].comments.target.is_none() {
+        assert!(begun.elapsed().as_secs() < 20);
+        textures.set(&draw(&mut run, SIZE, vec![], 1. / 60.).output.textures_delta);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut lines = String::new();
+    for state in ["plain", "saving", "saved", "not_saved", "note", "progress", "update", "list_open"] {
+        let t = run.t;
+        let a = &mut run.app;
+        a.views[0].comments.pending = usize::from(state == "saving") as _;
+        a.views[0].comments.saved_at = (state == "saved").then_some(t);
+        a.views[0].comments.failed = (state == "not_saved").then(|| "디스크가 가득 찼어요.".into());
+        a.takm_note = (state == "note").then(|| ("파일을 다른 프로그램이 쓰고 있어요. 파일을 닫고 다시 해 주세요.".into(), t));
+        a.views[0].set_take_progress(crate::storage::take_progress::State(Some(i64::from(state == "progress"))), 0);
+        a.updater.set_updating(state == "update");
+        a.action_log.recordings.list.open = state == "list_open";
+        for width in [1920., 700.] {
+            let size = [width, 700.];
+            for n in 0..4 {
+                let d = draw(&mut run, size, vec![Event::PointerGone], 0.);
+                textures.set(&d.output.textures_delta);
+                if n < 3 { continue; }
+                let area = Rect::from_min_max(Pos2::new(0., 678.), Pos2::new(width, 700.));
+                for (text, r) in d.inside(area) { lines += &format!("{state} {width} {text} {:.2} {:.2}\n", r.left(), r.right()); }
+                let prims = run.ctx.tessellate(d.output.shapes, 1.);
+                let px = size.map(|s| s as usize);
+                let image = soft_render::paint(&prims, &mut textures, px, 1., Color32::BLACK);
+                crate::pictures::shot::save_png(&out.join(format!("{state}_{width}.png")), px[0], px[1], &crate::pictures::pixels::rgba_bytes(&image)).unwrap();
+            }
+        }
+    }
+    std::fs::write(out.join("texts.txt"), lines).unwrap();
 }
 
 /// `-- bar_pictures {out}/bar_pictures` saves the drawn states as PNG.

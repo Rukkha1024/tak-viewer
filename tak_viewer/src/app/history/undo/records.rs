@@ -396,6 +396,10 @@ impl Folders {
 #[derive(Clone)]
 pub(in crate::app) enum Part {
     Progress(crate::storage::take_progress::Pick),
+    /// A recording deleted from its file. A worker takes it out and puts it back.
+    /// `file` is the TAKM with the recording, also for a view of the TAK beside it. `real` is its
+    /// address on the disk, since a file opened again can go by another spelling.
+    Recording { file: PathBuf, real: PathBuf, deletion: Arc<crate::app::history::watch::delete::Deletion> },
     /// An EXPLORER file change; undoing it runs `file_ops::undo` on this record.
     Files(Arc<crate::app::files::file_ops::Change>),
     CommentTypes(crate::model::comment_types::Change),
@@ -467,8 +471,8 @@ fn split_content(parts: Vec<Part>) -> (Vec<Part>, Vec<Part>) {
 }
 
 impl Part {
-    /// Marker data or a Comment: the change belongs to a file, whichever view shows it.
-    pub(super) fn changes_file_content(&self) -> bool { matches!(self.inner(), Part::MarkerEdit { .. } | Part::Comment { .. }) }
+    /// Marker data, a Comment or a recording: the change belongs to a file, whichever view shows it.
+    pub(super) fn changes_file_content(&self) -> bool { matches!(self.inner(), Part::MarkerEdit { .. } | Part::Comment { .. } | Part::Recording { .. }) }
 
     fn action_log(&self, app: &TakViewerApp) -> LoggedPart {
         if let Part::Comment { file, change: Change::DeletedMany(rows), .. } = self.inner() {
@@ -563,6 +567,8 @@ impl Part {
             Part::Progress(pick) => pair("progress", "Changed take progress", json!({
                 "file": path_text(pick.target.path()), "before": pick.before.label(), "after": pick.after.label(),
             })),
+            // The number only: the id would bring something of it back into the file.
+            Part::Recording { deletion, .. } => pair("recordings", "Deleted a recording", json!({"recordings": deletion.number()})),
             Part::Files(change) => pair("explorer_file", &change.log_label(), change.log_details()),
             Part::CommentTypes(change) => pair("comment_types", "Changed Comment type settings", values(json!(change.before.rows()), json!(change.after.rows()))),
             Part::Layout { before, after } => {
@@ -681,6 +687,7 @@ impl Part {
             | Part::Folds { file, .. }
             | Part::GraphCells { file, .. }
             | Part::Comment { file, .. }
+            | Part::Recording { file, .. }
             | Part::MarkerEdit { file, .. } => Some(file),
             _ => None,
         }
@@ -760,6 +767,7 @@ impl Part {
             Part::Comment { .. } => "comment",
             Part::MarkerEdit { .. } => "marker_edit",
             Part::Progress(_) => "progress",
+            Part::Recording { .. } => "recording",
             Part::Files(_) => "files",
             Part::CommentTypes(_) => "comment_types",
             Part::Layout { .. } | Part::ViewTransfer(_) => "layout",
@@ -879,6 +887,11 @@ impl History {
         for part in self.undo.iter_mut().chain(&mut self.redo).flatten() {
             match part.inner_mut() {
                 Part::Frame { file, .. } | Part::Selection { file, .. } | Part::Comment { file, .. } if file == old => *file = new.to_path_buf(),
+                Part::Recording { file, real, .. } if file == old || (edits_of.is_some() && real == old) => {
+                    *file = new.to_path_buf();
+                    // Save As. Another spelling is the same file.
+                    if edits_of.is_some() { *real = new.to_path_buf(); }
+                }
                 Part::MarkerEdit { file, patch, .. } if file == old && edits_of.is_none_or(|id| patch.document_id() == id) => *file = new.to_path_buf(),
                 _ => {}
             }
@@ -945,6 +958,7 @@ impl History {
             Part::Comment { .. } => "Comment",
             Part::MarkerEdit { .. } => "MarkerEdit",
             Part::Progress(_) => "Progress",
+            Part::Recording { .. } => "Recording",
             Part::Files(_) => "Files",
             Part::CommentTypes(_) => "Comment types",
             Part::Layout { .. } => "Layout",

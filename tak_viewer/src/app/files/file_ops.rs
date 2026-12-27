@@ -188,7 +188,7 @@ impl TakViewerApp {
         if self.no_persist {
             return Err("명령 실행은 파일을 바꾸지 않아요.".into());
         }
-        if self.file_job.is_some() || self.takm_job.is_some() || self.progress_job.is_some() || self.dirty_prompt.is_some() {
+        if self.file_job.is_some() || self.takm_job.is_some() || self.progress_job.is_some() || self.recording_job() || self.dirty_prompt.is_some() {
             return Err("진행 중인 작업이 끝난 뒤 다시 해 주세요.".into());
         }
         if files.is_empty() { return Ok(Vec::new()); }

@@ -430,16 +430,21 @@ tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
 
 ### Read an action log
 
-Turn on View → Record my actions in the window. Turn it off, then click `Watch` in the status bar to play the newest recording. `Recordings N` beside it lists all recordings of this file and old Downloads logs. The recording is in the open TAKM. The log marks live commands separately from shortcuts and clicks. Reading the window state or repeating a request ID adds no action.
+Turn on View → Record my actions in the window. Turn it off, then click `Watch` in the status bar to play the newest recording. `Recordings N` beside it lists all recordings of this file and old Downloads logs. × at the end of a row deletes it, `Undo` or Ctrl+Z brings it back. The recording is in the open TAKM. The log marks live commands separately from shortcuts and clicks. Reading the window state or repeating a request ID adds no action.
 
 ```text
 tak_viewer.exe --read-actions FILE.takm [--recording N] [--all] [--json]
 tak_viewer.exe --read-actions actions.jsonl [--all] [--json]
 tak_viewer.exe --read-actions actions.jsonl --counts [--json]
 tak_viewer.exe --read-actions actions.jsonl --at 1250 [--json]
+tak_viewer.exe --remove-recording FILE.takm N[,N…] [--dry-run] [--json]
 ```
 
-The oldest recording is 1 and every recording keeps its number. Omit `--recording` for the newest. Before the numbers were fixed, 1 meant the newest. Read one [action log](../docs/cli-outputs.md#action-log) without opening a window or writing files. Rows show elapsed minutes, seconds and tenths, who ran the action, how and what happened. JSON keeps the original fields. Format 1 gives unknown sources even when keys were down. A cut last line gives a warning.
+The oldest recording is 1 and every recording keeps its number. Omit `--recording` for the newest. Before the numbers were fixed, 1 meant the newest.
+
+Remove recordings for good with `--remove-recording`. Their cuts, zooms and hidden shortcuts go too. Markers, Comments, Progress, other recordings and all numbers stay. Try `--dry-run` first, nothing brings a recording back. In the window use × in the `Recordings N` list, which has Undo. Close its replay window before. Copies of the file keep the recording.
+
+ Read one [action log](../docs/cli-outputs.md#action-log) without opening a window or writing files. Rows show elapsed minutes, seconds and tenths, who ran the action, how and what happened. JSON keeps the original fields. Format 1 gives unknown sources even when keys were down. A cut last line gives a warning.
 
 Read playback start and stop separately. The first row shows who started playback. The last shows what stopped it when known. Use `--all --json` to see the original events, including recording boundaries, gesture starts, paths, state and notices.
 

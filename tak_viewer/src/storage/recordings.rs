@@ -23,8 +23,8 @@ pub(crate) fn open(path: &Path, choice: Option<&str>) -> Result<(Box<dyn Read>, 
 }
 
 /// The numbers that can be asked for, after a script used one that is not there.
-fn missing(list: &[actions::Info]) -> String {
+pub(crate) fn missing(list: &[actions::Info]) -> String {
     if list.is_empty() { return "이 파일에는 녹화가 없어요.".into(); }
     let numbers: Vec<_> = list.iter().rev().map(|i| i.number.to_string()).collect();
-    format!("선택한 녹화가 없어요. 이 파일에 있는 녹화 번호는 {}이에요.", numbers.join(", "))
+    format!("선택한 녹화가 없어요. 이 파일에 있는 녹화 번호 {}", numbers.join(", "))
 }

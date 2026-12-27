@@ -3,6 +3,7 @@ use super::*;
 mod action_store;
 mod recording_edits;
 mod recording_numbers;
+mod recording_remove;
 mod final_store;
 use crate::edit::{AffectedFrames, EditDocument, EditPatch, EditResult, EditSelection, TrackChange};
 use std::sync::{Arc, mpsc};

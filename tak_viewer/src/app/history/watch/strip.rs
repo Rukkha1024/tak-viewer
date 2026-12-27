@@ -27,7 +27,7 @@ impl Strip {
                 let size=player_size(&timeline);
                 let mut p=Player::new(&inner,Recording {
                     path,files,edits,timeline,stamps:Default::default(),warning:String::new(),
-                    studio:Studio::new(vec![],0.,size),storage:String::new(),revision:0,id:None,writable:false,
+                    studio:Studio::new(vec![],0.,size),storage:String::new(),revision:0,id:None,in_use:None,writable:false,
                 });
                 let mut textures=crate::soft_render::Textures::default();
                 while let Ok(i)=rx.recv() {

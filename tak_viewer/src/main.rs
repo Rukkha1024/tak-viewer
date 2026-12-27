@@ -188,6 +188,9 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--read-actions") {
         std::process::exit(command::read_actions::run(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("--remove-recording") {
+        std::process::exit(command::remove_recording::run(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--summary") {
         std::process::exit(summary_command::run(&args[2..], workspace::resolve_path));
     }
@@ -490,6 +493,7 @@ fn usage() -> String {
         BENCH_USAGE,
         &bench_load_usage,
         command::read_actions::USAGE,
+        command::remove_recording::USAGE,
         "Watch a recording: tak_viewer --watch-actions LOG_OR_TAKM [--recording N]",
         "Action log demo: tak_viewer --action-log-demo TAKE OUT_DIR",
         "tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json\nDevice screenshot or benchmark: --device-chain DEVICE=CHAIN (repeat) --device-open DEVICE --device-bypass\nDevice grid: --device-grid CxR --device-cells CELLS --device-list folded --device-fill DEVICE --channel-names NAMES --device-drag DEVICE:CELL --device-pane-size WxH",

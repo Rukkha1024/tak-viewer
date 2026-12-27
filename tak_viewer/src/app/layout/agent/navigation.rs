@@ -168,6 +168,7 @@ impl TakViewerApp {
         if request.exit && self.progress_job.is_some() {
             return Err("진행 상태를 저장하고 있어요.".into());
         }
+        if request.exit && self.recording_job() { return Err(crate::app::history::watch::delete::BUSY.into()); }
         self.check_live_removal(request)?;
         request.check_deadline()?;
         if let Some((path, identity)) = &resolved {

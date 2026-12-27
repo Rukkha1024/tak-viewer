@@ -893,6 +893,9 @@ impl Updater {
         matches!(self.state, State::Building(_)) || matches!(preview, Some(Preview::Progress | Preview::Download))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_updating(&mut self, on: bool) { self.state = if on { State::Building("test") } else { State::Idle }; }
+
     /// Returns true only after the worker has launched the replacement.
     pub(crate) fn poll(&mut self) -> bool {
         let Some(worker) = &self.worker else {

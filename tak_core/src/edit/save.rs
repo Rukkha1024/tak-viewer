@@ -18,6 +18,8 @@ mod reuse_tests;
 #[cfg(test)]
 mod timing_probe;
 mod progress;
+mod recordings;
+pub use recordings::{remove_recordings, restore_recordings, Refused, Removed, Swapped};
 pub use progress::{save_bound_progress, save_progress, ProgressSaved, ProgressSource};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -521,6 +523,9 @@ impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0);
 // Both writers own their temporary file, even on a failed recheck. Only the
 // caller decides when to back up, sync the directory and restore on failure.
 fn save_temp(path: &Path, suffix: &str) -> Result<(Temp, PathBuf, File), EditError> {
+    new_temp(path, suffix).map_err(error)
+}
+fn new_temp(path: &Path, suffix: &str) -> std::io::Result<(Temp, PathBuf, File)> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     loop {
         let id = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -529,7 +534,7 @@ fn save_temp(path: &Path, suffix: &str) -> Result<(Temp, PathBuf, File), EditErr
         match OpenOptions::new().read(true).write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((Temp(tmp), path.with_file_name(format!("{stem}.backup")), file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(error(e)),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -604,7 +609,11 @@ fn save_verified(request: SaveRequest, records: &Records<'_>, target: Option<&De
         guard
     };
     let (mut data, source_before) = match rescue {
-        Some((rescue, list)) => (streaming::Data::from_memory(rescue, list, &request.snapshot)?, None),
+        Some((rescue, list)) => {
+            let mut data = streaming::Data::from_memory(rescue, list, &request.snapshot)?;
+            recordings::follow_file(&mut data, rescue);
+            (data, None)
+        }
         None => {
             let mut source = match records {
                 Records::Prepared(copy, _) if copy.version() == &request.expected_source

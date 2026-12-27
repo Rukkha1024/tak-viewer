@@ -4,7 +4,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::BTreeMap, io::Read};
 
 mod edits;
-mod remove;
+mod in_use;
+pub(crate) mod remove;
+pub(crate) use remove::BEHIND as MARK;
+pub use in_use::{InUse, Use, blocked, playing};
+#[cfg(test)]
+pub(crate) use in_use::used;
 pub use edits::{EditBlock, OTHER_WINDOW, read_edits, read_edits_at, write_edits, write_edits_after};
 
 const PART: usize = 1 << 20;
@@ -96,45 +101,49 @@ fn entries(text: &str) -> Vec<Info> {
     let mut exact = BTreeMap::new();
     let mut used = 0;
     comments::scan_records(text, |line| {
-        if let Some(number) = remove::marked(line) { used = used.max(number); }
-        if edits::is_edit(line) { return true; }
-        let mut known = false;
-        for line in joined(line) {
-            let whole = row(line);
-            let Some(id) = whole.as_ref().map(|r| r.id.chars().collect()).or_else(|| damaged(line)) else { continue };
-            known = true;
-            let place = whole.as_ref().and_then(|r| exact.get(r.id).copied()).unwrap_or_else(|| {
-                // Only the first row takes a number. A later row, or a damaged one, belongs to the
-                // recording with the same id but for one character.
-                let first = whole.as_ref().is_some_and(|r| r.part == 0);
-                seen.iter().position(|s| (!first || s.info.is_none()) && near(&s.id, &id)).unwrap_or_else(|| {
-                    used += 1;
-                    seen.push(Seen { id, number: used, info: None, valid: true });
-                    seen.len() - 1
-                })
-            });
-            let entry = &mut seen[place];
-            let Some(r) = whole else { continue };
-            exact.insert(r.id, place);
-            let info = entry.info.get_or_insert_with(|| Info {
-                number: entry.number, id: r.id.into(), start_ms: u64::from_str_radix(&r.id[..16], 16).unwrap(),
-                elapsed_ms: 0, parts: 0, complete: false,
-            });
-            if info.id != r.id {
-                entry.valid = false;
-                info.complete = false;
-                continue;
-            }
-            entry.valid &= !info.complete && r.part == info.parts && r.elapsed >= info.elapsed_ms;
-            info.parts += 1;
-            info.elapsed_ms = r.elapsed;
-            info.complete = entry.valid && r.end;
+        let mut known = edits::is_edit(line);
+        for piece in joined(line) {
+            if !edits::is_edit(piece) { known |= count(piece, &mut seen, &mut exact, &mut used); }
+            for (number, _) in remove::marks(text, piece) { used = used.max(number); known = true; }
         }
         known
     });
     let mut found: Vec<_> = seen.into_iter().filter_map(|s| s.info).collect();
     found.sort_by_key(|info| std::cmp::Reverse(info.number));
     found
+}
+
+/// Put one action row to its recording. False when it is none.
+fn count<'a>(line: &'a str, seen: &mut Vec<Seen>, exact: &mut BTreeMap<&'a str, usize>, used: &mut usize) -> bool {
+    let whole = row(line);
+    let Some(id) = whole.as_ref().map(|r| r.id.chars().collect()).or_else(|| damaged(line)) else { return false };
+    let place = whole.as_ref().and_then(|r| exact.get(r.id).copied()).unwrap_or_else(|| {
+        // Only the first row takes a number. A later row, or a damaged one, belongs to the
+        // recording with the same id but for one character.
+        let first = whole.as_ref().is_some_and(|r| r.part == 0);
+        seen.iter().position(|s| (!first || s.info.is_none()) && near(&s.id, &id)).unwrap_or_else(|| {
+            *used += 1;
+            seen.push(Seen { id, number: *used, info: None, valid: true });
+            seen.len() - 1
+        })
+    });
+    let entry = &mut seen[place];
+    let Some(r) = whole else { return true };
+    exact.insert(r.id, place);
+    let info = entry.info.get_or_insert_with(|| Info {
+        number: entry.number, id: r.id.into(), start_ms: u64::from_str_radix(&r.id[..16], 16).unwrap(),
+        elapsed_ms: 0, parts: 0, complete: false,
+    });
+    if info.id != r.id {
+        entry.valid = false;
+        info.complete = false;
+        return true;
+    }
+    entry.valid &= !info.complete && r.part == info.parts && r.elapsed >= info.elapsed_ms;
+    info.parts += 1;
+    info.elapsed_ms = r.elapsed;
+    info.complete = entry.valid && r.end;
+    true
 }
 
 const HEAD: &str = "@AR1,action,";
@@ -351,7 +360,7 @@ fn stamp(file: &File) -> Result<Stamp> {
     Ok(Stamp { number: file_stamp::number(file)?, time: file_stamp::of(&meta), seal: read_seal(file)? })
 }
 
-fn checked_source(file: &File) -> Result<Source> {
+pub(crate) fn checked_source(file: &File) -> Result<Source> {
     let len = file.metadata()?.len();
     if v2::is_archive(file, len)? {
         let archive = v2::Archive::open(file, len)?;
@@ -390,6 +399,7 @@ pub struct Recording {
     ended: bool,
     pending: Option<Pending>,
     reason: Option<String>,
+    _in_use: Option<InUse>,
 }
 
 impl Recording {
@@ -406,7 +416,8 @@ impl Recording {
         getrandom::fill(&mut random).map_err(|_| TakError("녹화 번호를 만들지 못했어요.".into()))?;
         let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
         let id = format!("{ms:016x}{:032x}", u128::from_be_bytes(random));
-        Ok(Self { path, id, source, checked, position: None, next: 0, elapsed: 0, total: 0, ended: false,
+        let _in_use = in_use::making(&path, &id);
+        Ok(Self { _in_use, path, id, source, checked, position: None, next: 0, elapsed: 0, total: 0, ended: false,
             pending: None, reason: None, previous: None })
     }
 
@@ -455,6 +466,7 @@ impl Recording {
             self.total += p.raw.len();
             self.elapsed = p.elapsed;
             self.ended = p.end;
+            if p.end { self._in_use = None; }
         }
         Ok(())
     }

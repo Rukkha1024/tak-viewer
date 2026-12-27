@@ -19,7 +19,7 @@ impl ProgressSource {
         Ok((source, file))
     }
 
-    fn from_file(path: PathBuf, file: &File) -> std::io::Result<Self> {
+    pub(super) fn from_file(path: PathBuf, file: &File) -> std::io::Result<Self> {
         let number = file_stamp::number(file)?;
         let created = file.metadata()?.created().ok();
         Ok(Self { path, number, created })
@@ -40,7 +40,7 @@ impl ProgressSource {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProgressSaved {
     pub path: PathBuf,
     pub source: ProgressSource,

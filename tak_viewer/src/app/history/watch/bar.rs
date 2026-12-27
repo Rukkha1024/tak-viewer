@@ -3,6 +3,7 @@ use super::*;
 use crate::model::action_source::{ActionSource, Via};
 use crate::ui::action_queue::widget_source;
 use crate::ui::explorer::{chevron, ACTIVE_SEL_BG, BUTTON_BG};
+use tak_core::takm::actions::Use;
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
 
 /// White `Watch` and its note after a stop (seconds).
@@ -13,7 +14,12 @@ const OLD_LOGS_OPEN: bool = false;
 
 /// White at 20 %. `from_white_alpha` is brighter.
 const OPEN: Color32 = Color32::from_rgba_premultiplied(51, 51, 51, 51);
-const WIDTH: f32 = 420.;
+const WIDTH: f32 = 444.;
+/// Column of × at the end of each row.
+const END: f32 = 24.;
+/// A click right after rows moved can mean another row. A second click right after the first one at
+/// the same place is a double click (seconds, as Windows counts it).
+const CALM_S: f64 = 0.5;
 const ROW: f32 = 24.;
 const HEAD: f32 = 22.;
 const LINE: f32 = 9.;
@@ -29,6 +35,12 @@ pub(in crate::app) struct Saved { pub path: PathBuf, pub id: Option<String>, pub
 /// The recorded file after the window moved on. `now` is the Save As name.
 pub(in crate::app) struct Previous { pub path: PathBuf, pub id: Option<String>, pub now: Option<PathBuf> }
 
+/// Comments that take longer than this to read show `Comments …` (seconds).
+const LATE_S: f64 = 0.3;
+
+#[derive(Clone, Copy)]
+struct Drawn { left: f32, width: f32, window: f32 }
+
 #[derive(Default)]
 pub(in crate::app) struct List {
     pub(in crate::app) open: bool,
@@ -40,6 +52,20 @@ pub(in crate::app) struct List {
     pub(super) logs: Option<Vec<Row>>,
     button: Option<Rect>,
     left: f32,
+    /// Where `Recordings N` was drawn last, of which file, and whether it must stay there now.
+    drawn: Option<Drawn>,
+    key: (Option<layout_tabs::TabId>, usize, Option<PathBuf>),
+    held: bool,
+    /// A file whose Comments are not read yet, and since when.
+    unread: Option<(usize, f64)>,
+    /// Where it opened, with the width of the window. A text that comes or goes in the bar must not
+    /// move × away under the pointer.
+    place: Option<(f32, f32)>,
+    /// Where the rows of this file were drawn, and when they last moved on their own.
+    rows: Vec<(usize, f32)>,
+    moved: f64,
+    /// The last click on × or `Undo`.
+    clicked: Option<(egui::Pos2, f64)>,
     scroll: f32,
     #[cfg(test)]
     pub(super) rect: Option<Rect>,
@@ -85,12 +111,24 @@ struct ShownList {
     /// Old logs, only while they are unfolded.
     logs: Vec<Line>,
     scroll: f32,
+    /// Numbers of recordings that left the file and still have `Undo`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted: Vec<usize>,
+    /// Numbers of rows that cannot be deleted now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    making: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    playing: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum ShownFile { None, Reading, Failed(catalog::Trouble), Rows(Vec<Line>) }
 
 impl Shown {
+    pub(in crate::app) fn in_bar(&self) -> bool { self.count.is_some() }
+
+    pub(in crate::app) fn leave_bar(&mut self) { self.count = None; }
+
     /// Names of other files that the replay leaves blank.
     pub(super) fn has_other_names(&self) -> bool {
         self.list.as_ref().is_some_and(|l| !l.previous.is_empty() || !l.logs.is_empty())
@@ -162,20 +200,32 @@ impl Recordings {
 #[derive(Clone, Copy, PartialEq, Hash)]
 enum Part { File, Previous, Logs }
 
-enum Item { Head(String), Row(Part, usize, Line, bool), Empty([&'static str; 2]), Line, Fold(String), Choose }
+enum Item { Head(String), Row(Part, usize, Line, bool, Option<Use>), Deleted(usize), Empty([&'static str; 2]), Line, Fold(String), Choose }
+
+fn delete_id(number: usize) -> egui::Id { egui::Id::new(("recording_delete", number)) }
 
 impl Item {
+    /// What the pointer can be on in a row that turns blue: the row, then its ×.
+    fn ids(&self) -> [Option<egui::Id>; 2] {
+        match self {
+            Item::Row(part, n, line, ..) => [Some(egui::Id::new(("recording_row", part, line.0, if line.0 == 0 { *n } else { 0 }))),
+                (*part == Part::File).then(|| delete_id(line.0))],
+            Item::Choose => [Some(egui::Id::new("recordings_choose")), None],
+            _ => [None, None],
+        }
+    }
+
     fn height(&self) -> f32 {
         match self {
             Item::Head(_) | Item::Fold(_) => HEAD,
-            Item::Row(..) | Item::Choose => ROW,
+            Item::Row(..) | Item::Deleted(_) | Item::Choose => ROW,
             Item::Empty(_) => EMPTY,
             Item::Line => LINE,
         }
     }
 }
 
-enum Pick { Play(Part, usize, ActionSource), Fold(ActionSource), Choose(ActionSource) }
+enum Pick { Play(Part, usize, ActionSource), Delete(usize, ActionSource), Undo(usize, ActionSource), Fold(ActionSource), Choose(ActionSource) }
 
 /// What a click on `Watch` plays.
 pub(super) struct Newest { pub path: PathBuf, pub id: Option<String>, pub tip: String }
@@ -191,20 +241,25 @@ impl ShownList {
             ShownFile::Failed(why) => items.extend([Item::Head("THIS FILE".into()), Item::Empty(["녹화를 읽을 수 없어요.", why.text()]), Item::Line]),
             ShownFile::Rows(rows) => {
                 items.push(Item::Head(format!("THIS FILE ({})", rows.len())));
+                let state = |n| if self.making.contains(&n) { Some(Use::Making) } else { self.playing.contains(&n).then_some(Use::Playing) };
+                let mut all: Vec<_> = rows.iter().enumerate()
+                    .map(|(n, line)| (line.0, Item::Row(Part::File, n, *line, !self.old_open && self.newest == Some(n), state(line.0)))).collect();
+                all.extend(self.deleted.iter().map(|&n| (n, Item::Deleted(n))));
+                all.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+                items.extend(all.into_iter().map(|(_, item)| item));
                 if rows.is_empty() { items.push(Item::Empty(["이 파일에는 녹화가 없어요.", "View → Record my actions를 누르면 녹화를 시작해요."])); }
-                items.extend(rows.iter().enumerate().map(|(n, line)| Item::Row(Part::File, n, *line, !self.old_open && self.newest == Some(n))));
                 items.push(Item::Line);
             }
         }
         if !self.previous.is_empty() {
             let name = if previous.is_empty() { String::new() } else { format!(" · {previous}") };
             items.push(Item::Head(format!("PREVIOUS FILE ({}){name}", self.previous.len())));
-            items.extend(self.previous.iter().enumerate().map(|(n, line)| Item::Row(Part::Previous, n, *line, false)));
+            items.extend(self.previous.iter().enumerate().map(|(n, line)| Item::Row(Part::Previous, n, *line, false, None)));
             items.push(Item::Line);
         }
         items.push(Item::Fold(self.old.map_or("OLD LOGS IN DOWNLOADS".into(), |n| format!("OLD LOGS IN DOWNLOADS ({n})"))));
         if self.old_open {
-            items.extend(self.logs.iter().enumerate().map(|(n, line)| Item::Row(Part::Logs, n, *line, false)));
+            items.extend(self.logs.iter().enumerate().map(|(n, line)| Item::Row(Part::Logs, n, *line, false, None)));
             items.push(Item::Choose);
         }
         items
@@ -213,17 +268,28 @@ impl ShownList {
 
 impl TakViewerApp {
     /// TAKM of the open local file.
-    fn recordings_path(&self) -> Option<PathBuf> {
+    pub(super) fn recordings_path(&self) -> Option<PathBuf> {
         let view = self.view();
         if view.remote.is_some() || !layout::live_view::ready(view) { return None; }
         recording_file(view.path()?.to_owned())
     }
 
+    /// Newest first, as the person left it: without the deleted ones, with those on their way back.
+    pub(super) fn listed_recordings(&self) -> Option<Vec<&RecordingInfo>> {
+        let gone = self.deleted_ids();
+        let mut rows: Vec<_> = self.active_recordings()?.iter().filter(|r| !gone.contains(&r.id.as_str())).collect();
+        let back = self.deleted_rows().1;
+        rows.extend(back.into_iter().filter(|b| !self.active_recordings().is_some_and(|rows| rows.iter().any(|r| r.id == b.id))));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.number));
+        Some(rows)
+    }
+
     /// Newest first. Leaves out the one still being recorded.
     fn finished_recordings(&self) -> Option<Vec<&RecordingInfo>> {
         let running = self.action_log.running_ids();
+        let gone = self.deleted_ids();
         let settling = self.action_log.recordings.settling.as_ref();
-        Some(self.active_recordings()?.iter().filter(|r| !running.contains(&r.id) && settling != Some(&r.id)).collect())
+        Some(self.active_recordings()?.iter().filter(|r| !running.contains(&r.id) && !gone.contains(&r.id.as_str()) && settling != Some(&r.id)).collect())
     }
 
     /// The newest finished recording. A cut one only when the file has no other, since another window
@@ -250,7 +316,7 @@ impl TakViewerApp {
     pub(in crate::app) fn shown_recordings(&self, now: f64) -> Shown {
         let recordings = &self.action_log.recordings;
         if let Some(shown) = &recordings.replay { return shown.clone(); }
-        let rows = self.finished_recordings();
+        let rows = self.listed_recordings();
         let newest = self.newest_recording();
         let watch = newest.as_ref().map(|n| self.saved_left(n, now) > 0.);
         let live = &recordings.list;
@@ -259,7 +325,12 @@ impl TakViewerApp {
             let next = newest.as_ref().filter(|n| Some(&n.path) == path.as_ref()).and_then(|n| n.id.as_ref());
             let lines = |rows: &[Row]| rows.iter().map(|r| r.line).collect::<Vec<_>>();
             let other = recordings.previous.as_ref().is_some_and(|p| !path.as_ref().is_some_and(|now| recordings.matches(&p.path, now)));
+            let used = self.recordings_in_use();
+            let numbers = |what| rows.iter().flatten().filter(|r| used.iter().find(|u| u.0 == r.id).is_some_and(|u| u.1 == what)).map(|r| r.number).collect();
             ShownList {
+                deleted: self.deleted_rows().0.iter().map(|r| r.number).collect(),
+                making: numbers(Use::Making),
+                playing: numbers(Use::Playing),
                 newest: rows.as_ref().and_then(|rows| rows.iter().position(|r| Some(&r.id) == next)),
                 file: match (&rows, self.active_rows()) {
                     _ if path.is_none() => ShownFile::None,
@@ -295,6 +366,30 @@ impl TakViewerApp {
         Some((name.map_or(note, |n| format!("녹화를 {}에 저장했어요.", n.to_string_lossy())), at))
     }
 
+    /// Seconds until the bar says that Comments of the active file are still being read. None: read.
+    pub(in crate::app) fn comments_late(&mut self, now: f64) -> Option<f64> {
+        let view = &self.views[self.active];
+        let unread = &mut self.action_log.recordings.list.unread;
+        if view.comments.target.is_some() { *unread = None; return None; }
+        if unread.is_none_or(|u| u.0 != view.file_id) { *unread = Some((view.file_id, now)); }
+        unread.map(|u| u.1 + LATE_S - now)
+    }
+
+    /// Where `Recordings N` must stay: the place of the last frame, while the pointer is on the bar or
+    /// a press that began there is down, or the list is open. Never with another width of the window.
+    pub(in crate::app) fn held_place(&mut self, ctx: &egui::Context, inner: Rect, end: f32) -> Option<f32> {
+        let key = (self.layout_tabs.active_id(), self.active, self.views[self.active].path().map(Path::to_owned));
+        let bar = Rect::from_x_y_ranges(ctx.screen_rect().x_range(), inner.y_range());
+        let (over, pressed) = ctx.input(|i| (i.pointer.latest_pos().is_some_and(|p| bar.contains(p)), i.pointer.press_origin().is_some_and(|p| bar.contains(p))));
+        let live = self.action_log.recordings.replay.is_none();
+        let list = &mut self.action_log.recordings.list;
+        let same = list.key == key;
+        list.key = key;
+        list.held = live && list.drawn.is_some_and(|d| d.window == ctx.screen_rect().width() && d.left + d.width <= end)
+            && (pressed || same && (over || list.open));
+        list.drawn.filter(|_| list.held).map(|d| d.left)
+    }
+
     /// Width of both items, for the bar to keep free.
     pub(in crate::app) fn recording_room(&self, ui: &egui::Ui, shown: &Shown) -> f32 {
         let Some(count) = shown.count else { return 0. };
@@ -307,9 +402,13 @@ impl TakViewerApp {
         self.action_log.recordings.list.button = None;
         let Some(count) = shown.count else { return };
         let text = format!("Recordings {count}");
-        let w = 6. + width(ui, &text) + 7. + 8. + 6.;
+        let mut w = 6. + width(ui, &text) + 7. + 8. + 6.;
+        // One digit more or less must not move `Watch`. The space before the triangle takes it.
+        let list = &mut self.action_log.recordings.list;
+        if let Some(d) = list.drawn.filter(|d| list.held && (d.width - w).abs() < 8.) { w = d.width; }
         if ui.cursor().left() - 6. + w > right { return; }
         // The padding of the item lies in the space after the one before.
+        list.drawn = Some(Drawn { left: ui.cursor().left(), width: w, window: ui.ctx().screen_rect().width() });
         ui.add_space(-6.);
         // Fixed ids: an item that comes or goes before these must not lose a click half done.
         let (_, r) = ui.allocate_space(vec2(w, ui.max_rect().height()));
@@ -373,6 +472,12 @@ impl TakViewerApp {
             list.pending = None;
         }
         let (fresh, button, left) = (std::mem::take(&mut list.fresh), list.button, list.left);
+        let screen = ctx.screen_rect();
+        let left = match list.place {
+            Some((at, width)) if !replay && !fresh && width == screen.width() => at,
+            _ => { list.place = Some((left, screen.width())); left }
+        };
+        if !replay { self.poll_recordings_in_use(ctx); }
         let Some(shown) = self.shown_recordings(ctx.input(|i| i.time)).list else { return };
         let old_open = shown.old_open;
         let recordings = &self.action_log.recordings;
@@ -382,7 +487,6 @@ impl TakViewerApp {
             Part::Logs => recordings.list.logs.as_ref().and_then(|l| l.get(n)).map_or(String::new(), |r| r.name.clone()),
             _ => line.name(),
         };
-        let screen = ctx.screen_rect();
         let full = items.iter().map(Item::height).sum::<f32>() + 2. * EDGE;
         let bottom = bar.top() - 4.;
         let most = bottom - (screen.top() + TOP_FREE).min(bottom - 3. * ROW).max(screen.top());
@@ -391,6 +495,7 @@ impl TakViewerApp {
         let rect = Rect::from_min_size(pos2(left, bottom - size.y), size);
         let mut pick = None;
         let mut scroll = 0.;
+        let mut rows = Vec::new();
         egui::Area::new(egui::Id::new("recording_list")).order(egui::Order::Foreground).fixed_pos(rect.min)
             .constrain(false).fade_in(false).show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -404,13 +509,28 @@ impl TakViewerApp {
             if full > size.y { inside.spacing_mut().scroll = egui::style::ScrollStyle::thin(); }
             let mut area = egui::ScrollArea::vertical().id_salt(("recording_rows", old_open)).auto_shrink(false);
             if replay { area = area.vertical_scroll_offset(shown.scroll); }
-            let out = area.show(&mut inside, |ui| { pick = draw(ui, items, old_open, name); });
+            let out = area.show(&mut inside, |ui| { pick = draw(ui, items, old_open, &mut rows, name); });
             scroll = out.state.offset.y;
         });
         #[cfg(test)]
         { self.action_log.recordings.list.rect = Some(rect); }
         if replay { return; }
-        self.action_log.recordings.list.scroll = scroll;
+        let now = ctx.input(|i| i.time);
+        let list = &mut self.action_log.recordings.list;
+        let scrolled = std::mem::replace(&mut list.scroll, scroll) != scroll;
+        // A row that comes is no move. The others that it pushes away are.
+        let moved = rows.iter().any(|(n, y)| list.rows.iter().any(|(m, old)| m == n && (old - y).abs() > 1.));
+        if fresh { list.moved = f64::NEG_INFINITY; } else if moved && !scrolled { list.moved = now; }
+        list.rows = rows;
+        if now - list.moved < CALM_S && matches!(pick, Some(Pick::Play(..) | Pick::Delete(..) | Pick::Undo(..))) { pick = None; }
+        if matches!(pick, Some(Pick::Delete(..) | Pick::Undo(..))) {
+            // `Undo` lies where × was. Together they must not take each other back.
+            if let Some(at) = ctx.input(|i| i.pointer.interact_pos()) {
+                let again = list.clicked.is_some_and(|(last, t)| now - t < CALM_S && last.distance(at) < ROW / 2.);
+                list.clicked = Some((at, now));
+                if again { pick = None; }
+            }
+        }
         let outside = !fresh && ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())
             .is_some_and(|at| !rect.contains(at) && !button.is_some_and(|b| b.contains(at)));
         if outside { self.action_log.recordings.list.open = false; }
@@ -421,11 +541,16 @@ impl TakViewerApp {
                 self.action_log.recordings.list.old_open = open;
                 self.log_action_from(source, "recordings", "Old logs", || serde_json::json!({"open": open}));
             }
+            Some(Pick::Delete(n, source)) => {
+                let id = self.listed_recordings().and_then(|rows| Some(rows.iter().find(|r| r.number == n)?.id.clone()));
+                if let Some(id) = id { self.delete_recording(ctx, &id, source); }
+            }
+            Some(Pick::Undo(n, source)) => self.undelete_recording(ctx, n, source),
             Some(Pick::Play(part, n, source)) => {
                 let list = &self.action_log.recordings.list;
                 let row = |rows: &[Row]| rows.get(n).map(|r| (r.path.clone(), r.id.clone()));
                 let found = match part {
-                    Part::File => self.recordings_path().zip(self.finished_recordings().and_then(|r| Some(Some(r.get(n)?.id.clone())))),
+                    Part::File => self.recordings_path().zip(self.listed_recordings().and_then(|r| Some(Some(r.get(n)?.id.clone())))),
                     Part::Previous => row(&list.previous),
                     Part::Logs => list.logs.as_deref().and_then(row),
                 };
@@ -448,30 +573,42 @@ impl TakViewerApp {
 }
 
 const CUT: &str = "끝이 잘렸어요";
+const MAKING: Color32 = Color32::from_rgb(0xff, 0x64, 0x64);
+const PLAYING: Color32 = Color32::from_rgb(0x2f, 0xc0, 0xd8);
+const CLOSE_BG: Color32 = Color32::from_rgb(0x46, 0x46, 0x46);
+const CLOSE_DIM: Color32 = Color32::from_rgb(0x6f, 0x6f, 0x6f);
+const UNDO_BG: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
 
 fn dots<const N: usize>(parts: [String; N]) -> String {
     parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-fn draw(ui: &mut egui::Ui, items: Vec<Item>, old_open: bool, name: impl Fn(Part, usize, &Line) -> String) -> Option<Pick> {
+fn draw(ui: &mut egui::Ui, items: Vec<Item>, old_open: bool, rows: &mut Vec<(usize, f32)>, name: impl Fn(Part, usize, &Line) -> String) -> Option<Pick> {
     let mut pick = None;
     let w = ui.available_width();
     // One highlighted row: the one under the pointer, else what `Watch` plays.
     let pointer = ui.ctx().pointer_latest_pos().filter(|at| ui.clip_rect().contains(*at));
     let mut y = ui.cursor().top();
-    let over_row = pointer.is_some_and(|at| items.iter().any(|item| {
+    let under = |item: &Item| {
         let top = y;
         y += item.height();
-        matches!(item, Item::Row(..) | Item::Choose) && (top..y).contains(&at.y)
-    }));
+        matches!(item, Item::Row(..) | Item::Deleted(_) | Item::Choose) && pointer.is_some_and(|at| (top..y).contains(&at.y))
+    };
+    let under = items.iter().position(under);
+    // What egui calls hovered can differ from the pointer when it just left. Ask it first, once.
+    let hovered = |id| ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let over = items.iter().position(|item| item.ids().into_iter().flatten().any(hovered)).or(under);
     // Text is laid out only for what is in sight.
-    for item in items {
+    for (at, item) in items.into_iter().enumerate() {
+        let over_row = over.is_some();
+        let over = over == Some(at);
         let (_, r) = ui.allocate_space(vec2(w, item.height()));
+        if let Item::Row(Part::File, _, Line(n, ..), ..) | Item::Deleted(n) = &item { rows.push((*n, r.top())); }
         if !ui.is_rect_visible(r) { continue; }
         let response = match &item {
-            Item::Row(part, n, line, _) => ui.interact(r, egui::Id::new(("recording_row", part, line.0, if line.0 == 0 { *n } else { 0 })), Sense::click()),
+            Item::Row(..) => ui.interact(r, item.ids()[0].unwrap(), Sense::click()),
             Item::Fold(_) => ui.interact(r, egui::Id::new("recordings_old_logs"), Sense::click()),
-            Item::Choose => ui.interact(r, egui::Id::new("recordings_choose"), Sense::click()),
+            Item::Choose => ui.interact(r, item.ids()[0].unwrap(), Sense::click()),
             _ => ui.interact(r, egui::Id::new("recordings_text"), Sense::hover()),
         };
         let p = ui.painter();
@@ -495,22 +632,55 @@ fn draw(ui: &mut egui::Ui, items: Vec<Item>, old_open: bool, name: impl Fn(Part,
                 if response.clicked() { pick = Some(Pick::Fold(widget_source(&response, Via::Button))); }
             }
             Item::Choose => {
-                if response.hovered() { p.rect_filled(r, 2., ACTIVE_SEL_BG); }
-                text(r.left() + 26., y, "Choose a log…", 13., if response.hovered() { Color32::WHITE } else { theme::TEXT }, w - 34.);
+                if over { p.rect_filled(r, 2., ACTIVE_SEL_BG); }
+                text(r.left() + 26., y, "Choose a log…", 13., if over { Color32::WHITE } else { theme::TEXT }, w - 34.);
                 if response.clicked() { pick = Some(Pick::Choose(widget_source(&response, Via::Button))); }
             }
-            Item::Row(part, n, line, newest) => {
-                let on = response.hovered() || newest && !over_row;
+            Item::Deleted(n) => {
+                let button = Rect::from_min_size(pos2(r.right() - 50., y - 9.), vec2(46., 18.));
+                let undo = ui.interact(button, egui::Id::new(("recording_undo", n)), Sense::click());
+                text(r.left() + 26., y, &format!("Recording {n} deleted"), 13., theme::TEXT_DIM, button.left() - 10. - r.left() - 26.);
+                p.rect_filled(button, 2., if undo.hovered() { CLOSE_BG } else { UNDO_BG });
+                p.text(button.center(), Align2::CENTER_CENTER, "Undo", FontId::proportional(12.), theme::TEXT);
+                if undo.clicked() { pick = Some(Pick::Undo(n, widget_source(&undo, Via::Button))); }
+            }
+            Item::Row(part, n, line, newest, used) => {
+                // Old logs and other files have no ×.
+                let close = Rect::from_center_size(pos2(r.right() - 11., y), vec2(18., 18.));
+                let close = (part == Part::File).then(|| ui.interact(close, delete_id(line.0), Sense::click()));
+                let on = over || newest && !over_row;
                 let color = |c| if on { Color32::WHITE } else { c };
                 if on { p.rect_filled(r, 2., ACTIVE_SEL_BG); }
                 play_mark(p, pos2(r.left() + 10., y), color(theme::TEXT_DIM));
-                let start = r.right() - 170.;
-                let cut = if line.3 { width(ui, CUT) + 11. } else { 0. };
+                let start = r.right() - END - 170.;
+                let (mark, mark_color) = match used {
+                    Some(Use::Making) => ("녹화 중", MAKING),
+                    Some(Use::Playing) => ("보는 중", PLAYING),
+                    None => (if line.3 { CUT } else { "" }, theme::WARN),
+                };
+                let cut = if mark.is_empty() { 0. } else { width(ui, mark) + 11. };
                 let end = text(r.left() + 26., y, &name(part, n, &line), 13., color(theme::TEXT), start - 10. - cut - r.left() - 26.);
-                if line.3 { text(end + 11., y, CUT, 12., theme::WARN, cut); }
+                if !mark.is_empty() { text(end + 11., y, mark, 12., mark_color, cut); }
                 text(start, y, &stamp_text(line.1), 12., color(theme::TEXT_DIM), 115.);
-                p.text(pos2(r.right() - 10., y), Align2::RIGHT_CENTER, length(line.2), FontId::proportional(12.), color(theme::TEXT));
-                if response.clicked() { pick = Some(Pick::Play(part, n, widget_source(&response, Via::List))); }
+                p.text(pos2(r.right() - END - 10., y), Align2::RIGHT_CENTER, length(line.2), FontId::proportional(12.), color(theme::TEXT));
+                if let Some(close) = close.as_ref().filter(|c| c.clicked() && used.is_none()) {
+                    pick = Some(Pick::Delete(line.0, widget_source(close, Via::Button)));
+                }
+                if let Some(close) = close.filter(|_| over) {
+                    if close.hovered() && used.is_none() { p.rect_filled(close.rect, 2., CLOSE_BG); }
+                    let color = if used.is_some() { CLOSE_DIM } else if close.hovered() { Color32::WHITE } else { theme::TEXT };
+                    let at = Rect::from_center_size(close.rect.center(), vec2(8., 8.));
+                    p.line_segment([at.left_top(), at.right_bottom()], Stroke::new(1.2_f32, color));
+                    p.line_segment([at.right_top(), at.left_bottom()], Stroke::new(1.2_f32, color));
+                    let why = match used {
+                        Some(Use::Making) => "녹화를 멈추면 지울 수 있어요.",
+                        Some(Use::Playing) => "재생 창을 닫으면 지울 수 있어요.",
+                        None => "Delete",
+                    };
+                    close.on_hover_text(why);
+                }
+                // What is still being recorded has no end to play to.
+                if response.clicked() && used != Some(Use::Making) { pick = Some(Pick::Play(part, n, widget_source(&response, Via::List))); }
             }
         }
     }

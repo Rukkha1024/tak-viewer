@@ -6,6 +6,29 @@ use super::comment::SAVED_NOTE_S;
 
 /// Height of the status bar at the bottom of the window.
 const STATUS_H: f32 = 22.0;
+
+/// One text left of the recordings in the status bar.
+struct Left { item: &'static str, text: String, strong: bool, room: f32, cut: bool }
+
+/// Make the texts fit while the recordings keep their place. New texts wait, the state of Comments
+/// goes before their number, then the texts from the left end in `…`.
+fn shorten(left: &mut Vec<Left>, space: f32, comments: &str, wide: &dyn Fn(&str) -> f32) {
+    let over = |left: &[Left]| left.iter().map(|l| l.room + 16.0).sum::<f32>() - space;
+    if over(left) > 0.5 { left.retain(|l| l.item != "update"); }
+    if over(left) > 0.5 {
+        if let Some(l) = left.iter_mut().find(|l| l.item == "comments" && l.text.len() > comments.len()) {
+            l.text = if l.strong { format!("⚠ {comments}") } else { comments.to_owned() };
+            l.room = wide(&l.text);
+        }
+    }
+    for n in 0..left.len() {
+        let more = over(left);
+        if more <= 0.5 { return; }
+        let less = more.min(left[n].room - 30.0);
+        if less > 0.0 { left[n].room -= less; left[n].cut = true; }
+    }
+    while over(left) > 0.5 { left.pop(); }
+}
 /// Most that a note keeps free by taking the place of the file name and numbers.
 const NOTE_ROOM: f32 = 240.0;
 
@@ -359,6 +382,8 @@ impl TakViewerApp {
                 let end = ui.max_rect().right();
                 let version = format!("TAK Viewer v{}", crate::platform::version::VERSION);
                 let wide = |ui: &egui::Ui, s: &str| ui.painter().layout_no_wrap(s.to_owned(), egui::FontId::proportional(12.0), theme::STATUS_TEXT).size().x + 16.0;
+                let painter = ui.painter().clone();
+                let wide_text = move |s: &str| painter.layout_no_wrap(s.to_owned(), egui::FontId::proportional(12.0), theme::STATUS_TEXT).size().x;
                 let warnings = self.views[self.active].data.as_ref().filter(|d| !d.take.warnings.is_empty())
                     .map(|d| format!("⚠ Warnings {}", d.take.warnings.len()));
                 let comments = self.comment_status(self.active, now);
@@ -371,13 +396,25 @@ impl TakViewerApp {
                     self.ssh_note.as_ref().filter(|n| now - n.1 < 8.0),
                 ];
                 let note_room = notes.iter().flatten().map(|n| wide(ui, &n.0).min(NOTE_ROOM)).fold(0.0, f32::max);
-                let shown = self.shown_recordings(now);
+                let mut shown = self.shown_recordings(now);
+                // A normal file has both at once. Comments that take longer get a word in their place.
+                let comment_text = match self.comments_late(now).filter(|_| shown.in_bar()) {
+                    None => comment_text,
+                    Some(wait) if wait > 0.0 => {
+                        shown.leave_bar();
+                        ctx.request_repaint_after(Duration::from_secs_f64(wait + 0.01));
+                        None
+                    }
+                    Some(_) => Some("Comments …".to_owned()),
+                };
+                let here = shown.in_bar();
+                let held = self.held_place(ctx, ui.max_rect(), end).filter(|_| here);
                 let recordings = self.recording_room(ui, &shown);
                 let after_warnings = recordings + note_room + room(ui, &comment_text);
                 let keep = after_warnings + room(ui, &warnings);
-                let version_room = if ui.cursor().left() + keep + wide(ui, &version) <= end { wide(ui, &version) } else { 0.0 };
+                let used = (ui.cursor().left() + keep).max(held.map_or(0.0, |x| x + recordings + note_room));
+                let version_room = if used + wide(ui, &version) <= end { wide(ui, &version) } else { 0.0 };
                 let right = end - version_room;
-                let fits = |ui: &egui::Ui, s: &str, keep: f32| ui.cursor().left() + wide(ui, s) + keep <= right;
                 // A note takes the space that is left. egui shows a cut one in full on hover.
                 let note_label = |ui: &mut egui::Ui, s: &str, strong: bool| {
                     let room = right - ui.cursor().left();
@@ -388,52 +425,65 @@ impl TakViewerApp {
                         ui.add(egui::Label::new(line).truncate())
                     }).inner)
                 };
-                if self.updater.updating(self.update_preview()) && fits(ui, "Updating…", keep) {
-                    ui.label(text("Updating…".into()).strong());
-                }
-                if !self.ssh_status(ui) {
-                match &self.views[self.active].data {
-                    Some(d) => {
-                        let open = self.open_views();
-                        let name = self.view_label(self.active, &open).unwrap_or_else(|| d.file_name());
-                        if fits(ui, &name, keep) { ui.label(text(name).strong()); }
-                        if let Some(state) = self.view().take_progress() {
-                            if fits(ui, &state.label(), keep) { ui.label(text(state.label().into_owned())); }
-                        }
-                        let rate = format!("{} Hz", tak_core::summary::rate_text(d.take.frame_rate));
-                        if fits(ui, &rate, keep) { ui.label(text(rate)); }
-                        if (d.unit_scale - 1.0).abs() > f32::EPSILON && fits(ui, "Scale: mm to m", keep) {
-                            ui.label(text("Scale: mm to m".to_owned()));
-                        }
-                        if let Some(s) = warnings.filter(|s| fits(ui, s, after_warnings)) {
-                            let warn = egui::Label::new(text(s).strong()).sense(egui::Sense::click());
-                            let item = ui.add(warn).on_hover_text("Show read warnings").on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if item.clicked() {
-                                self.log_action_from(widget_source(&item, Via::Button), "warnings", "Show read warnings", || serde_json::Value::Null);
-                                show_warnings = true;
+                // What stands left of the recordings, chosen before it is drawn.
+                let start = ui.cursor().left();
+                let mut left: Vec<Left> = Vec::new();
+                let mut x = start;
+                let mut add = |ui: &egui::Ui, item: &'static str, s: String, strong: bool, keep: f32| {
+                    let w = wide(ui, &s);
+                    if x + w + keep <= right { x += w; left.push(Left { item, text: s, strong, room: w - 16.0, cut: false }); }
+                };
+                if self.updater.updating(self.update_preview()) { add(ui, "update", "Updating…".into(), true, keep); }
+                let mut tips = String::new();
+                let elsewhere = !here && self.ssh_status(ui);
+                if let Some(note) = self.remote.manager.progress_note().filter(|_| here) {
+                    add(ui, "", note, true, f32::NEG_INFINITY);
+                    add(ui, "", "Esc to cancel".into(), false, f32::NEG_INFINITY);
+                } else if !elsewhere {
+                    match &self.views[self.active].data {
+                        Some(d) => {
+                            let open = self.open_views();
+                            add(ui, "name", self.view_label(self.active, &open).unwrap_or_else(|| d.file_name()), true, keep);
+                            if let Some(state) = self.view().take_progress() { add(ui, "", state.label().into_owned(), false, keep); }
+                            add(ui, "", format!("{} Hz", tak_core::summary::rate_text(d.take.frame_rate)), false, keep);
+                            if (d.unit_scale - 1.0).abs() > f32::EPSILON { add(ui, "", "Scale: mm to m".into(), false, keep); }
+                            if let Some(s) = warnings { add(ui, "warnings", s, true, after_warnings); }
+                            // Comments of this file, and how saving them went.
+                            if let Some(s) = comment_text {
+                                let warn = comments.as_ref().is_some_and(|c| c.2);
+                                tips = comments.map_or("Comment를 읽는 중이에요.".into(), |c| c.1);
+                                add(ui, "comments", s, warn, recordings + if warn { 0.0 } else { note_room });
+                            }
+                            if let Some(t) = self.views[self.active].comments.saved_at {
+                                if now - t < SAVED_NOTE_S {
+                                    ctx.request_repaint_after(Duration::from_secs_f64(SAVED_NOTE_S - (now - t) + 0.05));
+                                }
                             }
                         }
-                        // Comments of this file, and how saving them went.
-                        if let Some(((_, tip, warn), s)) = comments.zip(comment_text).filter(|((_, _, warn), s)| fits(ui, s, recordings + if *warn { 0.0 } else { note_room })) {
-                            let label = if warn { text(s).strong() } else { text(s) };
-                            let item = ui.add(egui::Label::new(label).sense(egui::Sense::click())).on_hover_text(format!("{tip}\nClick to show Comments.")).on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if item.clicked() {
-                                self.log_action_from(widget_source(&item, Via::Button), "comments", "Show Comments", || serde_json::Value::Null);
-                                open_comments = Some(widget_source(&item, Via::Button));
-                            }
-                        }
-                        if let Some(t) = self.views[self.active].comments.saved_at {
-                            if now - t < SAVED_NOTE_S {
-                                ctx.request_repaint_after(Duration::from_secs_f64(SAVED_NOTE_S - (now - t) + 0.05));
-                            }
-                        }
-                    }
-                    None => {
-                        let hint = "Open a take to see its details.";
-                        if fits(ui, hint, keep) { ui.label(text(hint.to_owned())); }
+                        None => add(ui, "", "Open a take to see its details.".into(), false, keep),
                     }
                 }
+                if let Some(held) = held { shorten(&mut left, held - start, &format!("Comments {}", self.views[self.active].comments.list.len()), &wide_text); }
+                for Left { item, text: s, strong, room, cut } in left {
+                    let line = if strong { text(s).strong() } else { text(s) };
+                    let label = egui::Label::new(line);
+                    let click = matches!(item, "warnings" | "comments");
+                    let label = if click { label.sense(egui::Sense::click()) } else { label };
+                    let drawn = if cut { ui.scope(|ui| { ui.set_max_width(room); ui.add(label.truncate()) }).inner } else { ui.add(label) };
+                    if !click { continue; }
+                    let tip = if item == "warnings" { "Show read warnings".into() } else { format!("{tips}\nClick to show Comments.") };
+                    let drawn = drawn.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if !drawn.clicked() { continue; }
+                    let source = widget_source(&drawn, Via::Button);
+                    if item == "warnings" {
+                        self.log_action_from(source, "warnings", "Show read warnings", || serde_json::Value::Null);
+                        show_warnings = true;
+                    } else {
+                        self.log_action_from(source, "comments", "Show Comments", || serde_json::Value::Null);
+                        open_comments = Some(source);
+                    }
                 }
+                if let Some(held) = held { ui.add_space(held - ui.cursor().left()); }
                 self.recording_buttons(ui, &shown, right, now);
                 if let Some((note, since)) = &recording_note {
                     let left = history::watch::bar::SAVED_S - (now - since);

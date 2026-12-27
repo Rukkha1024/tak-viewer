@@ -98,6 +98,11 @@ impl TakViewerApp {
             self.takm_note = Some(("진행 상태를 저장 중이에요. 저장이 끝난 뒤 닫아 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
+        if self.recording_job() {
+            self.updater.cancel_restart();
+            self.takm_note = Some((history::watch::delete::BUSY.into(), ctx.input(|i| i.time)));
+            return;
+        }
         if self.dirty_prompt.is_some() { return; }
         if !self.leave_comment_edit(ctx) || !self.finish_strip_note(ctx) {
             self.updater.cancel_restart();

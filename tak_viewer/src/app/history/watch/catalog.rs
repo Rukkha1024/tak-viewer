@@ -123,6 +123,17 @@ impl Catalog {
         if self.known.len() > KEPT { drop_later(self.known.pop_front()); }
     }
 
+    /// A row that is in the file again, until the next read.
+    pub(super) fn came_back(&mut self, path: &Path, row: &RecordingInfo) {
+        let Some(known) = self.known.iter_mut().find(|k| k.path == path) else { return };
+        let Ok(rows) = known.rows.as_ref() else { return };
+        if rows.iter().any(|r| r.id == row.id) { return; }
+        let mut rows = rows.clone();
+        rows.push(row.clone());
+        rows.sort_by_key(|r| std::cmp::Reverse(r.number));
+        known.rows = Arc::new(Ok(rows));
+    }
+
     fn poll(&mut self, view: &View, ctx: &egui::Context) {
         if !layout::live_view::ready(view) || view.remote.is_some() {
             drop_later(self.worker.take());

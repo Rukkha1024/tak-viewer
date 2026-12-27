@@ -786,7 +786,7 @@ impl TakViewerApp {
                     Ok(SaveMessage::Reserve(path, reply)) => {
                         // Reserve immediately. Resolve aliases on the same worker path as a
                         // command save, so a slow share cannot stall the drawing thread.
-                        let allowed = !self.progress_writing(&path)
+                        let allowed = !self.written_by_a_job(&path)
                             && !self.file_working()
                             && Self::check_live_reservation(path.clone(), self.live_save_conflicts(slot), reply);
                         self.marker_ui[slot].save = Some(SaveJob::Running {

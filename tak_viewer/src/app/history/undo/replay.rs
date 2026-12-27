@@ -1,6 +1,7 @@
 //! Putting one side of an action back, and reopening a closed batch of files.
 use super::*;
 use super::records::pending_view;
+use super::super::watch::delete::shows_recordings;
 use tak_core::take_paths::file_name;
 
 fn overlay_load_kept(view: &View, to: &LayoutSnap, slot: usize, index: usize) -> bool {
@@ -75,6 +76,7 @@ impl TakViewerApp {
             }
         }
         self.history.rename(old, new, Some(document));
+        self.action_log.recordings.saved_as(old, new);
         if let Some(base) = &mut self.history.base {
             layout(&mut base.layout, old, new, document);
             for item in base.views.iter_mut().flatten() { if item.file == old { item.file = new.to_path_buf(); } }
@@ -303,10 +305,14 @@ impl TakViewerApp {
 
     /// The tab that shows `file`: `first` if it does, else the active one, else any.
     fn tab_showing(&self, file: &Path, first: Option<layout_tabs::TabId>) -> Option<layout_tabs::TabId> {
+        self.tab_with(first, |view| shows(view, file))
+    }
+
+    fn tab_with(&self, first: Option<layout_tabs::TabId>, shows: impl Fn(&View) -> bool) -> Option<layout_tabs::TabId> {
         let shown_in = |tab: layout_tabs::TabId| if self.layout_tabs.active_id() == Some(tab) {
-            self.views.iter().any(|view| shows(view, file))
+            self.views.iter().any(&shows)
         } else {
-            self.layout_tabs.tab(tab).and_then(|tab| tab.layout.as_ref()).is_some_and(|layout| layout.views.iter().any(|view| shows(view, file)))
+            self.layout_tabs.tab(tab).and_then(|tab| tab.layout.as_ref()).is_some_and(|layout| layout.views.iter().any(&shows))
         };
         first.into_iter().chain(self.layout_tabs.active_id()).chain(self.layout_tabs.tabs().iter().map(|tab| tab.id)).find(|&tab| shown_in(tab))
     }
@@ -328,7 +334,10 @@ impl TakViewerApp {
     fn raise_reachable(&mut self, redo: bool, asked: &mut HashSet<PathBuf>) -> Option<String> {
         let mut reachable = None;
         let mut index = self.history.stack(redo).len();
+        let passed = |action: &Vec<Part>| matches!(action.as_slice(), [Part::Recording { deletion, .. }] if deletion.passed_over());
         while index > 0 {
+            // Its reason was said at the last key press. Marker edits and Comments do not depend on it.
+            if passed(&self.history.stack(redo)[index - 1]) { index -= 1; continue; }
             let Some(file) = self.closed_file(&self.history.stack(redo)[index - 1]) else { reachable = Some(index - 1); break };
             if !asked.contains(file) {
                 let file = file.to_path_buf();
@@ -340,6 +349,12 @@ impl TakViewerApp {
             index -= 1;
         }
         let list = self.history.stack(redo);
+        // Nothing else is left: try the refused one again.
+        let reachable = reachable.or_else(|| {
+            let index = list.iter().rposition(|action| passed(action) && self.closed_file(action).is_none())?;
+            if let [Part::Recording { deletion, .. }] = list[index].as_slice() { deletion.try_again(); }
+            Some(index)
+        });
         if reachable.is_none() { return list.last().and_then(|action| self.closed_file(action)).map(file_name); }
         let (list, _) = self.history.stacks(redo);
         if let Some(index) = reachable.filter(|index| index + 1 < list.len()) {
@@ -363,6 +378,7 @@ impl TakViewerApp {
     fn history_owner(&self, parts: &[Part]) -> Option<layout_tabs::TabId> {
         for part in parts {
             if let Part::Comment { file, .. } = part.inner() { return self.tab_showing(file, part.owner()); }
+            if let Part::Recording { file, real, .. } = part.inner() { return self.tab_with(None, |view| shows_recordings(view, file, real)); }
             if let Part::MarkerEdit { patch, .. } = part.inner() {
                 let owns = |view: &View| view.overlay_index(patch.document_id()).is_some()
                     || view.edit_document.iter().chain(view.restore.edit_document.iter()).any(|session| {
@@ -475,6 +491,21 @@ impl TakViewerApp {
         Ready::Go
     }
 
+    /// `Undo` in a row of the list takes back a step that need not be the newest.
+    pub(in crate::app) fn log_row_undo(&mut self, step: &[Part]) {
+        self.history.skipped = 0;
+        self.log_history_replay(step, false);
+    }
+
+    /// A recording was taken out or put back for this step.
+    pub(in crate::app) fn finish_recording_history(&mut self, deletion: &Arc<super::super::watch::delete::Deletion>, redo: bool, now: f64) {
+        self.history.finish_replay(redo, |action| matches!(action, [Part::Recording { deletion: old, .. }] if Arc::ptr_eq(old, deletion)));
+        let more = self.history.skipped_words();
+        let (word, end) = if redo { ("Redo", "deleted") } else { ("Undo", "is back") };
+        self.history.note = Some((format!("{word} · {} {end}{more}", deletion.name()), now));
+        self.history.merge_open = false;
+    }
+
     /// A take progress is written: a new step, or the end of a replayed one.
     pub(in crate::app) fn finish_progress_history(&mut self, pick: crate::storage::take_progress::Pick, replay: Option<bool>, now: f64) {
         if self.progress_batch_took(pick.clone()) { return; }
@@ -526,6 +557,10 @@ impl TakViewerApp {
         }
         if self.progress_job.is_some() || self.progress_batch.is_some() {
             self.history.note = Some(("진행 상태 저장이 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
+            return;
+        }
+        if self.recording_replaying() {
+            self.history.note = Some((super::super::watch::delete::BUSY.into(), ctx.input(|i| i.time)));
             return;
         }
         if self.file_working() {
@@ -660,6 +695,15 @@ impl TakViewerApp {
                 let done = done.clone();
                 self.log_newest_replay(redo);
                 self.replay_file_change(ctx, done, redo);
+            }
+            [Part::Recording { file, real, deletion }] => {
+                let (file, real, deletion) = (file.clone(), real.clone(), deletion.clone());
+                self.log_newest_replay(redo);
+                // The list belongs to the active view.
+                if let Some(tab) = self.tab_with(None, |view| shows_recordings(view, &file, &real)).filter(|tab| self.layout_tabs.active_id() != Some(*tab)) { self.switch_layout_tab_internal(tab); }
+                if let Some(slot) = self.views.iter().position(|view| shows_recordings(view, &file, &real)).filter(|slot| *slot != self.active) { self.activate(slot); }
+                self.observe(false);
+                self.replay_recording(ctx, file, real, deletion, redo);
             }
             [Part::Progress(pick)] => {
                 let mut pick = pick.clone();
@@ -798,7 +842,7 @@ impl TakViewerApp {
                 }
             }
             // Done above or by `undo_redo`.
-            Part::Progress(_) | Part::Files(_) | Part::CommentTypes(_) | Part::TakmSwitch { .. } | Part::TabRename { .. }
+            Part::Recording { .. } | Part::Progress(_) | Part::Files(_) | Part::CommentTypes(_) | Part::TakmSwitch { .. } | Part::TabRename { .. }
             | Part::Options { .. } | Part::Folders { .. } | Part::View { .. }
             // Written to the action log only: `split_content` keeps them out of the history.
             | Part::Camera { .. } | Part::PanelSetting { .. } | Part::LabelingMode { .. } | Part::Range { .. }
