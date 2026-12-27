@@ -1,6 +1,7 @@
 //! A held PID lock identifies a live window. A worker replaces its JSON snapshot
 //! atomically, so listing never needs to unlock, delete or alter a registry entry.
 
+use super::FileLock;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -114,7 +115,7 @@ type Update = (Vec<WindowTab>, WindowLoadSnapshot);
 /// One window's entry. Hold the lock until the snapshot worker has stopped.
 pub struct Registration {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<FileLock>,
     updates: Option<Sender<Update>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -159,7 +160,7 @@ pub fn registry_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
 
 /// Ordinary launch does only the original best-effort PID registration.
 /// The Comment type worker takes its own guard before loading writable settings.
-pub fn register(dir: Option<&Path>, only: bool) -> io::Result<(Option<File>, Option<Registration>)> {
+pub fn register(dir: Option<&Path>, only: bool) -> io::Result<(Option<FileLock>, Option<Registration>)> {
     if !only {
         return Ok((None, dir.and_then(|dir| register_entry(dir, false).ok())));
     }
@@ -167,16 +168,16 @@ pub fn register(dir: Option<&Path>, only: bool) -> io::Result<(Option<File>, Opt
     let root = dir.parent().ok_or_else(|| io::Error::other("설정 폴더를 찾을 수 없어요."))?;
     let guard = maintenance_file(root)?;
     guard.try_lock_shared()?;
-    Ok((Some(guard), Some(register_entry(dir, true)?)))
+    Ok((Some(FileLock(guard)), Some(register_entry(dir, true)?)))
 }
 
 /// Called only by the background Comment type worker.
-pub(crate) fn shared_settings(root: &Path) -> Option<File> {
+pub(crate) fn shared_settings(root: &Path) -> Option<FileLock> {
     let file = maintenance_file(root).ok()?;
     let deadline = Instant::now() + Duration::from_millis(200);
     loop {
         match file.try_lock_shared() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Some(FileLock(file)),
             Err(fs::TryLockError::WouldBlock) => {
                 let remaining = deadline.checked_duration_since(Instant::now())?;
                 thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -246,12 +247,12 @@ fn maintenance_file(dir: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)
 }
 
-pub(crate) fn exclusive(data: Option<&Path>) -> Result<File, String> {
+pub(crate) fn exclusive(data: Option<&Path>) -> Result<FileLock, String> {
     let root = storage_dir(data).ok_or("설정 폴더를 찾지 못했어요.")?;
     let fail = |e: io::Error| format!("창 목록을 확인하지 못했어요. ({e})");
-    let guard = maintenance_file(&root).map_err(fail)?;
     let busy = "뷰어 창을 모두 닫고 다시 해 주세요.";
-    guard.try_lock().map_err(|_| busy)?;
+    let file = maintenance_file(&root).map_err(fail)?;
+    let guard = FileLock::try_exclusive(file).map_err(|_| busy)?;
     // Older windows hold only a PID lock. An unreadable entry is not proof
     // that the window has closed.
     let dir = root.join("windows");
@@ -262,7 +263,7 @@ pub(crate) fn exclusive(data: Option<&Path>) -> Result<File, String> {
         if entry_pid(&path).is_none() { continue; }
         if !entry.file_type().map_err(fail)?.is_file() { return Err(busy.into()); }
         let file = File::open(path).map_err(|_| busy)?;
-        file.try_lock().map_err(|_| busy)?;
+        FileLock::try_exclusive(file).map_err(|_| busy)?;
     }
     Ok(guard)
 }
@@ -282,7 +283,7 @@ fn lock_entry(dir: &Path, pid: u32) -> io::Result<Registration> {
     file.try_lock()?;
     Ok(Registration {
         path,
-        file: Some(file),
+        file: Some(FileLock(file)),
         updates: None,
         worker: None,
     })
@@ -297,7 +298,7 @@ fn locked(path: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        file.is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+        file.is_ok_and(|file| matches!(FileLock::try_exclusive(file), Err(fs::TryLockError::WouldBlock)))
     }
 }
 
@@ -525,6 +526,50 @@ mod tests {
 
     fn temp_dir(tag: &str) -> tak_core::test_support::TempDir {
         tak_core::test_support::TempDir::new(&format!("tak_viewer_instances_{tag}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lock_shared_settings_last_until_both_owners_finish() {
+        let root = temp_dir("shared");
+        let data = Some(root.as_path());
+        let (startup, entry) = register(Some(&root.join("windows")), true).unwrap();
+        drop(entry); // Isolate the startup lock from the PID lock.
+        let startup = startup.unwrap();
+        let _startup_copy = startup.0.try_clone().unwrap();
+        assert!(exclusive(data).is_err());
+        let worker = shared_settings(&root).unwrap();
+        let _worker_copy = worker.0.try_clone().unwrap();
+        drop(startup);
+        assert!(exclusive(data).is_err());
+        drop(worker);
+        exclusive(data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lock_command_excludes_windows_only_until_drop() {
+        let root = temp_dir("command");
+        let dir = root.join("windows");
+        let command = exclusive(Some(&root)).unwrap();
+        let _copy = command.0.try_clone().unwrap();
+        assert!(register(Some(&dir), true).is_err());
+        drop(command);
+        register(Some(&dir), true).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lock_pid_ends_even_with_a_duplicate_open() {
+        let dir = temp_dir("pid");
+        let entry = lock_entry(&dir, 1).unwrap();
+        let _copy = entry.file.as_ref().unwrap().0.try_clone().unwrap();
+        // Keep a name for the same inode after registration removes its path.
+        let alias = dir.join("alias");
+        fs::hard_link(&entry.path, &alias).unwrap();
+        assert!(locked(&alias));
+        drop(entry);
+        assert!(!locked(&alias));
     }
 
     #[test]

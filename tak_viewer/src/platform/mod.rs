@@ -11,3 +11,22 @@ pub(crate) mod places;
 pub(crate) mod update;
 pub(crate) mod version;
 pub(crate) mod work_queue;
+
+/// Own a platform file lock until the operation or probe ends.
+pub(crate) struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn try_exclusive(file: std::fs::File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the open file alive after close.
+        if cfg!(unix) {
+            let _ = self.0.unlock();
+        }
+    }
+}

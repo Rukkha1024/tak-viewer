@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::FileLock;
 use eframe::egui;
 use tak_core::file_stamp::link_count;
 pub(crate) mod cli;
@@ -494,7 +495,7 @@ fn new_log(dir: &Path) -> io::Result<(PathBuf, File)> {
     Ok((path, file))
 }
 
-fn install_lock(log: &Path) -> io::Result<File> {
+fn install_lock(log: &Path) -> io::Result<FileLock> {
     plain_folder(log.parent().ok_or_else(|| io::Error::other("missing parent"))?)?;
     let path = log.with_file_name("install.lock");
     match path.symlink_metadata() {
@@ -515,7 +516,7 @@ fn install_lock(log: &Path) -> io::Result<File> {
     }
     #[cfg(not(windows))]
     file.try_lock()?;
-    Ok(file)
+    Ok(FileLock(file))
 }
 
 fn logged(command: &mut Command, log: &mut File) -> io::Result<bool> {

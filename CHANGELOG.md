@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.132.1 — 2026-12-27
+
+- On Mac, saving Comment types from the command line can proceed as soon as the last window closes, even if the viewer is starting another program. Open windows still block the save.
+- Retry or start an update in another Mac window as soon as the previous attempt ends. A running install still blocks a second one.
+
 ## v0.132.0 — 2026-12-27
 
 - Smooth body outlines at rest and in saved pictures. Thin fingers no longer break into dots. On Windows, the viewer measures how much smoothing adds to the whole frame and uses it in motion only below 10%.
