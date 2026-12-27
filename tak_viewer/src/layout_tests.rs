@@ -785,7 +785,7 @@ fn action_jobs_keep_their_request() {
         ("app/edit/save_jobs.rs", vec![("SaveIntent", "request"), ("SaveJob", "request")]),
         ("app/files/c3d.rs", vec![("Job", "request")]),
         ("app/files/editor_batch.rs", vec![("PendingBatch", "request")]),
-        ("app/files/file_ops.rs", vec![("Job", "request"), ("FolderFind", "request")]),
+        ("app/files/file_ops.rs", vec![("Job", "request"), ("FolderFind", "request"), ("PendingOpen", "source")]),
         ("app/files/menu.rs", vec![("ProgressRead", "request")]),
         ("app/files/progress.rs", vec![("Job", "request")]),
         ("app/files/progress_batch.rs", vec![("Batch", "request")]),
@@ -822,6 +822,8 @@ fn action_jobs_keep_their_request() {
         ("pictures/capture.rs", "PendingImage"), // CaptureRun.request
         ("platform/desktop_drop.rs", "Hover"), ("platform/instances.rs", "Registration"),
         ("platform/update.rs", "Updater"),
+        // Pipe to the mount helper. The Explorer Job owns the action request.
+        ("storage/file_ops/freedesktop.rs", "Wsl"),
         ("storage/folder_reader.rs", "Reader"), ("storage/ssh.rs", "SshManager"),
         ("storage/take_progress.rs", "Worker"), ("storage/workspace.rs", "Workspace"),
         ("ui/explorer.rs", "ExplorerState"), ("ui/explorer/interaction.rs", "DiskEdit"),
@@ -883,6 +885,15 @@ fn anatomy_source_files_have_architecture_rows() {
 #[test]
 fn module_paths() {
     check(compare("module path", &audit().paths, PATHS.1, PATHS.0));
+}
+
+#[test]
+fn disk_trash_modules_have_owners() {
+    let guide = include_str!("../../docs/architecture.md");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in ["storage/file_ops/freedesktop.rs", "storage/file_ops/disk_tests.rs", "storage/file_ops/replay.rs"] {
+        assert!(src.join(file).is_file() && guide.contains(&format!("`{file}`")), "{file}");
+    }
 }
 
 #[test]

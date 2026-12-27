@@ -36,3 +36,6 @@
 | `anatomy/offscreen/egl.rs` | 리눅스에서 창 없이 검사 |
 | `anatomy/probe/paired.rs` | 같은 움직임을 번갈아 그려 비교 |
 | `anatomy/probe/quality.rs` | 기준 그림과 비교 그림 만들기 |
+
+<!-- public-disk-trash -->
+리눅스와 윈도우 안의 리눅스에서 휴지통을 고르는 코드는 `storage/file_ops/freedesktop.rs`에 있어요. `storage/file_ops/replay.rs`에서 되돌릴 파일을 확인해요. 시험은 `storage/file_ops/disk_tests.rs`에 있어요.

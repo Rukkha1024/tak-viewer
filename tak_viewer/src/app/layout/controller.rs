@@ -52,7 +52,7 @@ impl TakViewerApp {
     /// canonical path captured by their reader, so a later symlink change is never hidden
     /// behind a process-wide path cache.
     pub(in crate::app) fn admit_identity(&self, path: &Path) -> PathBuf {
-        let identity = file_identity(path);
+        let identity = self.checked_identity(path).unwrap_or_else(|| file_identity(path));
         *self.identity_candidate.borrow_mut() = Some((path.to_path_buf(), identity.clone()));
         identity
     }
@@ -68,7 +68,7 @@ impl TakViewerApp {
         if let Some((candidate, identity)) = self.identity_candidate.borrow().as_ref() {
             if candidate == path { return identity.clone(); }
         }
-        self.bound_in_views(path).unwrap_or_else(|| file_identity(path))
+        self.checked_identity(path).or_else(|| self.bound_in_views(path)).unwrap_or_else(|| file_identity(path))
     }
 
     /// The identity some live view already read `path` under. Never asks the disk.
@@ -447,6 +447,8 @@ impl TakViewerApp {
 
     /// If the sole in-flight owner closes, let one waiting view finish the shared open.
     pub(in crate::app) fn promote_shared_waiter(&mut self, ctx: &egui::Context, path: &Path) {
+        if !self.live_views().any(|view| view.waiting_shared_path().is_some()
+            || (0..views::OVERLAY_LIMIT).any(|i| view.overlay_waiting_path_at(i).is_some())) { return; }
         if self.promote_remote_shared_waiter(ctx, path) { return; }
         if self.find_shared_file(path, usize::MAX).is_some() {
             self.attach_shared_waiters(ctx, path);
@@ -457,12 +459,13 @@ impl TakViewerApp {
         let wanted = self.known_identity(path);
         #[cfg(test)]
         let hold_loads = self.hold_loads;
+        let checked = self.moving_batch().map(|_| wanted.clone());
         for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
             if !Self::waits_for_identity(view, &wanted) { continue; }
             if let Some((path, restore)) = view.take_shared_wait() {
                 #[cfg(test)]
                 if hold_loads { view.hold_load(path, restore); view.set_pending_identity(wanted); return; }
-                view.start_primary_load(ctx, path, restore);
+                view.start_primary_load(ctx, path, restore, checked);
                 view.set_pending_identity(wanted);
             }
             return;
@@ -947,6 +950,28 @@ impl TakViewerApp {
     pub(in crate::app) fn reopen_layout_item(&mut self) { self.reopen_layout_item_with_context(&egui::Context::default()); }
 
     pub(in crate::app) fn reopen_layout_item_with_context(&mut self, ctx: &egui::Context) {
+        if self.moving_batch().is_some() {
+            let Some(item) = self.layout_tabs.last_closed() else { return };
+            let mut paths = HashSet::new();
+            let mut collect = |view: &View| {
+                paths.extend(view.target().into_iter().chain(view.path()).chain(view.overlay_paths()).map(Path::to_owned));
+                Self::count_view_files(view, &mut paths, false, Path::to_path_buf);
+            };
+            for leaf in item.leaves() {
+                match leaf {
+                    ClosedItem::View { view, .. } => collect(&view.view),
+                    ClosedItem::Tab(closed) => {
+                        if let Some(runtime) = &closed.tab.layout { runtime.views.iter().for_each(&mut collect); }
+                    }
+                    ClosedItem::Batch { .. } => unreachable!("leaves only"),
+                }
+            }
+            if let ClosedItem::Batch { id, .. } = item {
+                if let Some(archive) = self.editor_batch.archives.get(id) { paths.extend(archive.reopen_paths().cloned()); }
+            }
+            let paths: Vec<_> = paths.into_iter().collect();
+            if self.defer_opens(ctx, &paths, |app, ctx, _| app.reopen_layout_item_with_context(ctx)) { return; }
+        }
         self.log_action("reopen", "Reopen closed view or tab", || serde_json::Value::Null);
         if matches!(self.layout_tabs.last_closed(), Some(ClosedItem::Batch { .. })) { self.reopen_editor_batch(ctx); return; }
         enum Item { Tab(TabId), View(TabId, HashSet<PathBuf>) }

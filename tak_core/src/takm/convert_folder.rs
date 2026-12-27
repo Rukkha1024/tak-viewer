@@ -28,7 +28,7 @@ fn batch(dir: &Path, dry_run: bool) -> Result<(Value, i32), CommandError> {
     let listing_error = |e| CommandError::Failure(format!("폴더를 읽지 못했어요. {} ({e})", dir.display()));
     let mut sources = Vec::new();
     let mut code = 0;
-    for entry in fs::read_dir(dir).map_err(listing_error)? {
+    for entry in crate::take_paths::visible_entries(dir).map_err(listing_error)? {
         match entry {
             Ok(entry) if tak::is_take_path(&entry.path()) => sources.push(entry.path()),
             Ok(_) => {}
@@ -107,6 +107,35 @@ mod tests {
     use super::*;
     use crate::sample_tak::sample_tak;
     use crate::test_support::{args, TempDir};
+
+    #[test]
+    fn s7_check_convert_folder_keeps_similar_names() {
+        let dir = TempDir::new("s7_check_convert");
+        for name in [".Trash-notes", "x.Trash-1000", ".Trash-1000", ".Trash"] {
+            let folder = dir.join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("walk.tak"), sample_tak()).unwrap();
+            let (report, code) = batch(&folder, true).unwrap();
+            assert_eq!(code, 0);
+            if matches!(name, ".Trash" | ".Trash-1000") {
+                assert_eq!(report["items"], json!([]));
+            } else {
+                assert_eq!(report["items"][0]["status"], "would_convert", "{name}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s7_check_convert_folder_reports_broken_links() {
+        let dir = TempDir::new("s7_check_convert_links");
+        let link = dir.join("gone.tak");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        let (report, code) = batch(&dir, true).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(report["items"][0]["source"], link.display().to_string());
+        assert_eq!(report["items"][0]["status"], "failed");
+    }
 
     #[test]
     fn d5_folder_reports_imported_and_dropped_in_preview_and_conversion() {

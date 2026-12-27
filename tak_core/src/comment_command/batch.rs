@@ -199,7 +199,7 @@ pub(super) fn discover(root: &Path, recursive: bool) -> Result<Vec<PathBuf>, Str
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let error = |e| format!("폴더를 읽지 못했어요. ({}, {e})", dir.display());
-        for item in fs::read_dir(&dir).map_err(error)? {
+        for item in crate::take_paths::visible_entries(&dir).map_err(error)? {
             let item = item.map_err(error)?;
             let kind = item.file_type().map_err(error)?;
             let path = item.path();

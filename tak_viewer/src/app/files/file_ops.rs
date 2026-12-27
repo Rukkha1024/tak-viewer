@@ -4,8 +4,8 @@
 
 use crate::app::*;
 use crate::app::history::undo::Part;
-use crate::storage::file_ops::{Done, Op, Outcome};
-use std::collections::HashSet;
+use crate::storage::file_ops::{Done, MoveGuard, Op, Outcome};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use tak_core::take_paths;
@@ -19,7 +19,102 @@ pub(in crate::app) struct Job {
     pub(in crate::app) name_edit: bool,
     /// A new folder of the export window: that window shows the result.
     pub(in crate::app) for_export: bool,
+    moves: Option<Arc<MoveGuard>>,
     cut_clipboard: Option<explorer::Clipboard>,
+}
+
+pub(in crate::app) const MOVING: &str = "파일 작업이 끝난 뒤 다시 해 주세요.";
+type CheckedPaths = Vec<(PathBuf, PathBuf, bool)>;
+
+struct PendingOpen {
+    source: crate::model::action_source::ActionSource,
+    tab: Option<layout_tabs::TabId>,
+    batch: Arc<MoveGuard>,
+    rx: Receiver<Option<CheckedPaths>>,
+    resume: Box<dyn FnOnce(&mut TakViewerApp, &egui::Context, Vec<PathBuf>) + Send>,
+}
+
+#[derive(Default)]
+pub(in crate::app) struct OpenChecks {
+    pending: VecDeque<PendingOpen>,
+    // Valid only while dispatching one checked gesture, including its nested opens.
+    checked: CheckedPaths,
+}
+
+impl TakViewerApp {
+    pub(in crate::app) fn moving_batch(&self) -> Option<&Arc<MoveGuard>> {
+        self.file_job.as_ref()?.moves.as_ref()
+    }
+
+    pub(in crate::app) fn checked_identity(&self, path: &Path) -> Option<PathBuf> {
+        self.open_checks.checked.iter().find(|(p, ..)| p == path).map(|(_, id, _)| id.clone())
+    }
+
+    pub(in crate::app) fn checked_file_exists(&self, path: &Path) -> bool {
+        self.open_checks.checked.iter().find(|(p, ..)| p == path).map_or_else(|| path.is_file(), |(_, _, file)| *file)
+    }
+
+    pub(in crate::app) fn with_checked_open<T>(&mut self, listed: PathBuf, id: PathBuf, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.open_checks.checked.push((listed, id, true));
+        let result = run(self);
+        self.open_checks.checked.pop();
+        result
+    }
+
+    pub(in crate::app) fn defer_open(&mut self, ctx: &egui::Context, path: &PathBuf,
+        resume: impl FnOnce(&mut Self, &egui::Context, PathBuf) + Send + 'static) -> bool {
+        self.defer_opens(ctx, std::slice::from_ref(path), move |app, ctx, mut paths| resume(app, ctx, paths.remove(0)))
+    }
+
+    /// Keep the outgoing view and all its edits until the incoming names pass.
+    pub(in crate::app) fn defer_opens(&mut self, ctx: &egui::Context, paths: &[PathBuf],
+        resume: impl FnOnce(&mut Self, &egui::Context, Vec<PathBuf>) + Send + 'static) -> bool {
+        let Some(batch) = self.moving_batch() else { return false };
+        if paths.iter().all(|p| remote_ui::is_remote_key(p) || self.checked_identity(p).is_some()) { return false; }
+        if paths.iter().any(|p| batch.listed(p)) {
+            self.discard_identity_candidate();
+            self.notice = Some(MOVING.into());
+            return true;
+        }
+        let batch = batch.clone();
+        let reader = batch.clone();
+        let paths = paths.to_vec();
+        let Ok(rx) = work_queue::try_spawn("check-open", ctx, move || paths.into_iter().map(|p| {
+            if remote_ui::is_remote_key(&p) { return Some((p.clone(), p, true)); }
+            let id = reader.admit(&p)?;
+            let file = id.is_file();
+            Some((p, id, file))
+        }).collect()) else {
+            self.notice = Some("파일 경로 확인이 중단됐어요.".into());
+            return true;
+        };
+        self.open_checks.pending.push_back(PendingOpen {
+            source: self.action_source(), tab: self.layout_tabs.active_id(), batch, rx, resume: Box::new(resume),
+        });
+        true
+    }
+
+    pub(in crate::app) fn poll_file_opens(&mut self, ctx: &egui::Context) {
+        while let Some(front) = self.open_checks.pending.front() {
+            let answer = front.rx.try_recv();
+            if matches!(answer, Err(TryRecvError::Empty)) { break; }
+            let open = self.open_checks.pending.pop_front().unwrap();
+            if open.tab != self.layout_tabs.active_id() || self.exit_approved { continue; }
+            let paths = match answer {
+                Ok(Some(paths)) => paths,
+                Ok(None) => { self.notice = Some(MOVING.into()); continue; }
+                Err(_) => { self.notice = Some("파일 경로 확인이 중단됐어요.".into()); continue; }
+            };
+            let listed = paths.iter().map(|(p, ..)| p.clone()).collect();
+            // A newer batch must check the same gesture again.
+            if self.moving_batch().is_none_or(|batch| Arc::ptr_eq(batch, &open.batch)) {
+                self.open_checks.checked = paths;
+            }
+            self.with_source(open.source, |app| (open.resume)(app, ctx, listed));
+            self.open_checks.checked.clear();
+            self.discard_identity_candidate();
+        }
+    }
 }
 
 pub(in crate::app) struct Change {
@@ -35,8 +130,8 @@ impl Change {
         use serde_json::json;
         match &self.done {
             Done::Folder(path) | Done::FolderGone(path) => json!({"folder": path_text(path)}),
-            Done::Moved(pairs) => json!({"moves": pairs.iter().map(|(a, b)| (path_text(a), path_text(b))).collect::<Vec<_>>()}),
-            Done::Present(paths) => json!({"files": paths.iter().map(|p| path_text(p)).collect::<Vec<_>>()}),
+            Done::Moved(m) => json!({"moves": m.pairs.iter().map(|(a, b)| (path_text(a), path_text(b))).collect::<Vec<_>>()}),
+            Done::Present(paths) => json!({"files": paths.iter().map(|p| path_text(&p.path)).collect::<Vec<_>>()}),
             Done::Trashed(files) => json!({"files": files.iter().map(|f| path_text(&f.original)).collect::<Vec<_>>()}),
         }
     }
@@ -74,11 +169,17 @@ impl TakViewerApp {
         let mut paths = Vec::new();
         for view in self.live_views()
             .flat_map(|v| std::iter::once(v).chain(v.overlay_owners())).filter(|v| v.remote.is_none()) {
+            for p in view.overlay_paths() {
+                paths.push(p.to_owned());
+                paths.extend(view.overlay_bound_identity(p));
+            }
             for p in view.target().into_iter().chain(view.path()) {
                 paths.push(p.to_owned());
                 paths.extend(view.bound_identity(p));
             }
         }
+        paths.sort_unstable();
+        paths.dedup();
         paths
     }
 
@@ -113,10 +214,13 @@ impl TakViewerApp {
         let request = self.action_request("file_request", "Change files", || serde_json::json!({
             "files":files.iter().map(|path| action_queue::path_text(path)).collect::<Vec<_>>(), "redo": replay,
         }));
+        let guard = Arc::new(MoveGuard::new(&files));
+        let moves = (!files.is_empty()).then(|| guard.clone());
         let started = work_queue::try_spawn("explorer-files", ctx, move || {
             // Check the entire batch before its first write. Path components include the file
             // itself and its ancestors, never a sibling with the same name prefix.
             if !open.is_empty() {
+                for path in &open { guard.protect_open(path); }
                 for file in files {
                     let target = take_paths::resolved(&file);
                     if let Some(path) = open.iter().find(|path| path.starts_with(&target)
@@ -126,8 +230,8 @@ impl TakViewerApp {
                 }
             }
             match work {
-                Work::Run(op) => crate::storage::file_ops::run(&op),
-                Work::Undo(change) => crate::storage::file_ops::undo(&change.done),
+                Work::Run(op) => crate::storage::file_ops::run_guarded(&op, &guard),
+                Work::Undo(change) => crate::storage::file_ops::undo_guarded(&change.done, &guard),
             }
         });
         let Ok(rx) = started else {
@@ -139,7 +243,7 @@ impl TakViewerApp {
         if replay.is_none() {
             self.observe(true);
         }
-        self.file_job = Some(Job { request, rx, replay, record, name_edit: false, for_export: false, cut_clipboard: None });
+        self.file_job = Some(Job { request, rx, replay, record, moves, name_edit: false, for_export: false, cut_clipboard: None });
         true
     }
 
@@ -164,6 +268,7 @@ impl TakViewerApp {
     }
 
     fn finish_file_job(&mut self, ctx: &egui::Context, job: Job, out: Outcome) {
+        drop_later(job.moves);
         self.log_action("file_result", "Finished file operation", || serde_json::json!({
             "done": out.done.as_ref().map(Done::label), "skipped": out.skipped,
         }));
@@ -173,8 +278,8 @@ impl TakViewerApp {
         }
         let now = ctx.input(|i| i.time);
         if let Some(done) = &out.done {
-            if let Done::Moved(pairs) = done {
-                self.explorer.selection.moved_files(pairs);
+            if let Done::Moved(m) = done {
+                self.explorer.selection.moved_files(&m.pairs);
             }
             for dir in done.folders() {
                 self.workspace.relist(&dir);

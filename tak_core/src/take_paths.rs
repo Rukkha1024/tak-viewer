@@ -1,5 +1,5 @@
 //! File paths of recordings: which spellings mean one file, the name to show, and destination
-//! checks for dump and picture writers. Folder policy stays with the caller.
+//! checks for dump and picture writers. Recording lists skip on-disk trash.
 //!
 //! One file, by rule. A hard link counts as another file in all of them.
 //! - [`same_target`]: where both lead, also for a file that is not there yet.
@@ -109,6 +109,44 @@ pub fn same_target(a: &Path, b: &Path) -> bool {
 /// Where the path leads, or the path as typed when the disk gives no answer.
 pub fn resolved(path: &Path) -> PathBuf {
     crate::takm::canonical_target(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn trash_folder(name: &str) -> bool {
+    let name = if cfg!(windows) { name.trim_end_matches(['.', ' ']) } else { name };
+    // Shared .Trash or private .Trash-<uid>. A folder such as .Trash-notes is ordinary.
+    let base = match name.split_once('-') {
+        Some((base, uid)) if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) => base,
+        Some(_) => return false,
+        None => name,
+    };
+    if cfg!(any(windows, target_os = "macos")) { base.eq_ignore_ascii_case(".Trash") } else { base == ".Trash" }
+}
+
+/// Pure folder check for saved paths and resolved targets. A file's own name is unrestricted.
+pub fn in_trash(dir: &Path) -> bool {
+    dir.iter().any(|part| trash_folder(&part.to_string_lossy()))
+}
+
+/// Read one level on a worker. Keep the original names and per-entry errors for CLI callers.
+/// Check the root once and follow only links, so regular recordings need no extra disk reads.
+pub fn visible_entries(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    let entries = if in_trash(dir) || in_trash(&fs::canonicalize(dir)?) {
+        None
+    } else {
+        Some(fs::read_dir(dir)?)
+    };
+    Ok(entries.into_iter().flatten().filter(|item| {
+        let Ok(entry) = item else { return true };
+        let Ok(kind) = entry.file_type() else { return true };
+        if kind.is_dir() {
+            return !trash_folder(&entry.file_name().to_string_lossy());
+        }
+        if !kind.is_symlink() { return true; }
+        // Let each caller handle broken links: CLI batches report them, Explorer skips them.
+        let path = entry.path();
+        let target = fs::canonicalize(&path).or_else(|_| fs::read_link(&path));
+        !target.is_ok_and(|target| target.parent().is_some_and(in_trash))
+    }))
 }
 
 /// One file that is there, under two spellings. A missing file is nobody's twin.

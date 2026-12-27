@@ -378,11 +378,15 @@ impl TakViewerApp {
     /// Explorer adds the file in the first free slot.
     /// Read on a background thread; it is checked and shown when its markers are in.
     pub(super) fn overlay_on(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let slot = self.active;
+        let file = self.views[slot].live_file_id();
+        if self.defer_open(ctx, &path, move |app, ctx, p| {
+            if app.active == slot && app.views[slot].live_file_id() == file { app.overlay_on(ctx, p); }
+        }) { return; }
         if self.progress_writing(&path) {
             self.overlay_say(ctx, "진행 상태를 저장 중이에요. 저장이 끝난 뒤 열어 주세요.".into());
             return;
         }
-        let slot = self.active;
         // An explicit open rechecks a symlink; previously admitted aliases stay bound.
         let identity = self.admit_identity(&path);
         let allowed = self.overlay_allowed(slot, &path, &identity).and_then(|()| {
@@ -403,6 +407,7 @@ impl TakViewerApp {
     }
 
     pub(super) fn start_overlay_at(&mut self, ctx: &egui::Context, slot: usize, index: usize, path: PathBuf, quiet: bool) {
+        if self.defer_open(ctx, &path, move |app, ctx, p| app.start_overlay_at(ctx, slot, index, p, quiet)) { return; }
         if !self.allow_replace_overlay(&path, slot) { return; }
         let identity = self.known_identity(&path);
         if self.views[slot].shared_target().is_some_and(|own| Self::bound_primary_identity(&self.views[slot], &own) == identity) {
@@ -448,7 +453,8 @@ impl TakViewerApp {
             return;
         }
         self.explorer.progress.pause();
-        self.views[slot].start_overlay(index, ctx, path, quiet);
+        let checked = self.moving_batch().map(|_| identity.clone());
+        self.views[slot].start_overlay(index, ctx, path, quiet, checked);
         self.views[slot].set_overlay_pending_identity(index, identity);
         self.views[slot].set_overlay_fresh_open_candidate(index, retained);
     }
@@ -652,6 +658,7 @@ impl TakViewerApp {
 
     pub(super) fn promote_overlay_waiter(&mut self, ctx: &egui::Context, path: &Path) {
         let wanted = self.known_identity(path);
+        let checking = self.moving_batch().is_some();
         let shared = self.find_shared_file(path, usize::MAX);
         if shared.is_none() && self.file_is_loading_elsewhere(path, usize::MAX) { return; }
         for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
@@ -673,7 +680,7 @@ impl TakViewerApp {
                     view.set_overlay_pending_identity(index, wanted);
                     return;
                 }
-                view.start_overlay(index, ctx, path, quiet);
+                view.start_overlay(index, ctx, path, quiet, checking.then(|| wanted.clone()));
                 view.overlay_loads[index].as_mut().unwrap().request = request;
                 view.set_overlay_pending_identity(index, wanted);
                 return;

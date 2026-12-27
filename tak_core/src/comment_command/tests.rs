@@ -534,6 +534,47 @@ fn directory_list_preserves_the_single_shape_and_reports_writer_and_tail_damage(
 }
 
 #[test]
+fn s7_recursive_comment_list_skips_trash_and_keeps_normal_takes() {
+    let dir = TempDir::new("s7_comment_list");
+    for tree in ["subject", ".Trash-1000/files", ".Trash/1001/files"] {
+        let folder = dir.join(tree);
+        fs::create_dir_all(&folder).unwrap();
+        crate::test_support::touch(&folder.join("walk.takm"));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join(".Trash-1000/files/walk.takm"), dir.join("link.takm")).unwrap();
+    assert_eq!(batch::discover(&dir, true).unwrap(), [dir.join("subject/walk.takm")]);
+    assert!(batch::discover(&dir.join(".Trash-1000/files"), false).unwrap().is_empty());
+}
+
+#[test]
+fn s7_check_comment_discovery_keeps_similar_names() {
+    let dir = TempDir::new("s7_check_comments");
+    let mut expected = [".Trash-notes", ".Trash-1000-old", "x.Trash-1000"].map(|name| {
+        let folder = dir.join(name);
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join(".Trash-1000.takm");
+        crate::test_support::touch(&file);
+        file
+    });
+    expected.sort();
+    assert_eq!(batch::discover(&dir, true).unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn s7_check_comment_discovery_reports_broken_links() {
+    let dir = TempDir::new("s7_check_comment_links");
+    let link = dir.join("gone.takm");
+    std::os::unix::fs::symlink("missing", &link).unwrap();
+    let (items, failed) = batch::list(batch::discover(&dir, false).unwrap(), None);
+    assert!(failed);
+    let rows = serde_json::to_value(items).unwrap();
+    assert_eq!(rows[0]["file"], link.display().to_string());
+    assert!(rows[0]["error"].is_string());
+}
+
+#[test]
 fn comment_batch_arguments_accept_both_modes_and_refuse_mixed_modes() {
     let parse = |words: &[&str]| -> String {
         let args = words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();

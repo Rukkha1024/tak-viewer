@@ -10,7 +10,7 @@ mod standing;
 use crate::platform::desktop_drop::supported as recording;
 
 enum Source {
-    Open(mpsc::Receiver<Result<PathBuf, String>>),
+    Open(mpsc::Receiver<Result<PathBuf, String>>, Option<std::sync::Arc<crate::storage::file_ops::MoveGuard>>),
     Static(Box<standing::Check>),
 }
 
@@ -60,10 +60,26 @@ impl TakViewerApp {
     ) -> Result<(), String> {
         self.check_live_removal(request)?;
         let listed = self.live_destination(request)?;
+        let pending = self.resolve_live_path(ctx, listed.clone())?;
+        self.window.live_open = Some(LiveOpen {
+            origin: self.live_command_origin(),
+            ticket, request: request.clone(), pending, tab: self.layout_tabs.active_id(), listed,
+            slot: self.active, file: self.view().live_file_id(), source: self.view().target().map(PathBuf::from),
+        });
+        Ok(())
+    }
+
+    fn resolve_live_path(&self, ctx: &egui::Context, listed: PathBuf) -> Result<Source, String> {
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
-        let requested = listed.clone();
+        let batch = self.moving_batch().cloned();
+        let reader = batch.clone();
         std::thread::Builder::new().name("resolve-take".into()).spawn(move || {
+            if reader.is_some_and(|guard| guard.admit(&listed).is_none()) {
+                let _ = tx.send(Err(crate::app::file_ops_app::MOVING.into()));
+                wake.request_repaint();
+                return;
+            }
             let result = listed.canonicalize()
                 .map_err(|e| format!("파일 경로를 확인할 수 없어요. {} {e}", listed.display()))
                 .and_then(|path| {
@@ -78,12 +94,7 @@ impl TakViewerApp {
             let _ = tx.send(result);
             wake.request_repaint();
         }).map_err(|e| e.to_string())?;
-        self.window.live_open = Some(LiveOpen {
-            origin: self.live_command_origin(),
-            ticket, request: request.clone(), pending: Source::Open(rx), tab: self.layout_tabs.active_id(), listed: requested,
-            slot: self.active, file: self.view().live_file_id(), source: self.view().target().map(PathBuf::from),
-        });
-        Ok(())
+        Ok(Source::Open(rx, batch))
     }
 
     pub(in crate::app) fn poll_live_open(&mut self, ctx: &egui::Context) {
@@ -118,7 +129,14 @@ impl TakViewerApp {
             }
             return;
         }
-        let Source::Open(rx) = &job.pending else { unreachable!() };
+        let Source::Open(rx, batch) = &job.pending else { unreachable!() };
+        if self.moving_batch().is_some_and(|active| !batch.as_ref().is_some_and(|b| std::sync::Arc::ptr_eq(b, active))) {
+            match job.request.check_deadline().and_then(|_| self.resolve_live_path(ctx, job.listed.clone())) {
+                Ok(pending) => { job.pending = pending; self.window.live_open = Some(job); }
+                Err(e) => { self.live_navigation_finished(&job.origin, "open", false); job.ticket.finish(Err(e)); }
+            }
+            return;
+        }
         let resolved = match rx.try_recv() {
             Ok(path) => path,
             Err(mpsc::TryRecvError::Empty) => { self.window.live_open = Some(job); return; }
@@ -131,7 +149,9 @@ impl TakViewerApp {
                 return Err("파일을 여는 동안 대상 화면이 바뀌었어요.".into());
             }
             if let Some(reason) = self.live_busy(ctx) { return Err(reason); }
-            self.live_navigation(&job.request, Some((job.listed.clone(), path)), ctx)
+            self.with_checked_open(job.listed.clone(), path.clone(), |app| {
+                app.live_navigation(&job.request, Some((job.listed.clone(), path)), ctx)
+            })
         });
         self.live_navigation_finished(&job.origin, "open", result.is_ok());
         job.ticket.finish(result);

@@ -389,7 +389,7 @@ fn workspace_keys(case: &str) {
 #[test]
 #[ignore = "Repeat the Explorer keys under concurrent file and CPU load"]
 fn undo_delete_under_load() {
-    use crate::storage::file_ops::{self, Done, Op};
+    use crate::storage::file_ops::{self, Op};
     let dir = HomeDir::new("undo_load");
     let path = dir.0.join("roundtrip.takm");
     let mut failures = 0;
@@ -424,7 +424,7 @@ fn undo_delete_under_load() {
             for (record, expected) in [(&a, first), (&b, second)] {
                 let restored = file_ops::undo(record);
                 let after = std::fs::read(&path).unwrap_or_else(|e| panic!("{i} {restored:?} disk={e}"));
-                let ok = restored.done == Some(Done::Present(vec![path.clone()]))
+                let ok = restored.done.as_ref().is_some_and(|d| d.files() == [path.clone()])
                     && restored.skipped.is_empty() && after == expected;
                 eprintln!("core {i} before={expected:?} delete=Trashed absent=true undo={restored:?} after={after:?} same={ok}");
                 failures += usize::from(!ok);

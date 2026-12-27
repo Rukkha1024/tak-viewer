@@ -107,7 +107,11 @@ impl TakViewerApp {
         match command {
             Open => self.explorer_action(ctx, WsAction::Open(path.clone())),
             Beside => {
-                for path in paths {
+                // Deferred alias checks have not allocated their slots yet.
+                let available = if self.moving_batch().is_some() {
+                    if self.only_empty_view() { MAX_VIEWS } else { (MAX_VIEWS - self.open_views().len()).max(1) }
+                } else { paths.len() };
+                for path in paths.into_iter().take(available) {
                     self.explorer_action(ctx, WsAction::OpenSide(path));
                     if dock::free_slot(&self.dock).is_none() { break; }
                 }

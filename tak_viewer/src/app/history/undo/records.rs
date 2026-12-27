@@ -184,6 +184,10 @@ pub(in crate::app) struct EditorBatchArchive {
 }
 
 impl EditorBatchArchive {
+    pub(in crate::app) fn reopen_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.open.iter().flat_map(|tab| tab.layout.files.iter().flatten().chain(tab.layout.overlays.iter().flatten().flatten()))
+    }
+
     pub(in crate::app) fn new(id: u64, open: Vec<Box<TabSnapshot>>, closed: Vec<Box<TabSnapshot>>,
         selection: crate::ui::explorer::open_editors::EditorSelection, open_active: Option<u64>,
         rows: Vec<crate::ui::explorer::open_editors::EditorRowId>) -> Self {

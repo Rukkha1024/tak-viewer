@@ -204,14 +204,14 @@ impl View {
     /// Read markers and Comments off the UI thread. Initial forceplates wait for the
     /// marker scene. The other analog job remains deferred until a device requests it.
     pub fn start_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: impl Into<Restore>) {
-        self.start_local_load(ctx, path, restore.into(), false);
+        self.start_local_load(ctx, path, restore.into(), false, None);
     }
 
-    pub fn start_primary_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: impl Into<Restore>) {
-        self.start_local_load(ctx, path, restore.into(), true);
+    pub fn start_primary_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: impl Into<Restore>, checked: Option<PathBuf>) {
+        self.start_local_load(ctx, path, restore.into(), true, checked);
     }
 
-    fn start_local_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: Restore, allow_stages: bool) {
+    pub(super) fn start_local_load(&mut self, ctx: &egui::Context, path: PathBuf, restore: Restore, allow_stages: bool, checked: Option<PathBuf>) {
         self.stop_local_stages();
         if self.data.is_some() && self.loading.is_none() && self.waiting_shared.is_none() {
             self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref()).or(self.shown_identity.take());
@@ -250,7 +250,12 @@ impl View {
         std::thread::spawn(move || {
             const CRASHED: &str = "읽는 중 내부 오류(panic)가 났어요.";
             let read = or_on_crash(|| {
-                if let Ok(identity) = tak_core::takm::canonical_target(&p) {
+                let identity = tak_core::takm::canonical_target(&p);
+                // A link changed between Explorer admission and this read.
+                if checked.as_ref().is_some_and(|before| identity.as_ref().ok() != Some(before)) {
+                    return Err("파일 경로 확인이 중단됐어요.".to_owned());
+                }
+                if let Ok(identity) = identity {
                     if let Ok(meta) = std::fs::metadata(&identity) {
                         let (size, modified) = file_stamp::of(&meta);
                         if let Ok(mut initial) = stamp.lock() {

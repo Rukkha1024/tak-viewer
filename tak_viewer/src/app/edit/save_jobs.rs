@@ -138,6 +138,9 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn save_destination_reserved(&self, path: &Path) -> bool {
+        if let Some(id) = self.checked_identity(path) {
+            return self.reserved_save_paths().any(|dest| dest == id);
+        }
         self.reserved_save_paths().any(|dest| Self::same_local_path(path, dest))
     }
 

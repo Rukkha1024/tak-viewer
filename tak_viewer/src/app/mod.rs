@@ -307,6 +307,7 @@ pub struct TakViewerApp {
     progress_job: Option<progress_edit::Job>,
     /// EXPLORER file change (new folder, rename, paste, trash) or its undo, one at a time.
     file_job: Option<file_ops_app::Job>,
+    open_checks: file_ops_app::OpenChecks,
     /// `Find in Folder…` search and its results (`app/files/file_ops.rs`).
     folder_find: Option<file_ops_app::FolderFind>,
     explorer_progress_read: Option<explorer_menu_app::ProgressRead>,
@@ -603,6 +604,7 @@ impl TakViewerApp {
             takm_job: None,
             progress_job: None,
             file_job: None,
+            open_checks: Default::default(),
             folder_find: None,
             explorer_progress_read: None,
             explorer_remote_saves: Default::default(),

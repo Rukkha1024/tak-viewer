@@ -83,6 +83,98 @@ fn listing_keeps_folders_and_tak_and_takm_only_sorted() {
 }
 
 #[test]
+fn s7_check_workspace_hides_disk_trash_from_folders_search_and_counts() {
+    let dir = tak_core::test_support::TempDir::new("s7_workspace");
+    let keep = [".Trash-other", ".Trashcan", "x.Trash-1000"].map(|name| dir.join(name));
+    for folder in &keep { std::fs::create_dir(folder).unwrap(); }
+    touch(&dir.join("walk.c3d"));
+    let mut listings = HashMap::new();
+    for tree in [".Trash-1000/files", ".Trash/1001/files", ".Trash-0/files"] {
+        let trash = dir.join(tree);
+        std::fs::create_dir_all(&trash).unwrap();
+        touch(&trash.join("walk.takm"));
+        listings.insert(trash.clone(), list_dir(&trash));
+    }
+    let listing = list_dir(&dir);
+    let Listing::Ready { dirs, files } = &listing else { panic!("listed") };
+    assert_eq!(dirs, &keep);
+    assert_eq!(files.len(), 1);
+    listings.insert(dir.to_path_buf(), listing);
+    let ws = Workspace::from_listings(vec![dir.to_path_buf()], listings);
+    let found = ws.loaded_files();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, dir.join("walk.c3d"));
+}
+
+#[test]
+fn s7_trash_cannot_be_a_saved_root_or_return_with_undo() {
+    let root = PathBuf::from("/research");
+    let hidden = root.join(".Trash-1000/files");
+    let mut ws = Workspace::from_listings(vec![], HashMap::new());
+    ws.add_root(hidden.clone());
+    assert!(ws.roots().is_empty());
+    ws.restore(vec![root.clone(), hidden.clone()], HashMap::from([(hidden, "old".into())]));
+    assert_eq!(ws.roots(), &[root]);
+    assert_eq!(ws.names().count(), 0);
+}
+
+#[test]
+fn s7_find_in_folder_and_export_skip_explicit_trash_paths() {
+    use crate::storage::{file_ops, folder_reader::{Disk, LocalDisk}};
+    let dir = tak_core::test_support::TempDir::new("s7_find");
+    touch(&dir.join("walk.takm"));
+    let disk = LocalDisk { utc_offset_minutes: 0 };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    for tree in [".Trash-1000/files", ".Trash/1001/files"] {
+        let trash = dir.join(tree);
+        std::fs::create_dir_all(&trash).unwrap();
+        touch(&trash.join("walk.c3d"));
+        assert_eq!(file_ops::find_in_folder(&trash, "walk", 1), (vec![], false));
+        assert!(disk.search(&trash, "walk", &stop).unwrap().entries.is_empty());
+        assert_eq!(list_dir_with_names(&trash, true), Listing::Ready { dirs: vec![], files: vec![] });
+    }
+    assert_eq!(file_ops::find_in_folder(&dir, "walk", 2), (vec![dir.join("walk.takm")], false));
+}
+
+#[cfg(unix)]
+#[test]
+fn s7_check_links_to_similar_folders_still_work() {
+    use std::os::unix::fs::symlink;
+    let dir = tak_core::test_support::TempDir::new("s7_check_links");
+    let folder = dir.join(".Trash-notes");
+    std::fs::create_dir(&folder).unwrap();
+    touch(&folder.join("walk.takm"));
+    symlink(&folder, dir.join("alias")).unwrap();
+    symlink("alias/walk.takm", dir.join("walk.takm")).unwrap();
+    symlink("missing", dir.join("broken.takm")).unwrap();
+    for root in [dir.to_path_buf(), dir.join("alias")] {
+        let Listing::Ready { files, .. } = list_dir(&root) else { panic!("listed") };
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["walk.takm"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn s7_links_into_trash_are_invisible_but_other_file_links_still_work() {
+    use crate::storage::file_ops;
+    use std::os::unix::fs::symlink;
+
+    let dir = tak_core::test_support::TempDir::new("s7_links");
+    let trash = dir.join(".Trash-1000/files");
+    std::fs::create_dir_all(&trash).unwrap();
+    touch(&trash.join("walk.c3d"));
+    symlink(&trash, dir.join("alias")).unwrap();
+    symlink("alias/walk.c3d", dir.join("walk.c3d")).unwrap();
+    touch(&dir.join("data.bin"));
+    symlink("data.bin", dir.join("walk.takm")).unwrap();
+    assert_eq!(file_ops::find_in_folder(&dir, "walk", 2), (vec![dir.join("walk.takm")], false));
+    assert_eq!(file_ops::find_in_folder(&dir.join("alias"), "walk", 2), (vec![], false));
+    assert_eq!(list_dir(&dir.join("alias")), Listing::Ready { dirs: vec![], files: vec![] });
+    let Listing::Ready { files, .. } = list_dir(&dir) else { panic!("listed") };
+    assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["walk.takm"]);
+}
+
+#[test]
 fn a_folder_on_disk_lists_tak_and_takm_side_by_side_with_their_sizes() {
     let _temp = tak_core::test_support::TempDir::new("tak_viewer_ws_takm");
     let dir = _temp.join(format!("tak_viewer_ws_takm_{}", std::process::id()));

@@ -23,6 +23,7 @@ pub(in crate::app) enum NoView {
 }
 
 pub(in crate::app) fn push_recent(list: &mut Vec<String>, s: String) {
+    if Path::new(&s).parent().is_some_and(workspace::in_trash) { return; }
     list.retain(|r| r != &s);
     list.insert(0, s);
     list.truncate(MAX_RECENT);
@@ -58,10 +59,12 @@ impl TakViewerApp {
     }
 
     /// Add a folder to the saved folders (at most `MAX_ROOTS`) and expand it.
-    /// Returns false when the list is full (nothing changed, a notice is shown).
+    /// Skip trash folders. Show a notice when the list is full.
     pub(crate) fn open_workspace(&mut self, root: PathBuf) -> bool {
         if self.dirty_prompt.is_some() { return false; }
-        if self.workspace.add_root(root.clone()) == AddRoot::Full {
+        let result = self.workspace.add_root(root.clone());
+        if result == AddRoot::Hidden { return false; }
+        if result == AddRoot::Full {
             self.notice = Some(format!(
                 "저장 폴더는 {MAX_ROOTS}개까지예요.\n왼쪽 Explorer에서 폴더 줄에 마우스를 올리고 ✕로 하나 뺀 뒤 다시 추가하세요.\n\n추가하려던 폴더:\n{}",
                 root.display()
@@ -146,6 +149,7 @@ impl TakViewerApp {
     /// Open a file in a new view next to the others (Ctrl+click, "옆 화면에 열기").
     pub(in crate::app) fn open_side(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.dirty_prompt.is_some() { return; }
+        if self.defer_open(ctx, &path, Self::open_side) { return; }
         if !self.allow_open_file(&path, None) { return; }
         // The first file goes into a default view, including after every view was closed.
         if self.only_empty_view() {
@@ -189,6 +193,7 @@ impl TakViewerApp {
     /// opened twice: that view is chosen.
     pub(in crate::app) fn drop_file(&mut self, ctx: &egui::Context, slot: usize, zone: dock::DropZone, path: PathBuf) {
         if self.dirty_prompt.is_some() { return; }
+        if self.defer_open(ctx, &path, move |app, ctx, p| app.drop_file(ctx, slot, zone, p)) { return; }
         let replacing = (zone == dock::DropZone::Center).then_some(slot);
         if !self.allow_open_file(&path, replacing) { return; }
         if self.open_views().is_empty() {
@@ -239,6 +244,12 @@ impl TakViewerApp {
     /// the view showed is remembered where it was; the new one comes back to its own spot.
     pub(in crate::app) fn open_in(&mut self, ctx: &egui::Context, slot: usize, path: PathBuf) {
         if self.dirty_prompt.is_some() { return; }
+        if self.moving_batch().is_some() {
+            let visible = self.open_views().contains(&slot);
+            if self.defer_open(ctx, &path, move |app, ctx, p| {
+                if app.open_views().contains(&slot) == visible { app.open_in(ctx, slot, p); }
+            }) { return; }
+        }
         let creating_tab = self.layout_tabs.active_id().is_none();
         let view = &self.views[slot];
         // A link can now point at a different take. Compare the worker's new
@@ -330,7 +341,8 @@ impl TakViewerApp {
             return;
         }
         self.explorer.progress.pause();
-        self.views[slot].start_primary_load(ctx, path, restore);
+        let checked = self.moving_batch().map(|_| pending_identity.clone());
+        self.views[slot].start_primary_load(ctx, path, restore, checked);
         self.views[slot].set_pending_identity(pending_identity);
         self.views[slot].set_fresh_open_candidate(retained);
         if let Some(old) = previous_load { self.promote_shared_waiter(ctx, &old); }
@@ -450,6 +462,7 @@ impl TakViewerApp {
 
     /// Markers, comment files or force plates arrived in any view; comment writes finished.
     pub(in crate::app) fn poll_loads(&mut self, ctx: &egui::Context) {
+        self.poll_file_opens(ctx);
         self.refresh_graph_start();
         for slot in self.open_views() {
             let _span=crate::platform::bench_timing::span_view("view.load",Some(slot));
@@ -551,6 +564,7 @@ impl TakViewerApp {
             WsAction::Open(p) => self.open(ctx, p),
             WsAction::OpenSide(p) => self.open_side(ctx, p),
             WsAction::OpenNewTab(p) => {
+                if self.defer_open(ctx, &p, |app, ctx, p| app.explorer_action(ctx, WsAction::OpenNewTab(p))) { return; }
                 if self.allow_open_file(&p, None) {
                     self.new_layout_tab();
                     self.open(ctx, p);

@@ -43,6 +43,21 @@ fn explorer_jobs_answer_before_they_wake_the_window() {
 }
 
 #[test]
+fn s7_check_save_folder_takm_keeps_similar_names() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("s7_check_save_folder");
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    for (name, expected) in [(".Trash-1000", false), ("x.Trash-1000", true), (".Trash-notes", true)] {
+        let folder = dir.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("walk.tak"), tak_core::sample_tak::sample_tak()).unwrap();
+        app.save_folder_takm(&ctx, folder.clone());
+        super::file_ops::until_batch_done(&ctx, &mut app);
+        assert_eq!(folder.join("walk.takm").is_file(), expected, "{name}");
+    }
+}
+
+#[test]
 fn comment_ids_are_there_before_the_window_wakes() {
     let ui = egui::Context::default();
     let dir = comment_dir("background_comment_ids");

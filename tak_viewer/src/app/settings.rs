@@ -325,6 +325,9 @@ impl Settings {
     /// Settings saved before multi-folder workspaces: the one folder becomes the first
     /// saved folder (expanded, as it was). Every view slot has a place for each floating graph.
     pub fn migrate(&mut self) {
+        self.recent.retain(|s| !Path::new(s).parent().is_some_and(workspace::in_trash));
+        self.recent_workspaces.retain(|s| !workspace::in_trash(Path::new(s)));
+        self.c3d_folders.retain(|s| !workspace::in_trash(Path::new(s)));
         if let Some(old) = self.workspace.take() {
             if self.workspace_roots.is_empty() {
                 self.workspace_roots = vec![old.clone()];
@@ -392,6 +395,17 @@ impl TakViewerApp {
         self.remember_open_views(open);
         self.sync_layout_settings();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn s7_old_settings_keep_ordinary_recent_paths() {
+    let mut saved: Settings = ron::from_str(r#"(recent: ["/lab/.Trash-1/files/gone.c3d","/lab/keep.takm"],
+        recent_workspaces: ["/lab/.Trash-1","/lab"], c3d_folders: ["/lab/.Trash/1/files","/lab"])"#).unwrap();
+    saved.migrate();
+    assert_eq!(saved.recent, ["/lab/keep.takm"]);
+    assert_eq!(saved.recent_workspaces, ["/lab"]);
+    assert_eq!(saved.c3d_folders, ["/lab"]);
 }
 
 #[cfg(test)]

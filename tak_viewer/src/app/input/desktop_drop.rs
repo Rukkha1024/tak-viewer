@@ -71,6 +71,7 @@ impl TakViewerApp {
     /// Admission is atomic for view/file caps. Load failures keep the existing loader behavior.
     pub(in crate::app) fn desktop_drop_files(&mut self, ctx: &egui::Context, target: Target, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.dirty_prompt.is_some() { return; }
+        if self.defer_opens(ctx, &paths, move |app, ctx, paths| app.desktop_drop_files(ctx, target, paths)) { return; }
         // Resolve canonical aliases through the existing authoritative admission check once,
         // on drop, never every hover frame. Check geometry first without a file-count guess.
         if let Some(r) = self.desktop_refusal(target, &paths, Some(&[])).filter(|r| *r != Refusal::Files) {

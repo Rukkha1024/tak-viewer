@@ -220,10 +220,10 @@ impl View {
 
     /// Markers appear first; preserve the one reader's forceplate, Comment and lazy EMG jobs
     /// so opening this same file in a primary view never requires another full marker read.
-    pub fn start_overlay(&mut self, index: usize, ctx: &egui::Context, path: PathBuf, quiet: bool) {
+    pub fn start_overlay(&mut self, index: usize, ctx: &egui::Context, path: PathBuf, quiet: bool, checked: Option<PathBuf>) {
         self.cancel_overlay_load(index);
         let mut source = Box::new(View::default());
-        source.start_load(ctx, path.clone(), None);
+        source.start_local_load(ctx, path.clone(), Restore::default(), false, checked);
         let (_, rx) = source.loading.take().expect("overlay reader started");
         self.overlay_loads[index] = Some(OverlayLoad {
             request: None,

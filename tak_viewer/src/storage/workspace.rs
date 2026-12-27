@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+pub(crate) use tak_core::take_paths::{in_trash, visible_entries};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WsFile {
@@ -35,7 +36,7 @@ pub fn is_take_file(name: &str) -> bool {
     n.ends_with(".tak") || n.ends_with(".takm") || n.ends_with(".c3d")
 }
 
-/// VS Code-like listing: folders (except `.git`) and `.tak` / `.takm` files side by side,
+/// VS Code-like listing: folders (except `.git` and trash) and recordings side by side,
 /// case-insensitive name order (`a.tak`, `a.takm`, `b.tak`).
 pub fn split_entries(dir: &Path, entries: Vec<RawEntry>) -> (Vec<PathBuf>, Vec<WsFile>) {
     let mut dirs = Vec::new();
@@ -80,7 +81,7 @@ pub(crate) fn read_entries(dir: &Path, wanted: impl Fn(&str) -> bool, folder_dat
 
 fn read_entries_inner(dir: &Path, wanted: impl Fn(&str) -> bool, folder_dates: bool, stop: impl Fn() -> bool, strict: bool) -> std::io::Result<Vec<RawEntry>> {
     let mut entries = Vec::new();
-    for e in std::fs::read_dir(dir)?.flatten() {
+    for e in visible_entries(dir)?.flatten() {
         if stop() { break; }
         let Ok(ft) = e.file_type() else { continue };
         let raw = e.file_name();
@@ -182,6 +183,8 @@ pub fn is_remote_root_key(key: &Path) -> bool {
 pub enum AddRoot {
     Added,
     AlreadyThere,
+    /// Local trash cannot be a saved workspace.
+    Hidden,
     /// Already `MAX_ROOTS` folders; nothing changed.
     Full,
 }
@@ -537,7 +540,9 @@ impl Workspace {
 
     /// Put back a saved-folder list and its names (undo / redo, v0.16.0). Listings of folders
     /// no saved folder covers any more are forgotten (as when a folder is taken off).
-    pub fn restore(&mut self, roots: Vec<PathBuf>, names: HashMap<PathBuf, String>) {
+    pub fn restore(&mut self, mut roots: Vec<PathBuf>, mut names: HashMap<PathBuf, String>) {
+        roots.retain(|root| !in_trash(root));
+        names.retain(|root, _| roots.contains(root));
         self.roots = roots;
         self.names = names;
         let roots = &self.roots;
@@ -552,7 +557,9 @@ impl Workspace {
 
     /// Save a folder at the end of the list. Reads nothing (listing happens on expand).
     pub fn add_root(&mut self, root: PathBuf) -> AddRoot {
-        if self.roots.contains(&root) {
+        if in_trash(&root) {
+            AddRoot::Hidden
+        } else if self.roots.contains(&root) {
             AddRoot::AlreadyThere
         } else if self.is_full() {
             AddRoot::Full

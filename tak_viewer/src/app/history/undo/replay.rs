@@ -392,7 +392,7 @@ impl TakViewerApp {
                 let cached = self.remote.cache.iter().any(|cached| cached.key == *file);
                 let connected = self.remote.sources.get(file).is_some_and(|location| self.remote.manager.is_connected(&location.host));
                 if !cached && !connected { return false; }
-            } else if !file.is_file() { return false; }
+            } else if !self.checked_file_exists(file) { return false; }
         }
         for (slot, file) in to.overlays.iter().enumerate().flat_map(|(slot, paths)| paths.iter().flatten().map(move |file| (slot, file))) {
             // The exact closed runtime restores its overlay without another disk read;
@@ -400,7 +400,7 @@ impl TakViewerApp {
             let retained = retained_view(slot).is_some_and(|view| view.overlay_paths().any(|path| path == file))
                 || live(file)
                 || self.live_views().any(|view| view.overlay_paths().any(|path| path == file));
-            if !retained && !file.is_file() { return false; }
+            if !retained && !self.checked_file_exists(file) { return false; }
         }
         true
     }

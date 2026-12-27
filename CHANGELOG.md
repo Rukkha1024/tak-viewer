@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.133.0 — 2026-12-27
+
+- Keep working in Explorer during Delete, Rename, Cut and Paste, Undo and Redo. Open the next recording right away. Keep files in the moving batch closed under every name.
+- Delete sends closed TAKM and C3D files to the trash on their own disk. Ctrl+Z brings them back. Leave files in place when no safe trash is available.
+- Protect open files, replacements, linked sources, original TAK files and protected input. Check the original folder on restore. Keep ordinary folders such as `.Trash-notes` visible.
+
 ## v0.132.1 — 2026-12-27
 
 - On Mac, saving Comment types from the command line can proceed as soon as the last window closes, even if the viewer is starting another program. Open windows still block the save.

@@ -65,7 +65,7 @@ impl TakViewerApp {
         }
         let request = self.action_request("convert_batch", "Convert folder", || serde_json::json!({"folder":action_queue::path_text(&dir)}));
         let rx = work_queue::spawn(ctx, move || {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+            let mut found: Vec<PathBuf> = workspace::visible_entries(&dir).into_iter().flatten().flatten()
                 .map(|e| e.path()).filter(|p| tak_core::tak::is_take_path(p) && p.is_file()).collect();
             found.sort();
             found

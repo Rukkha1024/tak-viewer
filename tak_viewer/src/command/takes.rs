@@ -32,7 +32,7 @@ fn parse(args: &[String]) -> Result<(PathBuf, Option<&str>), String> {
 fn paths(dir: &Path, find: Option<&str>) -> Result<Vec<PathBuf>, String> {
     if let Some(text) = find {
         // Explorer skips unreadable branches. A bad root must fail the command.
-        std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        drop(workspace::visible_entries(dir).map_err(|e| format!("{}: {e}", dir.display()))?);
         return Ok(file_ops::find_in_folder(dir, text, usize::MAX).0);
     }
     match workspace::list_dir_with_names(dir, true) {
@@ -76,6 +76,22 @@ mod tests {
         for find in [None, Some("walk")] {
             assert_eq!(paths(&dir, find).unwrap(), [file.clone()]);
         }
+    }
+
+    #[test]
+    fn s7_check_takes_lists_and_finds_files_under_similar_names() {
+        let dir = TempDir::new("s7_check_takes");
+        for name in ["x.Trash-1000", ".Trash-notes", ".Trash-", ".Trash-42old"] {
+            let folder = dir.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("walk.c3d");
+            touch(&file);
+            for find in [None, Some("walk")] {
+                assert_eq!(paths(&folder, find).unwrap(), [file.clone()]);
+            }
+        }
+        // Find skips hidden children, even when naming one directly is allowed.
+        assert_eq!(paths(&dir, Some("walk")).unwrap(), [dir.join("x.Trash-1000/walk.c3d")]);
     }
 
     #[test]

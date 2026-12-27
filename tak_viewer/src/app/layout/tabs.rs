@@ -51,7 +51,7 @@ impl<L, V> ClosedItem<L, V> {
             Self::Batch { items, .. } => items.iter().any(|item| item.refers_to_tab(id)),
         }
     }
-    fn leaves(&self) -> Box<dyn DoubleEndedIterator<Item = &Self> + '_> {
+    pub(super) fn leaves(&self) -> Box<dyn DoubleEndedIterator<Item = &Self> + '_> {
         match self {
             Self::Batch { items, .. } => Box::new(items.iter().flat_map(Self::leaves)),
             _ => Box::new(std::iter::once(self)),

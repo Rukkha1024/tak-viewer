@@ -439,6 +439,7 @@ impl TakViewerApp {
         self.observe(true);
         let result = self.workspace.add_root(root.key());
         self.ssh_note = Some((match result {
+            AddRoot::Hidden => return,
             AddRoot::Full => format!("저장 폴더는 {MAX_ROOTS}개까지예요. 하나 뺀 뒤 추가해 주세요."),
             AddRoot::AlreadyThere => "이미 WORKSPACE에 있는 SSH 폴더예요.".into(),
             AddRoot::Added => format!("Added {} to Workspace.", root.label()),
