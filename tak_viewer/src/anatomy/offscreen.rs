@@ -26,13 +26,29 @@ extern "C" {
     fn CGLReleaseContext(context: *mut c_void);
 }
 
+/// Released on the thread that made it, also when a later step of opening fails.
+#[cfg(target_os = "macos")]
+struct Cgl(*mut c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for Cgl {
+    fn drop(&mut self) {
+        // SAFETY: made in `Context::create` and released only here. The target and other GL
+        // objects go with it.
+        unsafe {
+            CGLSetCurrentContext(ptr::null_mut());
+            CGLReleaseContext(self.0);
+        }
+    }
+}
+
 pub(crate) struct Context {
     #[cfg(windows)]
     _native: wgl::Native,
     #[cfg(target_os = "linux")]
     _native: egl::Native,
     #[cfg(target_os = "macos")]
-    native: *mut c_void,
+    _native: Cgl,
     pub gl: Arc<glow::Context>,
     pub(crate) painter: egui_glow::Painter,
     target: Target,
@@ -41,9 +57,9 @@ pub(crate) struct Context {
 
 impl Context {
     #[cfg(target_os = "macos")]
-    unsafe fn create() -> Result<(*mut c_void, glow::Context), String> {
+    unsafe fn create() -> Result<(Cgl, glow::Context), String> {
         // SAFETY: CGL fills the out pointers, which are checked before use. The format is released once,
-        // the context here on failure or else in `drop`.
+        // the context by its owner.
         unsafe {
             let mut native = ptr::null_mut();
             let mut format = ptr::null_mut();
@@ -58,9 +74,9 @@ impl Context {
             if error != 0 || native.is_null() {
                 return Err(format!("CGL context {error}"));
             }
-            let error = CGLSetCurrentContext(native);
+            let native = Cgl(native);
+            let error = CGLSetCurrentContext(native.0);
             if error != 0 {
-                CGLReleaseContext(native);
                 return Err(format!("CGL current {error}"));
             }
             let gl = glow::Context::from_loader_function(|name| {
@@ -95,10 +111,7 @@ impl Context {
                 gl.get_parameter_string(glow::RENDERER)
             );
             Ok(Self {
-                #[cfg(any(windows,target_os="linux"))]
                 _native: native,
-                #[cfg(target_os = "macos")]
-                native,
                 gl,
                 painter,
                 target,
@@ -161,13 +174,6 @@ impl Drop for Context {
             self.gl.delete_texture(self.target.color);
             self.gl.delete_renderbuffer(self.target.depth);
             self.gl.delete_framebuffer(self.target.fbo);
-        }
-        // SAFETY: `native` came from `create`, and nothing uses it after this one release.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            // Target and other GL objects are reclaimed when the context is released.
-            CGLSetCurrentContext(ptr::null_mut());
-            CGLReleaseContext(self.native);
         }
     }
 }

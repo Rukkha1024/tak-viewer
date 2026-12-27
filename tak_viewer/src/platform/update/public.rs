@@ -3,7 +3,8 @@ use sha2::{Digest, Sha256};
 
 mod cleanup;
 mod swap;
-
+#[cfg(test)]
+mod tests;
 
 use super::messages::*;
 
@@ -126,11 +127,13 @@ fn plain_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-// The original public batch builds into this exact directory. Cargo also
-// keeps the executable in deps. Both names must refer to this same open file.
+// The build script puts the viewer into one of these exact directories. Cargo
+// also keeps the executable in deps. Both names must refer to this same open file.
 // The swap replaces only the top-level name. Never open the twin for writing.
 fn cargo_twin(path: &Path, file: &File) -> io::Result<bool> {
-    if !path.ends_with("tak_viewer/target_public/release/tak_viewer.exe") {
+    if !["target", "target_public"].iter().any(|folder| {
+        path.ends_with(Path::new("tak_viewer").join(folder).join("release").join(EXE))
+    }) {
         return Ok(false);
     }
     let deps = path.with_file_name("deps");

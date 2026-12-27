@@ -42,6 +42,10 @@ fn inline_working_fields(width: f32, pb: &Playback) -> bool {
 pub fn deck_height(width: f32, pb: &Playback) -> f32 {
     if inline_working_fields(width, pb) { INLINE_DECK_H } else { DECK_H }
 }
+/// From this bar width on every button is in the row (wide bar). Narrower bars keep
+/// −1 · play · +1 · frame · speed and put the rest in the ⋯ menu. The `Comment` button at the
+/// right end of the wide row needs about 90 pt, and 5-digit frame numbers widen the frame and
+/// time fields.
 pub const WIDE_DECK_MIN: f32 = 700.0;
 
 pub fn deck_is_wide(width: f32) -> bool {
@@ -555,6 +559,8 @@ fn timeline(
             action_source = Some(widget_source(&block_resp, Via::Timeline));
             action = Some(DeckAction::GotoComment(b.id));
         }
+        // No menu: a right click deletes at once. egui gives the click to the block added last where
+        // blocks overlap (only in the last row), the one drawn on top.
         if block_resp.secondary_clicked() && comments.can_delete {
             action_source = Some(widget_source(&block_resp, Via::Timeline));
             action = Some(DeckAction::DeleteComment(b.id));
@@ -751,6 +757,7 @@ fn speed_box(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
     }
 }
 
+/// Wide bar: every button in the row. Playback always loops (no loop option).
 fn transport(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64, working_enabled: bool, inline_fields: bool) {
     if btn(ui, slot, "⏮", "First Frame (Home)", "frame") {
         pb.step(i64::MIN / 2, now);

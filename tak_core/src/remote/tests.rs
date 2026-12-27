@@ -478,9 +478,9 @@ os.scandir = scan
     }
 
     #[test]
-    #[ignore = "needs input/ recordings or TAK_SELECTIVE_TEST_FILE"]
+    #[ignore = "needs TAK_SELECTIVE_TEST_FILE"]
     fn real_helper_full_dump_and_selective_stages_keep_exact_samples() {
-        for path in crate::test_support::recordings(&["raw/000000_S01_perturb_20_001.tak", "static/000000_S01_static.tak"]) {
+        for path in [crate::test_support::recording()] {
             let expected = crate::tak::read_take(&path).unwrap();
             let cancel = CancelToken::default();
             let assert_samples = |loaded: &RemoteTake| {

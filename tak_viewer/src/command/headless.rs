@@ -128,6 +128,17 @@ fn emg_frame_ready(state: &crate::app::BenchState, pending: bool) -> Result<bool
     Ok(!pending)
 }
 
+/// `--bench [frames] <file.tak>…`: measures the speed goals.
+/// The app starts without a file and draws a few frames (fonts ready), then opens the files like
+/// the Explorer does (first = click, others = Ctrl+click, up to 4 views side by side) and
+/// reports for each file how long until its markers are on screen and force plates arrive,
+/// and the time per frame while the files load. EMG stays lazy. Then every view plays, with its first
+/// marker selected and its first force plate chosen (both floating graphs drawn), and it reports
+/// the time per frame over `frames` frames (app UI + tessellation on the CPU; the window's GPU
+/// drawing is not included). Reads only; writes nothing. Exit code 0, or 1 when a file cannot
+/// be read. `overlays` (`--overlay`): the n-th file is laid over the n-th view
+/// right after the opens (as Explorer "이 화면에 얹기"); playing starts once they are on screen too
+/// (their rings drawn), and the time until each is on screen is reported.
 pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [f32; 2], folder: Option<PathBuf>, record_actions: bool) -> i32 {
     let ctx = egui::Context::default();
     crate::anatomy::use_cpu(&ctx);

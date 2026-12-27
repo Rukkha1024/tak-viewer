@@ -4,6 +4,7 @@ use super::quicklabel_mode::{press, shown_mode};
 
 mod save_conflicts;
 
+// Six differences from real Motive. Real pointer and key events go through the whole window frame.
 
 fn names_of(app: &TakViewerApp) -> Vec<String> {
     let view = &app.views[0];
@@ -108,6 +109,7 @@ fn shift_range_follows_percent_sort_and_saved_order() {
     assert_eq!(row_range(&ctx, &mut app, right[1], right[2]), sorted(&right[1..]));
 }
 
+/// Names hidden by the search between the two rows stay in the range.
 #[test]
 fn shift_range_with_a_search_stays_in_the_column_and_keeps_hidden_names_between() {
     let ctx = egui::Context::default();

@@ -111,6 +111,7 @@ fn note_text_round_trips_through_edit_lines_and_line_breaks_become_spaces() {
 
 #[test]
 fn a_comment_without_markers_round_trips_as_no_markers_and_old_lines_read_the_same() {
+    // A Comment may be about frames alone.
     let c = Comment { id: 4, markers: vec![], start: 2, end: 9, comment_type: String::new(), type_meaning: None, text: String::new() };
     let mut add = Event::of(Kind::Add, &c, "2026-11-13T14:05:09+09:00".into(), "a.tak|1234".into());
     add.operation = None; // This assertion checks the legacy 12-column format.
@@ -260,6 +261,7 @@ fn the_comment_file_sits_next_to_the_take_and_is_never_a_take() {
 
 #[test]
 fn nothing_is_written_inside_the_repository_input_folder() {
+    // A fake repository: AGENTS.md at its root and in its `apps` folder.
     let _root_guard = temp_dir("repo");
     let root = _root_guard.to_path_buf();
     std::fs::create_dir_all(root.join("apps")).unwrap();

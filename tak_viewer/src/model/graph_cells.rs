@@ -144,6 +144,7 @@ pub fn joint_name(joint: Joint, side: Side) -> &'static str {
     }
 }
 
+/// What the angle of a joint is. No word for the directions of X, Y and Z.
 pub fn joint_about(joint: Joint, side: Side) -> String {
     let side = match side { Side::L => "left", Side::R => "right" };
     let (part, base) = match joint {

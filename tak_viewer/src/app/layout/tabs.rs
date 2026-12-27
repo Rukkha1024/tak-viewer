@@ -467,6 +467,8 @@ impl TabStrip {
         use crate::model::action_source::{ActionSource, By, Via};
         use crate::ui::action_queue::{widget_source, ui_action_from};
         use crate::ui::{dock, theme};
+        // No tab boxes: every tab sits on the row color, the shown one has white text and a light
+        // underline, dividers between tabs.
         const BG: Color32 = theme::TAB_BAR_BG;
         const PLUS_HOVER: Color32 = theme::TAB_BG_INACTIVE;
         const RED: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);

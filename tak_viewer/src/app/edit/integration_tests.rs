@@ -6,6 +6,8 @@ use super::run::EditDone;
 use super::save_jobs::{SaveFailure, SaveIntent, SaveMessage, Saved};
 use crate::app::tests::next_empty_tab;
 mod timing_probe;
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;
 use std::time::{Duration, Instant};
 
 pub(super) fn step(ctx: &egui::Context, app: &mut TakViewerApp, elapsed: f64) {
@@ -1248,12 +1250,11 @@ fn dirty_shared_overlay_worker_handoff_and_failed_save_keep_the_last_reference()
 }
 
 #[test]
-#[ignore = "needs TAK_OVERLAY_E2E_DIR for scratch output and the raw fixture"]
+#[ignore = "needs TAK_OVERLAY_E2E_DIR for scratch output and TAK_SELECTIVE_TEST_FILE"]
 fn dirty_shared_overlay_save_actual_file_and_source_stamp() {
     let dir = PathBuf::from(std::env::var_os("TAK_OVERLAY_E2E_DIR").expect("set TAK_OVERLAY_E2E_DIR to a fresh directory"));
     std::fs::create_dir_all(&dir).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let original = root.join("input/raw/000000_S01_perturb_20_001.tak");
+    let original = tak_core::test_support::recording();
     let source_meta = std::fs::metadata(&original).unwrap();
     let source = tak_core::takm::convert(&original, Some(&dir)).unwrap().out;
     let destination = source.clone();
@@ -1904,7 +1905,6 @@ fn use_file_order_restores_conventional_layout() {
     assert_eq!(&slots(&app)[..2], &[3, 7]);
 }
 
-// live2 §1 and §6. Optional local survey fixture stays outside the public workspace.
 
 // live2 §1, shots 06–07 and 33. FKA names already supplied by fixture.
 #[test]

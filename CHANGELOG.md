@@ -1,5 +1,15 @@
 # 변경 사항
 
+## v0.135.0 — 2026-12-27
+
+- In this version: Body pictures on Linux no longer cut each other's graphics connection · One program for the desktop viewer and the public download
+- Linux: body pictures drawn at the same time without a window no longer cut each other's graphics connection. Before, one that ended could make another fail with `EGL core context unavailable`.
+- Mac: a failed off-screen drawing setup releases its graphics context at once.
+- Windows viewer, also the one behind the desktop shortcut: `Help → Check for Updates…` takes the published version. No Git, no building. An older or equal published version means your viewer is up to date.
+- Save Captures and `--capture` without `--out` also work for a file outside the repo. The pictures go to a new folder under `tak_viewer/captures` in the temp folder, never beside the recording.
+- A folder marked with `.tak-viewer-root` protects its `input` folder like the research folder.
+- The viewer here and the public one are built from the same program and test files. Example file names in messages are neutral.
+
 ## v0.134.0 — 2026-12-27
 
 - Record what you do with View → Record my actions. The recording stays inside the open TAKM. With a TAK or C3D open, the viewer makes or opens the matching TAKM first and leaves the original as it is. Saving does not stop the recording.

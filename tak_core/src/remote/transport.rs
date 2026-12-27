@@ -787,6 +787,7 @@ mod tests {
         let command =
             remote_command("host", "windows", r#""C:\Program Files\Python\python.exe""#).unwrap();
         assert!(command.starts_with(r#""C:\Program Files\Python\python.exe" -u -c ""#));
+        // The py launcher needs its switch bare: `"py" "-3"` ends in Python "Unknown option".
         let command = remote_command("host", "windows", "py -3").unwrap();
         assert!(command.starts_with(r#"py -3 -u -c ""#), "{command}");
         let command = remote_command("host", "windows", r"C:\Python313\python.exe").unwrap();

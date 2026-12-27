@@ -117,6 +117,8 @@ fn floating_graph_resizes_by_its_corner_moves_by_its_tag_and_its_buttons_fold_it
 
 #[test]
 fn the_graph_goes_up_into_the_tab_row_of_a_view_alone_and_works_there() {
+    // A view alone has no tab row: its 3D reaches the top of its place and the graph may go
+    // there too, right of the name tag.
     let ctx = egui::Context::default();
     let (mut app, tab) = one_view_with_graph(&ctx);
     let whole = app.views[0].scene_rect;

@@ -1,3 +1,23 @@
+//! Workspace = up to 10 saved folders shown together as one tree in the Explorer pane
+//! (VS Code multi-root workspace). Folders are read lazily, one level at a time: saving a
+//! folder reads nothing; a folder is listed only when it is expanded (or on the way to the
+//! open file).
+//! Listings carry names, folder flags and take sizes/mtimes. The Explorer reads visible
+//! take progress separately.
+//!
+//! Following the disk, as VS Code does: in the real window one watcher thread
+//! (`start_watch`, `Watcher`) re-reads, about every `WATCH_EVERY` (0.5 s after the previous round
+//! ended), only the folders shown expanded (`ui/explorer.rs` `keep_watch` hands it that set) and
+//! checks that each saved folder still exists (no listing of a collapsed one). It compares each
+//! new listing with the one it sent last and sends only differences; `poll` swaps them in on the
+//! UI thread. It is polling, not change notifications: Windows sends none for `\\wsl.localhost\…`
+//! (tested). No rounds while the window is minimized (`set_minimized`).
+//! Command runs never start it. A saved folder that is gone is kept and marked (`is_missing`).
+//!
+//! Also converts WSL-style paths so Linux paths can be pasted on Windows:
+//!   /home/user/x      -> \\wsl.localhost\<distro>\home\user\x
+//!   /mnt/c/Users/x     -> C:\Users\x
+//!   //wsl.localhost/.. -> \\wsl.localhost\..
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -191,6 +211,8 @@ pub enum AddRoot {
 
 // ───────────────────────────── Watcher ─────────────────────────────
 
+/// Pause between the end of one watcher round and the start of the next. Short enough to look
+/// immediate. Counted from the end of a round, so a slow share never piles rounds up.
 pub const WATCH_EVERY: Duration = Duration::from_millis(500);
 
 /// UI thread → watcher thread.

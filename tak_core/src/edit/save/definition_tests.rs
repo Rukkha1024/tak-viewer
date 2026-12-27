@@ -2,6 +2,9 @@ use super::*;
 use crate::edit::{DefinitionEdit::*, EditDocument, EditSelection, LabelKey};
 use crate::test_support::TempDir;
 
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;
+
 const GROUP: [u8; 16] = [90; 16];
 fn key(slot: i32) -> LabelKey {
     LabelKey {
@@ -10,7 +13,7 @@ fn key(slot: i32) -> LabelKey {
     }
 }
 
-use crate::sample_tak::{definition_group as group, definition_text as text};
+use crate::sample_tak::definition_group as group;
 
 fn fixture(dir: &Path) -> PathBuf {
     let data = crate::sample_tak::sample_tak_for_definitions();

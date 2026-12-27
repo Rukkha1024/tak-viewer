@@ -76,6 +76,7 @@ impl TakViewerApp {
             return Err(format!("Comment {}을 고치는 중이에요. Enter = 저장, Esc = 취소 뒤에 새로 만들 수 있어요.", e.number));
         }
         let v = &self.views[slot];
+        // No marker selected is fine: the comment then has frames only.
         let frames = match v.range {
             Some((a, b)) if a != b => format!("Frames {a}–{b}"),
             Some((a, _)) => format!("Frame {a}"),
@@ -962,6 +963,13 @@ impl TakViewerApp {
         }
     }
 
+    /// After drawing: an edit whose list was not drawn (its tab closed or behind another) is
+    /// cancelled; then the click of the COMMENTS pane (another row than the one being edited
+    /// cancels the edit first; the edited row itself does nothing): a single click on a row =
+    /// select that comment and its markers, the frame and playback stay; a double click on its `#`
+    /// = the band block's click (go there), one undo action with the selection its first click
+    /// made; ✕ = the block's right click, a column name = sort, a double click on a cell = edit it
+    /// (no move).
     pub(super) fn after_comments_tab(&mut self, now: f64, ctx: &egui::Context) {
         let out = std::mem::take(&mut self.comment_out);
         let source = out.source.unwrap_or_else(ActionSource::program);

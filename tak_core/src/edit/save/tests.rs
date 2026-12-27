@@ -3,9 +3,12 @@ use super::*;
 mod action_store;
 mod recording_edits;
 mod final_store;
-use crate::edit::{AffectedFrames, EditDocument, EditPatch, EditResult, EditSelection, RawSample, TrackChange};
+use crate::edit::{AffectedFrames, EditDocument, EditPatch, EditResult, EditSelection, TrackChange};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;
 
 thread_local! {
     static AFTER_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };

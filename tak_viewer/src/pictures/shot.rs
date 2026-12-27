@@ -1,3 +1,27 @@
+//! Verification helper: `tak_viewer --screenshot out.png [--frame N] [--select NAME]
+//! [--plate N|NAME] [--range A-B] file.tak` renders one frame, saves the window as PNG and exits.
+//! `--plate` chooses a force plate (by name, else by number from 0), so
+//! its graph floats over the 3D (the lanes of the first choice, Fx · Fy · Fz). `--frame` /
+//! `--select` / `--plate` apply to every view. `--range <a>-<b>` picks that frame range in every
+//! view's playback bar (band strip), so a range can be checked without a window.
+//! `--menu-capture` first runs the menu "화면 캡처 저장" and shoots the window when it is done.
+//! `--comments` brings the COMMENTS pane to the front (opens it next to the selected marker when
+//! it is closed) before the shot (v0.17.0). Commands only, for pictures (v0.17.1):
+//! `--edit-tools` brings Edit Tools forward; `--edit-pattern` selects Pattern Based for the shot;
+//! `--edit-split` and `--edit-bottom` arrange it
+//! below Labeling or above the graph for screenshots of the other two layouts.
+//! `--pick-comment <id>` selects that comment in every view (as a click on its band block, or
+//! since v0.27.3 a double click on the `#` of its row: its first frame and markers; `--frame`
+//! still wins), `--edit-comment <id>[:markers|frames|comment|type]`
+//! also shows the edit of that cell (markers when not said). A command run writes nothing, so
+//! that edit can only be looked at. `--type-strip <id>` (v0.18.0) shows the type strip of that
+//! comment next to the `Comment` button, as right after it was made (looked at only, too).
+//! `--select A,B,C` (v0.27.0, commands only): several markers selected, as Ctrl+click one after
+//! another (the last one found is the primary), for pictures of the graph of several markers.
+//! `--hover <NAME>` (v0.29.0, commands only): every view's marker graph drawn as if the mouse were on
+//! that marker's curve (its own file's) in the Y lane, a little right of the current-frame line:
+//! the curve thick and the name next to the pointer, for pictures of the hover without a mouse.
+//! (`--capture` pictures have no graph, so it has no `--hover`.)
 
 use std::path::{Path, PathBuf};
 use crate::model::camera::Preset;

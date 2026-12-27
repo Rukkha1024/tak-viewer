@@ -1,3 +1,27 @@
+//! OPEN EDITORS: the files open in the 3D views, at the top of the EXPLORER above WORKSPACE (VS
+//! Code "Open Editors").
+//!
+//! - Grouped by whole-layout tab and view, including hidden tabs: "tab1 · View 1" … in
+//!   tab order, then reading order within that layout. The active view header is blue.
+//! - Under it the view's file and, below that, the file laid over it. Each row: progress · × (always drawn,
+//!   lines, not a font glyph) · mark (filled dot / white ring like name tags 1 / 2 when the view
+//!   has a file laid over it, else the WORKSPACE file icon) · name with ending · folder name, dim.
+//!   Hidden with key 1 / 2 = dim with " · Hidden"; still being read = " …". The active view's own
+//!   file occurrences selected in this list have the blue selection. Too narrow (v0.27.1): the
+//!   folder name goes first, then the name is cut in the MIDDLE (`000000_S01_p…20_001.takm`) so
+//!   .takm / .tak can always be told apart; at the least "…" + ending (`fit`).
+//! - Row = make that view the active one. A view with a file laid over it: the row is also that
+//!   file's name tag, so a click = a click on name tag 1 / 2 (key 1 / 2): the view becomes the
+//!   active one and that file's markers are hidden / shown, one undo action,
+//!   the same as in the playback view (a row of a view that is not the active one does both). A row still being read does what its name tag does then (none yet =
+//!   only the view is chosen). × and `폴더 추가` never also hide. × = close that file (the view's tab ✕ action; the only
+//!   view closes its layout tab too) / take the laid-over file off. `폴더 추가` (only on a file whose
+//!   folder is inside no WORKSPACE folder) = add that folder to WORKSPACE; dim while WORKSPACE is
+//!   full, a click then says why in the status bar.
+//! - Ctrl toggles rows; Shift ranges follow displayed tab/view order; Ctrl+Shift adds a range.
+//!   Focused Ctrl+A, Delete and Esc are dispatched after drawing; counts stay visible.
+//! - Progress has a hover word and a click menu. The file name keeps its current click behavior. Rows follow the live tab/view occurrences,
+//!   with one shared document allowed in several rows; no folder scan. A list taller than half the pane scrolls on its own.
 
 use super::{ActionSource, Via, widget_source};
 use crate::ui::explorer::{chevron, file_icon, ACTIVE_SEL_BG, BUTTON_BG, FG, FG_DIM, HOVER_BG, ICON_FG, SIDEBAR_BG, TAK_ICON};
@@ -172,6 +196,11 @@ pub fn middle_cut(name: &str, keep: usize) -> String {
     s
 }
 
+/// What a row shows in `avail` points: the whole name + suffix and the folder when all fits;
+/// else the folder goes first; then the name is cut in the middle so its start and its whole
+/// ending (.takm / .tak) stay; at the least "…" + ending.
+/// `width` measures a text in the name's font; `folder_w` = the folder with its gap (0 = none).
+/// Returns (text, show the folder). A few layouts per row (binary search), cached by egui.
 pub fn fit(name: &str, suffix: &str, folder_w: f32, avail: f32, width: impl Fn(&str) -> f32) -> (String, bool) {
     let whole = format!("{name}{suffix}");
     let w = width(&whole);

@@ -119,6 +119,7 @@ impl Event {
 pub const AGENT_OPERATION_PREFIX: &str = "agent-";
 const TYPE_MEANING_SUFFIX: &str = "~type_meaning=";
 
+/// Who wrote an event: a command, the window (viewer), or legacy for an old row without a token.
 pub fn writer_of(e: &Event) -> &'static str {
     match &e.operation {
         Some(token) if token.starts_with(AGENT_OPERATION_PREFIX) => "agent",

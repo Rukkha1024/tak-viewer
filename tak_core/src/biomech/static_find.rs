@@ -65,6 +65,7 @@ pub fn find_static(path: &Path) -> StaticSearch {
         }
     };
     let motion = absolute.canonicalize().unwrap_or(absolute);
+    // Only the walking file's own folder. A static elsewhere is typed.
     let here = motion.parent().unwrap_or(Path::new("."));
     // One entry per name. A TAKM stands for the TAK it was made from.
     let mut found = BTreeMap::new();
@@ -211,7 +212,7 @@ impl fmt::Display for StaticUnavailable {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoStatic => output.write_str("같은 날 static 파일이 없어요."),
-            Self::UnnamedTake => output.write_str("두 파일 이름 모두 날짜_사람_ 형식으로 시작해야 해요. 예를 들어 000001_tsta_처럼 써 주세요."),
+            Self::UnnamedTake => output.write_str("두 파일 이름 모두 날짜_사람_ 형식으로 시작해야 해요. 예를 들어 261231_abc_처럼 써 주세요."),
             Self::RemoteTake => output.write_str("원격 파일은 static 파일을 직접 골라 주세요."),
             Self::CaptureDayMismatch(dates) => write!(output, "{dates}"),
         }

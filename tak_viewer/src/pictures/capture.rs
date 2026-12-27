@@ -25,7 +25,8 @@ tak_viewer --capture <file.tak|file.takm|file.c3d> [options]      (WSL paths are
   --no-names           hide marker names (default: names of labeled markers are shown)
   --ui                 keep the side panels (default: 3D view only)
   --size 1600x1000     window size in points
-  --out DIR            output folder (default <repo>/experiments/tak_captures/<time>_<file>)
+  --out DIR            output folder (default <repo>/experiments/tak_captures/<time>_<file>,
+                       outside a repo <temp folder>/tak_viewer/captures/<time>_<file>)
   --no-sheet           do not write sheet.png
   --headless           no window: works without a desktop (agent shells). Pictures are painted on
                        the CPU: same content as the window capture, pixels can differ slightly
@@ -355,8 +356,8 @@ pub fn check_out_dir(out: &Path, tak: &Path) -> Result<(), String> {
 }
 
 /// Default output folder: `<repo>/experiments/tak_captures/<time>_<file stem>`, with the repo
-/// found above the TAK, else above the current folder. On Mac, captures of files outside
-/// either root use the system temporary folder.
+/// found above the TAK, else above the current folder. Outside both, a folder in the system
+/// temporary folder. Never beside the recording.
 pub fn default_out_dir(tak: &Path, stamp: &str) -> Result<PathBuf, String> {
     let root = repo_root(tak)
         .or_else(|| std::env::current_dir().ok().as_deref().and_then(repo_root));
@@ -918,6 +919,15 @@ mod tests {
             default_out_dir_for_root(Path::new("/outside/example.tak"), "stamp", None, Path::new("/temp")),
             Path::new("/temp/tak_viewer/captures/stamp_example")
         );
+        // The real folders: no pictures beside a recording, with or without a repository around.
+        let elsewhere = tak_core::test_support::TempDir::new("tak_capture_elsewhere");
+        let tak = elsewhere.join("a.tak");
+        let out = default_out_dir(&tak, "stamp").unwrap();
+        assert!(!out.starts_with(&*elsewhere), "{}", out.display());
+        assert!(out.ends_with("tak_captures/stamp_a") || out == std::env::temp_dir().join("tak_viewer/captures/stamp_a"));
+        assert_eq!(default_out_dir_for_root(&tak, "stamp", None, &std::env::temp_dir()),
+            std::env::temp_dir().join("tak_viewer/captures/stamp_a"));
+        assert!(!elsewhere.join("captures").exists());
     }
 
     #[test]

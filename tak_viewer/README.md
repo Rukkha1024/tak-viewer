@@ -338,7 +338,7 @@ tak_viewer.exe --capture file.takm --headless --frames 600,900 --views persp,top
 | `--size WxH` | Window points, default 1600×1000. Same bounds as screenshot. PNG size follows the cropped view |
 | `--ui`, `--no-names`, `--no-sheet` | Keep side panels, hide marker names, or omit the sheet |
 | `--com` | Show Center of Mass from the open take |
-| `--out DIR` | Explicit capture folder. Default = new folder under `experiments/tak_captures/` when the repo is found. Set it explicitly for out-of-repo checks. Standalone public build can default to a temp folder |
+| `--out DIR` | Explicit capture folder. Default = new folder under `experiments/tak_captures/` when a repo is found above the take or the current folder. Outside a repo = new folder under `tak_viewer/captures/` in the system temp folder. Never beside the recording |
 
 Reports the output folder, shots, optional sheet and capture manifest. Paths and fields → [capture outputs](../docs/cli-outputs.md#capture).
 
@@ -379,9 +379,9 @@ tak_viewer --overlay-numbers FILE --overlay OTHER --out distances.jsonl [--dry-r
 
 Edit a JSON array like `[{"name":"Review","meaning":"Check this range"}]`. Add, rename, reorder or omit rows. Preview prints the destination. Only `--save` replaces comment_types.json. Close windows sharing those settings before saving.
 
-Both commands check for updates without installing. Public Windows checks the latest published release. Private Windows and Mac check the build checkout. Use Help in the window to install. The command cannot rule out a running copy during replacement.
+Both commands check for updates without installing. Windows checks the latest published release. Mac checks the build checkout. Use Help in the window to install. The command cannot rule out a running copy during replacement.
 
-Use a fresh output file. For body numbers, both filenames must start with the same `date_person_` prefix, for example `000001_tsta_walk.takm` and `000001_tsta_static.takm`. Use 6 or 8 date digits and 2 to 4 letters for the person. Stretch groups and muscles may share a name. Match by id. Overlay numbers require distinct files and follow dashed graph markers, pairing first frames and skipping unlabeled tracks. See [output fields](../docs/cli-outputs.md).
+Use a fresh output file. For body numbers, both filenames must start with the same `date_person_` prefix, for example `261231_abc_walk.takm` and `261231_abc_static.takm`. Use 6 or 8 date digits and 2 to 4 letters for the person. Stretch groups and muscles may share a name. Match by id. Overlay numbers require distinct files and follow dashed graph markers, pairing first frames and skipping unlabeled tracks. See [output fields](../docs/cli-outputs.md).
 
 ### Read frame numbers and find takes
 

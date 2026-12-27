@@ -118,6 +118,7 @@ pub struct Listed {
     content: Row,
     type_meaning: Option<String>,
     time: String,
+    /// Writer of the last event that set this Comment: a command, the window (viewer) or an old row (legacy).
     by: &'static str,
 }
 

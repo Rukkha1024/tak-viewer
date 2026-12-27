@@ -1,6 +1,7 @@
 use crate::app::*;
 use super::support::*;
 
+// Ctrl+Z takes back changes of content only, never scrolling or another view.
 
 use std::sync::Arc;
 use tak_core::edit::{AffectedFrames, DocumentInput, EditPatch, EditResult, EditSelection, RawSample, RawTrack, RecordBytes, TrackChange};

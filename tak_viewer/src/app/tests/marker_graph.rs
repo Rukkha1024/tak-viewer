@@ -5,6 +5,7 @@ use super::support::*;
 
 #[test]
 fn every_selected_marker_is_in_the_graph_lanes_in_the_lane_colors_with_overlay_bands_and_both_places() {
+    // Every marker's curve in its lane's colour, X red, Y green, Z blue, solid and dashed.
     let lane_colors = |n: usize| vec![vec![theme::AXIS_X; n], vec![theme::AXIS_Y; n], vec![theme::AXIS_Z; n]];
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("multi_graph");

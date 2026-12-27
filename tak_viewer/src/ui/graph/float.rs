@@ -1,3 +1,25 @@
+//! Graphs floating over a 3D view, so a graph does not take room from the 3D.
+//! Two kinds (`Kind`), built from the same parts:
+//! - the selected marker's X / Y / Z (`Kind::Marker`; name tag ● marker name; several selected
+//!   markers, v0.27.0: their names, `multi_tag`; v0.29.0: written `LASI · LKNE · RKNE` without
+//!   colour lines, all curves in the lanes' colours, and the mouse over a curve shows its
+//!   marker's name next to the pointer, `graph::show`),
+//! - a chosen force plate's Fx · Fy · Fz · Mx · My · Mz, any of them (`Kind::Plate`,
+//!   chosen in a "줄" list; name tag ■ plate name). EMG / other analog devices stay in the devices
+//!   pane only (too many channels).
+//!
+//! Look: see-through background (`Settings::graph_opacity`), no title bar. The small name tag at the graph's top-left corner is the handle: drag it to
+//! move the graph anywhere inside the 3D view. Folded, only that tag stays, at the same place,
+//! and it is dragged the same way. While the mouse is over the graph (or the plate's lane list
+//! is open) buttons show next to the tag (marker: back to the GRAPH pane · fold; plate: lanes
+//! "줄" · fold · close) and the edges and the lower-right corner resize it. Inside the graph the
+//! mouse works as in the pane (`graph.rs`: click / drag = go to frame, wheel = zoom).
+//! A 3D view alone in its place has no tab row: its 3D, and so the graph's area, reach up to
+//! the top of the place, where the view's own name tag (egui_dock's tab under it) sits at the
+//! top-left. That tag is drawn over the graph and keeps the mouse; the graph's own name tag
+//! never hides under it (it moves just below it).
+//! Place, size and folded state are kept per view slot and kind (`GraphBox`, saved with the
+//! settings).
 
 use crate::ui::dock;
 use crate::model::action_source::{ActionSource, By, Via};

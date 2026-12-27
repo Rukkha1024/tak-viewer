@@ -100,6 +100,7 @@ fn the_comments_tab_lists_sorts_goes_to_and_deletes_like_the_band() {
 
 #[test]
 fn a_row_click_selects_without_moving_or_pausing_and_only_a_double_click_on_the_number_goes_there() {
+    // One click never moves the frame. A double click on the number goes to the first frame.
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("tab_row_dbl");
     let dir = _dir_guard.to_path_buf();

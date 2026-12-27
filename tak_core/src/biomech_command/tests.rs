@@ -1374,6 +1374,7 @@ fn automatic_static_in_walking_folder_reports_all_candidates_and_full_context() 
     let walking = scratch.join("walk");
     let standing = walking.clone();
     fs::create_dir(&walking).unwrap();
+    // A sibling `static/` folder is not searched.
     let sibling = scratch.join("static");
     fs::create_dir(&sibling).unwrap();
     fs::write(sibling.join("000000_tsta_static_00.tak"), b"ignored sibling").unwrap();

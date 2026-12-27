@@ -18,6 +18,7 @@ pub enum LoadMsg {
     Analog(Result<AnalogPart, String>, f64),
 }
 
+/// Why a TAK gets no Comments, also not in a CSV: converting it to TAKM in the viewer is the way.
 pub const TAK_NO_COMMENTS: &str = "TAK에는 Comment를 달 수 없어요. .takm으로 저장하면 달 수 있어요.";
 pub const C3D_NO_COMMENTS: &str = "C3D에는 Comment를 달 수 없어요. 같은 촬영의 TAKM을 열면 달 수 있어요.";
 

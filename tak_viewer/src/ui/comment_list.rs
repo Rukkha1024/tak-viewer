@@ -1,3 +1,24 @@
+//! COMMENTS pane (v0.17.0, v0.17.1): the comments of the active view's file
+//! as a list with columns `#` · `Markers` · `Frames` · `Comment`. A click on a column name sorts
+//! by it (again = reversed), a click on a row selects that comment (the selected row is marked,
+//! v0.17.1) and its markers, ✕ deletes it. Since v0.27.3 a single click no longer moves the
+//! frame nor stops playback; only a double click on the `#` cell goes to the comment (its
+//! first frame, playback stops, like a click on its band block). A double click on a
+//! cell edits it (v0.17.1; the frame stays): Markers = the view's marker selection is the
+//! draft (picked in Labels or the 3D, shown live in the cell), Frames = two number boxes, Comment
+//! = the note box; Enter saves, Esc cancels. The frame boxes can also be dragged (v0.17.3,
+//! `scrub`: up = larger, the view follows). The Type cell of every row is a small box with a ▼
+//! (type-combo): one click selects the row's comment (no frame move) and opens a
+//! list under the box (current choices and `None`); a click on an
+//! item saves it at once, ↑ ↓ Enter pick with the keys, Esc or a click elsewhere closes it. A
+//! line at the top says what is going on (also that `#` double clicked goes to the comment). No
+//! hover texts.
+//! Nothing here writes: the app does that (`app/comment/mod.rs`), and every change is one undo action
+//! (`app/history/undo.rs`).
+//!
+//! Cost: the order is made again only when the file, the comment list (`Comments::revision`) or
+//! the sort changes (`Order`). Only visible rows are laid out and drawn. Their measured heights
+//! are reused for scrolling; unmeasured rows start at one line.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -303,6 +324,8 @@ pub enum ListAction {
     /// and its markers are selected; the frame and playback stay.
     Select(u64),
     MultiSelect { id: u64, ctrl: bool, shift: bool },
+    /// Go to this comment (a double click on its `#` cell): selected, its first frame, its
+    /// markers, playback stops (as a click on its band block).
     Goto(u64),
     Delete(u64),
     Sort(SortKey),
@@ -1177,9 +1200,12 @@ mod tests {
         let cell = |k: usize| move |row: Rect| cell_points(row)[k];
         let select = Some(ListAction::Select(7));
         for write in [&ok, &off] {
+            // A single click anywhere on the row (but ✕): select only, also the first click of a
+            // double click. The frame stays.
             for k in 0..3 {
                 assert_eq!(clicks(&list, write, cell(k)).0, select, "cell {k}, {write:?}");
             }
+            // `#` double clicked: go there, also where comments cannot be written.
             assert_eq!(clicks(&list, write, id_point), (select, [select, Some(ListAction::Goto(7))]), "{write:?}");
         }
         // Markers / Frames / Comment double clicked: that cell's edit, no go-to; where comments

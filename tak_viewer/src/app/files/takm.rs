@@ -1,3 +1,19 @@
+//! "`.takm`으로 저장" inside the viewer. A TAK takes no Comments, also not in a CSV: converting it
+//! to TAKM here is the way to write them.
+//!
+//! - Three places, one action for a TAK: the button in the COMMENTS pane (the active view shows a
+//!   TAK), the item in the `파일` menu (dim, with the reason under it, when it does not apply), the
+//!   item in the Explorer right-click menu of a `.tak` file.
+//! - Output `<stem>.takm` next to the TAK (`takm::path_for`), written on a background thread
+//!   (`takm::convert`: temporary name, then renamed; the TAK is only read). The sibling
+//!   `<stem>.comments.csv`, if any, goes into the new tail (`convert` does it, the CSV is only
+//!   read). One conversion at a time.
+//! - Already there: never overwritten; opened instead, and said so. Under a repository's
+//!   `input/`: refused with the reason. A command run converts nothing (it writes nothing).
+//! - Done: every view showing that TAK switches to the `.takm`, keeping frame, camera, marker
+//!   selection, chosen plate (`Spot`), range and the file laid over it. That is a file open, so
+//!   Ctrl+Z puts the TAK back (the `.takm` stays on disk; the app never deletes files). A TAK no
+//!   view shows (Explorer) is converted only; its folder is listed again.
 
 use crate::app::*;
 use std::collections::{HashMap, HashSet};

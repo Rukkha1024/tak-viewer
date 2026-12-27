@@ -318,6 +318,7 @@ fn async_marker_topology_matches_exact_sync_sources_and_rejects_stale_selection(
     for (a, b) in lanes.iter().zip(expected_lanes.iter()) {
         assert_eq!((a.letter.as_str(), a.color, a.runs.as_ref()), (b.letter.as_str(), b.color, b.runs.as_ref()));
     }
+    // Every lane in its own colour, several markers or one.
     let look = |lanes: &[Lane]| lanes.iter().map(|lane| (lane.letter.clone(), lane.color)).collect::<Vec<_>>();
     let axes = [("X", theme::AXIS_X), ("Y", theme::AXIS_Y), ("Z", theme::AXIS_Z)].map(|(letter, color)| (letter.to_owned(), color));
     assert_eq!(look(lanes), axes);

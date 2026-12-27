@@ -637,6 +637,8 @@ fn layout_tabs_measure_open_files_when_requested() {
     println!("200 tab switches: average {switch_avg:.3} ms, max {switch_max:.3} ms; frames over 16 ms: {over_budget}/600; over 20 ms: {over_limit}/600");
 }
 
+/// Tab edge scene (Figma `1281:2946`): two layout tabs (tab1 shown), two files stacked as tabs in
+/// one 3D place (walk_01 shown), v6 side panes.
 fn tab_edge_scene(ctx: &egui::Context) -> TakViewerApp {
     let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
     use_v6_panels(&mut app);
@@ -678,6 +680,9 @@ fn tab_edge_scene_capture() {
     tab_edge_capture(&ctx, &mut app, "tab_edge.png");
 }
 
+/// Underlined tabs (Figma `1281:2946`): no tab boxes, a 3 pt light underline under the shown tab
+/// of each row, dividers only in the layout and file rows, no blue line on any tab; the active
+/// view's 2 pt blue edge stays.
 #[test]
 fn tab_edges_follow_draft_4_underline() {
     let ctx = egui::Context::default();

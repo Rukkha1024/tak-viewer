@@ -717,3 +717,15 @@ fn sample_with_device_layout(verified_marker_suffix: bool, frames: std::ops::Ran
         .collect();
     cfb(&streams)
 }
+
+#[cfg(test)]
+mod tests {
+    /// The release tools keep these bytes in a file to try an exe that was built elsewhere.
+    const KEPT: &str = "e00aa88433236e288389048a08906b4b3602dc1d97a661e9af8ed4dc10d43b52";
+
+    #[test]
+    fn recording_is_the_one_the_release_tools_keep() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(super::sample_tak())), KEPT);
+    }
+}

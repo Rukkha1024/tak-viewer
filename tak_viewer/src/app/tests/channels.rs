@@ -58,11 +58,9 @@ fn synthetic_lazy_file_close_reopen_preserves_jobs_before_and_during_emg_read() 
 }
 
 #[test]
-#[ignore = "needs input/static/000000_S01_static.tak"]
+#[ignore = "needs TAK_SELECTIVE_TEST_FILE, a TAK with EMG"]
 fn actual_lazy_file_close_reopen_preserves_jobs_before_and_during_emg_read() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input/static/000000_S01_static.tak");
-    assert!(path.is_file(), "missing recording {}", path.display());
-    check_lazy_file_close_reopen(&path);
+    check_lazy_file_close_reopen(&tak_core::test_support::recording());
 }
 
 /// Close and reopen before and during the EMG read, then once more: same file, data and document, one read.

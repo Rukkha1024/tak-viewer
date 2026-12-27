@@ -841,6 +841,7 @@ pub(super) fn typed_on_disk(dir: &Path, list: &[(u64, i64, &str)]) {
     tail_append(&dir.join("a.takm"), &ev).unwrap();
 }
 
+// ───────────── The Type box and its list (type-combo) ─────────────
 
 /// Open the type list of comment `id` with one click on its Type box, then one more frame
 /// (a list shown for the first time is measured, unseen, in its first frame).

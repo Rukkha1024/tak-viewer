@@ -3,6 +3,8 @@ use eframe::egui::{Event, PointerButton, Pos2, Rect, Shape};
 use tak_core::edit::{EditDocument, PreparedInput, RawSample, RawTrack};
 
 mod save_during_edit;
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;
 
 #[test]
 fn markersets_move_menu_and_delete_each_undo_once() {
@@ -173,7 +175,6 @@ fn check_immediate_delete(range: Option<(i64, i64)>) {
     assert_same_tracks(&snapshot(&app), &before);
 }
 
-// Motive live2 §5, shots 35, 37 and 39. Test actual nested menus.
 
 // Live2 §6 shots 107–117. Both toolbar buttons act on the same split.
 fn check_merge(ctx: &egui::Context, app: &mut TakViewerApp, named: Uid) {
@@ -316,7 +317,6 @@ fn check_named_merge(bytes: Vec<u8>, survey: bool) {
     }
 }
 
-// Motive live2 §2, shots 45–53 and 63. Only edit a temporary TAKM.
 
 // Motive live2 §2, shots 56, 71 and 77. Pick B before A despite UID order.
 #[test]

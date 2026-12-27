@@ -957,6 +957,9 @@ pub fn paint_file_row_line(painter: &egui::Painter, body: Rect) {
 const TAB_CLOSE_W: f32 = 24.0;
 const TAB_CLOSE_X: f32 = 9.0;
 
+/// The tab of a 3D view that is alone in its place, as egui_dock put it this frame. Such a
+/// view has no tab row: the 3D is drawn over it and the tab is painted as a name tag on this
+/// spot. The real tab underneath still takes the drag, ✕ and click.
 #[derive(Clone, Debug)]
 pub struct ViewTag {
     pub rect: Rect,
@@ -1165,6 +1168,10 @@ pub fn add_views_at(dock: &mut DockState<Pane>, slots: &[u8], target: u8, zone: 
     true
 }
 
+/// Dock colors (VS Code Dark+ tab row, thin pane borders that turn blue while dragged).
+/// A dragged tab lands where it is let go, shown as a blue area (VS Code): a side of a
+/// place = beside it, its middle = tabbed with it (egui_dock's default needs its small drop
+/// buttons in the middle).
 pub fn style(egui_style: &egui::Style) -> Style {
     let mut s = Style::from_egui(egui_style);
     s.main_surface_border_stroke = Stroke::NONE;

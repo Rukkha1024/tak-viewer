@@ -1,3 +1,13 @@
+//! Drag a frame number to change it (v0.17.3), like "hot text" in Adobe Premiere Pro.
+//! Used by the playback bar's frame box (`panels`) and the start / end boxes of
+//! a Frames edit in the COMMENTS pane (`comment_list`).
+//!
+//! Up or right = larger, down or left = smaller,
+//! 1 pt of mouse movement = 1 frame, 10 frames while Shift is held (egui's own `DragValue` makes
+//! Shift *slower* and rounds to "nice" numbers, so it is not used). Counted from the place of the
+//! press: the few points egui needs to tell a drag from a click count too. Kept inside `lo..=hi`;
+//! at an end the value stops, and moving back changes it again at once (nothing piles up beyond
+//! the end). A click without a drag is the widget's own business (typing).
 
 use eframe::egui::{CursorIcon, PointerButton, Pos2, Response, Ui};
 

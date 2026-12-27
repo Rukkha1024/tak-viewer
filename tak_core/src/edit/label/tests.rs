@@ -1,6 +1,5 @@
 use super::*;
 use crate::edit::{DeclaredLabel, DocumentInput, EditDocument, StreamRef};
-use std::path::PathBuf;
 
 fn uid(n: u8) -> Uid {
     [n; 16]

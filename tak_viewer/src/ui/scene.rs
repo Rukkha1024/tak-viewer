@@ -391,6 +391,7 @@ fn history(painter: &egui::Painter, view: &View, data: &ViewData, m: usize, fram
     }
 }
 
+/// A marker: one flat circle in its color, no dark rim and no highlight.
 fn marker_dot(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
     painter.circle_filled(center, r, color);
 }

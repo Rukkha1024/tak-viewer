@@ -453,9 +453,9 @@ mod tests {
         walk.path = "walk.takm".into();
         let automatic = prepare(&walk, None, None, None, || false).err().unwrap();
         assert!(automatic.contains("날짜_사람_"));
-        walk.path = "000001_tsta_walk.takm".into();
+        walk.path = "261231_abc_walk.takm".into();
         let chosen = prepare_chosen(&walk, Path::new("static.takm"), None, None, || false);
-        assert!(chosen.err().unwrap().contains("000001_tsta_"));
+        assert!(chosen.err().unwrap().contains("261231_abc_"));
     }
 
     #[test]

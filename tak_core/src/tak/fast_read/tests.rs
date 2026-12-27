@@ -313,13 +313,9 @@ fn assert_same_analog(a: &[AnalogDevice], b: &[AnalogDevice]) {
 }
 
 #[test]
-#[ignore = "needs input/ recordings or TAK_SELECTIVE_TEST_FILE"]
+#[ignore = "needs TAK_SELECTIVE_TEST_FILE"]
 fn real_tak_selective_read_and_unsplit_dump_match_full_reader() {
-    for path in crate::test_support::recordings(&[
-        "raw/000000_S01_perturb_20_001.tak",
-        "raw/000000_S01_perturb_20_004.tak",
-        "static/000000_S01_static.tak",
-    ]) {
+    for path in [crate::test_support::recording()] {
         let relative = path.display();
         let full = super::super::read_take(&path).unwrap();
         let read = read_take_fast(&path, true).unwrap();
@@ -656,9 +652,9 @@ fn deferred_read_rejects_changed_tak_and_accepts_only_takm_tail_growth() {
 }
 
 #[test]
-#[ignore = "needs the input/static recording or TAK_SELECTIVE_TEST_FILE, a TAK with EMG"]
+#[ignore = "needs TAK_SELECTIVE_TEST_FILE, a TAK with EMG"]
 fn actual_v1_takm_uses_same_selective_layout_and_all_analog_parity() {
-    let path = crate::test_support::recordings(&["static/000000_S01_static.tak"]).pop().unwrap();
+    let path = crate::test_support::recording();
     let _temp = crate::test_support::TempDir::new("tak_selective_takm");
     let dir = _temp.join(format!("tak_selective_takm_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

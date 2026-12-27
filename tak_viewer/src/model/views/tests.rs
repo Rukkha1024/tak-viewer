@@ -422,8 +422,7 @@ fn clearing_deferred_emg_preserves_loaded_data_active_jobs_and_demand() {
 
 #[test]
 fn installing_post_save_deferred_emg_reader_is_lazy_and_only_rearms_pending_data() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input/static/000000_S01_static.tak");
-    if !path.exists() { return; }
+    let Some(path) = tak_core::test_support::chosen_recording() else { return };
     let read = tak_core::tak::fast_read::read_take_fast(&path, false).unwrap();
     let (_, job) = read.analog.expect("fixture has device metadata").split();
     let job = job.expect("fixture has deferred EMG");
@@ -1037,8 +1036,7 @@ fn local_initial_analog_waits_for_its_marker_paint_and_can_be_cancelled() {
 
 #[test]
 fn actual_local_emg_is_requested_once_and_cancellation_reopen_rebuilds_deferred_job() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input/static/000000_S01_static.tak");
-    if !path.exists() { return; }
+    let Some(path) = tak_core::test_support::chosen_recording() else { return };
     let ctx = egui::Context::default();
     let mut view = View::default();
     let load = |view: &mut View, id| {

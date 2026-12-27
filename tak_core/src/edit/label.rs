@@ -1332,3 +1332,5 @@ mod assignment_tests;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;

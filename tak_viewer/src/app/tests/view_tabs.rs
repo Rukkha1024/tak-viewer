@@ -69,6 +69,8 @@ fn a_views_own_bar_moves_only_that_view_and_its_name_tag_closes_it() {
 
 #[test]
 fn a_view_dragged_onto_the_layout_tab_row_becomes_its_own_new_tab() {
+    // A 3D panel dragged up onto the tab row becomes a new tab with that one panel. It must not
+    // disappear.
     let ctx = egui::Context::default();
     let mut app = two_views(&ctx);
     let first = app.layout_tabs.active_id().unwrap();

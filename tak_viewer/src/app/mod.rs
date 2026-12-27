@@ -706,6 +706,10 @@ impl TakViewerApp {
     /// Name of a view's file for the window and the status bar.
     fn view_label(&self, slot: usize, open: &[usize]) -> Option<String> { self.file_title(slot, open, false) }
 
+    /// Name of a view's file. When another open view has a file of the same name (before editing / edited / a
+    /// result), the folder is added: "x_007.tak · copy". A server file has its host there. `*` = unsaved
+    /// work (`View::unsaved`). A server file shows it `on_tab` only, and not while another file is read
+    /// into the view.
     fn file_title(&self, slot: usize, open: &[usize], on_tab: bool) -> Option<String> {
         let name = |p: &Path| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let view = &self.views[slot];

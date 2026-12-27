@@ -1,3 +1,16 @@
+//! Workspace pane in the VS Code Explorer style (Default Dark+ colors): the pane title
+//! "EXPLORER" is its tab, then the "WORKSPACE (n/10)" section header with hover actions, the saved folders (at most 10)
+//! shown together as one tree (VS Code multi-root workspace) with chevrons and indent
+//! guides, 22 px rows, active-selection highlight, reveal of the open file.
+//! A folder is read only when expanded (one level each); nothing is scanned in advance.
+//! The tree follows the disk by itself (like VS Code): `keep_watch` hands the
+//! workspace watcher (`workspace.rs`) the folders shown expanded whenever they or the listings
+//! change; the watcher re-reads only those about every 0.5 s and checks that saved folders still
+//! exist. Changed listings swap in place (no loading row, folds / scroll / marks kept). A saved
+//! folder that is gone stays in the list, dim, with ` · 폴더가 없어요`, no children.
+//! Removing a saved folder (✕) only takes it off the list; nothing on disk changes.
+//! A saved folder can get a display name (pencil button or right-click → 이름 바꾸기,
+//! edited in place like VS Code); the folder on disk keeps its name.
 pub(crate) mod menu;
 pub mod open_editors;
 pub(crate) mod progress_mark;

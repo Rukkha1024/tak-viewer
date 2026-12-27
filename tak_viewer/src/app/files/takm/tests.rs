@@ -420,8 +420,7 @@ fn selected_plate_waits_for_pending_destination_then_clamps_a_known_missing_plat
 
 #[test]
 fn deferred_emg_owner_survives_conversion_undo_redo_in_an_unchanged_original_overlay() {
-    let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input/static/000000_S01_static.tak");
-    if !recording.exists() { return; }
+    let Some(recording) = tak_core::test_support::chosen_recording() else { return };
     let before = std::fs::metadata(&recording).unwrap();
     let mut fast = tak_core::tak::fast_read::read_take_fast(&recording, false).unwrap();
     let (_, lazy) = fast.analog.take().unwrap().split();

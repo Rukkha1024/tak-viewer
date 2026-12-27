@@ -1,3 +1,23 @@
+//! Markers-first TAK read for the viewer (goal: markers on screen within 0.3 s, files up to
+//! 500 MB, also from the WSL share).
+//!
+//! Stage 1 (`read_take_fast`): positional reads of only what the markers need: the container
+//! header, FAT, directory, `MetaData.dat`, `Nodes.dat` and the non-analog records of
+//! `Channels.dat` (marker channels). Big ranges are read by several threads. The camera track
+//! (`DeviceData/Track 0.trk`) and analog sample payloads are not read. The bytes go into a sparse
+//! copy of the file (zero pages cost nothing until written), so the container is parsed by the
+//! same `Container` code as `read_take`; the marker channels are decoded by the same
+//! `channels` code from a stream that holds only the non-analog records.
+//! Stage 2: `AnalogJob::split` separates structurally identified forceplates from deferred
+//! non-plate channels. Each job reads only its devices on a background thread. An unsplit
+//! `AnalogJob::run` reconstructs the whole stream for the complete dump/check path.
+//! Stage 1 + stage 2 = `read_take` (checked: `--dump-fast` == `--dump`).
+//! Anything unexpected (other container layout, unknown channel record, ...) -> `read_take`.
+//! Read-only like `read_take`: fails if the file size or modification time changes.
+//! A `.takm` (`crate::takm`) goes the same way: its stream table says where each stream lies
+//! (one piece of the file instead of a sector chain, `StreamMap::flat`), then the same walk and
+//! decode. A `.takm` may grow at its end (Comment tail), so for it the check is only that the
+//! file is not shorter than its fixed part.
 
 use crate::file_stamp::{self, FileStamp};
 use crate::takm::v2::{self, AnalogKind, Archive, Decoder};

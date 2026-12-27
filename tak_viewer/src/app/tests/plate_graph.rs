@@ -3,6 +3,7 @@ use super::support::*;
 
 #[test]
 fn a_click_on_a_plate_chooses_it_keeps_the_markers_and_floats_its_fz_over_that_view_only() {
+    // One force plate is chosen at a time, so its graph floats like the marker graph.
     let ctx = egui::Context::default();
     let mut app = views_with_plates(&ctx, 2);
     assert!(app.views[0].graph_rect.is_some() && app.views[0].plate_rect.is_none(), "no plate chosen: no plate graph");
@@ -143,6 +144,7 @@ fn plate_graph_at_frame_5(ctx: &egui::Context, size: Option<[f32; 2]>) -> (TakVi
 
 #[test]
 fn the_plate_graph_shows_fx_fy_fz_and_its_lane_list_adds_and_removes_lanes_at_once() {
+    // Fx, Fy and Fz first. A list of six check boxes adds Mx, My and Mz.
     let ctx = egui::Context::default();
     // Low graph: the lower half of the list lies over the 3D, the upper half over the graph.
     let (mut app, tab) = plate_graph_at_frame_5(&ctx, Some([600.0, 100.0]));

@@ -98,18 +98,17 @@ pub fn touch(path: &Path) {
     std::fs::write(path, b"x").unwrap();
 }
 
-/// Recordings for the opt-in reader tests: those of `names` found under the repository's `input/`,
-/// then the file in `TAK_SELECTIVE_TEST_FILE`. Fails without any, or when the named file is missing.
-#[cfg(test)]
-pub(crate) fn recordings(names: &[&str]) -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../input");
-    let mut paths: Vec<_> = names.iter().map(|name| root.join(name)).filter(|path| path.is_file()).collect();
-    if let Some(path) = std::env::var_os("TAK_SELECTIVE_TEST_FILE").map(PathBuf::from) {
-        assert!(path.is_file(), "TAK_SELECTIVE_TEST_FILE is missing: {}", path.display());
-        paths.push(path);
-    }
-    assert!(!paths.is_empty(), "no recording under {}. Set TAK_SELECTIVE_TEST_FILE", root.display());
-    paths
+/// The recording for the opt-in tests, a TAK with EMG, named by `TAK_SELECTIVE_TEST_FILE`.
+/// None when it is not set. Fails when the named file is missing.
+pub fn chosen_recording() -> Option<PathBuf> {
+    let path = std::env::var_os("TAK_SELECTIVE_TEST_FILE").map(PathBuf::from)?;
+    assert!(path.is_file(), "TAK_SELECTIVE_TEST_FILE is missing: {}", path.display());
+    Some(path)
+}
+
+/// The same for tests that run only on request: fails when none is chosen.
+pub fn recording() -> PathBuf {
+    chosen_recording().expect("set TAK_SELECTIVE_TEST_FILE to a TAK with EMG")
 }
 
 /// Libtest names omit the crate component of the caller's module path.

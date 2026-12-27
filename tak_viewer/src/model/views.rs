@@ -128,6 +128,7 @@ impl SharedComments {
     }
 }
 
+/// At most this many 3D views on one screen.
 pub const MAX_VIEWS: usize = 4;
 /// Different files open at once in all layout tabs together.
 pub const MAX_OPEN_FILES: usize = 30;

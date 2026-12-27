@@ -68,6 +68,7 @@ fn the_comment_button_makes_a_comment_with_or_without_a_selection() {
 
 #[test]
 fn comments_without_a_marker_are_made_shown_by_number_keep_the_selection_on_click_and_undo() {
+    // A Comment without a selected marker.
     let ctx = egui::Context::default();
     let _dir_guard = comment_dir("no_marker");
     let dir = _dir_guard.to_path_buf();

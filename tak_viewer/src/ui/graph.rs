@@ -1,3 +1,16 @@
+//! Motive Graph View look: stacked lanes (X red / Y green / Z blue), big faded lane letter,
+//! auto-extent min/max labels, dotted frame grid, white cursor, frame bar with dark-red gap
+//! marks. Wheel = zoom frames, middle drag = pan, double click = full range. Left click goes
+//! to a frame; left drag picks an edit range in GRAPH, and scrubs in devices / 3D overlays.
+//!
+//! One pass = `input` (updates the extent), `follow` (keeps the current frame in it), `paint`.
+//! Graphs that share an extent run `input` for all, then `follow`, then `paint` for all, so
+//! none of them paints an older extent. `show` / `show_select` do the three for one graph.
+//!
+//! Marker graph of several markers (v0.27.0): every marker in the same lanes. Since v0.29.0 all of
+//! them in the lane's colour (X red, Y green, Z blue, as one marker), and the mouse over a curve
+//! (`hit`) draws that marker's curves again thicker and a little lighter in every lane and
+//! paints its name next to the pointer as plain small text, no box. Display only: no click, nothing saved, nothing to undo.
 pub mod cells;
 pub(crate) mod conveniences;
 mod curves;
@@ -43,6 +56,10 @@ pub struct Lane {
     pub unit: &'static str,
 }
 
+/// One marker of a graph of several markers: its name, for the list of names in the name tag
+/// (floating graph) or the row under the graph (GRAPH pane). No colour of its own (every marker's
+/// curves are in the lane's colour), so the names are written plainly, `LASI · LKNE · RKNE`; which
+/// curve is which marker shows when the mouse is over it (`hit`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key<'a> {
     pub name: &'a str,
@@ -62,6 +79,8 @@ pub struct Curve {
 /// Width of a curve (points) and of a one-sample dot's radius.
 pub const LINE_W: f32 = 1.4;
 const DOT_R: f32 = 1.5;
+/// A hovered marker's curves: twice as wide as the others (Figma: 1.5 → 3 pt; the app draws 1.4,
+/// so 2.8) and its colour this far toward white.
 pub const HOVER_W: f32 = 2.0 * LINE_W;
 const HOVER_DOT_R: f32 = 2.0 * DOT_R;
 pub const HOVER_LIGHTEN: f32 = 0.3;

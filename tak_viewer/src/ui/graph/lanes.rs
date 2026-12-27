@@ -366,6 +366,10 @@ impl LaneCache {
         (self.built, if self.async_overlay.iter().any(Option::is_some) { self.built } else { 0 })
     }
 
+    /// What `prepare_arc` published: X / Y / Z of the first graphed marker (the other markers and a
+    /// laid-over file are in the `Drawn`), and the frames where a graphed marker has no value.
+    /// Nothing while its worker is busy. Every lane in its colour, X red, Y green, Z blue, whether
+    /// one marker or several.
     pub fn get(&mut self) -> (&[Lane], &[(i64, i64)], &mut graph::Drawn) {
         let combined = self.async_key.as_ref().is_some_and(|key| key.combined);
         self.drawn.set_hover_force(self.hover_at.map(|i| if combined { i * 3 + 1 } else { i }));

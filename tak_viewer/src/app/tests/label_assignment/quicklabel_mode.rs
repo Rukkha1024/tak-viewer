@@ -13,6 +13,8 @@ fn v2c_13_click_keeps_displaced_point_when_target_shape_differs() {
     assert_eq!(free.map(|t| t.samples.len()), Some(3), "{:?}", app.takm_note);
 }
 
+// A wrong click must not rename a whole track. QuickLabel starts off and is one window-wide
+// choice. These tests read only what the pane shows and what a click does.
 
 pub(super) fn press(ctx: &egui::Context, app: &mut TakViewerApp, key: Key) {
     run_frame(ctx, app, &[(Modifiers::NONE, key)]);

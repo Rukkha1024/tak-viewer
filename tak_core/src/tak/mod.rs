@@ -254,6 +254,9 @@ pub fn is_take_path(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tak"))
 }
 
+/// Repository root above `p`: the folder with `AGENTS.md` that also holds one in its `apps`
+/// folder, or a folder whose `.tak-viewer-root` file says exactly `tak-viewer` and a line end.
+/// Its `input/` is protected. Reads the disk: not for the drawing thread.
 pub fn repo_root(p: &Path) -> Option<PathBuf> {
     p.ancestors().find(|d| {
         (d.join("AGENTS.md").is_file() && d.join("apps").join("AGENTS.md").is_file())

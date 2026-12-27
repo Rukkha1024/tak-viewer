@@ -1,3 +1,9 @@
+//! Standard marker-set data observed in files (not a vendor spec).
+//!
+//! Marker Sticks of "Conventional Full Body (39)": every checked file that stores sticks
+//! (22 files: before editing, edited and static) stores exactly this table: 41 (slot_a, slot_b,
+//! rgb) pairs, colors 140/45/225, 110/210/240, 60/210/60 (/255). The viewer uses it only to draw
+//! lines when a file stores zero sticks for an asset of this marker set; the file is never changed.
 
 use crate::tak::MarkerStick;
 

@@ -19,6 +19,9 @@ pub const TAB_BAR_BG: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
 pub const TAB_BG_INACTIVE: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
 pub const TAB_TEXT_ACTIVE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const TAB_TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x8f);
+// Underlined tabs (Figma `1281:2946`): no tab boxes, a light underline under the shown tab, thin
+// dividers in the layout and file rows.
+/// Underline under the shown tab (light grey, so it never mixes with the active view's blue).
 pub const TAB_UNDERLINE: Color32 = Color32::from_rgb(0xe7, 0xe7, 0xe7);
 pub const TAB_UNDERLINE_W: f32 = 3.0;
 /// Dividers between tabs and the bottom line of the layout and file rows.
@@ -112,6 +115,9 @@ pub const BAND_BG: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
 pub const COMMENT: Color32 = Color32::from_rgb(0xff, 0x98, 0x00);
 pub const COMMENT_EDGE: Color32 = Color32::from_rgb(0x5a, 0x36, 0x00);
 pub const COMMENT_TEXT: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
+/// The selected comment: its block in the band strip gets a white 2 pt edge; its COMMENTS row a
+/// VS Code list-selection blue fill with a 1 pt blue edge (the "current frame is inside" mark
+/// stays the thin orange bar, so the two never look alike).
 pub const COMMENT_PICKED: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const PICKED_ROW: Color32 = Color32::from_rgb(0x09, 0x47, 0x71);
 pub const PICKED_EDGE: Color32 = ACTIVE_VIEW;

@@ -257,6 +257,9 @@ impl egui_dock::TabViewer for Tabs<'_> {
         Some(s)
     }
 
+    /// A view alone in its place keeps where its tab is (the view paints it as a name tag).
+    /// Other tabs: underline under the shown tab of each place, dividers and bottom line in file
+    /// tab rows.
     fn on_tab_button(&mut self, tab: &mut Pane, response: &egui::Response) {
         if response.clicked() || response.dragged() {
             let source = widget_source(response, Via::Panel);
