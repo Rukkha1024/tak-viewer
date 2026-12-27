@@ -98,16 +98,42 @@ pub(super) fn slope(samples: [Sample; 3]) -> f32 {
         / (aa * bb - ab * ab).max(1e-18)).sqrt()
 }
 
+/// Runs across the slanted lines on a muscle without a signal, one line per unit, 14 mm apart.
+/// Taken from the body at rest, so the lines lie on the skin and move with it.
+pub(super) fn line_at([x, y, z]: [f32; 3]) -> f32 {
+    (x.abs() + y * 0.8 + z * 0.5) / 0.014
+}
+
+/// What a pixel takes from the body at rest.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Rest {
+    /// See `line_at`.
+    pub line: f32,
+    /// Change of `line` over one pixel.
+    pub step: f32,
+    /// Height along the back in vertebrae.
+    pub level: f32,
+}
+
+/// Share of light the lines leave.
+/// Lines too fine to see become an even tone of the same mean, so nothing flickers in small pictures.
+fn lines(rest: Rest, amount: f32) -> f32 {
+    let (at, step) = (rest.line, rest.step.max(1e-4));
+    let line = 1. - smoothstep(0.34 - step, 0.34 + step, (at - at.floor() - 0.5).abs() * 2.);
+    let even = smoothstep(0.22, 0.5, step);
+    1. - amount * (0.45 * line * (1. - even) + 0.15 * even)
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
 
-fn linear(c: f32) -> f32 {
+pub(super) fn linear(c: f32) -> f32 {
     if c < 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-fn srgb(c: f32) -> f32 {
+pub(super) fn srgb(c: f32) -> f32 {
     let c = c.clamp(0., 1.);
     if c < 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1. / 2.4) - 0.055 }
 }
@@ -130,14 +156,14 @@ pub(super) fn lighting(surface: Surface, projection: Projection) -> Lighting {
     }
 }
 
-pub(super) fn shade(surface: Surface, s: Sample, slope: f32, projection: Projection,
+pub(super) fn shade(surface: Surface, s: Sample, slope: f32, rest: Rest, projection: Projection,
     image_height: f32, veil: bool) -> [f32; 4] {
-    shade_lit(&lighting(surface, projection), s, slope, projection, image_height, veil)
+    shade_lit(&lighting(surface, projection), s, slope, rest, projection, image_height, veil)
 }
 
 /// One covered sample in premultiplied sRGB. Reuse the camera axes and
-/// linear palette for every visible sample of the same cell.
-pub(super) fn shade_lit(light: &Lighting, s: Sample, slope: f32, projection: Projection,
+/// linear palette for every visible sample of the same cell. `rest` counts where `Surface::needs_rest`.
+pub(super) fn shade_lit(light: &Lighting, s: Sample, slope: f32, rest: Rest, projection: Projection,
     image_height: f32, veil: bool) -> [f32; 4] {
     // Keep the component order and single-precision rounding of Vec3.
     let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
@@ -202,6 +228,15 @@ pub(super) fn shade_lit(light: &Lighting, s: Sample, slope: f32, projection: Pro
     let ao = (1. - strength * strength * (0.85 - 0.85 * s.open.clamp(0., 1.).powf(1.2))) * s.near;
     let pixel = projection.metres_per_pixel(s.position, image_height);
     let close = smoothstep(-0.008, -0.003, s.seam);
+    let (base, finish) = match surface.places {
+        Some(places) => muscle::along(places, rest.level),
+        None => (light.rgb, surface.finish),
+    };
+    let base = if finish < 0. {
+        let left = lines(rest, -finish);
+        base.map(|c| c * left)
+    } else { base };
+    let own = finish.max(0.) * 0.6 * (0.55 + 0.45 * ao);
     let line = (1. - smoothstep(-0.0005 - 0.5 * pixel, 0.002_f32.max(0.9 * pixel) + 0.5 * pixel,
         s.seam / slope.max(1.))) * close * s.firm;
     let groove = (-s.seam.abs() / 0.008).exp() * (0.2 + 0.8 * s.firm) * (0.3 + 0.7 * close);
@@ -212,7 +247,7 @@ pub(super) fn shade_lit(light: &Lighting, s: Sample, slope: f32, projection: Pro
         let lit = key * [1., 0.98, 0.95][i] + fill * [0.105, 0.110, 0.118][i]
             + [0.108, 0.110, 0.114][i] + [0.090, 0.092, 0.095][i] * up
             + 0.16 * nv * nv + 0.40 * (1. - nv).powi(3) * (0.35 + 0.65 * up);
-        let c = (light.rgb[i] * lit + shine * key) * ao * dark;
+        let c = (base[i] * lit + shine * key) * ao * dark + base[i] * own;
         srgb(1.22 * c / (1. + 0.40 * c))
     });
     [rgb[0], rgb[1], rgb[2], 1.]

@@ -8,6 +8,7 @@
 //!   move, resize, fold, back to the pane).
 //! - `comment_list`: COMMENTS pane (v0.17.0): the comments of the active view's file, sortable,
 //!   with notes and delete.
+//! - `channel_table`: Settings → Channels, the short name, muscle and side of each device channel.
 //! - `scrub`: drag a frame number up / down to change it (v0.17.3, "hot text"), used by the
 //!   playback bar's frame box and the COMMENTS pane's frame boxes.
 //! - `explorer`: VS Code style folder tree (Workspace, up to 10 saved folders).
@@ -20,7 +21,7 @@
 //! - `theme`: all colors and fonts (VS Code frame, Motive inside; `apps/docs/design.md`).
 pub(crate) mod c3d_export;
 pub(crate) mod action_queue;
-pub mod channel_names;
+pub(crate) mod channel_table;
 pub mod comment_list;
 pub mod dock;
 pub mod explorer;

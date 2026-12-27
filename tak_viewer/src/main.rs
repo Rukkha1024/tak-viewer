@@ -94,6 +94,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(command::ssh_edit::run(&args[first..]));
     }
     match args.get(first).map(String::as_str) {
+        Some("--activity-numbers") => std::process::exit(command::activity::run(&args[first + 1..])),
         Some("--body-numbers") => std::process::exit(command::frames::run(&args[first + 1..], true)),
         Some("--overlay-numbers") => std::process::exit(command::frames::run(&args[first + 1..], false)),
         Some("--comment-types") => std::process::exit(command::types::run(&args[first + 1..])),
@@ -506,6 +507,8 @@ fn usage() -> String {
         tak_core::numbers_command::USAGE,
         command::types::USAGE,
         command::frames::USAGE,
+        command::activity::USAGE,
+        "  Anatomy display: --joint-bars --emg-colors --emg-map MAP",
         command::update::USAGE,
         command::takes::USAGE,
         summary_command::USAGE,

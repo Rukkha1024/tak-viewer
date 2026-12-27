@@ -41,6 +41,29 @@ pub fn shuffled_threads(cases: &mut [(&str, fn())]) {
     });
 }
 
+/// Run `lane(0..count)` side by side and return the results in order. For tests that wait for the disk
+/// or read the same large file again and again. The messages of all failed lanes come again at the end:
+/// the other lanes wrote after the first message.
+pub fn lanes<T: Send>(count: usize, lane: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let ended: Vec<_> = std::thread::scope(|scope| {
+        let lane = &lane;
+        let running: Vec<_> = (0..count).map(|n| scope.spawn(move || lane(n))).collect();
+        running.into_iter().map(|lane| lane.join()).collect()
+    });
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    for part in ended {
+        match part {
+            Ok(part) => done.push(part),
+            Err(panic) => failed.push(match panic.downcast::<String>() {
+                Ok(text) => *text,
+                Err(_) => "a lane failed, see its message above".into(),
+            }),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    done
+}
+
 impl TempDir {
     pub fn new(prefix: &str) -> Self {
         let parent = std::env::var_os("TAK_TEST_SCRATCH_ROOT")

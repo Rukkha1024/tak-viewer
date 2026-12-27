@@ -124,6 +124,12 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Pencil or right-click on a saved folder", "Change the name shown in EXPLORER."),
         ("Click a file's letter in EXPLORER", "Pick a saved state for a TAKM. The letter is on the left in OPEN EDITORS, WORKSPACE and SSH."),
     ]),
+    ("Anatomy", &[
+        ("Joint Bars", "A full bar is 800 degrees/s. A dashed line points to the farther leg. A dash means no value."),
+        ("EMG Colors", "Each muscle uses a 0.1 s average. 100% is its highest clean average in this file."),
+        ("Channels...", "Set muscle and side for everyone using the device or just this person."),
+        ("Back muscle", "Color between the L4, T10 and C4 electrodes is an estimate."),
+    ]),
     ("Graphs", &[
         ("Triangle at the top left of GRAPH", "Open the list. Click a marker, force plate or EMG name to add a graph. Click it again to close it."),
         ("Letters in the graph list", "Add a graph with one line. In the Selected row, show or hide that line."),

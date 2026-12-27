@@ -608,6 +608,12 @@ pub(crate) fn show_response(
         }
     });
     out.body_drawn = anatomy.is_some();
+    if opts.anatomy_display.joint_bars {
+        if let Some(scene) = anatomy.filter(|s| s.decoration.as_ref().is_some_and(|d| d.2.is_none())) {
+            let _span = crate::platform::bench_timing::span("scene.joint_bars");
+            crate::anatomy::bars::paint(&painter, &view, rect, scene);
+        }
+    }
     let stick_opacity = if anatomy.is_some() { 0.35 } else { 1. };
     // The laid-over files' sticks, thin, under everything of this file.
     if opts.sticks {

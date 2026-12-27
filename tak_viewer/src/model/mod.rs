@@ -3,6 +3,7 @@ pub(crate) mod action_replay;
 pub(crate) mod action_source;
 #[allow(dead_code)] // Remove when the replay editor connects.
 pub(crate) mod action_studio;
+pub(crate) mod activity;
 pub(crate) mod body;
 pub(crate) mod c3d_export;
 pub(crate) mod camera;

@@ -720,6 +720,7 @@ impl TakViewerApp {
                 let (from, to) = if redo { (before, after) } else { (after, before) };
                 let s = &mut self.settings;
                 if from.channel_names != to.channel_names { s.channel_names = to.channel_names.clone(); }
+                if from.emg_bindings != to.emg_bindings { s.emg_bindings = to.emg_bindings.clone(); }
                 if from.marker_order != to.marker_order { s.marker_order = to.marker_order.clone(); }
                 if from.marker_orders != to.marker_orders { s.marker_orders = to.marker_orders.clone(); }
                 if from.graph_layouts != to.graph_layouts { s.graph_layouts = to.graph_layouts.clone(); }

@@ -7,6 +7,131 @@ mod final_store;
 mod last;
 
 #[test]
+fn last3_record_assignment_changes() {
+    use crate::model::activity::{Assignment, DeviceSignature};
+    let root = TempDir::new("replay_map");
+    let dir = root.join("w");
+    takes(&dir);
+    let file = "000001_tsta_motion.takm";
+    std::fs::copy(dir.join("d.takm"), dir.join(file)).unwrap();
+    let mut run = begin(&dir, file);
+    let ctx = run.ctx.clone();
+    let data = run.app.view().data.as_ref().unwrap();
+    let (device, signature) = (0..data.devices.len()).find_map(|i| Some((i, DeviceSignature::of(data, i)?))).unwrap();
+    let title = data.devices[device].title.clone();
+    let rows = |id: &str| vec![Assignment { channel: 0, structure_id: id.into() }];
+    let set = |run: &mut Run, id: &str, name: &str| {
+        run.app.settings.emg_bindings.save(signature.clone(), Some("TSTA"), rows(id)).unwrap();
+        run.app.settings.channel_names.entry(title.clone()).or_default().insert(0, name.into());
+    };
+    run.app.settings.emg_bindings.save(signature.clone(), Some("TSTB"), rows("soleus_l")).unwrap();
+    set(&mut run, "soleus_r", "SOL");
+    run.app.settings.scene.anatomy_display.emg_colors = true;
+    run.app.settings.scene.anatomy_display.joint_bars = true;
+    run.app.toggle_action_log(&ctx);
+    steps(&mut run, 5);
+    let start = run.app.recorded_seq();
+    set(&mut run, "erector_spinae_lumbar_l", "ESL");
+    steps(&mut run, 5);
+    let changed = run.app.recorded_seq();
+    run.app.settings.scene.anatomy_display.emg_colors = false;
+    steps(&mut run, 5);
+    let off = run.app.recorded_seq();
+    run.app.settings.scene.anatomy_display.emg_colors = true;
+    run.app.settings.scene.anatomy_display.xray = true;
+    steps(&mut run, 5);
+    run.app.toggle_action_log(&ctx);
+    let path = finish(&mut run);
+    if let Some(out) = std::env::args().find(|s| s.ends_with("/new_recording")) {
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::copy(&path, Path::new(&out).join("new.takm")).unwrap();
+    }
+    let before = run.app.settings.emg_bindings.clone();
+    // The copy has another directory and person key. Restore only the recorded effective rows.
+    let moved = root.join("000002_tstc_moved.takm");
+    std::fs::copy(&path, &moved).unwrap();
+    let mut show = Show::new(Recording::load(&moved, None).unwrap(), [1600., 1062.], 1.);
+    for (seq, target) in [
+        (start, Some(("soleus_r", "SOL"))),
+        (changed, Some(("erector_spinae_lumbar_l", "ESL"))),
+        (off, None),
+        (start, Some(("soleus_r", "SOL"))),
+        (changed, Some(("erector_spinae_lumbar_l", "ESL"))),
+    ] {
+        let ms = show.p.film.time_of(seq);
+        let map = &show.p.film.seek(ms)["panels"]["emg_map"];
+        let raw = map.to_string();
+        assert!(!raw.contains("TSTA") && !raw.contains("TSTB") && !raw.contains("soleus_l"));
+        show.to(ms);
+        assert!(show.p.app.no_persist && show.p.app.window.settings_read_only);
+        let s = &show.p.app.settings;
+        assert!(s.scene.anatomy_display.joint_bars);
+        assert_eq!(s.scene.anatomy_display.emg_colors, target.is_some());
+        if let Some((id, name)) = target {
+            assert_eq!(s.emg_bindings.get(&signature, None), rows(id), "at {ms} ms");
+            assert_eq!(s.channel_names[&title][&0], name);
+        } else {
+            assert!(s.emg_bindings.0.is_empty() && s.channel_names.is_empty());
+        }
+    }
+    drop(show);
+    assert_eq!(run.app.settings.emg_bindings, before);
+    assert_eq!(run.app.settings.channel_names[&title][&0], "ESL");
+}
+
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;
+
+#[test]
+#[ignore = "requires a legacy recording ending in old.takm"]
+fn last3_134() {
+    let old = std::env::args().find(|s| s.ends_with("old.takm")).unwrap();
+    let r = Recording::load(Path::new(&old), None).unwrap();
+    assert_eq!(r.timeline.rows.len(), 8);
+    let mut show = Show::new(r, [1600., 1062.], 1.);
+    let ms = show.p.film.duration;
+    for t in [ms, 0, ms] {
+        show.to(t);
+        let a = &show.p.app.settings;
+        let d = &a.scene.anatomy_display;
+        assert!(a.emg_bindings.0.is_empty() && !d.emg_colors && !d.joint_bars);
+        if t == ms {
+            assert!(d.xray);
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes a synthetic recording for compatibility tests"]
+fn last3_emit_old() {
+    let root = TempDir::new("r134");
+    let dir = root.join("w");
+    takes(&dir);
+    let out = std::env::args().find(|s| s.ends_with("replay134")).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let mut run = begin(&dir, "d.takm");
+    let ctx = run.ctx.clone();
+    run.app.toggle_action_log(&ctx);
+    steps(&mut run, 4);
+    run.app.show_settings = true;
+    run.app.settings.channel_names.entry("Old-device".into()).or_default().insert(0, "L".into());
+    run.app.observe(true);
+    steps(&mut run, 5);
+    run.app.show_settings = false;
+    run.app.set_panel_open(Pane::Anatomy, true);
+    run.app.settings.scene.anatomy_display.xray = true;
+    run.app.observe(true);
+    steps(&mut run, 6);
+    let frame = run.app.view().pb.frame;
+    run.app.toggle_action_log(&ctx);
+    let path = finish(&mut run);
+    drop(run);
+    let recording = Recording::load(&path, None).unwrap();
+    println!("OLD rows={} frame={frame}", recording.timeline.rows.len());
+    std::fs::copy(&path, Path::new(&out).join("old.takm")).unwrap();
+}
+
+#[test]
 fn recording_embedded_save_watch() {
     for side in [false,true] {
         let root = TempDir::new("embedded_watch");

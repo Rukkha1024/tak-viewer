@@ -1,6 +1,6 @@
 mod coverage;
 use super::*;
-use super::look::Sample;
+use super::look::{Rest, Sample};
 use eframe::egui::Color32;
 
 #[cfg(test)]
@@ -28,6 +28,23 @@ mod parity;
 struct Clip {
     p: [f32; 4],
     sample: Sample,
+    /// Position across the slanted lines and height along the back, both at rest.
+    rest: [f32; 2],
+}
+
+/// The place of one pixel on the body at rest. `step` is what `fwidth` gives.
+fn rest_at(v: [Clip; 3], weights: [f32; 3], view: [f32; 2]) -> Rest {
+    let w = v.map(|v| v.p[3].recip());
+    let x: [f32; 3] = std::array::from_fn(|k| v[k].p[0] * w[k] * view[0] * 0.5);
+    let y: [f32; 3] = std::array::from_fn(|k| -v[k].p[1] * w[k] * view[1] * 0.5);
+    let area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+    let share: [f32; 3] = std::array::from_fn(|k| weights[k] * w[k]);
+    let sum = share.iter().sum::<f32>();
+    let [line, level] = std::array::from_fn(|i| (0..3).map(|k| share[k] * v[k].rest[i]).sum::<f32>() / sum);
+    // Turn of each weight per pixel to the right and down.
+    let turn = |c: &[f32; 3]| (0..3).map(|k| (c[(k + 1) % 3] - c[(k + 2) % 3]) * w[k] * (v[k].rest[0] - line)).sum::<f32>();
+    let step = (turn(&y).abs() + turn(&x).abs()) / (area * sum).abs().max(1e-20);
+    Rest { line, step, level }
 }
 
 fn distance(p: [f32; 4], plane: usize) -> f32 {
@@ -40,6 +57,7 @@ fn intersection(a: Clip, b: Clip, da: f32, db: f32) -> Clip {
     Clip {
         p: std::array::from_fn(|k| a.p[k] + t * (b.p[k] - a.p[k])),
         sample: Sample::mix([a.sample, b.sample, b.sample], [1. - t, t, 0.]),
+        rest: std::array::from_fn(|k| a.rest[k] + t * (b.rest[k] - a.rest[k])),
     }
 }
 
@@ -115,6 +133,7 @@ impl Vertices {
                 let v = &model.vertices[i];
                 *entry = skin(v, pose).map(|(p, n)| Clip {
                     p: [0.; 4],
+                    rest: [look::line_at(v.position), v.level],
                     sample: Sample {
                         position: p,
                         normal: n,
@@ -279,7 +298,8 @@ impl Raster {
                 let w = std::array::from_fn::<_, 3, _>(|k| weights[k] * q[k][3]);
                 let sum = w.iter().sum::<f32>();
                 let sample = Sample::mix(v.map(|v| v.sample), w.map(|w| w / sum));
-                self.layer[i] = Some(look::shade(surface, sample, slope, projection, self.view[1], veil));
+                let rest = if surface.needs_rest() { rest_at(v, weights, self.view) } else { Rest::default() };
+                self.layer[i] = Some(look::shade(surface, sample, slope, rest, projection, self.view[1], veil));
             }
         }
     }
@@ -576,6 +596,7 @@ impl Picker {
             let (p, n) = skin(v, &frame.pose)?;
             Some(Clip {
                 p: projection.clip(p),
+                rest: [0.; 2],
                 sample: Sample {
                     position: p,
                     normal: n,
@@ -736,7 +757,6 @@ fn recent_pose(pose: i64, current: i64, rate: f64) -> bool {
 use std::time::{Duration, Instant};
 use tak_core::edit::Revision;
 
-type Decoration = Option<(panel::Display, Option<panel::Pick>, Option<panel::JointFocus>)>;
 
 const LIMIT: Duration = Duration::from_millis(30);
 
@@ -815,6 +835,7 @@ struct Request {
     file: usize,
     revision: Option<Revision>,
     index: i64,
+    activity: Activity,
     frame: Frame,
     style: Decoration,
     size: [usize; 2],
@@ -1097,12 +1118,21 @@ pub(super) struct Front {
     refining: bool,
     motion: Preview,
     seq: u64,
+    /// The pass of the window that `status` tells about.
+    pass: u64,
     pub status: Status,
     #[cfg(any(windows, test))]
     native: Option<bool>,
 }
 
 impl Front {
+
+    #[cfg(all(test, feature = "private-tests"))]
+    pub(super) fn review2_image(&self, ctx:&egui::Context) -> Option<(usize,i64,&Frame)> {
+        self.painted(ctx)?;
+        let req=&self.ready.as_ref()?.request;
+        Some((req.file,req.index,&req.frame))
+    }
     #[cfg(test)]
     pub(super) fn stalled(model: Arc<Model>, wait: std::sync::mpsc::Receiver<()>) -> Self {
         let mut front = Self::new(model.clone());
@@ -1228,10 +1258,17 @@ impl Front {
             refining: false,
             motion: Preview::default(),
             seq: 0,
+            pass: 0,
             status: Status::default(),
             #[cfg(any(windows, test))]
             native: None,
         }
+    }
+
+    /// Frame and values of the worker's picture that this pass painted.
+    pub fn painted(&self, ctx: &egui::Context) -> Option<(i64, &Activity)> {
+        let now = self.status.shown && !self.status.direct && self.pass == ctx.cumulative_pass_nr();
+        self.ready.as_ref().filter(|_| now).map(|a| (a.request.index, &a.request.activity))
     }
 
     pub fn draw(
@@ -1255,11 +1292,13 @@ impl Front {
             *self = Self::new(scene.renderer.model.clone());
             self.restarted = true;
         }
+        self.pass = painter.ctx().cumulative_pass_nr();
         let ppp = painter.ctx().pixels_per_point();
         let mut wanted = Request {
             file: scene.file_id,
             revision,
             index: scene.frame_index,
+            activity: scene.activity.clone(),
             frame: scene.frame.clone(),
             style: scene.decoration.clone(),
             view: *view,

@@ -42,7 +42,28 @@ impl TakViewerApp {
         let Some(data) = self.views[active].data.as_ref() else { return };
         let lookup = self.angles.static_lookup(&data.take, self.views[active].remote.is_some());
         driver.update(&mut self.views[active], ctx, lookup, self.settings.scene.anatomy_display.gap_lines);
+        let v = &self.views[active];
+        let display = &self.settings.scene.anatomy_display;
+        let Some(pose) = &v.anatomy else { return };
+        let mut activity = if display.emg_colors && v.data.as_ref().is_some_and(|data|
+            self.anatomy.signals.matches(v.file_id, data, &self.settings.emg_bindings)) {
+            self.anatomy.signals.snapshot(pose.frame_index, &pose.renderer.model, &pose.renderer.catalog)
+        } else { Default::default() };
+        if display.joint_bars {
+            if let Some(input) = Self::angle_input(v, &self.marker_ui[active], true) {
+                match self.angles.speeds(active, &input, pose.frame_index) {
+                    Some(Ok((generation, values))) => {
+                        activity.generation.speeds = generation;
+                        activity.speeds = values;
+                    }
+                    Some(Err(reason)) => activity.error = Some(reason.into()),
+                    None => activity.pending = true,
+                }
+            }
+        }
         let Some(scene) = &mut self.views[active].anatomy else { return };
+        scene.activity = activity;
+        if !display.joint_bars { scene.legs.release(); }
         if scene.decoration.is_none() && self.anatomy.cli_expand {
             if let Some(name) = driver::expand() {
                 self.anatomy.panel.expand_named(&scene.renderer.catalog, name);
@@ -58,9 +79,13 @@ impl TakViewerApp {
                 self.anatomy.panel.reveal(&scene.renderer.catalog, pick);
             }
         }
-        let key = (self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick, self.anatomy.panel.joint.clone());
+        let mut key = (self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick,
+            self.anatomy.panel.joint.clone(), scene.activity.generation);
+        // Bars and speeds lie over the body. A new key would take the body away until its next picture.
+        (key.0.joint_bars, key.3.speeds) = Default::default();
         if scene.decoration.as_ref() != Some(&key) {
-            scene.frame = panel::decorate(&scene.renderer, &scene.original, &key.0, key.1, key.2.as_ref());
+            scene.frame = panel::decorate_activity(&scene.renderer, &scene.original, &key.0, key.1,
+                key.2.as_ref(), &scene.activity);
             scene.pick_name = key.1.and_then(|pick| scene.renderer.catalog.rows.get(pick.row)).map(|row| row.name.clone());
             scene.decoration = Some(key);
             ctx.request_repaint();
@@ -73,6 +98,9 @@ impl TakViewerApp {
         use panel::PanelEvent;
         let mut options = None;
         let mut choose = None;
+        let mut channels = false;
+        self.anatomy.panel.channels = self.emg_channels(ui.ctx());
+        self.anatomy.panel.replay = self.anatomy.replay;
         let v = &self.views[self.active];
         let scene = v.anatomy.as_ref().filter(|a| a.file_id == v.file_id);
         let error = self.anatomy.driver.as_ref().and_then(|d| d.error.as_deref());
@@ -82,6 +110,7 @@ impl TakViewerApp {
             scene, error, notes, v.data.is_some(), |event, response| {
                 let ctx = &response.ctx;
                 match event {
+                    PanelEvent::Channels => channels = true,
                     PanelEvent::Display => options = Some(widget_source(response, Via::Button)),
                     PanelEvent::Static => choose = Some(widget_source(response, Via::Button)),
                     PanelEvent::Search { active } => {
@@ -102,6 +131,7 @@ impl TakViewerApp {
                 ui.ctx().request_repaint();
             }
         }
+        if channels { self.show_settings = true; }
         if let Some(source) = options { self.remember_app_source("options", source); }
         if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick) {
             ui.ctx().request_repaint();

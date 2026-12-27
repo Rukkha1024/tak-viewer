@@ -12,6 +12,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
 | `--comment-types` | JSON path, saved, types (ordered name and meaning) | 1 | 0 success, 1 file or window conflict, 2 input |
 | `--check-update`, `--install-update --dry-run` | [Viewer updates](#viewer-updates), plain or JSON | 1 | 0 success, 1 failed, 2 input or real install |
+| `--activity-numbers` | JSON Lines with absolute frame, `turnSpeed` in degrees/s for LHip, LKnee, LAnkle, RHip, RKnee, RAnkle and unclipped `emgOfMaxSmooth` by muscle or electrode site ID. Missing values are null. Unmapped IDs omitted. First row also gives devices, `fileMaxSmooth` and absolute `peakFrame` per assigned ID. | 1 | 0 success, 1 calculation or I/O failure, 2 arguments |
 | `--body-numbers` | JSON Lines frame, joints (name, position_m, turn, matrix), stretch_percent rows (kind group or muscle, stable id, parent id or null at root, name, left, right). Use id for repeated names. Null for missing data. JSON summary to stdout | 1 | 0 success, 1 file or fit, 2 input |
 | `--overlay-numbers` | JSON Lines frame, other_frame, pairs (name, index, other_index, distance_mm or null, missing flags). Zero-based indices. Summary missing counts each missing marker frame once in first_only, second_only or both | 1 | 0 success, 1 file, 2 input or mismatch |
 | `--send PID` | JSON with `pid`, ordered `results` entries (`id`, `ok` and `state`, `state_omitted` or `error`), or top-level `error` on input/connection failure. `ids` available even after transport failure. [Live control](../tak_viewer/README.md#control-an-open-window) | 1 | 0 all succeeded, 1 request/connection failed, 2 invalid input |
@@ -118,6 +119,8 @@ Definition changes can leave all sample bytes intact. Even without a track, `def
 Dry run reports edits with saved and verified false. A late source conflict returns exit 1 without a success receipt.
 
 ## Action log
+
+- Anatomy replay reads the recorded channel assignments, short names and display switches from [action rows](takm.md#anatomy-in-action-rows). Only the separate player uses them.
 
 - Count one request per input. Pair menu choices with their matching requests, including old recordings where the source and sequence identify the pair. Keep refused Undo and Redo requests.
 - Under My actions show the highest priority notice and the number of others. Hover for all. Save failures precede recording damage, missing edits and omitted screen items. Suppress the reopen warning for verified saves.

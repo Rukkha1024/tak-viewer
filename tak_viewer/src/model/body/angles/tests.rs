@@ -35,7 +35,7 @@ impl Lab {
     fn ask(&mut self, data: &ViewData, picked: Option<&Path>, earlier: Option<&Arc<Output>>) -> Answer {
         let picked = picked.map(|path| Arc::new(path.to_path_buf()));
         let request = Request {
-            file: 8, path: data.take.path.clone(), revision: data.edit_revision, selected: None,
+            bars: false, file: 8, path: data.take.path.clone(), revision: data.edit_revision, selected: None,
             lookup: StaticLookup::new(picked, false), statics: 0,
         };
         calculate(data, &request, earlier.cloned(), &mut self.statics, &|| false).expect("not cancelled")
@@ -133,7 +133,7 @@ fn a_pick_serves_the_takes_of_one_person_and_day_in_a_folder() {
     let asked = |worker: &Worker, path: &str| {
         let mut data = crate::model::views::sample_data("test.takm", &["A"]);
         data.take.path = path.into();
-        worker.request(&Input { file: 1, data: &Arc::new(data), selected: None, remote: false })
+        worker.request(&Input { bars: false, file: 1, data: &Arc::new(data), selected: None, remote: false })
     };
     assert!(worker.picked_static(Path::new("/a/000004_Tstb_walk_2.takm")).is_some());
     for other in ["/a/000005_tstb_walk_1.takm", "/a/000004_tstc_walk_1.takm", "/b/000004_tstb_walk_1.takm"] {
@@ -152,7 +152,7 @@ fn angle_cells_and_anatomy_share_discovery_even_across_panes() {
     let worker = Worker::default();
     let data = Arc::new(crate::model::views::sample_data("recording.takm", &["A"]));
     let angle_lookup = |file| {
-        worker.request(&Input { file, data: &data, selected: None, remote: false }).lookup
+        worker.request(&Input { bars: false, file, data: &data, selected: None, remote: false }).lookup
     };
     assert!(angle_lookup(1) == angle_lookup(2));
     assert!(angle_lookup(2) == worker.static_lookup(&data.take, false));

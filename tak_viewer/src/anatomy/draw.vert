@@ -12,6 +12,7 @@ uniform int layer_pass, xray;
 #define v_look raw_look
 #define v_near raw_near
 #define cell raw_cell
+#define v_rest raw_rest
 #endif
 centroid out vec3 v_position, v_normal, v_look;
 out float v_near;
@@ -19,6 +20,10 @@ out float v_near;
 out float missing;
 #endif
 flat out int cell;
+#ifdef SIGNAL
+in vec2 rest;
+out vec2 v_rest;
+#endif
 
 void main() {
     cell = int(look_cell.w);
@@ -26,6 +31,9 @@ void main() {
     v_normal = normal;
     v_look = look_cell.xyz;
     v_near = near_missing.x;
+#ifdef SIGNAL
+    v_rest = rest;
+#endif
 #ifdef GAPS
     missing = near_missing.y;
 #endif

@@ -60,6 +60,8 @@ pub const ASSET_TAG_TEXT: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
 pub const AXIS_X: Color32 = Color32::from_rgb(0xdc, 0x3c, 0x3c);
 pub const AXIS_Y: Color32 = Color32::from_rgb(0x4c, 0xd0, 0x3c);
 pub const AXIS_Z: Color32 = Color32::from_rgb(0x2a, 0x9c, 0xdc);
+/// Left and right stick colors of the 3D view, for L and R buttons that are on.
+pub const SIDE_COLORS: [Color32; 2] = [Color32::from_rgb(110, 210, 240), Color32::from_rgb(60, 210, 60)];
 
 // Markers. Settings defaults: passive/unlabeled "white", labeled "white" unless the Color
 // visual aid shows the constraint color (file per-marker table), size 14 mm,

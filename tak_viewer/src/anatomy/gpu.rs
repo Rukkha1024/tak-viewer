@@ -7,6 +7,8 @@ use super::*;
 use crate::platform::bench_timing::ms_since;
 mod multi;
 pub(super) mod budget;
+mod shaders;
+use shaders::*;
 use eframe::egui::PaintCallbackInfo;
 use eframe::glow::{self, HasContext};
 use std::time::{Duration, Instant};
@@ -45,122 +47,6 @@ fn bytes<T>(data: &[T]) -> &[u8] {
     // SAFETY: all callers pass plain f32 or u32 values. Those have no padding, and the length is their own.
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
-
-pub(super) unsafe fn program(
-    gl: &glow::Context,
-    vertex: &str,
-    fragment: &str,
-    attrs: &[&str],
-    kept: &[&str],
-) -> Result<glow::Program, String> {
-    // Missing is a vertex property. Interpolation at a sample outside a
-    // primitive can change its sign, so reject the primitive before rasterization.
-    const GAPS: &str = "#version 150
-layout(triangles) in;
-layout(triangle_strip, max_vertices=3) out;
-centroid in vec3 raw_position[], raw_normal[], raw_look[];
-in float raw_near[], missing[];
-flat in int raw_cell[];
-centroid out vec3 v_position, v_normal, v_look;
-out float v_near;
-flat out int cell;
-void main() {
-    if (missing[0]+missing[1]+missing[2] > 0.0) return;
-    for (int i=0; i<3; ++i) {
-        v_position=raw_position[i]; v_normal=raw_normal[i]; v_look=raw_look[i];
-        v_near=raw_near[i]; cell=raw_cell[i];
-        gl_Position=gl_in[i].gl_Position;
-        EmitVertex();
-    }
-    EndPrimitive();
-}";
-    let program = gl.create_program()?;
-    for (kind, source) in [
-        (glow::VERTEX_SHADER, vertex),
-        (glow::FRAGMENT_SHADER, fragment),
-    ].into_iter().chain(vertex.contains("#define GAPS").then_some((glow::GEOMETRY_SHADER, GAPS))) {
-        let shader = gl.create_shader(kind)?;
-        gl.shader_source(shader, source);
-        gl.compile_shader(shader);
-        if !gl.get_shader_compile_status(shader) {
-            let error = gl.get_shader_info_log(shader);
-            gl.delete_shader(shader);
-            gl.delete_program(program);
-            return Err(error);
-        }
-        gl.attach_shader(program, shader);
-        gl.delete_shader(shader);
-    }
-    for (i, attr) in attrs.iter().enumerate() {
-        gl.bind_attrib_location(program, i as u32, attr);
-    }
-    if !kept.is_empty() {
-        gl.transform_feedback_varyings(program, kept, glow::INTERLEAVED_ATTRIBS);
-    }
-    gl.link_program(program);
-    if !gl.get_program_link_status(program) {
-        let error = gl.get_program_info_log(program);
-        gl.delete_program(program);
-        return Err(error);
-    }
-    Ok(program)
-}
-
-const COMPOSITE_VERTEX: &str = "#version 150\nout vec2 uv;\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.0-1.0,0,1);}";
-const COMPOSITE_FRAGMENT: &str = "#version 150
-uniform sampler2D image_tex;
-uniform vec4 extent;
-uniform int method;
-uniform sampler2D before0, before1, before2, before3;
-uniform int prior_mask, prior_filter;
-uniform float transition;
-int edge_mode;
-in vec2 uv;
-out vec4 color;
-
-// Same step test as cpu::edge_color. Opaque alpha holds a cell tag until
-// this lookup. The translucent passes keep their premultiplied opacity.
-float tag(vec4 p) { return edge_mode == 1 ? p.a : sign(p.a); }
-vec4 rgba(vec4 p) { return edge_mode == 1 ? vec4(p.rgb, sign(p.a)) : p; }
-vec4 delta(vec4 c, vec4 n, vec4 a, vec4 b, float da, float db) {
-    if (tag(c) == tag(n)) return vec4(0);
-    float ends = (tag(a) == da ? 1.0 : 0.0) + (tag(b) == db ? 1.0 : 0.0);
-    return (rgba(n) - rgba(c)) * (ends / 16.0);
-}
-void read_layer(sampler2D source, int which) {
-    edge_mode = which;
-    if (edge_mode == 0) {
-        color = texture(source, min(uv * extent.xy, extent.zw));
-        return;
-    }
-    ivec2 size = textureSize(source, 0);
-    ivec2 p = ivec2(uv * vec2(size));
-    vec4 c = texelFetch(source, p, 0);
-    color = rgba(c);
-    if (p.x <= 0 || p.y <= 0 || p.x >= size.x-1 || p.y >= size.y-1) return;
-    ivec2 x = ivec2(1,0), y = ivec2(0,1);
-    vec4 l = texelFetch(source, p-x, 0), r = texelFetch(source, p+x, 0);
-    vec4 t = texelFetch(source, p+y, 0), b = texelFetch(source, p-y, 0);
-    if (all(equal(vec4(tag(c)), vec4(tag(l),tag(r),tag(t),tag(b))))) return;
-    float lt = tag(texelFetch(source, p-x+y, 0)), rt = tag(texelFetch(source, p+x+y, 0));
-    float lb = tag(texelFetch(source, p-x-y, 0)), rb = tag(texelFetch(source, p+x-y, 0));
-    color += delta(c,l,t,b,lt,lb) + delta(c,r,t,b,rt,rb)
-           + delta(c,t,l,r,lt,rt) + delta(c,b,l,r,lb,rb);
-}
-void over(sampler2D source, int which, inout vec4 prior) {
-    read_layer(source, which);
-    prior = color + prior*(1.0-color.a);
-}
-void main() {
-    read_layer(image_tex, method);
-    if (prior_mask == 0) return;
-    vec4 next = color, prior = vec4(0);
-    if ((prior_mask & 1)!=0) over(before0, prior_filter, prior);
-    if ((prior_mask & 2)!=0) over(before1, prior_filter*2, prior);
-    if ((prior_mask & 4)!=0) over(before2, prior_filter*2, prior);
-    if ((prior_mask & 8)!=0) over(before3, prior_filter*2, prior);
-    color = mix(prior, next, transition);
-}";
 
 unsafe fn color_texture(gl: &glow::Context) -> Result<glow::Texture, String> {
     let result = texture(gl)?;
@@ -428,6 +314,22 @@ struct Level {
     vertices: i32,
     /// Layer, byte offset and count of each run in the index buffer.
     ranges: Vec<(Layer, i32, i32)>,
+    /// The same triangles by cell. The atlas keeps those of a cell together.
+    cells: Vec<(u16, i32, i32)>,
+}
+
+impl Level {
+    /// Runs of triangles of the wanted cells, neighbors joined.
+    fn only(&self, wanted: &[bool]) -> Vec<(i32, i32)> {
+        let mut runs: Vec<(i32, i32)> = Vec::new();
+        for &(cell, offset, count) in self.cells.iter().filter(|r| wanted[r.0 as usize]) {
+            match runs.last_mut() {
+                Some(last) if last.0 + last.1 * 4 == offset => last.1 += count,
+                _ => runs.push((offset, count)),
+            }
+        }
+        runs
+    }
 }
 
 /// Floats kept per vertex by the skin pass: position, normal, contact shade, missing joints.
@@ -640,6 +542,12 @@ pub(super) struct Gpu {
     skin: glow::Program,
     /// Drawing programs: all joints seen, and with joints missing.
     draw: [glow::Program; 2],
+    /// The same with own light and slanted lines. Made on the first picture that needs them.
+    signal: Option<Result<[glow::Program; 2], ()>>,
+    /// The palette in use has such a cell.
+    signals: bool,
+    /// Cells of the solid X-ray pass in that palette: bones and structures shown alone.
+    alone: Vec<bool>,
     composite: glow::Program,
     skin_vao: glow::VertexArray,
     draw_vao: glow::VertexArray,
@@ -688,7 +596,7 @@ unsafe fn draw_layout(
     attributes(gl, 0, &[3, 3, 2]);
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(look));
     fill_look();
-    attributes(gl, 3, &[4]);
+    attributes(gl, 3, &[4, 2]);
     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index));
 }
 
@@ -860,17 +768,7 @@ impl Gpu {
             &["position", "normal", "part", "joints", "weights"],
             &["s_position", "s_normal", "s_near_missing"],
         )?;
-        let variant = |gaps: bool| {
-            let define = |source: &str| {
-                source.replacen("#version 150\n", if gaps { "#version 150\n#define GAPS\n" } else { "#version 150\n" }, 1)
-            };
-            let fragment = if stage == Stage::Flat {
-                "#version 150\nout vec4 color; void main(){color=vec4(1.0);}"
-            } else { include_str!("skin.frag") };
-            program(gl, &define(include_str!("draw.vert")), &define(fragment),
-                &["position", "normal", "near_missing", "look_cell"], &[])
-        };
-        let draw = [variant(false)?, variant(true)?];
+        let draw = draw_programs(gl, stage == Stage::Flat, false)?;
         let composite = program(gl, COMPOSITE_VERTEX, COMPOSITE_FRAGMENT, &[], &[])?;
         let [rest, look, index, posed] =
             [gl.create_buffer()?, gl.create_buffer()?, gl.create_buffer()?, gl.create_buffer()?];
@@ -888,7 +786,7 @@ impl Gpu {
                     order.push(&model.vertices[i as usize]);
                 }
             }
-            levels.push(Level { error: *error, vertices: order.len() as i32, ranges: Vec::new() });
+            levels.push(Level { error: *error, vertices: order.len() as i32, ranges: Vec::new(), cells: Vec::new() });
         }
         levels.reverse();
 
@@ -907,7 +805,7 @@ impl Gpu {
         let draw_vao = gl.create_vertex_array()?;
         data.clear();
         for v in &order {
-            data.extend([v.open, v.seam, v.firm, v.structure as f32]);
+            data.extend([v.open, v.seam, v.firm, v.structure as f32, look::line_at(v.position), v.level]);
         }
         let room = order.len() as i32 * POSED * 4;
         draw_layout(gl, draw_vao, [posed, look, index],
@@ -917,6 +815,11 @@ impl Gpu {
             for tri in list.chunks_exact(3) {
                 let cell = model.vertices[tri[0] as usize].structure as usize;
                 let layer = model.structures[model.cells[cell].unwrap()].layer;
+                if let Some(last) = level.cells.last_mut().filter(|r| r.0 as usize == cell) {
+                    last.2 += 3;
+                } else {
+                    level.cells.push((cell as u16, (indices.len() * 4) as i32, 3));
+                }
                 if let Some(last) = level.ranges.last_mut().filter(|r| r.0 == layer) {
                     last.2 += 3;
                 } else {
@@ -949,6 +852,9 @@ impl Gpu {
             owner: gl as *const _ as usize,
             skin,
             draw,
+            signal: None,
+            signals: false,
+            alone: Vec::new(),
             composite,
             skin_vao,
             draw_vao,
@@ -1023,6 +929,31 @@ impl Gpu {
         self.moved = count;
     }
 
+    /// False once this device failed to build the program for EMG Colors and the body needs it. The ordinary
+    /// program would read the three strengths of the back muscle as a color. The processor paints instead.
+    pub fn can_draw(&self, frame: &Frame) -> bool {
+        self.signal != Some(Err(())) || !frame.signals()
+    }
+
+    /// Builds the program for EMG Colors when a body needs it for the first time.
+    unsafe fn prepare_signals(&mut self, gl: &glow::Context, frame: &Frame) -> bool {
+        if self.signal.is_none() && self.stage != Stage::Flat && frame.signals() {
+            self.signal = Some(draw_programs(gl, false, true)
+                .map_err(|error| eprintln!("Anatomy signal shader: {error}")));
+        }
+        self.can_draw(frame)
+    }
+
+    fn programs(&self) -> [glow::Program; 2] {
+        match self.signal {
+            Some(Ok(signal)) if self.signals => signal,
+            _ => self.draw,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fail_signals(&mut self) { self.signal = Some(Err(())); }
+
     pub fn refine_after(&self) -> Option<Duration> {
         self.refine
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
@@ -1096,6 +1027,8 @@ impl Gpu {
             }
             self.targets[0].0 = [viewport.left_px, viewport.from_bottom_px];
         }
+        // Nothing of the device has changed yet. Rather no body in this one picture than a wrong color.
+        if !self.prepare_signals(gl, frame) { return; }
         let outside = Outside::read(gl);
         gl.disable(glow::FRAMEBUFFER_SRGB);
         gl.active_texture(glow::TEXTURE0);
@@ -1193,9 +1126,10 @@ impl Gpu {
                 let palette: Vec<f32> = (0..model.cells.len())
                     .flat_map(|cell| {
                         if let Some(s) = frame.surface(model, cell as u16) {
+                            let (color, finish) = muscle::texel(&s);
                             [
-                                s.color,
-                                [s.layer as u8 as f32, if s.solid { 1. } else { 0. }, 1., 0.],
+                                color,
+                                [s.layer as u8 as f32, if s.solid { 1. } else { 0. }, 1., finish],
                             ]
                             .into_iter()
                             .flatten()
@@ -1204,6 +1138,10 @@ impl Gpu {
                         }
                     })
                     .collect();
+                self.signals = palette.chunks_exact(8).any(|cell| cell[7] != 0.);
+                // The same test as in draw.vert.
+                self.alone = palette.chunks_exact(8)
+                    .map(|cell| cell[6] >= 0.5 && (cell[5] > 0.5 || cell[4] as i32 == Layer::Bones as i32)).collect();
                 gl.active_texture(glow::TEXTURE1);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.palette));
                 gl.tex_sub_image_2d(
@@ -1246,7 +1184,7 @@ impl Gpu {
             gl.clear_depth_f32(1.);
             gl.clear(glow::DEPTH_BUFFER_BIT);
             gl.bind_vertex_array(Some(self.draw_vao));
-            let draw = self.draw[self.gaps as usize];
+            let draw = self.programs()[self.gaps as usize];
             let mut opaque_layers = frame.layer_visible;
             if frame.mode == Mode::Xray {
                 opaque_layers = [false; 4];
@@ -1310,13 +1248,17 @@ impl Gpu {
                 if self.stage == Stage::VertexOnly {
                     gl.enable(glow::RASTERIZER_DISCARD);
                 }
+                // The solid pass of X-ray shows bones and a few structures. Send no triangle of the others.
+                let runs = if pass.xray && pass.layer.is_none() {
+                    self.levels[level].only(&self.alone)
+                } else {
+                    self.levels[level].ranges.iter().filter(|r| active[r.0 as usize]).map(|r| (r.1, r.2)).collect()
+                };
                 let mut draw_layer = || {
-                    for &(layer, offset, count) in &self.levels[level].ranges {
+                    for &(offset, count) in &runs {
                         if self.stage == Stage::TargetsOnly { break; }
-                        if active[layer as usize] {
-                            gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, offset);
-                            if let Some(timing) = timing.as_deref_mut() { timing.draw_calls += 1; }
-                        }
+                        gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, offset);
+                        if let Some(timing) = timing.as_deref_mut() { timing.draw_calls += 1; }
                     }
                 };
                 if ms.is_some() && pass.layer.is_some() {
@@ -1490,7 +1432,7 @@ impl Gpu {
             gl.delete_vertex_array(self.draw_vao);
         }
         gl.delete_program(self.skin);
-        for program in self.draw {
+        for program in self.draw.into_iter().chain(self.signal.and_then(Result::ok).into_iter().flatten()) {
             gl.delete_program(program);
         }
         gl.delete_program(self.composite);

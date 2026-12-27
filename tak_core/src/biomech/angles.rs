@@ -11,6 +11,7 @@ pub(crate) use geometry::unavailable_geometry;
 pub const METHOD: &str = "visual3d/joint-angle-xyz/2342969/official-set-legs";
 
 type Axes = [V; 3]; // X, Y, Z columns in LAB
+pub(super) type Rotation = [[f64; 3]; 3]; // Rows of parent transpose times child
 type Degrees = [f64; 3];
 
 pub struct AngleVariable {
@@ -37,8 +38,18 @@ impl AngleSeries {
     }
 }
 
+#[inline]
+pub(super) fn relative_rotation(reference: Axes, moving: Axes) -> Rotation {
+    reference.map(|axis| moving.map(|v| axis.dot(v)))
+}
+
+#[cfg(test)]
 fn relative_degrees(reference: Axes, moving: Axes) -> Degrees {
-    let r = reference.map(|axis| moving.map(|v| axis.dot(v)));
+    degrees(relative_rotation(reference, moving))
+}
+
+#[inline]
+fn degrees(r: Rotation) -> Degrees {
     // CLI_anything calls scipy's intrinsic XYZ extraction on this relative rotation.
     let cos_y = r[0][0].hypot(r[0][1]);
     let y = r[0][2].atan2(cos_y);
@@ -59,11 +70,15 @@ fn public_signs(side: Side, joint: AngleJoint, mut values: Degrees) -> Degrees {
 }
 
 fn append_angles(series: &mut AngleSeries, side: Side, joint: AngleJoint, raw: Option<Degrees>) {
-    let missing = [f32::NAN; 3];
     series
         .raw
-        .push(&raw.map_or(missing, |row| row.map(|v| v as f32)));
-    series.public.push(&raw.map_or(missing, |row| {
+        .push(&raw.map_or([f32::NAN; 3], |row| row.map(|v| v as f32)));
+    append_public(&mut series.public, side, joint, raw);
+}
+
+#[inline]
+fn append_public(series: &mut Series, side: Side, joint: AngleJoint, raw: Option<Degrees>) {
+    series.push(&raw.map_or([f32::NAN; 3], |row| {
         public_signs(side, joint, row).map(|v| v as f32)
     }));
 }
@@ -73,6 +88,26 @@ pub(crate) fn compute_with_geometry(
     model: &TrackedModel<'_>,
     selected: &[&VariableSpec],
 ) -> AngleOutput {
+    compute::<false>(model, selected, || false, |_, _, _, _| {})
+        .expect("uninterruptible angle calculation")
+}
+
+/// Display uses only signed curves. Leave the CLI's raw series unallocated.
+pub(super) fn compute_display(
+    model: &TrackedModel<'_>,
+    cancelled: &dyn Fn() -> bool,
+    observe: impl FnMut(usize, Side, AngleJoint, Option<Rotation>),
+) -> Option<AngleOutput> {
+    compute::<true>(model, &[], cancelled, observe)
+}
+
+/// The empty callback compiles away for curve-only and geometry callers.
+fn compute<const DISPLAY: bool>(
+    model: &TrackedModel<'_>,
+    selected: &[&VariableSpec],
+    cancelled: impl Fn() -> bool,
+    mut observe: impl FnMut(usize, Side, AngleJoint, Option<Rotation>),
+) -> Option<AngleOutput> {
     let clock = model.clock;
     let count = model.frame_count();
     let mut outputs: Vec<_> = VARIABLES
@@ -86,37 +121,58 @@ pub(crate) fn compute_with_geometry(
                 .calibration
                 .angle_segment_ready(reference)
                 .and_then(|()| model.calibration.angle_segment_ready(moving))
-                .map(|()| AngleSeries::new(clock, count))
+                .map(|()| if DISPLAY {
+                    AngleSeries {
+                        public: Series::with_capacity(clock, 3, count),
+                        raw: Series::with_capacity(clock, 3, 0),
+                    }
+                } else {
+                    AngleSeries::new(clock, count)
+                })
                 .map_err(str::to_owned);
             Some((AngleVariable { spec, series }, side, joint))
         })
         .collect();
     let mut geometry = geometry::tracks(selected, clock, count, &outputs);
     for index in 0..count {
+        if cancelled() {
+            return None;
+        }
         let mut valid = 0;
         for (output, side, joint) in &mut outputs {
             if let Ok(series) = &mut output.series {
                 let (moving, reference) = joint.segments(*side);
-                let raw = model
+                let poses = model
                     .angle_pose(reference, index)
-                    .zip(model.angle_pose(moving, index))
-                    .map(|(reference, moving)| {
-                        relative_degrees(reference.axes_lab.map(V), moving.axes_lab.map(V))
-                    });
-                append_angles(series, *side, *joint, raw);
-                if raw.is_some() {
-                    valid |= geometry::angle_bit(*side, *joint);
+                    .zip(model.angle_pose(moving, index));
+                let raw = if let Some((reference, moving)) = poses {
+                    let r = relative_rotation(reference.axes_lab.map(V), moving.axes_lab.map(V));
+                    observe(index, *side, *joint, Some(r));
+                    Some(degrees(r))
+                } else {
+                    observe(index, *side, *joint, None);
+                    None
+                };
+                if DISPLAY {
+                    append_public(&mut series.public, *side, *joint, raw);
+                } else {
+                    append_angles(series, *side, *joint, raw);
+                    if raw.is_some() {
+                        valid |= geometry::angle_bit(*side, *joint);
+                    }
                 }
             }
         }
-        for track in &mut geometry {
-            track.append(model, index, valid);
+        if !DISPLAY {
+            for track in &mut geometry {
+                track.append(model, index, valid);
+            }
         }
     }
-    AngleOutput {
+    Some(AngleOutput {
         angles: outputs.into_iter().map(|(output, ..)| output).collect(),
         geometry: geometry.into_iter().map(|track| track.result).collect(),
-    }
+    })
 }
 
 #[cfg(test)]

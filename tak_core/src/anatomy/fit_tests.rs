@@ -111,7 +111,9 @@ fn lower_body_uses_named_markers_and_hides_unsupported_leg() {
                 .insert(format!("{letter}{n}"), [p[0] * sign, p[1], p[2]]);
         }
     }
+    let levels: Vec<_> = model.vertices.iter().map(|v| v.level).collect();
     let subject = Subject::new(model, f.clone(), None, true).unwrap();
+    assert!(subject.model.vertices.iter().map(|v| v.level).eq(levels), "sizing keeps the heights of the back muscle");
     let pose = subject.pose(&f);
     assert!(pose.pose.visible[kneecap] && pose.pose.visible[band]);
     let want = super::math::M(pose.turns[shin]).share(0.70);

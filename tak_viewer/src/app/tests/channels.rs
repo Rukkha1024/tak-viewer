@@ -1,6 +1,246 @@
 use crate::app::*;
 use super::support::*;
 use super::hidden_work::hidden_work_write_emg;
+#[cfg(all(test, feature = "private-tests"))]
+mod private_tests;
+
+#[test]
+fn last3_app_undo_blank() {
+    use crate::model::activity::{Assignment, DeviceSignature};
+    let mut results = vec![];
+    for close in [false, true] {
+        for side in ["L", "R"] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut a = views_with_plates(&ctx, 2);
+            a.views[0].data = Some(emg_box_file("000001_tsta_x.takm", 16));
+            a.views[1].data = Some(emg_box_file("000002_tstb_x.takm", 16));
+            let sig = DeviceSignature::of(a.views[0].data.as_ref().unwrap(), 0).unwrap();
+            let before = vec![
+                Assignment { channel: 1, structure_id: "soleus_l".into() },
+                Assignment { channel: 2, structure_id: "tibialis_anterior_r".into() },
+            ];
+            a.settings.emg_bindings.save(sig.clone(), None, before.clone()).unwrap();
+            let settle = |a: &mut TakViewerApp| {
+                for _ in 0..6 {
+                    frame_with(&ctx, a, vec![]);
+                }
+            };
+            a.show_settings = true;
+            settle(&mut a);
+            a.observe(false);
+            side_for_all(&ctx, &mut a, side);
+            settle(&mut a);
+            assert_ne!(a.settings.emg_bindings.get(&sig, Some("TSTA")), before);
+            run_frame(&ctx, &mut a, &[(ctrl(), Key::Z)]);
+            settle(&mut a);
+            assert_eq!(a.settings.emg_bindings.get(&sig, Some("TSTA")), before);
+            if close {
+                run_frame(&ctx, &mut a, &[(Modifiers::NONE, Key::Escape)]);
+                settle(&mut a);
+                assert!(!a.show_settings);
+                a.activate(1);
+                settle(&mut a);
+                a.activate(0);
+                settle(&mut a);
+                a.show_settings = true;
+                settle(&mut a);
+            }
+            focus_muscle(&ctx, 0);
+            settle(&mut a);
+            frame_with(&ctx, &mut a, vec![egui::Event::Text("rec fem".into())]);
+            run_frame(&ctx, &mut a, &[(Modifiers::NONE, Key::Enter)]);
+            settle(&mut a);
+            assert_eq!(a.settings.emg_bindings.get(&sig, Some("TSTB")), before);
+            let rows = a.settings.emg_bindings.get(&sig, Some("TSTA"));
+            assert_eq!(rows, before);
+            results.push(rows);
+        }
+    }
+    assert_eq!(results[0], results[1], "same visible table after Ctrl+Z");
+    assert_eq!(results[2], results[3], "same visible table after Esc and a pane roundtrip");
+}
+
+#[test]
+fn last3_no_code_close() {
+    use crate::model::activity::{Assignment, DeviceSignature};
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut a = views_with_plates(&ctx, 2);
+    a.views[0].data = Some(emg_box_file("unknown.takm", 16));
+    a.views[1].data = Some(emg_box_file("000002_tstb_x.takm", 16));
+    let sig = DeviceSignature::of(a.views[0].data.as_ref().unwrap(), 0).unwrap();
+    let before = vec![Assignment { channel: 0, structure_id: "soleus_r".into() }];
+    a.settings.emg_bindings.save(sig.clone(), None, before.clone()).unwrap();
+    let settle = |a: &mut TakViewerApp| {
+        for _ in 0..6 {
+            frame_with(&ctx, a, vec![]);
+        }
+    };
+    a.show_settings = true;
+    settle(&mut a);
+    a.observe(false);
+    let at = text_rects(&frame_with(&ctx, &mut a, vec![]), "Everyone")[0].center();
+    click_at(&ctx, &mut a, at);
+    settle(&mut a);
+    side_for_all(&ctx, &mut a, "L");
+    settle(&mut a);
+    assert_ne!(a.settings.emg_bindings.get(&sig, None), before);
+    run_frame(&ctx, &mut a, &[(Modifiers::NONE, Key::Escape)]);
+    settle(&mut a);
+    assert!(!a.show_settings);
+    a.activate(1);
+    settle(&mut a);
+    a.undo_redo(&ctx, false);
+    settle(&mut a);
+    assert_eq!(a.settings.emg_bindings.get(&sig, None), before);
+    a.activate(0);
+    a.show_settings = true;
+    settle(&mut a);
+    for redo in [true, false, true, false] {
+        a.undo_redo(&ctx, redo);
+        settle(&mut a);
+        let locked = a.settings.emg_bindings.clone();
+        side_for_all(&ctx, &mut a, if redo { "R" } else { "L" });
+        assert_eq!(a.settings.emg_bindings, locked);
+    }
+}
+
+#[test]
+fn review2_duplicate_disables_all() {
+    use crate::model::activity::{Assignment,DeviceSignature,Bindings,reader};
+    let mut take=emg_box_file("000000_tsta_x.takm",8).take.clone();
+    take.analog.push(emg_box_file("000000_tsta_x.takm",16).take.analog[0].clone());
+    take.device_names.push(take.device_names[0].clone());
+    let data=tak_core::view_data::ViewData::build(take);
+    let mut bindings=Bindings::default();
+    let s=DeviceSignature::of(&data,0).unwrap();
+    let b=DeviceSignature::of(&data,1).unwrap();
+    let row=|channel:usize,id:&str| Assignment {channel,structure_id:id.to_owned()};
+    bindings.save(s.clone(),Some("TSTA"),vec![row(0,"soleus_l")]).unwrap();
+    bindings.save(b.clone(),None,vec![row(0,"soleus_r"),row(1,"rectus_femoris_r")]).unwrap();
+    assert_eq!(reader::resolve(&data,&bindings,None).unwrap().len(),3);
+    bindings.save(b,None,vec![row(0,"soleus_l"),row(1,"rectus_femoris_l")]).unwrap();
+    assert!(reader::resolve(&data,&bindings,None).is_ok(),"{}",reader::resolve(&data,&bindings,None).err().unwrap());
+}
+
+#[test]
+fn review2_press_during_load() {
+    use crate::model::activity::{Assignment,DeviceSignature};
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut a=views_with_plates(&ctx,1);
+    a.views[0].data=Some(emg_box_file("000000_tsta_x.takm",8));
+    let next="000000_tstb_x.takm";
+    let sig=DeviceSignature::of(a.views[0].data.as_ref().unwrap(),0).unwrap();
+    let rows=vec![Assignment {channel:0,structure_id:"soleus_r".into()}];
+    a.settings.emg_bindings.save(sig.clone(),None,rows.clone()).unwrap();
+    a.show_settings=true;
+    for _ in 0..8 {frame_with(&ctx,&mut a,vec![]);}
+    a.hold_loads=true;
+    a.open(&ctx,PathBuf::from(next));
+    assert!(a.views[0].loading.is_some());
+    let out=frame_with(&ctx,&mut a,vec![]);
+    assert_eq!(a.anatomy.emg.person.as_deref(),Some("TSTA"));
+    let all=text_rects(&out,"Side for all")[0];
+    let p=text_rects(&out,"L").into_iter().find(|r|(r.center().y-all.center().y).abs()<4. && r.left()>all.left()).unwrap().center();
+    let button=|pressed|egui::Event::PointerButton{pos:p,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    frame_with(&ctx,&mut a,vec![egui::Event::PointerMoved(p)]);
+    frame_with(&ctx,&mut a,vec![button(true)]);
+    let tx=a.views[0].held.take().unwrap();
+    tx.send(views::LoadMsg::Markers(Ok((std::sync::Arc::try_unwrap(emg_box_file(next,8)).ok().unwrap(),vec![])))).unwrap();
+    frame_with(&ctx,&mut a,vec![button(false)]);
+    frame_with(&ctx,&mut a,vec![]);
+    assert_eq!(a.anatomy.emg.person.as_deref(),Some("TSTB"));
+    assert_eq!(a.settings.emg_bindings.get(&sig,Some("TSTB")),rows,"press in AA, release in BB");
+}
+
+
+#[test]
+fn review2_enable_after_first_paint() {
+    let ctx = egui::Context::default();
+    let mut a = emg_box_app(&ctx);
+    a.settings.scene.anatomy = false;
+    for _ in 0..6 { frame_with(&ctx, &mut a, vec![]); }
+    assert_eq!(a.anatomy.emg.channels(), 16);
+    a.settings.scene.anatomy = true;
+    a.show_pane(Pane::Anatomy);
+    for _ in 0..8 { frame_with(&ctx, &mut a, vec![]); }
+    let out = frame_with(&ctx, &mut a, vec![]);
+    println!("loaded={} shown={} no_emg={}", a.anatomy.emg.channels(), a.anatomy.panel.channels.count,
+        text_rects(&out, "이 파일에는 EMG가 없어요.").len());
+    assert_eq!(a.anatomy.panel.channels.count, 16);
+}
+
+#[test]
+fn review2_undo_person_across_panes() {
+    use crate::model::activity::{Assignment, DeviceSignature};
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut a = views_with_plates(&ctx, 3);
+    for (i, name) in ["000000_tsta_x.takm","000000_tstb_x.takm","000000_tstc_x.takm"].into_iter().enumerate() {
+        a.views[i].data = Some(emg_box_file(name, 8));
+    }
+    let sig = DeviceSignature::of(a.views[0].data.as_ref().unwrap(),0).unwrap();
+    a.settings.emg_bindings.save(sig.clone(), None, vec![Assignment {channel:0,structure_id:"soleus_r".into()}]).unwrap();
+    a.show_settings = true;
+    let settle = |a:&mut TakViewerApp| for _ in 0..6 {frame_with(&ctx,a,vec![]);};
+    settle(&mut a);
+    a.observe(false);
+    let mut states = vec![a.settings.emg_bindings.clone()];
+    for i in [1,0,2] {
+        a.active = i;
+        settle(&mut a);
+        side_for_all(&ctx,&mut a,"L");
+        states.push(a.settings.emg_bindings.clone());
+        assert_eq!(states.last().unwrap().people(&sig).count(),states.len()-1);
+    }
+    for (redo, index, pane) in [(false,2,1),(false,1,2),(true,2,1),(false,1,2),(false,0,0),(true,1,0),(true,2,2),(true,3,1)] {
+        a.active = pane;
+        settle(&mut a);
+        a.undo_redo(&ctx,redo);
+        settle(&mut a);
+        assert_eq!(a.settings.emg_bindings,states[index],"redo {redo}, pane {pane}, state {index}");
+        let text = ron::to_string(&a.settings).unwrap();
+        let again: Settings = ron::from_str(&text).unwrap();
+        assert_eq!(again.emg_bindings,states[index]);
+    }
+}
+
+#[test]
+fn review2_anonymous_undo_first_overwrites() {
+    use crate::model::activity::{Assignment,DeviceSignature};
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut a = views_with_plates(&ctx, 2);
+    a.views[0].data = Some(emg_box_file("000000_tsta_x.takm",8));
+    a.views[1].data = Some(emg_box_file("other.takm",8));
+    let sig = DeviceSignature::of(a.views[0].data.as_ref().unwrap(),0).unwrap();
+    a.show_settings = true;
+    let settle = |a:&mut TakViewerApp| for _ in 0..6 {frame_with(&ctx,a,vec![]);};
+    settle(&mut a);
+    a.observe(false);
+    let rows = vec![Assignment {channel:0,structure_id:"soleus_r".into()}];
+    side_for_all(&ctx,&mut a,"R");
+    focus_muscle(&ctx, 0);
+    frame_with(&ctx,&mut a,vec![]);
+    frame_with(&ctx,&mut a,vec![egui::Event::Text("sole".into())]);
+    run_frame(&ctx,&mut a,&[(Modifiers::NONE,Key::Enter)]);
+    assert_eq!(a.settings.emg_bindings.get(&sig,None),rows);
+    a.undo_redo(&ctx,false);
+    assert!(a.settings.emg_bindings.0.is_empty());
+    a.activate(1);
+    settle(&mut a);
+    a.undo_redo(&ctx,true);
+    settle(&mut a);
+    assert_eq!(a.settings.emg_bindings.get(&sig,None),rows);
+    let out=frame_with(&ctx,&mut a,vec![]);
+    println!("anonymous active={} code={:?}, shows Everyone={}",a.active,a.anatomy.emg.person,text_rects(&out,"A change is for everyone, in every file from this device.").len());
+    assert!(a.anatomy.emg.person.is_none());
+    side_for_all(&ctx,&mut a,"L");
+    assert_eq!(a.settings.emg_bindings.get(&sig,None),rows,"no explicit click on Everyone");
+}
+
 
 #[test]
 fn channel_name_enter_and_blur_each_record_one_committed_app_action() {
@@ -139,4 +379,304 @@ fn bench_state_retains_lazy_emg_failure_after_loading_finishes() {
     assert!(state.views[0].emg_failure.as_ref().is_some_and(|error| error.contains("TAK changed")),
         "the benchmark must distinguish successful completion from a failed lazy read");
     assert!(state.views[0].file.ends_with("failed_emg.tak"));
+}
+
+fn emg_box_file(name: &str, channels: usize) -> std::sync::Arc<tak_core::view_data::ViewData> {
+    let mut take = views::sample_data(name, &["M"]).take;
+    take.analog.push(tak_core::tak::AnalogDevice { channels: (0..channels).map(|i| tak_core::tak::AnalogChannel {
+        name: format!("AnalogChannel{i}"), kind: "Analog".into(), dim: 1, frames: vec![].into(), values: vec![].into(),
+    }).collect() });
+    take.device_names.push(Some("EMG box".into()));
+    std::sync::Arc::new(tak_core::view_data::ViewData::build(take))
+}
+
+/// A 16-channel EMG box in a file whose name carries a person.
+fn emg_box_app(ctx: &egui::Context) -> TakViewerApp {
+    let mut app = views_with_plates(ctx, 1);
+    app.views[0].data = Some(emg_box_file("000001_tsta_balance.tak", 16));
+    app.settings.scene.anatomy = true;
+    app
+}
+
+/// The keyboard goes to the muscle of this row.
+fn focus_muscle(ctx: &egui::Context, ch: usize) {
+    let id = crate::ui::channel_table::muscle_field(ctx, ch);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// The button right of "Side for all".
+fn side_for_all(ctx: &egui::Context, app: &mut TakViewerApp, side: &str) {
+    let out = frame_with(ctx, app, vec![]);
+    let all = text_rects(&out, "Side for all")[0];
+    let at = text_rects(&out, side).into_iter().find(|r| (r.center().y - all.center().y).abs() < 4.0 && r.left() > all.left()).unwrap();
+    click_at(ctx, app, at.center());
+    assert_eq!(text_rects(&frame_with(ctx, app, vec![]), "Side for all")[0], all, "a click moves no row under the mouse");
+}
+
+/// The owner goes with the file on screen, also when it came and went while Settings was closed.
+#[test]
+fn a_file_of_the_next_person_ends_the_first_table_while_settings_is_closed() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = emg_box_app(&ctx);
+    let (first, second) = (app.views[0].data.clone(), emg_box_file("000002_tstb_balance.tak", 16));
+    let settings = |app: &mut TakViewerApp, open: bool| {
+        app.show_settings = open;
+        for _ in 0..4 { frame_with(&ctx, app, vec![]); }
+    };
+    let says = |app: &mut TakViewerApp, text: &str| !text_rects(&frame_with(&ctx, app, vec![]), text).is_empty();
+    settings(&mut app, true);
+    side_for_all(&ctx, &mut app, "R");
+    let title = first.as_ref().unwrap().devices[0].title.clone();
+    focus_muscle(&ctx, 3);
+    frame_with(&ctx, &mut app, vec![]);
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("sole".into())]);
+    app.observe(false);
+    let undo = app.history.undo.len();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+    assert_eq!(app.history.undo.len(), undo + 1);
+    let device = app.anatomy.emg.devices[0].1.clone();
+    let muscle = |app: &TakViewerApp, who| app.settings.emg_bindings.get(&device, who).first().map(|a| a.structure_id.clone());
+    settings(&mut app, false);
+    settings(&mut app, true);
+    assert!(says(&mut app, "A change is for everyone, in every file from this device."), "looking at the body in between is still the first time");
+    settings(&mut app, false);
+    app.views[0].data = Some(second);
+    frame_with(&ctx, &mut app, vec![]);
+    assert_eq!(app.anatomy.panel.channels.used, [0, 1], "in use for the next person at once");
+    app.views[0].data = first;
+    frame_with(&ctx, &mut app, vec![]);
+    settings(&mut app, true);
+    assert!(says(&mut app, "A change is only for TSTA. Short names are for everyone."));
+    side_for_all(&ctx, &mut app, "L");
+    assert_eq!((muscle(&app, Some("TSTA")).as_deref(), muscle(&app, Some("TSTB")).as_deref()), (Some("soleus_l"), Some("soleus_r")));
+    assert_eq!((app.history.undo.len(), app.anatomy.panel.channels.used), (undo + 2, [1, 0]));
+    app.undo_redo(&ctx, false);
+    assert_eq!(muscle(&app, Some("TSTA")).as_deref(), Some("soleus_r"));
+}
+
+/// What the panel says about EMG in this picture must be true for the file on screen. Not a frame later, in this one.
+fn check_emg_line(app: &TakViewerApp, out: &egui::FullOutput, when: &str) {
+    if text_rects(out, "EMG Colors").is_empty() { return; }
+    let view = &app.views[app.active];
+    let has = view.data.as_ref().is_some_and(|d| (0..d.devices.len()).any(|i| crate::model::activity::DeviceSignature::of(d, i).is_some()));
+    let done = view.data.as_ref().is_some_and(|d| !d.analog_pending && !d.is_preview() && !d.is_first_pose());
+    let says_none = !text_rects(out, "이 파일에는 EMG가 없어요.").is_empty();
+    assert_eq!(says_none, done && !has, "{when}: EMG in the file {has}, read {done}");
+    if has && app.settings.scene.anatomy && view.anatomy.is_some() { assert!(!text_rects(out, "Channels…").is_empty(), "{when}: no link"); }
+}
+
+fn orders<T: Copy>(rest: &[T]) -> Vec<Vec<T>> {
+    if rest.is_empty() { return vec![vec![]]; }
+    (0..rest.len()).flat_map(|i| {
+        let mut others = rest.to_vec();
+        let first = others.remove(i);
+        orders(&others).into_iter().map(move |mut o| { o.insert(0, first); o })
+    }).collect()
+}
+
+#[test]
+fn the_panel_knows_the_devices_in_every_order() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step { File, Body, Pane, Second, Settings }
+    use Step::*;
+    for order in orders(&[File, Body, Pane, Second, Settings]) {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut app = views_with_plates(&ctx, 2);
+        app.settings.scene.anatomy = false;
+        let look = |app: &mut TakViewerApp, step: &dyn std::fmt::Debug| for n in 0..3 {
+            let out = frame_with(&ctx, app, vec![]);
+            check_emg_line(app, &out, &format!("{order:?}, {n} after {step:?}"));
+        };
+        look(&mut app, &"start");
+        for step in &order {
+            match step {
+                File => app.views[0].data = Some(emg_box_file("000001_tsta_balance.tak", 16)),
+                Body => app.settings.scene.anatomy = true,
+                Pane => { app.show_pane(crate::app::Pane::Anatomy); }
+                Second => { app.activate(1); look(&mut app, &"the other pane"); app.activate(0); }
+                Settings => { app.show_settings = true; look(&mut app, step); app.show_settings = false; }
+            }
+            look(&mut app, step);
+        }
+        assert_eq!(app.anatomy.panel.channels.count, 16, "{order:?}");
+        let out = frame_with(&ctx, &mut app, vec![]);
+        assert!(!text_rects(&out, "EMG Colors").is_empty(), "{order:?}: the panel is drawn");
+    }
+}
+
+/// A file read to its end between press and release, or while a name is typed.
+#[test]
+fn a_name_typed_while_the_next_file_loads_reaches_neither_the_table_nor_a_hotkey() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = views_with_plates(&ctx, 1);
+    app.views[0].data = Some(emg_box_file("000001_tsta_balance.takm", 16));
+    let device = crate::model::activity::DeviceSignature::of(app.views[0].data.as_ref().unwrap(), 0).unwrap();
+    let rows = vec![crate::model::activity::Assignment { channel: 0, structure_id: "soleus_r".into() }];
+    app.settings.emg_bindings.save(device, None, rows).unwrap();
+    app.show_settings = true;
+    for _ in 0..6 { frame_with(&ctx, &mut app, vec![]); }
+    app.hold_loads = true;
+    app.open(&ctx, PathBuf::from("000002_tstb_balance.takm"));
+    focus_muscle(&ctx, 0);
+    frame_with(&ctx, &mut app, vec![]);
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("tib a".into())]);
+    app.observe(false);
+    let before = (app.settings.emg_bindings.clone(), app.settings.channel_names.clone(), app.history.undo.len());
+    let next = std::sync::Arc::try_unwrap(emg_box_file("000002_tstb_balance.takm", 16)).ok().unwrap();
+    app.views[0].held.take().unwrap().send(views::LoadMsg::Markers(Ok((next, vec![])))).unwrap();
+    let frame = |app: &TakViewerApp| (app.views[0].pb.frame, app.views[0].pb.playing, app.views[0].selected.clone(), app.hold.is_some());
+    let mut state = None;
+    for key in [Key::N, Key::T, Key::Enter, Key::U, Key::Space, Key::Q, Key::M] {
+        let text = if key == Key::Enter { vec![] } else { vec![egui::Event::Text(key.name().to_lowercase())] };
+        for pressed in [true, false] {
+            frame_with(&ctx, &mut app, [vec![key_event(key, pressed, Modifiers::NONE)], if pressed { text.clone() } else { vec![] }].concat());
+        }
+        assert_eq!(app.anatomy.emg.person.as_deref(), Some("TSTB"));
+        assert_eq!(state.get_or_insert_with(|| frame(&app)), &frame(&app), "{key:?} did something to the new file");
+        assert!(app.show_settings && app.comment_edit.is_none());
+    }
+    app.observe(false);
+    assert_eq!((app.settings.emg_bindings.clone(), app.settings.channel_names.clone(), app.history.undo.len()), before);
+}
+
+/// Two panes with a device of the same name: the table has the rows of the active one.
+#[test]
+fn the_table_follows_the_active_pane_when_devices_share_a_name() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = views_with_plates(&ctx, 2);
+    app.views[0].data = Some(emg_box_file("000001_tsta_balance.tak", 8));
+    app.views[1].data = Some(emg_box_file("000001_tsta_walk.tak", 16));
+    app.show_settings = true;
+    for (active, channels) in [(0, 8), (1, 16), (0, 8)] {
+        app.active = active;
+        for _ in 0..4 { frame_with(&ctx, &mut app, vec![]); }
+        assert_eq!(app.active, active);
+        assert_eq!(app.anatomy.emg.devices[0].1.channels.len(), channels);
+        let last = crate::ui::channel_table::muscle_field(&ctx, channels - 1);
+        ctx.memory_mut(|m| m.request_focus(last));
+        frame_with(&ctx, &mut app, vec![]);
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(last), "row {}", channels - 1);
+        focus_muscle(&ctx, channels);
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+        assert_eq!(ctx.memory(|m| m.focused()), None, "no row {channels}");
+    }
+}
+
+const SAMPLE: [(&str, &str); 16] = [("TA", "tib"), ("EHL", "ext hal"), ("MG", "gas"), ("SOL", "sole"), ("PL", "fib"), ("RF", "rec"),
+    ("VL", "vas"), ("ST", "semit"), ("RA", "rec"), ("EO", "ext ob"), ("IO", "int ob"), ("SCM", "ster"), ("GM", "glu"),
+    ("ESC", "ere n"), ("EST", "ere up"), ("ESL", "ere")];
+
+/// The panel's link leads into the table, and the panel says what the table holds.
+#[test]
+fn channels_link_opens_the_table_ready_to_type() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = emg_box_app(&ctx);
+    frame_with(&ctx, &mut app, vec![]);
+    assert_eq!(app.anatomy.panel.channels, crate::anatomy::panel::Channels { count: 16, used: [0, 0], pending: false });
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::anatomy::panel::OPEN_CHANNELS), 3_u8));
+    app.show_settings = true;
+    for _ in 0..6 { frame_with(&ctx, &mut app, vec![]); }
+    let field = |ch| crate::ui::channel_table::muscle_field(&ctx, ch);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(field(0)));
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let all = text_rects(&out, "Side for all")[0];
+    let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - all.center().y).abs() < 4.0).unwrap().center();
+    click_at(&ctx, &mut app, r);
+    focus_muscle(&ctx, 0);
+    frame_with(&ctx, &mut app, vec![]);
+    let last = text_rects(&frame_with(&ctx, &mut app, vec![]), "15")[0];
+    assert!(last.bottom() < 960.0, "all sixteen rows are in the window: {last:?}");
+    for (_, typed) in SAMPLE {
+        frame_with(&ctx, &mut app, vec![egui::Event::Text(typed.into())]);
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+    }
+    frame_with(&ctx, &mut app, vec![]);
+    assert_eq!(app.anatomy.panel.channels, crate::anatomy::panel::Channels { count: 16, used: [0, 16], pending: false });
+    // Esc in a field ends the typing, the next one closes the window.
+    focus_muscle(&ctx, 2);
+    frame_with(&ctx, &mut app, vec![]);
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("tib".into())]);
+    for open in [true, false] {
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(app.show_settings, open);
+    }
+    assert_eq!(app.anatomy.panel.channels.used, [0, 16]);
+}
+
+/// `cargo test … channel_table_pictures -- --ignored '{out}/channel_table_pictures'`
+#[test]
+#[ignore = "writes pictures"]
+fn channel_table_pictures() {
+    let Some(dir) = std::env::args().find(|a| a.ends_with("channel_table_pictures") && a.contains('/')).map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = emg_box_app(&ctx);
+    theme::install_fonts(&ctx);
+    theme::apply(&ctx);
+    app.show_pane(Pane::Anatomy);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::anatomy::panel::OPEN_CHANNELS), 3_u8));
+    app.show_settings = true;
+    for _ in 0..6 { frame_with(&ctx, &mut app, vec![]); }
+    save_window_picture(&ctx, &mut app, &dir.join("1_empty.png"));
+    let field = |ch| crate::ui::channel_table::muscle_field(&ctx, ch);
+    let title = app.views[0].data.as_ref().unwrap().devices[0].title.clone();
+    app.settings.channel_names.insert(title, SAMPLE.iter().enumerate().map(|(i, l)| (i, l.0.to_owned())).collect());
+    for (ch, (_, typed)) in SAMPLE.iter().enumerate() {
+        focus_muscle(&ctx, ch);
+        frame_with(&ctx, &mut app, vec![]);
+        frame_with(&ctx, &mut app, vec![egui::Event::Text(typed.to_string())]);
+        if ch == 4 || ch == 13 { save_window_picture(&ctx, &mut app, &dir.join(format!("2_typing_{ch}.png"))); }
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+        if ch == 4 { save_window_picture(&ctx, &mut app, &dir.join("3_no_side.png")); }
+    }
+    focus_muscle(&ctx, 13);
+    frame_with(&ctx, &mut app, vec![]);
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("esc".into())]);
+    save_window_picture(&ctx, &mut app, &dir.join("4_short_name.png"));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let all = text_rects(&out, "Side for all")[0];
+    let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - all.center().y).abs() < 4.0).unwrap().center();
+    click_at(&ctx, &mut app, r);
+    save_window_picture(&ctx, &mut app, &dir.join("5_done.png"));
+    // The next person had the electrodes on the left leg.
+    app.views[0].data = Some(emg_box_file("000002_tstb_balance.tak", 16));
+    frame_with(&ctx, &mut app, vec![]);
+    save_window_picture(&ctx, &mut app, &dir.join("6_next_person.png"));
+    // One electrode was on the other leg.
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let row = text_rects(&out, "Soleus")[0];
+    let l = text_rects(&out, "L").into_iter().find(|r| (r.center().y - row.center().y).abs() < 4.0).unwrap().center();
+    click_at(&ctx, &mut app, l);
+    save_window_picture(&ctx, &mut app, &dir.join("7_one_row.png"));
+    let everyone = text_rects(&frame_with(&ctx, &mut app, vec![]), "Everyone")[0].center();
+    click_at(&ctx, &mut app, everyone);
+    save_window_picture(&ctx, &mut app, &dir.join("8_everyone.png"));
+    app.views[0].data = Some(emg_box_file("balance.tak", 16));
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    save_window_picture(&ctx, &mut app, &dir.join("9_no_person_code.png"));
+    // Two devices of one name in one file, and the same muscle on both.
+    let mut take = emg_box_file("000002_tstb_balance.tak", 16).take.clone();
+    take.analog.push(emg_box_file("000002_tstb_balance.tak", 8).take.analog[0].clone());
+    take.device_names.push(take.device_names[0].clone());
+    app.views[0].data = Some(std::sync::Arc::new(tak_core::view_data::ViewData::build(take)));
+    let small = crate::model::activity::DeviceSignature::of(app.views[0].data.as_ref().unwrap(), 1).unwrap();
+    app.settings.emg_bindings.save(small, Some("TSTB"), vec![crate::model::activity::Assignment { channel: 2, structure_id: "vastus_lateralis_r".into() }]).unwrap();
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    save_window_picture(&ctx, &mut app, &dir.join("10_two_devices.png"));
+    // Another file came while a name was typed.
+    focus_muscle(&ctx, 5);
+    frame_with(&ctx, &mut app, vec![]);
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("vas".into())]);
+    app.views[0].data = Some(emg_box_file("000001_tsta_balance.tak", 16));
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    save_window_picture(&ctx, &mut app, &dir.join("11_other_file.png"));
 }

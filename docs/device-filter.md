@@ -2,6 +2,13 @@
 
 Device graphs and marker Smooth share Butterworth coefficients and one end rule. Cell layout → [GRAPH cells](device-grid.md).
 
+## Muscle color
+
+Use raw valid slots on the device clock. A change to GRAPH, including bypass, has no effect on Anatomy. Preserve missing sample rows as a mask. The fixed color pipeline fills those slots only in filter scratch, then restores gaps.
+Use third-order forward/backward Butterworth high-pass at 35 Hz, demean, absolute value, then third-order forward/backward low-pass at 25 Hz. Pad the file with one second of zeros per side, capped at max(10, floor(sample count / 4)). Use 12 samples of odd reflection per stage. Crop, floor at zero, then average by motion frame.
+Take a centred 100 ms mean weighted by overlap with each frame. Stop at missing frames and renormalize within that run. Choose the largest eligible mean across this file alone. Exclude centres affected by file boundaries, gaps or a sample supplying more than half the local squared deviation from the median. Use the low-pass impulse's first zero crossing for the spike radius and 99.9% of the combined absolute two-way impulse mass for exclusion (21 and 86 ms respectively at 1,000 Hz).
+Keep missing values and ratios over one. Zero means no signal. A clean silent trace stays zero. No eligible maximum gives an unavailable reason.
+
 ## Chain and input
 
 - Edit in the box behind `Filter` or the badge: GRAPH list group (all force plates / EMG) or a hovered device cell name. Badge names the finished chain. Devices of one group with different chains → `Mixed`; box picks the device. Esc or × closes the box.

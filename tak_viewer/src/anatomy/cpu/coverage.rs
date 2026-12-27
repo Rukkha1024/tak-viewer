@@ -138,7 +138,7 @@ pub(super) fn draw(
         .iter()
         .map(|s| s.map(|s| look::lighting(s, projection)))
         .collect();
-    let image_height = raster.view[1];
+    let view = raster.view;
     raster.slivers.resize_with(bands.len(), Vec::new);
     let rows = raster
         .hits
@@ -231,12 +231,15 @@ pub(super) fn draw(
                         let w = std::array::from_fn::<_, 3, _>(|j| weights[j] * v[j].p[3].recip());
                         let sum = w.iter().sum::<f32>();
                         let sample = Sample::mix(s, w.map(|w| w / sum));
+                        let light = lights[cell as usize].as_ref().unwrap();
+                        let rest = if light.surface.needs_rest() { rest_at(v, weights, view) } else { Rest::default() };
                         let src = look::shade_lit(
-                            lights[cell as usize].as_ref().unwrap(),
+                            light,
                             sample,
                             look::slope(s),
+                            rest,
                             projection,
-                            image_height,
+                            view[1],
                             pass != 0,
                         );
                         while mask != 0 {
@@ -289,6 +292,7 @@ fn v1_thin_surface_without_any_center_hits_still_contributes() {
                 firm: 1.,
                 near: 1.,
             },
+            rest: [0.; 2],
         })
     });
     for count in [4, 8] {
@@ -308,7 +312,7 @@ fn v1_thin_surface_without_any_center_hits_still_contributes() {
         assert_eq!(raster.depth, [f32::INFINITY]);
         assert!(raster.color[0][3] > 0. && raster.color[0][3] < 0.5);
         let request = Request {
-            file: 1, revision: None, index: 0, frame: frame.clone(), style: None,
+            file: 1, revision: None, index: 0, activity: Default::default(), frame: frame.clone(), style: None,
             size: [1,1], view: Camera::default().view(rect), rect, projection,
             detail: Detail::Full, samples: count, sequence: 0,
         };
@@ -329,7 +333,7 @@ fn v1_xray_resolve() {
     // shades at the center but the same veil behind a tie shades at a sample.
     let vertices = [[-1.,1.],[-0.98,-1.],[1.,1.],[1.,1.],[-0.98,-1.],[1.,-1.]].map(|[x,y]| {
         Some(Clip { p:[x,y,0.,1.], sample:Sample { position:v3(x,y,0.), normal:v3(0.,0.,1.),
-            open:1., seam:0.03, firm:1., near:1. } })
+            open:1., seam:0.03, firm:1., near:1. }, rest: [0.; 2] })
     });
     let render = |indices:&[u32]| {
         let mut r = Raster::new([1.;2],[0.;2],[1;2]);

@@ -288,6 +288,7 @@ pub(in crate::app) struct Options {
     plate_boxes: Vec<GraphBox>,
     plate_channels: Vec<LaneSet>,
     pub(super) channel_names: crate::model::graph_cells::ChannelNames,
+    pub(super) emg_bindings: crate::model::activity::Bindings,
     labeling_increment: crate::model::label_increment::IncrementMode,
     labeling_link: bool,
     pub(super) marker_order: Vec<String>,
@@ -305,6 +306,7 @@ impl Options {
             plate_boxes: s.plate_boxes.clone(),
             plate_channels: s.plate_channels.clone(),
             channel_names: s.channel_names.clone(),
+            emg_bindings: s.emg_bindings.clone(),
             labeling_increment: s.labeling_increment,
             labeling_link: s.labeling_link,
             marker_order: s.marker_order.clone(),
@@ -321,6 +323,7 @@ impl Options {
             && self.plate_boxes == s.plate_boxes
             && self.plate_channels == s.plate_channels
             && self.channel_names == s.channel_names
+            && self.emg_bindings == s.emg_bindings
             && self.labeling_increment == s.labeling_increment
             && self.labeling_link == s.labeling_link
             && self.marker_order == s.marker_order
@@ -333,6 +336,7 @@ impl Options {
         let before = Options {
             graph_layouts: self.graph_layouts.clone(),
             channel_names: self.channel_names.clone(),
+            emg_bindings: self.emg_bindings.clone(),
             marker_order: self.marker_order.clone(),
             marker_orders: self.marker_orders.clone(),
             ..to.clone()
@@ -344,6 +348,8 @@ impl Options {
     pub(super) fn words(&self, to: &Options) -> String {
         if self.marker_order != to.marker_order || self.marker_orders != to.marker_orders {
             "Marker order".into()
+        } else if self.emg_bindings != to.emg_bindings {
+            "EMG channels".into()
         } else if self.channel_names != to.channel_names {
             "Channel names".into()
         } else if self.graph_layouts != to.graph_layouts {
@@ -602,6 +608,7 @@ impl Part {
                 }
                 changed!(scene); changed!(graph_float); changed!(graph_layouts); changed!(opacity);
                 changed!(graph_boxes); changed!(plate_boxes); changed!(plate_channels);
+                // The screen snapshot carries the effective rows. Bindings contain other people's tables.
                 changed!(channel_names); changed!(labeling_increment);
                 changed!(labeling_link); changed!(marker_order); changed!(marker_orders);
                 let mut layout_changes = Vec::new();

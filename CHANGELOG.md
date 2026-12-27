@@ -1,5 +1,18 @@
 # 변경 사항
 
+## v0.136.0 — 2026-12-27
+
+- Turn on Joint Bars in Anatomy to see how fast each hip, knee and ankle turns. A full bar means 800 degrees per second. A dashed line points to the farther leg.
+- Turn on EMG Colors to see muscle activity on the body and percentages in the list. Each muscle uses a 0.1 second average. The scale runs from zero to its highest clean average in this file.
+- Open Channels… to assign a muscle and side to each channel. Choose Everyone for the device’s shared table or This person to change individual rows across one person’s files. The other rows follow the shared table.
+- If two devices in the same file report the same muscle on the same side, the table flags both assignments. Other muscles keep their readings. Clear one assignment if the devices have separate tables. If they share a table, give the devices different names before the next recording.
+- Channels… remembers the last device you chose for each open file. After Undo or a return to Everyone, a new row follows the side shown in the table. Anatomy tells you when the file is still loading.
+- Record my actions keeps the muscle assignments and short names used with EMG Colors. Watch restores the colors, percentages and joint bars even on another computer. Your current channel tables stay as you left them. Anatomy explains when a recording has no usable assignment.
+- Follow the long back muscle from the lower back (L4) through the upper back (T10) to the neck (C4). Color between electrodes is an estimate. Hover over the row for the three readings.
+- A narrow Anatomy panel now wraps its buttons so the left edge stays visible.
+- Switching away while the body loads and coming straight back during playback no longer leaves the view stuck on a missing pose message.
+- For screenshots and captures use `--joint-bars` and `--emg-colors --emg-map MAP`. Use `--activity-numbers` for joint speeds and muscle activity at every frame.
+
 ## v0.135.0 — 2026-12-27
 
 - In this version: Body pictures on Linux no longer cut each other's graphics connection · One program for the desktop viewer and the public download

@@ -88,6 +88,7 @@ impl<'a> Help<'a> {
                 | "--reverse-playing" | "--select-visible" | "--scene-follow" | "--no-names"
                 | "--com" | "--com-auto-dir" | "--internal" | "--anatomy" | "--anatomy-xray"
                 | "--anatomy-stretch" | "--anatomy-panel" | "--anatomy-about" | "--comments"
+                | "--joint-bars" | "--emg-colors"
                 | "--regions" | "--bench-record-actions" | "--shot-help" | "--shot-comment-types"
                 | "--shot-help-bottom" | "--ssh-workspace-expand"
                 | "--display-com" | "--ssh-save" | "--dry-run" => 0,

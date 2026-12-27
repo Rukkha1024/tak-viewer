@@ -26,8 +26,6 @@ use std::{collections::HashSet, sync::Arc};
 /// Holds a whole Band-pass row with its ×.
 const FILTER_W: f32 = 356.0;
 const ROW_H: f32 = 17.0;
-/// Left and right stick colors of the 3D view.
-const SIDE_COLORS: [Color32; 2] = [Color32::from_rgb(110, 210, 240), Color32::from_rgb(60, 210, 60)];
 
 // ───────────────────────────── Toolbar ─────────────────────────────
 
@@ -522,7 +520,7 @@ fn body_rows(rows: &mut Rows<'_, '_>, st: &mut State, p: &Pane<'_>, base: Id, ou
         let id = base.with(("joint", joint.name()));
         let mut row = rows.row(id);
         let sides = joint.sides();
-        for (side, color) in Side::ALL.into_iter().zip(SIDE_COLORS).rev() {
+        for (side, color) in Side::ALL.into_iter().zip(theme::SIDE_COLORS).rev() {
             rows.letter_about(&mut row, id.with(side.letter()), side.letter(), 17.0, (color, Color32::BLACK),
                 Cell::Joint { joint, side }, &model::joint_about(joint, side));
         }

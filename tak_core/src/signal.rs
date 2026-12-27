@@ -1,11 +1,13 @@
 //! Signal processing for device graphs and marker smoothing.
 //!
 //! Cutoffs are the one-pass design cutoffs: no forward/backward correction.
-//! One end rule for every two-way filter: the curve goes on as its own copy, turned
-//! around each end point, without end. No padding length is chosen.
+//! Graph and marker curves continue as their own copy, turned around each end
+//! point, without end. The fixed EMG envelope uses finite reflection per stage.
 //! See docs/device-filter.md for the chain, gap and display contracts.
 
 use std::f64::consts::PI;
+
+pub mod emg;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
@@ -429,6 +431,29 @@ fn continue_odd(
         values[at] = value + 2.0 * turns as f64 * rise;
     }
     Ok(values)
+}
+
+/// Finite odd reflection for a single forward/backward stage (SciPy filtfilt).
+/// The caller reserves `pad` scratch samples on each side of the input.
+fn finite_odd(
+    wide: &mut [f64],
+    filter: &Filter,
+    pad: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    if wide.len() <= 3 * pad {
+        return Err("input shorter than odd reflection".into());
+    }
+    let last = wide.len() - pad - 1;
+    for i in 1..=pad {
+        wide[pad - i] = 2.0 * wide[pad] - wide[pad + i];
+        wide[last + i] = 2.0 * wide[last] - wide[last - i];
+    }
+    for _ in 0..2 {
+        filter_pass(wide, filter, true, cancelled)?;
+        wide.reverse();
+    }
+    Ok(())
 }
 
 /// One pass over one period of a signal that repeats without end. Every section starts in the

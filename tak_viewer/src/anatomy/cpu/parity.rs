@@ -49,6 +49,12 @@ fn moving_atlas_preserves_pixel_depth_and_pick_at_every_width() {
             view.focal_px *= 3.;
             Arc::make_mut(&mut frame.paint)[0].selected = true;
         }
+        // Own light and slanted lines take the same path in every painter.
+        for (i, paint) in Arc::make_mut(&mut frame.paint).iter_mut().enumerate() {
+            use crate::anatomy::muscle::Signal::*;
+            let places = Places([Strength::Value(0.9), Strength::Missing, Strength::Value(0.1)]);
+            paint.signal = [Off, NoElectrode, Gap, Value(0.4), places][i % 5];
+        }
         let projection = Projection::new(&view, rect);
         let new = || {
             let mut raster = Raster::new([317., 249.], [9., 5.], [301, 239]);
@@ -173,7 +179,7 @@ fn thin_depth_sample_keeps_all_four_corners_on_their_camera_rays() {
     let view = Camera::default().view(rect);
     let projection = Projection::new(&view, rect);
     let request = Request {
-        file: 1, revision: None, index: 0, frame, style: None, size: [560, 207],
+        file: 1, revision: None, index: 0, activity: Default::default(), frame, style: None, size: [560, 207],
         view, rect, projection, detail: Detail::Full, samples: 1, sequence: 0,
     };
     let mut raster = Raster::new([560., 207.], [0.; 2], request.size);

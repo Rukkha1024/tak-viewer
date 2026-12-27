@@ -339,6 +339,7 @@ impl Player {
         app.workspace.restore(Vec::new(), Default::default());
         app.window.settings_read_only = true;
         app.no_persist = true;
+        app.anatomy.replay = true;
         let writer = recording.id.as_ref().filter(|_| recording.writable)
             .map(|id| saves::Writer::new(recording.path.clone(),id.clone(),recording.revision));
         Self { path:recording.path, studio:recording.studio, storage:recording.storage,writable:recording.writable,
@@ -470,6 +471,7 @@ impl Player {
         if storage && self.storage=="Saving edits…" { parts.push(self.storage.clone()); }
         if !self.missing.is_empty() { parts.push(format!("화면에서 빠진 항목: {}",self.missing.iter().map(|name| match *name {
             "device filter" => "장치 필터",
+            "EMG assignment" => "녹화된 근전도 연결",
             "separate panels" => "분리한 창",
             "open window or menu" => "열린 창이나 메뉴",
             "folder contents" => "폴더 내용",
@@ -536,6 +538,9 @@ impl Player {
             restore::apply(ctx, &mut self.app, state, &mut self.layout, &self.edits, self.at as u64);
         }
         self.missing = restore::missing(state);
+        if ready && self.app.settings.scene.anatomy_display.emg_colors && self.app.settings.emg_bindings.0.is_empty() {
+            self.missing.push("EMG assignment");
+        }
         self.other_files.clear();
         for view in state["views"].as_array().into_iter().flatten() {
             for file in std::iter::once(&view["file"]).chain(view["overlays"].as_array().into_iter().flatten()) {

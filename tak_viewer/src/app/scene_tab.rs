@@ -238,7 +238,8 @@ impl TakViewerApp {
         if let Some((owner, start)) = out.orbit.filter(|_| slot == self.active && !capturing
             && !v.has_overlays() && v.data.is_some() && !v.cam.follow
             && self.dirty_prompt.is_none() && self.auto.is_none()
-            && (!scene_opts.anatomy || layers.anatomy.is_some())
+            // The other panes stay as they are during the drag, also the numbers that belong to this picture.
+            && (!scene_opts.anatomy || layers.anatomy.is_some_and(|a| a.drawn(ui.ctx()).0 == display_frame))
             // Drawing the scene alone does not ask for a pose or lines that are still being worked out.
             && !(scene_opts.anatomy && self.anatomy.driver.as_ref().is_some_and(|d|
                 !d.ready(v) || (scene_opts.anatomy_display.gap_lines && !d.gaps_ready(v))))) {

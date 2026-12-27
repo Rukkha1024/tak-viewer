@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 
 mod math;
+pub mod back;
 pub mod gap;
 mod joint_width;
 mod landmark;
@@ -100,6 +101,8 @@ pub struct Vertex {
     pub weights: [f32; 4],
     /// Signed shares of the right/left hip socket shift, applied at static sizing.
     pub inner_thigh: [f32; 2],
+    /// Height along the long back muscle for `back::strength_at`. 0 on every other structure, and near the sacrum.
+    pub level: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -341,7 +344,11 @@ impl Model {
                 joints,
                 weights,
                 inner_thigh,
+                level: 0.,
             });
+        }
+        if !legacy {
+            back::set_levels(&mut vertices, &meta.structures)?;
         }
         let mut lists = raw[index_start..]
             .chunks_exact(4)

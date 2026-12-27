@@ -16,9 +16,15 @@ impl TakViewerApp {
         Some(crate::model::body::com::Input { file: view.file_id, data, selected })
     }
 
-    fn angle_input<'a>(view: &'a View, marker_ui: &marker_edit::MarkerUi) -> Option<crate::model::body::angles::Input<'a>> {
+    pub(in crate::app) fn angle_input<'a>(view: &'a View, marker_ui: &marker_edit::MarkerUi, bars: bool) -> Option<crate::model::body::angles::Input<'a>> {
         let (data, selected) = Self::body_input(view, marker_ui)?;
-        Some(crate::model::body::angles::Input { file: view.file_id, data, selected, remote: view.remote.is_some() })
+        let selected = if bars && data.take.assets.len() > 1 {
+            match view.chosen_skeleton() {
+                Some(name) => crate::model::activity::skeleton(&data.take, name).ok(),
+                None => selected,
+            }
+        } else { selected };
+        Some(crate::model::body::angles::Input { bars, file: view.file_id, data, selected, remote: view.remote.is_some() })
     }
 
     /// The 3D ball of this view needs a result.
@@ -32,7 +38,9 @@ impl TakViewerApp {
         let ball_on = self.settings.scene.center_of_mass;
         let com_on = ball_on || self.views.iter().any(|view| view.graph.com_shown);
         let angles_on = self.views.iter().any(|view| view.graph.angles_shown);
-        let shown = if (com_on || angles_on) && !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
+        let display = &self.settings.scene.anatomy_display;
+        let activity = self.settings.scene.anatomy && (display.joint_bars || display.emg_colors);
+        let shown = if (com_on || angles_on || activity) && !ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             dock::shown_tabs(&self.dock)
         } else {
             Vec::new()
@@ -49,21 +57,43 @@ impl TakViewerApp {
             (ball || view.graph.com_shown && cell_due(slot)).then(|| Self::com_input(view, &self.marker_ui[slot])).flatten()
                 .filter(|input| current(slot, input.data))
         });
+        let slot = self.active;
+        let visible = activity && in_3d(slot) && painted(slot)
+            && (self.views[slot].shown[0] || !self.views[slot].has_overlays());
         let angles = std::array::from_fn(|slot| {
             let view = &self.views[slot];
-            (view.graph.angles_shown && cell_due(slot)).then(|| Self::angle_input(view, &self.marker_ui[slot])).flatten()
+            let bars = slot == self.active && visible && display.joint_bars;
+            (bars || view.graph.angles_shown && cell_due(slot)).then(|| Self::angle_input(view, &self.marker_ui[slot], bars)).flatten()
                 .filter(|input| current(slot, input.data))
         });
         self.com.update(ctx, com_on, com);
         self.angles.update(ctx, angles);
+        let view = &mut self.views[slot];
+        let explicit = crate::anatomy::driver::emg_map();
+        let data = view.data.as_ref().filter(|d| visible && display.emg_colors && !d.is_preview() && !d.is_first_pose());
+        if self.anatomy.signals.update(ctx, data.map(|d| (view.file_id, d)), &self.settings.emg_bindings,
+            explicit, view.emg_failure.as_deref()) && !view.emg_requested {
+            view.graph.request_emg = true;
+            ctx.request_repaint();
+        }
+        if self.no_persist && explicit.is_some() {
+            if let Some(data) = data {
+                self.settings.emg_bindings = self.anatomy.signals.display_bindings(data);
+            }
+        }
     }
 
     pub(in crate::app) fn body_waiting_for(&self, slot: usize) -> bool {
         let (view, ui) = (&self.views[slot], &self.marker_ui[slot]);
         let late = |data: &tak_core::view_data::ViewData| view.edit_refresh.is_some_and(|revision| data.edit_revision != Some(revision));
         let com = Self::com_ball_wanted(&self.settings.scene, view) || view.graph.com_shown;
+        let body = slot == self.active && self.settings.scene.anatomy
+            && (view.shown[0] || !view.has_overlays()) && ui.pattern_painted_file == Some(view.file_id)
+            && dock::shown_tabs(&self.dock).contains(&Pane::View(slot as u8));
+        let bars = body && self.settings.scene.anatomy_display.joint_bars;
         com && Self::com_input(view, ui).is_some_and(|input| late(input.data) || !self.com.ready(slot, &input))
-            || view.graph.angles_shown && Self::angle_input(view, ui).is_some_and(|input| late(input.data) || !self.angles.ready(slot, &input))
+            || (bars || view.graph.angles_shown) && Self::angle_input(view, ui, bars).is_some_and(|input| late(input.data) || !self.angles.ready(slot, &input))
+            || body && self.settings.scene.anatomy_display.emg_colors && self.anatomy.signals.pending
     }
 
     /// A body value on screen is still being computed.

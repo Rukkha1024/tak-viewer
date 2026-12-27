@@ -18,6 +18,7 @@ struct ShotView {
     scale: f32,
     size: [usize; 2],
     body: bool,
+    activity: crate::model::activity::Generation,
 }
 
 #[derive(Default)]
@@ -38,6 +39,7 @@ impl TakViewerApp {
         ShotView {
             file: v.file_id, frame: v.pb.frame, camera: v.cam, rect: v.scene_rect, scale,
             size: [size.x, size.y].map(|n| (n * scale).round() as usize),
+            activity: v.anatomy.as_ref().map(|a| a.activity.generation).unwrap_or_default(),
             body: self.settings.scene.anatomy && (v.shown[0] || !v.has_overlays())
                 && v.anatomy.as_ref().is_some_and(|a| a.frame.layer_visible.iter().any(|&on| on)),
         }
@@ -78,12 +80,23 @@ impl TakViewerApp {
             && self.view().anatomy.as_ref().is_some_and(|a| a.painter_stopped())
     }
 
+    fn activity_picture_error(&self) -> Option<String> {
+        if crate::anatomy::driver::emg_map().is_none() { return None; }
+        let scene = self.view().anatomy.as_ref()?;
+        if scene.file_id != self.view().file_id || scene.activity.pending { return None; }
+        scene.activity.error.as_deref().map(str::to_owned)
+    }
+
     fn waiting_for_anatomy_picture(&self, ctx: &egui::Context) -> bool {
         if !self.settings.scene.anatomy { return false; }
         let v = self.view();
         let display = &self.settings.scene.anatomy_display;
+        if (display.joint_bars || display.emg_colors) && v.anatomy.as_ref().is_some_and(|a| a.activity.pending) {
+            return true;
+        }
         let lines = display.gap_lines && display.layers.iter().any(|&on| on);
         if !self.anatomy.driver.as_ref().is_some_and(|d| d.ready(v) && (!lines || d.gaps_ready(v))) { return true; }
+        if display.joint_bars && v.anatomy.as_ref().is_some_and(|a| !a.legs.ready_for_file(a.frame_index)) { return true; }
         !crate::anatomy::cpu_capture(ctx) && (v.shown[0] || !v.has_overlays())
             && v.anatomy.as_ref().is_some_and(|a| a.frame.layer_visible.iter().any(|&on| on) && !a.status().exact)
     }
@@ -129,6 +142,11 @@ impl TakViewerApp {
         });
         if self.body_painter_stopped(ctx) {
             eprintln!("그림 저장 작업이 멈췄어요.");
+            self.finish_command(ctx, false);
+            return;
+        }
+        if let Some(reason) = self.activity_picture_error() {
+            eprintln!("{reason}");
             self.finish_command(ctx, false);
             return;
         }
@@ -478,6 +496,10 @@ impl TakViewerApp {
         }
         if self.body_painter_stopped(ctx) {
             self.fail_capture(ctx, &run, "캡처 그림 저장 작업이 멈췄어요.".into());
+            return;
+        }
+        if let Some(reason) = self.activity_picture_error() {
+            self.fail_capture(ctx, &run, reason);
             return;
         }
         if self.body_waiting_for(self.active) || (run.stage > 0 && self.waiting_for_anatomy_picture(ctx)) {

@@ -31,6 +31,7 @@ struct Config {
     capture: bool,
     panel: bool,
     display: super::panel::Display,
+    emg_map: Option<Vec<crate::model::activity::reader::Explicit>>,
     pick: Option<String>,
     hide: Option<String>,
     search: Option<String>,
@@ -48,6 +49,9 @@ pub fn about_open() -> bool { CONFIG.get().is_some_and(|c| c.about) }
 pub fn view_menu_open() -> bool { CONFIG.get().is_some_and(|c| c.view_menu) }
 pub fn expand() -> Option<&'static str> { CONFIG.get().and_then(|c| c.expand.as_deref()) }
 pub fn display() -> Option<super::panel::Display> { CONFIG.get().map(|c| c.display.clone()) }
+pub fn emg_map() -> Option<&'static [crate::model::activity::reader::Explicit]> {
+    CONFIG.get()?.emg_map.as_deref()
+}
 pub fn hide() -> Option<&'static str> { CONFIG.get().and_then(|c| c.hide.as_deref()) }
 pub fn pick() -> Option<&'static str> { CONFIG.get().and_then(|c| c.pick.as_deref()) }
 pub fn search() -> Option<&'static str> { CONFIG.get().and_then(|c| c.search.as_deref()) }
@@ -62,6 +66,16 @@ pub fn take_args(args: &mut Vec<String>) -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--joint-bars" | "--emg-colors" => {
+                on = true;
+                if args.remove(i) == "--joint-bars" { config.display.joint_bars = true; }
+                else { config.display.emg_colors = true; }
+            }
+            "--emg-map" => {
+                args.remove(i);
+                if i == args.len() || config.emg_map.is_some() { return Err("--emg-map 파일 하나를 지정해 주세요.".into()); }
+                config.emg_map = Some(crate::model::activity::reader::read_map(&args.remove(i))?);
+            }
             "--anatomy" => {
                 on = true;
                 args.remove(i);
@@ -117,6 +131,16 @@ pub fn take_args(args: &mut Vec<String>) -> Result<(), String> {
             }
             _ => i += 1,
         }
+    }
+    if config.display.emg_colors && config.display.stretch {
+        return Err("근전도 색과 근육 길이 색 중 하나만 골라 주세요.".into());
+    }
+    if config.emg_map.is_some() && !config.display.emg_colors {
+        return Err("--emg-map은 --emg-colors와 함께 써 주세요.".into());
+    }
+    if config.display.emg_colors && config.emg_map.is_none()
+        && args.iter().any(|a| matches!(a.as_str(), "--headless" | "--capture" | "--screenshot")) {
+        return Err("근전도 색을 쓰려면 --emg-map 파일을 지정해 주세요.".into());
     }
     if !on && (config.static_path.is_some() || config.skeleton.is_some()) {
         return Err("Use --anatomy with the anatomy options".into());
@@ -175,6 +199,9 @@ struct Store {
     kept: AtomicUsize,
     /// How many of `coarse` are kept.
     coarse_kept: AtomicUsize,
+    /// Leg points of every pose made, also of those without room.
+    legs: super::bars::Track,
+    rate: f64,
 }
 
 impl Store {
@@ -182,6 +209,7 @@ impl Store {
         Self {
             first, step: reach(rate).max(1), slots: (0..count).map(|_| OnceLock::new()).collect(),
             limit: OnceLock::new(), kept: AtomicUsize::new(0), coarse_kept: AtomicUsize::new(0),
+            legs: super::bars::Track::off(), rate,
         }
     }
 
@@ -207,16 +235,29 @@ impl Store {
 
     /// False when there is no room. The others leave room for the coarse ones.
     fn keep(&self, entry: &ReadyFrame) -> bool {
+        let kept = self.set(entry);
+        // After the slot: points that another thread makes meanwhile find the pose there.
+        self.legs.put(entry.index, &entry.frame.pose);
+        kept
+    }
+
+    fn set(&self, entry: &ReadyFrame) -> bool {
         let limit = *self.limit.get_or_init(|| KEEP_BYTES / entry.bytes());
         let coarse = self.coarse(entry.index);
-        let room = if coarse { limit } else { limit.saturating_sub(self.coarse_missing()) };
-        if self.kept.load(Ordering::Acquire) >= room { return false; }
+        if !self.room(limit, coarse) { return false; }
         if self.slots[(entry.index - self.first) as usize].set(entry.clone()).is_ok() {
             self.kept.fetch_add(1, Ordering::AcqRel);
             self.coarse_kept.fetch_add(usize::from(coarse), Ordering::AcqRel);
         }
         true
     }
+
+    fn room(&self, limit: usize, coarse: bool) -> bool {
+        self.kept.load(Ordering::Acquire) < if coarse { limit } else { limit.saturating_sub(self.coarse_missing()) }
+    }
+
+    /// Any pose can still be kept, not only a coarse one.
+    fn has_room(&self) -> bool { self.room(self.limit(), false) }
 
     /// The next pose to make ahead: one each 0.2 s of the take, then each 0.1 s, then all. Nearest
     /// first. While playing in `ahead`, what comes goes before what has passed.
@@ -261,7 +302,9 @@ impl Pace {
 struct Work {
     #[cfg(windows)]
     early: Arc<OnceLock<(std::sync::Weak<Renderer>, Frame)>>,
-    key: Key,
+    // Once retired by the window, this worker can never serve another request.
+    // The shared stop flag is also set by GapWorker during worker teardown.
+    key: Option<Key>,
     cancel: Arc<AtomicBool>,
     request: Arc<AtomicI64>,
     reverse: Arc<AtomicBool>,
@@ -427,7 +470,14 @@ fn solve_poses(job: &PoseJob, worker: usize) {
             }
             let window = ready.frames.clone();
             drop(guard);
-            let cached = |i: i64| store.get(i).is_some() || window.iter().any(|entry| entry.index == i);
+            let entry = |i: i64| store.get(i).or_else(|| window.iter().find(|entry| entry.index == i));
+            // Joint Bars was switched on. All of it takes less time than a pose or two.
+            if store.legs.make(&prepared.calibration.subject.model, prepared.first, prepared.frames.len(), store.rate,
+                |i| entry(i).map(|entry| &*entry.frame.pose)) {
+                job.ctx.request_repaint();
+                continue;
+            }
+            let cached = |i: i64| entry(i).is_some();
             let mut claims = job.claims.lock().unwrap();
             claims.retain(|(owner, _)| *owner != worker);
             let claimed = |i: i64| claims.iter().any(|(_, frame)| *frame == i);
@@ -439,8 +489,12 @@ fn solve_poses(job: &PoseJob, worker: usize) {
             let near = first_wanted(pace, still.1.elapsed()).min(desired.len());
             // The shown frame goes first.
             let next = free(&[current]).or_else(|| free(&desired[..near]))
+                .or_else(|| store.legs.next(false, claimed))
                 // During playback the gap lines need a processor of their own.
                 .or_else(|| if worker == 0 || pace != Pace::Playing { far(false) } else { None })
+                // Joint bars on screen follow the second before and after. While playing a take that
+                // is too long to keep, such a pose would only be made twice.
+                .or_else(|| if pace == Pace::Paused || store.has_room() { store.legs.next(true, claimed) } else { None })
                 .or_else(|| free(&desired))
                 // One thread makes the rest. It leaves the computer to other programs.
                 .or_else(|| far(worker == 0));
@@ -462,7 +516,8 @@ fn solve_poses(job: &PoseJob, worker: usize) {
                 break;
             }
             let entry = ReadyFrame { index: next, frame, elapsed, gaps: Arc::default(), head_beyond_neck_m };
-            if !store.keep(&entry) {
+            // A pose only for the bars leaves the window as it is.
+            if !store.keep(&entry) && desired.contains(&next) {
                 let mut guard = out.lock().unwrap();
                 let cache = Arc::make_mut(&mut guard.as_mut().unwrap().frames);
                 if !cache.iter().any(|entry| entry.index == next) {
@@ -532,17 +587,23 @@ impl Driver {
     /// Observe the real Work destructor without loading a model or a recording.
     #[cfg(test)]
     pub(crate) fn parked_job() -> (Self, std::sync::mpsc::Receiver<()>) {
+        Self::parked_until(|| {})
+    }
+
+    #[cfg(test)]
+    fn parked_until(on_stop: impl FnOnce() + Send + 'static) -> (Self, std::sync::mpsc::Receiver<()>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let thread = thread::spawn(move || {
             while !stop.load(Ordering::Acquire) { thread::park(); }
             let _ = tx.send(());
+            on_stop();
         });
         let work = Work {
             #[cfg(windows)]
             early: Arc::default(),
-            key: (1, None), cancel, thread, request: Default::default(), reverse: Default::default(),
+            key: Some((1, None)), cancel, thread, request: Default::default(), reverse: Default::default(),
             pace: Default::default(), gaps_enabled: Default::default(),
             ready: Default::default(), error: Default::default(),
         };
@@ -632,7 +693,8 @@ impl Driver {
         })
     }
     pub fn cancel(&mut self) {
-        if let Some(w) = &self.work {
+        if let Some(w) = &mut self.work {
+            if w.key.take().is_none() { return; }
             w.cancel.store(true, Ordering::Release);
             w.thread.thread().unpark();
         }
@@ -640,7 +702,7 @@ impl Driver {
     #[cfg(windows)]
     pub(crate) fn prime_device(&self, view: &View, ctx: &egui::Context, start: Instant) {
         if super::probe::DIRECT.load(Ordering::Relaxed) { return; }
-        let Some(w) = self.work.as_ref().filter(|w| w.key == key(view) && !w.cancel.load(Ordering::Acquire)) else { return };
+        let Some(w) = self.work.as_ref().filter(|w| w.key == Some(key(view)) && !w.cancel.load(Ordering::Acquire)) else { return };
         let Some((weak, frame)) = w.early.get() else { return };
         let Some(renderer) = weak.upgrade() else { return };
         if renderer.gpu.try_lock().is_ok_and(|g| g.is_none()) {
@@ -669,13 +731,15 @@ impl Driver {
         {
             crate::platform::work_queue::drop_later(view.anatomy.take());
         }
-        if self.work.as_ref().is_some_and(|w| w.key != key) {
+        if self.work.as_ref().and_then(|w| w.key).is_some_and(|old| old != key) {
             self.cancel();
             self.error = None;
             self.published = None;
             crate::platform::work_queue::drop_later(Some((std::mem::take(&mut self.frames), self.store.take())));
             crate::platform::work_queue::drop_later(view.anatomy.take());
-            if self.work.as_ref().is_some_and(|w| !w.thread.is_finished()) {
+        }
+        if let Some(w) = self.work.as_ref().filter(|w| w.key.is_none()) {
+            if !w.thread.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(5));
                 return;
             }
@@ -713,12 +777,15 @@ impl Driver {
                 self.gaps = pose.gaps.get().cloned();
                 if self.failed != Some(key) && (self.published != Some((key, pose.index)) || view.anatomy.is_none()) {
                     self.published = Some((key, pose.index));
+                    let legs = self.store.as_ref().map(|s| s.legs.clone()).unwrap_or_default();
                     let scene = SceneFrame {
                         file_id: key.0,
                         frame_index: pose.index,
                         renderer: self.saved[&key.0].renderer.clone(),
                         frame: pose.frame.clone(),
                         original: pose.frame.clone(),
+                        activity: Default::default(),
+                        legs,
                         decoration: None,
                         pick_name: None,
                     };
@@ -868,7 +935,7 @@ impl Driver {
         self.work = Some(Work {
             #[cfg(windows)]
             early,
-            key,
+            key: Some(key),
             cancel,
             request,
             reverse,
@@ -947,6 +1014,58 @@ mod tests {
     use tak_core::{edit::EditDocument, tak::Take, view_data::ViewData};
 
     #[test]
+    fn returning_twice_during_playback_retires_the_cancelled_pose_worker() {
+        let ctx = egui::Context::default();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (mut driver, stopping) = Driver::parked_until(move || { let _ = wait.recv(); });
+        let mut first = View::default();
+        first.file_id = 1;
+        first.data = Some(Arc::new(crate::model::views::sample_data("motion.takm", &["M"])));
+        first.pb.playing = true;
+        let mut second = View::default();
+        second.file_id = 2;
+        second.data = Some(Arc::new(crate::model::views::sample_data("other.takm", &["N"])));
+        let update = |driver: &mut Driver, view: &mut View| {
+            driver.update(view, &ctx, StaticLookup::new(None, false), false);
+        };
+        let id = |driver: &Driver| driver.work.as_ref().unwrap().thread.thread().id();
+        let old = id(&driver);
+        for frame in [1, 2] {
+            update(&mut driver, &mut second);
+            if frame == 1 { stopping.recv_timeout(Duration::from_secs(5)).unwrap(); }
+            first.pb.frame = frame;
+            update(&mut driver, &mut first);
+            assert_eq!(id(&driver), old, "do not overlap workers");
+            assert_eq!(driver.work.as_ref().unwrap().request.load(Ordering::Acquire), 0);
+        }
+        release.send(()).unwrap();
+        let finished = |driver: &Driver| {
+            let start = Instant::now();
+            while !driver.work.as_ref().unwrap().thread.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        finished(&driver);
+        update(&mut driver, &mut first);
+        assert_eq!(driver.error, None, "a cancelled worker cannot report a missing pose");
+        let replacement = id(&driver);
+        assert_ne!(replacement, old);
+        let job = driver.work.as_ref().unwrap();
+        assert_eq!(job.request.load(Ordering::Acquire), 2);
+        assert!(Pace::load(&job.pace) == Pace::Playing);
+        // The synthetic view has no static. This real error must not start a retry loop.
+        finished(&driver);
+        // A worker can also signal its own teardown without the window cancelling it.
+        job.cancel.store(true, Ordering::Release);
+        for _ in 0..10 {
+            update(&mut driver, &mut first);
+            assert_eq!(id(&driver), replacement);
+            assert!(driver.error.is_some());
+        }
+    }
+
+    #[test]
     fn pose_threads_leave_processors_for_the_window() {
         assert_eq!([1, 2, 4, 8, 16, 64].map(pose_threads), [1, 1, 1, 3, 4, 4]);
     }
@@ -1015,6 +1134,7 @@ mod tests {
         // Playback asks for every frame. It may not use the room of the 101 coarse ones.
         let kept = (0..1000).filter(|i| i % 10 != 0 && *i != 999).filter(|&i| store.keep(&entry(i))).count();
         assert_eq!(kept, 49);
+        assert!(!store.has_room() && Store::new(0, 1000, 100.).has_room());
         while let Some(next) = store.next(0, None, true, |_| false) { assert!(store.keep(&entry(next))); }
         assert_eq!((store.coarse_missing(), store.kept.load(Ordering::Acquire)), (0, 150));
         // Short takes and slow cameras.

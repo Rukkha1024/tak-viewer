@@ -141,6 +141,8 @@ where
         }
     }
 
+    pub fn running(&self) -> bool { self.running.is_some() }
+
     /// Never asked for anything.
     #[cfg(test)]
     pub fn idle(&self) -> bool {

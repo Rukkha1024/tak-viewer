@@ -30,14 +30,14 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 
 ## Channel names
 
-- Settings → `Channel names`, device selector from open files plus retained saved entries, `Ch | Name` table, Reset. Note: `Applies to every file recorded with this device · file values unchanged`.
-- Key = recorded device NodeName + zero-based channel index (agent 정함). Reader joins NodeName to channel headers by structural UID, on existing reader workers; no serial exposed. Native identity survives device-order changes across files and SSH reads. Missing/unproven NodeName falls back to old generated title and requires stable device order. Never infer identity/physiology from names. Duplicate titles do not resolve. Legacy generated device titles still resolve by their original ordinal; loading upgrades resolvable cells to native name/index.
+- Settings → `Channels` lists devices from open files and saved entries. Each row has a channel, short name, muscle and side. Choose `Everyone` or `This person` before changing assignments. Reset clears shared names and assignments while preserving personal changes.
+- Short name key = recorded device NodeName + zero-based channel index. Reader joins NodeName to channel headers by structural UID, on existing reader workers; no serial exposed. Native identity survives device-order changes across files and SSH reads. Missing/unproven NodeName falls back to old generated title and requires stable device order. Never infer identity/physiology from names. Duplicate titles do not resolve. Legacy generated device titles still resolve by their original ordinal; loading upgrades resolvable cells to native name/index.
 - Display = trimmed user name, otherwise original file channel name; `ch N` in hover text of rows and cell names. Saved cells match channel index; renames never rewrite files/preset identities.
-- Enter/blur commits one rename App action; Esc cancels draft. Reset clears device names in one App action. Store only names in existing app.ron; no new output.
+- Enter saves a short name and advances. Leaving the field saves it too. Esc cancels the draft. Store names in app preferences. Each change is one App action.
 
 ## Lazy access and performance
 
-List uses metadata/fs only. Visible cells demand shared deferred analog samples; list, hidden panes/tabs and cells behind an enlarged one start no reading/filter/graph work. Large curve preparation/disposal remains background work; drawing cost never grows with file length. Name/suffix/clear share one chip clip; truncate title within reserved suffix/clear space to avoid extra rendering batches.
+List uses metadata/fs only. Visible cells and [EMG Colors](device-filter.md#muscle-color) share deferred analog samples. The list, hidden panes/tabs and cells behind an enlarged one start no reading/filter/graph work. Large curve preparation/disposal remains background work. Drawing cost never grows with file length. Name/suffix/clear share one chip clip. Truncate the title within the space left for the suffix and clear button.
 
 Idle frames compare arrangement without copying it and reconcile graphs only after arrangement changes. Worker-built curve meshes publish at most one lane per application frame across all views and sizing passes, within the shared 4 ms publication window. Keep the previous picture only for the same curves (new time or value scale); another filter result starts blank. Screenshots wait for pending mesh publication. Never reduce sample or line precision. Trace output records GRAPH cell substeps and mesh installation for performance diagnosis.
 

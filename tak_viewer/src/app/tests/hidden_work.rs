@@ -188,7 +188,10 @@ pub(in crate::app) fn hidden_work_write_emg(path: &Path, padding: usize, values:
     // Include genuine marker/metadata streams so an ordinary asynchronous open can
     // exercise this fixture. Omit the sample's anonymous analog records: this file's
     // one non-marker device is the structurally identified EMG below.
-    let sample = tak_core::sample_tak::sample_tak();
+    write_with_emg(path, padding, values, tak_core::sample_tak::sample_tak());
+}
+
+pub(super) fn write_with_emg(path: &Path, padding: usize, values: &[f32], sample: Vec<u8>) {
     let container = tak_core::tak::container::Container::parse(&sample).unwrap();
     let entries = container.streams().unwrap();
     let stream = |name: &str| {

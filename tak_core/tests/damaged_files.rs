@@ -22,7 +22,7 @@ mod files {
     use tak_core::summary::read_summary;
     use tak_core::tak::{self, fast_read, Take};
     use tak_core::takm::{self, verify::Verdict};
-    use tak_core::test_support::{child_test, ChildGuard, TempDir};
+    use tak_core::test_support::{child_test, lanes, ChildGuard, TempDir};
     use tak_core::view_data::ViewData;
 
     /// Prefixes of one format checked at the same time.
@@ -241,7 +241,7 @@ mod files {
         // On Windows the first open after a change takes 3 to 14 ms, later ones under 0.1 ms
         // (probably the virus scan). That was most of the time there. Each lane shortens its
         // own copy, so the lanes wait side by side.
-        let lane = |first: usize| {
+        let done = lanes(LANES, |first| {
             let end = if layout == 0 { "tak" } else { "takm" };
             let copy = path.with_file_name(format!("cut{first}.{end}"));
             fs::write(&copy, &data).unwrap();
@@ -256,29 +256,13 @@ mod files {
                 ran += 1;
             }
             (ran, missing, torn)
-        };
-        let done: Vec<_> = std::thread::scope(|scope| {
-            let lane = &lane;
-            let lanes: Vec<_> = (0..LANES).map(|first| scope.spawn(move || lane(first))).collect();
-            lanes.into_iter().map(|lane| lane.join()).collect()
         });
         let (mut n, mut missing, mut torn) = (0, 0, 0);
-        let mut failed = Vec::new();
         for part in done {
-            match part {
-                Ok(part) => {
-                    n += part.0;
-                    missing += part.1;
-                    torn += part.2;
-                }
-                Err(panic) => failed.push(match panic.downcast::<String>() {
-                    Ok(text) => *text,
-                    Err(_) => "a lane failed, see its message above".into(),
-                }),
-            }
+            n += part.0;
+            missing += part.1;
+            torn += part.2;
         }
-        // Again at the end: the other lanes wrote after the first message.
-        assert!(failed.is_empty(), "{}", failed.join("\n"));
         writeln!(stats, "{name} bytes={len} cuts={n} incomplete={} missing={missing} torn={torn}",
             n - missing - torn).unwrap();
         assert_eq!((n, cuts.len()), (4296, 4296), "{name} distinct prefixes");

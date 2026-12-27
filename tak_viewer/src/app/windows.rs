@@ -1,13 +1,36 @@
 //! The app's own small windows: errors, notices, Open by Path, Hotkey, Settings, Help, updates.
 use super::*;
 use crate::model::action_source::Via;
+use crate::model::activity;
 use crate::ui::action_queue::{widget_source, text_source};
+use crate::ui::channel_table;
+
+/// A device without a name in the file has a title made up from its place there.
+fn analog_caption(title: &str) -> String { title.replace("아날로그 장치", "Analog device") }
 
 impl TakViewerApp {
+    /// What the Anatomy panel says about the EMG channels. Taken from the file on screen each time it is drawn, so no
+    /// order of opening files, panes and panels can leave it behind.
+    pub(super) fn emg_channels(&mut self, ctx: &egui::Context) -> crate::anatomy::panel::Channels {
+        let view = &self.views[self.active];
+        let emg = &mut self.anatomy.emg;
+        if emg.read(view.data.as_ref().map(|data| (view.file_id, data))) {
+            channel_table::file_shown(ctx, &emg.devices, view.file_id, emg.person.as_deref());
+        }
+        // A command brings its own channels and leaves the saved ones alone.
+        let used = match crate::anatomy::driver::emg_map().filter(|_| view.data.is_some()) {
+            Some(map) => activity::sides(map.iter().flat_map(|d| &d.assignments).map(|a| &a.structure_id)),
+            None => emg.used(&self.settings.emg_bindings),
+        };
+        let opening = view.loading.is_some() || view.remote_loading.is_some() || view.waiting_shared_path().is_some();
+        crate::anatomy::panel::Channels { count: emg.channels(), used, pending: emg.pending || opening }
+    }
+
     /// Called once by `frame`, after the panes and before the picture regions are frozen.
     /// `hotkey_open` is the value from the start of the frame. Do not read the field again here:
     /// Hotkey → Settings shows in the same frame, Settings → Hotkey only in the next.
     pub(super) fn small_windows(&mut self, ctx: &egui::Context, area: egui::Rect, hotkey_open: bool) -> Option<egui::Response> {
+        self.anatomy.panel.channels = self.emg_channels(ctx);
         if let Some(e) = self.error.clone() {
             let mut open = true;
             egui::Window::new("파일을 열 수 없어요").open(&mut open).order(egui::Order::Tooltip).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.screen_rect().center()).collapsible(false).show(ctx, |ui| {
@@ -169,7 +192,7 @@ impl TakViewerApp {
         }
         self.show_c3d_export(ctx, area);
         if self.show_settings {
-            let names_before = self.settings.channel_names.clone();
+            let mut channels_saved = false;
             let can_reset_order = !self.settings.marker_orders.is_empty() || !self.settings.marker_order.is_empty();
             let order_summary = if self.view().data.is_some() {
                 self.refresh_marker_ui(self.active);
@@ -180,25 +203,34 @@ impl TakViewerApp {
             let mut marker_order_action = None;
             let mut open = true;
             let mut hotkey_opened = None;
-            let mut channel_catalog = BTreeMap::<String, (String, usize)>::new();
+            // Muscles for the file in the active view. Any other open file only offers its short names.
+            let emg = &self.anatomy.emg;
+            let person = emg.person.clone();
+            let mut devices: Vec<_> = emg.devices.iter().map(|(title, signature)| channel_table::Device {
+                title: title.clone(), channels: signature.channels.len(), signature: Some(signature.clone()),
+                caption: if signature.name.is_empty() { analog_caption(title) } else { signature.name.clone() },
+            }).collect();
             for data in self.live_views().filter_map(|view| view.data.as_ref()) {
-                for (index, device) in data.devices.iter().enumerate().filter(|(_, device)| device.plate.is_none()) {
-                    let entry = channel_catalog.entry(device.title.clone()).or_insert_with(|| {
-                        let name = data.take.device_names.get(index).and_then(Option::as_ref);
-                        let caption = name.cloned().unwrap_or_else(|| format!("Analog device {}", index + 1));
-                        (caption, 0)
-                    });
-                    entry.1 = entry.1.max(device.channels.len());
+                for device in data.devices.iter().filter(|device| device.plate.is_none()) {
+                    match devices.iter_mut().find(|d| d.title == device.title) {
+                        Some(known) => if known.signature.is_none() { known.channels = known.channels.max(device.channels.len()); },
+                        None => devices.push(channel_table::Device { title: device.title.clone(), caption: analog_caption(&device.title),
+                            channels: device.channels.len(), signature: None }),
+                    }
                 }
             }
+            let file = self.view().file_id;
             let order_preview = self.auto.as_ref()
                 .and_then(|shot| shot.output.marker_order.as_ref())
                 .is_some_and(|order| order.pane == crate::pictures::shot_output::MarkerOrderPane::Settings);
+            let height = (area.height() - 90.0).clamp(200.0, 760.0);
             let window = egui::Window::new("Settings").id(egui::Id::new("설정")).open(&mut open)
                 .fade_in(!order_preview)
-                .collapsible(false).resizable(false).default_width(500.0)
-                .default_pos(egui::pos2((area.center().x - 250.0).max(area.left()), area.top() + 42.0))
-                .vscroll(true).show(ctx, |ui| {
+                .collapsible(false).resizable(false).default_width(channel_table::WIDTH).min_width(channel_table::WIDTH)
+                .default_pos(egui::pos2((area.center().x - channel_table::WIDTH / 2.0).max(area.left()), area.top() + 42.0))
+                // As high as its contents up to this, so sixteen channels show at once.
+                .min_height(height)
+                .show(ctx, |ui| egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
                 if self.dirty_prompt.is_some() { ui.disable(); }
                 ui.horizontal_wrapped(|ui| {
                     let button = ui.button("Hotkey…");
@@ -223,19 +255,23 @@ impl TakViewerApp {
                     self.settings.graph_opacity = graph_float::DEFAULT_OPACITY;
                 }
                 self.show_comment_type_settings(ui);
-                if let Some(source) = crate::ui::channel_names::show(ui, channel_catalog, &mut self.settings.channel_names) {
-                    self.remember_app_source("options", source);
-                }
+                let table = channel_table::Table { devices, file, person, names: &mut self.settings.channel_names, bindings: &mut self.settings.emg_bindings };
+                let (source, saved) = channel_table::show(ui, table);
+                channels_saved = saved;
+                if let Some(source) = source { self.remember_app_source("options", source); }
                 marker_order_action = crate::ui::marker_order::show(ui, &order_summary, can_reset_order);
                 if order_preview {
                     ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
                 }
-            });
+            }));
             if !open { self.log_box_close(ctx, "Settings"); }
             if let (Some(window), Some(regions)) = (window, &mut self.shot_regions) {
                 regions.record("Settings", window.response.rect);
             }
-            if names_before != self.settings.channel_names { self.observe(true); }
+            if channels_saved {
+                self.observe(true);
+                ctx.request_repaint();
+            }
             match marker_order_action {
                 Some((crate::ui::marker_order::Action::GoToLabeling, source)) => {
                     self.remember_app_source("layout", source);
@@ -254,6 +290,7 @@ impl TakViewerApp {
             if !open { self.close_comment_type_settings(); }
             self.show_settings = open;
         }
+        if !self.show_settings { channel_table::close_list(ctx); }
         if self.show_help {
             crate::ui::help_window::show(ctx, &mut self.show_help, area);
             if !self.show_help { self.log_box_close(ctx, "Controls"); }

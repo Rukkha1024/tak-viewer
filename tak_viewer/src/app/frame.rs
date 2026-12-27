@@ -30,6 +30,9 @@ struct Tabs<'a> {
     /// The views on screen in reading order (OPEN EDITORS groups) and what a click there asked.
     order: Vec<usize>,
     ed_action: Option<(crate::model::action_source::ActionSource, crate::ui::explorer::open_editors::EditorAction)>,
+    /// The place of the anatomy pane. It is filled after all 3D views: its numbers belong to the
+    /// picture that they paint.
+    anatomy: Option<egui::Ui>,
 }
 
 impl Tabs<'_> {
@@ -84,7 +87,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
         };
         key_focus::region(ui, ui.available_rect_before_wrap(), key_target);
         if *tab == Pane::Anatomy {
-            app.anatomy_tab(ui);
+            self.anatomy = Some(ui.new_child(egui::UiBuilder::new()));
             return;
         }
         if self.open.is_empty() && !matches!(tab, Pane::Empty | Pane::LayoutTabs | Pane::Explorer) {
@@ -579,7 +582,7 @@ impl TakViewerApp {
         let style = dock::style(&ctx.style());
         let dock_enabled = self.dirty_prompt.is_none();
         let shown = dock::shown_tabs(&dock_state);
-        let mut tabs = Tabs { title_family: theme::title_family(ctx), app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), shown, order, ed_action: None };
+        let mut tabs = Tabs { title_family: theme::title_family(ctx), app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), shown, order, ed_action: None, anatomy: None };
         let area = egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
@@ -591,6 +594,10 @@ impl TakViewerApp {
                     .show_add_buttons(false)
                     .show_window_close_buttons(dock_enabled)
                     .show_inside(ui, &mut tabs);
+                if let Some(mut ui) = tabs.anatomy.take() {
+                    let _span = crate::platform::bench_timing::span_view(Pane::Anatomy.title(), Some(tabs.app.active));
+                    tabs.app.anatomy_tab(&mut ui);
+                }
             })
             .response
             .rect;

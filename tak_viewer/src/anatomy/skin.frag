@@ -10,6 +10,32 @@ uniform bool tag_cells;
 centroid in vec3 v_position, v_normal, v_look;
 in float v_near;
 flat in int cell;
+#ifdef SIGNAL
+in vec2 v_rest;
+
+// muscle::ink and tak_core::anatomy::back::strength_at. The constants come from there.
+vec3 ink(float strength) {
+    vec3 lab = strength < MIDDLE ? mix(LAB_0, LAB_1, strength / MIDDLE)
+                                 : mix(LAB_1, LAB_2, (strength - MIDDLE) / (1.0 - MIDDLE));
+    vec3 c = vec3(lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z,
+                  lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z,
+                  lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z);
+    c = c * c * c;
+    return max(vec3(4.0767416621 * c.x - 3.3077115913 * c.y + 0.2309699292 * c.z,
+                    -1.2684380046 * c.x + 2.6097574011 * c.y - 0.3413193965 * c.z,
+                    -0.0041960863 * c.x - 0.7034186147 * c.y + 1.7076147010 * c.z), vec3(0.0));
+}
+// Below zero: -1 no electrode, -2 no value.
+float strength_at(float level, vec3 places) {
+    float own = level < BORDERS.x ? places.x : level < BORDERS.y ? places.y : places.z;
+    if (own < 0.0) return own;
+    if (level >= ELECTRODES.x && level < ELECTRODES.y && min(places.x, places.y) >= 0.0)
+        return mix(places.x, places.y, (level - ELECTRODES.x) / (ELECTRODES.y - ELECTRODES.x));
+    if (level >= ELECTRODES.y && level < ELECTRODES.z && min(places.y, places.z) >= 0.0)
+        return mix(places.y, places.z, (level - ELECTRODES.y) / (ELECTRODES.z - ELECTRODES.y));
+    return own;
+}
+#endif
 out vec4 out_color;
 
 vec3 linear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
@@ -47,7 +73,24 @@ void main() {
              + vec3(0.108, 0.110, 0.114) + vec3(0.090, 0.092, 0.095) * up + 0.16 * nv * nv
              + 0.40 * pow(1.0 - nv, 3.0) * (0.35 + 0.65 * up);
     float ao = (1.0 - strength * strength * (0.85 - 0.85 * pow(clamp(v_look.x, 0.0, 1.0), 1.2))) * v_near;
+#ifdef SIGNAL
+    // flags.w: above 0 own light of a muscle with a signal, below 0 slanted lines on one without.
+    // 2 marks the long back muscle. Its three strengths stand in place of the color.
+    vec3 skin = linear(base.rgb);
+    float finish = flags.w, across = max(fwidth(v_rest.x), 1e-4);
+    if (finish > 1.5) {
+        float signal = strength_at(v_rest.y, base.rgb);
+        skin = signal >= 0.0 ? ink(signal) : signal > -1.5 ? NO_ELECTRODE : NO_VALUE;
+        finish = signal >= 0.0 ? OWN_LIGHT : -1.0;
+    }
+    if (finish < 0.0) {
+        float stripe = 1.0 - smoothstep(0.34 - across, 0.34 + across, abs(fract(v_rest.x) - 0.5) * 2.0);
+        skin *= 1.0 + finish * mix(0.45 * stripe, 0.15, smoothstep(0.22, 0.5, across));
+    }
+    vec3 c = (skin * lit + shine * key) * ao;
+#else
     vec3 c = (linear(base.rgb) * lit + shine * key) * ao;
+#endif
 
     vec3 a = dFdx(v_position), b = dFdy(v_position);
     float sx = dFdx(seam), sy = dFdy(seam), aa = dot(a, a), ab = dot(a, b), bb = dot(b, b);
@@ -59,6 +102,9 @@ void main() {
     float groove = exp(-abs(seam) / 0.0080) * (0.2 + 0.8 * firm) * (0.3 + 0.7 * close);
     float edge = max(2.0 * strength - 1.0, 0.0);
     c *= (1.0 - edge * (bone ? 0.40 : 0.66) * line) * (1.0 - edge * (bone ? 0.25 : 0.48) * groove);
+#ifdef SIGNAL
+    c += skin * max(finish, 0.0) * 0.6 * (0.55 + 0.45 * ao);
+#endif
     // The opaque layer has no fractional alpha. Reserve zero for empty space.
     // A repeated tag can only leave a step between those two cells untouched.
     float tag = tag_cells ? float(1 + cell % 255) / 255.0 : 1.0;

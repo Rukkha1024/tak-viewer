@@ -112,6 +112,8 @@ impl From<StaticUnavailable> for Reason {
 }
 
 struct Output {
+    speeds: Option<crate::model::activity::Speeds>,
+    generation: u64,
     joints: [[Result<Arc<Curves>, Reason>; 3]; 2],
     elapsed: Duration,
 }
@@ -120,6 +122,7 @@ type Answer = Result<Arc<Output>, Reason>;
 
 #[derive(Clone, PartialEq)]
 struct Request {
+    bars: bool,
     file: usize,
     path: PathBuf,
     revision: Option<Revision>,
@@ -130,6 +133,7 @@ struct Request {
 }
 
 pub struct Input<'a> {
+    pub bars: bool,
     pub file: usize,
     pub data: &'a Arc<ViewData>,
     pub selected: Option<Uid>,
@@ -191,6 +195,7 @@ impl Worker {
 
     fn request(&self, input: &Input<'_>) -> Request {
         Request {
+            bars: input.bars,
             file: input.file,
             path: input.data.take.path.clone(),
             revision: input.data.edit_revision,
@@ -202,6 +207,15 @@ impl Worker {
 
     pub fn ready(&self, slot: usize, input: &Input<'_>) -> bool {
         self.work.ready(slot, &self.request(input))
+    }
+
+    pub fn speeds(&self, slot: usize, input: &Input<'_>, frame: i64) -> Option<Result<(u64, [f32; 6]), &str>> {
+        let (key, answer) = self.work.accepted(slot)?;
+        if key != &self.request(input) { return None; }
+        match answer {
+            Ok(out) => Some(Ok((out.generation, out.speeds.as_ref()?.at(frame)))),
+            Err(e) => Some(Err(e.text())),
+        }
     }
 
     pub fn elapsed(&self, slot: usize) -> Option<Duration> {
@@ -294,7 +308,14 @@ fn calculate(
             return Some(Err(own.unwrap_or(reason)));
         }
     };
-    let found = match display_angles::display_angles(&data.take, request.selected, data.unit_scale, calibration, cancelled)? {
+    let result = if request.bars {
+        display_angles::display_angles_with_speeds(&data.take, request.selected, data.unit_scale, calibration, cancelled)?
+            .map(|(angles, speeds)| (angles, Some(speeds)))
+    } else {
+        display_angles::display_angles(&data.take, request.selected, data.unit_scale, calibration, cancelled)?
+            .map(|angles| (angles, None))
+    };
+    let (found, speeds) = match result {
         Ok(found) => found,
         Err(reason) => return Some(Err(Reason::Angles(reason))),
     };
@@ -312,7 +333,9 @@ fn calculate(
             }
         }
     }
-    (!cancelled()).then(|| Ok(Arc::new(Output { joints, elapsed: start.elapsed() })))
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (!cancelled()).then(|| Ok(Arc::new(Output { joints, speeds, generation, elapsed: start.elapsed() })))
 }
 
 #[cfg(test)]

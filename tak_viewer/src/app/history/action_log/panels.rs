@@ -23,6 +23,7 @@ pub(super) struct Panels {
     plate_boxes: Vec<GraphBox>,
     plate_channels: Vec<LaneSet>,
     channel_names: graph_cells::ChannelNames,
+    emg_map: [Vec<crate::model::activity::RecordedDevice>; MAX_VIEWS],
     graph_layouts: Vec<graph_cells::Layout>,
     com_auto_dir: bool,
     filters: [BTreeMap<usize, Filter>; MAX_VIEWS],
@@ -170,6 +171,12 @@ pub(super) fn capture(app: &TakViewerApp, ctx: &egui::Context) -> Panels {
         plate_boxes: s.plate_boxes.clone(),
         plate_channels: s.plate_channels.clone(),
         channel_names: s.channel_names.clone(),
+        emg_map: app.views.each_ref().map(|view| {
+            let Some(data) = view.data.as_ref().filter(|_| s.scene.anatomy_display.emg_colors) else {
+                return Vec::new();
+            };
+            crate::model::activity::RecordedDevice::capture(data, &s.emg_bindings, &s.channel_names)
+        }),
         graph_layouts: s.graph_layouts(),
         com_auto_dir: s.com_auto_dir,
         filters: app.views.each_ref().map(|view| {

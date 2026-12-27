@@ -258,6 +258,12 @@ fn screen_privacy(row: &mut Value, owner: &str, slots: &mut Vec<Option<bool>>) {
             inspect(view, &mut None);
         }
     }
+    // A panel delta can arrive without views. Use the owner slots of the last full screen.
+    if let Some(maps) = state.pointer_mut("/panels/emg_map").and_then(Value::as_array_mut) {
+        for (slot, map) in maps.iter_mut().enumerate() {
+            if slots.get(slot) != Some(&Some(true)) { *map = json!([]); }
+        }
+    }
     // Saved presets are shared by all takes. View-specific layouts above are
     // authoritative for drawing, including the owner's marker and device names.
     for grid in state.pointer_mut("/panels/graph_layouts").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -508,6 +514,7 @@ fn filter(value: &mut Value, key: &str, owner: &str) {
             return;
         }
         "scene" => return typed::<crate::ui::scene::SceneOptions>(value),
+        "emg_map" => return typed::<Vec<Vec<crate::model::activity::RecordedDevice>>>(value),
         "hidden" => return typed::<dock::Hidden>(value),
         "places" => return typed::<dock::Places>(value),
         "marker_order" if value.as_array().is_some_and(|a| a.iter().all(Value::is_string)) => return,
@@ -600,7 +607,7 @@ fn safe_key(k: &str) -> bool {
     matches!(k,
         "open" | "option" | "picked" | "surface" | "node" | "position" | "labeling_increment" | "labeling_link" |
         "open_files" | "overlay" | "graph" | "graph_layouts" | "layout" | "filters" | "omitted_cells" |
-        "scene" | "anatomy_stretch" | "anatomy_hidden" | "anatomy_pick" | "anatomy_joint" | "marker_order" |
+        "scene" | "emg_map" | "anatomy_stretch" | "anatomy_hidden" | "anatomy_pick" | "anatomy_joint" | "marker_order" |
         "marker_orders" | "hidden" | "places" | "enlarged" | "tag_pick" | "total" |
         "preview" | "analog_pending" | "size" | "modified" | "secs_since_epoch" | "nanos_since_epoch" |
         "overlay_targets" | "comment_sort" | "chosen_static" | "explorer" | "root_count" | "host_count" |
@@ -770,6 +777,24 @@ fn recording_discard_privacy() {
         if file==owner {
             assert_eq!(row["details"],json!({"data":{"file":"this file","saved":checksum}}));
         } else { assert_eq!(row["details"],json!({})); }
+    }
+}
+
+#[test]
+fn last3_recorded_channels_only_belong_to_the_recording_file() {
+    let mut slots = Vec::new();
+    let views = json!([{"file":{"path":"owner"}},{"file":{"path":"other"}}]);
+    let device = json!({"signature":{"name":"Box","channels":[
+        {"name":"Input","kind":"Analog","dim":1,"slots":1,"rate_millihz":1000000}]},
+        "rows":[[{"channel":0,"structure_id":"soleus_r"},"SOL"]]});
+    let mut private = device.clone();
+    private["rows"][0][1] = json!("other alias");
+    for kind in ["start", "screen"] {
+        let mut row = json!({"kind":kind,"details":{"state":{"panels":{"emg_map":[[device],[private]]}}}});
+        if kind == "start" { row["details"]["state"]["views"] = views.clone(); }
+        screen_privacy(&mut row, "owner", &mut slots);
+        project(&mut row, "owner");
+        assert_eq!(row["details"]["state"]["panels"]["emg_map"], json!([[device],[]]));
     }
 }
 

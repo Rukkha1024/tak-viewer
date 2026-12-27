@@ -1,4 +1,5 @@
 //! Commands that run only from command-line flags and need no private app state.
+pub(crate) mod activity;
 pub(crate) mod bench_load;
 pub(crate) mod check;
 #[cfg(test)]

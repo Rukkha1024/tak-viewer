@@ -183,6 +183,47 @@ fn check_drag_loss(lost: Vec<egui::Event>) {
 }
 
 #[test]
+fn joint_bars_switch_without_a_new_picture_of_the_body() {
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    app.settings.scene.anatomy = true;
+    let v = &mut app.views[0];
+    v.anatomy = Some(crate::anatomy::SceneFrame::sample(v.file_id, v.pb.frame));
+    let mut look = |on| {
+        app.settings.scene.anatomy_display.joint_bars = on;
+        // A driver of its own each time: it would soon report that there is no static.
+        app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(&app.views[0], vec![]));
+        let _ = ctx.run(Default::default(), |ctx| app.update_anatomy(ctx));
+        let scene = app.views[0].anatomy.as_ref().unwrap();
+        (scene.frame.paint.clone(), scene.decoration.clone())
+    };
+    let before = look(false);
+    for on in [true, false] {
+        let after = look(on);
+        assert!(after.1.is_some() && std::sync::Arc::ptr_eq(&before.0, &after.0) && before.1 == after.1, "{on}");
+    }
+}
+
+/// Its percentages belong to the picture that the 3D view paints in the same pass.
+#[test]
+fn the_anatomy_pane_is_filled_after_the_3d_view_wherever_it_stands() {
+    let texts = |out: &egui::FullOutput| out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    for split in [egui_dock::Split::Left, egui_dock::Split::Right, egui_dock::Split::Above] {
+        let ctx = egui::Context::default();
+        let mut app = views_with_plates(&ctx, 1);
+        app.dock = egui_dock::DockState::new(vec![Pane::View(0)]);
+        app.dock.main_surface_mut().split(egui_dock::NodeIndex::root(), split, 0.3, egui_dock::Node::leaf(Pane::Anatomy));
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+        let texts = texts(&frame_with(&ctx, &mut app, vec![]));
+        let place = |what: &str| texts.iter().position(|t| t == what).unwrap_or_else(|| panic!("no {what} in {texts:?}"));
+        assert!(place(app.views[0].cam.preset.label()) < place("Show in 3D"), "{split:?}: {texts:?}");
+    }
+}
+
+#[test]
 fn exiting_the_app_cancels_the_parked_anatomy_job() {
     let mut app = window_app();
     let (driver, stopped) = crate::anatomy::driver::Driver::parked_job();

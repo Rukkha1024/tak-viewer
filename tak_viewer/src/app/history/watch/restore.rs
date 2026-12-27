@@ -292,7 +292,17 @@ pub(super) fn apply(ctx: &egui::Context, app: &mut TakViewerApp, state: &Value, 
         }
     }
     display.stretch = panels["anatomy_stretch"] == true;
-    setting!(graph_float, graph_opacity, channel_names, com_auto_dir);
+    setting!(graph_float, graph_opacity, com_auto_dir);
+    // The player owns a separate read-only app. Rebuild on seeks too, including empty and legacy states.
+    s.channel_names = read(&panels["channel_names"]).unwrap_or_default();
+    s.emg_bindings = Default::default();
+    if s.scene.anatomy_display.emg_colors {
+        if let Some(data) = &app.views[app.active].data {
+            for device in read::<Vec<crate::model::activity::RecordedDevice>>(&panels["emg_map"][app.active]).unwrap_or_default() {
+                device.restore(data, &mut s.emg_bindings, &mut s.channel_names);
+            }
+        }
+    }
     for key in ["graph_boxes", "plate_boxes", "plate_channels"] {
         if panels[key].as_array().is_some_and(|rows| rows.len() == MAX_VIEWS) {
             match key {

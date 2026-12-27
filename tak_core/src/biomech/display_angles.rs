@@ -7,8 +7,9 @@ use crate::tak::{Take, Uid};
 use crate::view_data::detect_unit_scale;
 
 use super::inputs::{BiomechInputs, Series};
-use super::model::{ModelCalibration, WalkingMarkers};
+use super::model::{ModelCalibration, TrackedModel, WalkingMarkers};
 use super::registry::ComputeKey;
+use super::turn_speed::{Collector, TurnSpeeds};
 use super::{angles, display_com};
 
 /// Why there are no angles. Each has one short text in the viewer.
@@ -87,6 +88,38 @@ pub fn display_angles(
     calibration: &Calibration,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Result<DisplayAngles, Unavailable>> {
+    let result = track(take, selected, scale, calibration, cancelled, |model| {
+        Some((angles::compute_display(model, cancelled, |_, _, _, _| {})?, ()))
+    })?;
+    Some(result.map(|(angles, ())| angles))
+}
+
+/// Same calibration and per-joint reasons as `display_angles`. Compute both in one pass.
+/// A failed joint has all NaNs in its speed lane. `None` means cancelled.
+pub fn display_angles_with_speeds(
+    take: &Take,
+    selected: Option<Uid>,
+    scale: f32,
+    calibration: &Calibration,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Result<(DisplayAngles, TurnSpeeds), Unavailable>> {
+    track(take, selected, scale, calibration, cancelled, |model| {
+        let mut speeds = Collector::new(model.clock, model.frame_count());
+        let angles = angles::compute_display(model, cancelled, |index, side, joint, rotation| {
+            speeds.push(index, side, joint, rotation);
+        })?;
+        Some((angles, speeds.finish()))
+    })
+}
+
+fn track<T>(
+    take: &Take,
+    selected: Option<Uid>,
+    scale: f32,
+    calibration: &Calibration,
+    cancelled: &dyn Fn() -> bool,
+    compute: impl FnOnce(&TrackedModel<'_>) -> Option<(angles::AngleOutput, T)>,
+) -> Option<Result<(DisplayAngles, T), Unavailable>> {
     let inputs = match inputs(take, selected) {
         Ok(inputs) => inputs,
         Err(reason) => return Some(Err(reason)),
@@ -98,7 +131,8 @@ pub fn display_angles(
         Err(_) => return Some(Err(Unavailable::Markers)),
     };
     let mut joints = [const { [const { Err(Unavailable::StaticMarkers) }; 3] }; 2];
-    for variable in angles::compute_with_geometry(&model, &[]).angles {
+    let (output, extra) = compute(&model)?;
+    for variable in output.angles {
         let ComputeKey::Angle(side, joint) = variable.spec.compute else { continue };
         joints[side as usize][joint as usize] = match variable.series {
             Ok(series) if series.public.valid.contains(&true) => Ok(series.public),
@@ -106,7 +140,7 @@ pub fn display_angles(
             Err(_) => Err(Unavailable::StaticMarkers),
         };
     }
-    (!cancelled()).then_some(Ok(DisplayAngles { joints }))
+    (!cancelled()).then_some(Ok((DisplayAngles { joints }, extra)))
 }
 
 #[cfg(test)]

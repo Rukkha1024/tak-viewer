@@ -50,6 +50,8 @@ fn anatomy_old_settings_and_preferences() {
     options.anatomy = true;
     options.anatomy_display.layers[2] = false;
     options.anatomy_display.xray = true;
+    options.anatomy_display.joint_bars = true;
+    options.anatomy_display.emg_colors = true;
     options.anatomy_display.gap_lines = false;
     let restored: crate::ui::scene::SceneOptions = ron::from_str(&ron::to_string(&options).unwrap()).unwrap();
     assert_eq!(options, restored);
@@ -135,6 +137,7 @@ pub(super) fn crossing() -> (Arc<Renderer>, Frame) {
                 firm: 1.,
                 part: 1,
                 inner_thigh: [0.; 2],
+                level: 0.,
                 joints: [0; 4],
                 weights: [1., 0., 0., 0.],
             });
@@ -183,11 +186,13 @@ pub(super) fn crossing() -> (Arc<Renderer>, Frame) {
                 rgba: [1., 0., 0., 1.],
                 visible: true,
                 selected: false,
+                signal: Default::default(),
             },
             Paint {
                 rgba: [0., 0., 1., 1.],
                 visible: true,
                 selected: false,
+                signal: Default::default(),
             },
         ]
         .into(),
@@ -681,7 +686,7 @@ fn lighter_lists_look_like_the_full_surface() {
                         let interactive = software && !model.lighter.is_empty();
                         let scene = SceneFrame {
                             renderer: renderer.clone(), file_id: 1, frame_index: 0, frame: frame.clone(),
-                            original: frame.clone(), decoration: None, pick_name: None,
+                            original: frame.clone(), activity: Default::default(), legs: Default::default(), decoration: None, pick_name: None,
                         };
                         let start = std::time::Instant::now();
                         loop {
@@ -845,7 +850,7 @@ fn missing_background_result_keeps_the_marker_scene_pixel_identical() {
     let (release, hold) = std::sync::mpsc::channel();
     *renderer.front.lock().unwrap() = Some(cpu::Front::stalled(renderer.model.clone(),hold));
     let layer = SceneFrame { renderer, file_id: 1, frame_index: 0, original: frame.clone(),
-        frame, decoration: None, pick_name: None };
+        frame, activity: Default::default(), legs: Default::default(), decoration: None, pick_name: None };
     let data = crate::model::views::sample_data("scene.tak", &["M", "N"]);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(640.,480.));
     let render = |enabled: bool, dx: f32| {

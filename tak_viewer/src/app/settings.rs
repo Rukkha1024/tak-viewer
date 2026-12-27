@@ -210,6 +210,7 @@ pub struct Settings {
     #[serde(with = "crate::model::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
     pub graph_start: Option<crate::model::graph_cells::Layout>,
     pub channel_names: crate::model::graph_cells::ChannelNames,
+    pub emg_bindings: crate::model::activity::Bindings,
     pub(crate) labeling_increment: crate::model::label_increment::IncrementMode,
     pub(crate) labeling_link: bool,
     /// Before the graph cells: the one GRAPH layout. Read when `graph_start` is absent, and
@@ -261,6 +262,7 @@ impl Default for Settings {
             graph_layouts: None,
             graph_start: None,
             channel_names: Default::default(),
+            emg_bindings: Default::default(),
             labeling_increment: Default::default(),
             labeling_link: false,
             graph_layout: graph::tracks::Layout::default(),
@@ -395,6 +397,24 @@ impl TakViewerApp {
         self.remember_open_views(open);
         self.sync_layout_settings();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn activity_legacy_settings() {
+    // The same persisted display fields in 0.133.0 and 0.134.0.
+    let mut legacy: Settings = ron::from_str(r#"(scene:(anatomy:true,
+        anatomy_display:(layers:(true,false,true,false),xray:true,gap_lines:false)),
+        speed:0.5,channel_names:{"Device":{2:"Old label"}})"#).unwrap();
+    legacy.migrate();
+    assert!(legacy.scene.anatomy);
+    assert_eq!(legacy.scene.anatomy_display.layers, [true, false, true, false]);
+    assert!(!legacy.scene.anatomy_display.gap_lines);
+    assert_eq!(legacy.channel_names["Device"][&2], "Old label");
+    assert!(legacy.scene.anatomy_display.xray);
+    assert_eq!(legacy.speed, 0.5);
+    assert!(!legacy.scene.anatomy_display.joint_bars && !legacy.scene.anatomy_display.emg_colors);
+    assert!(legacy.emg_bindings.0.is_empty());
 }
 
 #[cfg(test)]

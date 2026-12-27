@@ -439,6 +439,7 @@ mod tests {
             joints: [0; 4],
             weights: [1., 0., 0., 0.],
             inner_thigh: [0.; 2],
+            level: 0.,
         };
         band.apply(&mut vertex);
         assert!((vertex.position[0] - 0.072).abs() < 1e-7);

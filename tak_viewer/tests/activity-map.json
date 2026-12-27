@@ -1,0 +1,87 @@
+[
+  {
+    "device": 3,
+    "assignments": [
+      {
+        "channel": 0,
+        "structure_id": "tibialis_anterior_r",
+        "short_name": "TA"
+      },
+      {
+        "channel": 1,
+        "structure_id": "extensor_hallucis_longus_r",
+        "short_name": "EHL"
+      },
+      {
+        "channel": 2,
+        "structure_id": "gastrocnemius_medial_r",
+        "short_name": "MG"
+      },
+      {
+        "channel": 3,
+        "structure_id": "soleus_r",
+        "short_name": "SOL"
+      },
+      {
+        "channel": 4,
+        "structure_id": "fibularis_longus_r",
+        "short_name": "PL"
+      },
+      {
+        "channel": 5,
+        "structure_id": "rectus_femoris_r",
+        "short_name": "RF"
+      },
+      {
+        "channel": 6,
+        "structure_id": "vastus_lateralis_r",
+        "short_name": "VL"
+      },
+      {
+        "channel": 7,
+        "structure_id": "semitendinosus_r",
+        "short_name": "ST"
+      },
+      {
+        "channel": 8,
+        "structure_id": "rectus_abdominis_r",
+        "short_name": "RA"
+      },
+      {
+        "channel": 9,
+        "structure_id": "external_oblique_r",
+        "short_name": "EO"
+      },
+      {
+        "channel": 10,
+        "structure_id": "internal_oblique_r",
+        "short_name": "IO"
+      },
+      {
+        "channel": 11,
+        "structure_id": "sternocleidomastoid_r",
+        "short_name": "SCM"
+      },
+      {
+        "channel": 12,
+        "structure_id": "gluteus_maximus_r",
+        "short_name": "GM"
+      },
+      {
+        "channel": 13,
+        "structure_id": "erector_spinae_cervical_r",
+        "short_name": "ESC"
+      },
+      {
+        "channel": 14,
+        "structure_id": "erector_spinae_thoracic_r",
+        "short_name": "EST"
+      },
+      {
+        "channel": 15,
+        "structure_id": "erector_spinae_lumbar_r",
+        "short_name": "ESL"
+      }
+    ]
+  }
+]

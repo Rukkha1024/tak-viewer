@@ -9,6 +9,7 @@ pub(super) fn after_publication(path: &std::path::Path, write: impl FnOnce(&std:
 
 pub(in crate::app) mod action_random;
 pub(in crate::app) mod action_paired;
+mod activity;
 mod anatomy;
 mod background_jobs;
 mod c3d_export;

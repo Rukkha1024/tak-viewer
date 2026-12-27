@@ -134,6 +134,10 @@ Labeling honors saved 3D-selection link and increment settings. A/S steps throug
 
 ## Agent commands
 
+Use `--joint-bars` or `--emg-colors --emg-map MAP` with an Anatomy screenshot or capture. A headless run never borrows personal bindings. MAP is a JSON array, for example `[{"device":3,"assignments":[{"channel":0,"structure_id":"tibialis_anterior_r"}]}]`. Count devices including plates and native channels from zero. Assign each channel and muscle or back electrode site once. Only nonplate channels qualify.
+
+Use `tak_viewer --activity-numbers FILE [--static STATIC] [--skeleton NAME_OR_UID] [--emg-map MAP] --out OUT.jsonl` for all recorded frames. Without MAP get speeds and the device list. With MAP get each assigned channel's 0.1 s mean relative to its own clean file peak. The first row includes reference values and peak frames. See [outputs](../docs/cli-outputs.md).
+
 `tak_viewer --watch-actions LOG_OR_TAKM [--recording N]` opens a recording in its own window. Cuts, speeds, zooms and hidden shortcuts are kept in the TAKM. Markers never change. Space plays or pauses. Left and Right step between actions. Pick a replacement take if the original moved.
 
 - `--action-log-demo TAKE OUT_DIR` runs a headless recording through viewer controls. Moves one frame, picks a marker, assigns one label in memory, undoes/redoes, saves captures, orbits and stops. Saves the checked menu PNG in `OUT_DIR`. Use a take with editable marker data and two distinct labels. [Action log outputs](../docs/cli-outputs.md#action-log)

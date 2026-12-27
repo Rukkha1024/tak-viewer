@@ -1,6 +1,7 @@
 //! Final store review. Crash prefixes, full journal, real short writes and five writers at once.
 use super::*;
 use crate::takm::actions::{self, EditBlock, Recording};
+use crate::test_support::lanes;
 #[cfg(unix)]
 use crate::test_support::child_test;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -78,9 +79,14 @@ fn noise(n: usize, seed: u64) -> Vec<u8> {
     format!("{{\"n\":\"{hex}\"}}\n").into_bytes()
 }
 
+/// Copies of one recording checked at the same time.
+const LANES: usize = 8;
+
 /// Every torn state of one append: the first n bytes reached the disk, then either nothing or zeros.
 #[test]
 fn fs_crash_at_every_byte() {
+    let started = Instant::now();
+    let mut total = [0, 0]; // The rest missing, the rest zero.
     for layout in [1u8, 2] {
         for edit in [false, true] {
             let f = Fixture::new("fs_crash");
@@ -89,16 +95,21 @@ fn fs_crash_at_every_byte() {
             let mut r = Recording::open(&p).unwrap();
             r.append(0, 10, b"{\"a\":1}\n").unwrap();
             actions::write_edits(&p, r.id(), 1, b"first").unwrap();
-            let version = FileVersion::capture(&p).unwrap();
             let before = std::fs::read(&p).unwrap();
             if edit { actions::write_edits(&p, r.id(), 1, b"second").unwrap(); }
             else { r.append(1, 20, b"{\"a\":2}\n").unwrap(); }
             let after = std::fs::read(&p).unwrap();
             let at = before.iter().zip(&after).position(|(a, b)| a != b).unwrap_or(before.len());
             let id = r.id().to_owned();
-            let mut states = 0;
-            for n in at..=after.len() {
-                for zeros in [false, true] {
+            let states: Vec<_> = (at..=after.len()).flat_map(|n| [(n, false), (n, true)]).collect();
+            // On Windows the first open after a change takes about 2 ms, and some states open a changed
+            // file seven times. Each lane tears its own copy, so the lanes wait side by side.
+            let ran = lanes(LANES, |lane| {
+                let p = f.dir.join(format!("crash{lane}.takm"));
+                std::fs::write(&p, &before).unwrap();
+                let version = FileVersion::capture(&p).unwrap();
+                let mut ran = [0, 0];
+                for &(n, zeros) in states.iter().skip(lane).step_by(LANES) {
                     let mut raw = after[..n].to_vec();
                     if zeros { raw.resize(after.len(), 0); }
                     else if raw.len() < before.len() { raw.extend_from_slice(&before[n..]); }
@@ -131,12 +142,17 @@ fn fs_crash_at_every_byte() {
                         check("then a recording", 1);
                         assert_eq!(actions::list(&p).unwrap().len(), 2);
                     }
-                    states += 1;
+                    ran[usize::from(zeros)] += 1;
                 }
-            }
-            println!("layout {layout} edit {edit}: {states} torn states");
+                ran
+            });
+            println!("layout {layout} edit {edit}: {ran:?} torn states");
+            for lane in ran { total[0] += lane[0]; total[1] += lane[1]; }
         }
     }
+    // 8,872 states. Layout 1: 344 + 332. Layout 2: 4,098 twice.
+    assert_eq!(total, [4436, 4436], "torn states of all lanes");
+    println!("{:?}", started.elapsed());
 }
 
 /// The system really refuses bytes in the middle of a write (a file size limit stands for a full disk).
@@ -282,10 +298,33 @@ fn fs_all_writers_at_once() {
     }
 }
 
+fn long_comment(n: usize) -> comments::Event { event(2 + n as u64, "y".repeat(20_000)) }
+
+/// The bytes that appending long Comments `from..to` one by one gives, without reading the journal each time.
+fn add_long_comments(p: &Path, layout: u8, from: usize, to: usize) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap();
+    let mut next = 0;
+    if layout == 2 {
+        let journal = takm::v2::Archive::open(&file, file.metadata().unwrap().len()).unwrap().journal().unwrap();
+        file.seek(SeekFrom::Start(journal.append_offset)).unwrap();
+        next = journal.next_ordinal;
+    } else { file.seek(SeekFrom::End(0)).unwrap(); }
+    for n in from..to {
+        let line = comments::encode(&long_comment(n));
+        if layout == 1 { file.write_all(line.as_bytes()).unwrap(); continue; }
+        takm::v2_write::append_member(&mut file, next, line.as_bytes()).unwrap();
+        next += 1;
+        if n + 1 < to { file.seek(SeekFrom::Current(-1024)).unwrap(); } // The next one replaces the two zero blocks.
+    }
+}
+
 /// A journal full of recordings: what still works, and how long it takes.
 #[test]
 fn fs_full_journal() {
-    for layout in [1u8, 2] {
+    // Long Comments that fit after everything else, and refusals. Layout 1 stops at 401 without a refusal.
+    for (layout, expected) in [(1u8, (401, 0)), (2, (200, 1))] {
+        let started = Instant::now();
         let f = Fixture::new("fs_journal");
         let p = fixture_file(&f, "journal.takm", layout);
         let mut r = Recording::open(&p).unwrap();
@@ -313,10 +352,35 @@ fn fs_full_journal() {
         time("Save As", &mut || { TakmSave.save(attack_tests::edited(&p, &f.dir.join("copy.takm"), 1.0)).unwrap(); });
         assert_eq!(takm::read_comments(&p).unwrap().events.len(), 1);
         assert_eq!(actions::list(&f.dir.join("copy.takm")).unwrap().len(), 2);
-        let mut left = 0u64;
-        while takm::append_events(&p, &[event(2 + left, "y".repeat(20_000))]).is_ok() { left += 1; if left > 400 { break; } }
-        println!("  long Comments after that: {left}");
+        // Each Comment reads the whole journal again. The lanes share the row of Comments: a lane starts
+        // from the file with all Comments before its own.
+        let first = |lane: usize| expected.0 * lane / LANES;
+        let file = |lane: usize| if lane == 0 { p.clone() } else { f.dir.join(format!("lane{lane}.takm")) };
+        for lane in 1..LANES {
+            std::fs::copy(file(lane - 1), file(lane)).unwrap();
+            add_long_comments(&file(lane), layout, first(lane - 1), first(lane));
+        }
+        let ran = lanes(LANES, |lane| {
+            let p = file(lane);
+            let digest = || { use sha2::Digest; sha2::Sha256::digest(std::fs::read(&p).unwrap()) };
+            let (start, mut left, mut refused) = (digest(), first(lane), 0);
+            while lane + 1 == LANES || left < first(lane + 1) {
+                if takm::append_events(&p, &[long_comment(left)]).is_err() { refused += 1; break; }
+                left += 1;
+                if left > 400 { break; }
+            }
+            (left - first(lane), refused, start, digest())
+        });
+        println!("  long Comments after that: {:?}", ran.iter().map(|r| r.0).collect::<Vec<_>>());
+        assert_eq!((ran.iter().map(|r| r.0).sum::<usize>(), ran.iter().map(|r| r.1).sum::<usize>()), expected,
+            "layout {layout} long Comments and refusals of all lanes");
+        // One unbroken row: every lane ended with the exact file the next one started from.
+        for (lane, pair) in ran.windows(2).enumerate() {
+            assert!(pair[0].3 == pair[1].2, "layout {layout} lane {lane} did not end with the file of the next one");
+        }
+        let p = file(LANES - 1);
         time("marker save with no room left", &mut || { println!("  {:?}", TakmSave.save(attack_tests::edited(&p, &p, 1.0)).err()); });
+        println!("layout {layout}: {:?} in all", started.elapsed());
     }
 }
 

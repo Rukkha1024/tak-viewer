@@ -1,8 +1,14 @@
 //! List rows derived once from the atlas and session-only inspection state.
+mod emg;
+#[cfg(test)]
+mod tests;
+
+pub use emg::{Channels, OPEN_CHANNELS};
 use super::{Frame, Mode, Paint, Renderer};
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use crate::model::activity::Strength;
 use tak_core::anatomy::{Layer, Model};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +17,8 @@ pub struct Display {
     pub layers: [bool; 4],
     pub xray: bool,
     pub gap_lines: bool,
+    pub joint_bars: bool,
+    pub emg_colors: bool,
     #[serde(skip)]
     pub stretch: bool,
     #[serde(skip)]
@@ -18,7 +26,8 @@ pub struct Display {
 }
 
 impl Default for Display {
-    fn default() -> Self { Self { layers: [true; 4], xray: false, gap_lines: true, stretch: false, hidden: Default::default() } }
+    fn default() -> Self { Self { layers: [true; 4], xray: false, gap_lines: true, joint_bars: false,
+        emg_colors: false, stretch: false, hidden: Default::default() } }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -240,8 +249,14 @@ impl JointFocus {
     }
 }
 
+#[cfg(test)]
 pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
     pick: Option<Pick>, joint: Option<&JointFocus>) -> Frame {
+    decorate_activity(renderer, original, display, pick, joint, &Default::default())
+}
+
+pub fn decorate_activity(renderer: &Renderer, original: &Frame, display: &Display,
+    pick: Option<Pick>, joint: Option<&JointFocus>, activity: &crate::model::activity::Activity) -> Frame {
     let mut frame = original.clone();
     frame.mode = if display.xray { Mode::Xray } else { Mode::Solid };
     frame.layer_visible = display.layers;
@@ -275,6 +290,9 @@ pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
         if display.stretch && !display.xray {
             super::driver::solid_stretch(&mut frame, &renderer.model, &renderer.catalog);
         }
+    }
+    if display.emg_colors && joint.is_none() {
+        super::muscle::apply(renderer, &mut frame, activity);
     }
     if let Some(pick) = pick {
         if let Some(row) = renderer.catalog.rows.get(pick.row) {
@@ -315,7 +333,8 @@ pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
                     j.name == *name || j.helper.is_some_and(|h| renderer.model.joints[h.source as usize].name == *name)
                         || name.strip_prefix("foot_").is_some_and(|side| j.name.strip_prefix("toes_") == Some(side))
                 }) {
-                    *p = Paint { rgba: [rgb[0]/255., rgb[1]/255., rgb[2]/255., 1.], visible: true, selected: true };
+                    *p = Paint { rgba: [rgb[0]/255., rgb[1]/255., rgb[2]/255., 1.], visible: true, selected: true,
+                        signal: Default::default() };
                 }
             }
         }
@@ -357,6 +376,7 @@ fn anatomy_notes_follow_the_threshold_and_include_each_static_pair() {
 
 pub enum PanelEvent {
     Display,
+    Channels,
     Static,
     Search { active: bool },
     Expand { row: usize, expanded: bool },
@@ -374,13 +394,20 @@ pub struct Panel {
     eyes: Vec<Eye>,
     hidden_count: usize,
     list_key: Option<(usize, String, [bool; 4], bool)>,
+    /// EMG of the open file, for the line at the foot.
+    pub channels: Channels,
+    pub replay: bool,
+    /// Stretch switched EMG Colors off.
+    stretch_won: bool,
+    foot_height: f32,
 }
 
 impl Default for Panel {
     fn default() -> Self {
         Self { pick: None, joint: None, file_id: None, search: String::new(),
             expanded: HashSet::from([0]), visible: Vec::new(), list_key: None,
-            eye_key: None, eyes: Vec::new(), hidden_count: 0 }
+            eye_key: None, eyes: Vec::new(), hidden_count: 0,
+            channels: Channels::default(), replay: false, stretch_won: false, foot_height: 34. }
     }
 }
 
@@ -429,25 +456,10 @@ impl Panel {
         has_file: bool, mut event: impl FnMut(PanelEvent, &egui::Response)) -> bool {
         let ready = *on && scene.is_some() && error.is_none();
         ui.add_space(4.);
-        ui.horizontal_wrapped(|ui| {
-            let check = ui.checkbox(on, "Show in 3D");
-            if check.changed() { event(PanelEvent::Display, &check); }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(ready, |ui| {
-                    toggle(ui, &mut display.stretch, "Stretch", &mut event);
-                    toggle(ui, &mut display.xray, "X-ray", &mut event);
-                    toggle(ui, &mut display.gap_lines, "Marker Gaps", &mut event);
-                });
-            });
-        });
+        self.tools(ui, on, display, ready, &mut event);
         ui.add_enabled_ui(ready, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (i, name) in ["Muscles", "Bones", "Tendons and fasciae", "Head"].into_iter().enumerate() {
-                    toggle(ui, &mut display.layers[i], name, &mut event);
-                }
-            });
             ui.horizontal(|ui| {
-                let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-26.).max(50.)));
+                let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-40.).max(50.)));
                 if search.lost_focus() { event(PanelEvent::Search { active: !self.search.is_empty() }, &search); }
                 if !self.search.is_empty() {
                     let clear = ui.small_button("×");
@@ -459,153 +471,163 @@ impl Panel {
             });
         });
         ui.separator();
+        let state = self.state(*on, display, scene, error, has_file);
+        // A percent column only while some muscle has an electrode. The body stays plain without one.
+        // The picture on screen can be some frames older than the scene. Its colors and these numbers agree.
+        let shown = scene.filter(|_| ready && display.emg_colors).map(|s| (s, s.drawn(ui.ctx()).1));
+        let measured = shown.as_ref().and_then(|(s, activity)| emg::Measured::new(&s.renderer.catalog, activity));
+        let mut pick_static = false;
         if *on {
             if let Some(error) = error {
                 ui.label(error);
                 ui.label("몸 크기를 static에 맞춥니다.");
-                let pick = ui.link("Pick Static…");
+                if display.joint_bars { ui.label("관절 막대도 static이 있어야 나옵니다."); }
+                let pick = ui.link(RichText::new("Pick Static…").color(emg::LINK));
                 if pick.clicked() { event(PanelEvent::Static, &pick); }
-                return pick.clicked();
-            }
-            if let Some(scene) = scene {
-                let renderer = &scene.renderer;
-                let catalog = &renderer.catalog;
-                let lower = scene.frame.lower_only;
-                if lower { ui.label("윗몸 마커가 없어 다리와 골반만 그립니다."); }
-                else { ui.label(RichText::new("윗몸은 마커로 추정한 화면용 자세입니다").weak()); }
-                for text in notes.iter().flat_map(Notes::labels) {
-                    ui.label(text);
-                }
-                if self.joint.is_some() { ui.label("관절을 골라 근육과 힘줄, 머리를 숨겼어요."); }
-                let key = (std::sync::Arc::as_ptr(renderer) as usize, self.search.clone(), display.layers, lower);
-                if self.list_key.as_ref() != Some(&key) {
-                    let mut rows = Vec::new();
-                    for region in 0..5 {
-                        catalog.walk(region, 0, self, display, lower, self.search.trim(), false, &mut rows);
-                    }
-                    self.visible = rows;
-                    self.list_key = Some(key);
-                }
-                // Reserve the scrollbar and use one fixed width for the header and every row.
-                let width = (ui.available_width()-12.).max(24.);
-                let (header, _) = ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
-                let columns = side_columns(header);
-                self.refresh_eyes(catalog, display);
-                let mut label = header;
-                label.max.x = columns[0].left();
-                label.min.x = (label.left() + 26.).min(label.right());
-                if self.hidden_count > 0 {
-                    let (name, count, link) = header_parts(label);
-                    label = name;
-                    if let Some(count) = count {
-                        cell(ui, count, "hidden_count", &format!("{} hidden", self.hidden_count), Color32::GRAY, true, false);
-                    }
-                    let show = cell(ui, link, "show_all", "Show all", Color32::from_rgb(60, 191, 255), true, false);
-                    if show.clicked() {
-                        event(PanelEvent::Display, &show);
-                        display.show_all();
-                        self.refresh_eyes(catalog, display);
-                    }
-                }
-                cell(ui, label, "name_header", "Name", Color32::LIGHT_BLUE, false, false);
-                for side in 0..2 {
-                    let text = if display.stretch { ["L %", "R %"][side] } else { ["L", "R"][side] };
-                    cell(ui, columns[side], ("side_header", side), text, Color32::GRAY, true, false);
-                }
-                if self.visible.is_empty() { ui.label("No matches"); }
-                let height = (ui.available_height() - if display.stretch { 100. } else { 38. }).max(80.);
-                ui.spacing_mut().item_spacing.y = 1.;
-                egui::ScrollArea::vertical().max_height(height).show_rows(ui, 20., self.visible.len(), |ui, range| {
-                    for n in range {
-                        let (index, depth) = self.visible[n];
-                        let r = &catalog.rows[index];
-                        let mut selection = self.pick;
-                        let chosen = selection.is_some_and(|p| p.row == index);
-                        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
-                        let fill = if chosen { Color32::from_rgb(30, 76, 106) }
-                            else if n % 2 == 0 { Color32::from_rgb(40, 40, 40) }
-                            else { Color32::from_rgb(36, 36, 36) };
-                        ui.painter().rect_filled(row_rect, 0., fill);
-                        let (eye, caret, name) = name_columns(row_rect, depth);
-                        let state = self.eyes[index];
-                        let eye = eye_button(ui, eye, index, state);
-                        if eye.clicked() {
-                            event(PanelEvent::Display, &eye);
-                            display.toggle_eye(r);
-                        }
-                        let dim = state == Eye::Hidden;
-                        let sides = side_columns(row_rect);
-                        if !r.children.is_empty() {
-                            let expand = cell(ui, caret, ("expand", index),
-                                if self.expanded.contains(&index) || !self.search.is_empty() { "▼" } else { "›" },
-                                Color32::GRAY, true, false);
-                            if expand.clicked() {
-                                if !self.expanded.remove(&index) { self.expanded.insert(index); }
-                                event(PanelEvent::Expand { row:index, expanded:self.expanded.contains(&index) }, &expand);
-                                self.list_key = None;
-                            }
-                        }
-                        let both = Pick { row: index, side: None };
-                        let color = if dim { Color32::GRAY } else { ui.visuals().text_color() };
-                        let label = cell(ui, name, ("name", index), &r.name, color, false, false);
-                        if label.clicked() {
-                            event(PanelEvent::Select(both), &label);
-                            selection = Some(both);
-                        }
-                        for side in 0..2 {
-                            let pick = Pick { row: index, side: Some(side) };
-                            let value = scene.frame.row_values.get(index).and_then(|v| v[side]);
-                            let text = if display.stretch { value.map_or("—".into(), |x| format!("{x:+.1}")) }
-                                else if r.sides[side].is_empty() { "—".into() }
-                                else { ["L", "R"][side].into() };
-                            let selected = selection == Some(pick) || selection == Some(both);
-                            let color = if dim { Color32::from_gray(85) }
-                                else if selected { Color32::WHITE }
-                                else if display.stretch {
-                                    let amount = ((value.unwrap_or(4.5) - 4.5) / 15.5).clamp(0., 1.);
-                                    let blend = super::driver::stretch_onset(amount);
-                                    let neutral = ui.visuals().weak_text_color();
-                                    let c = |a: u8, b: u8| (a as f32 * (1. - blend) + b as f32 * blend).round() as u8;
-                                    Color32::from_rgb(c(neutral.r(), Color32::LIGHT_BLUE.r()),
-                                        c(neutral.g(), Color32::LIGHT_BLUE.g()),
-                                        c(neutral.b(), Color32::LIGHT_BLUE.b()))
-                                }
-                                else { ui.visuals().weak_text_color() };
-                            let response = cell(ui, sides[side], ("side", index, side), &text, color,
-                                true, !dim && selected && !r.sides[side].is_empty());
-                            if !r.sides[side].is_empty() && response.clicked() {
-                                event(PanelEvent::Select(pick), &response);
-                                selection = Some(pick);
-                            }
-                        }
-                        if selection != self.pick { self.pick = selection; }
-                    }
-                });
-                if display.stretch {
-                    ui.label("같은 날 static보다 길어진 근육");
-                    ui.label("근활성도가 아닙니다. 다리만 칠합니다.");
-                    ui.horizontal(|ui| {
-                        let (bar, _) = ui.allocate_exact_size(egui::vec2(96., 9.), egui::Sense::hover());
-                        for i in 0..12 {
-                            let fraction = i as f32 / 11.;
-                            let rgb = [125.-81.*fraction, 180.-66.*fraction, 250.-56.*fraction];
-                            ui.painter().rect_filled(egui::Rect::from_min_max(
-                                egui::pos2(bar.left()+bar.width()*i as f32/12., bar.top()),
-                                egui::pos2(bar.left()+bar.width()*(i+1) as f32/12., bar.bottom())),
-                                0., Color32::from_rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8));
-                        }
-                        ui.label("+4.5 % ~ +20 %");
-                    });
-                }
-            } else if has_file { ui.label("자세를 계산하고 있어요."); }
-            else { ui.label("촬영 파일을 먼저 열어 주세요."); }
+                pick_static = pick.clicked();
+            } else if let Some(scene) = scene {
+                self.list(ui, display, scene, notes, measured.as_ref(), &mut event);
+            } else if self.channels.pending { ui.label("촬영 파일을 읽고 있어요."); }
+            else if has_file { ui.label("자세를 계산하고 있어요."); }
+            else { ui.label("열린 촬영 파일이 없어요."); }
         }
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled(false, egui::Checkbox::new(&mut false, "EMG Colors"));
-            ui.label(RichText::new("근전도(EMG) 색은 준비 중입니다.").weak());
+        let reason = scene.filter(|_| ready && (display.joint_bars || display.emg_colors)).and_then(|s| s.activity.error.as_deref());
+        self.foot(ui, display, state, ready, measured.is_some(), reason, &mut event);
+        pick_static
+    }
+
+    fn list(&mut self, ui: &mut Ui, display: &mut Display, scene: &super::SceneFrame, notes: Option<Notes<'_>>,
+        measured: Option<&emg::Measured<'_>>, mut event: impl FnMut(PanelEvent, &egui::Response)) {
+        let renderer = &scene.renderer;
+        let catalog = &renderer.catalog;
+        let lower = scene.frame.lower_only;
+        if lower { ui.label("윗몸 마커가 없어 다리와 골반만 그립니다."); }
+        else { ui.label(RichText::new("윗몸은 마커로 추정한 화면용 자세입니다").weak()); }
+        for text in notes.iter().flat_map(Notes::labels) {
+            ui.label(text);
+        }
+        if self.joint.is_some() { ui.label("관절을 골라 근육과 힘줄, 머리를 숨겼어요."); }
+        let key = (std::sync::Arc::as_ptr(renderer) as usize, self.search.clone(), display.layers, lower);
+        if self.list_key.as_ref() != Some(&key) {
+            let mut rows = Vec::new();
+            for region in 0..5 {
+                catalog.walk(region, 0, self, display, lower, self.search.trim(), false, &mut rows);
+            }
+            self.visible = rows;
+            self.list_key = Some(key);
+        }
+        // Reserve the scrollbar and use one fixed width for the header and every row.
+        let width = (ui.available_width()-12.).max(24.);
+        let (header, _) = ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
+        let only = measured.filter(|_| width < 240.).and_then(|m| match m.sides { [false, _] => Some(1), [_, false] => Some(0), _ => None });
+        // The letters alone need less room than numbers.
+        let letters = width < 240. && measured.is_none() && !display.stretch;
+        let columns = shown_sides(header, only, letters);
+        self.refresh_eyes(catalog, display);
+        let mut label = header;
+        label.max.x = columns[0].left();
+        label.min.x = (label.left() + 26.).min(label.right());
+        if self.hidden_count > 0 {
+            let (name, count, link) = header_parts(label);
+            label = name;
+            if let Some(count) = count {
+                cell(ui, count, "hidden_count", &format!("{} hidden", self.hidden_count), Color32::GRAY, true, false);
+            }
+            let show = cell(ui, link, "show_all", "Show all", emg::LINK, true, false);
+            if show.clicked() {
+                event(PanelEvent::Display, &show);
+                display.show_all();
+                self.refresh_eyes(catalog, display);
+            }
+        }
+        cell(ui, label, "name_header", "Name", Color32::LIGHT_BLUE, false, false);
+        for side in 0..2 {
+            if only.is_some_and(|only| only != side) { continue; }
+            let text = if display.stretch || measured.is_some() { ["L %", "R %"][side] } else { ["L", "R"][side] };
+            let head = cell(ui, columns[side], ("side_header", side), text, Color32::GRAY, true, false);
+            if measured.is_some() { head.on_hover_text("100 % = the highest EMG of the same muscle in this file"); }
+        }
+        if self.visible.is_empty() { ui.label("No matches"); }
+        let height = (ui.available_height() - self.foot_height).max(80.);
+        ui.spacing_mut().item_spacing.y = 1.;
+        egui::ScrollArea::vertical().max_height(height).show_rows(ui, 20., self.visible.len(), |ui, range| {
+            for n in range {
+                let (index, depth) = self.visible[n];
+                let r = &catalog.rows[index];
+                let mut selection = self.pick;
+                let chosen = selection.is_some_and(|p| p.row == index);
+                let (row_rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
+                let fill = if chosen { Color32::from_rgb(30, 76, 106) }
+                    else if n % 2 == 0 { Color32::from_rgb(40, 40, 40) }
+                    else { Color32::from_rgb(36, 36, 36) };
+                ui.painter().rect_filled(row_rect, 0., fill);
+                let sides = shown_sides(row_rect, only, letters);
+                let (eye, caret, mut name) = name_columns(row_rect, depth);
+                name.max.x = sides[0].left();
+                let state = self.eyes[index];
+                let eye = eye_button(ui, eye, index, state);
+                if eye.clicked() {
+                    event(PanelEvent::Display, &eye);
+                    display.toggle_eye(r);
+                }
+                let dim = state == Eye::Hidden;
+                if !r.children.is_empty() {
+                    let expand = cell(ui, caret, ("expand", index),
+                        if self.expanded.contains(&index) || !self.search.is_empty() { "▼" } else { "›" },
+                        Color32::GRAY, true, false);
+                    if expand.clicked() {
+                        if !self.expanded.remove(&index) { self.expanded.insert(index); }
+                        event(PanelEvent::Expand { row:index, expanded:self.expanded.contains(&index) }, &expand);
+                        self.list_key = None;
+                    }
+                }
+                let both = Pick { row: index, side: None };
+                let color = if dim { Color32::GRAY } else { ui.visuals().text_color() };
+                let mut label = cell(ui, name, ("name", index), &r.name, color, false, false);
+                for side in 0..2 {
+                    if let Some(places) = measured.and_then(|m| m.places(r, side)) {
+                        label = label.on_hover_text(format!("{}\n{places}", ["Left", "Right"][side]));
+                    }
+                }
+                if label.clicked() {
+                    event(PanelEvent::Select(both), &label);
+                    selection = Some(both);
+                }
+                for side in 0..2 {
+                    if only.is_some_and(|only| only != side) { continue; }
+                    let pick = Pick { row: index, side: Some(side) };
+                    let value = scene.frame.row_values.get(index).and_then(|v| v[side]);
+                    let (emg, text, about) = measured.map(|m| m.cell(r, side))
+                        .map_or((None, String::new(), String::new()), |(emg, text, about)| (Some(emg), text, about));
+                    let text = if emg.is_some() { text }
+                        else if display.stretch { value.map_or("—".into(), |x| format!("{x:+.1}")) }
+                        else if r.sides[side].is_empty() { "—".into() }
+                        else { ["L", "R"][side].into() };
+                    let selected = selection == Some(pick) || selection == Some(both);
+                    let color = if dim { Color32::from_gray(85) }
+                        else if selected { Color32::WHITE }
+                        else if matches!(emg, Some(Strength::Value(_))) { ui.visuals().text_color() }
+                        else if display.stretch {
+                            let amount = ((value.unwrap_or(4.5) - 4.5) / 15.5).clamp(0., 1.);
+                            let blend = super::driver::stretch_onset(amount);
+                            let neutral = ui.visuals().weak_text_color();
+                            let c = |a: u8, b: u8| (a as f32 * (1. - blend) + b as f32 * blend).round() as u8;
+                            Color32::from_rgb(c(neutral.r(), Color32::LIGHT_BLUE.r()),
+                                c(neutral.g(), Color32::LIGHT_BLUE.g()),
+                                c(neutral.b(), Color32::LIGHT_BLUE.b()))
+                        }
+                        else { ui.visuals().weak_text_color() };
+                    let response = cell(ui, sides[side], ("side", index, side), &text, color,
+                        true, !dim && selected && !r.sides[side].is_empty());
+                    let response = if about.is_empty() { response } else { response.on_hover_text(about) };
+                    if !r.sides[side].is_empty() && response.clicked() {
+                        event(PanelEvent::Select(pick), &response);
+                        selection = Some(pick);
+                    }
+                }
+                if selection != self.pick { self.pick = selection; }
+            }
         });
-        false
     }
 }
 
@@ -614,6 +636,23 @@ pub(super) fn side_columns(row: egui::Rect) -> [egui::Rect; 2] {
     std::array::from_fn(|side| egui::Rect::from_min_max(
         egui::pos2(row.right()-width*(2-side) as f32, row.top()),
         egui::pos2(row.right()-width*(1-side) as f32, row.bottom())))
+}
+
+/// Both side columns, or in a narrow panel the only one with electrodes.
+fn shown_sides(row: egui::Rect, only: Option<usize>, letters: bool) -> [egui::Rect; 2] {
+    let mut sides = side_columns(row);
+    if letters {
+        let width = sides[1].width().min(20.);
+        for (rect, right) in sides.iter_mut().zip([row.right() - width, row.right()]) {
+            (rect.min.x, rect.max.x) = (right - width, right);
+        }
+    }
+    if let Some(only) = only {
+        let right = sides[1];
+        sides = [egui::Rect::from_min_max(right.min, right.left_bottom()); 2];
+        sides[only] = right;
+    }
+    sides
 }
 
 pub(super) fn name_columns(row: egui::Rect, depth: usize) -> (egui::Rect, egui::Rect, egui::Rect) {
@@ -666,10 +705,12 @@ fn cell(ui: &mut Ui, rect: egui::Rect, key: impl std::hash::Hash, text: &str, co
     if selected {
         painter.rect_filled(rect.shrink(1.), 2., Color32::from_rgb(195, 42, 42));
     }
-    let (pos, align) = if centered { (rect.center(), egui::Align2::CENTER_CENTER) }
-        else { (rect.left_center(), egui::Align2::LEFT_CENTER) };
-    painter.text(pos, align, text, egui::FontId::proportional(12.), color);
-    response.on_hover_text(text)
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), egui::FontId::proportional(12.), color);
+    if !centered { job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width()); }
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let x = if centered { rect.center().x - galley.size().x / 2. } else { rect.left() };
+    painter.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.), galley, color);
+    if text.is_empty() { response } else { response.on_hover_text(text) }
 }
 
 fn toggle(ui: &mut Ui, value: &mut bool, text: &str, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
@@ -678,159 +719,5 @@ fn toggle(ui: &mut Ui, value: &mut bool, text: &str, event: &mut impl FnMut(Pane
     if response.clicked() {
         event(PanelEvent::Display, &response);
         *value = !*value;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use tak_core::anatomy::Pose;
-
-    #[test]
-    fn eyes_cover_pairs_middle_groups_and_regions() {
-        let model = Model::bundled().unwrap();
-        let c = Catalog::new(&model);
-        let mut d = Display::default();
-        let mut panel = Panel::default();
-        let leaf = c.leaf(c.index("external_oblique_l").unwrap()).unwrap();
-        let group = c.parent(leaf).unwrap();
-        let region = c.parent(group).unwrap();
-        d.hide_ids(&c, "external_oblique_l");
-        assert_eq!(d.eye(&c.rows[leaf]), Eye::Mixed);
-        d.toggle_eye(&c.rows[leaf]);
-        assert!(d.hidden.is_empty());
-        d.toggle_eye(&c.rows[leaf]);
-        panel.refresh_eyes(&c, &d);
-        assert_eq!(panel.hidden_count, 1);
-        assert_eq!(panel.eyes[leaf], Eye::Hidden);
-        assert_eq!(panel.eyes[group], Eye::Mixed);
-        assert_eq!(panel.eyes[region], Eye::Mixed);
-        d.toggle_eye(&c.rows[group]);
-        assert!(d.hidden.is_empty());
-        d.toggle_eye(&c.rows[group]);
-        assert_eq!(d.eye(&c.rows[group]), Eye::Hidden);
-        d.toggle_eye(&c.rows[region]);
-        assert!(d.hidden.is_empty());
-        d.toggle_eye(&c.rows[region]);
-        assert_eq!(d.eye(&c.rows[region]), Eye::Hidden);
-        let mid = c.rows.iter().find(|r| r.children.is_empty() && !r.sides[2].is_empty()).unwrap();
-        d.show_all();
-        d.toggle_eye(mid);
-        assert_eq!(d.eye(mid), Eye::Hidden);
-        d.show_all();
-        panel.refresh_eyes(&c, &d);
-        assert_eq!(panel.hidden_count, 0);
-        d.hide_ids(&c, "external_oblique,erector_spinae_l");
-        assert_eq!(d.hidden.len(), 3);
-        panel.refresh_eyes(&c, &d);
-        assert_eq!(panel.hidden_count, 2);
-    }
-
-    #[test]
-    fn narrow_header_keeps_show_all_without_count() {
-        for width in [240., 388.] {
-            let mut label = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width - 12., 20.));
-            label.max.x = side_columns(label)[0].left();
-            label.min.x += 26.;
-            let (name, count, link) = header_parts(label);
-            assert_eq!(count.is_some(), width > 240.);
-            assert!(name.right() <= link.left() && link.right() == label.right());
-            assert_eq!(link.width(), 58.);
-        }
-    }
-
-    #[test]
-    fn anatomy_catalog_regions_and_core_search() {
-        let model = Model::bundled().unwrap();
-        let catalog = Catalog::new(&model);
-        let mut groups = HashMap::new();
-        for (index, s) in model.structures.iter().enumerate() {
-            if model.filler_cells[s.cell as usize] { continue; }
-            let group = catalog.parent(catalog.leaf(index).unwrap()).unwrap();
-            let region = catalog.parent(group).unwrap();
-            assert!(catalog.rows[region].children.contains(&group));
-            groups.insert((s.layer as u8, s.group.as_str()), catalog.rows[region].name.as_str());
-        }
-        let mut expected = HashMap::new();
-        for (layer, region, ids) in [
-            (Layer::Muscles, "Core", "abs obliques deep_core lower_back"),
-            (Layer::Muscles, "Lower body", "adductors calves deep_calf foot_muscles glutes hamstrings hip_abductors hip_flexors hip_rotators peroneals quads shins"),
-            (Layer::Muscles, "Upper body", "biceps chest forearm_extensors forearm_flexors hand_muscles intercostals lats neck rotator_cuff serratus shoulders traps triceps upper_back"),
-            (Layer::Bones, "Bones", "arm foot hand head leg pelvis ribcage shoulder_girdle spine"),
-            (Layer::Connective, "Tendons and fasciae", "connective"),
-            (Layer::Shell, "Lower body", "foot_muscles"),
-            (Layer::Shell, "Upper body", "hand_muscles"),
-            (Layer::Shell, "Upper body", "shell"),
-        ] {
-            for id in ids.split_whitespace() {
-                expected.insert((layer as u8, id), region);
-            }
-        }
-        assert_eq!(groups.len(), expected.len());
-        for (key, region) in expected {
-            assert_eq!(groups[&key], region, "{}", key.1);
-        }
-        for (shell, muscle) in [("hand_l", "thenar_muscles_l"), ("foot_l", "abductor_hallucis_l")] {
-            let leaf = |id| catalog.leaf(catalog.index(id).unwrap()).unwrap();
-            let group = catalog.parent(leaf(shell)).unwrap();
-            assert_eq!(catalog.parent(leaf(muscle)), Some(group));
-            let mut display = Display::default();
-            for shell_on in [true, false] {
-                display.layers = [!shell_on, false, false, shell_on];
-                assert!(catalog.visible(group, &display, false));
-                assert_eq!(catalog.visible(leaf(shell), &display, false), shell_on);
-                assert_eq!(catalog.visible(leaf(muscle), &display, false), !shell_on);
-            }
-        }
-        let core = catalog.rows.iter().position(|r| r.name == "Core").unwrap();
-        for (group, name) in [
-            ("Obliques", "Internal oblique"),
-            ("Lower back", "Deep spinal muscles (multifidus group)"),
-        ] {
-            let mut hits = Vec::new();
-            catalog.walk(core, 0, &Panel::default(), &Display::default(), false, name, false, &mut hits);
-            let path: Vec<_> = hits.iter().map(|&(i, depth)| (catalog.rows[i].name.as_str(), depth)).collect();
-            assert_eq!(path, [("Core", 0), (group, 1), (name, 2)]);
-        }
-    }
-
-    #[test]
-    fn anatomy_filler_has_no_catalog_row_or_pick() {
-        let model = Model::bundled().unwrap();
-        let catalog = Catalog::new(&model);
-        let mut fillers = 0;
-        for (index, structure) in model.structures.iter().enumerate() {
-            if !model.filler_cells[structure.cell as usize] {
-                continue;
-            }
-            fillers += 1;
-            assert!(catalog.index(&structure.id).is_none());
-            assert!(catalog.cycle(None, index).is_none());
-            assert!(catalog.structure_pick(index).is_none());
-            assert!(catalog.rows.iter().all(|row| row.sides.iter().all(|side| !side.contains(&index))));
-        }
-        assert_eq!(fillers, 4);
-        assert!(catalog.rows.iter().all(|row| !row.name.eq_ignore_ascii_case("filler")));
-        assert!(catalog.index("rectus_femoris_l").is_some());
-    }
-
-    #[test]
-    fn anatomy_xray_stretch_isolates_only_directly_stretched_structures() {
-        let model = Arc::new(Model::bundled().unwrap());
-        let renderer = Renderer::new(model.clone());
-        let mut original = Frame::new(&model, Arc::new(Pose::rest(&model)));
-        let (index, covered) = model.structures.iter().enumerate().find_map(|(i, s)| {
-            let covered = s.surface.first()?;
-            Some((i, renderer.catalog.index(covered)?))
-        }).unwrap();
-        let mut stretch = vec![0.; model.structures.len()];
-        stretch[index] = 0.5;
-        original.direct_stretch = stretch.into();
-        let frame = decorate(&renderer, &original, &Display { xray: true, stretch: true, ..Display::default() }, None, None);
-        assert_ne!(&frame.paint[index].rgba[..3], &renderer.default_paint[index].rgba[..3]);
-        assert_eq!(frame.paint[index].rgba[3], model.shown_alone);
-        assert!(!frame.paint[index].selected);
-        assert_eq!(frame.paint[covered].rgba, renderer.default_paint[covered].rgba);
     }
 }

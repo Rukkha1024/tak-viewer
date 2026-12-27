@@ -1,5 +1,7 @@
 //! Shared anatomy scene input, projection, depth drawing and picking.
 mod cpu;
+pub(crate) mod bars;
+mod muscle;
 pub(crate) mod driver;
 pub(crate) mod panel;
 mod gpu;
@@ -8,6 +10,7 @@ pub(crate) mod offscreen;
 pub(crate) mod probe;
 mod tests;
 
+use crate::model::activity::Activity;
 use crate::model::camera::{View, NEAR};
 use crate::platform::bench_timing::ms_since;
 use eframe::egui::{self, ColorImage, Pos2, Rect};
@@ -15,7 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, PoisonError,
 };
-use tak_core::anatomy::{Layer, Model, Pose, Vertex};
+use tak_core::anatomy::{back::Strength, Layer, Model, Pose, Vertex};
 use tak_core::geom::{v3, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +49,8 @@ pub struct Paint {
     pub rgba: [f32; 4],
     pub visible: bool,
     pub selected: bool,
+    /// What EMG Colors shows here. A pick covers it.
+    pub signal: muscle::Signal,
 }
 
 #[derive(Clone)]
@@ -66,9 +71,22 @@ struct Surface {
     color: [f32; 4],
     layer: Layer,
     solid: bool,
+    /// Above 0: share of own light on a muscle with a signal. Below 0: slanted lines on one without.
+    finish: f32,
+    /// Three strengths of the long back muscle. Color and finish then change along it, pixel by pixel.
+    places: Option<[Strength; 3]>,
+}
+
+impl Surface {
+    /// Some pixels ask for their place on the body at rest.
+    fn needs_rest(&self) -> bool { self.finish < 0. || self.places.is_some() }
 }
 
 impl Frame {
+    /// EMG Colors shows something on this body.
+    pub(crate) fn signals(&self) -> bool {
+        self.paint.iter().any(|p| p.signal != muscle::Signal::Off && !p.selected)
+    }
     pub fn new(model: &Model, pose: Arc<Pose>) -> Self {
         Self {
             pose,
@@ -92,6 +110,7 @@ fn default_paint(model: &Model) -> Arc<[Paint]> {
                     rgba: [rgb[0], rgb[1], rgb[2], 1.],
                     visible: true,
                     selected: false,
+                    signal: Default::default(),
                 }
             })
             .collect::<Vec<_>>()
@@ -109,19 +128,14 @@ impl Frame {
         {
             return None;
         }
-        let mut color = paint.rgba;
-        if self.mode == Mode::Solid {
-            if let Some(deep) = model.patch_deep[cell as usize]
-                .iter()
-                .filter_map(|&i| self.paint.get(i))
-                .find(|p| p.selected && p.visible)
-            {
-                // Inherit the pick color without undoing the cover's reduced shading.
-                let strength = color[3].min(deep.rgba[3]);
-                color = deep.rgba;
-                color[3] = strength;
-            }
-        }
+        // A cover shows a picked structure below it, never a signal below it.
+        let picked = if self.mode != Mode::Solid { None } else {
+            model.patch_deep[cell as usize].iter().filter_map(|&i| self.paint.get(i)).find(|p| p.selected && p.visible)
+        };
+        let from = picked.unwrap_or(paint);
+        // Inherit the pick color without undoing the cover's reduced shading.
+        let mut color = from.rgba;
+        color[3] = color[3].min(paint.rgba[3]);
         let solid = paint.selected || (self.mode == Mode::Xray && paint.rgba[3] < 1.);
         if self.mode == Mode::Xray && solid {
             color[3] = model.shown_alone;
@@ -130,6 +144,8 @@ impl Frame {
             color,
             layer,
             solid,
+            finish: muscle::finish(from, layer == Layer::Muscles && !model.filler_cells[cell as usize]),
+            places: muscle::places(from),
         })
     }
 }
@@ -267,20 +283,37 @@ pub struct SceneFrame {
     pub renderer: Arc<Renderer>,
     pub frame: Frame,
     pub original: Frame,
-    pub decoration: Option<(panel::Display, Option<panel::Pick>, Option<panel::JointFocus>)>,
+    pub activity: Activity,
+    /// Leg points of the frames around this one, for the joint bars.
+    pub legs: bars::Track,
+    pub decoration: Decoration,
     pub pick_name: Option<String>,
 }
 
+pub(crate) type Decoration = Option<(panel::Display, Option<panel::Pick>, Option<panel::JointFocus>,
+    crate::model::activity::Generation)>;
 pub(crate) use cpu::{nearby, Status};
 #[cfg(windows)]
 pub(crate) use gpu::device_started;
 
 impl SceneFrame {
+
+    #[cfg(all(test, feature = "private-tests"))]
+    pub(crate) fn review2_back(&self, ctx:&egui::Context, side:usize) -> Option<(i64, Activity)> {
+        let (n,act)=self.drawn(ctx);
+        let front=self.renderer.front.lock().unwrap();
+        let (file,real,frame)=front.as_ref()?.review2_image(ctx)?;
+        assert_eq!((file,real),(self.file_id,n));
+        let back=self.renderer.catalog.index(["erector_spinae_l","erector_spinae_r"][side]).unwrap();
+        assert_eq!(frame.paint[back].signal,muscle::Signal::Places(act.back(side)));
+        Some((n,act))
+    }
     /// Two crossing triangles as the anatomy of this file and frame.
     #[cfg(test)]
     pub(crate) fn sample(file_id: usize, frame_index: i64) -> Self {
         let (renderer, frame) = tests::crossing();
-        Self { file_id, frame_index, renderer, original: frame.clone(), frame, decoration: None, pick_name: None }
+        Self { file_id, frame_index, renderer, original: frame.clone(), frame, activity: Default::default(),
+            legs: Default::default(), decoration: None, pick_name: None }
     }
 
     #[cfg(windows)]
@@ -318,7 +351,7 @@ impl SceneFrame {
             let size = [(rect.max.x*ppp).round() as i32 - (rect.min.x*ppp).round() as i32,
                         (rect.max.y*ppp).round() as i32 - (rect.min.y*ppp).round() as i32];
             let ready = self.renderer.gpu.try_lock().is_ok_and(|mut g| g.as_mut().is_some_and(|g| {
-                let ready = g.ready_for(size, moving);
+                let ready = g.ready_for(size, moving) && g.can_draw(&self.frame);
                 g.plain_xray = PLAIN_FOUR_XRAY && self.renderer.four_views.load(Ordering::Relaxed);
                 g.interaction(moving || !ready);
                 ready
@@ -336,6 +369,16 @@ impl SceneFrame {
 
     pub(crate) fn painter_stopped(&self) -> bool {
         self.renderer.front.try_lock().is_ok_and(|f| f.as_ref().is_some_and(cpu::Front::stopped))
+    }
+
+    /// The frame of the body that this pass painted, with its joint speeds and muscle strengths. A
+    /// picture from the worker can be some frames older than this scene. Ask after the 3D view.
+    pub(crate) fn drawn(&self, ctx: &egui::Context) -> (i64, Activity) {
+        let front = self.renderer.front.try_lock().ok();
+        match front.as_ref().and_then(|front| front.as_ref()?.painted(ctx)) {
+            Some((frame, activity)) if frame != self.frame_index => (frame, activity.clone()),
+            _ => (self.frame_index, self.activity.clone()),
+        }
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -484,7 +527,8 @@ impl Renderer {
         if !rect.is_positive() || !frame.pose.matches(&self.model) {
             return;
         }
-        if cpu_capture(painter.ctx()) {
+        let able = !self.gpu.try_lock().is_ok_and(|g| g.as_ref().is_some_and(|g| !g.can_draw(frame)));
+        if cpu_capture(painter.ctx()) || !able {
             let ppp = painter.ctx().pixels_per_point();
             let size = [
                 (rect.width() * ppp).round().max(1.) as usize,
@@ -559,7 +603,9 @@ impl Renderer {
                                 && gpu.presented == Some(gpu.rest_samples(frame.mode)) && gpu.refine_after().is_none();
                         }
                     }
-                    if let Some(delay) = gpu.refine_after() {
+                    // The device just turned out to lack the program. The next picture comes from the processor.
+                    let delay = if gpu.can_draw(&frame) { gpu.refine_after() } else { Some(Default::default()) };
+                    if let Some(delay) = delay {
                         if let Some(ctx) = renderer.repaint.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                             ctx.request_repaint_after(delay);
                         }

@@ -114,13 +114,14 @@ fn shade(
     surface: &look::Lighting,
     slope: f32,
     projection: Projection,
-    height: f32,
+    view: [f32; 2],
     veil: bool,
 ) -> [f32; 4] {
     let w = std::array::from_fn::<_, 3, _>(|k| weights[k] * v[k].p[3].recip());
     let sum = w.iter().sum::<f32>();
     let sample = Sample::mix(v.map(|v| v.sample), w.map(|w| w / sum));
-    look::shade_lit(surface, sample, slope, projection, height, veil)
+    let rest = if surface.surface.needs_rest() { rest_at(v, weights, view) } else { Rest::default() };
+    look::shade_lit(surface, sample, slope, rest, projection, view[1], veil)
 }
 
 pub(super) struct Bins {
@@ -283,7 +284,7 @@ impl Bins {
                                 if picking {
                                     [0.; 4]
                                 } else {
-                                    shade(t, w, surface, slope, projection, view[1], veil)
+                                    shade(t, w, surface, slope, projection, view, veil)
                                 }
                             });
                         });
@@ -309,7 +310,7 @@ impl Bins {
                         surface,
                         slope,
                         projection,
-                        view[1],
+                        view,
                         veil,
                     ));
                 }

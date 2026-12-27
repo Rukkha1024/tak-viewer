@@ -106,7 +106,7 @@ B56,Read a curve by pointing at it,"tak_viewer --headless --screenshot OUT.png -
 B57,"Float the graph over 3D: on/off, lines of a plate, background",tak_viewer --send PID --set float=on,full,Set lines and opacity separately.,tak_viewer::ui::panels.GraphOver3d|Menu.Float Graph
 B58,"EMG, analog and force plate channel values",tak_viewer --dump-device-signal FILE DEVICE CHANNEL raw OUT.json,full,One channel per call. One value per frame for force plates.,manual
 B59,"Filter a device signal (7 step kinds, any order)",tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json,full,Raw and filtered values. --device-chain draws the same chain in a picture.,Menu.+ Add|Direct.filter_box.Escape|Direct.typed.Escape|Direct.typed.Enter
-B60,Own names for channels,tak_viewer --headless --screenshot OUT.png --channel-names D:C=NAME FILE,partial,Channel aliases apply to the picture. Saving personal aliases needs the settings editor.,Direct.channel_names.show.Escape|Direct.channel_names.show.Enter
+B60,Own names for channels,tak_viewer --headless --screenshot OUT.png --channel-names D:C=NAME FILE,partial,Channel aliases apply to the picture. Saving personal aliases needs the settings editor.,Direct.channel_table.show.Escape
 B61,Choose a force plate and see its graph,tak_viewer --send PID --set plate=1,full,"",tak_viewer::ui::panels.ChoosePlate
 B62,Force plate names and corner positions,tak_viewer --dump FILE OUT.json,full,"",manual
 B63,"Centre of pressure, ground reaction force, free moment (per plate, combined)",tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,Command only. Also bin tak_biomech.,manual
@@ -139,6 +139,9 @@ B89,Graph value zoom speed,tak_viewer --bench-value-zoom FRAMES FILE,full,Comman
 B90,Graph time zoom speed,tak_viewer --bench-time-zoom FRAMES FILE,full,Command only. Text output.,manual
 B91,Saved Progress read speed,tak_viewer --bench-progress FILE,full,Read-only benchmark.,manual
 B92,File load time and memory,tak_viewer --bench-load FILE,full,Command only. Text output.,manual
+B93,Joint bars and EMG colors,tak_viewer --headless --screenshot OUT.png --joint-bars --emg-colors --emg-map MAP FILE,full,Explicit file-specific assignments including individual back electrodes.,manual
+B94,Joint and EMG values,tak_viewer --activity-numbers FILE --static STATIC --emg-map MAP --out OUT.jsonl,full,Absolute frames with six speeds and unclipped ratios per assigned target.,manual
+B95,Set the muscle and side of a channel,tak_viewer --headless --screenshot OUT.png --emg-colors --emg-map MAP FILE,partial,The map applies to one picture. Saving it for a device or person needs the settings editor.,Direct.hold.Escape|Direct.muscle_cell.Escape|Direct.muscle_cell.Tab|Direct.muscle_cell.ArrowDown|Direct.muscle_cell.ArrowUp
 A46,Verify a TAKM on its own,tak_viewer --verify-takm FILE,full,Standalone seal and journal checks.,manual
 A47,"Explorer copy, cut, paste, rename, trash, new folder","",gap,Explorer file changes need the user to choose destinations and resolve conflicts. Only the window moving files checks open requests against its batch. No viewer filesystem command.,WsAction.CommitName|Explorer.Cut|Explorer.Copy|Explorer.Paste|Explorer.Rename|Explorer.Delete|Explorer.NewFolder|Key.Copy|Key.Cut|Key.Paste|Direct.clipboard_keys.V
 C01,Sort and filter label lists,"",gap,Sorting and filtering only change the visible label list.,LabelingAction.SortColumn|LabelingAction.SortUnlabeled|LabelingAction.SetFilter|LabelingAction.SetAssetFilter|LabelingAction.ToggleGroup

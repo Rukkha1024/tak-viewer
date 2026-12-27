@@ -13,3 +13,4 @@ pub mod profile;
 pub mod registry;
 pub mod roles;
 pub mod static_find;
+pub mod turn_speed;

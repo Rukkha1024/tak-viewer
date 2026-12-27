@@ -130,6 +130,10 @@ struct AppComments {
 }
 
 struct AppAnatomy {
+    replay: bool,
+    signals: crate::model::activity::reader::Reader,
+    /// EMG devices of the file on screen.
+    emg: crate::model::activity::FileDevices,
     driver: Option<crate::anatomy::driver::Driver>,
     panel: crate::anatomy::panel::Panel,
     cli_pick: Option<String>,
@@ -470,6 +474,8 @@ impl TakViewerApp {
         settings.scene.center_of_mass |= crate::model::body::com::command_enabled();
         if no_persist {
             // A settings copy supplies preferences, never additional input files.
+            settings.emg_bindings = Default::default();
+            if crate::anatomy::driver::emg_map().is_none() { settings.scene.anatomy_display.emg_colors = false; }
             settings.layout_tabs = None;
             settings.views.clear();
             settings.workspace_open.clear();
@@ -483,6 +489,9 @@ impl TakViewerApp {
         let mut app = TakViewerApp {
             orbit: None,
             anatomy: AppAnatomy {
+                replay: false,
+                signals: Default::default(),
+                emg: Default::default(),
                 driver: None,
                 panel: Default::default(),
                 cli_pick: None,

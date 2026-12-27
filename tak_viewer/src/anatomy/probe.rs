@@ -934,7 +934,7 @@ mod bench {
                     frame.mode = mode;
                     let scenes: Vec<_> = (0..panes).map(|i| SceneFrame {
                         renderer: Renderer::new(source.clone()), frame: frame.clone(), original: frame.clone(),
-                        file_id: i, frame_index: 0, decoration: None, pick_name: None,
+                        file_id: i, frame_index: 0, activity: Default::default(), legs: Default::default(), decoration: None, pick_name: None,
                     }).collect();
                     let start = Instant::now();
                     loop {
