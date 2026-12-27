@@ -95,6 +95,10 @@ impl TakViewerApp {
         // The 3D on screen. It takes the mouse below the tab row (`input`) and in the row right
         // of the name tag (`row`); on the name tag the tab under it keeps the mouse.
         let rect = egui::Rect::from_min_max(egui::pos2(body.left(), top), egui::pos2(body.right(), deck_top));
+        let rect = self.views[slot].watch_aspect.map_or(rect, |aspect| {
+            let height = rect.height().min(rect.width() / aspect);
+            egui::Rect::from_center_size(rect.center(), egui::vec2(height * aspect, height))
+        });
         if let Some(regions) = &mut self.shot_regions {
             regions.record(format!("3D view {}", slot + 1), rect);
             regions.record(format!("timeline {}", slot + 1), deck_rect);
@@ -224,6 +228,10 @@ impl TakViewerApp {
         }
         if self.action_log.on() { self.action_log.drawn[slot] = out.drawn; }
         if camera_before.is_some_and(|before| before != v.cam) { camera_source = Some(mouse); }
+        let mouse = if self.action_log.on() && (out.clicked.is_some() || out.double_clicked.is_some()
+            || out.context_clicked.is_some() || out.anatomy_pick.is_some() || out.plate.is_some()) {
+            mouse.scene(ui.ctx(), false)
+        } else { mouse };
         if own_shown {
             draw_marker_gaps(self.anatomy.driver.as_ref(), v, scene_opts, display_frame, follow_target, rect, export, ui.painter());
         }

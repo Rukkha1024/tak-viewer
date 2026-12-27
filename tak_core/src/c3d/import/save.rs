@@ -26,6 +26,15 @@ fn unchanged(path: &Path, expected: &[u8]) -> Result<()> {
     Ok(())
 }
 fn protect(path: &Path) -> Result<()> {
+    if crate::takm::is_takm_path(path) {
+        let resolved = crate::takm::canonical_target(path).map_err(write_error)?;
+        if !crate::takm::is_takm_path(&resolved) || crate::takm::in_input(path)
+            || crate::takm::in_input(&resolved) || path.is_symlink()
+            || path.file_name().is_some_and(|n| n.to_string_lossy().contains(':')) {
+            return err("원본 폴더 밖의 TAKM을 골라 주세요.");
+        }
+        return Ok(());
+    }
     if !crate::c3d::command::is_c3d(path)
         || path.file_name().is_some_and(|n| n.to_string_lossy().contains(':'))
         || (path.is_symlink() && !path.exists())
@@ -240,7 +249,7 @@ impl Opened {
     /// A command cannot confirm replacement or report a non-Unicode destination.
     pub fn live_target(&self, chosen: Option<&Path>) -> Result<SaveTarget> {
         let choice = chosen.map(SaveChoice::capture).transpose()?;
-        if let Some(path) = chosen { Self::check_copy_destination(path)?; }
+        if let Some(path) = chosen { self.check_new(path)?; }
         let target = self.chosen_target(chosen, choice)?;
         if target.path().to_str().is_none() {
             return err("저장 경로를 글자로 표시할 수 없어요.");
@@ -256,10 +265,14 @@ impl Opened {
         if path == current && !path.try_exists().map_err(write_error)? {
             return Err(changed());
         }
+        if crate::takm::is_takm_path(current) != crate::takm::is_takm_path(path) {
+            return err("열어 둔 파일과 같은 형식으로 저장해 주세요.");
+        }
         protect(path)?;
         let same = path == current || crate::takm::path_lock_key(path).map_err(write_error)?
             == crate::takm::path_lock_key(current).map_err(write_error)?;
         let previous = if !same && choice.as_ref().is_some_and(|c| c.entry.is_some()) {
+            if crate::takm::is_takm_path(path) { return Err(changed()); }
             Some(open(path)?.original)
         } else { None };
         let mut target = SaveTarget::new(path, previous, same)?;
@@ -270,7 +283,18 @@ impl Opened {
         Ok(target)
     }
 
+    fn check_new(&self, path: &Path) -> Result<()> {
+        if crate::takm::is_takm_path(self.current().0) {
+            if !crate::takm::is_takm_path(path) { return err("새 TAKM 파일을 골라 주세요."); }
+            protect(path)?;
+            if path.try_exists().map_err(write_error)? { return err("같은 이름의 파일이 있어요."); }
+            return Ok(());
+        }
+        Self::check_copy_destination(path)
+    }
+
     pub fn check_copy_destination(path: &Path) -> Result<()> {
+        if !crate::c3d::command::is_c3d(path) { return err("새 C3D 파일을 골라 주세요."); }
         protect(path)?;
         if path.try_exists().map_err(write_error)? {
             return err("같은 이름의 C3D 파일이 있어요. 다른 이름을 골라 주세요.");
@@ -285,7 +309,7 @@ impl Opened {
     pub fn save_to(&mut self, edited: Option<&DocumentSnapshot>, new: Option<&Path>) -> Result<PathBuf> {
         let target = match new {
             Some(path) => {
-                Self::check_copy_destination(path)?;
+                self.check_new(path)?;
                 SaveTarget::new(path, None, false)?
             }
             None => self.window_target(None)?,
@@ -318,7 +342,13 @@ impl Opened {
         })
     }
 
-    pub fn saved_len(&self) -> u64 { self.current().1.len() as u64 }
+    pub fn saved_len(&self) -> u64 {
+        let (path, bytes) = self.current();
+        if crate::takm::is_takm_path(path) {
+            return fs::metadata(path).map_or(bytes.len() as u64, |m| m.len());
+        }
+        bytes.len() as u64
+    }
 
     fn publish(&mut self, edited: Option<&DocumentSnapshot>, target: SaveTarget,
         check: impl FnMut(&str) -> Result<()>) -> Result<PathBuf> {
@@ -346,7 +376,37 @@ impl Opened {
             Ok(())
         };
         check_target()?;
-        let expected = if current { Some(self.current().1) } else { previous.as_deref() };
+        let embedded = crate::takm::is_takm_path(self.current().0);
+        if embedded != crate::takm::is_takm_path(&path) { return Err(changed()); }
+        let source = self.current().0.to_owned();
+        let mut archive_before = None;
+        let mut packed = Vec::new();
+        let mut locks = Vec::new();
+        if embedded {
+            let origin = crate::takm::canonical_target(&source).map_err(write_error)?;
+            if self.resolved.as_ref() != Some(&origin) { return Err(changed()); }
+            crate::comments::drain_shared_writers(&[&origin, &path]).map_err(write_error)?;
+            let mut paths = vec![path.clone()];
+            if !crate::takm::in_input(&origin) { paths.push(origin); }
+            paths.sort();
+            paths.dedup();
+            for p in paths { locks.push(crate::takm::lock_path(&p).map_err(write_error)?); }
+            let prior = fs::read(&source).map_err(write_error)?;
+            let mut motion = crate::takm::Motion::read(&source)?;
+            if Some(&motion.source) != self.archive_source.as_ref() || motion.image != self.current().1 {
+                return err("열어 둔 TAKM의 원본이나 마커가 바뀌었어요. 다시 열어 주세요.");
+            }
+            unchanged(&source, &prior)?;
+            if current && motion.image == bytes {
+                if let Some(snapshot) = edited { self.verify_bytes(&decode(&path, bytes)?, snapshot)?; }
+                return Ok(display);
+            }
+            motion.image.clone_from(&bytes);
+            motion.encode(&mut packed)?;
+            archive_before = Some(prior);
+        }
+        let disk_bytes = if embedded { packed.as_slice() } else { &bytes };
+        let expected = if current { Some(archive_before.as_deref().unwrap_or(self.current().1)) } else { previous.as_deref() };
         if let Some(old) = expected { unchanged(&path, old)?; }
         if current && expected == Some(bytes.as_slice()) {
             if let Some(snapshot) = edited {
@@ -354,7 +414,7 @@ impl Opened {
             }
             return Ok(display);
         }
-        let _lock = crate::takm::lock_path(&path).map_err(write_error)?;
+        if !embedded { locks.push(crate::takm::lock_path(&path).map_err(write_error)?); }
         if expected.is_some() { writable(&path)?; }
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         if fs::metadata(parent).map_err(write_error)?.permissions().readonly() {
@@ -375,7 +435,7 @@ impl Opened {
         {
             let file = tmp.1.as_file_mut();
             check("write")?;
-            file.write_all(&bytes).map_err(write_error)?;
+            file.write_all(disk_bytes).map_err(write_error)?;
             #[cfg(unix)]
             if expected.is_some() {
                 let permissions = fs::metadata(&path).map_err(write_error)?.permissions();
@@ -384,8 +444,10 @@ impl Opened {
             file.sync_all().map_err(write_error)?;
         }
         let staged = fs::read(&tmp.0).map_err(write_error)?;
-        if staged != bytes { return err("저장한 값을 다시 읽으니 달라요."); }
-        let reopened = decode(&path, staged)?;
+        if staged != disk_bytes { return err("저장한 값을 다시 읽으니 달라요."); }
+        let image = if embedded { crate::takm::Motion::read(&tmp.0)?.image } else { staged };
+        if image != bytes { return err("저장한 C3D가 달라요."); }
+        let reopened = decode(&path, image)?;
         if let Some(snapshot) = edited {
             self.verify_bytes(&reopened, snapshot)?;
         } else if reopened.original != self.current().1 {
@@ -394,7 +456,8 @@ impl Opened {
         let digest = reopened.disk_digest;
         check("replace")?;
         tmp.1.as_file().try_lock().map_err(|_| changed())?;
-        compare_handle(&mut tmp.1, &reopened.original)?;
+        compare_handle(&mut tmp.1, disk_bytes)?;
+        if let Some(prior) = &archive_before { unchanged(&source, prior)?; }
         check_target()?;
         // Keep both handles locked across publication. Only name checks remain
         // after the final content comparison. See behavior_writes.md.

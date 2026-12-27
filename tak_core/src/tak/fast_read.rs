@@ -68,9 +68,19 @@ pub fn read_take_staged(
     }
     let identity = archive.fixed_identity()?;
     let mut decoder = archive.decoder()?;
-    let (comments, _) = crate::takm::parse_journal_comments(&archive.journal()?);
     let member = |name: &str| archive.member(name);
-    let first = decoder.first_take(path, len as usize, member)?;
+    let read_comments = || archive.journal().map(|j| crate::takm::parse_journal_comments(&j).0);
+    // Overlap journal authentication with the first pose. Publish both together.
+    let (first, comments) = if len.saturating_sub(identity.0) > 256 * 1024 {
+        std::thread::scope(|scope| -> Result<_> {
+            let reading = std::thread::Builder::new().spawn_scoped(scope, read_comments)?;
+            let first = decoder.first_take(path, len as usize, member)?;
+            let comments = reading.join().map_err(|_| crate::tak::TakError("메모를 읽지 못했어요.".into()))??;
+            Ok((first, comments))
+        })?
+    } else {
+        (decoder.first_take(path, len as usize, member)?, read_comments()?)
+    };
     check_packed_identity(path, identity)?;
     publish(LocalStage {
         take: first, kind: LocalStageKind::FirstPose, first_frame: decoder.first_frame(),
@@ -144,7 +154,7 @@ pub(crate) fn read_take_fast_with_fallback(
     path: &Path, sha: bool, on_fallback: impl FnOnce(String),
 ) -> Result<FastRead> {
     let t0 = Instant::now();
-    if crate::c3d::command::is_c3d(path) {
+    if crate::c3d::uses_c3d(path) {
         return Ok(FastRead { take: crate::c3d::read(path)?, analog: None, fallback: None, times: vec![("C3D", ms(t0))] });
     }
     let first = if crate::takm::is_takm_path(path) { markers_first_takm(path, sha) } else { markers_first(path, sha) };

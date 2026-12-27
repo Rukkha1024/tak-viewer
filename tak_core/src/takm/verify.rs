@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::fs::Metadata;
 
 pub const USAGE: &str =
-    "사용법: tak_viewer --verify-takm <파일.takm> [--source <원본.tak>] [out.json]
+    "사용법: tak_viewer --verify-takm <파일.takm> [--source <원본.tak|원본.c3d>] [out.json]
          tak_viewer --verify-takm <파일.takm> … [--source-dir <폴더>] [--json out.json] [--envelope]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -83,6 +83,7 @@ pub struct CommentTail {
     status: Check,
     live_count: Option<usize>,
     malformed_lines: Option<usize>,
+    action_rows: Option<usize>,
     skipped_lines: Option<usize>,
     cut_tail: Option<bool>,
 }
@@ -93,6 +94,7 @@ impl CommentTail {
             status,
             live_count: None,
             malformed_lines: None,
+            action_rows: None,
             skipped_lines: None,
             cut_tail: None,
         }
@@ -179,7 +181,7 @@ fn verify_with_dir(
     } else if let Some(p) = explicit_source {
         (Some(p.to_path_buf()), "explicit")
     } else {
-        let sibling = path.with_extension("tak");
+        let sibling = path.with_extension(if is_embedded_c3d(path) { "c3d" } else { "tak" });
         match sibling.try_exists() {
             Ok(false) => (None, "none"),
             // A sibling that cannot be opened must yield a failure, not no_source.
@@ -218,6 +220,12 @@ fn verify_with_dir(
     let mut buf = vec![0; IO_CHUNK];
     let index = match File::open(path).and_then(|file| Ok((file.metadata()?.len(), file))) {
         Ok((len, file)) => {
+            if let Ok(archive) = v2::Archive::open(&file, len) {
+                if let Ok(Some((source, _))) = archive.motion_info() {
+                    result.check_motion(&archive, source, source_dir);
+                    return result;
+                }
+            }
             let (index, recovered) = if v2::is_archive(&file, len).unwrap_or(false) {
                 result.check_fixed_v2(&file, len)
             } else {
@@ -283,6 +291,38 @@ fn verify_with_dir(
 }
 
 impl Verification {
+    fn check_motion(&mut self, archive: &v2::Archive<'_>, source: Source, dir: Option<&Path>) {
+        self.checks.layout_version = Check::new(true, "TAKM 2에 C3D가 들어 있어요.");
+        self.comments = checked_comment_tail(archive.journal().map(|j| parse_journal_comments(&j)));
+        self.checks.fixed_seal = Check::from_result(archive.verify_seal().map(|_| ()), "고정 부분이 맞아요.");
+        let checked = archive.motion().and_then(|image| {
+            let edited = sha256_hex(&image) != source.sha256;
+            crate::c3d::decode(&self.takm, image).map(|_| edited)
+        });
+        let edited = match checked {
+            Err(e) => { self.checks.header_table = Check::new(false, e.to_string()); return; }
+            Ok(value) => value,
+        };
+        self.checks.header_table = Check::new(true, "C3D 크기와 내용이 목록과 맞아요.");
+        if let Some(dir) = dir { self.source = Some(dir.join(&source.name)); }
+        let Some(path) = &self.source else { self.verdict = Verdict::NoSource; return };
+        self.checks.source_name = Check::new(path.file_name().and_then(|s| s.to_str()) == Some(&source.name), "원본 이름 대조");
+        self.source_before = path.metadata().and_then(SourceStamp::read).ok();
+        self.checks.source_size = Check::new(self.source_before.is_some_and(|s| s.size == source.size), "원본 크기 대조");
+        let same = std::fs::read(path).is_ok_and(|data| sha256_hex(&data) == source.sha256);
+        self.source_after = path.metadata().and_then(SourceStamp::read).ok();
+        self.source_unchanged = Some(self.source_before.is_some() && self.source_before == self.source_after);
+        self.checks.source_sha256 = Check::new(same, "원본 내용 대조");
+        self.checks.retained_streams = Check::new(true, "C3D 전체를 읽었어요.");
+        self.checks.dropped_streams = Check::new(true, "뺀 자료가 없어요.");
+        if self.source_unchanged == Some(true) && self.required_checks().iter().all(|c| c.pass == Some(true)) {
+            self.verdict = if edited {
+                self.changed_streams.push(ChangedStream { index: 0, name: "motion.c3d".into() });
+                Verdict::Edited
+            } else { Verdict::Identical };
+        }
+    }
+
     fn check_fixed_v2(&mut self, file: &File, len: u64) -> (Option<Index>, Option<Vec<u8>>) {
         let archive = match v2::Archive::open(file, len) {
             Ok(archive) => archive,
@@ -574,9 +614,9 @@ impl Verification {
     }
 }
 
-fn checked_comment_tail(checked: Result<(comments::Parsed, Option<&'static str>)>) -> CommentTail {
+fn checked_comment_tail(checked: Result<(comments::Parsed, Option<&'static str>, usize)>) -> CommentTail {
     match checked {
-        Ok((parsed, damage)) => {
+        Ok((parsed, damage, count)) => {
             let damage = damage.or((parsed.skipped != 0 || parsed.cut)
                 .then_some("읽지 못한 Comment 줄이나 잘린 끝부분이 있어요."));
             CommentTail {
@@ -586,6 +626,7 @@ fn checked_comment_tail(checked: Result<(comments::Parsed, Option<&'static str>)
                 ),
                 live_count: Some(parsed.comments().list().len()),
                 malformed_lines: Some(parsed.skipped),
+                action_rows: Some(count),
                 skipped_lines: Some(parsed.skipped + usize::from(parsed.cut)),
                 cut_tail: Some(parsed.cut),
             }
@@ -692,8 +733,8 @@ pub fn run(args: &[String], resolve: impl Fn(&str) -> PathBuf) -> i32 {
             return Err("확인할 파일은 .takm이어야 해요.".into());
         }
         let source = args.source.map(&resolve);
-        if source.as_ref().is_some_and(|p| !is_take_path(p)) {
-            return Err("--source로 지정한 원본은 .tak이어야 해요.".into());
+        if source.as_ref().is_some_and(|p| !is_take_path(p) && !crate::c3d::command::is_c3d(p)) {
+            return Err("--source로 지정한 원본은 .tak 또는 .c3d여야 해요.".into());
         }
         let source_dir = args.source_dir.map(&resolve);
         if source_dir.as_ref().is_some_and(|p| !p.is_dir()) {

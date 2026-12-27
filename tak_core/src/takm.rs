@@ -33,6 +33,7 @@ use crate::tak::container::{sha256_hex, Container};
 use crate::tak::fast_read::read_exact_at;
 use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakError};
 
+pub mod actions;
 pub mod convert_folder;
 pub mod v2;
 
@@ -87,7 +88,7 @@ pub struct Dropped {
 }
 
 /// The TAK the `.takm` was made from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Source {
     pub name: String,
     pub size: u64,
@@ -290,6 +291,9 @@ pub(crate) fn summary_provenance(path: &Path) -> Result<(String, Result<()>)> {
     let len = file.metadata()?.len();
     if v2::is_archive(&file, len)? {
         let archive = v2::Archive::open(&file, len)?;
+        if let Some((source, _)) = archive.motion_info()? {
+            return Ok((source.name, archive.verify_seal().map(|_| ())));
+        }
         let index = v2::legacy_index(&archive.restore_logical()?)?;
         return Ok((index.source.name, archive.verify_seal().map(|_| ())));
     }
@@ -310,6 +314,7 @@ pub fn fixed_len(path: &Path) -> Result<u64> {
 /// Full read: the same `Take` as `tak::read_take` of the source TAK (path and `file_size` are
 /// the `.takm`'s). Later streams of the same name win, as in the TAK read.
 pub fn read_take(path: &Path) -> Result<Take> {
+    if is_embedded_c3d(path) { return crate::c3d::read(path); }
     with_streams(path, |size, nodes, channels, meta| crate::tak::decode_streams(path, size, nodes, channels, meta))
 }
 
@@ -337,6 +342,9 @@ pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8]
 // ───────────────────────────── Writing (conversion) ─────────────────────────────
 
 pub(crate) mod v2_write;
+mod motion;
+pub use motion::{is_embedded_c3d, matches_source};
+pub(crate) use motion::Motion;
 
 /// Write a layout 2 archive from a complete, sealed layout 1 take and its raw Comment tail.
 /// The caller owns destination authorization and publication.
@@ -539,12 +547,16 @@ pub(crate) fn path_lock_key(path: &Path) -> io::Result<String> {
 }
 
 pub fn lock_path(path: &Path) -> io::Result<File> {
+    let file = coordination_file(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn coordination_file(path: &Path) -> io::Result<File> {
     let target = canonical_target(path)?;
     if in_input(&target) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "input/ 보호")); }
     let lock = coordination_root().join(format!(".tak_viewer_{}.lock", path_lock_key(&target)?));
-    let f = OpenOptions::new().read(true).write(true).create(true).open(lock)?;
-    f.lock()?;
-    Ok(f)
+    OpenOptions::new().read(true).write(true).create(true).open(lock)
 }
 
 /// Why the viewer may not append Comments to the tail of `takm` (plain Korean), Ok when it may.
@@ -612,7 +624,8 @@ fn place(tmp: &Path, out: &Path) -> std::result::Result<(), String> {
 /// renamed, never over an existing file, never inside a repository's `input/`.
 pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Converted, String> {
     let t0 = Instant::now();
-    if !is_take_path(tak) {
+    let c3d = crate::c3d::command::is_c3d(tak);
+    if !is_take_path(tak) && !c3d {
         return Err(".tak 파일이 아니에요".into());
     }
     let out = path_for(tak, out_dir);
@@ -631,9 +644,9 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
     let _locks: Vec<_> = paths.iter().map(|p| lock_path(p)).collect::<io::Result<_>>()
         .map_err(|e| format!("저장 잠금을 얻지 못했어요: {e}"))?;
     check_out(&out, tak)?;
-    let old = comments::read(&csv).map_err(|e| format!("옆의 Comment 파일을 읽지 못했어요: {} ({e})", csv.display()))?;
+    let old = if c3d { Ok(None) } else { comments::read(&csv) }.map_err(|e| format!("옆의 Comment 파일을 읽지 못했어요: {} ({e})", csv.display()))?;
     let input = File::open(tak).map_err(|e| format!("TAK를 읽지 못했어요: {e}"))?;
-    let list = Container::file_streams(&input, before.0).map_err(|e| format!("TAK를 읽지 못했어요: {e}"))?;
+    let list = if c3d { Ok(Vec::new()) } else { Container::file_streams(&input, before.0) }.map_err(|e| format!("TAK를 읽지 못했어요: {e}"))?;
     let mut buf = vec![0; IO_CHUNK];
     let digest = hash_file_prefix(&input, before.0, &mut buf).map_err(|e| format!("TAK를 읽지 못했어요: {e}"))?;
     let name = tak.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -646,6 +659,16 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)
         .map_err(|e| format!("임시 파일을 만들지 못했어요: {e}"))?;
     let written = (|| -> std::result::Result<u64, String> {
+        if c3d {
+            let image = std::fs::read(tak).map_err(|e| e.to_string())?;
+            if sha256_hex(&image) != source.sha256 { return Err("읽는 동안 C3D가 바뀌었어요.".into()); }
+            crate::c3d::decode(tak, image.clone()).map_err(|e| e.to_string())?;
+            let motion = Motion { source, image, progress: None, tail: comments::header_line().as_bytes().to_vec() };
+            let mut out_file = file;
+            let written = motion.write_checked(&mut out_file).map_err(|e| e.to_string())?;
+            if file_stamp::at(tak).ok() != Some(before) { return Err("읽는 동안 C3D가 바뀌었어요.".into()); }
+            return Ok(written.size);
+        }
         let mut logical = Vec::new();
         write_streams(&mut logical, list.iter().map(|(name, map)| (name.as_str(), map.len)), &source, &made_at,
             |i, consume| list[i].1.visit(&input, &mut buf, consume), Some(v2_write::MAX_LOGICAL as u64))
@@ -687,7 +710,7 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
 }
 
 /// Usage line of `--to-takm`.
-pub const USAGE: &str = "사용법: tak_viewer --to-takm <a.tak> [<b.tak> …] [--out-dir <폴더>] [--verify]";
+pub const USAGE: &str = "사용법: tak_viewer --to-takm <a.tak|a.c3d> [<b.tak> …] [--out-dir <폴더>] [--verify]";
 
 /// `--to-takm` options after the flag: (TAK files, `--out-dir`, `--verify`).
 pub fn parse_args(args: &[String]) -> std::result::Result<(Vec<PathBuf>, Option<PathBuf>, bool), String> {
@@ -708,7 +731,6 @@ pub fn parse_args(args: &[String]) -> std::result::Result<(Vec<PathBuf>, Option<
                 verify = true;
             }
             s if s.starts_with("--") => return Err(format!("모르는 옵션: {s}")),
-            s if crate::c3d::command::is_c3d(Path::new(s)) => return Err("C3D는 TAKM으로 바꿀 수 없어요. 뷰어에서 바로 열어 주세요.".into()),
             s => files.push(PathBuf::from(s)),
         }
     }
@@ -722,6 +744,10 @@ pub fn parse_args(args: &[String]) -> std::result::Result<(Vec<PathBuf>, Option<
 pub fn report_line(tak: &Path, c: &Converted) -> String {
     let name = |p: &Path| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let dropped: u64 = c.dropped.iter().map(|d| d.1).sum();
+    if crate::c3d::command::is_c3d(tak) {
+        return format!("{} → {} · {} → {} · C3D 전체 보관 · {:.2}초",
+            name(tak), c.out.display(), mb(c.tak_size), mb(c.takm_size), c.secs);
+    }
     let mut line = format!(
         "{} → {} · {} → {} ({:.0} %) · 뺀 카메라 기록 {} · {:.2}초",
         name(tak),
@@ -826,10 +852,10 @@ pub fn read_tail(path: &Path) -> Result<Tail> {
 /// The tail read as a comment file (`comments::parse`: header, cut-off last line and bad lines
 /// skipped).
 pub fn read_comments(path: &Path) -> Result<comments::Parsed> {
-    read_comments_with_health(path).map(|(parsed, _)| parsed)
+    read_comments_with_health(path).map(|(parsed, _, _)| parsed)
 }
 
-pub(crate) fn read_comments_with_health(path: &Path) -> Result<(comments::Parsed, Option<&'static str>)> {
+pub(crate) fn read_comments_with_health(path: &Path) -> Result<(comments::Parsed, Option<&'static str>, usize)> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if v2::is_archive(&file, len)? {
@@ -840,7 +866,7 @@ pub(crate) fn read_comments_with_health(path: &Path) -> Result<(comments::Parsed
     read_comments_at(&file, len, index.tail_start())
 }
 
-fn read_comments_at(file: &File, len: u64, start: u64) -> Result<(comments::Parsed, Option<&'static str>)> {
+fn read_comments_at(file: &File, len: u64, start: u64) -> Result<(comments::Parsed, Option<&'static str>, usize)> {
     let size = usize::try_from(len - start).map_err(|_| TakError("Comment 영역이 너무 커요.".into()))?;
     let mut tail = Vec::new();
     tail.try_reserve_exact(size).map_err(|_| TakError("Comment 영역을 읽을 메모리가 부족해요.".into()))?;
@@ -849,13 +875,13 @@ fn read_comments_at(file: &File, len: u64, start: u64) -> Result<(comments::Pars
     Ok(parse_comment_bytes(&tail))
 }
 
-pub(crate) fn parse_journal_comments(journal: &v2::Journal) -> (comments::Parsed, Option<&'static str>) {
-    let (mut parsed, damage) = parse_comment_bytes(&journal.bytes);
+pub(crate) fn parse_journal_comments(journal: &v2::Journal) -> (comments::Parsed, Option<&'static str>, usize) {
+    let (mut parsed, damage, count) = parse_comment_bytes(&journal.bytes);
     parsed.cut |= journal.cut;
-    (parsed, damage)
+    (parsed, damage, count)
 }
 
-fn parse_comment_bytes(tail: &[u8]) -> (comments::Parsed, Option<&'static str>) {
+fn parse_comment_bytes(tail: &[u8]) -> (comments::Parsed, Option<&'static str>, usize) {
     let text = String::from_utf8_lossy(tail);
     let has_header = text.split_once('\n').is_some_and(|(line, _)| {
         line.strip_suffix('\r').unwrap_or(line) == comments::header_line().trim_end()
@@ -867,7 +893,8 @@ fn parse_comment_bytes(tail: &[u8]) -> (comments::Parsed, Option<&'static str>) 
     } else {
         None
     };
-    (comments::parse(&text), damage)
+    let (parsed, count) = comments::parse_counted(&text);
+    (parsed, damage, count)
 }
 
 struct CommentAppend {
@@ -878,13 +905,17 @@ struct CommentAppend {
 
 impl CommentAppend {
     fn open(target: &Path) -> Result<Self> {
+        Self::open_checked(target, false)
+    }
+
+    fn open_checked(target: &Path, verified: bool) -> Result<Self> {
         let file = File::open(target)?;
         let len = file.metadata()?.len();
         if v2::is_archive(&file, len)? {
             let file = OpenOptions::new().read(true).write(true).open(target)?;
             let len = file.metadata()?.len();
             let archive = v2::Archive::open(&file, len)?;
-            archive.verify_append_body()?;
+            if !verified { archive.verify_append_body()?; }
             let journal = archive.journal()?;
             let start = v2_write::comment_header(archive.fixed_len());
             let position = Some((start, journal.append_offset, journal.next_ordinal, journal.cut));
@@ -1041,6 +1072,7 @@ pub(crate) fn append_events_locked(target: &Path, events: &[comments::Event], ca
     if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) { return err("Comment write cancelled"); }
     append.commit(&pending)?;
     let after = stamp(&append.file)?;
+    actions::observe(target, (after.1, after.2));
     Ok((None, Some(CommentWriteStamp { before, after })))
 }
 
@@ -1049,7 +1081,9 @@ pub fn verify_fixed(path: &Path) -> Result<()> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if v2::is_archive(&file, len)? {
-        return v2::Archive::open(&file, len)?.restore().map(|_| ());
+        let archive = v2::Archive::open(&file, len)?;
+        if archive.motion_info()?.is_some() { return archive.motion().map(|_| ()); }
+        return archive.restore().map(|_| ());
     }
     verify_fixed_seal(path).map(|_| ())
 }

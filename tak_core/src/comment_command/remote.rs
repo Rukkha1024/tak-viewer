@@ -24,11 +24,11 @@ pub fn plan(
     read_rows: impl FnOnce(&str) -> Result<Vec<u8>, String>, now: impl FnOnce() -> String,
 ) -> Result<(Value, Vec<Event>), CommandError> {
     let command = parse_for_target(args, true).map_err(Argument)?;
-    let parsed = comments::parse(&String::from_utf8_lossy(source.tail));
+    let (parsed, count) = comments::parse_counted(&String::from_utf8_lossy(source.tail));
     let file = source.path.to_owned();
     let (kind, from, mut options) = match command {
         Command::List(list) => {
-            return report(list_parsed(file, list.by, &parsed).0, Vec::new());
+            return report(list_parsed(file, list.by, &parsed, count).0, Vec::new());
         }
         Command::Write { kind, from, options, .. } => (kind, from, options),
     };

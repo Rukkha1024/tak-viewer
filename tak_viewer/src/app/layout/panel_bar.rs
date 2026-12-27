@@ -82,7 +82,7 @@ impl TakViewerApp {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let width = |ui: &Ui, text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x;
         let gap = ui.spacing().item_spacing.x;
-        let clock = self.action_log.elapsed().map(|t| format!("{:02}:{:02}", t.as_secs() / 60, t.as_secs() % 60));
+        let clock = self.action_log.trouble().or_else(|| self.action_log.elapsed().map(|t| format!("{:02}:{:02}", t.as_secs() / 60, t.as_secs() % 60)));
         let long = clock.as_ref().map(|t| format!("● Recording {t}"));
         let brief = clock.as_ref().map(|t| format!("● {t}"));
         let sign_w = |ui: &Ui, sign: &Option<String>| sign.as_ref().map_or(0.0, |s| width(ui, s) + gap);

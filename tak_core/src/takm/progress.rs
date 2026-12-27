@@ -12,6 +12,13 @@ pub(crate) fn write(
 ) -> Result<u64> {
     let len = source.metadata()?.len();
     if v2::is_archive(source, len)? {
+        let archive = v2::Archive::open(source, len)?;
+        if archive.motion_info()?.is_some() {
+            let mut motion = Motion::from_archive(&archive)?;
+            if motion.progress != expected { return err("진행 상태가 바뀌었어요. 다시 열어 주세요."); }
+            motion.progress = next;
+            return Ok(motion.write_checked(out)?.fixed_identity);
+        }
         let (fixed, tail, _) = restore_for_write(source, len)?;
         let mut logical = Vec::new();
         let fixed_len = fixed.len() as u64;

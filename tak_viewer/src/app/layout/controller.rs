@@ -873,6 +873,11 @@ impl TakViewerApp {
                 }
             }
         }
+        if self.action_log.owner.is_some() {
+            let remains = self.layout_tabs.tabs().iter().any(|tab| tab.id != id &&
+                tab.layout.as_ref().map_or(&self.views, |r| &r.views).iter().any(|v| self.action_log.records(v.path())));
+            if !remains { self.action_log.stop(); }
+        }
         if was_active { self.stash_layout_runtime(); }
         let Some(mut closed) = self.layout_tabs.take_tab(id) else { return false };
         if let Some(runtime) = &mut closed.tab.layout {

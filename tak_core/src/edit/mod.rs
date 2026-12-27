@@ -25,10 +25,11 @@ pub(crate) use document::changed_text;
 pub use source_check::NativeContentCheck;
 pub use words::{edit_reason, SOURCE_CHANGED};
 
-/// Move the first sample of the first track by `add` along x, once. Frames 0–299 are affected.
+/// Move the first sample of the first track by `add` along x, once. Use the fixture's frame range.
 #[cfg(test)]
 pub(crate) fn shift_first_sample(doc: &mut EditDocument, add: f32) -> EditPatch {
     let snap = doc.snapshot();
+    let input = snap.input().unwrap();
     let before = snap.track(&snap.track_order()[0]).unwrap().clone();
     let mut after = (*before).clone();
     let mut samples = after.samples.to_vec();
@@ -37,7 +38,8 @@ pub(crate) fn shift_first_sample(doc: &mut EditDocument, add: f32) -> EditPatch 
     samples[0] = RawSample::new(samples[0].frame(), point);
     after.samples = samples.into();
     let patch = EditPatch::prepare(&snap, vec![TrackChange { uid: before.uid, before: Some(before), after: Some(std::sync::Arc::new(after)) }],
-        EditSelection::default(), EditSelection::default(), AffectedFrames { first: 0, last: 299 }, EditResult::default()).unwrap();
+        EditSelection::default(), EditSelection::default(),
+        AffectedFrames { first: input.first_frame, last: input.last_frame }, EditResult::default()).unwrap();
     doc.apply(&patch, true).unwrap();
     patch
 }

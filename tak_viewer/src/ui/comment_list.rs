@@ -739,6 +739,7 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
     }
     // The Type box whose list is open, if its row is drawn (comment id, box).
     let mut type_anchor = None;
+    let area = crate::model::action_source::Scroll::Comments.restore(ui.ctx(), area);
     let list = area.show_viewport(ui, |scroll_ui, viewport| {
         let width = scroll_ui.available_width();
         heights.set_geometry(width, pixels_per_point);

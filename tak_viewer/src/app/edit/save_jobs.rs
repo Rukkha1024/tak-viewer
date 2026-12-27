@@ -221,6 +221,10 @@ impl TakViewerApp {
     fn choose_marker_save_path(&self, ctx: &egui::Context, slot: usize, request: Request, snapshot: DocumentSnapshot,
                                close_after: bool) -> Option<SaveIntent> {
         let path = self.views[slot].path()?;
+        #[cfg(test)]
+        if let Some(chosen) = ctx.data_mut(|d|d.remove_temp::<PathBuf>(egui::Id::new("test_save_as_choice"))) {
+            return Some(SaveIntent::new(request, snapshot, Some(chosen), close_after));
+        }
         if tak_core::c3d::command::is_c3d(path) {
             let name = path.file_name()?.to_string_lossy().into_owned();
             let rx = pick_c3d(ctx, move || rfd::FileDialog::new().set_title("Save As")
@@ -543,7 +547,7 @@ impl TakViewerApp {
                                 if destination.is_none() && tak_core::takm::in_input(&source) {
                                     return Err(SaveFailure::ChoosePath(snapshot.clone()));
                                 }
-                                let plan = if live_save {
+                                let plan = if live_save || tak_core::takm::is_takm_path(&source) {
                                     opened.live_target(destination.as_deref())
                                 } else {
                                     opened.chosen_target(destination.as_deref(), choice.transpose().map_err(fail)?)
@@ -574,11 +578,15 @@ impl TakViewerApp {
                                 let size = opened.saved_len();
                                 let modified = std::fs::metadata(&destination).and_then(|m| m.modified()).ok();
                                 view.take.file_size = size;
+                                let fixed = if tak_core::takm::is_takm_path(&destination) {
+                                    tak_core::takm::fixed_len(&destination).unwrap_or(size)
+                                } else { size };
                                 let identity = tak_core::take_paths::resolved(&destination);
+                                tak_core::takm::actions::observe(&identity, (size, modified));
                                 return Ok(Saved {
                                     source_stamp: (identity, size, modified),
                                     comments: views::CommentsLoad::read(&destination),
-                                    destination, version: None, fixed_len: size, snapshot, view,
+                                    destination, version: None, fixed_len: fixed, snapshot, view,
                                     rescue: None, progress: None, deferred_emg: Ok(None),
                                 });
                             }
@@ -698,6 +706,7 @@ impl TakViewerApp {
                                 .map_err(|error| SaveFailure::Other(error.to_string()))?;
                             updated.take.file_size = meta.len();
                             let source_stamp = (outcome.version.path().to_path_buf(), meta.len(), meta.modified().ok());
+                            tak_core::takm::actions::observe(&source_stamp.0, (source_stamp.1, source_stamp.2));
                             let comments = views::CommentsLoad {
                                 target: tak_core::takm::check_tail(&outcome.destination).map(|()| outcome.destination.clone()),
                                 parsed: Some(parsed),
@@ -886,6 +895,7 @@ impl TakViewerApp {
                         } else {
                             drop_later(Some(saved.view));
                         }
+                        self.action_log.saved_as(old.as_deref(), &destination);
                         if !current { self.keep_rest_of_source(document); }
                         if let Some(stamp) = &self.views[slot].source_stamp {
                             if let Ok(mut stamp) = stamp.lock() { *stamp = Some(saved.source_stamp); }

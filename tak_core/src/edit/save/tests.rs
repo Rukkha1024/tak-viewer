@@ -1,5 +1,8 @@
 //! Save and recovery regressions shared with the synthetic crash tests.
 use super::*;
+mod action_store;
+mod recording_edits;
+mod final_store;
 use crate::edit::{AffectedFrames, EditDocument, EditPatch, EditResult, EditSelection, RawSample, TrackChange};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;

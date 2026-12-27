@@ -301,7 +301,7 @@ impl TakViewerApp {
         }
         let mut root = std::mem::take(&mut self.scene_marker_menu.root);
         if let Some((index, pos)) = picked.zip(response.interact_pointer_pos()) {
-            let source = ActionSource::user(By::Mouse, Some(Via::Scene));
+            let source = ActionSource::user(By::Mouse, Some(Via::Scene)).scene(&response.ctx, false);
             self.log_action_from(source, "scene_marker_menu", "Opened 3D marker menu", || serde_json::json!({
                 "view": slot + 1, "marker": self.views[slot].data.as_ref().and_then(|d| d.markers.get(index)).map(|m| &m.name),
             }));

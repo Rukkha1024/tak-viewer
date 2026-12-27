@@ -377,11 +377,13 @@ impl TakViewerApp {
         let id = document.id();
         let saved = document.saved_revision();
         document.discard_unsaved();
+        let restored = self.action_log.on().then(|| document.saved_snapshot());
         view.edit_refresh = Some(document.revision());
         view.edit_selection = None;
         drop(document);
         view.notify_editor_updates();
         drop_later(Some(discarded));
+        if let Some(snapshot) = restored { self.log_marker_discard(slot, snapshot); }
         self.history.forget_marker_document(id, saved);
         self.observe(false);
         Ok(())

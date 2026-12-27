@@ -1,7 +1,71 @@
 //! Preserve legacy selection and context alongside the structured marker request.
 use super::*;
 
+impl ActionLog {
+    pub(in crate::app) fn saved_as(&mut self, old: Option<&Path>, destination: &Path) {
+        if self.records(old) && self.writer.as_ref().and_then(Writer::resolved).is_some() && !self.records(Some(destination)) {
+            self.switched_file = true;
+            self.stop();
+        }
+    }
+
+    pub(super) fn poll(&mut self, now: f64) {
+        let mut saved = None;
+        let mut failed = None;
+        let mut limit = None;
+        let mut receive = |outcome| match outcome {
+            ResultMessage::Saved(path) => saved = Some(path),
+            ResultMessage::Failed(why) => failed = Some(why),
+        };
+        if let Some(outcome) = self.writer.as_ref().and_then(Writer::result) {
+            let writer = self.writer.take().unwrap();
+            limit = writer.limit_notice();
+            if limit.is_some() {
+                self.saved_id = writer.id();
+                self.recordings.resolved = writer.resolved().cloned();
+            }
+            self.stop();
+            receive(outcome);
+        }
+        let saved_id = &mut self.saved_id;
+        self.closing.retain(|writer| {
+            if let Some(outcome) = writer.result() {
+                if matches!(outcome, ResultMessage::Saved(_)) {
+                    limit = writer.limit_notice();
+                    *saved_id = writer.id();
+                    self.recordings.resolved = writer.resolved().cloned();
+                }
+                receive(outcome);
+                false
+            } else {
+                true
+            }
+        });
+        if saved.is_some() || failed.is_some() { self.saved_log = saved.clone(); }
+        if let Some(note) = failed.map(|why| format!("행동 기록을 저장할 수 없어요. {why}"))
+            .or_else(|| limit.map(str::to_owned))
+            .or_else(|| saved.map(|path| if self.switched_file {
+                format!("녹화를 멈췄어요. 녹화는 {}에 있어요.", path.file_name().unwrap_or_default().to_string_lossy())
+            } else { "Actions saved".into() })) {
+            self.recordings.previous = self.saved_log.clone().filter(|_| self.switched_file);
+            self.switched_file = false;
+            self.note = Some((note, now));
+        }
+    }
+}
+
 impl TakViewerApp {
+    pub(in crate::app) fn log_marker_discard(&self, slot: usize, saved: tak_core::edit::DocumentSnapshot) {
+        use crate::model::action_replay::markers::Track;
+        let Some(writer) = &self.action_log.writer else { return };
+        let Some(path) = self.views[slot].target().map(Path::to_path_buf) else { return };
+        writer.emit_deferred(self.action_source(), "marker_discard", "Discarded marker edits", move || {
+            let order: Vec<_> = saved.track_order().iter().filter_map(|id| saved.track(id))
+                .map(|t| Track::new(t)).collect();
+            json!({"data":{"file":path_text(&path), "saved":Track::fingerprint(&order)}})
+        });
+    }
+
     pub(in crate::app) fn log_edit_request(
         &self, slot: usize, source: ActionSource, text: &'static str,
         request: impl FnOnce() -> Value + Send + 'static,
@@ -38,17 +102,32 @@ impl TakViewerApp {
 }
 
 impl ActionLog {
-    pub(in crate::app) fn edit_result(&self, ticket: Option<Request>, status: &'static str, reason: Option<&str>) {
-        self.edit_outcome(ticket, status, reason, None);
+    pub(in crate::app) fn marker_start(patch: &tak_core::edit::EditPatch, undo: bool) -> Value {
+        // Writer::spawn_with owns one dedicated thread per recording. No shared lock,
+        // no state retained by the app after stop, even if a second log starts early.
+        use crate::model::action_replay::markers::Archive;
+        thread_local! { static LOG: std::cell::RefCell<Archive> = Default::default(); }
+        LOG.with(|log| log.borrow_mut().record(patch, undo))
     }
 
-    pub(in crate::app) fn edit_outcome(&self, ticket: Option<Request>, status: &'static str, reason: Option<&str>, changed: Option<bool>) {
-        if let Some(ticket) = ticket {
-            self.result(&ticket, "edit_result", match status {
+    pub(in crate::app) fn edit_result(&self, ticket: Option<Request>, status: &'static str, reason: Option<&str>) {
+        self.edit_outcome(ticket, status, reason, None, None);
+    }
+
+    pub(in crate::app) fn edit_outcome(&self, ticket: Option<Request>, status: &'static str, reason: Option<&str>, changed: Option<bool>, proof: Option<(std::sync::Arc<[tak_core::edit::TrackChange]>, tak_core::edit::DocumentSnapshot)>) {
+        if let (Some(ticket), Some(writer)) = (ticket, &self.writer) {
+            let reason = reason.map(str::to_owned);
+            writer.emit_deferred(self.result_source(&ticket), "edit_result", match status {
                 "accepted" => "Edit accepted",
                 "refused" => "Edit refused",
                 _ => "Edit failed",
-            }, || json!({"status":status, "accepted":status == "accepted", "reason":reason, "changed":changed}));
+            }, move || {
+                let mut data = json!({"status":status, "accepted":status == "accepted", "reason":reason, "changed":changed});
+                if let Some((changes,snapshot)) = proof {
+                    data["marker_sha256"] = crate::app::edit::watch::digest(&changes,&snapshot).into();
+                }
+                data
+            });
         }
     }
 }

@@ -13,6 +13,8 @@ mod path;
 #[cfg(test)]
 mod recovery;
 #[cfg(test)]
+mod embedded_tests;
+#[cfg(test)]
 mod widget_routes;
 
 /// For `platform/update.rs` until its window moves to `ui/`. Everyone else calls `ui/action_queue.rs`.
@@ -25,6 +27,7 @@ pub(crate) fn ui_action(ctx: &egui::Context, response: Option<&egui::Response>, 
 #[derive(Default)]
 pub(in crate::app) struct ActionLog {
     pub(in crate::app) agent_request: Option<Request>,
+    pub(in crate::app) replay_rows: std::cell::Cell<u64>,
     pub(in crate::app) save_previews: Vec<(Request, std::sync::mpsc::Receiver<bool>)>,
     agent_motion: BTreeMap<(usize, MotionKind), (Option<layout_tabs::TabId>, usize, ActionSource)>,
     pub(in crate::app) held: Option<Box<super::undo::Base>>,
@@ -36,10 +39,17 @@ pub(in crate::app) struct ActionLog {
     pub(in crate::app) exit_source: Option<ActionSource>,
     pub(in crate::app) drawn: [Option<scene::Drawn>; MAX_VIEWS],
     screen: Option<std::sync::Arc<state::Screen>>,
+    pointer: path::Pointer,
     queue_ctx: Option<egui::Context>,
     writer: Option<Writer>,
     closing: Vec<Writer>,
     pub(in crate::app) note: Option<(String, f64)>,
+    pub(in crate::app) converting: Option<PathBuf>,
+    pub(in crate::app) owner: Option<PathBuf>,
+    switched_file: bool,
+    pub(in crate::app) saved_id: Option<String>,
+    pub(in crate::app) saved_log: Option<PathBuf>,
+    pub(in crate::app) recordings: super::watch::Recordings,
     pub(in crate::app) keys: Vec<String>,
     sequence: u64,
     gestures: BTreeMap<(usize, MotionKind), Gesture>,
@@ -402,7 +412,25 @@ impl ActionLog {
         }
     }
 
-    fn stop(&mut self) {
+    /// A marker save rebinds the view to the resolved path of the same file.
+    pub(in crate::app) fn records(&self, path: Option<&Path>) -> bool {
+        let resolved = self.writer.as_ref().and_then(Writer::resolved).map(PathBuf::as_path);
+        self.owner.as_deref().zip(path).is_some_and(|(p, q)| super::action_log_writer::same_take(p, resolved, q))
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_limit(&self, bytes: usize) { self.writer.as_ref().unwrap().test_limit(bytes); }
+
+    pub(in crate::app) fn finishing_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.closing.iter().flat_map(|w| [w.owner(), w.resolved()]).flatten()
+    }
+
+    pub(in crate::app) fn trouble(&self) -> Option<String> {
+        self.writer.iter().chain(&self.closing).find_map(Writer::trouble)
+    }
+
+    pub(in crate::app) fn stop(&mut self) {
+        self.owner = None;
         if let Some(ctx) = self.queue_ctx.take() { clear_ui_queue(&ctx); }
         let last = self.screen.take();
         let keys: Vec<_> = self.gestures.keys().copied().collect();
@@ -449,31 +477,6 @@ impl ActionLog {
         result
     }
 
-    fn poll(&mut self, now: f64) {
-        let mut saved = None;
-        let mut failed = None;
-        let mut receive = |outcome| match outcome {
-            ResultMessage::Saved(path) => saved = Some(path),
-            ResultMessage::Failed(why) => failed = Some(why),
-        };
-        if let Some(outcome) = self.writer.as_ref().and_then(Writer::result) {
-            self.writer = None;
-            self.stop();
-            receive(outcome);
-        }
-        self.closing.retain(|writer| {
-            if let Some(outcome) = writer.result() {
-                receive(outcome);
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(note) = failed.map(|why| format!("행동 기록을 저장할 수 없어요. {why}"))
-            .or_else(|| saved.map(|path| format!("Actions saved: {}", path.display()))) {
-            self.note = Some((note, now));
-        }
-    }
 }
 
 pub(in crate::app) fn camera_json(camera: Camera) -> Value {
@@ -552,14 +555,64 @@ impl TakViewerApp {
     }
 
     pub(crate) fn start_action_log(&mut self, ctx: &egui::Context) {
+        if self.action_log.pending() || self.action_log.converting.is_some() {
+            self.action_log.note = Some(("이전 녹화 준비나 저장이 끝나면 다시 눌러 주세요.".into(), ctx.input(|i| i.time)));
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let Some(path) = self.view().path().filter(|_| self.view().data.is_some()).map(Path::to_owned) else {
+            self.action_log.note = Some(("먼저 파일을 열어 주세요.".into(), now));
+            return;
+        };
+        if remote_ui::is_remote_key(&path) {
+            self.action_log.note = Some(("서버 파일에는 녹화할 수 없어요.".into(), now));
+            return;
+        }
+        if !tak_core::takm::is_takm_path(&path) {
+            if self.takm_job.is_some() || self.takm_batch.is_some() {
+                self.action_log.note = Some(("파일 변환이 끝나면 다시 눌러 주세요.".into(), now));
+                return;
+            }
+            self.action_log.converting = Some(path.clone());
+            self.save_takm(ctx, path);
+            if self.takm_job.is_none() { self.action_log.converting = None; }
+            return;
+        }
+        self.record_in(ctx, path);
+    }
+
+    pub(in crate::app) fn record_in(&mut self, ctx: &egui::Context, path: PathBuf) {
         let source = self.action_source();
-        self.start_action_log_with(ctx, |first, snapshot| Writer::start(ctx, source, first, snapshot));
+        let Some(data) = self.live_views().find(|v| v.path() == Some(path.as_path())).and_then(|v| v.data.clone()) else {
+            self.action_log.note = Some(("녹화할 파일이 닫혔어요.".into(), ctx.input(|i| i.time)));
+            return;
+        };
+        let stamp = self.live_views().find(|v| v.path() == Some(path.as_path())).and_then(|v| v.source_stamp.clone());
+        self.start_action_log_with(ctx, |_, snapshot| Writer::start(ctx, source, Some(path.clone()), move || {
+            let mut details = snapshot();
+            details["marker_digest"] = json!(crate::model::action_replay::take_digest(&data.take));
+            details
+        }).inspect(|writer| {
+            if let Some(stamp) = stamp { writer.track_source(stamp); }
+        }));
+        if self.action_log.on() { self.action_log.owner = Some(path); }
     }
 
     #[cfg(test)]
     pub(in crate::app) fn start_test_action_log(&mut self, ctx: &egui::Context, base: PathBuf) {
         let source = self.action_source();
         self.start_action_log_with(ctx, |_, snapshot| Ok(Writer::test_start_from(base, source, snapshot)));
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn assert_one_menu_click(&mut self) {
+        let log = self.finish_action_log().unwrap().unwrap();
+        let mut output = Vec::new();
+        assert_eq!(crate::command::read_actions::run_to(
+            &[log.display().to_string(), "--counts".into(), "--json".into()], &mut output), 0);
+        let counts: Value = serde_json::from_slice(&output).unwrap();
+        let items = counts["items"].as_array().unwrap();
+        assert_eq!(items.iter().map(|r| r["mouse"].as_u64().unwrap()).sum::<u64>(), 1, "{items:?}");
     }
 
     fn start_action_log_with(
@@ -622,7 +675,11 @@ impl TakViewerApp {
         match start(first, snapshot) {
             Ok(writer) => {
                 self.action_log.screen = Some(screen);
+                self.action_log.pointer = Default::default();
                 self.action_log.queue_ctx = Some(ctx.clone());
+                self.action_log.saved_log = None;
+                self.action_log.recordings.previous = None;
+                self.action_log.saved_id = None;
                 self.action_log.writer = Some(writer);
                 self.action_log.note = None;
                 start_ui_queue(ctx);
@@ -769,6 +826,14 @@ impl TakViewerApp {
     pub(in crate::app) fn log_frame_begin(&mut self, ctx: &egui::Context) {
         if !self.action_log.pending() {
             return;
+        }
+        if self.action_log.owner.is_some() && self.action_log.writer.as_ref().is_some_and(|w| w.resolved().is_some()) {
+            if !self.layout_tabs.tabs().iter().any(|tab| {
+                tab.layout.as_ref().map_or(&self.views, |r| &r.views).iter().any(|v| self.action_log.records(v.path()))
+            }) {
+                self.action_log.switched_file = true;
+                self.action_log.stop();
+            }
         }
         self.action_log.poll(ctx.input(|i| i.time));
         if !self.action_log.on() {
@@ -933,6 +998,7 @@ impl TakViewerApp {
         self.log_playback_edges(ctx);
         self.log_window_geometry(ctx);
         self.log_visible_notices(ctx.input(|i| i.time));
+        self.action_log.record_pointer(ctx);
         if !ctx.will_discard() { self.record_screen(ctx); }
     }
 

@@ -72,6 +72,13 @@ struct ViewRange {
     hi: f64,
 }
 
+pub(crate) fn restore_extent(ctx: &egui::Context, id: Id, extent: Option<(f64, f64)>) {
+    ctx.data_mut(|data| match extent {
+        Some((lo, hi)) if lo < hi => data.insert_temp(id, ViewRange { lo, hi }),
+        _ => { data.remove::<ViewRange>(id); }
+    });
+}
+
 pub(crate) fn action_log_extent(ctx: &egui::Context, id: Id) -> Option<(f64, f64)> {
     ctx.data(|data| data.get_temp::<ViewRange>(id))
         .map(|range| (range.lo, range.hi))

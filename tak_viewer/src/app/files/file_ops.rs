@@ -193,6 +193,7 @@ impl TakViewerApp {
         }
         if files.is_empty() { return Ok(Vec::new()); }
         let mut open = self.open_file_paths();
+        open.extend(self.action_log.finishing_paths().cloned());
         open.extend(self.reserved_save_paths().map(Path::to_owned));
         let names: HashSet<_> = open.iter().map(|path| take_paths::letters_key(path)).collect();
         if let Some(file) = files.iter().find(|f| names.contains(&take_paths::letters_key(f))) {

@@ -542,7 +542,8 @@ impl Workspace {
     /// no saved folder covers any more are forgotten (as when a folder is taken off).
     pub fn restore(&mut self, mut roots: Vec<PathBuf>, mut names: HashMap<PathBuf, String>) {
         roots.retain(|root| !in_trash(root));
-        names.retain(|root, _| roots.contains(root));
+        // The action replay names folders without listing them as roots.
+        names.retain(|root, _| !in_trash(root));
         self.roots = roots;
         self.names = names;
         let roots = &self.roots;

@@ -403,49 +403,34 @@ pub(crate) fn new_dir_with<E>(
 /// The wall clock now: [year, month, day, hour, minute, second] in local time and the local
 /// offset from UTC in minutes. Without a supported local clock: UTC and None.
 pub fn local_clock() -> ([i64; 6], Option<i32>) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    local_clock_at(secs)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn local_clock_at(secs: i64) -> ([i64; 6], Option<i32>) {
+    let utc = tak_core::comments::civil_from_unix(secs);
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct SystemTime {
-            year: u16,
-            month: u16,
-            day_of_week: u16,
-            day: u16,
-            hour: u16,
-            minute: u16,
-            second: u16,
-            milliseconds: u16,
-        }
         #[link(name = "kernel32")]
         extern "system" {
-            fn GetLocalTime(st: *mut SystemTime);
-            fn GetSystemTime(st: *mut SystemTime);
+            fn SystemTimeToTzSpecificLocalTimeEx(zone: *const std::ffi::c_void, utc: *const [u16; 8], local: *mut [u16; 8]) -> i32;
         }
-        let zero = || SystemTime { year: 0, month: 0, day_of_week: 0, day: 0, hour: 0, minute: 0, second: 0, milliseconds: 0 };
-        let (mut local, mut utc) = (zero(), zero());
-        // SAFETY: both calls only fill the struct we pass.
-        unsafe {
-            GetLocalTime(&mut local);
-            GetSystemTime(&mut utc);
+        let [y,m,d,h,min,s] = utc.map(|v| v as u16);
+        let input = [y,m,0,d,h,min,s,0];
+        let mut output = [0; 8];
+        // SAFETY: null selects the system zone. SYSTEMTIME consists of eight WORDs.
+        if unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &input, &mut output) } != 0 {
+            let [y,m,_,d,h,min,s,_] = output.map(i64::from);
+            let local = [y,m,d,h,min,s];
+            return (local, Some(((tak_core::comments::unix_from_civil(local) - secs) / 60) as i32));
         }
-        let civil = |s: &SystemTime| [s.year, s.month, s.day, s.hour, s.minute, s.second].map(i64::from);
-        let (local, utc) = (civil(&local), civil(&utc));
-        // The two calls may straddle a second: offsets are whole minutes.
-        let diff = tak_core::comments::unix_from_civil(local) - tak_core::comments::unix_from_civil(utc);
-        (local, Some((diff as f64 / 60.0).round() as i32))
     }
-    #[cfg(not(windows))]
-    {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        { local_clock_at(secs) }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        { (tak_core::comments::civil_from_unix(secs), None) }
-    }
+    (utc, None)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn local_clock_at(secs: i64) -> ([i64; 6], Option<i32>) {
+pub(crate) fn local_clock_at(secs: i64) -> ([i64; 6], Option<i32>) {
     let time: libc::time_t = secs;
     let mut result = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: both pointers refer to local storage of the required sizes.

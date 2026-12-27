@@ -57,6 +57,7 @@ impl TakViewerApp {
     }
 
     pub(super) fn menu_bar(&mut self, ctx: &egui::Context) {
+        self.action_log.recordings.show(ctx);
         let frame = egui::Frame::side_top_panel(&ctx.style()).fill(theme::MENU_BG);
         egui::TopBottomPanel::top("menu").frame(frame).show(ctx, |ui| {
             if self.dirty_prompt.is_some() { ui.disable(); }
@@ -209,6 +210,12 @@ impl TakViewerApp {
                 let view_menu = ui.menu_button("View", |ui| {
                     crate::model::action_source::PanelDraw::menu(ctx, "View");
                     ui.spacing_mut().item_spacing.y = 3.0;
+                    let watch = ui.button("Watch a recording…");
+                    if watch.clicked() {
+                        let file = self.view().path().map(Path::to_owned);
+                        self.action_log.recordings.open(ctx, widget_source(&watch, Via::Menu), file);
+                        ui.close_menu();
+                    }
                     let mut recording = self.action_log.elapsed().is_some();
                     let item = ui.checkbox(&mut recording, action_log_writer::LABEL);
                     if item.changed() {
@@ -348,6 +355,15 @@ impl TakViewerApp {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 let text = |s: String| RichText::new(s).size(12.0).color(theme::STATUS_TEXT);
+                if let Some(path) = &self.action_log.saved_log {
+                    let list = &self.action_log.recordings;
+                    let open = list.previous.is_some() || self.live_views().any(|v| v.target().is_some_and(|p| list.matches(path, p)));
+                    if !open || ui.button("Watch").clicked() {
+                        if open { history::watch::launch(path, self.action_log.saved_id.clone()); }
+                        self.action_log.saved_log = None;
+                        self.action_log.saved_id = None;
+                    }
+                }
                 if let Some((note, since)) = &self.action_log.note {
                     const NOTE_S: f64 = 12.0;
                     if now - since < NOTE_S {

@@ -215,9 +215,18 @@ pub(super) fn check_local_edit_stamp(path: &Path, stamp: Option<&views::SourceSt
     let canonical = tak_core::takm::canonical_target(path).map_err(|e| e.to_string())?;
     let (size, modified) = tak_core::file_stamp::at(path).map_err(|e| e.to_string())?;
     if expected != (canonical.clone(), size, modified) {
-        return Err(SOURCE_CHANGED.into());
+        // A recording, or a cut made in the replay window, adds rows behind the markers and Comments.
+        let rows = expected.0 == canonical && tak_core::takm::is_takm_path(&canonical)
+            && tak_core::takm::actions::recording_growth(&canonical, (expected.1, expected.2));
+        if !rows { return Err(SOURCE_CHANGED.into()); }
     }
     Ok(canonical)
+}
+
+/// A recording adds rows every five seconds. Keep it waiting while the markers are read.
+pub(super) fn hold_writers(path: &Path) -> Option<std::fs::File> {
+    if !tak_core::takm::is_takm_path(path) || tak_core::takm::in_input(path) { return None; }
+    tak_core::takm::lock_path(path).ok()
 }
 
 pub(super) fn validate_prepared_marker_source(

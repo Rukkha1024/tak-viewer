@@ -1351,6 +1351,8 @@ def comment_floor(tail):
     if tail:
         try:
             for row in csv.reader(io.StringIO(tail.decode("utf-8", errors="replace"))):
+                if row[:1] == ["@AR1"]:
+                    continue
                 if len(row) >= 12 and row[1] in ("add", "edit", "delete") and row[-1] != "__takm_truncated_v1__":
                     try:
                         highest = max(highest, int(row[2]))
@@ -1392,6 +1394,8 @@ def safe_append_tail(tail, events):
     completed = {row[12][10:]: row for row in rows if len(row) >= 13 and row[12].startswith("operation=")}
     live = {}
     for row in rows:
+        if row[:1] == ["@AR1"] and row[1:2] in (["action"], ["edit"]):
+            continue  # Preserve in tail, outside the live Comment map.
         if len(row) < 12 or row[-1] == "__takm_truncated_v1__":
             continue
         if row[1] == "delete":

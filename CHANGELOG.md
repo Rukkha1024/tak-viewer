@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.134.0 — 2026-12-27
+
+- Record what you do with View → Record my actions. The recording stays inside the open TAKM. With a TAK or C3D open, the viewer makes or opens the matching TAKM first and leaves the original as it is. Saving does not stop the recording.
+- Watch it like a video. Click Watch in the bottom bar after you stop, or choose View → Watch a recording… and pick the date and time. You see the screen, the mouse, the keys you pressed and what each one did. Mouse, shortcuts and agent commands have their own signs.
+- Cut parts out, change the speed, zoom in or hide a shortcut. The recording opens the next time as you left it, and you can bring a cut part back.
+- Names of other open files, folders and servers stay out of the recording. The replay names what it cannot show.
+- Older logs still play. Changes to them last until you close the window. One recording holds about two hours of ordinary work or half an hour of very busy work. At the limit it is saved and you can start the next one.
+
 ## v0.133.0 — 2026-12-27
 
 - Keep working in Explorer during Delete, Rename, Cut and Paste, Undo and Redo. Open the next recording right away. Keep files in the moving batch closed under every name.

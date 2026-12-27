@@ -178,6 +178,12 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--save-c3d") {
         std::process::exit(tak_core::c3d::command::run_save(&args[3..], workspace::resolve_path));
     }
+    if args.get(1).is_some_and(|a| a == "--watch-actions") {
+        if args.len() != 3 && !(args.len() == 5 && args[3] == "--recording") {
+            cli_exit(2, "Use --watch-actions LOG_OR_TAKM [--recording N]");
+        }
+        return app::history::watch::window(workspace::resolve_path(&args[2]), args.get(4).cloned());
+    }
     if args.get(1).map(String::as_str) == Some("--read-actions") {
         std::process::exit(command::read_actions::run(&args[2..]));
     }
@@ -483,6 +489,7 @@ fn usage() -> String {
         BENCH_USAGE,
         &bench_load_usage,
         command::read_actions::USAGE,
+        "Watch a recording: tak_viewer --watch-actions LOG_OR_TAKM [--recording N]",
         "Action log demo: tak_viewer --action-log-demo TAKE OUT_DIR",
         "tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json\nDevice screenshot or benchmark: --device-chain DEVICE=CHAIN (repeat) --device-open DEVICE --device-bypass\nDevice grid: --device-grid CxR --device-cells CELLS --device-list folded --device-fill DEVICE --channel-names NAMES --device-drag DEVICE:CELL --device-pane-size WxH",
         comment_types::LIST_USAGE,

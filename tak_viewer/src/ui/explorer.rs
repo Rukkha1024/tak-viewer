@@ -748,6 +748,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
     // Raw events: Escape counts even if another handler consumed the key.
     let esc = ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. })));
     st.progress.show();
+    let area = crate::model::action_source::Scroll::Explorer.restore(ui.ctx(), area);
     let list = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
         for row in &rows[range] {
             // File rows can also be dragged onto a 3D view.

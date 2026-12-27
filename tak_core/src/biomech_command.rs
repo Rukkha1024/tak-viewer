@@ -634,10 +634,10 @@ fn execute(
     let mut command = parse(args)?;
     let file = resolve(command.file);
     command.inputs.static_path = command.static_file.map(&resolve);
-    if crate::c3d::command::is_c3d(&file)
-        || command.inputs.static_path.as_deref().is_some_and(crate::c3d::command::is_c3d)
+    if crate::c3d::uses_c3d(&file)
+        || command.inputs.static_path.as_deref().is_some_and(crate::c3d::uses_c3d)
     {
-        return Err(CommandError::Argument("C3D에는 계산에 필요한 뼈대 정보가 없어요. TAK나 TAKM을 열어 주세요.".into()));
+        return Err(CommandError::Argument("C3D에는 계산에 필요한 뼈대 정보가 없어요. 뼈대가 있는 TAK나 TAKM을 열어 주세요.".into()));
     }
     if !is_take(&file)
         || command

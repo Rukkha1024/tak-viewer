@@ -8,8 +8,10 @@ use crate::pictures::capture;
 use eframe::egui;
 use serde_json::{json, Value};
 use std::ffi::OsString;
+#[cfg(test)]
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Write};
+mod embedded;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -19,17 +21,29 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(in crate::app) const LABEL: &str = "Record my actions";
+#[cfg(test)]
 const FLUSH: Duration = Duration::from_secs(1);
 const QUEUE_CAPACITY: usize = 1024;
-pub(in crate::app) const CLOSE_WAIT: Duration = Duration::from_secs(2);
+const POINTER_CAPACITY: usize = 64;
+pub(in crate::app) const CLOSE_WAIT: Duration = Duration::from_secs(10);
 const INCOMPLETE: &str = "행동 기록을 끝까지 저장하지 못했어요.";
+#[cfg(test)]
 const DOWNLOADS_MISSING: &str = "다운로드 폴더를 찾을 수 없어요.";
 
 #[derive(Default)]
 struct WriteState {
+    queued: [AtomicUsize; 2],
     recording: Arc<()>,
     stop: OnceLock<(Stamp, ActionSource)>,
     final_state: OnceLock<(Stamp, Box<dyn Fn() -> Value + Send + Sync>)>,
+    id: OnceLock<String>,
+    owner: OnceLock<PathBuf>,
+    resolved: OnceLock<PathBuf>,
+    limit: OnceLock<&'static str>,
+    #[cfg(test)]
+    test_limit: AtomicUsize,
+    stamp: OnceLock<crate::model::views::SourceStamp>,
+    trouble: std::sync::Mutex<Option<String>>,
     ready: AtomicBool,
     dropped: AtomicUsize,
     timed_out: AtomicBool,
@@ -82,6 +96,10 @@ pub(in crate::app) struct Writer {
     state: Arc<WriteState>,
 }
 
+pub(in crate::app) fn same_take(owner: &Path, resolved: Option<&Path>, path: &Path) -> bool {
+    owner == path || resolved == Some(path)
+}
+
 impl Writer {
     #[cfg(test)]
     pub(in crate::app) fn test_completed(message: ResultMessage) -> Self {
@@ -111,13 +129,35 @@ impl Writer {
         first: Option<PathBuf>,
         snapshot: impl FnOnce() -> Value + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::spawn_with(ctx, source, snapshot, move || {
-            let downloads = downloads_root(std::env::consts::OS, known_downloads(), |name| {
-                std::env::var_os(name)
-            });
-            output_dir(downloads, first.as_deref(), &capture::local_stamp())
+        let owner = first.clone();
+        let writer = Self::spawn_with(ctx, source, snapshot, move || first.ok_or_else(|| "파일을 먼저 열어 주세요.".into()))?;
+        if let Some(path) = owner { writer.state.owner.set(path).ok(); }
+        Ok(writer)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_limit(&self, bytes: usize) { self.state.test_limit.store(bytes, Ordering::Release); }
+
+    pub(in crate::app) fn limit_notice(&self) -> Option<&'static str> { self.state.limit.get().copied() }
+
+    pub(in crate::app) fn owner(&self) -> Option<&PathBuf> {
+        self.state.owner.get()
+    }
+
+    /// The same file as a marker save names it. None until the worker opened it.
+    pub(in crate::app) fn resolved(&self) -> Option<&PathBuf> { self.state.resolved.get() }
+
+    pub(in crate::app) fn track_source(&self, stamp: crate::model::views::SourceStamp) {
+        self.state.stamp.set(stamp).ok();
+    }
+
+    pub(in crate::app) fn trouble(&self) -> Option<String> {
+        self.state.trouble.try_lock().ok()?.clone().or_else(|| {
+            (self.state.dropped.load(Ordering::Relaxed) > 0).then(|| "일부 동작을 기록하지 못했어요.".into())
         })
     }
+
+    pub(in crate::app) fn id(&self) -> Option<String> { self.state.id.get().cloned() }
 
     #[cfg(test)]
     fn spawn(ctx: &egui::Context, snapshot: Value,
@@ -132,11 +172,12 @@ impl Writer {
         snapshot: impl FnOnce() -> Value + Send + 'static,
         output: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
     ) -> std::io::Result<Self> {
-        let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY + POINTER_CAPACITY);
         let (reply, result) = mpsc::channel();
         let state = Arc::new(WriteState::default());
         let worker_state = Arc::clone(&state);
         // Queue start before the worker can see any later action.
+        state.queued[0].store(1, Ordering::Relaxed);
         let start = Instant::now();
         let _ = send.try_send(Line {
             stamp: Stamp { seq: 1, time: SystemTime::now(), elapsed_ms: 0 },
@@ -200,8 +241,12 @@ impl Writer {
     }
 
     pub(in crate::app) fn sample(&self, source: ActionSource, sample: PathSample) {
+        self.try_sample(source, sample);
+    }
+
+    pub(in crate::app) fn try_sample(&self, source: ActionSource, sample: PathSample) -> bool {
         debug_assert!(sample.fields.len() <= sample.values.len());
-        self.send_line(source, "path", String::new(), Details::Path(sample));
+        self.send_line(source, "path", String::new(), Details::Path(sample)).is_some()
     }
 
     pub(in crate::app) fn needs_full(&self) -> bool {
@@ -243,8 +288,18 @@ impl Writer {
 
     fn send_line(&self, source: ActionSource, kind: &'static str, text: String, details: Details) -> Option<u64> {
         let send = self.send.as_ref()?;
+        // One producer. Keep FIFO order but never borrow an action slot for the pointer.
+        let pointer = matches!(&details, Details::Path(p) if p.what == "pointer");
+        let queued = &self.state.queued[pointer as usize];
+        let n = queued.load(Ordering::Acquire);
+        if pointer && n >= POINTER_CAPACITY { return None; }
         let stamp = self.stamp();
-        match send.try_send(Line { stamp, source, kind, text, details }) {
+        let line = Line { stamp, source, kind, text, details };
+        let result = if !pointer && n >= QUEUE_CAPACITY { Err(TrySendError::Full(line)) } else {
+            queued.fetch_add(1, Ordering::Relaxed);
+            send.try_send(line).inspect_err(|_| { queued.fetch_sub(1, Ordering::Relaxed); })
+        };
+        match result {
             Ok(()) => Some(stamp.seq),
             Err(TrySendError::Full(_)) => {
                 self.state.dropped.fetch_add(1, Ordering::Relaxed);
@@ -322,11 +377,18 @@ fn known_downloads() -> Option<PathBuf> {
     None
 }
 
+pub(in crate::app) fn recordings_dir() -> Option<PathBuf> {
+    downloads_root(std::env::consts::OS, known_downloads(), |key| std::env::var_os(key))
+        .map(|dir| dir.join("motive_tak_viewer"))
+}
+
+#[cfg(test)]
 fn output_dir(downloads: Option<PathBuf>, first: Option<&Path>, stamp: &str) -> Result<PathBuf, String> {
     let downloads = downloads.ok_or(DOWNLOADS_MISSING)?;
     Ok(downloads.join("motive_tak_viewer").join(output_name(first, stamp)))
 }
 
+#[cfg(test)]
 fn output_name(first: Option<&Path>, stamp: &str) -> String {
     let stem = first.and_then(Path::file_stem).map_or_else(|| "no_file".into(), |s| s.to_string_lossy());
     let stem: String = stem.chars().map(|c| {
@@ -352,6 +414,7 @@ pub(in crate::app) fn io_reason(error: &io::Error) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn checked_destination(path: &Path) -> Result<(), String> {
     let canonical = tak_core::takm::canonical_target(path).map_err(|e| io_reason(&e))?;
     for path in [path, canonical.as_path()] {
@@ -373,6 +436,18 @@ fn state_object(value: Value) -> Value {
 fn write_log(
     base: &Path, receive: Receiver<Line>, state: &WriteState, ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if !tak_core::takm::is_takm_path(base) {
+        return test_log(base, receive, state, ctx);
+    }
+    let mut journal = embedded::Journal::open(base, state, ctx)?;
+    let result = collect(receive, state, ctx, Duration::from_secs(5), |raw, ms, end| journal.save(raw, ms, end));
+    if state.limit.get().is_none() { result?; }
+    Ok(base.to_owned())
+}
+
+#[cfg(test)]
+fn test_log(base: &Path, receive: Receiver<Line>, state: &WriteState, ctx: &egui::Context) -> Result<PathBuf, String> {
     checked_destination(base)?;
     let dir = capture::new_dir_with(base, |_, e| io_reason(&e).to_owned(),
         || "같은 이름의 기록 폴더가 너무 많아요.".into())?;
@@ -387,17 +462,31 @@ fn write_log(
         .create_new(true)
         .open(&path)
         .map_err(io_error)?;
+    let mut file = file;
+    collect(receive, state, ctx, FLUSH, |raw, _, _| file.write_all(raw).map_err(io_error))?;
+    file.sync_data().map_err(io_error)?;
+    if state.timed_out.load(Ordering::Acquire) { return Err(INCOMPLETE.into()); }
+    std::fs::remove_file(incomplete).map_err(io_error)?;
+    Ok(path)
+}
+
+fn collect(receive: Receiver<Line>, state: &WriteState, ctx: &egui::Context, interval: Duration,
+    mut save: impl FnMut(&[u8], u64, bool) -> Result<(), String>) -> Result<(), String> {
+    let io_error = |error: io::Error| io_reason(&error).to_owned();
+    let began = Instant::now();
     state.ready.store(true, Ordering::Release);
     ctx.request_repaint();
-    let mut out = BufWriter::new(file);
+    let mut out = Vec::new();
     let mut count = 0;
     let mut paths = Paths::default();
-    let mut next_flush = Instant::now() + FLUSH;
+    let mut next_flush = Instant::now() + interval;
     let (_, offset) = capture::local_clock();
     let offset = offset.unwrap_or(0);
     loop {
         match receive.recv_timeout(next_flush.saturating_duration_since(Instant::now())) {
             Ok(line) => {
+                let pointer = matches!(&line.details, Details::Path(p) if p.what == "pointer");
+                state.queued[pointer as usize].fetch_sub(1, Ordering::Release);
                 if matches!(line.details, Details::Path(_)) {
                     count += paths.push(&mut out, line, offset).map_err(io_error)?;
                 } else {
@@ -409,10 +498,12 @@ fn write_log(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if Instant::now() >= next_flush {
+        if Instant::now() >= next_flush || out.len() >= 512 * 1024 {
             count += paths.flush(&mut out, offset).map_err(io_error)?;
-            out.flush().map_err(io_error)?;
-            next_flush = Instant::now() + FLUSH;
+            let elapsed = state.stop.get().map_or_else(|| began.elapsed().as_millis(), |s| s.0.elapsed_ms);
+            save(&out, elapsed as u64, false)?;
+            out.clear();
+            next_flush = Instant::now() + interval;
         }
     }
     count += paths.flush(&mut out, offset).map_err(io_error)?;
@@ -440,13 +531,7 @@ fn write_log(
         offset,
     )
     .map_err(io_error)?;
-    out.flush().map_err(io_error)?;
-    out.get_ref().sync_data().map_err(io_error)?;
-    if state.timed_out.load(Ordering::Acquire) {
-        return Err(INCOMPLETE.into());
-    }
-    std::fs::remove_file(incomplete).map_err(io_error)?;
-    Ok(path)
+    save(&out, stamp.elapsed_ms as u64, true)
 }
 
 // Insertion order is first-sample order. A gap ends the entire batch, even
@@ -497,7 +582,7 @@ fn path_key(line: &Line) -> (u64, usize, &'static str) {
 fn same_path(last: &Line, next: &Line) -> bool {
     match (&last.details, &next.details) {
         (Details::Path(a), Details::Path(b)) => a.fields == b.fields
-            && last.source == next.source && path_key(last) == path_key(next),
+            && last.source == next.source && last.source.same_target(next.source) && path_key(last) == path_key(next),
         _ => false,
     }
 }
@@ -565,6 +650,13 @@ fn write_line(out: &mut impl Write, line: Line, offset: i32) -> std::io::Result<
 
 #[cfg(test)]
 mod path_tests;
+
+#[cfg(test)]
+pub(in crate::app) fn embed_test_session(path: &Path, raw: &[u8]) {
+    let state = WriteState::default();
+    let ctx = egui::Context::default();
+    embedded::Journal::open(path,&state,&ctx).unwrap().save(raw,60000,true).unwrap();
+}
 
 #[cfg(test)]
 mod tests {

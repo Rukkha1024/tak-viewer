@@ -36,6 +36,7 @@ pub mod labeling;
 pub mod marker_order;
 pub mod panels;
 pub mod playback;
+pub mod replay;
 pub mod scene;
 pub mod scrub;
 pub mod theme;

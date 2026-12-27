@@ -550,12 +550,16 @@ mod tests {
         let event = |kind, c: &comments::Comment| comments::Event::of(kind, c, "2026-01-01T00:00:00+00:00".into(), "x".into());
         let mut open = open;
         open.rescue.tail = [comments::header_line(), comments::encode(&event(comments::Kind::Add, &c(1, "one"))), comments::encode(&event(comments::Kind::Add, &c(2, "two")))].concat().into_bytes();
+        let action = "@AR1,action,0000019abc1234560123456789abcdef0123456789abcdef,0,5000,end,zstd,3,45ced8db35428120508657ee4f080dbf14bba0f42d0ea27505e56f2bdab22534,KLUv/SADGQAAe30K,,\r\n";
+        open.rescue.tail.extend_from_slice(action.as_bytes());
         std::fs::remove_file(&open.path).unwrap();
         let list = [c(1, "changed"), c(3, "new")];
         let out = open.dir.join("mine.takm");
         save(&open.doc.snapshot(), &open.path, &out, open.rescue.version(), &Records::Memory(&open.rescue, &list)).unwrap();
         let saved = takm::read_comments(&out).unwrap();
         assert_eq!(saved.comments().list(), list);
+        assert_eq!(saved.skipped, 0);
+        assert!(takm::read_tail_text(&out).unwrap().contains(action));
         assert_eq!(saved.events.len(), 5, "the history before stays");
         assert!(saved.events[..2].iter().all(|e| e.file_a == "x"));
         let label = comments::file_label(&open.path, open.rescue.fixed_len());

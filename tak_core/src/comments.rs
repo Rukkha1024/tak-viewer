@@ -516,38 +516,50 @@ fn decode(f: &[String]) -> Option<Event> {
 /// Records of a CSV text: (fields, ended by a line break). Quoted fields may hold commas,
 /// doubled quotes and line breaks. The last record has `false` when the text stops without a
 /// line break (a line cut off by a crash).
+#[cfg(test)]
 fn records(text: &str) -> Vec<(Vec<String>, bool)> {
+    scan_records(text, |_| false)
+}
+
+pub(crate) fn scan_records<'a>(text: &'a str, mut action: impl FnMut(&'a str) -> bool) -> Vec<(Vec<String>, bool)> {
     let mut out = Vec::new();
     let mut fields: Vec<String> = Vec::new();
     let mut cur = String::new();
     let (mut quoted, mut started) = (false, false);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        started = true;
-        if quoted {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    quoted = false;
-                }
-            } else {
-                cur.push(c);
-            }
+    for line in text.split_inclusive('\n') {
+        // Quoted Comments can contain text that looks like a recording.
+        if !started && line.starts_with("@AR1,") && line.ends_with('\n')
+            && action(line.trim_end_matches(['\r', '\n'])) {
             continue;
         }
-        match c {
-            '"' if cur.is_empty() => quoted = true,
-            ',' => fields.push(std::mem::take(&mut cur)),
-            '\r' if chars.peek() != Some(&'\n') => cur.push(c),
-            '\r' | '\n' => {
-                if c == '\r' { chars.next(); }
-                fields.push(std::mem::take(&mut cur));
-                out.push((std::mem::take(&mut fields), true));
-                started = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            started = true;
+            if quoted {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    cur.push(c);
+                }
+                continue;
             }
-            _ => cur.push(c),
+            match c {
+                '"' if cur.is_empty() => quoted = true,
+                ',' => fields.push(std::mem::take(&mut cur)),
+                '\r' if chars.peek() != Some(&'\n') => cur.push(c),
+                '\r' | '\n' => {
+                    if c == '\r' { chars.next(); }
+                    fields.push(std::mem::take(&mut cur));
+                    out.push((std::mem::take(&mut fields), true));
+                    started = false;
+                }
+                _ => cur.push(c),
+            }
         }
     }
     if started {
@@ -584,9 +596,19 @@ impl Parsed {
 
 /// Events of a comment file's text.
 pub fn parse(text: &str) -> Parsed {
+    parse_counted(text).0
+}
+
+pub fn parse_counted(text: &str) -> (Parsed, usize) {
+    let mut action_rows = 0;
     let text = text.strip_prefix(BOM).unwrap_or(text);
     let mut p = Parsed::default();
-    for (k, (fields, ended)) in records(text).into_iter().enumerate() {
+    let rows = scan_records(text, |line| {
+        let valid = crate::takm::actions::is_row(line);
+        action_rows += usize::from(valid);
+        valid
+    });
+    for (k, (fields, ended)) in rows.into_iter().enumerate() {
         if !ended {
             p.cut = true;
             continue;
@@ -602,7 +624,7 @@ pub fn parse(text: &str) -> Parsed {
             None => p.skipped += 1,
         }
     }
-    p
+    (p, action_rows)
 }
 
 /// A retry can find a completed write even if the writer reported failure.

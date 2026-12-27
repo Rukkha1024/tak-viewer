@@ -7,8 +7,8 @@ pub(super) fn after_publication(path: &std::path::Path, write: impl FnOnce(&std:
     at_save_point(path, SavePoint::Unlocked, write);
 }
 
-mod action_random;
-mod action_paired;
+pub(in crate::app) mod action_random;
+pub(in crate::app) mod action_paired;
 mod anatomy;
 mod background_jobs;
 mod c3d_export;

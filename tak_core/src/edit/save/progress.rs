@@ -15,6 +15,7 @@ impl ProgressSource {
         let path = std::fs::canonicalize(listed)?;
         let file = File::open(&path)?;
         let source = Self::from_file(path, &file)?;
+        takm::actions::observe(&source.path, file_stamp::of(&file.metadata()?));
         Ok((source, file))
     }
 
@@ -83,8 +84,10 @@ pub fn save_bound_progress(
     let _lock = takm::lock_path(&path).map_err(error)?;
     let mut source = target.checked_file(listed)?;
     let before = file_stamp::of(&source.metadata().map_err(error)?);
-    if row.is_some_and(|s| Some(s) != file_stamp::TimedStamp::known(before))
-        || (stamp.is_some_and(|stamp| stamp != before) && version.is_none()) {
+    // Recordings and replay cuts add rows behind the Comments. The row and the open view may be older.
+    let rows = |stamp| takm::actions::recording_growth(&path, stamp);
+    if row.is_some_and(|s| Some(s) != file_stamp::TimedStamp::known(before) && !rows((s.size, Some(s.modified))))
+        || (stamp.is_some_and(|stamp| stamp != before && !rows(stamp)) && version.is_none()) {
         return Err(conflict());
     }
     if let Some(version) = version {
@@ -140,6 +143,7 @@ pub fn save_bound_progress(
         return Err(error(e));
     }
     drop(backup);
+    takm::actions::observe(&path, stamp);
     Ok(ProgressSaved {
         path,
         source: replacement,

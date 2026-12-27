@@ -224,7 +224,8 @@ pub fn show(ui: &mut Ui, groups: &[Group], ws_full: bool, collapsed: &mut bool, 
         return None;
     }
     let max_h = (ui.available_height() * 0.5).max(ROW_H * 3.0);
-    let list = ScrollArea::vertical().id_salt("open_editors").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+    let area = crate::model::action_source::Scroll::Editors.restore(ui.ctx(), ScrollArea::vertical());
+    let list = area.id_salt("open_editors").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         for g in groups {
             group_header(ui, g);

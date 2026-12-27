@@ -6,6 +6,11 @@
 
 pub mod command;
 mod import;
+pub(crate) use import::{decode, imported};
+
+pub fn uses_c3d(path: &Path) -> bool {
+    command::is_c3d(path) || crate::takm::is_embedded_c3d(path)
+}
 pub use import::{definition_error, open, read, Opened, SaveChoice, SaveTarget};
 mod labels;
 mod place;
@@ -165,7 +170,7 @@ pub struct Source {
 impl Source {
     /// Read a local TAK, TAKM or Motive C3D.
     pub fn read(path: &Path) -> Result<Source> {
-        if command::is_c3d(path) {return Ok(open(path)?.source)}
+        if uses_c3d(path) {return Ok(open(path)?.source)}
         tak::with_streams(path, |size, nodes, channels, meta| {
             let read::Parts { take, devices, assets } = read::read(path, size, nodes, channels, meta)?;
             Ok(Source { take, devices, assets, subjects: vec![] })
@@ -249,7 +254,7 @@ impl Source {
                 let moment = device.corners.is_some() && unit == "N m";
                 analog.push(Analog {
                     // Imported C3D channels already include the exact device suffix.
-                    label: if command::is_c3d(&take.path) {
+                    label: if imported(take) {
                         channel.name.clone()
                     } else {
                         format!("{name}{}", device.order)

@@ -7,7 +7,7 @@ use crate::cli_args::{self, CommandError, ValuePolicy};
 use crate::{cli_json, comments, tak};
 use serde_json::{json, Value};
 
-pub const USAGE: &str = "Usage: tak_viewer --convert-folder DIR [--dry-run]";
+pub const USAGE: &str = "Usage: tak_viewer --convert-folder DIR|FILE.c3d [--dry-run]";
 
 pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
@@ -28,13 +28,17 @@ fn batch(dir: &Path, dry_run: bool) -> Result<(Value, i32), CommandError> {
     let listing_error = |e| CommandError::Failure(format!("폴더를 읽지 못했어요. {} ({e})", dir.display()));
     let mut sources = Vec::new();
     let mut code = 0;
-    for entry in crate::take_paths::visible_entries(dir).map_err(listing_error)? {
-        match entry {
-            Ok(entry) if tak::is_take_path(&entry.path()) => sources.push(entry.path()),
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("폴더에서 파일 이름을 읽지 못했어요. {} ({e})", dir.display());
-                code = 1;
+    if crate::c3d::command::is_c3d(dir) && !dir.is_dir() {
+        sources.push(dir.to_owned());
+    } else {
+        for entry in crate::take_paths::visible_entries(dir).map_err(listing_error)? {
+            match entry {
+                Ok(entry) if tak::is_take_path(&entry.path()) => sources.push(entry.path()),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("폴더에서 파일 이름을 읽지 못했어요. {} ({e})", dir.display());
+                    code = 1;
+                }
             }
         }
     }
@@ -56,6 +60,12 @@ fn batch(dir: &Path, dry_run: bool) -> Result<(Value, i32), CommandError> {
         let result = match source.metadata() {
             Ok(meta) if !meta.is_file() => continue,
             Err(e) => Err(format!("파일을 확인하지 못했어요. {e}")),
+            Ok(_) if output.is_file() && crate::c3d::command::is_c3d(&source) => {
+                match super::matches_source(&output, &source) {
+                    Ok(true) => Ok(("skipped", 0, 0)),
+                    _ => Err("같은 이름의 TAKM이 이 C3D에서 만들어졌는지 확인할 수 없어요.".into()),
+                }
+            }
             Ok(_) if output.is_file() || planned.contains(&output) => Ok(("skipped", 0, 0)),
             Ok(_) => std::panic::catch_unwind(|| {
                 if dry_run {
@@ -76,7 +86,7 @@ fn batch(dir: &Path, dry_run: bool) -> Result<(Value, i32), CommandError> {
                 (status, imported, dropped, None)
             }
             // A second converter may have claimed the destination under lock.
-            Err(_) if output.is_file() => ("skipped", 0, 0, None),
+            Err(_) if output.is_file() && !crate::c3d::command::is_c3d(&source) => ("skipped", 0, 0, None),
             Err(e) => {
                 code = 1;
                 ("failed", 0, 0, Some(e))
@@ -93,6 +103,10 @@ fn batch(dir: &Path, dry_run: bool) -> Result<(Value, i32), CommandError> {
 /// No writer locks or scratch files. Inspect the same stream maps used by convert.
 fn preview(source: &Path, output: &Path) -> Result<(usize, usize), String> {
     super::check_out(output, source)?;
+    if crate::c3d::command::is_c3d(source) {
+        crate::c3d::open(source).map_err(|e| e.to_string())?;
+        return Ok((0, 0));
+    }
     let old = comments::read(&comments::path_for(source))
         .map_err(|e| format!("옆의 Comment 파일을 읽지 못했어요. {e}"))?;
     let input = fs::File::open(source).map_err(|e| format!("TAK를 열지 못했어요. {e}"))?;
@@ -107,6 +121,30 @@ mod tests {
     use super::*;
     use crate::sample_tak::sample_tak;
     use crate::test_support::{args, TempDir};
+
+    #[test]
+    fn c3d_archive_only_when_named() {
+        let dir = TempDir::new("named_motion");
+        let seed = dir.join("seed.bin");
+        fs::write(&seed, crate::sample_tak::sample_tak_for_label_walk()).unwrap();
+        let path = dir.join("walk.C3D");
+        crate::c3d::Source::read(&seed).unwrap().save(&Default::default(), &path, crate::c3d::Taken::Refuse).unwrap();
+        assert_eq!(batch(path.parent().unwrap(), false).unwrap().0["items"], json!([]));
+        assert_eq!(batch(&path, true).unwrap().0["items"][0]["status"], "would_convert");
+        assert_eq!(batch(&path, false).unwrap().0["items"][0]["status"], "converted");
+        assert_eq!(batch(&path, false).unwrap().0["items"][0]["status"], "skipped");
+        let other = dir.join("other.c3d");
+        fs::copy(&path, &other).unwrap();
+        let archive = path.with_extension("takm");
+        assert!(!super::super::matches_source(&archive, &other).unwrap());
+        let mut changed = fs::read(&path).unwrap();
+        changed[0] ^= 1;
+        fs::write(&path, &changed).unwrap();
+        assert_eq!(batch(&path, false).unwrap().0["items"][0]["status"], "failed");
+        changed.pop();
+        fs::write(&path, changed).unwrap();
+        assert!(!super::super::matches_source(&archive, &path).unwrap());
+    }
 
     #[test]
     fn s7_check_convert_folder_keeps_similar_names() {

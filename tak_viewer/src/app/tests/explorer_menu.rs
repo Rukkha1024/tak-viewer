@@ -631,8 +631,10 @@ fn explorer_batch_progress_opens_six_choices_and_changes_only_selected_takm() {
     for word in ["Empty", "Recorded", "Reviewed", "Cleaned", "Labeled", "Exported"] {
         assert!(!text_rects(&choices, word).is_empty(), "missing Progress choice {word}");
     }
+    app.start_test_action_log(&ctx, dir.join("progress_log"));
     pick_explorer_menu(&ctx, &mut app, &choices, "Labeled");
     explorer_wait(&ctx, &mut app, |app, _| app.explorer_progress_read.is_none() && app.progress_job.is_none() && app.progress_batch.is_none());
+    app.assert_one_menu_click();
     assert_eq!(tak_core::tak::read_take(&b).unwrap().meta("Progress"), Some("4"));
     assert_ne!(tak_core::tak::read_take(&c).unwrap().meta("Progress"), Some("4"));
     assert_eq!(std::fs::read(a).unwrap(), original);

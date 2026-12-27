@@ -1,0 +1,461 @@
+//! Embedded recording storage. Call on a worker with already redacted JSON Lines.
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{collections::BTreeMap, io::Read};
+
+mod edits;
+pub use edits::{EditBlock, OTHER_WINDOW, read_edits, read_edits_at, write_edits, write_edits_after};
+
+const PART: usize = 1 << 20;
+const PACKED: usize = 120 << 10; // Fits Python's default CSV field limit.
+pub const TOTAL: usize = 256 << 20;
+const RESERVE: usize = 4 << 20;
+pub const FULL: &str = "녹화 공간이 가득 찼어요. 메모를 쓸 공간은 남겨 두었어요.";
+
+fn space(used: u64, bytes: usize, archive: bool) -> Result<()> {
+    let used = used.saturating_add(RESERVE as u64);
+    if archive {
+        v2_write::check_append_size(used, bytes).map_err(|_| TakError(FULL.into()))
+    } else if used.saturating_add(bytes as u64) > v2_write::MAX_JOURNAL as u64 {
+        err(FULL)
+    } else {
+        Ok(())
+    }
+}
+
+#[test]
+fn action_store_reserves_comment_space() {
+    let limit = (v2_write::MAX_JOURNAL - RESERVE) as u64;
+    for archive in [false, true] {
+        space(limit - 4096, 128, archive).unwrap();
+        assert_eq!(space(limit, 128, archive).unwrap_err().to_string(), FULL);
+    }
+    assert!(space(limit - 128, 128, true).is_err());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub id: String,
+    pub start_ms: u64,
+    pub elapsed_ms: u64,
+    pub parts: u64,
+    pub complete: bool,
+}
+
+struct Row<'a> {
+    id: &'a str,
+    part: u64,
+    elapsed: u64,
+    end: bool,
+    size: usize,
+    hash: &'a str,
+    payload: &'a str,
+}
+
+fn row(line: &str) -> Option<Row<'_>> {
+    if line.len() > PACKED + 256 { return None; }
+    let mut f = line.strip_prefix("@AR1,action,")?.split(',');
+    let id = f.next()?;
+    let part = f.next()?.parse().ok()?;
+    let elapsed = f.next()?.parse().ok()?;
+    let end = match f.next()? { "end" => true, "part" => false, _ => return None };
+    if f.next()? != "zstd" { return None; }
+    let size = f.next()?.parse().ok()?;
+    let hash = f.next()?;
+    let payload = f.next()?;
+    let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(id, 48) || !hex(hash, 64) || size > PART || payload.is_empty()
+        || payload.len() > PACKED || payload.len() % 4 != 0 || payload.contains('"')
+        || f.next()? != "" || f.next()? != "" || f.next().is_some() { return None; }
+    Some(Row { id, part, elapsed, end, size, hash, payload })
+}
+
+pub(crate) fn is_row(line: &str) -> bool { row(line).is_some() || edits::is_edit(line) }
+
+fn visit<'a>(text: &'a str, mut accept: impl FnMut(Row<'a>)) {
+    comments::scan_records(text, |line| {
+        if let Some(r) = row(line) { accept(r); true } else { edits::is_edit(line) }
+    });
+}
+
+pub fn list(path: &Path) -> Result<Vec<Info>> {
+    let mut entries = BTreeMap::new();
+    visit(&read_tail_text(path)?, |r| {
+        let (info, valid) = entries.entry(r.id.to_owned()).or_insert_with(|| (Info {
+            id: r.id.into(), start_ms: u64::from_str_radix(&r.id[..16], 16).unwrap(),
+            elapsed_ms: 0, parts: 0, complete: false,
+        }, true));
+        *valid &= !info.complete && r.part == info.parts && r.elapsed >= info.elapsed_ms;
+        info.parts += 1;
+        info.elapsed_ms = r.elapsed;
+        info.complete = *valid && r.end;
+    });
+    Ok(entries.into_values().rev().map(|(info, _)| info).collect())
+}
+
+fn validate(raw: &[u8]) -> Result<()> {
+    if raw.len() > PART || (!raw.is_empty() && !raw.ends_with(b"\n"))
+        || raw.split_inclusive(|&b| b == b'\n').any(|line|
+            !matches!(serde_json::from_slice::<Value>(line), Ok(Value::Object(_)))) {
+        return err("녹화 조각 크기나 줄 형식이 맞지 않아요.");
+    }
+    Ok(())
+}
+
+pub fn read(path: &Path, id: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader(path, id)?.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Keep only the selected packed parts and one expanded part while scanning.
+pub fn reader(path: &Path, id: &str) -> Result<impl Read + use<>> {
+    let text = read_tail_text(path)?;
+    let mut rows = Vec::new();
+    visit(&text, |r| if r.id == id { rows.push(r) });
+    if rows.is_empty() { return err("녹화를 찾을 수 없어요."); }
+    let mut parts = Vec::new();
+    let (mut elapsed, mut ended, mut total) = (0, false, 0usize);
+    for (n, r) in rows.into_iter().enumerate() {
+        if ended || r.part != n as u64 || r.elapsed < elapsed || total + r.size > TOTAL {
+            return err("녹화 순서나 크기가 맞지 않아요.");
+        }
+        elapsed = r.elapsed;
+        ended = r.end;
+        let packed = STANDARD.decode(r.payload).map_err(|_| TakError("녹화 글자가 손상됐어요.".into()))?;
+        if format!("{:x}", Sha256::digest(&packed)) != r.hash {
+            return err("녹화 내용이 손상됐어요.");
+        }
+        total += r.size;
+        parts.push((r.size, packed));
+    }
+    Ok(Parts { remaining: parts.into_iter(), current: io::Cursor::new(Vec::new()) })
+}
+
+struct Parts {
+    remaining: std::vec::IntoIter<(usize, Vec<u8>)>,
+    current: io::Cursor<Vec<u8>>,
+}
+
+impl Read for Parts {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        loop {
+            let n = self.current.read(buf)?;
+            if n != 0 { return Ok(n); }
+            let Some((size, packed)) = self.remaining.next() else { return Ok(0) };
+            let mut decoder = zstd::stream::read::Decoder::new(&packed[..])?;
+            decoder.window_log_max(20)?;
+            let raw = self.current.get_mut();
+            raw.clear();
+            decoder.take(size as u64 + 1).read_to_end(raw)?;
+            if raw.len() != size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "녹화 내용이 손상됐어요."));
+            }
+            validate(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.current.set_position(0);
+        }
+    }
+}
+
+// Keep the old seal, file number and exact journal prefix with the stamp used by
+// views and Progress rows. A cache miss can never authorize a changed file.
+type Key = (PathBuf, file_stamp::FileStamp);
+type Prefix = ((u64, u64), u64, [u8; 32]);
+static OBSERVED: std::sync::Mutex<BTreeMap<Key, Prefix>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn prefix(file: &File, size: u64, verify: bool) -> Result<Prefix> {
+    let len = file.metadata()?.len();
+    let (fixed, _) = if verify { verify_open_seal(file)? } else { read_seal(file)? };
+    let mut end = size;
+    // Each tar append replaces the two zero terminator blocks.
+    if v2::is_archive(file, len)? {
+        let mut footer = [0; v2::BLOCK * 2];
+        end = size.checked_sub(footer.len() as u64).ok_or_else(|| TakError(FULL.into()))?;
+        if !verify {
+            read_exact_at(file, &mut footer, end)?;
+            if footer.iter().any(|&b| b != 0) { return err("TAKM2 footer"); }
+        }
+    }
+    if end < fixed || end - fixed > (v2_write::MAX_JOURNAL + 4096) as u64 { return err(FULL); }
+    let mut hash = Sha256::new();
+    read_file_chunks(file, fixed, end, &mut [0; 16384], |bytes| hash.update(bytes))?;
+    Ok((file_stamp::number(file)?, fixed, hash.finalize().into()))
+}
+
+pub fn observe(path: &Path, stamp: file_stamp::FileStamp) {
+    if !is_takm_path(path) { return; }
+    let Ok(file) = File::open(path) else { return };
+    let Ok(value) = prefix(&file, stamp.0, false) else { return };
+    if file.metadata().ok().map(|m| file_stamp::of(&m)) != Some(stamp) { return; }
+    let mut known = OBSERVED.lock().unwrap();
+    if known.len() >= 16384 { known.pop_first(); }
+    known.entry((path.to_owned(), stamp)).or_insert(value);
+}
+
+/// Check the original identity and bytes as well as the new rows under the writer lock.
+pub fn recording_growth(path: &Path, stamp: file_stamp::FileStamp) -> bool {
+    let old = OBSERVED.lock().unwrap().get(&(path.to_owned(), stamp)).copied();
+    let Some(old) = old else { return false };
+    only_rows_added(path, stamp.0).unwrap_or(false)
+        && File::open(path).ok().and_then(|file| prefix(&file, stamp.0, true).ok()) == Some(old)
+}
+
+/// Check the suffix only. Call recording_growth to verify the old bytes too.
+pub(crate) fn only_rows_added(path: &Path, size: u64) -> Result<bool> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= size || len - size > v2_write::MAX_JOURNAL as u64 { return Ok(false); }
+    let added = if v2::is_archive(&file, len)? {
+        match v2::Archive::open(&file, len)?.added_since(size)? { Some(bytes) => bytes, None => return Ok(false) }
+    } else {
+        if size < read_index(&file, len)?.tail_start() { return Ok(false); }
+        let mut bytes = vec![0; usize::try_from(len - size).map_err(|_| TakError(FULL.into()))?];
+        read_exact_at(&file, &mut bytes, size)?;
+        bytes
+    };
+    let Ok(text) = std::str::from_utf8(&added) else { return Ok(false) };
+    Ok(text.ends_with('\n') && text.lines().all(|line| {
+        let Some(r) = row(line) else { return edits::complete(line) };
+        let Ok(packed) = STANDARD.decode(r.payload) else { return false };
+        if format!("{:x}", Sha256::digest(&packed)) != r.hash { return false; }
+        zstd::bulk::decompress(&packed, r.size).is_ok_and(|raw| raw.len() == r.size && validate(&raw).is_ok())
+    }))
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    number: (u64, u64),
+    time: file_stamp::FileStamp,
+    seal: (u64, [u8; 32]),
+}
+
+fn stamp(file: &File) -> Result<Stamp> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().readonly() || file_stamp::link_count(file)? != 1 {
+        return err("쓰기 가능한 단일 TAKM 파일에만 녹화할 수 있어요.");
+    }
+    Ok(Stamp { number: file_stamp::number(file)?, time: file_stamp::of(&meta), seal: read_seal(file)? })
+}
+
+fn checked_source(file: &File) -> Result<Source> {
+    let len = file.metadata()?.len();
+    if v2::is_archive(file, len)? {
+        let archive = v2::Archive::open(file, len)?;
+        archive.verify_append_body()?;
+        if let Some((source, _)) = archive.motion_info()? { return Ok(source); }
+        Ok(v2::legacy_index(&archive.restore_logical()?)?.source)
+    } else {
+        verify_open_seal(file)?;
+        Ok(read_index(file, len)?.source)
+    }
+}
+
+struct Pending {
+    part: u64,
+    elapsed: u64,
+    end: bool,
+    raw: Vec<u8>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct Recording {
+    path: PathBuf,
+    id: String,
+    source: Source,
+    checked: Stamp,
+    previous: Option<file_stamp::FileStamp>,
+    // After our own successful write, the next new part needs no journal scan.
+    position: Option<(u64, u64, u64, bool)>,
+    next: u64,
+    elapsed: u64,
+    total: usize,
+    ended: bool,
+    pending: Option<Pending>,
+    reason: Option<String>,
+}
+
+impl Recording {
+    pub fn open(path: &Path) -> Result<Self> {
+        if !is_takm_path(path) { return err("TAKM 파일에서만 녹화할 수 있어요."); }
+        check_tail(path).map_err(TakError)?;
+        let path = canonical_target(path)?;
+        if !is_takm_path(&path) { return err("TAKM 파일에서만 녹화할 수 있어요."); }
+        let _lock = lock_path(&path)?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let checked = stamp(&file)?;
+        let source = checked_source(&file)?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| TakError("녹화 번호를 만들지 못했어요.".into()))?;
+        let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let id = format!("{ms:016x}{:032x}", u128::from_be_bytes(random));
+        Ok(Self { path, id, source, checked, position: None, next: 0, elapsed: 0, total: 0, ended: false,
+            pending: None, reason: None, previous: None })
+    }
+
+    pub fn id(&self) -> &str { &self.id }
+    /// Resolved like the path a view gets from a marker save.
+    pub fn path(&self) -> &Path { &self.path }
+    /// Both stamps come from the same sealed file under the append lock.
+    pub fn last_append(&self) -> Option<(&Path, file_stamp::FileStamp, file_stamp::FileStamp)> {
+        Some((&self.path, self.previous?, self.checked.time))
+    }
+    pub fn failure(&self) -> Option<&str> { self.reason.as_deref() }
+
+    pub fn append(&mut self, part: u64, elapsed: u64, raw: &[u8]) -> Result<()> {
+        self.submit(part, elapsed, false, raw)
+    }
+
+    pub fn finish(&mut self, part: u64, elapsed: u64, raw: &[u8]) -> Result<()> {
+        self.submit(part, elapsed, true, raw)
+    }
+
+    fn submit(&mut self, part: u64, elapsed: u64, end: bool, raw: &[u8]) -> Result<()> {
+        if let Some(p) = &self.pending {
+            if (part, elapsed, end, raw) != (p.part, p.elapsed, p.end, &p.raw[..]) {
+                return err("먼저 저장하지 못한 녹화 조각을 다시 저장해 주세요.");
+            }
+        } else {
+            if part > self.next || (part == self.next && (self.ended || elapsed < self.elapsed)) {
+                return err("녹화 순서가 맞지 않아요.");
+            }
+            validate(raw)?;
+            self.pending = Some(Pending { part, elapsed, end, raw: raw.into() });
+        }
+        self.retry()
+    }
+
+    pub fn retry(&mut self) -> Result<()> {
+        let Some(p) = self.pending.take() else { return Ok(()); };
+        if let Err(e) = self.write(&p) {
+            self.pending = Some(p);
+            self.reason = Some(e.to_string());
+            return Err(e);
+        }
+        self.reason = None;
+        if p.part == self.next {
+            self.next += 1;
+            self.total += p.raw.len();
+            self.elapsed = p.elapsed;
+            self.ended = p.end;
+        }
+        Ok(())
+    }
+
+    /// Preflight the entire split event under one lock. Include headers and tar padding.
+    pub fn append_split(&mut self, elapsed: u64, pieces: &[Vec<u8>]) -> Result<()> {
+        if self.pending.is_some() || self.ended || elapsed < self.elapsed { return err("녹화 순서가 맞지 않아요."); }
+        let mut needed = 4096usize;
+        let mut total = self.total;
+        for bytes in pieces {
+            validate(bytes)?;
+            total += bytes.len();
+            let encoded = zstd::bulk::compress(bytes, 3)?.len().div_ceil(3) * 4;
+            if encoded > PACKED || total > TOTAL { return err(FULL); }
+            needed += encoded + 1536;
+        }
+        let _lock = lock_path(&self.path)?;
+        let before = stamp(&File::open(&self.path)?)?;
+        space(before.time.0.saturating_sub(before.seal.0 + SEAL_LEN), needed, false)?;
+        for bytes in pieces {
+            let p = Pending { part: self.next, elapsed, end: false, raw: bytes.clone() };
+            self.write_locked(&p)?;
+            self.next += 1;
+            self.total += bytes.len();
+            self.elapsed = elapsed;
+        }
+        Ok(())
+    }
+
+    /// FULL occurs before commit. Replace only that pending part with a stop.
+    pub fn finish_limit(&mut self, elapsed: u64, stop: &[u8]) -> Result<()> {
+        if self.failure() == Some(FULL) { self.pending = None; }
+        self.finish(self.next, elapsed, stop)
+    }
+
+    fn write(&mut self, p: &Pending) -> Result<()> {
+        let _lock = lock_path(&self.path)?;
+        self.write_locked(p)
+    }
+
+    fn write_locked(&mut self, p: &Pending) -> Result<()> {
+        let packed = zstd::bulk::compress(&p.raw, 3)?;
+        let hash = format!("{:x}", Sha256::digest(&packed));
+        let payload = STANDARD.encode(packed);
+        if payload.len() > PACKED { return err("녹화 조각이 너무 커요. 더 짧게 나눠 주세요."); }
+        let kind = if p.end { "end" } else { "part" };
+        let line = format!("@AR1,action,{},{},{},{kind},zstd,{},{hash},{payload},,\r\n",
+            self.id, p.part, p.elapsed, p.raw.len());
+        check_tail(&self.path).map_err(TakError)?;
+        let file = File::open(&self.path)?;
+        let before = stamp(&file)?;
+        let changed = before != self.checked || before.time.1.is_none();
+        if changed && checked_source(&file)? != self.source {
+            return err("다른 촬영 파일로 바뀌어 녹화를 저장하지 않았어요.");
+        }
+        let reuse = !changed && self.next > 0 && p.part == self.next;
+        let mut writer = if reuse {
+            let file = OpenOptions::new().read(true).write(true)
+                .append(self.position.is_none()).open(&self.path)?;
+            CommentAppend { file, tail: Vec::new(), v2: self.position }
+        } else {
+            CommentAppend::open_checked(&self.path, true)?
+        };
+        if stamp(&writer.file)? != before {
+            return err("저장하는 동안 파일이 바뀌었어요. 다시 시도해 주세요.");
+        }
+        let text = String::from_utf8_lossy(&writer.tail);
+        let mut seen = if reuse { self.next } else { 0 };
+        let mut sequence = true;
+        let mut duplicate = false;
+        visit(&text, |r| {
+            if r.id == self.id {
+                sequence &= r.part == seen && (!r.end || r.part == p.part || self.ended);
+                seen += 1;
+                duplicate |= r.part == p.part && r.elapsed == p.elapsed && r.end == p.end && r.payload == payload
+                    && r.size == p.raw.len() && r.hash == hash;
+            }
+        });
+        let mut bytes = Vec::new();
+        if !sequence || seen != self.next + u64::from(duplicate && p.part == self.next) {
+            return err("이전 녹화 조각이 달라졌어요.");
+        }
+        if !duplicate {
+            if p.part != self.next { return err("이전 녹화 조각이 달라졌어요."); }
+            if self.total + p.raw.len() > TOTAL { return err(FULL); }
+            if !reuse && (!text.ends_with('\n') || comments::ends_in_quote(&text)) {
+                if comments::ends_in_quote(&text) { bytes.push(b'"'); }
+                bytes.extend_from_slice(comments::INCOMPLETE_SUFFIX.as_bytes());
+                bytes.extend_from_slice(EOL.as_bytes());
+            }
+            bytes.extend_from_slice(line.as_bytes());
+            let reserved = if p.end { 0 } else { 4096 };
+            if let Some((start, at, ..)) = writer.v2 {
+                space(at - start + reserved, bytes.len(), true)?;
+            } else {
+                space(before.time.0 - before.seal.0 - SEAL_LEN + reserved, bytes.len(), false)?;
+            }
+        }
+        #[cfg(test)]
+        if DISK_FULL.replace(false) { return Err(io::Error::from(io::ErrorKind::StorageFull).into()); }
+        writer.commit(&bytes)?;
+        if writer.v2.is_none() || duplicate { writer.file.sync_data()?; }
+        let after = stamp(&writer.file)?;
+        if after.seal != before.seal || file_stamp::number(&File::open(&self.path)?)? != before.number {
+            return err("녹화를 저장하는 동안 파일이 바뀌었어요.");
+        }
+        self.position = writer.v2.map(|(start, _, ordinal, _)| {
+            (start, after.time.0 - v2_write::END.len() as u64,
+                ordinal + u64::from(!bytes.is_empty()), false)
+        });
+        // Publish the proof before another window can append a cut.
+        observe(&self.path, after.time);
+        self.previous = Some(before.time);
+        self.checked = after;
+        Ok(())
+    }
+}

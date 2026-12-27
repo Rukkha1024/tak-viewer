@@ -30,7 +30,7 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
     let menu = demo.frame(vec![], None)?;
     let toggle = label(&menu, action_log_writer::LABEL).ok_or("Recording menu item is missing")?;
     demo.click(toggle)?;
-    demo.wait(|app| app.action_log.elapsed().is_some() || !app.action_log.on())?;
+    demo.wait(|app| app.action_log.elapsed().is_some() || (!app.action_log.on() && app.action_log.converting.is_none()))?;
     if demo.app.action_log.elapsed().is_none() {
         return Err(demo.app.action_log.note.as_ref()
             .map_or_else(|| "Recording did not start".into(), |(note, _)| note.clone()));
@@ -172,7 +172,7 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
         .app
         .finish_action_log()?
         .ok_or("행동 기록을 저장하지 못했어요.")?;
-    if capture::stat_key(&take) != Some(before) {
+    if take != path && capture::stat_key(&take) != Some(before) {
         return Err("The sample take changed".into());
     }
     Ok(path)

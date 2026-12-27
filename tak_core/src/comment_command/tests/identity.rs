@@ -29,6 +29,24 @@ fn assert_blocked(dir: &Path, a: &Path) {
 }
 
 #[test]
+fn action_store_allows_comment_changes() {
+    for (layout, kind) in [(1, Kind::Delete), (2, Kind::Delete), (1, Kind::Edit), (2, Kind::Edit)] {
+        let (dir, a) = fixture("action_comments");
+        if layout == 2 {
+            let raw = fs::read(&a).unwrap();
+            takm::write_v2_from_v1(&mut fs::File::create(&a).unwrap(), &raw).unwrap();
+        }
+        let mut writer = takm::actions::Recording::open(&a).unwrap();
+        writer.finish(0, 5, b"{}\n").unwrap();
+        let before = takm::read_tail_text(&a).unwrap();
+        add_default(&a, ROW).unwrap();
+        assert_eq!(list(&a).unwrap().skipped_lines, 0);
+        assert!(!request(&dir, kind, false).1);
+        assert!(takm::read_tail_text(&a).unwrap().starts_with(&before));
+    }
+}
+
+#[test]
 fn d5_damaged_complete_member_never_reverts_to_old_content() {
     let (dir, a) = fixture("d5_damaged");
     add_default(&a, ROW).unwrap();

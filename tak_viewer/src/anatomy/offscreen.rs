@@ -34,7 +34,7 @@ pub(crate) struct Context {
     #[cfg(target_os = "macos")]
     native: *mut c_void,
     pub gl: Arc<glow::Context>,
-    painter: egui_glow::Painter,
+    pub(crate) painter: egui_glow::Painter,
     target: Target,
     size: [usize; 2],
 }

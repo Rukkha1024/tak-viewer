@@ -281,6 +281,7 @@ impl TakViewerApp {
             self.notice = Some(why);
             return;
         }
+        self.stop_owner_view(slot, shared_elsewhere);
         let previous_load = self.views[slot].loading.as_ref().map(|(path, _)| path.clone());
         let shared = self.find_shared_file(&path, slot);
         let wait_for_shared = shared.is_none() && self.file_is_loading_elsewhere(&path, slot);
@@ -401,6 +402,12 @@ impl TakViewerApp {
     }
 
     /// Close a view (tab ✕): remember its spot, stop its load, free its file.
+    fn stop_owner_view(&mut self, slot: usize, shared: bool) {
+        if !shared && self.action_log.records(self.views[slot].path()) {
+            self.action_log.stop();
+        }
+    }
+
     pub(in crate::app) fn close_view(&mut self, slot: usize) {
         if self.dirty_prompt.is_some() { return; }
         let open_before = self.open_views();
@@ -417,6 +424,7 @@ impl TakViewerApp {
                 return;
             }
         }
+        self.stop_owner_view(slot, shared_elsewhere);
         let previous_layout = dock::editor_layout(&self.dock);
         self.remember_app_source("layout", self.action_source());
         let previous_load = self.views[slot].loading.as_ref().map(|(path, _)| path.clone());

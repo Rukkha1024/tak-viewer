@@ -142,6 +142,7 @@ fn comment_json(c: &Comment) -> Value {
 }
 
 enum LoggedPart {
+    Marker(&'static str, String, Value, Arc<EditPatch>),
     Ready(&'static str, String, Value),
     DeletedComments {
         file: PathBuf,
@@ -153,13 +154,18 @@ enum LoggedPart {
 impl LoggedPart {
     fn kind_text(&self) -> (&'static str, &str) {
         match self {
-            Self::Ready(kind, text, _) => (kind, text),
+            Self::Ready(kind, text, _) | Self::Marker(kind, text, ..) => (kind, text),
             Self::DeletedComments { .. } => ("comment_delete", "Deleted Comments"),
         }
     }
 
-    fn into_json(self) -> Value {
+    fn into_json(self, undo: bool) -> Value {
         match self {
+            Self::Marker(kind, text, mut data, patch) => {
+                let part = if data.get("data").is_some() { &mut data["data"] } else { &mut data };
+                part["marker_start"] = super::action_log::ActionLog::marker_start(&patch, undo);
+                json!({"kind": kind, "text": text, "data": data})
+            }
             Self::Ready(kind, text, data) => json!({"kind": kind, "text": text, "data": data}),
             Self::DeletedComments { file, rows, owner } => {
                 let mut data = json!({"file": path_text(&file),
@@ -466,12 +472,16 @@ impl Part {
             };
             return LoggedPart::DeletedComments { file: file.clone(), rows: Arc::clone(rows), owner };
         }
+        let ready = |kind, text, data| match self.inner() {
+            Part::MarkerEdit { patch, .. } => LoggedPart::Marker(kind, text, data, patch.clone()),
+            _ => LoggedPart::Ready(kind, text, data),
+        };
         if let Part::View { tab, slot, part } = self {
             let (kind, text, data) = part.action_log_at(app.views.get(*slot));
-            return LoggedPart::Ready(kind, text, json!({"layout_tab": tab, "view": slot + 1, "data": data}));
+            return ready(kind, text, json!({"layout_tab": tab, "view": slot + 1, "data": data}));
         }
         let (kind, text, data) = self.action_log_at(Some(app.view()));
-        LoggedPart::Ready(kind, text, data)
+        ready(kind, text, data)
     }
 
     // Exhaustive: a new undo part must name its recorded action and choose safe details.
@@ -1088,14 +1098,15 @@ impl TakViewerApp {
 
     pub(super) fn log_history_replay(&self, parts: &[Part], redo: bool) {
         if self.action_log.on() {
+            self.action_log.replay_rows.set(self.action_log.replay_rows.get().wrapping_add(1));
             self.log_history_parts(self.action_source(), if redo { "redo" } else { "undo" }, if redo { "Redo" } else { "Undo" }.into(),
                 parts.iter().map(|part| part.action_log(self)).collect());
         }
     }
 
     fn log_history_parts(&self, source: ActionSource, kind: &'static str, text: String, parts: Vec<LoggedPart>) {
-        let defer = parts.iter().any(|p| matches!(p, LoggedPart::DeletedComments { .. }));
-        let details = move || json!({"parts": parts.into_iter().map(LoggedPart::into_json).collect::<Vec<_>>()});
+        let defer = parts.iter().any(|p| !matches!(p, LoggedPart::Ready(..)));
+        let details = move || json!({"parts": parts.into_iter().map(|p| p.into_json(kind == "undo")).collect::<Vec<_>>()});
         if defer {
             self.log_deferred_action(source, kind, text, details);
         } else {

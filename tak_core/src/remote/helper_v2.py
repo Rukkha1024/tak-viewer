@@ -55,6 +55,8 @@ class V2Archive:
         if type(info) is not dict or type(info.get("takm")) is not int or info["takm"] != 2:
             raise ValueError("Invalid TAKM v2 catalog")
         self.profile = info.get("profile", "hybrid")
+        if self.profile == "c3d-v1":
+            raise ValueError("C3D를 담은 TAKM은 이 컴퓨터로 복사해서 열어 주세요.")
         if self.profile not in ("hybrid", "opaque-v1"):
             raise ValueError("Unknown TAKM v2 profile")
         parts = info.get("parts")

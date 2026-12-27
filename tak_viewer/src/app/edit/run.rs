@@ -285,7 +285,9 @@ pub(super) fn read_marker_input(
             content: None,
         });
     }
+    let _still = super::pattern::hold_writers(path);
     if let Some(handle) = &data.c3d {
+        if tak_core::takm::is_takm_path(path) { check_local_edit_stamp(path, stamp)?; }
         let opened = handle.lock().map_err(|e| e.to_string())?;
         let (input, streams) = opened.prepare().map_err(|e| e.to_string())?;
         return Ok(Prepared {
@@ -452,6 +454,9 @@ impl TakViewerApp {
                         .cloned();
                     #[cfg(not(windows))]
                     let wsl_stamp: Option<NativeEditStamp> = None;
+                    // On Windows the source guard below already keeps writers out.
+                    #[cfg(not(windows))]
+                    let _still = super::pattern::hold_writers(&path);
                     #[cfg(windows)]
                     let mut source_guard = if wsl_stamp.is_none() {
                         Some(open_pattern_source(&path, timing, false)?)
@@ -747,6 +752,7 @@ impl TakViewerApp {
                         let retained_selection = self.marker_ui[slot].detached_job_selection
                             .then(|| self.views[slot].edit_selection_state());
                         let changed = done.patch.is_some();
+                        let proof = done.patch.as_ref().filter(|_| self.action_log.on()).map(|p| (p.changes.clone(), p.after_snapshot()));
                         if let Some(patch) = done.patch {
                             mark(self.edit_bench_timing(slot), Stamp::CommitStart);
                             let patch = Arc::new(patch);
@@ -797,7 +803,7 @@ impl TakViewerApp {
                             // The reply can quote the submitted rows. The caller already has it.
                             self.action_log.edit_result(request, "refused", Some("batch refused"));
                         } else {
-                            self.action_log.edit_outcome(request, "accepted", None, Some(changed));
+                            self.action_log.edit_outcome(request, "accepted", None, Some(changed), proof);
                         }
                         if let Some((ticket, receipt)) = done.live {
                             ticket.finish(receipt);

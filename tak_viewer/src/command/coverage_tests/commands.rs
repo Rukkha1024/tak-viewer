@@ -72,7 +72,7 @@ impl<'a> Help<'a> {
                 "--range" if primary == Some("--send") => 2,
                 "--tab" if primary == Some("--send") => 1,
                 "--send" => 1,
-                "--read-actions" => 1,
+                "--read-actions" | "--watch-actions" => 1,
                 "--counts" | "--all" if primary == Some("--read-actions") => 0,
                 "--undo" | "--redo" | "--save" | "--next" | "--previous" | "--close" | "--exit"
                     if primary == Some("--send") => 0,
@@ -104,7 +104,7 @@ impl<'a> Help<'a> {
             }
         }
         if viewer && !file && !args.iter().any(|s| matches!(*s,
-            "--help" | "--version" | "--read-actions" | "--list-comment-types" | "--list-windows" | "--shot-help"
+            "--help" | "--version" | "--read-actions" | "--watch-actions" | "--list-comment-types" | "--list-windows" | "--shot-help"
             | "--comment-types" | "--check-update" | "--install-update"
             | "--shot-comment-types" | "--anatomy-window" | "--ssh-list" | "--ssh-workspace"
             | "--ssh-open" | "--ssh-test-progress" | "--convert-folder" | "--list-takes" | "--send")) && args != ["tak_viewer", "FOLDER"] {

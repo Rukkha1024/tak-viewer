@@ -369,7 +369,7 @@ impl EditDocument {
         if self.revision() != expected { return Err(EditError::StaleRevision); }
         if self.current.input.is_some() { return Err(EditError::AlreadyLoaded); }
         if prepared.source_path.as_ref().is_some_and(|path| path != &self.source_path) { return Err(EditError::WrongDocument); }
-        let state = Arc::new(State { origins: crate::c3d::command::is_c3d(&self.source_path).then(Default::default), definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
+        let state = Arc::new(State { origins: (self.c3d.is_some() || crate::c3d::command::is_c3d(&self.source_path)).then(Default::default), definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
         self.current = state.clone();
         self.saved = state;
         Ok(())
@@ -386,8 +386,8 @@ impl EditDocument {
     pub fn mark_saved(&mut self, written: &DocumentSnapshot, path: PathBuf) -> Result<(), EditError> {
         if written.id != self.id { return Err(EditError::WrongDocument); }
         // A C3D can copy the retained source bytes before any marker edit.
-        if !written.is_loaded() && !(crate::c3d::command::is_c3d(&self.source_path)
-            && crate::c3d::command::is_c3d(&path) && Arc::ptr_eq(&written.state, &self.current)) {
+        if !written.is_loaded() && !((self.c3d.is_some() || crate::c3d::command::is_c3d(&self.source_path))
+            && (crate::c3d::command::is_c3d(&path) || crate::takm::is_takm_path(&path)) && Arc::ptr_eq(&written.state, &self.current)) {
             return Err(EditError::NotLoaded);
         }
         self.saved = written.state.clone();

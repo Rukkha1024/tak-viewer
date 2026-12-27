@@ -177,6 +177,7 @@ pub struct View {
     // Save As rotates the public guard without changing the ID used by Comment queues.
     pub live_binding: Option<(usize, usize)>,
     pub cam: Camera,
+    pub(crate) watch_aspect: Option<f32>,
     pub follow_target: Option<Vec3>,
     pub pb: Playback,
     pub selected: BTreeSet<usize>,
@@ -307,6 +308,7 @@ impl Default for View {
             file_id: 0,
             live_binding: None,
             cam: Camera::default(),
+            watch_aspect: None,
             follow_target: None,
             pb: Playback::new(0, 0, 100.0),
             selected: BTreeSet::new(),

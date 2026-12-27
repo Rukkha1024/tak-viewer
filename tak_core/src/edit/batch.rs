@@ -161,7 +161,7 @@ fn stage_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::CreationStr
         let s = staged.snapshot();
         let mut report = Report::default();
         let op = row["op"].as_str().ok_or_else(|| format!("{number}행에 작업 이름(op)을 입력해 주세요."))?.to_owned();
-        if crate::c3d::command::is_c3d(staged.source_path()) {
+        if staged.c3d.is_some() || crate::c3d::command::is_c3d(staged.source_path()) {
             let action = match op.as_str() {
                 "move" => Some(crate::edit::DefinitionEdit::MoveTo(0)),
                 "rename" => row["name"].as_str().map(|name| crate::edit::DefinitionEdit::Rename(name.into())),

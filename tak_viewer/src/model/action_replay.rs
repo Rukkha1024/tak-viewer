@@ -3,6 +3,38 @@ use super::camera::Preset;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub(crate) mod markers;
+
+/// Container saves can reorder even equally named tracks.
+pub(crate) fn take_digest(take: &tak_core::tak::Take) -> String {
+    let mut tracks: Vec<_> = take.trajectories.iter().collect();
+    let bits = |p: &[f32; 3]| p.map(f32::to_bits);
+    tracks.sort_unstable_by(|a,b| a.name.cmp(&b.name)
+        .then_with(|| a.frames.iter().cmp(b.frames.iter()))
+        .then_with(|| a.xyz.iter().map(bits).cmp(b.xyz.iter().map(bits))));
+    marker_digest(tracks.into_iter().map(|t| Some((t.name.as_str(),
+        t.frames.iter().copied().zip(t.xyz.iter().copied())))))
+}
+
+/// File order for a take, change order for a patch. None denotes a removed
+/// track. Sparse frame indices encode presence. No container metadata or IDs.
+pub(crate) fn marker_digest<'a, S>(tracks: impl IntoIterator<Item = Option<(&'a str, S)>>) -> String
+where S: ExactSizeIterator<Item = (u32, [f32; 3])> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for track in tracks {
+        let Some((name, samples)) = track else { hash.update([0]); continue };
+        hash.update([1]);
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update((samples.len() as u64).to_le_bytes());
+        for (frame, xyz) in samples {
+            hash.update(tak_core::edit::RawSample::new(frame, xyz).0);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Through {
     Millis(u64),
@@ -10,7 +42,7 @@ pub(crate) enum Through {
     Sequence(u64),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Replay {
     pub state: Value,
     pub ms: u64,
@@ -155,6 +187,7 @@ fn update_array(target: &mut Value, s: &Value, keys: &[&str], single: bool) {
 
 fn apply_sample(state: &mut Value, d: &Value, s: &Value) {
     let what = d["what"].as_str().unwrap_or_default();
+    if what == "pointer" { return; } // Consume sequence without adding screen fields.
     let number = |k: &str| s[k].as_f64().unwrap_or_default() as i64;
     let v = if let Some(id) = d["view"].as_u64().filter(|&id| id != 0 && state.get("views").is_some()) {
         let slot = match &mut state["views"] {
@@ -316,4 +349,49 @@ fn apply_sample(state: &mut Value, d: &Value, s: &Value) {
             }
         }
     }
+}
+
+impl Replay {
+    /// Timeline has already sorted and checked sequence order.
+    pub(crate) fn numeric(&mut self, seq: u64, ms: u64, d: &Value, values: &[f64], sample: &mut Value) {
+        if seq != self.seq.saturating_add(1) { self.state = Value::Null; }
+        self.seq = seq;
+        self.ms = ms;
+        if d["what"] == "pointer" || !self.state.is_object() { return; }
+        let fields = d["fields"].as_array().unwrap();
+        // Each schema owns a scratch object. Overwrite every field, including nulls.
+        for (key, value) in fields[2..].iter().zip(values) {
+            sample[key.as_str().unwrap()] = Value::from(*value);
+        }
+        apply_sample(&mut self.state, d, sample);
+    }
+
+    /// Parts of the state that did not change share the bytes of the checkpoint before.
+    pub(crate) fn checkpoint(&self, last: Option<&Checkpoint>, paths_only: bool) -> Checkpoint {
+        let parts = self.state.as_object().map(|fields| fields.iter().map(|(k, v)| {
+            // Path samples only touch the active tab. A regular row can replace hidden views.
+            if paths_only && k == "hidden_views" {
+                if let Some(previous) = last.and_then(|l| l.parts.as_ref()?.iter().find(|(name,_)| name == k)) {
+                    return previous.clone();
+                }
+            }
+            let bytes = serde_json::to_vec(v).unwrap();
+            let same = last.and_then(|l| l.parts.as_ref()?.iter().find(|(name, old)| name == k && **old == *bytes));
+            (k.clone(), same.map_or_else(|| bytes.into(), |(_, old)| old.clone()))
+        }).collect());
+        Checkpoint { seq: self.seq, ms: self.ms, parts }
+    }
+
+    pub(crate) fn resume(at: &Checkpoint) -> Self {
+        let state = at.parts.as_ref().map_or(Value::Null, |parts| Value::Object(parts.iter()
+            .map(|(k, bytes)| (k.clone(), serde_json::from_slice(bytes).unwrap())).collect()));
+        Self { seq: at.seq, ms: at.ms, state, ..Default::default() }
+    }
+}
+
+pub(crate) struct Checkpoint {
+    seq: u64,
+    ms: u64,
+    /// None in a gap.
+    parts: Option<Vec<(String, std::sync::Arc<[u8]>)>>,
 }

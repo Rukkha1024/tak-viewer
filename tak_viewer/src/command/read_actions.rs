@@ -2,7 +2,7 @@
 use crate::storage::workspace;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::File;
+
 use std::io::{self, BufRead, BufReader, Write};
 use tak_core::cli_args::{
     self,
@@ -12,10 +12,11 @@ use tak_core::cli_args::{
 use tak_core::cli_json::PRODUCER;
 
 pub(crate) const USAGE: &str =
-    "tak_viewer --read-actions LOG [--all | --counts | --at MS] [--json]";
+    "tak_viewer --read-actions LOG_OR_TAKM [--recording N] [--all | --counts | --at MS] [--json]";
 
 #[derive(Default)]
 struct Options {
+    recording: Option<String>,
     all: bool,
     counts: bool,
     at: Option<u64>,
@@ -28,6 +29,11 @@ fn parse(args: &[String]) -> Result<(&str, Options), String> {
     let mut opt = Options::default();
     while let Some(arg) = args.next() {
         match arg {
+            "--recording" if opt.recording.is_none() => {
+                let n = cli_args::next_value(&mut args, arg, ValuePolicy::NonEmpty)?;
+                if n.parse::<usize>().unwrap_or(0) == 0 { return Err("녹화 번호는 1부터 시작해요.".into()); }
+                opt.recording = Some(n.into());
+            }
             "--json" if !opt.json => opt.json = true,
             "--counts" if !opt.all && !opt.counts && opt.at.is_none() => opt.counts = true,
             "--all" if !opt.all && !opt.counts && opt.at.is_none() => opt.all = true,
@@ -50,7 +56,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
 pub(crate) fn run_to(args: &[String], writer: impl Write) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
         let (path, opt) = parse(args).map_err(Argument)?;
-        let file = File::open(workspace::resolve_path(path))
+        let file = crate::storage::recordings::input(&workspace::resolve_path(path), opt.recording.as_deref())
             .map_err(|e| Failure(format!("{path} 파일을 열 수 없어요. {e}")))?;
         let mut out = io::BufWriter::new(writer);
         let cut = read_log(BufReader::new(file), &opt, &mut out)
@@ -70,17 +76,26 @@ fn scan(
     let mut buf = Vec::new();
     let mut line = 0;
     let mut stopped = false;
+    let mut join = crate::model::action_replay::markers::Join::default();
+    let finish = |join: &crate::model::action_replay::markers::Join| {
+        if join.missing() > 0 { eprintln!("편집 기록 {}건이 끊겨서 건너뛰었어요.", join.missing()); }
+    };
     loop {
         buf.clear();
-        if input.read_until(b'\n', &mut buf)? == 0 {
+        const MAX_LINE: u64 = 16 * 1024 * 1024;
+        let n = std::io::Read::take(&mut input, MAX_LINE + 1).read_until(b'\n', &mut buf)?;
+        if n as u64 > MAX_LINE { return Err(io::Error::new(io::ErrorKind::InvalidData, "녹화 한 줄이 너무 커요.")); }
+        if n == 0 {
+            finish(&join);
             if !stopped { eprintln!("Warning: No stop line. The recording may be incomplete."); }
             return Ok(None);
         }
         line += 1;
-        let mut row: Value = match serde_json::from_slice(&buf) {
+        let row: Value = match serde_json::from_slice(&buf) {
             Ok(row) => row,
             Err(e) if !buf.ends_with(b"\n") || (e.is_eof() && input.fill_buf()?.is_empty()) => {
                 if !stopped { eprintln!("Warning: No stop line. The recording may be incomplete."); }
+                finish(&join);
                 return Ok(Some(line))
             }
             Err(e) => {
@@ -96,6 +111,7 @@ fn scan(
                 format!("{line}번째 줄에 행동 기록이 없어요."),
             ));
         }
+        let Some(mut row) = join.push(row) else { continue };
         let kind = row["kind"].as_str().unwrap_or("unknown").to_owned();
         if row["source"].is_null() {
             row["source"] = json!({"actor":"unknown","by":"unknown"});
@@ -211,6 +227,7 @@ fn label(row: &Value, kind: &str) -> String {
             _ if kind == "range" => "Change frame range",
             _ => "Change playback range or direction",
         },
+        "progress_read" => "Set Progress",
         "menu" => d["data"]["item"].as_str().or_else(|| d["item"].as_str()).unwrap_or(text),
         "camera" | "camera_end" => "Move the camera",
         "comment_add" => "Add a comment",
@@ -256,11 +273,13 @@ fn label(row: &Value, kind: &str) -> String {
         "view_options" => "Change display settings",
         "workspace_folders" => "Change workspace folders",
         "window_exit" => "Closed the viewer",
+        "save" if text.starts_with("Save As") => "Save as",
         "save" => "Save changes",
         "overlay_visibility" => "Show or hide a file",
         "working_range_end" => "Change playback range",
         "path" => match d["what"].as_str() {
             Some("camera") => "Camera movement",
+            Some("pointer") => "Mouse pointer",
             Some("graph_time" | "graph_value" | "graph_scroll") => "Graph movement",
             Some("playback") => "Playback frames",
             Some("range" | "working_range") => "Range movement",
@@ -317,10 +336,46 @@ struct Count {
 struct Totals {
     actions: BTreeMap<String, Count>,
     edits: BTreeMap<u64, String>,
+    menu: Option<(String, Value, String)>,
+    history: Option<Value>,
 }
 
 impl Totals {
+    fn flush_menu(&mut self) {
+        if let Some((name, source, _)) = self.menu.take() {
+            self.actions.entry(name).or_default().routes[method(&source)] += 1;
+        }
+    }
+
     fn add(&mut self, row: &Value, kind: &str) {
+        // One menu dispatch can log both the widget and the concrete request.
+        let source = &row["source"];
+        if let Some((_, origin, command)) = &self.menu {
+            let matches_request = match command.as_str() {
+                "Save" | "Save As…" | "Save As" => kind == "save",
+                "Save as .takm" | "Convert" | "ConvertFolder" => matches!(kind,"convert_request"|"convert_batch"),
+                "Save Captures" => kind == "capture_request",
+                "Fit View (Shift+F)" => kind == "fit_request",
+                "Label Marker" | "Unlabel Marker(s)" => kind == "edit_request",
+                "Open File…" | "Open Beside…" | "Open" | "Beside" | "NewTab" => matches!(kind,"load_request"|"ssh_open"),
+                "Delete" | "Paste" => kind == "file_request",
+                "Copy" | "Cut" => kind == "file_clipboard",
+                "Close" | "CloseOthers" | "RemoveAllOverlays" => kind == "editor_batch_request",
+                item if item.starts_with("Progress(") => kind == "progress_read",
+                _ => false,
+            };
+            if matches_request && origin == source { self.menu = None; }
+            else { self.flush_menu(); }
+        }
+        if self.history.take().as_ref() == Some(source) &&
+            matches!(kind,"progress_request"|"progress_batch"|"file_request"|"comment_types_request") { return; }
+        if matches!(kind,"menu"|"explorer_menu"|"ssh_menu") && source["cause"].is_null() {
+            let name = label(row,kind);
+            let command = row["details"]["data"]["command"].as_str().unwrap_or(&name).to_owned();
+            self.menu = Some((name,source.clone(),command));
+            return;
+        }
+        if matches!(kind,"undo"|"redo") { self.history = Some(source.clone()); }
         let d = &row["details"];
         let cause = row["source"]["cause"].as_u64();
         if kind == "edit_result" {
@@ -504,6 +559,7 @@ fn read_log(input: impl BufRead, opt: &Options, out: &mut impl Write) -> io::Res
         Ok(())
     })?;
     if opt.counts {
+        counts.flush_menu();
         if opt.json {
             for (i, (name, count)) in counts.actions.into_iter().enumerate() {
                 if i > 0 { out.write_all(b",")?; }
@@ -524,6 +580,19 @@ fn read_log(input: impl BufRead, opt: &Options, out: &mut impl Write) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_is_only_in_raw_rows() {
+        let old = br#"{"seq":1,"elapsed_ms":0,"kind":"start","details":{"format":2,"state":{"x":10}}}
+{"seq":2,"elapsed_ms":100,"kind":"stop","details":{}}"#;
+        let new = br#"{"seq":1,"elapsed_ms":0,"kind":"start","details":{"format":2,"state":{"x":10}}}
+{"seq":2,"kind":"path","elapsed_ms":5,"details":{"view":0,"what":"pointer","fields":["seq","ms","x","y","shape","buttons"],"samples":[[2,5,99,88,1,0],[3,10,null,null,0,0]]}}
+{"seq":4,"elapsed_ms":100,"kind":"stop","details":{}}"#;
+        for flags in [&[][..], &["--counts"], &["--at","6"], &["--at","100"]] {
+            assert_eq!(report(old,flags),report(new,flags));
+        }
+        assert_eq!(report(new,&["--all"])["items"][1]["details"]["what"], "pointer");
+    }
 
     #[test]
     fn folds_each_drawn_sample_and_recovers_only_at_full_state() {
@@ -595,6 +664,33 @@ mod tests {
     }
 
     #[test]
+    fn action_join_recovers_after_one_incomplete_edit() {
+        use crate::model::action_replay::markers::{Join, split_row};
+        let edit = |seq| json!({"kind":"edit_request","seq":seq,"elapsed_ms":7,
+            "source":{"actor":"user","by":"mouse"},"text":"Smooth All Tracks","details":{"markers":["A".repeat(150000)]}});
+        for damage in ["payload","missing","index","time"] {
+            let mut rows = split_row(edit(2));
+            assert!(rows.len() >= 3);
+            match damage {
+                "payload" => rows[1]["data"] = json!("broken"),
+                "index" => rows[1]["index"] = json!(0),
+                "time" => rows[1]["elapsed_ms"] = json!(9),
+                _ => { rows.pop(); }
+            }
+            rows.extend(split_row(edit(3)));
+            rows.push(json!({"seq":4,"kind":"stop","elapsed_ms":8}));
+            let mut join = Join::default();
+            let logical = rows.iter().cloned().filter_map(|row|join.push(row)).collect::<Vec<_>>();
+            assert_eq!(join.missing(),1);
+            assert_eq!(logical.len(),2);
+            let bytes = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            let shown = report(bytes.as_bytes(), &[]);
+            assert_eq!(shown["items"],json!([edit(3)]));
+            assert_eq!(report(bytes.as_bytes(), &["--counts"])["items"].as_array().unwrap().len(),1);
+        }
+    }
+
+    #[test]
     fn shortcut_without_a_named_key_is_not_a_keyboard_button() {
         let row = json!({"kind":"step_end","text":"Step [key · shortcut]",
             "source":{"actor":"user","by":"keyboard","via":"shortcut","shortcut":null}});
@@ -604,6 +700,35 @@ mod tests {
         let mut out = Vec::new();
         plain(&mut out, &row, "step_end").unwrap();
         assert_eq!(out, b"00:00.0  user  shortcut  Step\n");
+    }
+
+    #[test]
+    fn action_menu_pairs_and_history_workers() {
+        for (item,kind) in [
+            ("Save","save"),("Save As…","save"),("Save as .takm","convert_request"),
+            ("Save Captures","capture_request"),("Fit View (Shift+F)","fit_request"),
+            ("Label Marker","edit_request"),("Unlabel Marker(s)","edit_request"),
+            ("Open File…","load_request"),("Open Beside…","load_request"),
+            ("undo","progress_request"),("redo","progress_batch"),
+            ("undo","comment_types_request"),("redo","file_request"),
+        ] {
+            let mut rows=Vec::new();
+            let first = if matches!(item,"undo"|"redo") {item} else {"menu"};
+            for (i,k) in [first,kind].into_iter().enumerate() {
+                rows.push(json!({"kind":k,"seq":i+1,"source":{"actor":"user","by":"mouse","via":"menu"},
+                    "text":item,"details":{"data":{"item":item}}}).to_string());
+            }
+            let counts=report(rows.join("\n").as_bytes(),&["--counts"]);
+            let items=counts["items"].as_array().unwrap();
+            assert_eq!(items.len(),1,"{item} {kind}");
+            assert_eq!(items[0]["mouse"],1,"{item} {kind}");
+        }
+        let legacy=br#"{"kind":"menu","text":"Save","source":{"actor":"user","by":"mouse"}}
+{"kind":"save","text":"Save","source":{"actor":"user","by":"keyboard","shortcut":"Ctrl+S"}}
+{"kind":"save","text":"Save","source":{"actor":"user","by":"keyboard","shortcut":"Ctrl+S"}}"#;
+        let counts=report(legacy,&["--counts"]);
+        assert_eq!(counts["items"][0]["mouse"],1);
+        assert_eq!(counts["items"][1]["shortcut"],2);
     }
 
     #[test]

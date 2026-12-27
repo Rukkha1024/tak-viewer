@@ -77,7 +77,7 @@ type Rows = &'static [(&'static str, &'static str)];
 
 const SECTIONS: &[(&str, Rows)] = &[
     ("Action Log", &[
-        ("View → Record my actions", "Start or stop saving what you do in this window (actions.jsonl)."),
+        ("View → Record my actions", "Save actions inside the active TAKM. TAK and C3D convert first."),
     ]),
     ("3D View", &[
         (concat!("Left click / ", command_key!(), "+click / Shift+click"), "Pick one marker / add or remove it / add it to your picks."),

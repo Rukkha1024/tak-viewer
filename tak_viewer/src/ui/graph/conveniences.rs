@@ -18,6 +18,10 @@ impl Default for ValueZoom {
 }
 
 impl ValueZoom {
+    pub(crate) fn restore(&mut self, scales: [f64; MAX_LANES]) {
+        self.0 = scales.map(|s| s.clamp(1.0 / 64.0, 64.0));
+    }
+
     pub(crate) fn drag(&mut self, lane: usize, dy: f32) {
         if let Some(scale) = self.0.get_mut(lane).filter(|_| dy.is_finite()) {
             *scale = (*scale * (f64::from(dy) * 0.012).exp()).clamp(1.0 / 64.0, 64.0);
@@ -57,7 +61,7 @@ impl ValueZoom {
     }
 }
 
-#[derive(Clone, PartialEq, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LockedSelection {
     markers: Vec<(usize, Uid)>,
     total: usize,

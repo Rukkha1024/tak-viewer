@@ -10,7 +10,7 @@ const BLOCK: usize = 512;
 pub(crate) const MAX_LOGICAL: usize = 1 << 30;
 pub(crate) const MAX_JOURNAL: usize = 64 << 20;
 const PREVIEW_STRIDE: u32 = 8;
-const END: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
+pub(super) const END: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
 
 pub(crate) struct Written {
     pub size: u64,
@@ -497,6 +497,25 @@ pub(crate) fn archive_with_devices(out: &mut impl Write, fixed: &[u8], tail: &[u
     if catalog.len() != placeholder.len() {
         return err("TAKM catalog offset exceeds its field width");
     }
+    finish(out, tail, &catalog, fixed_identity, parts.iter().map(|p| (p.name, p.packed.as_slice())))
+}
+
+pub(super) fn motion(out: &mut impl Write, image: &[u8], source: &super::Source,
+                     progress: Option<i64>, tail: &[u8]) -> Result<Written> {
+    check_append_size(0, tail.len())?;
+    let mut value = json!({"takm":2,"profile":"c3d-v1","source":source,
+        "parts":{"motion":["motion.c3d","raw",image.len(),super::sha256_hex(image)]},
+        "tar_comment_size":tail.len()});
+    if let Some(p) = progress { value["progress"] = json!(p); }
+    let catalog = serde_json::to_vec(&value).map_err(|e| TakError(e.to_string()))?;
+    let fixed = span(catalog.len()) + span(image.len());
+    if fixed > MAX_LOGICAL { return err("C3D 파일이 너무 커요."); }
+    finish(out, tail, &catalog, fixed, [("motion.c3d", image)])
+}
+
+fn finish<'a>(out: &mut impl Write, tail: &[u8], catalog: &[u8], fixed_identity: usize,
+              parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<Written> {
+    let comment_header = fixed_identity + span(32);
     let mut writer = DigestWriter {
         out,
         hash: Sha256::new(),
@@ -504,8 +523,8 @@ pub(crate) fn archive_with_devices(out: &mut impl Write, fixed: &[u8], tail: &[u
     member(&mut writer, "takm.json", &catalog)?;
     #[cfg(test)]
     crate::edit::save::tests::attack_tests::archive_stage("archive_header");
-    for part in parts {
-        member(&mut writer, part.name, &part.packed)?;
+    for (name, bytes) in parts {
+        member(&mut writer, name, bytes)?;
     }
     let seal = writer.hash.finalize();
     member(out, "seal.sha256", &seal)?;
@@ -536,7 +555,7 @@ pub(crate) fn check_change_size(used: u64, forward: usize, inverse: usize) -> Re
     check_append_size(used + span(forward) as u64, inverse)
 }
 
-pub(super) fn append_member(out: &mut impl Write, ordinal: u64, suffix: &[u8]) -> Result<()> {
+pub(crate) fn append_member(out: &mut impl Write, ordinal: u64, suffix: &[u8]) -> Result<()> {
     if !suffix.is_empty() {
         let name = format!("comments/{ordinal:016}-{:x}.csv", Sha256::digest(suffix));
         member(out, &name, suffix)?;
@@ -578,6 +597,74 @@ mod tests {
             file_b: String::new(), shown_c: String::new(), file_c: String::new(),
             operation: Some(format!("test-operation-{id}")),
             expected: None,
+        }
+    }
+
+    #[test]
+    fn c3d_archive_roundtrip() {
+        let dir = TempDir::new("motion_roundtrip");
+        let seed = dir.join("seed.bin");
+        fs::write(&seed, sample_tak::sample_tak_for_label_walk()).unwrap();
+        let input = dir.join("sample.c3d");
+        crate::c3d::Source::read(&seed).unwrap().save(&Default::default(), &input, crate::c3d::Taken::Refuse).unwrap();
+        check_motion(&input);
+    }
+
+    fn check_motion(input: &std::path::Path) {
+        let before = fs::read(input).unwrap();
+        let original = crate::c3d::open(input).unwrap();
+        let path = takm::convert(input, None).unwrap().out;
+        assert!(takm::convert(input, None).is_err());
+        assert!(takm::matches_source(&path, input).unwrap());
+        assert_eq!(takm::verify::verify(&path, Some(input)).verdict, takm::verify::Verdict::Identical);
+        assert_eq!(takm::Motion::read(&path).unwrap().image, before);
+        let mut opened = crate::c3d::open(&path).unwrap();
+        assert_eq!(opened.units(), original.units());
+        assert_eq!(opened.axes(), original.axes());
+        crate::summary::read_summary(&path, &Default::default()).unwrap();
+        let export = |p: &Path| {
+            let mut data = Vec::new();
+            crate::c3d::Source::read(p).unwrap().write(&Default::default(), &mut data).unwrap();
+            data
+        };
+        assert!(export(input) == export(&path));
+        let mut take = crate::tak::read_take(&path).unwrap();
+        eprintln!("motion {:?} tracks={} frames={} rate={} plates={} analog={} units={:?}",
+            input.file_name(), take.trajectories.len(), take.frame_count(), take.frame_rate, take.plates.len(), take.analog.len(), opened.units());
+        take.path = input.into();
+        take.file_size = before.len() as u64;
+        assert!(format!("{take:?}") == format!("{:?}", original.take()));
+        let bytes = fs::read(&path).unwrap();
+        opened.save(None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        takm::append_events(&path, &[event(1)]).unwrap();
+        let tail = takm::Motion::read(&path).unwrap().tail;
+        edit::save::save_progress(&path, None, Some(4), None, None).unwrap();
+        assert_eq!(crate::tak::read_take(&path).unwrap().meta("Progress"), Some("4"));
+        let file = fs::File::open(&path).unwrap();
+        assert_eq!(crate::tak::progress::read(&file, file.metadata().unwrap().len(), || true).unwrap().0, Some(4));
+        let motion = takm::Motion::read(&path).unwrap();
+        assert_eq!(motion.tail, tail);
+        assert_eq!(takm::read_comments(&path).unwrap().events.len(), 1);
+        let clean = fs::read(&path).unwrap();
+        opened.save(None).unwrap();
+        assert!(fs::read(&path).unwrap() == clean);
+        let copy = path.with_extension("copy.takm");
+        opened.save_to(None, Some(&copy)).unwrap();
+        assert!(takm::Motion::read(&copy).unwrap() == motion);
+        assert_eq!(motion.image, before);
+        assert_eq!(fs::read(input).unwrap(), before);
+    }
+
+    #[test]
+    #[ignore = "Run with numbered local copies under tests/motion_samples"]
+    fn c3d_archive_lab() {
+        let dir = TempDir::new("motion_lab");
+        for n in 1..=4 {
+            let name = format!("{n}.c3d");
+            let input = dir.join(&name);
+            fs::copy(std::path::Path::new("tests/motion_samples").join(&name), &input).unwrap();
+            check_motion(&input);
         }
     }
 

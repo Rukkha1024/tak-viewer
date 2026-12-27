@@ -79,15 +79,28 @@ fn c3d_prepare_reports_wrong_document() { c3d_return("wrong"); }
 #[test]
 fn c3d_refuses_definition_loss_before_edit() { c3d_return("definition"); }
 
+#[test]
+fn c3d_archive_undo() { c3d_return("archive_edit"); }
+#[test]
+fn c3d_archive_overlay() { c3d_return("archive_overlay"); }
+#[test]
+fn c3d_archive_tabs() { c3d_return("archive_tabs"); }
+#[test]
+fn c3d_archive_save_as() { c3d_return("archive_save_as_undo"); }
+
 fn c3d_return(mode: &str) {
     use tak_core::c3d::{Options, Source, Taken};
     let dir = tak_core::test_support::TempDir::new(mode);
     let seed = dir.join("synthetic.bin");
     let source = dir.join("walk.c3d");
-    let output = source.clone();
     let host = dir.join("host.c3d");
     std::fs::write(&seed, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
     Source::read(&seed).unwrap().save(&Options::default(), &source, Taken::Refuse).unwrap();
+    let embedded = mode.starts_with("archive_");
+    let mode = mode.strip_prefix("archive_").unwrap_or(mode);
+    let source = if embedded { tak_core::takm::convert(&source, None).unwrap().out } else { source };
+    let output = source.clone();
+    let host = if embedded && mode == "save_as_undo" { host.with_extension("takm") } else { host };
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.open_in(&ctx, 0, source.clone());
@@ -279,9 +292,10 @@ fn c3d_return(mode: &str) {
     let data = tak_core::c3d::read(&output).unwrap();
     assert!(!data.trajectories[0].frames.contains(&2));
     assert_eq!(data.trajectories[0].frames.contains(&1), mode == "copy");
-    app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(dir.join("copy.c3d"))), false);
+    let copy = if embedded { "copy.takm" } else { "copy.c3d" };
+    app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(dir.join(copy))), false);
     wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
-    assert_eq!(std::fs::read(dir.join("copy.c3d")).unwrap(), std::fs::read(output).unwrap());
+    assert_eq!(std::fs::read(dir.join(copy)).unwrap(), std::fs::read(output).unwrap());
 }
 
 #[test]

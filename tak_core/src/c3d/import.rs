@@ -18,6 +18,11 @@ fn bad() -> TakError {
 }
 const GROUP: [u8; 16] = [90; 16];
 
+pub(crate) fn imported(take: &Take) -> bool {
+    super::command::is_c3d(&take.path)
+        || take.label_groups.as_slice().first().is_some_and(|g| g.uid == GROUP && g.name == "C3D")
+}
+
 impl std::fmt::Debug for Opened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Opened").field("path", &self.take().path).finish_non_exhaustive()
@@ -25,6 +30,7 @@ impl std::fmt::Debug for Opened {
 }
 
 pub struct Opened {
+    archive_source: Option<crate::takm::Source>,
     resolved: Option<PathBuf>,
     disk_digest: [u8; 32],
     /// Appended columns use editor UIDs until the file is opened afresh.
@@ -44,6 +50,17 @@ pub fn read(path: &Path) -> Result<Take> {
     Ok(open(path)?.source.take)
 }
 pub fn open(path: &Path) -> Result<Opened> {
+    if crate::takm::is_takm_path(path) {
+        let motion = crate::takm::Motion::read(path)?;
+        let mut opened = decode(path, motion.image)?;
+        opened.archive_source = Some(motion.source);
+        opened.resolved = Some(fs::canonicalize(path)?);
+        opened.source.take.file_size = fs::metadata(path)?.len();
+        if let Some(n) = motion.progress {
+            opened.source.take.metadata.push(("Progress".into(), n.to_string()));
+        }
+        return Ok(opened);
+    }
     if !super::command::is_c3d(path) {
         return err("C3D 파일을 골라 주세요.");
     }
@@ -106,7 +123,7 @@ impl Opened {
         self.units
     }
 }
-pub(super) fn decode(path: &Path, b: Vec<u8>) -> Result<Opened> {
+pub(crate) fn decode(path: &Path, b: Vec<u8>) -> Result<Opened> {
     if !b.starts_with(&[2, 80]) {
         return err("C3D 파일이 아니에요.");
     }
@@ -245,6 +262,7 @@ pub(super) fn decode(path: &Path, b: Vec<u8>) -> Result<Opened> {
     take.label_groups.push(group);
     use sha2::Digest;
     Ok(Opened {
+        archive_source: None,
         resolved: None,
         disk_digest: sha2::Sha256::digest(&b).into(),
         saved_columns: HashMap::new(),

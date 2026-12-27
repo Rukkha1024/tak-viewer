@@ -6,6 +6,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.21"
+zstd = { version = "0.13.5", default-features = false }
 sha2 = "0.10"
 tak_core = { path = "../tak_core" }
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
@@ -22,8 +24,6 @@ sha2 = "0.10"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winit = { version = "0.30", default-features = false }
-# Unpacks the files that draw without a graphics driver (`cpu_graphics.rs`).
-zstd = { version = "0.13.5", default-features = false }
 # EXPLORER Delete: Recycle Bin, and Ctrl+Z restores from it.
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 windows-core = "0.62"

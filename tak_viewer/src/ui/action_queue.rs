@@ -30,7 +30,7 @@ pub(crate) fn widget_source(response: &egui::Response, via: Via) -> ActionSource
     } else {
         By::Unknown
     };
-    ActionSource::user(by, Some(via))
+    ActionSource::user(by, Some(via)).widget(response.rect)
 }
 
 /// Only for an egui Window whose title-bar × just set its open flag to false.
@@ -68,7 +68,7 @@ pub(crate) fn text_source(response: &egui::Response) -> ActionSource {
             By::Unknown
         }
     });
-    ActionSource::user(by, Some(Via::TextField))
+    ActionSource::user(by, Some(Via::TextField)).widget(response.rect)
 }
 
 fn ui_queue_id() -> egui::Id {

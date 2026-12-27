@@ -166,6 +166,33 @@ fn run(seeds: std::ops::RangeInclusive<u64>, steps: usize) {
             bursts.push((from, app.recorded_seq(), device, name, stroke));
         }
         let rows = finish(&mut app, false);
+        // Send the real dispatcher's rows through the same journal as the named
+        // inventory. Use an independent synthetic owner so no fixture is modified.
+        let temp = tak_core::test_support::TempDir::new("random_recording");
+        let path = temp.join("random.takm");
+        tak_core::takm::write(&mut std::fs::File::create(&path).unwrap(),
+            &tak_core::sample_tak::sample_tak_for_label_walk(), "synthetic.tak", "").unwrap();
+        let mut raw = Vec::new();
+        for row in &rows {
+            serde_json::to_writer(&mut raw,row).unwrap();
+            raw.push(b'\n');
+        }
+        action_log_writer::embed_test_session(&path, &raw);
+        let saved: Vec<Value> = serde_json::Deserializer::from_reader(
+            crate::storage::recordings::input(&path,None).unwrap()).into_iter().collect::<Result<_,_>>().unwrap();
+        assert_eq!(rows.len(),saved.len());
+        for (before,after) in rows.iter().zip(&saved) {
+            for k in ["kind","source","seq","elapsed_ms"] { assert_eq!(before[k],after[k]); }
+            if before["kind"] == "selection" {
+                // The synthetic recording belongs to another take.
+                assert_eq!(after["text"],"Selection");
+            } else if !matches!(before["kind"].as_str(), Some("notice" | "explorer_file")) {
+                assert_eq!(before["text"],after["text"], "seed {seed} {}", before["kind"]);
+            }
+            for k in ["reason","stopper","keys","key","gesture","fields","samples"] {
+                assert_eq!(before["details"][k],after["details"][k], "seed {seed} {k}");
+            }
+        }
         drop(held);
         let mut gestures = BTreeMap::new();
         let mut requests = BTreeMap::new();
@@ -179,7 +206,7 @@ fn run(seeds: std::ops::RangeInclusive<u64>, steps: usize) {
                 assert!(gestures.insert(id, s).is_none());
             }
             let Some((from, to, device, name, stroke)) = bursts.iter().find(|b| seq > b.0 && seq <= b.1) else { continue };
-            if matches!(kind, "state" | "notice") { continue; }
+            if matches!(kind, "state" | "notice") || row["details"]["what"] == "pointer" { continue; }
             let key = if kind == "path" { format!("path.{}", row["details"]["what"].as_str().unwrap()) }
                 else { kind.to_owned() };
             let count = counts.entry(key).or_default();
@@ -238,7 +265,68 @@ fn action_random_short() {
 }
 
 #[test]
+fn pointer_motion_rest_click_and_exit() {
+    let ctx = egui::Context::default();
+    let mut app = super::graph_cells::cells_app(&ctx, false);
+    let _log = record(&ctx, &mut app, "mouse_track");
+    let p = egui::pos2(651.7,410.2);
+    let moved = egui::Event::PointerMoved;
+    for events in [vec![moved(egui::pos2(300.,301.)), moved(p)], vec![],
+        vec![button(p,L,true),button(p,L,false)], vec![moved(egui::pos2(-3456.,100.))],
+        vec![egui::Event::PointerGone]] {
+        frame(&ctx, &mut app, events, Modifiers::default());
+    }
+    let rows = finish(&mut app,false);
+    let samples: Vec<_> = rows.iter().filter(|r| r["details"]["what"] == "pointer")
+        .flat_map(|r| r["details"]["samples"].as_array().unwrap()).collect();
+    assert_eq!(samples.len(),4,"{samples:?}");
+    for (s, buttons) in samples.iter().zip([0,1,0]) {
+        assert_eq!((s[2].as_i64(),s[3].as_i64(),s[5].as_i64()), (Some(652),Some(410),Some(buttons)));
+    }
+    assert!(samples[3][2].is_null() && samples[3][3].is_null());
+}
+
+#[test]
+#[ignore = "pass a TAKM copy and {out}/motion as filters"]
+fn pointer_speed() {
+    let args = || std::env::args_os().map(std::path::PathBuf::from);
+    let out = args().find(|p| p.is_absolute() && p.ends_with("motion")).unwrap();
+    let take = args().find(|p| tak_core::takm::is_takm_path(p)).unwrap();
+    for name in ["random", "take"] {
+        let ctx = egui::Context::default();
+        let mut app = if name == "random" { super::graph_cells::cells_app(&ctx, false) }
+            else { TakViewerApp::build(&ctx, None, vec![take.clone()], None, None) };
+        for _ in 0..500 {
+            frame(&ctx, &mut app, vec![], Modifiers::default());
+            if app.view().data.is_some() && !app.view().busy() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.view().data.is_some());
+        app.start_test_action_log(&ctx, out.join(name));
+        let mut rng = Rng(203);
+        let mut times = vec![];
+        for i in 0..3600 {
+            let at = if name == "random" { rng.pos() } else { egui::pos2(400. + (i%600) as f32, 420.) };
+            let start = std::time::Instant::now();
+            let o = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)], Modifiers::default());
+            drop(ctx.tessellate(o.shapes, o.pixels_per_point));
+            times.push(start.elapsed().as_nanos());
+        }
+        let path = app.finish_action_log().unwrap().unwrap();
+        times.sort_unstable();
+        println!("{name} 3600 frames mean_ns={} p95_ns={} bytes={}", times.iter().sum::<u128>()/3600, times[3420], path.metadata().unwrap().len());
+    }
+}
+
+#[test]
 #[ignore = "20,240 real input bursts"]
 fn action_random_long() {
     run(201..=292, 220);
+}
+
+/// For the final store review.
+pub(in crate::app) fn any(seed: &mut super::action_paired::Rng) -> Vec<(Vec<egui::Event>, Modifiers)> {
+    let mut rng = Rng(seed.next(1 << 30) as u64 + 1);
+    let (frames, _) = if rng.next(3) == 0 { mouse(&mut rng) } else { keyboard(&mut rng) };
+    frames.into_iter().map(|(e, m)| (e, mods(m))).collect()
 }

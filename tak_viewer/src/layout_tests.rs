@@ -346,7 +346,7 @@ impl Tokens<'_> {
 // Only direct dependencies of the viewer, including platform-specific dependencies.
 fn external(name: &str) -> bool {
     matches!(name, "std" | "core" | "tak_core" | "eframe" | "rfd" | "serde" | "serde_json"
-        | "ron" | "same_file" | "sha2" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
+        | "ron" | "same_file" | "sha2" | "base64" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
         | "windows" | "windows_core" | "winit" | "zstd" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
 }
 
@@ -794,6 +794,7 @@ fn action_jobs_keep_their_request() {
         ("app/overlay/dirty.rs", vec![("OverlayDirty", "source")]),
         ("app/layout/agent/navigation.rs", vec![("LiveOpen", "origin")]),
         ("app/history/action_log.rs", vec![("ActionLog", "save_previews")]),
+        ("app/history/watch.rs", vec![("Recordings", "source")]),
         ("app/ssh.rs", vec![("RemoteRead", "request"), ("RemoteWriteJob", "request")]),
         ("model/views.rs", vec![("View", "fit_source"), ("View", "open_request")]),
         ("model/views/overlay.rs", vec![("OverlayLoad", "request")]),
@@ -812,6 +813,9 @@ fn action_jobs_keep_their_request() {
         ("app/files/progress.rs", "Work"), // Job.request
         ("app/files/takm.rs", "Phase"), // Job.request
         ("app/history/action_log_writer.rs", "Writer"),
+        ("app/history/watch.rs", "Window"), // Standalone player reads the log before drawing.
+        ("app/history/watch/strip.rs", "Strip"), // Idle replay thumbnails only.
+        ("app/history/watch/saves.rs", "Writer"), // Standalone replay snapshots. Never a viewer command.
         ("app/layout/agent/navigation.rs", "Source"), // LiveOpen.origin
         ("app/mod.rs", "AppComments"), // Writer startup, independent of individual edits.
         ("platform/control.rs", "Inbox"), // Transport before agent_request dispatch.

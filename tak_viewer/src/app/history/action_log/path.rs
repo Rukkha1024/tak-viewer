@@ -2,6 +2,59 @@
 use super::state::{Node, Screen};
 use super::*;
 
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) struct Pointer {
+    pos: Option<egui::Pos2>,
+    shape: egui::CursorIcon,
+    buttons: u8,
+}
+
+impl ActionLog {
+    pub(super) fn record_pointer(&mut self, ctx: &egui::Context) {
+        use crate::model::action_source::By;
+        use eframe::egui::PointerButton::{Primary, Secondary, Middle, Extra1, Extra2};
+        let Some(writer) = &self.writer else { return };
+        let shape = ctx.output(|o| o.cursor_icon);
+        let drawn = !ctx.will_discard();
+        let last = &mut self.pointer;
+        ctx.input(|i| {
+            let inside = |p: egui::Pos2| i.screen_rect().contains(p)
+                .then(|| egui::pos2(p.x.round(), p.y.round()));
+            let mut buttons = last.buttons;
+            let mut save = |pos: Option<egui::Pos2>, buttons| {
+                let next = if pos.is_some() { Pointer { pos, shape, buttons } } else { Pointer::default() };
+                if next == *last { return; }
+                let mut values = [0.; 16];
+                values[0] = pos.map_or(f64::NAN, |p| p.x.into());
+                values[1] = pos.map_or(f64::NAN, |p| p.y.into());
+                values[2] = egui::CursorIcon::ALL.iter().position(|s| *s == next.shape).unwrap_or(0) as f64;
+                values[3] = next.buttons.into();
+                if writer.try_sample(ActionSource::user(By::Mouse, None), PathSample {
+                    gesture: 0, view: 0, what: "pointer", fields: &["x","y","shape","buttons"],
+                    values, changed: 15,
+                }) { *last = next; }
+            };
+            for event in &i.events {
+                match *event {
+                    egui::Event::PointerButton { pos, button, pressed, .. } => {
+                        let bit = 1 << button as u8;
+                        if pressed { buttons |= bit; } else { buttons &= !bit; }
+                        save(inside(pos), buttons);
+                    }
+                    egui::Event::PointerGone => save(None, 0),
+                    egui::Event::PointerMoved(p) if inside(p).is_none() => save(None, 0),
+                    _ => {}
+                }
+            }
+            if drawn {
+                let held = [Primary, Secondary, Middle, Extra1, Extra2].into_iter()
+                    .fold(0, |mask, b| mask | ((i.pointer.button_down(b) as u8) << b as u8));
+                save(i.pointer.hover_pos().and_then(inside), held);
+            }
+        });
+    }
+}
+
 fn rect_values(rect: Option<[f32; 4]>) -> [f64; 5] {
     let [l, t, r, b] = rect.unwrap_or([f32::NAN; 4]);
     [0., l.into(), t.into(), r.into(), b.into()]

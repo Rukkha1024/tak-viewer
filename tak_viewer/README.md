@@ -134,6 +134,8 @@ Labeling honors saved 3D-selection link and increment settings. A/S steps throug
 
 ## Agent commands
 
+`tak_viewer --watch-actions LOG_OR_TAKM [--recording N]` opens a recording in its own window. Cuts, speeds, zooms and hidden shortcuts are kept in the TAKM. Markers never change. Space plays or pauses. Left and Right step between actions. Pick a replacement take if the original moved.
+
 - `--action-log-demo TAKE OUT_DIR` runs a headless recording through viewer controls. Moves one frame, picks a marker, assigns one label in memory, undoes/redoes, saves captures, orbits and stops. Saves the checked menu PNG in `OUT_DIR`. Use a take with editable marker data and two distinct labels. [Action log outputs](../docs/cli-outputs.md#action-log)
 
 Run `tak_viewer.exe --help` (alias `-h`) for built-in help. `--version` (alias `-V`) prints the app version. With positional paths alone, open the GUI.
@@ -358,9 +360,9 @@ tak_viewer.exe --dump file.takm out.json
 tak_viewer.exe --dump-fast file.takm out.json
 ```
 
-`--to-takm` accepts multiple TAK inputs. Omit `--out-dir` for sibling output. Both dump modes accept one input and one output. `tak_dump` also exports reader JSON. Fast/full parity required. [TAKM storage](../docs/takm.md) · [CLI outputs](../docs/cli-outputs.md)
+`--to-takm` accepts multiple TAK or Motive C3D inputs. Omit `--out-dir` for sibling output. Both dump modes accept one input and one output. `tak_dump` also exports reader JSON. Fast/full parity required. [TAKM storage](../docs/takm.md) · [CLI outputs](../docs/cli-outputs.md)
 
-- `--verify-takm` defaults to a same-stem sibling `.tak` if present. With one input, `--source FILE` selects an explicit source and a bare final path selects the JSON output. With one or more inputs, use `--source-dir DIR` to resolve each recorded source basename and `--json FILE` for a named output. Choose one source override. Use `--envelope` for a versioned array wrapper.
+- `--verify-takm` defaults to a same-stem sibling `.tak` (or `.c3d` for embedded C3D) if present. With one input, `--source FILE` selects an explicit source and a bare final path selects the JSON output. With one or more inputs, use `--source-dir DIR` to resolve each recorded source basename and `--json FILE` for a named output. Choose one source override. Use `--envelope` for a versioned array wrapper.
 - `--to-takm --verify` checks each conversion against its actual source. Result fields and verdicts → [CLI outputs](../docs/cli-outputs.md#takm-verification).
 
 ### Settings, updates and frame files
@@ -424,15 +426,16 @@ tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
 
 ### Read an action log
 
-Turn on View → Record my actions in the window. Turn it off to see the log path. The log marks live commands separately from shortcuts and clicks. Reading the window state or repeating a request ID adds no action.
+Turn on View → Record my actions in the window. Turn it off to see `Actions saved` and `Watch`. The recording is in the open TAKM. The log marks live commands separately from shortcuts and clicks. Reading the window state or repeating a request ID adds no action.
 
 ```text
+tak_viewer.exe --read-actions FILE.takm [--recording N] [--all] [--json]
 tak_viewer.exe --read-actions actions.jsonl [--all] [--json]
 tak_viewer.exe --read-actions actions.jsonl --counts [--json]
 tak_viewer.exe --read-actions actions.jsonl --at 1250 [--json]
 ```
 
-Read one [action log](../docs/cli-outputs.md#action-log) without opening a window or writing files. Rows show elapsed minutes, seconds and tenths, who ran the action, how and what happened. JSON keeps the original fields. Format 1 gives unknown sources even when keys were down. A cut last line gives a warning.
+Number recordings from 1, newest first. Omit the number for the newest. Read one [action log](../docs/cli-outputs.md#action-log) without opening a window or writing files. Rows show elapsed minutes, seconds and tenths, who ran the action, how and what happened. JSON keeps the original fields. Format 1 gives unknown sources even when keys were down. A cut last line gives a warning.
 
 Read playback start and stop separately. The first row shows who started playback. The last shows what stopped it when known. Use `--all --json` to see the original events, including recording boundaries, gesture starts, paths, state and notices.
 
@@ -538,7 +541,7 @@ tak_viewer.exe --edit-comments walk.takm --from edits.json [--dry-run]
 tak_viewer.exe --delete-comments walk.takm --from deletes.json [--dry-run]
 tak_viewer.exe --edit-comments --from batch.json [--dry-run] [--envelope]
 tak_viewer.exe --delete-comments --from batch.json [--dry-run] [--envelope]
-tak_viewer.exe --convert-folder DIR [--dry-run]
+tak_viewer.exe --convert-folder DIR|FILE.c3d [--dry-run]
 tak_viewer.exe --headless --export-c3d-batch DIR [OPTIONS] [--dry-run] a.tak b.takm
 ```
 
@@ -566,7 +569,7 @@ Directory lists sort by path. `--recursive` descends without following directory
 
 ### Benchmarks
 
-- Add `--bench-record-actions` to the ordinary `--bench` command to measure with recording on. Uses the normal action-log folder and stops recording at the end. [Outputs](../docs/cli-outputs.md#action-log)
+- Add `--bench-record-actions` to the ordinary `--bench` command to measure with recording on. Appends to the open TAKM during playback. Use a writable copy. [Outputs](../docs/cli-outputs.md#action-log)
 
 ~~~text
 tak_viewer.exe --bench [frames] file.takm [more files …] [--overlay file …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-c3d-export]

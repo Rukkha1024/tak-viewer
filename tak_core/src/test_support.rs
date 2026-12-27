@@ -30,6 +30,17 @@ pub fn reach_save_point(path: &Path, point: SavePoint) {
 #[derive(Debug)]
 pub struct TempDir(PathBuf);
 
+/// Stable libtest has no --shuffle. Print the dispatch order for each stress run.
+pub fn shuffled_threads(cases: &mut [(&str, fn())]) {
+    use std::hash::BuildHasher;
+    let random = std::collections::hash_map::RandomState::new();
+    cases.sort_by_key(|(name, _)| random.hash_one(name));
+    println!("dispatch {:?}", cases.iter().map(|x| x.0).collect::<Vec<_>>());
+    std::thread::scope(|scope| {
+        for &(_, run) in cases.iter() { scope.spawn(run); }
+    });
+}
+
 impl TempDir {
     pub fn new(prefix: &str) -> Self {
         let parent = std::env::var_os("TAK_TEST_SCRATCH_ROOT")

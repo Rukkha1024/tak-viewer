@@ -197,7 +197,8 @@ pub fn show(
     // Host rows are small. Directory contents alone use show_rows, so file count does not
     // determine frame work and connecting hosts remain visible above their own tree.
     let max_h = (ui.available_height() * 0.8).max(88.0);
-    let list = ScrollArea::vertical().id_salt("ssh_hosts").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+    let area = crate::model::action_source::Scroll::Ssh.restore(ui.ctx(), ScrollArea::vertical());
+    let list = area.id_salt("ssh_hosts").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         for host in &mut manager.hosts {
             let platform = match manager.platform_overrides.get(&host.alias).map(String::as_str) { Some("windows") => "Windows", _ => "Linux" };
             let status = match host.state { HostState::Connected => format!("{platform} · Connected"), HostState::Connecting => "Connecting…".to_owned(), HostState::Lost => format!("{platform} · Disconnected"), HostState::Off => platform.to_owned() };

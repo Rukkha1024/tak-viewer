@@ -33,6 +33,33 @@ fn prepare(app: &TakViewerApp, slot: usize, value: f32) -> Arc<EditPatch> {
 }
 fn app(ctx: &egui::Context) -> TakViewerApp { TakViewerApp::build(ctx, None, vec![], None, None) }
 
+#[test]
+fn z2_log_dispatch() {
+    let root = tak_core::test_support::TempDir::new("dispatch");
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    show(&mut app, 0, "test.takm", 1);
+    let parts = [Part::MarkerEdit {
+        file: "test.takm".into(), patch: prepare(&app, 0, 9.), by_command: false,
+    }];
+    let measure = |app: &mut TakViewerApp| {
+        let mut times = Vec::new();
+        for _ in 0..256 {
+            let start = std::time::Instant::now();
+            app.log_parts(&parts, None, false);
+            times.push(start.elapsed().as_nanos());
+        }
+        times.sort_unstable();
+        [times[128], times[243]]
+    };
+    let off = measure(&mut app);
+    app.start_test_action_log(&ctx, root.join("log"));
+    let on = measure(&mut app);
+    let path = app.finish_action_log().unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap().matches("\"marker_start\"").count(), 256);
+    println!("Z2 history dispatch ns median/p95 off={off:?} on={on:?}");
+}
+
 fn another_tab(app: &mut TakViewerApp) -> layout_tabs::TabId {
     let before = app.layout_tabs.active_id().unwrap();
     let id = app.layout_tabs.add(Some(LayoutRuntime::default()));

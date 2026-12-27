@@ -2,6 +2,28 @@ use super::*;
 use crate::model::action_replay::{Replay, Through};
 use tak_core::test_support::TempDir;
 
+#[test]
+fn stalled_pointer_cannot_use_action_slots() {
+    let temp = TempDir::new("pointer_full");
+    let (release, wait) = mpsc::channel();
+    let base = temp.join("record");
+    let mut w = Writer::spawn(&egui::Context::default(), json!({}), move || {
+        wait.recv().unwrap();
+        Ok(base)
+    }).unwrap();
+    let source = ActionSource::program();
+    for i in 0..2*POINTER_CAPACITY {
+        let p = PathSample { what: "pointer", ..sample(0, 0, i) };
+        assert_eq!(w.try_sample(source, p), i < POINTER_CAPACITY);
+    }
+    for _ in 1..QUEUE_CAPACITY { w.emit(source, "event", "Keep", Value::Null); }
+    assert!(!w.needs_full());
+    release.send(()).unwrap();
+    let saved = rows(&mut w);
+    assert_eq!(saved.iter().filter(|r| r["kind"] == "event").count(), QUEUE_CAPACITY-1);
+    assert_eq!(check(&saved), 0);
+}
+
 fn sample(gesture: u64, view: usize, frame: usize) -> PathSample {
     let mut values = [0.; 16];
     values[0] = frame as f64;

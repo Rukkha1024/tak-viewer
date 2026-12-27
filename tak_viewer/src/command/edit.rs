@@ -165,16 +165,24 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error(&out, e)),
     }
-    if tak_core::c3d::command::is_c3d(&source) {
-        let mut opened = tak_core::c3d::open(&source).map_err(|e| e.to_string())?;
+    if tak_core::c3d::uses_c3d(&source) {
+        let opened = tak_core::c3d::open(&source).map_err(|e| e.to_string())?;
         let (input, streams) = opened.prepare().map_err(|e| e.to_string())?;
         let mut doc = EditDocument::unloaded(source.clone());
+        let scale = batch::unit_scale(opened.take());
+        let handle = std::sync::Arc::new(std::sync::Mutex::new(opened));
+        doc.c3d = Some(handle.clone());
         doc.install_prepared(doc.revision(), input).map_err(edit_error)?;
         let bytes = fs::read(&from).map_err(|e| io_error(&from, e))?;
-        let rows = batch::apply_rows(&mut doc, &bytes, &streams, batch::unit_scale(opened.take()))?;
-        tak_core::c3d::Opened::check_copy_destination(&out).map_err(|e| e.to_string())?;
+        let rows = batch::apply_rows(&mut doc, &bytes, &streams, scale)?;
+        let mut opened = handle.lock().map_err(|e| e.to_string())?;
+        opened.live_target(Some(&out)).map_err(|e| e.to_string())?;
         if !dry_run {
-            opened.save_copy(Some(&doc.snapshot()), &out).map_err(|e| e.to_string())?;
+            if takm::is_takm_path(&source) {
+                opened.save_to(Some(&doc.snapshot()), Some(&out)).map_err(|e| e.to_string())?;
+            } else {
+                opened.save_copy(Some(&doc.snapshot()), &out).map_err(|e| e.to_string())?;
+            }
         }
         return Ok(json!({
             "producer": cli_json::PRODUCER, "schema": 1,
@@ -258,6 +266,16 @@ mod tests {
         let call = || execute(Options { source: source.clone(), from: from.clone(), out: out.clone(), dry_run: false });
         call().unwrap();
         assert!(!tak_core::c3d::read(&out).unwrap().trajectories[0].frames.contains(&1));
+        let archive = takm::convert(&source, None).unwrap().out;
+        tak_core::edit::save::save_progress(&archive, None, Some(4), None, None).unwrap();
+        takm::append_lines(&archive, &["t,add,1,,1,1,,test,1,,f,".to_owned()]).unwrap();
+        let copy = dir.join("edited.takm");
+        execute(Options { source: archive.clone(), from: from.clone(), out: copy.clone(), dry_run: false }).unwrap();
+        assert!(!tak::read_take(&copy).unwrap().trajectories[0].frames.contains(&1));
+        assert!(takm::matches_source(&copy, &source).unwrap());
+        assert_eq!(tak::read_take(&copy).unwrap().meta("Progress"), Some("4"));
+        assert_eq!(takm::read_tail_text(&copy).unwrap(), takm::read_tail_text(&archive).unwrap());
+        assert_eq!(takm::verify::verify(&copy, Some(&source)).verdict, takm::verify::Verdict::Edited);
         assert!(call().is_err());
         assert_eq!(fs::read(&source).unwrap(), before);
     }

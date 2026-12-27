@@ -695,12 +695,15 @@ os.scandir = scan
         crate::edit::shift_first_sample(&mut document, 0.125);
         let (edited, events) = (document.snapshot(), [write_event(1), write_event(2)]);
         let saved = remote.save_patch(&loaded.source, &edited, &loaded.edit_streams, &events, &cancel).unwrap();
+        let mut recording = crate::takm::actions::Recording::open(Path::new(&saved.path)).unwrap();
+        recording.finish(0, 5, b"{}\n").unwrap();
+        let refreshed = remote.open(&saved.path, &cancel).unwrap();
         let once = std::fs::read(&saved.path).unwrap();
         // As the worker goes on after a save: the new source and the streams that were written.
         let (nodes, channels) = loaded.edit_streams.serialize(&edited).unwrap();
         let mut streams = loaded.edit_streams.clone();
         (streams.nodes, streams.channels) = (nodes.into(), channels.into());
-        let again = remote.save_patch(&saved.source, &edited, &streams, &events, &cancel).unwrap();
+        let again = remote.save_patch(&refreshed.source, &edited, &streams, &events, &cancel).unwrap();
         assert!(!again.existing && again.path == saved.path);
         assert_eq!(std::fs::read(&saved.path).unwrap(), once);
         let appended = remote.append(&again.source, &events, &cancel).unwrap();
@@ -729,6 +732,8 @@ os.scandir = scan
         let state=document.snapshot();
         let saved=remote.save_patch(&loaded.source,&state,&loaded.edit_streams,&[write_event(1)],&cancel).unwrap();
         assert!(!saved.existing);
+        let mut recording = crate::takm::actions::Recording::open(Path::new(&saved.path)).unwrap();
+        recording.finish(0, 5, b"{}\n").unwrap();
         let reopened=remote.open(&saved.path,&cancel).unwrap();
         let (prepared,_)=reopened.edit_streams.prepare(Path::new(&saved.path),saved.output_bytes as usize).unwrap();
         let mut doc=EditDocument::unloaded(saved.path.clone().into());doc.install_prepared(doc.revision(),prepared).unwrap();
@@ -742,6 +747,7 @@ os.scandir = scan
         let refreshed=remote.open(&appended.path,&cancel).unwrap();
         remote.append(&refreshed.source,&[write_event(2)],&cancel).unwrap();
         assert_eq!(std::fs::read(&saved.path).unwrap(),prefix);
+        assert_eq!(crate::takm::actions::read(Path::new(&saved.path), recording.id()).unwrap(), b"{}\n");
         assert_eq!(crate::takm::read_comments(Path::new(&saved.path)).unwrap().events.len(),2);
         let original_take=crate::tak::read_take(&fixture.0).unwrap();
         let saved_take=crate::tak::read_take(Path::new(&saved.path)).unwrap();

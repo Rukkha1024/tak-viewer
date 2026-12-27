@@ -661,14 +661,14 @@ impl TakViewerApp {
             self.focused_tab = focused;
             if let Some(Pane::View(k)) = focused {
                 let source = self.action_log.tab_source.filter(|(view, _)| *view == k).map(|(_, source)| source)
-                    .or_else(|| (pressed_view == Some(usize::from(k))).then(|| ActionSource::user(By::Mouse, Some(Via::Scene))))
+                    .or_else(|| (pressed_view == Some(usize::from(k))).then(|| ActionSource::user(By::Mouse, Some(Via::Scene)).scene(ctx, true)))
                     .unwrap_or_else(ActionSource::program);
                 self.with_source(source, |app| app.activate(usize::from(k)));
             }
         }
         if let Some(k) = pressed_view.filter(|_| self.dirty_prompt.is_none()) {
             if k != self.active {
-                self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)), |app| app.activate(k));
+                self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)).scene(ctx, true), |app| app.activate(k));
             }
         }
         if let Some(k) = closed_view {
@@ -702,7 +702,7 @@ impl TakViewerApp {
             Some((_, DeckAction::GotoComment(_), _)) | None => {}
         }
         self.apply(action, now);
-        if let Some((slot, uid)) = self.marker_click.take().filter(|_| self.dirty_prompt.is_none()) { self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)), |app| app.label_sample(ctx, slot, uid)); }
+        if let Some((slot, uid)) = self.marker_click.take().filter(|_| self.dirty_prompt.is_none()) { self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)).scene(ctx, false), |app| app.label_sample(ctx, slot, uid)); }
         self.apply_scene_marker_menu(ctx);
         if let Some((source, a)) = ws_action {
             self.with_source(source, |app| app.explorer_action(ctx, a));

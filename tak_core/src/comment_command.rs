@@ -127,6 +127,8 @@ pub struct ListResult {
     comments: Vec<Listed>,
     skipped_lines: usize,
     malformed_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_rows: Option<usize>,
     cut_tail: bool,
 }
 
@@ -353,7 +355,7 @@ impl<'a, R> Prepared<'a, R> {
                 ".takm 고정 부분이 읽는 동안 바뀌었어요. 명령을 다시 실행해 주세요.".into(),
             );
         }
-        takm::read_comments_with_health(&self.actual).map_err(read_error)
+        takm::read_comments_with_health(&self.actual).map(|(p, note, _)| (p, note)).map_err(read_error)
     }
 
     fn healthy_journal(&self) -> Result<comments::Parsed, String> {
@@ -533,12 +535,12 @@ fn list_by(
     let actual = target(path, false)?;
     let read_error = |e| format!(".takm을 읽지 못했어요. ({e})");
     takm::verify_fixed(&actual).map_err(read_error)?;
-    let (parsed, note) = takm::read_comments_with_health(&actual).map_err(read_error)?;
-    let (result, total) = list_parsed(path.display().to_string(), by, &parsed);
+    let (parsed, note, count) = takm::read_comments_with_health(&actual).map_err(read_error)?;
+    let (result, total) = list_parsed(path.display().to_string(), by, &parsed, count);
     Ok((result, total, note))
 }
 
-fn list_parsed(file: String, by: Option<&str>, parsed: &comments::Parsed) -> (ListResult, usize) {
+fn list_parsed(file: String, by: Option<&str>, parsed: &comments::Parsed, count: usize) -> (ListResult, usize) {
     let (live, sources) = parsed.comments_with_sources();
     let comments = live
         .list()
@@ -566,6 +568,7 @@ fn list_parsed(file: String, by: Option<&str>, parsed: &comments::Parsed) -> (Li
             comments,
             skipped_lines: parsed.skipped + usize::from(parsed.cut),
             malformed_lines: parsed.skipped,
+            action_rows: (count > 0).then_some(count),
             cut_tail: parsed.cut,
         },
         live.len(),

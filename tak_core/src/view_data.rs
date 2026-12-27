@@ -892,7 +892,7 @@ impl ViewData {
 
         // Marker sticks: asset slot pairs -> marker indices.
         let mut sticks = Vec::new();
-        if crate::c3d::command::is_c3d(&take.path) {
+        if crate::c3d::imported(&take) {
             sticks = c3d_sticks(&markers);
         }
         for a in &take.assets {

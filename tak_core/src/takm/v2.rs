@@ -48,6 +48,8 @@ enum Profile {
     #[default]
     Hybrid,
     OpaqueV1,
+    #[serde(rename = "c3d-v1")]
+    C3d,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +76,7 @@ struct OpaqueParts {
 enum Parts {
     Hybrid(Box<HybridParts>),
     Opaque(OpaqueParts),
+    Motion { motion: Descriptor },
 }
 
 #[derive(Deserialize)]
@@ -85,6 +88,8 @@ struct Catalog {
     #[serde(default)]
     profile: Profile,
     parts: Parts,
+    source: Option<super::Source>,
+    progress: Option<i64>,
     tar_comment_header: Option<String>,
     tar_comment_size: Option<u64>,
 }
@@ -97,12 +102,18 @@ impl Catalog {
         let catalog: Self = serde_json::from_slice(raw).map_err(invalid)?;
         if catalog.takm != 2
             || (catalog.profile == Profile::Hybrid) != matches!(catalog.parts, Parts::Hybrid(_))
+            || (catalog.profile == Profile::C3d) != matches!(catalog.parts, Parts::Motion { .. })
+            || (catalog.profile == Profile::C3d && catalog.source.as_ref().is_none_or(|s|
+                !lower_hex_digest(&s.sha256) || s.name.contains(['/', '\\', ':'])
+                || !crate::c3d::command::is_c3d(Path::new(&s.name))))
         {
             return err("Invalid TAKM2 version or profile");
         }
         for (i, part) in catalog.parts().iter().enumerate() {
             if let Some(Descriptor(name, codec, expanded, sha)) = part {
-                let (_, expected_name, expected_codec) = PARTS[i];
+                let (_, expected_name, expected_codec) = if catalog.profile == Profile::C3d {
+                    ("motion", "motion.c3d", "raw")
+                } else { PARTS[i] };
                 if name != expected_name
                     || codec != expected_codec
                     || (codec == "pco" && *expanded != 0)
@@ -128,6 +139,7 @@ impl Catalog {
                 Some(&p.recovery),
             ],
             Parts::Opaque(p) => [None, None, None, None, None, None, None, Some(&p.recovery)],
+            Parts::Motion { motion } => [Some(motion), None, None, None, None, None, None, None],
         }
     }
 
@@ -1026,10 +1038,10 @@ impl Directory {
     }
 
     fn member(&self, name: &str, limit: usize, read: &mut ReadAt<'_>) -> Result<Vec<u8>> {
-        let index = PARTS
+        let index = if name == "motion.c3d" { 0 } else { PARTS
             .iter()
             .position(|p| p.1 == name)
-            .ok_or_else(|| invalid("unknown packed member"))?;
+            .ok_or_else(|| invalid("unknown packed member"))? };
         let entry = self.parts[index].ok_or_else(|| invalid("missing packed member"))?;
         read_slice(entry.data(), entry.size, limit, read)
     }
@@ -1052,6 +1064,20 @@ impl<'a> Archive<'a> {
             directory,
             verified: None,
         })
+    }
+
+    pub(crate) fn motion_info(&self) -> Result<Option<(super::Source, Option<i64>)>> {
+        let c = Catalog::parse(self.catalog_bytes())?;
+        Ok(if c.profile == Profile::C3d { c.source.map(|s| (s, c.progress)) } else { None })
+    }
+
+    pub(crate) fn motion(&self) -> Result<Vec<u8>> {
+        let c = Catalog::parse(self.catalog_bytes())?;
+        if c.profile != Profile::C3d { return err("C3D를 담은 TAKM이 아니에요."); }
+        self.verify_seal()?;
+        let (data, size) = c.part(0, Limits::default(), &mut |name| self.member(name))?;
+        if data.len() != size { return err("저장한 C3D 크기가 달라요."); }
+        Ok(data)
     }
 
     pub fn catalog_bytes(&self) -> &[u8] {
@@ -1193,6 +1219,21 @@ impl<'a> Archive<'a> {
         inspect(&data);
         let expected_base = Catalog::parse(self.catalog_bytes())?.tar_comment_size;
         parse_journal(&data, start, expected_base)
+    }
+
+    /// Journal text of the members appended since the archive had `size` bytes. None unless it ended there.
+    pub(super) fn added_since(&self, size: u64) -> Result<Option<Vec<u8>>> {
+        let journal = self.journal()?;
+        if journal.cut { return Ok(None); }
+        let end = 2 * BLOCK as u64;
+        let Some(from) = size.checked_sub(end).filter(|&at| at > self.directory.seal.next) else { return Ok(None) };
+        let data = read_slice(from, self.len - from, JOURNAL_LIMIT, &mut |buf, at| read_exact_at(self.file, buf, at))?;
+        let (mut bytes, mut pos) = (Vec::new(), 0);
+        while let Ok((_, entry)) = event_at(&data, pos) {
+            bytes.extend_from_slice(&data[entry.data() as usize..entry.end() as usize]);
+            pos = entry.next as usize;
+        }
+        Ok((data.len() - pos == 2 * BLOCK && data[pos..].iter().all(|&b| b == 0)).then_some(bytes))
     }
 
     /// Restore the logical layout-1 header, streams, table and seal.
@@ -1511,6 +1552,10 @@ pub(crate) fn metadata_at(
 ) -> Result<Vec<u8>> {
     let archive = Directory::read(len, &mut read)?;
     let catalog = Catalog::parse(&archive.catalog)?;
+    if catalog.profile == Profile::C3d {
+        return Ok(catalog.progress.map_or_else(Vec::new, |p|
+            format!(r#"<properties><property name="Progress" value="{p}"/></properties>"#).into_bytes()));
+    }
     let mut member = |name: &str| archive.member(name, limits.packed, &mut read);
     if catalog.profile == Profile::OpaqueV1 {
         let raw = restore_opaque(&archive.catalog, limits, member)?;

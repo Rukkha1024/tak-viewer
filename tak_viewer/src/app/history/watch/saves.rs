@@ -1,0 +1,87 @@
+//! One writer per replay window. Close drains both in-flight and final snapshots.
+use super::*;
+use tak_core::takm::actions::{self, EditBlock};
+
+/// Notice and whether a real change may be written. Never write over a newer block.
+pub(super) fn load_edits(path: &Path, id: &str, studio: &mut Studio, revision: &mut u64) -> (String, bool) {
+    match actions::read_edits_at(path, id, 1).map(|(n, block)| { *revision = n; block }) {
+        Ok(EditBlock::None) => (String::new(), true),
+        Ok(EditBlock::Readable { bytes, .. }) => restore_block(studio, &bytes),
+        Ok(EditBlock::Newer { .. }) => ("편집을 불러오거나 저장할 수 없어요. 뷰어를 업데이트해 주세요.".into(), false),
+        Ok(EditBlock::Damaged) => ("저장한 편집이 손상됐어요. 원래 녹화에서 다시 편집해 주세요.".into(), true),
+        Err(_) => ("편집을 읽거나 저장할 수 없어요. 파일을 다시 열어 주세요.".into(), false),
+    }
+}
+
+fn save_edits(path: &Path, id: &str, bytes: &[u8], revision: &mut u64) -> String {
+    let reason = match actions::write_edits_after(path, id, 1, bytes, Some(*revision)) {
+        Ok(next) => { *revision = next; return String::new(); }
+        Err(e) => e.to_string(),
+    };
+    if reason == actions::OTHER_WINDOW { return reason; }
+    if reason == "다른 창에서 저장 중이에요." { return format!("편집 저장 실패. {reason}"); }
+    let what = if reason == actions::FULL { "녹화 공간이 꽉 찼어요. 새 파일에 녹화해 주세요." }
+        else if reason.contains("너무 커") { "편집한 양을 줄여 주세요." }
+        else if reason.contains("찾을 수") { "녹화가 없어요. 녹화한 파일을 열어 주세요." }
+        else if reason.contains("바뀌") { "파일이 바뀌었어요. 다시 열어 주세요." }
+        else if reason.contains("newer viewer") { "뷰어를 업데이트해 주세요." }
+        else if reason.contains("읽기 전용") || reason.contains("Permission denied") { "읽기 전용이에요. 쓰기 권한을 확인해 주세요." }
+        else if reason.contains("열 수") { "파일을 열 수 없어요. 위치를 확인해 주세요." }
+        else { "쓰기 권한과 남은 공간을 확인해 주세요." };
+    format!("편집 저장 실패. {what}")
+}
+
+pub(super) struct Writer {
+    send: std::sync::mpsc::Sender<Vec<u8>>,
+    result: Receiver<String>,
+    thread: std::thread::JoinHandle<()>,
+    pending: usize,
+    pub attempted: bool,
+}
+
+impl Writer {
+    pub fn new(path: PathBuf, id: String, mut revision: u64) -> Self {
+        let (send, jobs) = channel::<Vec<u8>>();
+        let (reply, result) = channel();
+        let thread = std::thread::spawn(move || {
+            for bytes in jobs {
+                if reply.send(save_edits(&path, &id, &bytes, &mut revision)).is_err() { break; }
+            }
+        });
+        Self { send, result, thread, pending: 0, attempted: false }
+    }
+
+    pub fn queue(&mut self, studio: &Studio) -> String {
+        self.attempted = true;
+        let Ok(bytes) = studio.encode() else { return "편집을 저장할 수 없어요. 편집한 양을 줄여 주세요.".into() };
+        if self.send.send(bytes).is_err() { return "저장이 멈췄어요. 녹화를 다시 열어 주세요.".into(); }
+        self.pending += 1;
+        "Saving edits…".into()
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, notice: &mut String) {
+        while let Ok(msg) = self.result.try_recv() {
+            self.pending -= 1;
+            if self.pending == 0 { *notice = msg; }
+        }
+        if self.pending > 0 { ctx.request_repaint_after(Duration::from_millis(100)); }
+    }
+
+    pub fn finish(self, notice: &mut String) {
+        drop(self.send);
+        // Use the recorder's full drain budget. A second close has no writer to wait for.
+        let deadline = std::time::Instant::now() + action_log_writer::CLOSE_WAIT;
+        for _ in 0..self.pending {
+            match self.result.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(last) => *notice = last,
+                Err(_) => {
+                    *notice = "편집 저장을 확인하지 못했어요. 다시 닫으면 종료돼요.".into();
+                    return;
+                }
+            }
+        }
+        if self.thread.is_finished() && self.thread.join().is_err() {
+            *notice = "저장이 멈췄어요. 녹화를 다시 열어 주세요.".into();
+        }
+    }
+}

@@ -548,7 +548,9 @@ fn marker_menu_label_matches_quicklabel_bytes_and_keeps_the_armed_label() {
 
     let submenu = hover(&ctx, &mut app, menu_item(&output, "Label Marker").center());
     let destination = menu_item(&submenu, "A").center();
+    app.start_test_action_log(&ctx, dir.join("label_log"));
     click_at(&ctx, &mut app, destination);
+    app.assert_one_menu_click();
     wait(&ctx, &mut app, |app| !app.marker_job_running(0));
     assert_eq!(steps(&app, 0), (before_count + 1, 0), "{:?}", app.takm_note);
     let edited = snapshot(&app);
@@ -632,7 +634,9 @@ fn marker_menu_unlabels_the_named_selection_and_reopens_exact_samples() {
     let undo = steps(&app, 0).0;
     let unlabel = menu_item(&output, "Unlabel Marker(s)").center();
     hover(&ctx, &mut app, unlabel);
+    app.start_test_action_log(&ctx, dir.join("unlabel_log"));
     click_at(&ctx, &mut app, unlabel);
+    app.assert_one_menu_click();
     wait(&ctx, &mut app, |app| !app.marker_job_running(0));
     // Fully labeled file: Unlabel copies a labeled marker record (no Unlabeled donor needed).
     assert_eq!(steps(&app, 0), (undo + 1, 0), "{:?}", app.takm_note);

@@ -3,11 +3,11 @@ use crate::app::*;
 use std::hash::{Hash, Hasher};
 use std::collections::hash_map::DefaultHasher;
 
-struct Rng(u64);
+pub(in crate::app) struct Rng(pub(in crate::app) u64);
 impl Rng {
-    fn next(&mut self, n: usize) -> usize { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 11) as usize % n }
+    pub(in crate::app) fn next(&mut self, n: usize) -> usize { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 11) as usize % n }
 }
-fn mods(m: u8) -> Modifiers { Modifiers { ctrl: m & 1 != 0, command: m & 1 != 0, shift: m & 2 != 0, alt: m & 4 != 0, mac_cmd: false } }
+pub(in crate::app) fn mods(m: u8) -> Modifiers { Modifiers { ctrl: m & 1 != 0, command: m & 1 != 0, shift: m & 2 != 0, alt: m & 4 != 0, mac_cmd: false } }
 type Frames = Vec<(Vec<egui::Event>, u8)>;
 
 const EDIT: &[(Key, u8)] = &[(Key::C, 0), (Key::C, 0), (Key::C, 2), (Key::X, 0), (Key::X, 2), (Key::D, 2), (Key::D, 2), (Key::Delete, 0), (Key::Delete, 0),
@@ -17,10 +17,10 @@ const VIEW: &[(Key, u8)] = &[(Key::Space, 0), (Key::ArrowRight, 0), (Key::ArrowL
     (Key::F, 0), (Key::F, 2), (Key::OpenBracket, 0), (Key::CloseBracket, 0), (Key::OpenBracket, 2), (Key::Escape, 0), (Key::Escape, 0), (Key::Enter, 0), (Key::Tab, 0),
     (Key::B, 1), (Key::J, 1), (Key::B, 5), (Key::Tab, 1), (Key::PageDown, 1), (Key::PageDown, 0), (Key::PageUp, 0), (Key::F2, 0), (Key::W, 1), (Key::T, 1), (Key::T, 3)];
 
-struct Run { ctx: egui::Context, app: TakViewerApp, t: f64 }
+pub(in crate::app) struct Run { pub(in crate::app) ctx: egui::Context, pub(in crate::app) app: TakViewerApp, pub(in crate::app) t: f64 }
 
 impl Run {
-    fn frame(&mut self, events: Vec<egui::Event>, m: Modifiers, dt: f64) -> egui::FullOutput {
+    pub(in crate::app) fn frame(&mut self, events: Vec<egui::Event>, m: Modifiers, dt: f64) -> egui::FullOutput {
         self.t += dt;
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 960.0));
         let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, modifiers: m, events, time: Some(self.t), ..Default::default() };
@@ -33,7 +33,7 @@ impl Run {
                 && v.comments.id_pool.is_none() && v.comments.id_error.is_none()))
     }
     /// Time stands still while workers finish, so both sides see the same clock.
-    fn settle(&mut self, m: Modifiers) {
+    pub(in crate::app) fn settle(&mut self, m: Modifiers) {
         let end = Instant::now() + Duration::from_secs(20);
         while self.busy() { if Instant::now() > end { println!("VF STUCK note {:?}", self.app.takm_note); break; } std::thread::sleep(Duration::from_millis(1)); self.frame(vec![], m, 0.0); }
     }
@@ -98,7 +98,7 @@ impl Run {
         let p = v.cam.view(v.scene_rect).project(d.markers[i].position(v.pb.frame)?)?.0;
         v.scene_rect.contains(p).then_some(p)
     }
-    fn action(&self, r: &mut Rng) -> (Frames, String) {
+    pub(in crate::app) fn action(&self, r: &mut Rng) -> (Frames, String) {
         let n = r.next(100);
         let place = |r: &mut Rng| self.marker(r).unwrap_or_else(|| self.anywhere(r));
         match n {

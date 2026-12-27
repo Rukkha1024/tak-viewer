@@ -1052,7 +1052,7 @@ pub(crate) fn show_with_split(ui: &mut Ui, state: &LabelingState, reorder: Reord
 fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width: f32, split: &mut f32) -> Option<Choice> {
     let mut action = None;
     let panel_height = ui.available_height();
-    let pane = egui::ScrollArea::vertical()
+    let pane = crate::model::action_source::Scroll::Labeling.restore(ui.ctx(), egui::ScrollArea::vertical())
         .id_salt("labeling_pane")
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -1094,6 +1094,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                 label_scroll = label_scroll.vertical_scroll_offset(offset);
             }
             ui.spacing_mut().item_spacing.y = 0.0;
+            let label_scroll = crate::model::action_source::Scroll::Named.restore(ui.ctx(), label_scroll);
             let list = label_scroll.show_rows(ui, ROW_H, rows.len(), |ui, visible| {
                 let first = visible.start;
                 for (offset, row) in rows[visible].iter().enumerate() {
@@ -1264,6 +1265,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                 unlabeled_scroll = unlabeled_scroll.vertical_scroll_offset(((row as f32 - above) * pitch).max(0.0));
             }
             ui.spacing_mut().item_spacing.y = 0.0;
+            let unlabeled_scroll = crate::model::action_source::Scroll::Unlabeled.restore(ui.ctx(), unlabeled_scroll);
             let unlabeled_list = unlabeled_scroll.show_rows(ui, ROW_H, free_rows, |ui, visible| {
                 for line in visible {
                     let (band, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());

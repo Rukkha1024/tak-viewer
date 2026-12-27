@@ -117,7 +117,8 @@ impl TakViewerApp {
             if self.remote_saving(slot) {return Err("서버에 저장하는 중이에요.".into());}
             return Ok(tak.to_path_buf());
         }
-        if !tak_core::tak::is_take_path(tak) {
+        if !tak_core::tak::is_take_path(tak) && !(self.action_log.converting.as_deref() == Some(tak)
+            && tak.extension().is_some_and(|e| e.eq_ignore_ascii_case("c3d"))) {
             return Err("지금 화면의 파일이 TAK가 아니에요(이미 .takm).".into());
         }
         if self.no_persist {
@@ -190,6 +191,11 @@ impl TakViewerApp {
         self.with_result(&request, |app| {
             let end = app.advance_conversion(ctx, job);
             if app.takm_job.is_none() {
+                if let Some(source) = app.action_log.converting.take() {
+                    if matches!(end, Some(End::Made | End::Exists)) {
+                        app.record_in(ctx, takm::path_for(&source, None));
+                    }
+                }
                 app.log_action("convert_result", "Finished TAKM conversion", ||
                     serde_json::json!({"outcome":app.takm_note.as_ref().map(|note| &note.0)}));
             }
@@ -268,10 +274,18 @@ impl TakViewerApp {
             if !locations.is_empty() && !self.allow_takm_batch(&locations, &takm::path_for(&job.tak, None), &job.identities) { return Some(End::Refused(String::new())); }
             job.had_source |= !locations.is_empty();
             let source = job.tak.clone();
+            let recording = self.action_log.converting.as_ref() == Some(&source);
             #[cfg(test)] let gate = self.takm_gate.take();
             job.phase = Phase::Convert(work_queue::spawn(ctx, move || {
                 #[cfg(test)] if let Some(gate) = gate { let _ = gate.recv(); }
-                work_queue::or_on_crash(|| convert(&source), || Outcome::Failed("만드는 중 내부 오류가 났어요.".into()))
+                work_queue::or_on_crash(|| {
+                    if recording && takm::in_input(&source) { return Outcome::Failed("원본 폴더에는 녹화할 수 없어요.".into()); }
+                    match convert(&source) {
+                        Outcome::Exists(out) if recording && !takm::matches_source(&out, &source).unwrap_or(false) =>
+                            Outcome::Failed("같은 이름의 TAKM이 이 파일에서 만들어졌는지 확인할 수 없어요. 원본을 다른 폴더에 복사해 열어 주세요.".into()),
+                        outcome => outcome,
+                    }
+                }, || Outcome::Failed("만드는 중 내부 오류가 났어요.".into()))
             }));
             self.takm_job = Some(job);
             return None;
@@ -585,6 +599,9 @@ impl TakViewerApp {
                     if !entry.other.adopt_shared_preserving_state(shared, now) { return false; }
                 }
             }
+        }
+        if batch.occurrences.iter().any(|e| self.action_log.records(self.takm_view(e.location).and_then(View::path))) {
+            self.action_log.stop();
         }
         for entry in &mut batch.occurrences {
             let Some(live) = self.takm_view_mut(entry.location) else { return false };

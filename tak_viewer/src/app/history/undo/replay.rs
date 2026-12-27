@@ -510,7 +510,12 @@ impl TakViewerApp {
     /// undone one again. What was changed just before is recorded first. An action on a file
     /// being read waits; one that cannot be done any more is dropped and the next one is taken.
     pub(in crate::app) fn undo_redo(&mut self, ctx: &egui::Context, redo: bool) {
+        let before = self.action_log.replay_rows.get();
         self.resume_undo_redo(ctx, redo, 0);
+        if self.action_log.on() && self.action_log.replay_rows.get() == before {
+            // A blocked or empty history still received this key.
+            self.log_history_replay(&[], redo);
+        }
     }
 
     /// A conversion prompt continues the same key press, including the steps it already skipped.

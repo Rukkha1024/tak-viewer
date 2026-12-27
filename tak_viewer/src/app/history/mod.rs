@@ -1,4 +1,5 @@
 //! Undo, redo and action recording for the whole window.
+pub(crate) mod watch;
 pub(crate) mod action_log;
 mod agent;
 pub(crate) mod action_log_demo;

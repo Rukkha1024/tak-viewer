@@ -170,9 +170,6 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     }
     let opened = Instant::now();
     app.bench_open(&ctx, &files);
-    if record_actions {
-        app.start_action_log(&ctx);
-    }
     if !overlays.is_empty() {
         app.overlay_args(&ctx, &overlays);
     }
@@ -290,6 +287,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
             if crate::model::body::com::command_enabled() {
                 com_ready = Some(ms(opened));
             }
+            if record_actions { app.start_action_log(&ctx); }
             playback_started = true;
             app.open_c3d_sample(&ctx);
             if BENCH_PREPARE_PATTERN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -325,7 +323,7 @@ pub fn bench(files: Vec<PathBuf>, overlays: Vec<PathBuf>, frames: usize, size: [
     let st = app.bench_state();
     if record_actions {
         match app.finish_action_log() {
-            Ok(Some(path)) => println!("  Actions saved: {}", path.display()),
+            Ok(Some(_)) => println!("  Actions saved"),
             Ok(None) => { eprintln!("bench: 행동 기록이 없습니다."); return 1; }
             Err(error) => { eprintln!("bench: 행동 기록을 저장할 수 없어요. {error}"); return 1; }
         }

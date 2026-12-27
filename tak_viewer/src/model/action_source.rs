@@ -16,14 +16,27 @@ pub(crate) enum Via {
     Timeline, Graph, Panel, Window, FileDrop, Command,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub(crate) struct ActionSource {
     actor: Actor,
     by: Option<By>,
     via: Option<Via>,
     shortcut: Option<Shortcut>,
     cause: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rect: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pos: Option<[i32; 2]>,
 }
+
+// Routing compares the origin. Geometry is evidence attached to that origin.
+impl PartialEq for ActionSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.actor == other.actor && self.by == other.by && self.via == other.via
+            && self.shortcut == other.shortcut && self.cause == other.cause
+    }
+}
+impl Eq for ActionSource {}
 
 /// A weak identity avoids keeping the old writer alive across recordings.
 #[derive(Clone, Debug)]
@@ -35,7 +48,7 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn detached(source: ActionSource) -> Self {
-        Self { recording: std::sync::Weak::new(), source: source.without_cause(), seq: None }
+        Self { recording: std::sync::Weak::new(), source: source.without_target().without_cause(), seq: None }
     }
 
     pub(crate) fn recorded(source: ActionSource, recording: &std::sync::Arc<()>, seq: Option<u64>) -> Self {
@@ -47,7 +60,7 @@ impl Request {
     pub(crate) fn in_recording(&self, recording: &std::sync::Arc<()>) -> ActionSource {
         match self.seq {
             Some(seq) if self.recording.as_ptr() == std::sync::Arc::as_ptr(recording) => self.source.caused_by(seq),
-            _ => self.source,
+            _ => self.source.without_target(),
         }
     }
 }
@@ -74,10 +87,39 @@ impl Serialize for Shortcut {
 
 /// No input evidence for this change.
 pub(crate) fn unknown_source() -> ActionSource {
-    ActionSource { actor: Actor::Unknown, by: Some(By::Unknown), via: None, shortcut: None, cause: None }
+    ActionSource { actor: Actor::Unknown, by: Some(By::Unknown), via: None, shortcut: None, cause: None, rect: None, pos: None }
 }
 
 impl ActionSource {
+    fn without_target(self) -> Self {
+        Self { rect: None, pos: None, ..self }
+    }
+
+    pub(crate) fn same_target(self, other: Self) -> bool {
+        self.rect == other.rect && self.pos == other.pos
+    }
+
+    pub(crate) fn widget(mut self, rect: eframe::egui::Rect) -> Self {
+        if self.by == Some(By::Mouse) && rect.is_finite() && rect.is_positive() {
+            self.rect = Some([rect.left(), rect.top(), rect.right(), rect.bottom()]);
+        }
+        self
+    }
+
+    pub(crate) fn scene(mut self, ctx: &eframe::egui::Context, press: bool) -> Self {
+        if !ctx.data(|d| d.get_temp::<PanelDraw>(PanelDraw::id()).is_some()) { return self; }
+        ctx.input(|i| {
+            let mut points = i.events.iter().filter_map(|e| match e {
+                eframe::egui::Event::PointerButton { pos, pressed, .. } if *pressed == press => Some(*pos),
+                _ => None,
+            });
+            if let Some(p) = points.next().filter(|&p| i.screen_rect().contains(p) && points.next().is_none()) {
+                self.pos = Some([p.x.round() as i32, p.y.round() as i32]);
+            }
+        });
+        self
+    }
+
     pub(crate) fn user(by: By, via: Option<Via>) -> Self {
         Self { actor: Actor::User, by: Some(by), via, ..unknown_source() }
     }
@@ -200,6 +242,17 @@ impl PanelDraw {
 }
 
 impl Scroll {
+    pub(crate) fn replay(ctx: &eframe::egui::Context, offsets: [f32; 7]) {
+        ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("watch.scroll"), offsets));
+    }
+
+    pub(crate) fn restore(self, ctx: &eframe::egui::Context, area: eframe::egui::ScrollArea) -> eframe::egui::ScrollArea {
+        match ctx.data(|d| d.get_temp::<[f32; 7]>(eframe::egui::Id::new("watch.scroll"))) {
+            Some(offsets) => area.vertical_scroll_offset(offsets[self as usize]),
+            None => area,
+        }
+    }
+
     pub(crate) fn record(self, ctx: &eframe::egui::Context, y: f32) {
         PanelDraw::update(ctx, |d| d.offsets[self as usize] = y);
     }

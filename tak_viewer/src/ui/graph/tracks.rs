@@ -38,6 +38,7 @@ pub(crate) struct ScrollPass {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) watch_scroll: Option<f32>,
     file_id: Option<usize>,
     order: Option<Arc<OnceLock<MarkerOrder>>>,
     selection: ListSelectionState,
@@ -288,7 +289,7 @@ pub(crate) fn input(
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .drag_to_scroll(false);
-    if let Some(offset) = offset.or((state.offset > max_offset).then_some(max_offset)) {
+    if let Some(offset) = state.watch_scroll.take().or(offset).or((state.offset > max_offset).then_some(max_offset)) {
         scroll = scroll.vertical_scroll_offset(offset);
     }
     let out = ui

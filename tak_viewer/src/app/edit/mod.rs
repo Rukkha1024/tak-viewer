@@ -6,6 +6,7 @@ pub(crate) mod label_shot;
 mod live;
 mod markersets;
 mod record;
+pub(in crate::app) mod watch;
 use record::Dispatch;
 mod panes;
 mod pattern;

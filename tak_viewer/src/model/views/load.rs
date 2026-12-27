@@ -258,12 +258,13 @@ impl View {
                 if let Ok(identity) = identity {
                     if let Ok(meta) = std::fs::metadata(&identity) {
                         let (size, modified) = file_stamp::of(&meta);
+                        tak_core::takm::actions::observe(&identity, (size, modified));
                         if let Ok(mut initial) = stamp.lock() {
                             *initial = Some((identity, size, modified));
                         }
                     }
                 }
-                if tak_core::c3d::command::is_c3d(&p) {
+                if tak_core::c3d::uses_c3d(&p) {
                     let opened = tak_core::c3d::open(&p).map_err(|e| e.to_string())?;
                     let read = ms_since(started);
                     let t = Instant::now();

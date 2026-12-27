@@ -216,6 +216,11 @@ pub(super) fn draw(
     renderer: &Arc<Renderer>,
     frame: &Frame,
 ) -> egui::FullOutput {
+    draw_with(ctx, renderer, frame, |_| {})
+}
+
+fn draw_with(ctx: &egui::Context, renderer: &Arc<Renderer>, frame: &Frame,
+             extra: impl Fn(&egui::Painter)) -> egui::FullOutput {
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(320., 160.));
     let mut raw = RawInput {
         screen_rect: Some(rect),
@@ -251,8 +256,12 @@ pub(super) fn draw(
             };
             assert_eq!(crate::ui::scene::pick(&[marker], pane.center()), Some(7));
         }
+        extra(&painter);
     })
 }
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod picture_test;
 
 pub(super) fn verify(image: &ColorImage) {
     assert_eq!(image.size, [640, 320]);
