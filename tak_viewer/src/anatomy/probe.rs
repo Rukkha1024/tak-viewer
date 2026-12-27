@@ -1,5 +1,14 @@
 //! Off-screen atlas and app diagnostics. Only motion and app tests read takes.
 use super::*;
+mod quality;
+pub(super) mod paired;
+#[cfg(any(windows,target_os="macos"))]
+pub(super) static DIRECT: AtomicBool = AtomicBool::new(false);
+use crate::app::TakViewerApp as PairedApp;
+fn paired_app(ctx: &egui::Context) -> PairedApp {
+    crate::app::TakViewerApp::build(ctx,None,vec![],None,None)
+}
+pub(super) static SERVED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 use crate::model::camera::{Camera, Preset};
 use crate::platform::bench_timing::{ms_since, nearest_rank};
 use eframe::egui::{pos2, vec2, Color32, RawInput, Stroke};
@@ -635,9 +644,37 @@ mod bench {
         let start = Instant::now();
         app.bench_anatomy_enabled(enabled);
         let mut switching = Vec::new();
+        let phase = std::env::var("TAK_ANATOMY_PROBE_START").unwrap_or_default();
+        let join = matches!(phase.as_str(), "join" | "play-now");
+        let mut shown = None;
+        let mut direct = None;
+        let mut stopped = None;
+        let mut visible = Vec::new();
         loop {
             switching.push(run(gl, &mut app, vec![]));
             let (_,_,status) = app.bench_anatomy_frame()?;
+            if enabled && (join || phase == "ready" || phase == "first") {
+                let now = ms_since(start);
+                visible.push((now, status.shown, status.direct, app.bench_frame_index()));
+                if status.shown && shown.is_none() {
+                    shown = Some(now);
+                    if phase == "play-now" { app.bench_anatomy_play(true, clock.elapsed().as_secs_f64()); }
+                }
+                if status.shown && status.direct && direct.is_none() { direct = Some(now); }
+                if phase == "play-now" && stopped.is_none() && shown.is_some_and(|t| now-t >= 1000.) {
+                    app.bench_anatomy_play(false, clock.elapsed().as_secs_f64());
+                    stopped = Some(now);
+                }
+                if join && ((direct.is_some() && (phase == "join" || stopped.is_some())) || now > 6000.) {
+                    return Ok(json!({"case":phase,"first_ms":shown,"direct_ms":direct,"stop_ms":stopped,
+                        "trace":visible,"frames_ms":switching,"misses":0}));
+                }
+                if phase == "first" && shown.is_some() { break; }
+                if phase == "ready" && status.direct && status.exact { break; }
+                if now > 6000. { return Err(format!("No {phase} frame")); }
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             if !enabled || status.exact { break; }
             if start.elapsed().as_secs() > 10 { return Err("Missing exact first anatomy".into()); }
         }
@@ -726,6 +763,10 @@ mod bench {
         result["visible_on_release"] = json!(visible_on_release);
         result["open_frames"] = json!(opening);
         result["first_ms"] = json!(first);
+        if !phase.is_empty() {
+            result["body_first_ms"] = json!(shown);
+            result["body_direct_ms"] = json!(direct);
+        }
         result["switch"] = frame_stats(&switching);
         result["engage"] = json!(engage);
         result["released"] = frame_stats(&released);
@@ -897,7 +938,6 @@ mod bench {
                     }).collect();
                     let start = Instant::now();
                     loop {
-                    let mut complete = true;
                     let output = ctx.run(raw(screen(), 1.), |ctx| {
                         let painter = ctx.layer_painter(egui::LayerId::background());
                         let columns = if panes == 4 { 2 } else { 1 };
@@ -914,13 +954,12 @@ mod bench {
                             if name == "full" {
                                 renderer.paint(&painter, &frame, &camera.view(rect), rect);
                             } else {
-                                scenes[i].paint_live(&painter, &camera.view(rect), rect, 0, 100., None, false);
-                                complete &= scenes[i].status().exact;
+                                scenes[i].paint_live(&painter, &camera.view(rect), rect, 0, 100., None, false, false);
                             }
                         }
                     });
                     gl.draw(&ctx, output);
-                    if complete { break; }
+                    if name == "full" || scenes.iter().all(|s| s.status().exact) { break; }
                     if start.elapsed().as_secs() > 10 { return Err("Missing worker picture".into()); }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     }
@@ -965,6 +1004,10 @@ mod bench {
                 return row(out, "timing", &json!(cases));
             }
             // `view`: turning and wheel zoom, paused and while playing.
+            if args[0] == "app" && matches!(std::env::var("TAK_ANATOMY_PROBE_START").as_deref(), Ok("join" | "play-now")) {
+                let trace = app_case(&mut gl, out, &paths, "play", "solid", true, size, scale)?;
+                return row(out, "timing", &json!([trace]));
+            }
             // `long`: turning for 32 s of playback, longer than any store of poses made ahead.
             let actions: &[&str] = match args[0].as_str() {
                 "view" => &["drag", "zoom", "both", "zoomplay"],
@@ -1022,6 +1065,17 @@ mod bench {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let out = directory(args.first().ok_or("Anatomy probe needs output directory")?)?;
+    if args.get(1).is_some_and(|s| s == "paired") { return paired::run(&out,&args[2..]); }
+    if args.get(1).is_some_and(|s| s == "samples") {
+        if args.len()==5 { return quality::run(&out,&args[2..]); }
+        if args.len()<5 || (args.len()-2)%3!=0 {return Err("samples STATIC TAKE FRAME".into());}
+        for (i,case) in args[2..].chunks_exact(3).enumerate() {
+            let dir = out.join(format!("frame{i}"));
+            std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            quality::run(&dir,case)?;
+        }
+        return Ok(());
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if matches!(args.get(1).map(String::as_str), Some("bench" | "profile" | "drag" | "look" | "app" | "stress" | "view" | "long" | "seek")) {
         return bench::measure(&out, &args[1..]);

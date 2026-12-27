@@ -6,7 +6,14 @@ in vec4 look_cell;
 uniform sampler2D palette_tex;
 uniform vec4 camera[4];
 uniform int layer_pass, xray;
-out vec3 v_position, v_normal, v_look;
+#ifdef GAPS
+#define v_position raw_position
+#define v_normal raw_normal
+#define v_look raw_look
+#define v_near raw_near
+#define cell raw_cell
+#endif
+centroid out vec3 v_position, v_normal, v_look;
 out float v_near;
 #ifdef GAPS
 out float missing;

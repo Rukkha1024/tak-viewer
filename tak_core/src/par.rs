@@ -41,6 +41,37 @@ impl Drop for Helpers<'_> {
 static CPU_HELPERS: HelperBudget = HelperBudget::new();
 static IO_HELPERS: HelperBudget = HelperBudget::new();
 
+/// Consume disjoint chunks on the caller and any free CPU helpers. The
+/// initializer runs only on newly created threads, never on the caller.
+pub fn for_each_cpu<T: Send>(
+    chunks: impl ExactSizeIterator<Item = T> + Send,
+    width: usize,
+    init: impl Fn() + Sync,
+    apply: impl Fn(T) + Sync,
+) {
+    let helpers = CPU_HELPERS.reserve(width.min(threads()).min(chunks.len()).saturating_sub(1));
+    if helpers.len() == 0 {
+        chunks.for_each(apply);
+        return;
+    }
+    let queue = std::sync::Mutex::new(chunks);
+    let work = || loop {
+        let Some(chunk) = queue.lock().unwrap().next() else { break };
+        apply(chunk);
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers.len() {
+            if std::thread::Builder::new().spawn_scoped(scope, || {
+                init();
+                work();
+            }).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+}
+
 pub(crate) fn io_helpers(wanted: usize) -> Helpers<'static> { IO_HELPERS.reserve(wanted) }
 
 /// Threads for CPU work: the machine's cores, at most 8.

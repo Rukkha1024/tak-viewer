@@ -4,7 +4,6 @@ pub(crate) mod driver;
 pub(crate) mod panel;
 mod gpu;
 mod look;
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod offscreen;
 pub(crate) mod probe;
 mod tests;
@@ -23,6 +22,22 @@ use tak_core::geom::{v3, Vec3};
 pub enum Mode {
     Solid,
     Xray,
+}
+
+// Keep the three Windows motion decisions independent. The isolated probe can
+// still request specific sample counts. Stationary pictures use rest_samples.
+#[cfg(windows)]
+const PLAYBACK_HANDOFF: bool = true;
+#[cfg(windows)]
+const PLAIN_FOUR_XRAY: bool = false;
+const LIGHT_CPU_MOTION: bool = cfg!(windows);
+
+static PROBE_SAMPLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+fn samples(normal: u8) -> u8 {
+    match PROBE_SAMPLES.load(Ordering::Relaxed) {
+        0 => normal,
+        n => n,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -202,9 +217,6 @@ impl Projection {
         self.rows
             .map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3])
     }
-    fn towards_eye(self, p: Vec3) -> Vec3 {
-        if self.orthographic { self.axes[2] } else { (self.eye - p).normalized() }
-    }
     fn metres_per_pixel(self, p: Vec3, height: f32) -> f32 {
         let distance = if self.orthographic { 1. } else { (self.eye - p).dot(self.axes[2]) };
         self.pixel_height * distance / height
@@ -233,11 +245,12 @@ fn skin(v: &Vertex, pose: &Pose) -> Option<(Vec3, Vec3)> {
 
 pub struct Renderer {
     picker: cpu::Picker,
-    contacts: Vec<Vec<usize>>,
+    contacts: std::sync::OnceLock<Vec<Vec<usize>>>,
     #[cfg(windows)]
     trial: Mutex<gpu::Trial>,
     // Only the UI touches the front. The worker never acquires this mutex.
     front: Mutex<Option<cpu::Front>>,
+    four_views: AtomicBool,
     stage: gpu::Stage,
     pub model: Arc<Model>,
     pub catalog: panel::Catalog,
@@ -271,8 +284,12 @@ impl SceneFrame {
     }
 
     #[cfg(windows)]
-    pub(crate) fn measure_device(&self, ctx: &egui::Context, view: View, rect: Rect) {
-        gpu::Trial::measure(&self.renderer,ctx,&self.frame,view,rect);
+    pub(crate) fn measure_device(&self, ctx: &egui::Context, view: View, rect: Rect, start: std::time::Instant,
+        four_views: bool) {
+        if !probe::DIRECT.load(Ordering::Relaxed) {
+            self.renderer.four_views.store(four_views, Ordering::Relaxed);
+            gpu::Trial::measure(&self.renderer,ctx,&self.frame,view,rect,start);
+        }
     }
 
     pub(crate) fn pick_live(&self, view: &View, rect: Rect, at: Pos2) -> Option<&str> {
@@ -284,22 +301,41 @@ impl SceneFrame {
     }
 
     pub(crate) fn paint_live(&self, painter: &egui::Painter, view: &View, rect: Rect,
-        frame: i64, rate: f64, revision: Option<tak_core::edit::Revision>, playing: bool) -> bool {
+        frame: i64, rate: f64, revision: Option<tak_core::edit::Revision>, moving: bool, export: bool) -> bool {
         if !rect.is_positive() || !self.frame.pose.matches(&self.renderer.model) { return false; }
         let Ok(mut slot) = self.renderer.front.try_lock() else { return false; };
         let front = slot.get_or_insert_with(|| cpu::Front::new(self.renderer.model.clone()));
+        #[cfg(any(windows,target_os="macos"))]
+        if !export && probe::DIRECT.load(Ordering::Relaxed) {
+            if !front.direct(self.frame_index,frame,rate,moving) { return false; }
+            front.status.exact = false;
+            self.renderer.paint_layer(painter, &self.frame, view, rect, !moving);
+            return true;
+        }
         #[cfg(windows)]
-        if !cpu_capture(painter.ctx()) {
+        if !export && !cpu_capture(painter.ctx()) {
             let ppp = painter.ctx().pixels_per_point();
             let size = [(rect.max.x*ppp).round() as i32 - (rect.min.x*ppp).round() as i32,
                         (rect.max.y*ppp).round() as i32 - (rect.min.y*ppp).round() as i32];
-            let ready = self.renderer.gpu.try_lock().is_ok_and(|g| g.as_ref().is_some_and(|g| g.prepared(size)));
-            if ready && front.direct(self.frame_index, frame, rate, playing) {
-                self.renderer.paint(painter,&self.frame,view,rect);
+            let ready = self.renderer.gpu.try_lock().is_ok_and(|mut g| g.as_mut().is_some_and(|g| {
+                let ready = g.ready_for(size, moving);
+                g.plain_xray = PLAIN_FOUR_XRAY && self.renderer.four_views.load(Ordering::Relaxed);
+                g.interaction(moving || !ready);
+                ready
+            }));
+            let held = PLAYBACK_HANDOFF && moving && painter.ctx().input(|i| i.pointer.any_down());
+            if front.use_native(ready, moving && (!PLAYBACK_HANDOFF || held))
+                && front.direct(self.frame_index, frame, rate, moving) {
+                front.status.exact = false;
+                self.renderer.paint_layer(painter, &self.frame, view, rect, !moving);
                 return true;
             }
         }
-        front.draw(self, painter, view, rect, frame, rate, revision, playing)
+        front.draw(self, painter, view, rect, frame, rate, revision, moving, export)
+    }
+
+    pub(crate) fn painter_stopped(&self) -> bool {
+        self.renderer.front.try_lock().is_ok_and(|f| f.as_ref().is_some_and(cpu::Front::stopped))
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -388,12 +424,17 @@ impl Renderer {
         Self::with_timings(model, None)
     }
     fn with_timings(model: Arc<Model>, timings: Option<Arc<Mutex<Vec<gpu::Timing>>>>) -> Arc<Self> {
-        Arc::new(Self {
+        Self::prepare(model, timings, |_| {})
+    }
+    fn prepare(model: Arc<Model>, timings: Option<Arc<Mutex<Vec<gpu::Timing>>>>,
+               start_device: impl FnOnce(&Arc<Self>)) -> Arc<Self> {
+        let renderer = Arc::new(Self {
             picker: cpu::Picker::new(&model),
-            contacts: rest_contacts(&model),
+            contacts: Default::default(),
             #[cfg(windows)]
             trial: Mutex::new(gpu::Trial::default()),
             front: Mutex::new(None),
+            four_views: AtomicBool::new(false),
             stage: gpu::Stage::Complete,
             catalog: panel::Catalog::new(&model),
             default_paint: default_paint(&model),
@@ -401,7 +442,15 @@ impl Renderer {
             gpu: Mutex::new(None),
             repaint: Mutex::new(None),
             timings,
-        })
+        });
+        // The plain GPU trial needs geometry and pose only. Scene publication
+        // still waits here for the table used by hide and selection.
+        start_device(&renderer);
+        renderer.contacts.get_or_init(|| rest_contacts(&renderer.model));
+        renderer
+    }
+    fn neighbors(&self, cell: usize) -> Option<&Vec<usize>> {
+        self.contacts.get()?.get(cell)
     }
     pub fn pick(&self, frame: &Frame, view: &View, rect: Rect, pointer: Pos2) -> Option<&str> {
         if !rect.contains(pointer) || !frame.pose.matches(&self.model) {
@@ -429,6 +478,9 @@ impl Renderer {
         view: &View,
         rect: Rect,
     ) {
+        self.paint_layer(painter, frame, view, rect, true);
+    }
+    fn paint_layer(self: &Arc<Self>, painter: &egui::Painter, frame: &Frame, view: &View, rect: Rect, multisample: bool) {
         if !rect.is_positive() || !frame.pose.matches(&self.model) {
             return;
         }
@@ -466,6 +518,21 @@ impl Renderer {
                 let gl = painter.gl();
                 // A crash inside `gpu.paint` leaves whole objects, at worst one target fewer.
                 let mut gpu = renderer.gpu.lock().unwrap_or_else(PoisonError::into_inner);
+                // The old names cannot be drawn or freed on another context.
+                // Let the next frame use the worker while the new context is tested.
+                if gpu.as_ref().is_some_and(|g| !g.belongs_to(gl)) {
+                    RETIRED.lock().unwrap_or_else(PoisonError::into_inner).push(gpu.take().unwrap());
+                    RETIRE_PENDING.store(true, Ordering::Release);
+                    if let Ok(mut front) = renderer.front.try_lock() {
+                        if let Some(f) = front.as_mut() { f.status = Status::default(); }
+                    }
+                    #[cfg(windows)]
+                    if let Ok(mut t) = renderer.trial.try_lock() { *t = gpu::Trial::default(); }
+                    if let Some(ctx) = renderer.repaint.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
                 let mut timing = renderer.timings.as_ref().map(|_| gpu::Timing::default());
                 if gpu.is_none() {
                     let start = timing.as_ref().map(|_| std::time::Instant::now());
@@ -484,7 +551,14 @@ impl Renderer {
                 }
                 if let Some(gpu) = gpu.as_mut() {
                     // SAFETY: as above. All panes of a window share its one context.
-                    unsafe { gpu.paint(gl, &renderer.model, &frame, projection, info, timing.as_mut()) };
+                    unsafe { gpu.paint(gl, &renderer.model, &frame, projection, info, multisample, timing.as_mut()) };
+                    if let Ok(mut slot) = renderer.front.try_lock() {
+                        if let Some(front) = slot.as_mut().filter(|p| p.status.direct) {
+                            front.status.shown = gpu.presented.is_some();
+                            front.status.exact = multisample && front.status.age_frames == 0
+                                && gpu.presented == Some(gpu.rest_samples(frame.mode)) && gpu.refine_after().is_none();
+                        }
+                    }
                     if let Some(delay) = gpu.refine_after() {
                         if let Some(ctx) = renderer.repaint.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                             ctx.request_repaint_after(delay);

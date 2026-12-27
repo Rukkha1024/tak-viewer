@@ -3,6 +3,186 @@ use super::support::*;
 use super::close_wait_until;
 
 #[test]
+fn v2_capture_resize() {
+    use crate::anatomy::{driver::Driver, SceneFrame};
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    app.settings.scene.anatomy = true;
+    let v = &mut app.views[0];
+    v.anatomy = Some(SceneFrame::sample(v.file_id, v.pb.frame));
+    app.anatomy.driver = Some(Driver::with_lines(v, vec![]));
+    let dir = tak_core::test_support::TempDir::new("v2_capture");
+    app.start_menu_capture();
+    let run = app.capture.as_mut().unwrap();
+    run.plan.out = Some(dir.to_path_buf());
+    let start = Instant::now();
+    let mut requested = false;
+    let mut replies = 0;
+    let mut textures = crate::pictures::soft_render::Textures::default();
+    loop {
+        let size = if requested || replies > 0 { [630, 410] } else { [480, 360] };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+        let output = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            app.drive_capture(ctx, start.elapsed().as_secs_f64());
+            egui::CentralPanel::default().show(ctx, |ui| app.scene_tab(ui, 0, false, None));
+        });
+        textures.set(&output.textures_delta);
+        let scene = app.views[0].anatomy.as_ref().unwrap();
+        if requested {
+            let status = scene.status();
+            let prim = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let image = crate::pictures::soft_render::paint(&prim, &textures, size, 1., egui::Color32::BLACK);
+            let event = egui::Event::Screenshot { viewport_id: egui::ViewportId::ROOT, image: std::sync::Arc::new(image) };
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), events: vec![event], ..Default::default() },
+                |ctx| app.drive_capture(ctx, start.elapsed().as_secs_f64()));
+            let run = app.capture.as_ref().unwrap();
+            replies += 1;
+            if replies == 1 {
+                assert_eq!(run.records.len(), 0, "resized response was saved");
+                assert_eq!(run.index, 0);
+                assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+            } else {
+                assert!(status.shown && status.exact && !run.output_failed);
+                assert_eq!(run.records.len(), 1);
+                break;
+            }
+        }
+        requested = output.viewport_output.values().any(|out| out.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Screenshot)));
+        assert!(start.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[test]
+fn v2_capture_rejects_three_stale_replies() {
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    let dir = tak_core::test_support::TempDir::new("stale_capture");
+    app.start_menu_capture();
+    app.capture.as_mut().unwrap().plan.out = Some(dir.to_path_buf());
+    let mut replies = 0;
+    for _ in 0..40 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 360.))),
+            ..Default::default()
+        };
+        if app.capture.as_ref().unwrap().stage == 5 {
+            let v = &mut app.views[0];
+            match replies {
+                0 => v.cam.orbit(15., 0.),
+                1 => v.pb.frame += 1,
+                _ => {}
+            }
+            let size = if replies < 2 { [480, 360] } else { [481, 360] };
+            let image = egui::ColorImage::new(size, egui::Color32::BLACK);
+            raw.events.push(egui::Event::Screenshot { viewport_id: egui::ViewportId::ROOT, image: image.into() });
+            replies += 1;
+        }
+        let _ = ctx.run(raw, |ctx| app.drive_capture(ctx, 1.));
+        if app.capture.is_none() { break; }
+    }
+    assert_eq!(replies, 3);
+    assert!(app.capture.is_none() && app.error.is_some());
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
+}
+
+#[test]
+fn v2_painter_failure() {
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    app.settings.scene.anatomy = true;
+    let v = &mut app.views[0];
+    v.anatomy = Some(crate::anatomy::SceneFrame::sample(v.file_id, v.pb.frame));
+    app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(v, vec![]));
+    let (camera, frame) = (v.cam, v.pb.frame);
+    let dir = tak_core::test_support::TempDir::new("stopped_capture");
+    app.start_menu_capture();
+    let run = app.capture.as_mut().unwrap();
+    run.plan.views = vec![crate::pictures::capture::ViewPreset::Top];
+    run.plan.out = Some(dir.to_path_buf());
+    let draw = |app: &mut TakViewerApp| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 360.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            app.drive_capture(ctx, 1.);
+            egui::CentralPanel::default().show(ctx, |ui| app.scene_tab(ui, 0, false, None));
+        });
+    };
+    let start = Instant::now();
+    while app.capture.as_ref().unwrap().stage == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        draw(&mut app);
+    }
+    assert_ne!(app.views[0].cam, camera);
+    app.views[0].anatomy.as_ref().unwrap().stop_for_test();
+    app.views[0].pb.frame += 1;
+    draw(&mut app);
+    assert!(app.capture.is_none() && app.error.is_some());
+    assert_eq!((app.views[0].cam, app.views[0].pb.frame), (camera, frame));
+    while !app.views[0].anatomy.as_ref().unwrap().status().exact {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(4));
+        draw(&mut app);
+    }
+    app.views[0].anatomy.as_ref().unwrap().stop_for_test();
+    draw(&mut app);
+    assert!(app.views[0].anatomy.as_ref().unwrap().painter_stopped());
+}
+
+#[test]
+fn v2_drag_after_loss() {
+    for lost in [vec![egui::Event::PointerGone, egui::Event::WindowFocused(false)],
+                 vec![egui::Event::WindowFocused(false)], vec![egui::Event::PointerGone]] {
+        check_drag_loss(lost);
+    }
+}
+
+fn check_drag_loss(lost: Vec<egui::Event>) {
+    use egui::{Event, PointerButton};
+    let ctx = egui::Context::default();
+    let mut app = two_views(&ctx);
+    app.settings.scene.anatomy = true;
+    let v = &mut app.views[0];
+    v.anatomy = Some(crate::anatomy::SceneFrame::sample(v.file_id, v.pb.frame));
+    app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(v, vec![]));
+    let at = app.views[0].scene_rect.center();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 960.));
+    let draw = |app: &mut TakViewerApp, events, focused| {
+        for s in &mut app.marker_ui { s.pattern_painted_file = None; }
+        let mut raw = egui::RawInput { screen_rect: Some(screen), focused, events, ..Default::default() };
+        eframe::App::raw_input_hook(app, &ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.frame(ctx));
+    };
+    let press = Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
+    let moved = |x| Event::PointerMoved(at + egui::vec2(x, 0.));
+    draw(&mut app, vec![moved(0.), press.clone()], true);
+    draw(&mut app, vec![moved(24.)], true);
+    // Windows capture supplies a move beyond the client area even after CursorLeft.
+    draw(&mut app, vec![Event::PointerGone, moved(2000.)], true);
+    draw(&mut app, vec![moved(30.)], true);
+    let back = app.views[0].cam.yaw;
+    draw(&mut app, vec![moved(44.)], true);
+    assert_ne!(back, app.views[0].cam.yaw);
+    let focused = !lost.contains(&Event::WindowFocused(false));
+    draw(&mut app, lost, focused);
+    draw(&mut app, vec![Event::WindowFocused(true), moved(0.)], true);
+    let yaw = app.views[0].cam.yaw;
+    draw(&mut app, vec![moved(11.)], true);
+    assert_eq!(yaw, app.views[0].cam.yaw);
+    let start = Instant::now();
+    while !app.views[0].anatomy.as_ref().unwrap().status().exact {
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(5));
+        draw(&mut app, vec![], true);
+    }
+    draw(&mut app, vec![moved(0.), press], true);
+    draw(&mut app, vec![moved(24.)], true);
+    assert_ne!(yaw, app.views[0].cam.yaw);
+}
+
+#[test]
 fn exiting_the_app_cancels_the_parked_anatomy_job() {
     let mut app = window_app();
     let (driver, stopped) = crate::anatomy::driver::Driver::parked_job();

@@ -40,11 +40,17 @@ pub(super) fn contact(p: Vec3, n: Vec3, part: u8, capsules: &[Capsule]) -> f32 {
     let n = n.normalized();
     let mut free: f32 = 1.;
     for c in capsules.iter().filter(|c| c.part != part) {
-        let ab = c.end - c.start;
-        let along = ((p - c.start).dot(ab) / ab.dot(ab).max(1e-18)).clamp(0., 1.);
-        let q = c.start + ab * along - p;
-        let far = q.length().max(1e-6);
-        let facing = (0.8 * q.dot(n) / far + 0.2).clamp(0., 1.);
+        let a = c.start;
+        let (x, y, z) = (c.end.x - a.x, c.end.y - a.y, c.end.z - a.z);
+        let dot = (p.x - a.x) * x + (p.y - a.y) * y + (p.z - a.z) * z;
+        let along = (dot / (x * x + y * y + z * z).max(1e-18)).clamp(0., 1.);
+        let (u, v, w) = (
+            a.x + x * along - p.x,
+            a.y + y * along - p.y,
+            a.z + z * along - p.z,
+        );
+        let far = (u * u + v * v + w * w).sqrt().max(1e-6);
+        let facing = (0.8 * (u * n.x + v * n.y + w * n.z) / far + 0.2).clamp(0., 1.);
         let r = (c.radius / far).min(1.);
         free *= 1. - 0.55 * facing * r * r;
     }
@@ -64,9 +70,14 @@ pub(super) struct Sample {
 impl Sample {
     pub fn mix(samples: [Self; 3], w: [f32; 3]) -> Self {
         let [a, b, c] = samples;
+        let blend = |u: Vec3, v: Vec3, t: Vec3| Vec3 {
+            x: u.x * w[0] + v.x * w[1] + t.x * w[2],
+            y: u.y * w[0] + v.y * w[1] + t.y * w[2],
+            z: u.z * w[0] + v.z * w[1] + t.z * w[2],
+        };
         Self {
-            position: a.position * w[0] + b.position * w[1] + c.position * w[2],
-            normal: a.normal * w[0] + b.normal * w[1] + c.normal * w[2],
+            position: blend(a.position, b.position, c.position),
+            normal: blend(a.normal, b.normal, c.normal),
             open: a.open * w[0] + b.open * w[1] + c.open * w[2],
             seam: a.seam * w[0] + b.seam * w[1] + c.seam * w[2],
             firm: a.firm * w[0] + b.firm * w[1] + c.firm * w[2],
@@ -78,9 +89,11 @@ impl Sample {
 /// Surface gradient of the signed seam distance, in metres per metre.
 pub(super) fn slope(samples: [Sample; 3]) -> f32 {
     let [p, q, r] = samples;
-    let (a, b) = (q.position - p.position, r.position - p.position);
+    let delta = |v: Vec3| [v.x - p.position.x, v.y - p.position.y, v.z - p.position.z];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (a, b) = (delta(q.position), delta(r.position));
     let (x, y) = (q.seam - p.seam, r.seam - p.seam);
-    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+    let (aa, ab, bb) = (dot(a, a), dot(a, b), dot(b, b));
     ((bb * x * x - 2. * ab * x * y + aa * y * y).max(0.)
         / (aa * bb - ab * ab).max(1e-18)).sqrt()
 }
@@ -99,12 +112,56 @@ fn srgb(c: f32) -> f32 {
     if c < 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1. / 2.4) - 0.055 }
 }
 
-/// One covered sample in premultiplied sRGB, with either solid or veil shading.
+#[derive(Clone, Copy)]
+pub(super) struct Lighting {
+    pub surface: Surface,
+    rgb: [f32; 3],
+    to_key: Vec3,
+    to_fill: Vec3,
+}
+
+pub(super) fn lighting(surface: Surface, projection: Projection) -> Lighting {
+    let [right, camera_up, toward] = projection.axes;
+    Lighting {
+        surface,
+        rgb: std::array::from_fn(|i| linear(surface.color[i])),
+        to_key: (right * -0.62 + camera_up * 0.72 + toward * 0.62).normalized(),
+        to_fill: (right * 0.95 + camera_up * 0.10 + toward * 0.20).normalized(),
+    }
+}
+
 pub(super) fn shade(surface: Surface, s: Sample, slope: f32, projection: Projection,
     image_height: f32, veil: bool) -> [f32; 4] {
-    let mut n = s.normal.normalized();
-    let v = projection.towards_eye(s.position);
-    let nv = n.dot(v);
+    shade_lit(&lighting(surface, projection), s, slope, projection, image_height, veil)
+}
+
+/// One covered sample in premultiplied sRGB. Reuse the camera axes and
+/// linear palette for every visible sample of the same cell.
+pub(super) fn shade_lit(light: &Lighting, s: Sample, slope: f32, projection: Projection,
+    image_height: f32, veil: bool) -> [f32; 4] {
+    // Keep the component order and single-precision rounding of Vec3.
+    let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let unit = |a: Vec3| {
+        let len = dot(a, a).sqrt();
+        let k = if len > 0. { 1. / len } else { 1. };
+        Vec3 {
+            x: a.x * k,
+            y: a.y * k,
+            z: a.z * k,
+        }
+    };
+    let mut n = unit(s.normal);
+    let v = if projection.orthographic {
+        projection.axes[2]
+    } else {
+        let (e, p) = (projection.eye, s.position);
+        unit(Vec3 {
+            x: e.x - p.x,
+            y: e.y - p.y,
+            z: e.z - p.z,
+        })
+    };
+    let nv = dot(n, v);
     if veil {
         let rim = 1. - nv.abs().min(1.);
         let edge = (-s.seam.abs() / 0.0025).exp() * s.firm;
@@ -112,16 +169,34 @@ pub(super) fn shade(surface: Surface, s: Sample, slope: f32, projection: Project
         let c = [0.40, 0.46, 0.55].map(|c| srgb(c * (0.775 + 0.225 * n.y)) * a);
         return [c[0], c[1], c[2], a];
     }
-    if nv < -0.2 { n = n * -1.; }
-    let nv = n.dot(v).clamp(0., 1.);
+    if nv < -0.2 {
+        n = Vec3 {
+            x: -n.x,
+            y: -n.y,
+            z: -n.z,
+        };
+    }
+    let nv = dot(n, v).clamp(0., 1.);
     let up = 0.5 + 0.5 * n.y;
-    let [right, camera_up, toward] = projection.axes;
-    let to_key = (right * -0.62 + camera_up * 0.72 + toward * 0.62).normalized();
-    let to_fill = (right * 0.95 + camera_up * 0.10 + toward * 0.20).normalized();
-    let key = ((n.dot(to_key) + 0.25) / 1.25).clamp(0., 1.).powf(1.35);
-    let fill = n.dot(to_fill).clamp(0., 1.);
+    let Lighting {
+        to_key,
+        to_fill,
+        surface,
+        ..
+    } = *light;
+    let key = ((dot(n, to_key) + 0.25) / 1.25).clamp(0., 1.).powf(1.35);
+    let fill = dot(n, to_fill).clamp(0., 1.);
     let bone = surface.layer == Layer::Bones;
-    let shine = n.dot((to_key + v).normalized()).clamp(0., 1.).powi(20)
+    let shine = dot(
+        n,
+        unit(Vec3 {
+            x: to_key.x + v.x,
+            y: to_key.y + v.y,
+            z: to_key.z + v.z,
+        }),
+    )
+    .clamp(0., 1.)
+    .powi(20)
         * if bone { 0.06 } else { 0.055 };
     let strength = surface.color[3];
     let ao = (1. - strength * strength * (0.85 - 0.85 * s.open.clamp(0., 1.).powf(1.2))) * s.near;
@@ -137,7 +212,7 @@ pub(super) fn shade(surface: Surface, s: Sample, slope: f32, projection: Project
         let lit = key * [1., 0.98, 0.95][i] + fill * [0.105, 0.110, 0.118][i]
             + [0.108, 0.110, 0.114][i] + [0.090, 0.092, 0.095][i] * up
             + 0.16 * nv * nv + 0.40 * (1. - nv).powi(3) * (0.35 + 0.65 * up);
-        let c = (linear(surface.color[i]) * lit + shine * key) * ao * dark;
+        let c = (light.rgb[i] * lit + shine * key) * ao * dark;
         srgb(1.22 * c / (1. + 0.40 * c))
     });
     [rgb[0], rgb[1], rgb[2], 1.]

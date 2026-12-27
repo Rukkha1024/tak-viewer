@@ -110,6 +110,7 @@ pub(crate) struct Drawn {
 
 #[derive(Default)]
 pub struct SceneOutput {
+    pub body_drawn: bool,
     pub(crate) drawn: Option<Drawn>,
     /// Drag owner and start of this view in the layer's paint list.
     pub orbit: Option<(egui::Id, usize)>,
@@ -598,10 +599,14 @@ pub(crate) fn show_response(
             layer.renderer.paint(&painter, &layer.frame, &view, rect);
             true
         } else {
-            let moving = !layers.export && (layers.playing || layer.frame_index != frame || ((orbit || pan) && delta != egui::Vec2::ZERO));
-            layer.paint_live(&painter, &view, rect, frame, data.take.frame_rate, data.edit_revision, moving)
+            // A held drag can have zero delta for many frames.
+            let held = response.is_pointer_button_down_on() && ui.input(|i|
+                i.pointer.secondary_down() || i.pointer.button_down(PointerButton::Middle));
+            let moving = !layers.export && (layers.playing || layer.frame_index != frame || orbit || pan || held);
+            layer.paint_live(&painter, &view, rect, frame, data.take.frame_rate, data.edit_revision, moving, layers.export)
         }
     });
+    out.body_drawn = anatomy.is_some();
     let stick_opacity = if anatomy.is_some() { 0.35 } else { 1. };
     // The laid-over files' sticks, thin, under everything of this file.
     if opts.sticks {

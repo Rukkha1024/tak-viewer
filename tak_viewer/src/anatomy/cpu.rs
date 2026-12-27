@@ -1,6 +1,28 @@
+mod coverage;
 use super::*;
 use super::look::Sample;
 use eframe::egui::Color32;
+
+#[cfg(test)]
+impl SceneFrame {
+    pub(crate) fn stop_for_test(&self) {
+        let mut slot = self.renderer.front.lock().unwrap();
+        let front = slot.as_mut().unwrap();
+        front.worker = Latest::start(|_: Request, _| panic!("injected paint failure"));
+        let request = front.pending.clone().unwrap();
+        let start = Instant::now();
+        while !front.worker.thread.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            front.worker.offer(request.clone());
+            std::thread::yield_now();
+        }
+        assert!(!front.worker.offer(request));
+    }
+}
+
+mod bands;
+#[cfg(test)]
+mod parity;
 
 #[derive(Clone, Copy)]
 struct Clip {
@@ -57,9 +79,20 @@ struct Vertices {
     values: Vec<Option<Clip>>,
     pose: Option<Arc<Pose>>,
     full: bool,
+    contact: Vec<bool>,
+    workers: usize,
 }
 
 impl Vertices {
+    fn width(&self) -> usize {
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if self.workers == 0 {
+            available.saturating_sub(1).clamp(1, 4)
+        } else {
+            self.workers.min(available)
+        }
+    }
+
     fn project(
         &mut self,
         model: &Model,
@@ -76,8 +109,8 @@ impl Vertices {
             look::capsules(model, pose)
         };
         self.values.resize(model.vertices.len(), None);
-        let mut update = |i: usize| {
-            let entry = &mut self.values[i];
+        let contact = &self.contact;
+        let update = |i: usize, entry: &mut Option<Clip>| {
             if skin_needed {
                 let v = &model.vertices[i];
                 *entry = skin(v, pose).map(|(p, n)| Clip {
@@ -88,7 +121,11 @@ impl Vertices {
                         open: v.open,
                         seam: v.seam,
                         firm: v.firm,
-                        near: look::contact(p, n, v.part, &capsules),
+                        near: if contact.is_empty() || contact[v.structure as usize] {
+                            look::contact(p, n, v.part, &capsules)
+                        } else {
+                            1.
+                        },
                     },
                 });
             }
@@ -96,18 +133,62 @@ impl Vertices {
                 v.p = projection.clip(v.sample.position);
             }
         };
-        if let Some(indices) = used {
-            for &i in indices {
-                update(i);
-            }
-        } else {
-            for i in 0..model.vertices.len() {
-                update(i);
-            }
-        }
+        const BLOCK: usize = 2048;
+        let width = if skin_needed && !picking { self.width() } else { 1 };
+        tak_core::for_each_cpu(
+            self.values.chunks_mut(BLOCK).enumerate(),
+            width,
+            background_priority,
+            |(block, entries)| {
+                let first = block * BLOCK;
+                if let Some(indices) = used {
+                    // Sorted, unique indices of the reduced mesh.
+                    let start = indices.partition_point(|&i| i < first);
+                    for &i in &indices[start..] {
+                        let Some(entry) = entries.get_mut(i - first) else { break };
+                        update(i, entry);
+                    }
+                } else {
+                    for (offset, entry) in entries.iter_mut().enumerate() {
+                        update(first + offset, entry);
+                    }
+                }
+            },
+        );
         self.full = used.is_none() || (!changed && self.full);
         self.pose = Some(pose.clone());
     }
+}
+
+// A step ends where the next pair along its edge is on the same surface.
+// Exchange 1/16 with the opposite pixel per end, in both directions. At 45°
+// two neighbors with two ends each give 1/4 coverage. Straight runs stay sharp.
+fn edge_color(layer: &[Option<[f32; 4]>], hits: &[Option<u16>], i: usize, width: usize) -> [f32; 4] {
+    // The opaque pass runs first. Later passes see only the veil of this
+    // layer, independently of what was in the depth buffer before it.
+    let tag = |j: usize| if hits.is_empty() { layer[j].map(|_| 0) } else { hits[j] };
+    let center = layer[i].unwrap_or_default();
+    let mut color = center;
+    if i < width || i + width >= layer.len() {
+        return color;
+    }
+    if [i - 1, i + 1, i - width, i + width].iter().all(|&j| tag(j) == tag(i)) {
+        return color;
+    }
+    if i % width == 0 || i % width == width - 1 {
+        return color;
+    }
+    for (j, step) in [(i - 1, width), (i + 1, width), (i - width, 1), (i + width, 1)] {
+        if tag(i) != tag(j) {
+            let other = layer[j].unwrap_or_default();
+            let ends = u8::from(tag(i - step) == tag(j - step))
+                + u8::from(tag(i + step) == tag(j + step));
+            for k in 0..4 {
+                color[k] += (other[k] - center[k]) * (ends as f32 / 16.);
+            }
+        }
+    }
+    color
 }
 
 struct Raster {
@@ -116,9 +197,13 @@ struct Raster {
     origin: [f32; 2],
     size: [usize; 2],
     depth: Vec<f32>,
+    // Sparse off-center coverage by strip, used for reprojection only.
+    slivers: Vec<Vec<(usize, f32)>>,
     hits: Vec<Option<u16>>,
     color: Vec<[f32; 4]>,
     layer: Vec<Option<[f32; 4]>>,
+    smooth: bool,
+    samples: u8,
 }
 
 impl Raster {
@@ -128,10 +213,13 @@ impl Raster {
             view,
             origin,
             size,
+            slivers: Vec::new(),
             depth: vec![f32::INFINITY; count],
             hits: vec![None; count],
             color: vec![[0.; 4]; count],
             layer: vec![None; count],
+            smooth: true,
+            samples: 1,
         }
     }
     fn triangle(&mut self, v: [Clip; 3], surface: Surface, cell: u16, veil: bool,
@@ -210,37 +298,64 @@ impl Raster {
         if !frame.pose.matches(model) {
             return;
         }
-        cache.project(model, &frame.pose, projection, picking, light.map(|l| l.1));
-        let vertices = &cache.values;
         let surfaces: Vec<_> = (0..model.cells.len())
             .map(|i| {
                 if picking && model.filler_cells[i] {
                     None
                 } else {
-                    frame.surface(model, i as u16)
+                    frame.surface(model, i as u16).map(|s| look::lighting(s, projection))
                 }
             })
             .collect();
-        for pass in passes(frame.mode) {
-            for tri in light
-                .map_or(&model.indices[..], |(indices, _)| indices)
-                .chunks_exact(3)
-            {
-                let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                let cell = model.vertices[a].structure;
-                let Some(surface) = surfaces[cell as usize].filter(|s| pass.accepts(*s)) else {
-                    continue;
-                };
-                if let (Some(a), Some(b), Some(c)) = (vertices[a], vertices[b], vertices[c]) {
-                    let slope = if picking {
-                        0.
-                    } else {
-                        look::slope([a.sample, b.sample, c.sample])
-                    };
-                    clipped([a, b, c], |t| {
-                        self.triangle(t, surface, cell, pass.layer.is_some(), projection, slope, picking)
-                    });
-                }
+        // An X-ray veil never uses contact shade. A palette change can
+        // make a veil solid while the pose stays fixed.
+        let layers: Vec<_> = surfaces.iter().map(|s| {
+            s.as_ref().and_then(|s| passes(frame.mode).position(|p| p.accepts(s.surface)))
+        }).collect();
+        let contact: Vec<_> = layers.iter().map(|&p| p == Some(0)).collect();
+        if cache.contact != contact {
+            cache.contact = contact;
+            cache.pose = None;
+        }
+        cache.project(model, &frame.pose, projection, picking, light.map(|l| l.1));
+        if self.size.contains(&0) {
+            return;
+        }
+        let indices = light.map_or(&model.indices[..], |(indices, _)| indices);
+        if self.samples >= 4 && !picking {
+            let paint: Vec<_> = surfaces.iter().map(|s| s.map(|lit| lit.surface)).collect();
+            coverage::draw(self, cache.width(), &cache.values, indices, model, &paint, frame, projection);
+            return;
+        }
+        let bins = bands::Bins::new(self, &cache.values, indices, model, &layers, cache.width());
+        for (index, pass) in passes(frame.mode).enumerate() {
+            if self.smooth && pass.layer.is_some() {
+                self.layer.fill(None);
+            }
+            bins.draw(self, model, indices, cache, &surfaces, index, pass, projection, picking);
+            if self.smooth {
+                let hits = if pass.layer.is_none() { self.hits.as_slice() } else { &[] };
+                let width = self.size[0];
+                let layer = &self.layer;
+                let rows = self.color.chunks_mut(width * 16).enumerate();
+                tak_core::for_each_cpu(rows, cache.width(), background_priority, |(block, pixels)| {
+                    let start = block * width * 16;
+                    // The edge stencil reaches across horizontal strip boundaries.
+                    let from = start.saturating_sub(width);
+                    let to = (start + pixels.len() + width).min(layer.len());
+                    if !layer[from..to].iter().any(Option::is_some) {
+                        return;
+                    }
+                    for (offset, dest) in pixels.iter_mut().enumerate() {
+                        let src = edge_color(layer, hits, start + offset, width);
+                        if src[3] > 0. {
+                            for k in 0..4 {
+                                dest[k] = src[k] + dest[k] * (1. - src[3]);
+                            }
+                        }
+                    }
+                });
+                continue;
             }
             for (dest, layer) in self.color.iter_mut().zip(&mut self.layer) {
                 if let Some(src) = layer.take() {
@@ -260,8 +375,108 @@ pub(super) fn image(
     size: [usize; 2],
 ) -> ColorImage {
     let mut raster = Raster::new([size[0] as f32, size[1] as f32], [0., 0.], size);
+    raster.samples = samples(8);
+    raster.smooth = raster.samples == 2;
     raster.render(model, frame, projection, false);
     raster.into_image()
+}
+
+pub(super) fn diagnostic(model: &Model, frame: &Frame, projection: Projection, size: [usize;2],
+    count: u8) -> (ColorImage, Vec<Option<u16>>) {
+    let mut raster = Raster::new(size.map(|v| v as f32), [0.;2], size);
+    raster.samples = count;
+    raster.smooth = count == 2;
+    raster.render(model, frame, projection, false);
+    let hits = std::mem::take(&mut raster.hits);
+    (raster.into_image(), hits)
+}
+
+#[cfg(test)]
+pub(super) fn center_hits(model: &Model, frame: &Frame, projection: Projection, size: [usize; 2]) -> Vec<Option<u16>> {
+    let mut raster = Raster::new(size.map(|n| n as f32), [0.; 2], size);
+    raster.smooth = false;
+    raster.render(model, frame, projection, false);
+    raster.hits
+}
+
+#[cfg(test)]
+#[test]
+fn processor_fallback_keeps_depth_hits_and_xray_interiors() {
+    use crate::model::camera::{Camera, Preset};
+    let (renderer, mut frame) = super::tests::crossing();
+    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(160., 160.));
+    let camera = Camera { pivot: v3(0., 0., 0.), distance: 3., yaw: 0., pitch: 0.,
+        preset: Preset::Front, ..Camera::default() };
+    let projection = Projection::new(&camera.view(rect), rect);
+    for mode in [Mode::Solid, Mode::Xray] {
+        frame.mode = mode;
+        Arc::make_mut(&mut frame.paint)[0].selected = mode == Mode::Xray;
+        let render = |smooth| {
+            let mut r = Raster::new([160.; 2], [0.; 2], [160; 2]);
+            r.smooth = smooth;
+            r.render(&renderer.model, &frame, projection, false);
+            r
+        };
+        let center = render(false);
+        let smooth = render(true);
+        assert_eq!(smooth.hits, center.hits);
+        assert_eq!(smooth.depth, center.depth);
+        let mut changed = 0;
+        for i in 161..center.color.len() - 161 {
+            if center.color[i] != smooth.color[i] {
+                changed += 1;
+                assert!([i - 1, i + 1, i - 160, i + 160].iter()
+                    .any(|&j| center.hits[i] != center.hits[j]));
+            }
+        }
+        assert!(changed > 80);
+        for count in [4, 8] {
+            let mut sampled = Raster::new([160.;2], [0.;2], [160;2]);
+            sampled.samples = count;
+            sampled.render(&renderer.model, &frame, projection, false);
+            assert_eq!(sampled.hits, center.hits);
+            assert_eq!(sampled.depth, center.depth);
+            assert_eq!(sampled.color[90*160+60], center.color[90*160+60]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn opaque_structure_steps_mix_but_a_painted_seam_does_not() {
+    let mut layer = [Some([0., 0., 0., 1.]); 49];
+    let mut tags = [Some(0); 49];
+    for i in 0..49 {
+        if i % 7 > i / 7 {
+            layer[i] = Some([1.; 4]);
+            tags[i] = Some(1);
+        }
+    }
+    assert_eq!(edge_color(&layer, &tags, 24, 7), [0.25, 0.25, 0.25, 1.]);
+    assert_eq!(edge_color(&layer, &tags, 25, 7), [0.75, 0.75, 0.75, 1.]);
+    tags.fill(Some(0));
+    for (i, color) in layer.iter().enumerate() {
+        assert_eq!(edge_color(&layer, &tags, i, 7), color.unwrap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn corner_conserves_premultiplied_coverage_on_dark_and_light() {
+    let mut layer = vec![None; 49];
+    for i in [16, 17, 23, 24, 30, 31, 32] {
+        layer[i] = Some([0.25, 0.125, 0., 0.25]);
+    }
+    for background in [0., 0.5, 1.] {
+        let over = |c: [f32; 4]| c[0] + background * (1. - c[3]);
+        let mut sum = 0.;
+        for i in 0..49 {
+            let c = edge_color(&layer, &[], i, 7);
+            assert_eq!(c, [c[3], c[3] * 0.5, 0., c[3]]);
+            sum += over(c) - over(layer[i].unwrap_or_default());
+        }
+        assert_eq!(sum, 0.);
+    }
 }
 
 impl Raster {
@@ -272,7 +487,13 @@ impl Raster {
             pixels: self
                 .color
                 .into_iter()
-                .map(|c| Color32::from_rgba_premultiplied(byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3])))
+                .map(|c| {
+                    if c == [0.; 4] {
+                        Color32::TRANSPARENT
+                    } else {
+                        Color32::from_rgba_premultiplied(byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3]))
+                    }
+                })
                 .collect(),
         }
     }
@@ -365,38 +586,41 @@ impl Picker {
                 },
             })
         };
-        for (b, indices) in self.0.iter().zip(model.indices.chunks(BLOCK)) {
-            let crosses = (0..2).all(|k| {
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                for &j in &b.joints {
-                    let a = planes[j][k];
-                    let (mut low, mut high) = (a[3], a[3]);
-                    for i in 0..3 {
-                        let (x, y) = (a[i] * b.lo[i], a[i] * b.hi[i]);
-                        low += x.min(y);
-                        high += x.max(y);
+        // Match the painter's layer order on an exact depth tie.
+        for pass in passes(frame.mode) {
+            for (b, indices) in self.0.iter().zip(model.indices.chunks(BLOCK)) {
+                let crosses = (0..2).all(|k| {
+                    let mut lo = f32::INFINITY;
+                    let mut hi = f32::NEG_INFINITY;
+                    for &j in &b.joints {
+                        let a = planes[j][k];
+                        let (mut low, mut high) = (a[3], a[3]);
+                        for i in 0..3 {
+                            let (x, y) = (a[i] * b.lo[i], a[i] * b.hi[i]);
+                            low += x.min(y);
+                            high += x.max(y);
+                        }
+                        lo = lo.min(low);
+                        hi = hi.max(high);
                     }
-                    lo = lo.min(low);
-                    hi = hi.max(high);
-                }
-                lo <= 1e-5 && hi >= -1e-5
-            });
-            if !crosses {
-                continue;
-            }
-            for tri in indices.chunks_exact(3) {
-                let cell = model.vertices[tri[0] as usize].structure;
-                if model.filler_cells[cell as usize] {
+                    lo <= 1e-5 && hi >= -1e-5
+                });
+                if !crosses {
                     continue;
                 }
-                let Some(surface) = frame.surface(model, cell) else {
-                    continue;
-                };
-                if let (Some(a), Some(b), Some(c)) = (sample(tri[0]), sample(tri[1]), sample(tri[2])) {
-                    clipped([a, b, c], |t| {
-                        raster.triangle(t, surface, cell, false, projection, 0., true)
-                    });
+                for tri in indices.chunks_exact(3) {
+                    let cell = model.vertices[tri[0] as usize].structure;
+                    if model.filler_cells[cell as usize] {
+                        continue;
+                    }
+                    let Some(surface) = frame.surface(model, cell).filter(|s| pass.accepts(*s)) else {
+                        continue;
+                    };
+                    if let (Some(a), Some(b), Some(c)) = (sample(tri[0]), sample(tri[1]), sample(tri[2])) {
+                        clipped([a, b, c], |t| {
+                            raster.triangle(t, surface, cell, false, projection, 0., true)
+                        });
+                    }
                 }
             }
         }
@@ -409,7 +633,7 @@ impl Picker {
 pub(super) struct Latest<I, O> {
     slots: Arc<Mutex<(Option<I>, Option<O>)>>,
     stop: Arc<AtomicBool>,
-    thread: std::thread::Thread,
+    thread: std::thread::JoinHandle<()>,
 }
 
 pub(super) fn background_priority() {
@@ -437,8 +661,13 @@ pub(super) fn background_priority() {
 }
 
 impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
-    pub(super) fn start(paint: impl FnMut(I) -> O + Send + 'static) -> Self {
-        Self::with_setup(|| {}, paint)
+    pub(super) fn start(mut paint: impl FnMut(I, bool) -> O + Send + 'static) -> Self
+    where I: Clone {
+        Self::with_setup(|| {}, move |request: I| {
+            // A scoped helper panic propagates to this owner after all strips stop.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(request.clone(), false)))
+                .unwrap_or_else(|_| paint(request, true))
+        })
     }
 
     pub(super) fn with_setup(
@@ -468,17 +697,18 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         Self {
             slots,
             stop,
-            thread: handle.thread().clone(),
+            thread: handle,
         }
     }
 
     pub(super) fn offer(&self, request: I) -> bool {
+        if self.thread.is_finished() { return false; }
         let Ok(mut slots) = self.slots.try_lock() else {
             return false;
         };
         let old = slots.0.replace(request);
         drop(slots);
-        self.thread.unpark();
+        self.thread.thread().unpark();
         drop(old);
         true
     }
@@ -491,7 +721,7 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
 impl<I, O> Drop for Latest<I, O> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.thread.unpark();
+        self.thread.thread().unpark();
     }
 }
 
@@ -508,6 +738,78 @@ use tak_core::edit::Revision;
 
 type Decoration = Option<(panel::Display, Option<panel::Pick>, Option<panel::JointFocus>)>;
 
+const LIMIT: Duration = Duration::from_millis(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+enum Detail {
+    Full,
+    ThreeQuarters,
+    Half,
+    Light,
+}
+
+impl Detail {
+    fn workers(self, windows: bool, retry: bool) -> usize {
+        // Zero lets Vertices::width use the available parallel budget.
+        usize::from(retry || (windows && self == Self::Light))
+    }
+
+    fn size(self, n: usize) -> usize {
+        match self {
+            Self::Full => n,
+            Self::ThreeQuarters => n - n / 4,
+            Self::Half | Self::Light => n.div_ceil(2),
+        }
+    }
+
+}
+
+struct Preview {
+    level: Detail,
+    replies: u16,
+    peak: Duration,
+    recovering: bool,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self { level: Detail::Light, replies: 0, peak: Duration::ZERO, recovering: false }
+    }
+}
+
+impl Preview {
+    fn record(&mut self, level: Detail, elapsed: Duration) {
+        use Detail::*;
+        // A queued picture at the previous level cannot promote the new level.
+        if elapsed > LIMIT {
+            *self = Self { recovering: true, ..Self::default() };
+            return;
+        }
+        if level != self.level { return; }
+        let budget = Duration::from_millis(20);
+        if elapsed > budget {
+            self.level = match level { Full => ThreeQuarters, ThreeQuarters => Half, _ => Light };
+            self.replies = 0;
+            self.peak = Duration::ZERO;
+            return;
+        }
+        if level == Full { return; }
+        self.peak = self.peak.max(elapsed);
+        self.replies += 1;
+        if self.replies < if self.recovering { 96 } else { 48 } { return; }
+        // The light mesh saves triangle work too. Do not predict it by pixel area.
+        self.level = match level {
+            Light if self.peak * 4 <= budget => Half,
+            Half if self.peak * 9 <= budget * 4 => ThreeQuarters,
+            ThreeQuarters if self.peak * 16 <= budget * 9 => Full,
+            _ => level,
+        };
+        if self.level != level { self.recovering = false; }
+        self.replies = 0;
+        self.peak = Duration::ZERO;
+    }
+}
+
 #[derive(Clone)]
 struct Request {
     file: usize,
@@ -519,7 +821,8 @@ struct Request {
     view: View,
     rect: Rect,
     projection: Projection,
-    reduced: bool,
+    detail: Detail,
+    samples: u8,
     sequence: u64,
 }
 
@@ -547,6 +850,7 @@ impl Request {
 struct Answer {
     request: Request,
     image: Arc<ColorImage>,
+    midpoint: Option<Arc<ColorImage>>,
     hits: Vec<Option<u16>>,
     uv_rect: Rect,
     grid: Grid,
@@ -586,11 +890,47 @@ impl Grid {
                 + view.up * (py * request.rect.height() * d)
         };
         let depth = |x: usize, y: usize| raster.depth[y.min(height - 1) * width + x.min(width - 1)];
-        let mut occupied = vec![false; nx * ny];
-        for (i, z) in raster.depth.iter().enumerate() {
-            if z.is_finite() {
-                occupied[(i / width / step) * nx + (i % width / step)] = true;
+        let mut occupied = vec![f32::INFINITY; nx * ny];
+        for (y, row) in raster.depth.chunks_exact(width).enumerate() {
+            let cells = &mut occupied[y / step * nx..][..nx];
+            for (cell, samples) in cells.iter_mut().zip(row.chunks(step)) {
+                if !cell.is_finite() {
+                    if let Some(&z) = samples.iter().find(|z| z.is_finite()) {
+                        *cell = z;
+                    }
+                }
             }
+        }
+        // The filter can carry color one pixel over a grid boundary.
+        // Only an empty cell next to an occupied cell can need this.
+        if raster.smooth {
+            for i in 0..occupied.len() {
+                if occupied[i].is_finite() { continue; }
+                let (x, y) = (i % nx * step, i / nx * step);
+                let (r, b) = ((x + step).min(width), (y + step).min(height));
+                let edge = |p: usize, d: usize| {
+                    let z = raster.depth[d];
+                    (z.is_finite() && raster.color[p][3] > 0.).then_some(z)
+                };
+                let mut z = None;
+                if x > 0 && occupied[i-1].is_finite() {
+                    z = (y..b).find_map(|v| edge(v*width+x, v*width+x-1));
+                }
+                if z.is_none() && r < width && occupied[i+1].is_finite() {
+                    z = (y..b).find_map(|v| edge(v*width+r-1, v*width+r));
+                }
+                if z.is_none() && y > 0 && occupied[i-nx].is_finite() {
+                    z = (x..r).find_map(|u| edge(y*width+u, (y-1)*width+u));
+                }
+                if z.is_none() && b < height && occupied[i+nx].is_finite() {
+                    z = (x..r).find_map(|u| edge((b-1)*width+u, b*width+u));
+                }
+                if let Some(z) = z { occupied[i] = z; }
+            }
+        }
+        for &(i, z) in raster.slivers.iter().flatten() {
+            let cell = &mut occupied[(i / width / step) * nx + i % width / step];
+            if !cell.is_finite() { *cell = z; }
         }
         for iy in 0..=ny {
             for ix in 0..=nx {
@@ -609,6 +949,18 @@ impl Grid {
                         }
                     }
                 }
+                // Thin features may fall between every border probe. Preserve
+                // the corner's ray instead of moving it to the image center.
+                if !z.is_finite() {
+                    'corner: for cy in iy.saturating_sub(1)..=iy.min(ny - 1) {
+                        for cx in ix.saturating_sub(1)..=ix.min(nx - 1) {
+                            z = occupied[cy * nx + cx];
+                            if z.is_finite() {
+                                break 'corner;
+                            }
+                        }
+                    }
+                }
                 let uv = egui::pos2(x as f32 / width as f32, y as f32 / height as f32);
                 let p = if z.is_finite() {
                     world(x as f32, y as f32, z)
@@ -616,7 +968,7 @@ impl Grid {
                     view.eye + view.forward
                 };
                 points.push((p, uv));
-                if ix == 0 || iy == 0 || !occupied[(iy - 1) * nx + ix - 1] {
+                if ix == 0 || iy == 0 || !occupied[(iy - 1) * nx + ix - 1].is_finite() {
                     continue;
                 }
                 let end = points.len() - 1;
@@ -675,7 +1027,7 @@ fn background_image(
     let began = Instant::now();
     let [w, h] = request
         .size
-        .map(|v| if request.reduced { v.div_ceil(2) } else { v });
+        .map(|v| request.detail.size(v));
     let [x0, y0, x1, y1] = gpu::coverage(
         boxes,
         &request.frame.pose,
@@ -684,7 +1036,9 @@ fn background_image(
     );
     let size = [(x1 - x0).max(1) as usize, (y1 - y0).max(1) as usize];
     let mut raster = Raster::new([w as f32, h as f32], [x0 as f32, h as f32 - y1 as f32], size);
-    let light = request.reduced.then(|| model.lighter.last()).flatten();
+    raster.samples = request.samples;
+    raster.smooth = raster.samples == 2;
+    let light = (request.detail == Detail::Light).then(|| model.lighter.last()).flatten();
     raster.render_list(
         model,
         &request.frame,
@@ -706,6 +1060,7 @@ fn background_image(
     Answer {
         request,
         image,
+        midpoint: None,
         hits,
         grid,
         uv_rect,
@@ -724,6 +1079,7 @@ pub(crate) struct Status {
     pub camera_steps: u64,
     pub deviation_px: f32,
     pub worker_ms: f64,
+    detail: Option<Detail>,
     pub bytes: usize,
 }
 
@@ -733,20 +1089,24 @@ const STILL: Duration = Duration::from_millis(80);
 
 pub(super) struct Front {
     worker: Latest<Request, Answer>,
+    restarted: bool,
     pending: Option<Request>,
     ready: Option<Answer>,
     texture: Option<egui::TextureHandle>,
     last_move: Option<Instant>,
-    reduce: bool,
+    refining: bool,
+    motion: Preview,
     seq: u64,
     pub status: Status,
+    #[cfg(any(windows, test))]
+    native: Option<bool>,
 }
 
 impl Front {
     #[cfg(test)]
     pub(super) fn stalled(model: Arc<Model>, wait: std::sync::mpsc::Receiver<()>) -> Self {
         let mut front = Self::new(model.clone());
-        front.worker = Latest::start(move |request| {
+        front.worker = Latest::start(move |request, _| {
             let _ = wait.recv();
             background_image(
                 &model,
@@ -759,7 +1119,7 @@ impl Front {
         front
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os="macos", test))]
     pub fn direct(&mut self, pose: i64, current: i64, rate: f64, moving: bool) -> bool {
         if pose != current && (!moving || !recent_pose(pose, current, rate)) {
             return false;
@@ -770,7 +1130,7 @@ impl Front {
         self.status = Status {
             shown: true,
             direct: true,
-            exact: pose == current,
+            exact: pose == current && !moving,
             age_frames: pose.abs_diff(current),
             age_ms: if pose == current { 0. } else { pose.abs_diff(current) as f64 * 1000. / rate },
             sequence: self.seq,
@@ -780,6 +1140,20 @@ impl Front {
         self.pending = None;
         true
     }
+    #[cfg(any(windows, test))]
+    pub(super) fn use_native(&mut self, ready: bool, moving: bool) -> bool {
+        if !moving {
+            self.native = None;
+            return ready;
+        }
+        // A newly prepared device joins only at rest. Failure falls back immediately.
+        let active = self.native.get_or_insert(ready);
+        *active &= ready;
+        *active
+    }
+
+    pub(super) fn stopped(&self) -> bool { self.worker.thread.is_finished() }
+
     // Selection reads the last visible depth pass. Never reskin the atlas on a click.
     pub fn hit(&self, rect: Rect, at: Pos2, projection: Projection) -> Option<u16> {
         let answer = self.ready.as_ref()?;
@@ -803,7 +1177,12 @@ impl Front {
     pub fn new(model: Arc<Model>) -> Self {
         let mut prepared = None;
         let mut cache = Vertices::default();
-        let worker = Latest::start(move |request| {
+        let mut previous: Option<(Request, std::sync::Weak<ColorImage>)> = None;
+        let worker = Latest::start(move |request: Request, retry| {
+            if retry {
+                cache = Vertices::default();
+            }
+            cache.workers = request.detail.workers(cfg!(windows), retry);
             let (boxes, used) = prepared.get_or_insert_with(|| {
                 let mut used = vec![false; model.vertices.len()];
                 if let Some(light) = model.lighter.last() {
@@ -818,17 +1197,40 @@ impl Front {
                     .collect::<Vec<_>>();
                 (gpu::joint_boxes(&model), indices)
             });
-            background_image(&model, boxes, used, &mut cache, request)
+            let mut answer = background_image(&model, boxes, used, &mut cache, request);
+            // Ease only the sampling change. Never mix poses or camera positions.
+            let next = &answer.request;
+            if next.samples == 8 {
+                if let Some((last, weak)) = previous.take() {
+                    if last.exact(next) {
+                        if let Some(old) = weak.upgrade().filter(|p| p.size == answer.image.size) {
+                            let mut mid = (*answer.image).clone();
+                            for (x, y) in mid.pixels.iter_mut().zip(&old.pixels) {
+                                let channel = |k: usize| ((x[k] as u16 + y[k] as u16) / 2) as u8;
+                                *x = Color32::from_rgba_premultiplied(channel(0), channel(1), channel(2), channel(3));
+                            }
+                            answer.midpoint = Some(Arc::new(mid));
+                        }
+                    }
+                }
+            } else if next.samples == 2 && next.detail == Detail::Full {
+                previous = Some((next.clone(), Arc::downgrade(&answer.image)));
+            }
+            answer
         });
         Self {
             worker,
+            restarted: false,
             pending: None,
             ready: None,
             texture: None,
             last_move: None,
-            reduce: false,
+            refining: false,
+            motion: Preview::default(),
             seq: 0,
             status: Status::default(),
+            #[cfg(any(windows, test))]
+            native: None,
         }
     }
 
@@ -842,7 +1244,17 @@ impl Front {
         rate: f64,
         revision: Option<Revision>,
         playing: bool,
+        export: bool,
     ) -> bool {
+        if self.stopped() {
+            // The capture owner must see the failure before a replacement accepts work.
+            if export || self.restarted {
+                self.status = Status::default();
+                return false;
+            }
+            *self = Self::new(scene.renderer.model.clone());
+            self.restarted = true;
+        }
         let ppp = painter.ctx().pixels_per_point();
         let mut wanted = Request {
             file: scene.file_id,
@@ -854,24 +1266,39 @@ impl Front {
             rect,
             projection: Projection::new(view, rect),
             size: [rect.width(), rect.height()].map(|v| (v * ppp).round().max(1.) as usize),
-            reduced: false,
+            detail: Detail::Full,
+            samples: samples(8),
             sequence: self.seq + 1,
         };
         let now = Instant::now();
         let changed = self.pending.as_ref().is_some_and(|p| {
             p.same_scene(&wanted) && (p.projection != wanted.projection || p.index != wanted.index)
         });
-        if playing || changed {
+        if export {
+            self.last_move = None;
+        } else if playing || changed {
             self.last_move = Some(now);
         }
         let moving = self
             .last_move
             .is_some_and(|t| now.duration_since(t) < STILL);
-        if !moving {
+        let plain = LIGHT_CPU_MOTION && scene.renderer.four_views.load(Ordering::Relaxed);
+        if moving {
+            wanted.samples = samples(if plain { 1 } else { 2 });
+        } else {
             self.last_move = None;
         }
-        if let Some(done) = self.worker.take() {
+        if std::mem::take(&mut self.refining) {
+            if let (Some(texture), Some(answer)) = (&mut self.texture, &self.ready) {
+                texture.set_partial([0, 0], answer.image.clone(), egui::TextureOptions::NEAREST);
+            }
+        }
+        if let Some(mut done) = self.worker.take() {
             let req = &done.request;
+            // A slow picture can be too old to show. Its cost still counts.
+            if moving && req.samples == wanted.samples && req.same_scene(&wanted) {
+                self.motion.record(req.detail, done.elapsed);
+            }
             if req.same_scene(&wanted)
                 && (req.exact(&wanted)
                     || (moving
@@ -880,23 +1307,23 @@ impl Front {
                             || (req.same_pose(&wanted)
                                 && Arc::ptr_eq(&req.frame.paint, &wanted.frame.paint)))))
             {
-                if !req.reduced && (!moving || self.ready.is_none()) {
-                    self.reduce = done.elapsed > Duration::from_millis(2);
-                }
-                let sampling = if req.reduced {
+                let sampling = if req.detail != Detail::Full {
                     egui::TextureOptions::LINEAR
                 } else {
                     egui::TextureOptions::NEAREST
                 };
+                let image = if !moving && !export { done.midpoint.take() } else { None };
+                self.refining = image.is_some();
+                let image = image.unwrap_or_else(|| done.image.clone());
                 match &mut self.texture {
                     Some(texture) if texture.size() == done.image.size => {
-                        texture.set_partial([0, 0], done.image.clone(), sampling)
+                        texture.set_partial([0, 0], image, sampling)
                     }
-                    Some(texture) => texture.set(done.image.clone(), sampling),
+                    Some(texture) => texture.set(image, sampling),
                     None => {
                         self.texture = Some(painter.ctx().load_texture(
                             "anatomy layer",
-                            done.image.clone(),
+                            image,
                             sampling,
                         ))
                     }
@@ -904,21 +1331,24 @@ impl Front {
                 self.ready = Some(done);
             }
         }
-        wanted.reduced = moving && self.reduce;
+        if self.pending.as_ref().is_some_and(|p| !p.same_scene(&wanted)) {
+            self.motion = Preview::default();
+        }
+        if moving { wanted.detail = if plain { Detail::Light } else { self.motion.level }; }
         if !self
             .pending
             .as_ref()
-            .is_some_and(|p| p.exact(&wanted) && p.reduced == wanted.reduced)
+            .is_some_and(|p| p.exact(&wanted) && p.detail == wanted.detail && p.samples == wanted.samples)
         {
             if self.worker.offer(wanted.clone()) {
                 self.seq += 1;
                 self.pending = Some(wanted.clone());
             }
         }
-        let exact = self
+        let exact = !self.refining && (!moving || PROBE_SAMPLES.load(Ordering::Relaxed) != 0) && self
             .ready
             .as_ref()
-            .is_some_and(|a| !a.request.reduced && a.request.exact(&wanted) && a.request.index == index);
+            .is_some_and(|a| a.request.detail == Detail::Full && a.request.samples == wanted.samples && a.request.exact(&wanted) && a.request.index == index);
         if !exact {
             painter.ctx().request_repaint_after(Duration::from_millis(4));
         }
@@ -966,6 +1396,7 @@ impl Front {
             camera_steps: self.seq.saturating_sub(req.sequence),
             deviation_px: deviation,
             worker_ms: answer.elapsed.as_secs_f64() * 1000.,
+            detail: Some(req.detail),
             bytes: answer.image.pixels.len() * 4 + std::mem::size_of_val(&answer.hits[..]),
         };
         true

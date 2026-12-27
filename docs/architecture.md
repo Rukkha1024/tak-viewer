@@ -24,3 +24,15 @@
 
 <!-- public-save-v0.131 -->
 저장하는 동안의 편집 상태는 `app/edit/save_state.rs`가 맡아요. 확인하는 시험은 `app/edit/integration_tests/timing_probe.rs`, `app/tests/label_assignment/scene_marker_menu/save_during_edit.rs`, `app/tests/label_assignment/ux_fixes/save_conflicts.rs`에 있어요.
+
+<!-- public-anatomy-motion -->
+| 몸 그림 파일 | 하는 일 |
+|---|---|
+| `anatomy/cpu/bands.rs` | 화면을 가로로 나눠 그리기 |
+| `anatomy/cpu/coverage.rs` | 윤곽의 색과 선택할 깊이 계산 |
+| `anatomy/cpu/parity.rs` | 색과 깊이, 선택과 미리보기 검사 |
+| `anatomy/gpu/budget.rs` | 전체 화면 시간에 맞춰 윤곽 처리 선택 |
+| `anatomy/gpu/multi.rs` | 한 화소에서 여러 점을 그리기 |
+| `anatomy/offscreen/egl.rs` | 리눅스에서 창 없이 검사 |
+| `anatomy/probe/paired.rs` | 같은 움직임을 번갈아 그려 비교 |
+| `anatomy/probe/quality.rs` | 기준 그림과 비교 그림 만들기 |

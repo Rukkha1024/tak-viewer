@@ -266,7 +266,7 @@ pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
         let model = &renderer.model;
         for (i, s) in model.structures.iter().enumerate() {
             let cell = s.cell as usize;
-            if model.filler_cells[cell] && !model.lower_cells[cell] && renderer.contacts.get(i).is_some_and(|near| {
+            if model.filler_cells[cell] && !model.lower_cells[cell] && renderer.neighbors(i).is_some_and(|near| {
                 near.iter().any(|k| display.hidden.contains(k) && matches!(model.structures[*k].group.as_str(), "neck" | "traps"))
             }) {
                 paints[i].visible = false;
@@ -294,7 +294,7 @@ pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
     if !display.xray && !display.hidden.is_empty() {
         let paints = std::sync::Arc::make_mut(&mut frame.paint);
         for &hidden in display.hidden.iter() {
-            if let Some(neighbors) = renderer.contacts.get(hidden) {
+            if let Some(neighbors) = renderer.neighbors(hidden) {
                 for &i in neighbors {
                     if paints[i].visible && renderer.model.structures[i].layer != Layer::Bones {
                         paints[i].rgba[3] = renderer.model.shown_alone;

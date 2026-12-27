@@ -9,7 +9,75 @@ fn finish_fades_at_once(ctx: &egui::Context) {
     ctx.style_mut(|style| style.animation_time = 0.0);
 }
 
+#[derive(PartialEq)]
+struct ShotView {
+    file: usize,
+    frame: i64,
+    camera: Camera,
+    rect: egui::Rect,
+    scale: f32,
+    size: [usize; 2],
+    body: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Readback {
+    expected: Option<ShotView>,
+    pub painted: Option<u64>,
+    attempts: u8,
+    sent: u64,
+}
+
+const SAVE_FAILED: &str = "캡처 그림 저장 작업이 멈췄어요.";
+
 impl TakViewerApp {
+    fn shot_view(&self, ctx: &egui::Context) -> ShotView {
+        let v = self.view();
+        let scale = ctx.pixels_per_point();
+        let size = ctx.screen_rect().size();
+        ShotView {
+            file: v.file_id, frame: v.pb.frame, camera: v.cam, rect: v.scene_rect, scale,
+            size: [size.x, size.y].map(|n| (n * scale).round() as usize),
+            body: self.settings.scene.anatomy && (v.shown[0] || !v.has_overlays())
+                && v.anatomy.as_ref().is_some_and(|a| a.frame.layer_visible.iter().any(|&on| on)),
+        }
+    }
+
+    fn request_picture(&mut self, ctx: &egui::Context) {
+        let mut view = self.shot_view(ctx);
+        if let Some(first) = &self.readback.expected {
+            // A resize can change framing. Never silently change the subject or drop its body.
+            view.file = first.file;
+            view.frame = first.frame;
+            view.body = first.body;
+            if first.rect == view.rect { view.camera = first.camera; }
+        }
+        self.readback.expected = Some(view);
+        self.readback.painted = None;
+        self.readback.sent = ctx.cumulative_pass_nr();
+        self.readback.attempts += 1;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+    }
+
+    // The window reads a subsequent paint. Headless reads the requesting paint.
+    fn accept_picture(&mut self, ctx: &egui::Context, size: [usize; 2]) -> bool {
+        let actual = self.shot_view(ctx);
+        let valid = self.readback.expected.as_ref() == Some(&actual) && size == actual.size
+            && (!actual.body || (self.readback.painted == ctx.cumulative_pass_nr().checked_sub(1)
+                && !self.waiting_for_anatomy_picture(ctx) && !self.body_painter_stopped(ctx)));
+        if valid { self.readback = Readback::default(); }
+        valid
+    }
+
+    fn picture_expired(&self, ctx: &egui::Context) -> bool {
+        ctx.cumulative_pass_nr().saturating_sub(self.readback.sent) > 4
+    }
+
+    fn body_painter_stopped(&self, ctx: &egui::Context) -> bool {
+        self.settings.scene.anatomy && !crate::anatomy::cpu_capture(ctx)
+            && self.view().anatomy.as_ref().is_some_and(|a| a.painter_stopped())
+    }
+
     fn waiting_for_anatomy_picture(&self, ctx: &egui::Context) -> bool {
         if !self.settings.scene.anatomy { return false; }
         let v = self.view();
@@ -29,6 +97,18 @@ impl TakViewerApp {
             return;
         }
         let shot_image = ctx.input(|i| pixels::first_screenshot(&i.raw.events));
+        if auto.stage >= 7 && (shot_image.as_ref().is_some_and(|img| !self.accept_picture(ctx, img.size))
+            || (shot_image.is_none() && self.picture_expired(ctx))) {
+            self.shot_regions = None;
+            if self.readback.attempts >= 3 {
+                eprintln!("{SAVE_FAILED}");
+                self.finish_command(ctx, false);
+            } else {
+                self.auto.as_mut().unwrap().stage = 6;
+                ctx.request_repaint();
+            }
+            return;
+        }
         if let (Some(img), true) = (shot_image, auto.stage >= 7) {
             let regions = self.shot_regions.take().unwrap_or_default();
             let ppp = ctx.pixels_per_point();
@@ -47,6 +127,11 @@ impl TakViewerApp {
             let v=&self.views[k]; v.analog_work_pending() || (v.emg_requested && v.data.as_ref().is_some_and(|d|d.emg_pending))
                 || v.lanes.preparing() || v.graph.preparing() || v.filters.lock().unwrap().devices.values().any(|device|device.pending())
         });
+        if self.body_painter_stopped(ctx) {
+            eprintln!("그림 저장 작업이 멈췄어요.");
+            self.finish_command(ctx, false);
+            return;
+        }
         let anatomy_wait = auto.stage > 0 && self.waiting_for_anatomy_picture(ctx);
         if waiting || processing_wait || anatomy_wait || (auto.stage > 0 && self.body_waiting())
             || self.workspace.is_loading() || self.explorer.progress.has_work()
@@ -239,7 +324,7 @@ impl TakViewerApp {
                 if auto.output.needs_regions() || auto.output.size.is_some() {
                     self.shot_regions = Some(crate::pictures::shot_output::Regions::begin(ctx.pixels_per_point()));
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                self.request_picture(ctx);
                 next.stage = 7;
             }
             _ => {}
@@ -274,6 +359,7 @@ impl TakViewerApp {
         });
         run.request = self.action_request("capture_request", "Save Captures", || serde_json::Value::Null);
         self.capture = Some(run);
+        self.readback = Readback::default();
     }
 
     fn finish_command(&mut self, ctx: &egui::Context, success: bool) {
@@ -300,7 +386,21 @@ impl TakViewerApp {
         true
     }
 
+    fn restore_capture(&mut self, run: &CaptureRun, now: f64) {
+        self.history.quiet_all = true;
+        let v = self.view_mut();
+        if let Some(c) = run.restore_cam {
+            v.cam = c;
+        }
+        if let Some(f) = run.restore_frame {
+            v.pb.set_frame(f, now);
+        }
+    }
+
     fn fail_capture(&mut self, ctx: &egui::Context, run: &CaptureRun, msg: String) {
+        self.restore_capture(run, ctx.input(|i| i.time));
+        ctx.request_repaint();
+        self.readback = Readback::default();
         self.action_log.result(&run.request, "capture", "Could not save captures", ||
             serde_json::json!({"saved":false, "reason":msg}));
         if run.plan.exit_when_done {
@@ -348,13 +448,22 @@ impl TakViewerApp {
             return;
         }
         let shot_image = ctx.input(|i| pixels::first_screenshot(&i.raw.events));
-        if let (Some(img), 5) = (shot_image, run.stage) {
-            self.store_capture_shot(ctx, &mut run, img);
-            run.index += 1;
-            run.stage = 0;
-            if run.pending_image.is_some() {
-                self.capture = Some(run);
-                return;
+        if run.stage == 5 {
+            let received = shot_image.is_some();
+            if let Some(img) = shot_image.filter(|img| self.accept_picture(ctx, img.size)) {
+                self.store_capture_shot(ctx, &mut run, img);
+                run.index += 1;
+                run.stage = 0;
+                if run.pending_image.is_some() {
+                    self.capture = Some(run);
+                    return;
+                }
+            } else if received || self.picture_expired(ctx) {
+                if self.readback.attempts >= 3 {
+                    self.fail_capture(ctx, &run, SAVE_FAILED.into());
+                    return;
+                }
+                run.stage = 0;
             }
         }
         if !run.started {
@@ -365,6 +474,10 @@ impl TakViewerApp {
             }
             self.capture = Some(run);
             ctx.request_repaint();
+            return;
+        }
+        if self.body_painter_stopped(ctx) {
+            self.fail_capture(ctx, &run, "캡처 그림 저장 작업이 멈췄어요.".into());
             return;
         }
         if self.body_waiting_for(self.active) || (run.stage > 0 && self.waiting_for_anatomy_picture(ctx)) {
@@ -383,7 +496,7 @@ impl TakViewerApp {
             }
             1..=3 => run.stage += 1,
             4 => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                self.request_picture(ctx);
                 run.stage = 5;
             }
             _ => {}
@@ -526,8 +639,7 @@ impl TakViewerApp {
     }
 
     fn finish_capture(&mut self, ctx: &egui::Context, mut run: CaptureRun, now: f64) {
-        // Frames and camera come back to where they were: no action.
-        self.history.quiet_all = true;
+        self.restore_capture(&run, now);
         let data = self.view().data.clone();
         if run.plan.exit_when_done {
             self.command_output = Some(work_queue::spawn(ctx, move || {
@@ -549,13 +661,6 @@ impl TakViewerApp {
         self.log_action_from(self.result_source(&run.request), "capture", "Finished saving captures", || serde_json::json!({
             "folder": run.out_dir.as_deref().map(action_queue::path_text), "saved": !run.output_failed, "pictures": run.records.len(),
         }));
-        let v = self.view_mut();
-        if let Some(c) = run.restore_cam {
-            v.cam = c;
-        }
-        if let Some(f) = run.restore_frame {
-            v.pb.set_frame(f, now);
-        }
         self.capture_done = Some((run.out_dir.clone(), lines));
     }
 }

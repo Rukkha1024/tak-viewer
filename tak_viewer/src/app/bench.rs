@@ -152,7 +152,6 @@ impl TakViewerApp {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_drag_panels(&mut self, static_path: PathBuf, xray: bool) {
         for pane in Pane::PANELS {
             self.show_pane(pane);
@@ -163,22 +162,26 @@ impl TakViewerApp {
         self.choose_body_static(self.active, static_path);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_anatomy_enabled(&mut self, enabled: bool) {
         self.settings.scene.anatomy = enabled;
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_anatomy_play(&mut self, playing: bool, now: f64) {
         for k in self.open_views() {
             if playing { self.views[k].pb.play(now); } else { self.views[k].pb.pause(); }
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_frame_index(&self) -> i64 { self.view().pb.frame }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn bench_body(&self) -> Option<&crate::anatomy::SceneFrame> {
+        self.view().anatomy.as_ref()
+    }
+
+    pub(crate) fn bench_camera(&mut self, cam: Camera) {
+        self.views[self.active].cam = cam;
+    }
+
     pub(crate) fn bench_anatomy_graph(&mut self, now: f64) {
         for slot in self.open_views() {
             let v = &mut self.views[slot];
@@ -187,7 +190,6 @@ impl TakViewerApp {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn bench_anatomy_frame(&self) -> Result<(egui::Rect, Camera, crate::anatomy::Status), String> {
         if let Some(error) = self.anatomy.driver.as_ref().and_then(|d| d.error.as_ref()) {
             return Err(error.clone());

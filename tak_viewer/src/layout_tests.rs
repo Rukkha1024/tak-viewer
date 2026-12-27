@@ -802,6 +802,7 @@ fn action_jobs_keep_their_request() {
     // Only these internal workers are covered by an owning request or
     // maintain caches, render frames or run infrastructure without an action.
     let mut internal = BTreeSet::from([
+        ("anatomy/cpu.rs", "Latest"), // Disposable frame and device work. CaptureRun owns save requests.
         ("anatomy/driver.rs", "Work"), ("anatomy/driver.rs", "GapWorker"),
         ("anatomy/driver.rs", "PoseJob"), ("anatomy/offscreen.rs", "Connection"),
         ("anatomy/offscreen.rs", "Share"),
@@ -857,6 +858,26 @@ fn action_jobs_keep_their_request() {
 #[test]
 fn root_names() {
     check(audit().names.clone());
+}
+
+#[test]
+fn anatomy_source_files_have_architecture_rows() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let guide = fs::read_to_string(root.join("../docs/architecture.md")).unwrap();
+    for path in [
+        "anatomy/cpu/bands.rs",
+        "anatomy/cpu/coverage.rs",
+        "anatomy/cpu/parity.rs",
+        "anatomy/gpu/budget.rs",
+        "anatomy/gpu/multi.rs",
+        "anatomy/offscreen/egl.rs",
+        "anatomy/probe/paired.rs",
+        "anatomy/probe/quality.rs",
+    ] {
+        assert!(root.join("src").join(path).is_file(), "missing {path}");
+        let prefix = format!("| `{path}` |");
+        assert_eq!(guide.lines().filter(|line| line.starts_with(&prefix)).count(), 1, "{path}");
+    }
 }
 
 #[test]

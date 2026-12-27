@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.132.0 — 2026-12-27
+
+- Smooth body outlines at rest and in saved pictures. Thin fingers no longer break into dots. On Windows, the viewer measures how much smoothing adds to the whole frame and uses it in motion only below 10%.
+- Draw the body on the graphics card from the first picture, also when you press play at once.
+- Without a graphics card, one large view shows the moving body in time more often. Four visible views keep the lighter moving picture.
+- Keep dragging beyond the view while the button stays down. Stop on lost focus or pointer loss. Match X-ray picking to the visible layer.
+- Check the pose, size and body before saving a picture. Retry a failed draw once and restore the previous view and frame if the retry fails.
+
 ## v0.131.0 — 2026-12-27
 
 - Restore the file from the selected deletion even when another file had the same name. Refuse a reused home trash record or an occupied destination. Keep failed restores available for retry.

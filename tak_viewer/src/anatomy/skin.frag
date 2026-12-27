@@ -6,11 +6,9 @@ uniform vec3 camera_axes[3];
 uniform vec3 eye;
 uniform float pixel;
 uniform bool ortho;
-in vec3 v_position, v_normal, v_look;
+uniform bool tag_cells;
+centroid in vec3 v_position, v_normal, v_look;
 in float v_near;
-#ifdef GAPS
-in float missing;
-#endif
 flat in int cell;
 out vec4 out_color;
 
@@ -24,9 +22,6 @@ void main() {
     vec4 base = texelFetch(palette_tex, ivec2(0,cell),0);
     vec4 flags = texelFetch(palette_tex, ivec2(1,cell),0);
     int layer = int(flags.x);
-#ifdef GAPS
-    if (missing > 0.000001) discard;
-#endif
 
     mat3 axes = mat3(camera_axes[0], camera_axes[1], camera_axes[2]);
     vec3 n = v_normal / max(length(v_normal), 1e-10);
@@ -64,5 +59,8 @@ void main() {
     float groove = exp(-abs(seam) / 0.0080) * (0.2 + 0.8 * firm) * (0.3 + 0.7 * close);
     float edge = max(2.0 * strength - 1.0, 0.0);
     c *= (1.0 - edge * (bone ? 0.40 : 0.66) * line) * (1.0 - edge * (bone ? 0.25 : 0.48) * groove);
-    out_color = vec4(srgb(1.22 * c / (1.0 + 0.40 * c)), 1.0);
+    // The opaque layer has no fractional alpha. Reserve zero for empty space.
+    // A repeated tag can only leave a step between those two cells untouched.
+    float tag = tag_cells ? float(1 + cell % 255) / 255.0 : 1.0;
+    out_color = vec4(srgb(1.22 * c / (1.0 + 0.40 * c)), tag);
 }

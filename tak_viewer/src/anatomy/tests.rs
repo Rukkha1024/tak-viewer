@@ -288,7 +288,11 @@ fn crossing_triangles_depth_clip_pick_gl_2x() {
     let ctx = egui::Context::default();
     let output = draw(&ctx, &renderer, &frame);
     gl.draw(&ctx, output);
-    verify(&gl.image());
+    let image = gl.image();
+    verify(&image);
+    // A blue or red face on black must have a band of fractional coverage.
+    let edge = image.pixels.iter().filter(|p| (6..100).contains(&p.r().max(p.b())) && p.g() < 6);
+    assert!(edge.count() > 80);
     if let Some(gpu) = renderer.gpu.lock().unwrap().take() {
         unsafe {
             gpu.destroy(&gl.gl);
@@ -384,6 +388,74 @@ fn anatomy_wider_rest_surface_is_drawn_and_picked_in_both_panes() {
     if let Some(gpu) = renderer.gpu.lock().unwrap().take() {
         unsafe { gpu.destroy(&gl.gl); }
     };
+}
+
+#[test]
+fn v1_no_tab_count_or_zero_delta_switch() {
+    let (r, _) = crossing();
+    let mut front = cpu::Front::new(r.model.clone());
+    assert!(!front.use_native(false, true));
+    assert!(!front.use_native(true, true)); // Held, no delta, device now ready.
+    assert!(front.use_native(true, false));
+    assert!(front.use_native(true, true));
+    assert!(!front.use_native(false, true));
+    assert!(!front.use_native(true, true));
+}
+
+#[test]
+fn v1_relative_cost_rejects_even_below_eight_ms() {
+    assert_eq!(gpu::budget::same_frame([3., 6., 6.]), 1);
+    assert_eq!(gpu::budget::same_frame([3., 3.1, 3.2]), 4);
+    assert_eq!(gpu::budget::same_frame([8., 8.1, 8.2]), 1);
+    assert_eq!(gpu::budget::same_frame([10., 11., 12.]), 0);
+}
+
+#[test]
+fn v1_worker_retries_after_panic() {
+    let mut fail = true;
+    let worker = cpu::Latest::start(move |n: usize, retry| {
+        assert!(!std::mem::take(&mut fail), "injected helper failure");
+        assert!(retry);
+        n
+    });
+    while !worker.offer(42) { std::thread::yield_now(); }
+    let start = std::time::Instant::now();
+    while worker.take() != Some(42) {
+        assert!(start.elapsed().as_secs() < 2, "lost pending picture");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn full_resolution_sampling_has_no_window_size_rule() {
+    assert_eq!(gpu::budget::same_frame([5., 5.5, 5.5]), 1);
+    assert_eq!(gpu::budget::same_frame([5., 5.4, 5.5]), 2);
+    assert_eq!(gpu::budget::same_frame([5., 5.4, f64::INFINITY]), 2);
+}
+
+#[test]
+fn sloped_body_has_partial_coverage_and_preserves_center_picks() {
+    let (renderer, frame) = crossing();
+    let pane = Rect::from_min_size(Pos2::ZERO, vec2(160., 160.));
+    let view = camera(Preset::Front).view(pane);
+    let picture = renderer.image(&frame, &view, pane, [160, 160]);
+    let mut inside = 0;
+    let mut outside = 0;
+    for (i, p) in picture.pixels.iter().enumerate() {
+        if (1..255).contains(&p.a()) {
+            assert!(p.r().max(p.g()).max(p.b()) <= p.a());
+            let pos = pos2((i % 160) as f32 + 0.5, (i / 160) as f32 + 0.5);
+            let hit = renderer.pick(&frame, &view, pane, pos);
+            // A subpixel sliver can hit the center with less than half coverage.
+            if let Some(part) = hit {
+                inside += 1;
+                assert_eq!(part, if pos.x < 80. { "red" } else { "blue" });
+            } else {
+                outside += 1;
+            }
+        }
+    }
+    assert!(inside > 40 && outside > 40, "{inside} inside, {outside} outside");
 }
 
 #[test]
@@ -588,63 +660,68 @@ fn lighter_lists_look_like_the_full_surface() {
             let camera = Camera { pivot: v3(0., 0.9, 0.), distance, ..camera(preset) };
             for mode in [Mode::Solid, Mode::Xray] {
                 frame.mode = mode;
-                let mut level = 0;
-                let [a, b] = [&full, &light].map(|model| {
-                    let timings = Arc::new(Mutex::new(Vec::new()));
-                    let renderer = Renderer::with_timings(model.clone(), Some(timings.clone()));
-                    let ctx = egui::Context::default();
-                    let interactive = !model.lighter.is_empty();
-                    let scene = SceneFrame {
-                        renderer: renderer.clone(), file_id: 1, frame_index: 0, frame: frame.clone(),
-                        original: frame.clone(), decoration: None, pick_name: None,
-                    };
-                    let start = std::time::Instant::now();
-                    loop {
-                        let input = egui::RawInput { screen_rect: Some(pane), ..Default::default() };
-                        let output = ctx.run(input, |ctx| {
-                            let painter = ctx.layer_painter(egui::LayerId::background());
-                            if interactive {
-                                scene.paint_live(&painter, &camera.view(pane), pane, 0, 100., None, false);
-                            } else {
-                                renderer.paint(&painter, &frame, &camera.view(pane), pane);
-                            }
-                        });
-                        gl.draw(&ctx, output);
-                        if !interactive || scene.status().exact { break; }
-                        assert!(start.elapsed().as_secs() < 10, "worker picture did not arrive");
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                // Compare the same sample pattern on both sides. The GPU may
+                // expose only four samples while the CPU resolves eight.
+                for software in [false,true] {
+                    let mut level = 0;
+                    let [a, b] = [&full, &light].map(|model| {
+                        let timings = Arc::new(Mutex::new(Vec::new()));
+                        let renderer = Renderer::with_timings(model.clone(), Some(timings.clone()));
+                        let ctx = egui::Context::default();
+                        if software { use_cpu(&ctx); }
+                        let interactive = software && !model.lighter.is_empty();
+                        let scene = SceneFrame {
+                            renderer: renderer.clone(), file_id: 1, frame_index: 0, frame: frame.clone(),
+                            original: frame.clone(), decoration: None, pick_name: None,
+                        };
+                        let start = std::time::Instant::now();
+                        loop {
+                            let input = egui::RawInput { screen_rect: Some(pane), ..Default::default() };
+                            let output = ctx.run(input, |ctx| {
+                                let painter = ctx.layer_painter(egui::LayerId::background());
+                                if interactive {
+                                    scene.paint_live(&painter, &camera.view(pane), pane, 0, 100., None, false, false);
+                                } else {
+                                    renderer.paint(&painter, &frame, &camera.view(pane), pane);
+                                }
+                            });
+                            gl.draw(&ctx, output);
+                            if !interactive || scene.status().exact { break; }
+                            assert!(start.elapsed().as_secs() < 10, "worker picture did not arrive");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        if !software { level = timings.lock().unwrap()[0].level; }
+                        if interactive { assert!(scene.status().exact); }
+                        let image = gl.image();
+                        if let Some(gpu) = renderer.gpu.lock().unwrap().take() {
+                            unsafe { gpu.destroy(&gl.gl) };
+                        }
+                        image
+                    });
+                    seen.insert(level);
+                    let (mut both, mut either, mut sum, mut far) = (0usize, 0usize, 0f64, 0usize);
+                    for (p, q) in a.pixels.iter().zip(&b.pixels) {
+                        let (on_a, on_b) = (*p != Color32::BLACK, *q != Color32::BLACK);
+                        either += usize::from(on_a || on_b);
+                        if on_a && on_b {
+                            both += 1;
+                            let delta = p.to_array()[..3].iter().zip(&q.to_array()[..3]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                            sum += delta as f64;
+                            far += usize::from(delta > 40);
+                        }
                     }
-                    if !interactive { level = timings.lock().unwrap()[0].level; }
-                    else { assert!(scene.status().exact); }
-                    let image = gl.image();
-                    if let Some(gpu) = renderer.gpu.lock().unwrap().take() {
-                        unsafe { gpu.destroy(&gl.gl) };
+                    let (outline, mean, far) = (both as f64 / either as f64, sum / both as f64, far as f64 / both as f64);
+                    println!("level {level} {size:?} {distance} m {preset:?} {mode:?}: outline {:.3} %, mean {mean:.2}/255, over 40: {:.3} %",
+                        outline * 100., far * 100.);
+                    if let Ok(out) = std::env::var("ANATOMY_LEVEL_PICTURES") {
+                        for (name, image) in [("full", &a), ("light", &b)] {
+                            let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                            let file = format!("{out}/{}x{}_{distance}_{preset:?}_{mode:?}_{software}_{name}.png", size[0], size[1]);
+                            crate::pictures::shot::save_png(std::path::Path::new(&file), size[0], size[1], &rgba).unwrap();
+                        }
                     }
-                    image
-                });
-                seen.insert(level);
-                let (mut both, mut either, mut sum, mut far) = (0usize, 0usize, 0f64, 0usize);
-                for (p, q) in a.pixels.iter().zip(&b.pixels) {
-                    let (on_a, on_b) = (*p != Color32::BLACK, *q != Color32::BLACK);
-                    either += usize::from(on_a || on_b);
-                    if on_a && on_b {
-                        both += 1;
-                        let delta = p.to_array()[..3].iter().zip(&q.to_array()[..3]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-                        sum += delta as f64;
-                        far += usize::from(delta > 40);
-                    }
+                    assert!(outline > 0.99 && mean <= 2.5, "level {level} {preset:?} {mode:?}: outline {outline}, mean {mean}");
                 }
-                let (outline, mean, far) = (both as f64 / either as f64, sum / both as f64, far as f64 / both as f64);
-                println!("level {level} {size:?} {distance} m {preset:?} {mode:?}: outline {:.3} %, mean {mean:.2}/255, over 40: {:.3} %",
-                    outline * 100., far * 100.);
-                if let Ok(out) = std::env::var("ANATOMY_LEVEL_PICTURES") {
-                    for (name, image) in [("full", &a), ("light", &b)] {
-                        let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-                        let file = format!("{out}/{}x{}_{distance}_{preset:?}_{mode:?}_{name}.png", size[0], size[1]);
-                        crate::pictures::shot::save_png(std::path::Path::new(&file), size[0], size[1], &rgba).unwrap();
-                    }
-                }
-                assert!(outline > 0.99 && mean <= 2.5, "level {level} {preset:?} {mode:?}: outline {outline}, mean {mean}");
             }
         }
     }
@@ -668,11 +745,12 @@ fn moving_picture_fits_a_widened_body_as_well() {
         let [normal, widened] = [&atlas, &wide].map(|full| {
             let mut light = full.clone();
             light.indices = light.lighter.last().unwrap().indices.clone();
+            // Compare the same center samples as before fractional coverage.
             let [a, b] = [full, &light].map(|model| {
-                cpu::image(model, &Frame::new(model, Arc::new(Pose::rest(model))), projection, size)
+                cpu::center_hits(model, &Frame::new(model, Arc::new(Pose::rest(model))), projection, size)
             });
-            let count = |test: fn(bool, bool) -> bool| a.pixels.iter().zip(&b.pixels)
-                .filter(|(a, b)| test(a.a() > 0, b.a() > 0)).count() as f64;
+            let count = |test: fn(bool, bool) -> bool| a.iter().zip(&b)
+                .filter(|(a, b)| test(a.is_some(), b.is_some())).count() as f64;
             count(|a, b| a && b) / count(|a, b| a || b)
         });
         println!("moving outline {preset:?}: atlas {normal:.4}, widened {widened:.4}");
@@ -694,6 +772,18 @@ fn motion_budget_and_idle_refinement() {
     assert_eq!(motion.detail(t + Duration::from_millis(75), false), 2);
     assert_eq!(motion.detail(t + Duration::from_millis(101), false), 0);
     assert_eq!(motion.detail(t + Duration::from_millis(102), false), 0);
+}
+
+#[test]
+fn device_can_start_before_contacts_but_visible_scene_has_them() {
+    let (reference, _) = crossing();
+    let mut early = None;
+    let renderer = Renderer::prepare(reference.model.clone(), None, |r| {
+        assert!(r.contacts.get().is_none());
+        early = Some(Arc::downgrade(r));
+    });
+    assert!(Arc::ptr_eq(&early.unwrap().upgrade().unwrap(), &renderer));
+    assert_eq!(renderer.contacts.get().unwrap().len(), renderer.model.structures.len());
 }
 
 #[test]
@@ -720,7 +810,7 @@ fn stalled_painter_never_owns_the_front_or_shutdown() {
     let (entered, started) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let (done, stopped) = mpsc::channel();
-    let worker = cpu::Latest::start(move |i: usize| {
+    let worker = cpu::Latest::start(move |i: usize, _| {
         entered.send(i).unwrap();
         wait.recv().unwrap();
         i

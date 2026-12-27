@@ -259,6 +259,8 @@ impl Pace {
     }
 }
 struct Work {
+    #[cfg(windows)]
+    early: Arc<OnceLock<(std::sync::Weak<Renderer>, Frame)>>,
     key: Key,
     cancel: Arc<AtomicBool>,
     request: Arc<AtomicI64>,
@@ -538,6 +540,8 @@ impl Driver {
             let _ = tx.send(());
         });
         let work = Work {
+            #[cfg(windows)]
+            early: Arc::default(),
             key: (1, None), cancel, thread, request: Default::default(), reverse: Default::default(),
             pace: Default::default(), gaps_enabled: Default::default(),
             ready: Default::default(), error: Default::default(),
@@ -633,6 +637,21 @@ impl Driver {
             w.thread.thread().unpark();
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn prime_device(&self, view: &View, ctx: &egui::Context, start: Instant) {
+        if super::probe::DIRECT.load(Ordering::Relaxed) { return; }
+        let Some(w) = self.work.as_ref().filter(|w| w.key == key(view) && !w.cancel.load(Ordering::Acquire)) else { return };
+        let Some((weak, frame)) = w.early.get() else { return };
+        let Some(renderer) = weak.upgrade() else { return };
+        if renderer.gpu.try_lock().is_ok_and(|g| g.is_none()) {
+            let rect = view.scene_rect;
+            super::gpu::Trial::measure(&renderer, ctx, frame, view.cam.view(rect), rect, start);
+            if w.ready.try_lock().is_ok_and(|r| r.is_none()) {
+                ctx.request_repaint_after(Duration::from_millis(3));
+            }
+        }
+    }
+
     pub fn update(&mut self, view: &mut View, ctx: &egui::Context, static_lookup: StaticLookup, show_gaps: bool) {
         let key = key(view);
         let frame = view.pb.frame;
@@ -742,6 +761,10 @@ impl Driver {
         let config = CONFIG.get();
         let skeleton = view.chosen_skeleton().map(str::to_owned);
         let known: Vec<_> = self.saved.values().cloned().collect();
+        #[cfg(windows)]
+        let early = Arc::new(OnceLock::new());
+        #[cfg(windows)]
+        let signal = early.clone();
         let worker = thread::spawn(move || {
             // Poses and lines are drawn when ready. The window comes first.
             #[cfg(windows)]
@@ -782,13 +805,26 @@ impl Driver {
                     return;
                 }
             };
-            let renderer = reuse.map(|person| person.renderer.clone())
-                .unwrap_or_else(|| Renderer::new(prepared.calibration.subject.model.clone()));
+            let store = Arc::new(Store::new(prepared.first, prepared.frames.len(), rate));
+            let renderer = reuse.map(|person| person.renderer.clone()).unwrap_or_else(|| {
+                Renderer::prepare(prepared.calibration.subject.model.clone(), None, |_renderer| {
+                    #[cfg(windows)]
+                    if super::gpu::device_available() && !config.is_some_and(|c| c.capture) && !cancelled() {
+                        let index = r.load(Ordering::Acquire);
+                        if !(prepared.first..prepared.first + prepared.frames.len() as i64).contains(&index) { return; }
+                        let at = Instant::now();
+                        let (frame, fitted) = complete_profiled(&prepared, index, &_renderer.catalog, || {}, || {});
+                        store.keep(&ReadyFrame { index, frame: frame.clone(), elapsed: ms_since(at),
+                            gaps: Arc::default(), head_beyond_neck_m: fitted.head_beyond_neck_m });
+                        let _ = signal.set((Arc::downgrade(_renderer), frame));
+                        ctx.request_repaint();
+                    }
+                })
+            });
             let surface = reuse.map(|person| person.surface.clone()).unwrap_or_default();
             drop(known);
             let setup_ms = ms_since(start);
             let capture = config.is_some_and(|c| c.capture);
-            let store = Arc::new(Store::new(prepared.first, prepared.frames.len(), rate));
             *out.lock().unwrap() = Some(Ready {
                 store: store.clone(),
                 person: Person {
@@ -801,6 +837,9 @@ impl Driver {
                 },
                 frames: Arc::default(),
             });
+            // The requested pose can already be cached, so the pose workers
+            // may never finish another copy that would wake the window.
+            if store.get(r.load(Ordering::Acquire)).is_some() { ctx.request_repaint(); }
             let count = prepared.frames.len() as i64;
             if count == 0 {
                 return;
@@ -827,6 +866,8 @@ impl Driver {
         });
         self.error = None;
         self.work = Some(Work {
+            #[cfg(windows)]
+            early,
             key,
             cancel,
             request,

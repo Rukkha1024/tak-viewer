@@ -316,6 +316,8 @@ impl Drop for GraphFrame {
 impl TakViewerApp {
     /// One UI frame. Called by the window backend (`eframe::App::update`) and by `--headless`.
     pub fn frame(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        let anatomy_start = std::time::Instant::now();
         self.action_log.tab_source = None;
         self.log_frame_begin(ctx);
         if self.orbit_frame(ctx) {
@@ -522,7 +524,10 @@ impl TakViewerApp {
             if self.auto.is_none() && self.capture.is_none() && self.settings.scene.anatomy {
                 let v = self.view();
                 if let Some(scene) = &v.anatomy {
-                    scene.measure_device(ctx, v.cam.view(v.scene_rect), v.scene_rect);
+                    scene.measure_device(ctx, v.cam.view(v.scene_rect), v.scene_rect, anatomy_start,
+                        dock::visible_view_count(&self.dock) >= 4);
+                } else if let Some(driver) = &self.anatomy.driver {
+                    driver.prime_device(v, ctx, anatomy_start);
                 }
             }
         }

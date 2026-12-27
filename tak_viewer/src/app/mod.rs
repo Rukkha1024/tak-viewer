@@ -225,6 +225,7 @@ pub struct TakViewerApp {
     /// A view's floating graph asked for the GRAPH pane this frame (applied after drawing).
     graph_to_panel: bool,
     auto: Option<AutoShot>,
+    readback: pictures::Readback,
     shot_regions: Option<crate::pictures::shot_output::Regions>,
     command_output: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     label_shot: label_shot::Progress,
@@ -533,6 +534,7 @@ impl TakViewerApp {
             comment_types: Default::default(),
             graph_to_panel: false,
             auto,
+            readback: Default::default(),
             shot_regions: None,
             command_output: None,
             label_shot: label_shot::Progress::default(),
@@ -729,6 +731,7 @@ impl eframe::App for TakViewerApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        input::scene_modes::cancel_lost_drag(ctx, raw);
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
         #[cfg(any(windows, test))]

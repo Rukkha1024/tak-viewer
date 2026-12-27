@@ -32,6 +32,7 @@ pub mod frame_ranges;
 pub mod geom;
 pub mod marker_sets;
 pub(crate) mod par;
+pub use par::for_each_cpu;
 mod numbers_com;
 pub mod numbers_command;
 pub mod playback;

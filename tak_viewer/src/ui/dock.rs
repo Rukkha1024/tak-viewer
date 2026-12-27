@@ -880,6 +880,15 @@ pub fn panel_tab_style(base: &TabStyle) -> TabStyle {
 
 /// The tab shown in each place (leaf) of every surface, floating windows included.
 pub fn shown_tabs(dock: &DockState<Pane>) -> Vec<Pane> {
+    active_panes(dock).collect()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn visible_view_count(dock: &DockState<Pane>) -> usize {
+    active_panes(dock).filter(|pane| matches!(pane, Pane::View(_))).count()
+}
+
+fn active_panes(dock: &DockState<Pane>) -> impl Iterator<Item = Pane> + '_ {
     dock.iter_surfaces()
         .filter_map(|s| s.node_tree())
         .flat_map(|t| t.iter())
@@ -887,7 +896,6 @@ pub fn shown_tabs(dock: &DockState<Pane>) -> Vec<Pane> {
             Node::Leaf { tabs, active, .. } => tabs.get(active.0).copied(),
             _ => None,
         })
-        .collect()
 }
 
 /// Underline under a shown tab, `lift` points above the tab's bottom edge.

@@ -1,4 +1,6 @@
-//! Private CGL or never-shown WGL context for the renderer tests. No swap.
+//! Private CGL, EGL or never-shown WGL context for renderer tests. No swap.
+#[cfg(target_os = "linux")]
+mod egl;
 use super::gpu::Target;
 use eframe::{
     egui, egui_glow,
@@ -27,6 +29,8 @@ extern "C" {
 pub(crate) struct Context {
     #[cfg(windows)]
     _native: wgl::Native,
+    #[cfg(target_os = "linux")]
+    _native: egl::Native,
     #[cfg(target_os = "macos")]
     native: *mut c_void,
     pub gl: Arc<glow::Context>,
@@ -76,6 +80,8 @@ impl Context {
             let (native, gl) = Self::create()?;
             #[cfg(windows)]
             let (native, gl) = wgl::Native::new(_share)?;
+            #[cfg(target_os = "linux")]
+            let (native, gl) = egl::Native::new()?;
             let gl = Arc::new(gl);
             let painter =
                 egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| e.to_string())?;
@@ -89,7 +95,7 @@ impl Context {
                 gl.get_parameter_string(glow::RENDERER)
             );
             Ok(Self {
-                #[cfg(windows)]
+                #[cfg(any(windows,target_os="linux"))]
                 _native: native,
                 #[cfg(target_os = "macos")]
                 native,
@@ -287,6 +293,25 @@ mod wgl {
         rc: isize,
     }
 
+    // No display driver on some test hosts. Use the application's own Mesa
+    // library before the first delayed WGL call, keeping all draw assertions.
+    #[cfg(test)]
+    unsafe fn test_pixel_format(dc: isize, format: &PixelFormat) -> Result<bool, String> {
+        static MESA: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        MESA.get_or_init(crate::platform::cpu_graphics::load).clone()?;
+        let name: Vec<u16> = "opengl32.dll\0".encode_utf16().collect();
+        let library = GetModuleHandleW(name.as_ptr());
+        let choose = GetProcAddress(library, b"wglChoosePixelFormat\0".as_ptr());
+        let set = GetProcAddress(library, b"wglSetPixelFormat\0".as_ptr());
+        if choose.is_null() || set.is_null() { return Err("Mesa WGL formats unavailable".into()); }
+        // SAFETY: Mesa exports the WGL counterparts of the two GDI functions
+        // with the same ABI. The library remains loaded throughout the tests.
+        let choose: unsafe extern "system" fn(isize, *const PixelFormat) -> i32 = std::mem::transmute(choose);
+        let set: unsafe extern "system" fn(isize, i32, *const PixelFormat) -> i32 = std::mem::transmute(set);
+        let index = choose(dc, format);
+        Ok(index != 0 && set(dc, index, format) != 0)
+    }
+
     impl Native {
         /// # Safety
         /// The new context becomes the current one of this thread. No other may be in use on it.
@@ -330,7 +355,10 @@ mod wgl {
                 rgba: 0, color_bits: 32, channels: [0; 18], masks: [0; 3],
             };
             let index = share.as_ref().map_or_else(|| ChoosePixelFormat(dc, &format), |s| s.format);
-            if index == 0 || SetPixelFormat(dc, index, &format) == 0 {
+            let configured = index != 0 && SetPixelFormat(dc, index, &format) != 0;
+            #[cfg(test)]
+            let configured = configured || (share.is_none() && test_pixel_format(dc, &format)?);
+            if !configured {
                 return Err("WGL pixel format unavailable".into());
             }
             native.rc = wglCreateContext(dc);

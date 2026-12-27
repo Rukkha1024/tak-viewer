@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn four_tabbed_files_share_one_visible_view() {
+    let mut tabs = DockState::new((0..4).map(Pane::View).collect());
+    assert_eq!(visible_view_count(&tabs), 1);
+    tabs.main_surface_mut().split_right(NodeIndex::root(), 0.5, vec![Pane::Graph]);
+    assert_eq!(visible_view_count(&tabs), 1);
+    assert_eq!(visible_view_count(&default_layout_for(&[0, 1, 2, 3])), 4);
+}
+
+#[test]
 fn editor_layout_round_trip_keeps_split_and_the_surrounding_panels() {
     let original = default_layout_for(&[0, 1, 2]);
     let layout = editor_layout(&original);
