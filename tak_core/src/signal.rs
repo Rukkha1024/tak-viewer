@@ -41,7 +41,7 @@ pub enum Step {
 #[derive(Clone, Debug)]
 pub struct Processed {
     pub values: Vec<f64>,
-    /// Finite runs left entirely raw because a two-way filter does not take them (`raw_limit`).
+    /// Finite runs too short for a two-way stage, left raw for the entire chain.
     pub skipped_runs: usize,
 }
 
@@ -378,10 +378,8 @@ fn run_sections(
     Ok(())
 }
 
-/// Longest run that a two-way filter leaves raw. The end rule itself works from three samples.
-fn raw_limit(filter: &Filter) -> usize {
-    3 * filter.order
-}
+/// The odd continuation needs the two ends and at least one interior sample.
+const MIN_TWO_WAY_SAMPLES: usize = 3;
 
 /// Most samples of a changed continuation kept on each side of a run, so that a typed cutoff
 /// cannot fill the memory. One order-4 filter needs more only below about 0.008 Hz at 2,000 Hz.
@@ -567,7 +565,7 @@ pub fn apply_filter(
         filter_pass(&mut y, filter, false, &|| false)?;
         return Ok(Some(y));
     }
-    if values.len() <= raw_limit(filter) {
+    if values.len() < MIN_TWO_WAY_SAMPLES {
         return Ok(None);
     }
     two_way_odd(values, filter, &|| false).map(Some)
@@ -734,13 +732,7 @@ pub fn process_cancellable(
         .iter()
         .map(|s| Ok((s, s.filter(fs)?)))
         .collect::<Result<_, String>>()?;
-    let limit = stages
-        .iter()
-        .filter_map(|(_, filter)| filter.as_ref())
-        .filter(|(_, two_way)| *two_way)
-        .map(|(filter, _)| raw_limit(filter))
-        .max()
-        .unwrap_or(0);
+    let first = stages.iter().position(is_two_way).unwrap_or(stages.len());
     let mut runs = Vec::new();
     let mut at = 0;
     let mut skipped_runs = 0;
@@ -753,7 +745,7 @@ pub fn process_cancellable(
         while at < values.len() && values[at].is_finite() {
             at += 1;
         }
-        let skip = at - start <= limit;
+        let skip = first < stages.len() && at - start < MIN_TWO_WAY_SAMPLES;
         skipped_runs += usize::from(skip);
         if !skip {
             runs.push(start..at);
@@ -761,7 +753,6 @@ pub fn process_cancellable(
     }
     let mut output = values.to_vec();
     let mut means = vec![0.0; stages.len()];
-    let first = stages.iter().position(is_two_way).unwrap_or(stages.len());
     for (i, stage) in stages[..first].iter().enumerate() {
         check_cancel(&cancelled)?;
         if *stage.0 == Step::Demean {

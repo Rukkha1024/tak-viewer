@@ -47,13 +47,13 @@ fn file_changes_run_in_the_background_one_undo_step_each_and_ctrl_z_ctrl_y_repla
     assert!(app.file_working(), "runs on a worker");
     until_files_done(&ctx, &mut app);
     assert!(b.is_file() && !a.exists());
-    assert_eq!(takm_note(&app), "Renamed a.takm to b.takm · Ctrl+Z");
+    assert_eq!(takm_note(&app), concat!("Renamed a.takm to b.takm · ", command_key!(), "+Z"));
     app.file_op(&ctx, Op::NewFolder { parent: d.0.clone(), name: "sub".into() });
     until_files_done(&ctx, &mut app);
     app.file_op(&ctx, Op::Trash { paths: vec![b.clone()] });
     until_files_done(&ctx, &mut app);
     assert!(!b.exists() && d.0.join("sub").is_dir());
-    assert_eq!(takm_note(&app), "Moved 1 to trash · Ctrl+Z");
+    assert_eq!(takm_note(&app), concat!("Moved 1 to trash · ", command_key!(), "+Z"));
     let kinds = app.history.kinds();
     assert_eq!(kinds[before..], ["Files", "Files", "Files"]);
     // Ctrl+Z three times: back from the trash, folder gone, old name.
@@ -111,7 +111,7 @@ fn open_files_and_tak_files_are_refused_with_the_reason_and_nothing_changes() {
     app.file_op(&ctx, Op::Paste { sources: vec![takm.clone(), tak.clone()], dest: dir.join("out"), cut: false });
     until_files_done(&ctx, &mut app);
     assert!(dir.join("out").join("a.takm").is_file() && dir.join("out").join("t.tak").is_file());
-    assert_eq!(takm_note(&app), "Added 2 files · Ctrl+Z");
+    assert_eq!(takm_note(&app), concat!("Added 2 files · ", command_key!(), "+Z"));
 }
 
 pub(super) fn until_batch_done(ctx: &egui::Context, app: &mut TakViewerApp) {
@@ -263,6 +263,8 @@ fn find_in_folder_searches_every_subfolder_in_the_background() {
         frame_with(&ctx, &mut app, vec![]);
     }
     let find = app.folder_find.as_ref().unwrap();
-    assert_eq!(find.found, vec![dir.join("s/deep/Walk3.tak"), dir.join("s/walk2.takm"), dir.join("walk1.tak")]);
+    let paths: Vec<_> = find.found.iter().map(|file| file.path.clone()).collect();
+    assert_eq!(paths, vec![dir.join("s/deep/Walk3.tak"), dir.join("s/walk2.takm"), dir.join("walk1.tak")]);
+    assert!(find.found.iter().all(|file| file.size == 1));
     assert!(!find.cut);
 }

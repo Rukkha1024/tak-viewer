@@ -387,6 +387,20 @@ fn listed(root: &Path) -> Workspace {
 }
 
 #[test]
+fn a_crashed_folder_reader_finishes_loading_and_can_be_retried() {
+    let root = temp("listing_crashed");
+    let mut ws = Workspace::new(eframe::egui::Context::default());
+    ws.add_root(root.to_path_buf());
+    ws.request_with(&root, |_| panic!("folder worker stopped"));
+    assert!(poll_until(&mut ws), "the worker left the folder loading");
+    assert!(matches!(ws.listing(&root), Some(Listing::Failed(why)) if !why.is_empty()));
+    assert!(!ws.is_loading());
+    ws.relist(&root);
+    assert!(poll_until(&mut ws));
+    assert!(matches!(ws.listing(&root), Some(Listing::Ready { .. })));
+}
+
+#[test]
 fn a_folder_is_listed_before_the_window_wakes() {
     let root = temp("listed_first");
     touch(&root.join("a.takm"));

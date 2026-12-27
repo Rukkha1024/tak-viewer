@@ -130,7 +130,7 @@ fn new_settings_text_still_loads_in_the_old_shape() {
     s.migrate();
     let mut all = Layout::stacked(vec![
         Cell::Selected { axes: Axes::only(1) },
-        Cell::Marker { name: "L\"HEE\\".into(), group: "표식 (1)".into(), uid: Some([7; 16]), axes: Axes::default() },
+        Cell::Marker { name: "L\"HEE\\".into(), group: "표식 (1)".into(), uid: Some([7; 16]), binding: None, axes: Axes::default() },
         Cell::Combined,
         Cell::Tracks,
         Cell::ChannelIndex { device: "EMG box".into(), index: 3 },

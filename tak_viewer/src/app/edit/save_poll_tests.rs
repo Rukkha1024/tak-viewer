@@ -9,6 +9,7 @@ use std::time::Instant;
 fn held_save(app: &mut TakViewerApp) -> mpsc::Sender<SaveMessage> {
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: app.action_request("save", "Save", || serde_json::Value::Null),
         document: app.views[0].document_id().unwrap(), close_after: false, rx, reserved: None,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -124,7 +125,10 @@ fn a_save_that_cannot_begin_says_so_and_gives_the_question_back() {
         let mut app = dirty_prepared_app(&ctx);
         app.ensure_comment_writer(&ctx);
         app.comments.writer_start = None;
-        app.marker_ui[0].save = Some(SaveJob::Waiting(SaveIntent { destination: Some("never_written.takm".into()), choice: None, close_after: true }));
+        app.marker_ui[0].save = Some(SaveJob::Waiting(SaveIntent {
+            request: app.action_request("save", "Save", || serde_json::Value::Null),
+            destination: Some("never_written.takm".into()), choice: None, close_after: true,
+        }));
         app.request_exit(&ctx);
         assert!(app.dirty_prompt.as_ref().unwrap().saving);
         match missing {

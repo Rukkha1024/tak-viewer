@@ -131,6 +131,7 @@ type Key = (usize, Option<tak_core::edit::Revision>);
 type Calibration = tak_core::anatomy::take::Calibration;
 #[derive(Clone)]
 struct Person {
+    skeleton: Option<String>,
     static_path: PathBuf,
     static_stamp: Option<TimedStamp>,
     calibration: Arc<Calibration>,
@@ -518,6 +519,13 @@ fn key(view: &View) -> Key {
         view.data.as_ref().and_then(|d| d.edit_revision),
     )
 }
+impl View {
+    pub(crate) fn chosen_skeleton(&self) -> Option<&str> {
+        self.skeleton_choice.as_ref().filter(|(id, _)| *id == self.file_id)
+            .map(|(_, name)| name.as_str()).or_else(|| CONFIG.get()?.skeleton.as_deref())
+    }
+}
+
 impl Driver {
     /// Observe the real Work destructor without loading a model or a recording.
     #[cfg(test)]
@@ -732,6 +740,7 @@ impl Driver {
         );
         let ctx = ctx.clone();
         let config = CONFIG.get();
+        let skeleton = view.chosen_skeleton().map(str::to_owned);
         let known: Vec<_> = self.saved.values().cloned().collect();
         let worker = thread::spawn(move || {
             // Poses and lines are drawn when ready. The window comes first.
@@ -751,12 +760,12 @@ impl Driver {
             let static_stamp = TimedStamp::at(&static_path);
             let reuse = known.iter().find(|person| {
                 static_stamp.is_some() && person.static_stamp == static_stamp
-                    && person.static_path == static_path
+                    && person.static_path == static_path && person.skeleton == skeleton
             });
             let prepared = tak_core::anatomy::take::prepare_chosen(
                 &data.take,
                 &static_path,
-                config.and_then(|x| x.skeleton.as_deref()),
+                skeleton.as_deref(),
                 reuse.map(|person| person.calibration.clone()),
                 cancelled,
             );
@@ -783,6 +792,7 @@ impl Driver {
             *out.lock().unwrap() = Some(Ready {
                 store: store.clone(),
                 person: Person {
+                    skeleton,
                     static_path,
                     static_stamp,
                     calibration: prepared.calibration.clone(),

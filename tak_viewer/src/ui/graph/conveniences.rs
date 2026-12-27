@@ -1,4 +1,6 @@
 use super::Lane;
+use crate::model::action_source::Via;
+use crate::ui::action_queue::{ui_action_from, widget_source};
 use eframe::egui::{self, Ui};
 use tak_core::tak::Uid;
 use tak_core::view_data::ViewData;
@@ -55,7 +57,7 @@ impl ValueZoom {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 pub(crate) struct LockedSelection {
     markers: Vec<(usize, Uid)>,
     total: usize,
@@ -69,6 +71,14 @@ impl LockedSelection {
     /// The locked markers of this file as it is now, looked up by UID.
     pub(crate) fn now(&self, data: &ViewData) -> Vec<usize> {
         self.markers.iter().filter_map(|(_, uid)| data.markers.iter().position(|m| m.uid == *uid)).collect()
+    }
+
+    /// A retained lock can follow the same points into a freshly read document.
+    pub(crate) fn rebound(&self, old: &ViewData, data: &ViewData) -> Option<Self> {
+        use crate::model::views::MarkerIdentity;
+        let keys: Vec<_> = self.now(old).into_iter().map(|i| MarkerIdentity::of(old, &old.markers[i])).collect();
+        let shown = MarkerIdentity::resolve(data, &keys);
+        (shown.len() == self.markers.len()).then(|| Self::new(data, &shown, self.total))
     }
 
     pub(crate) fn shown(
@@ -105,30 +115,27 @@ pub(in crate::ui) fn combine(sets: impl IntoIterator<Item = Vec<Lane>>) -> impl 
     })
 }
 
-pub(crate) fn fit_button(ui: &mut Ui, has_range: bool) -> bool {
-    let clicked = ui.add_enabled(has_range, egui::Button::new("Zoom Fit").small())
-        .on_hover_text("Fit yellow range (F) · Full take (Shift+F)")
-        .clicked();
-    if clicked {
-        crate::ui::action_queue::ui_action(ui.ctx(), "graph_time", "Zoom Fit", || serde_json::Value::Null);
+pub(crate) fn fit_button(ui: &mut Ui, has_range: bool, via: Via) -> egui::Response {
+    let response = ui.add_enabled(has_range, egui::Button::new("Zoom Fit").small())
+        .on_hover_text("Fit yellow range (F) · Full take (Shift+F)");
+    if response.clicked() {
+        ui_action_from(ui.ctx(), widget_source(&response, via), "graph_time", "Zoom Fit", || serde_json::Value::Null);
     }
-    clicked
+    response
 }
 
-pub(crate) fn auto_button(ui: &mut Ui, zoomed: bool, before: impl FnOnce() -> serde_json::Value) -> bool {
-    let clicked = ui.add_enabled(zoomed, egui::Button::new("Auto Extents").small())
-        .on_hover_text("Reset value zoom")
-        .clicked();
-    if clicked {
-        crate::ui::action_queue::ui_action(ui.ctx(), "graph_value", "Auto Extents", || serde_json::json!({"before": before()}));
+pub(crate) fn auto_button(ui: &mut Ui, zoomed: bool, before: impl FnOnce() -> serde_json::Value, via: Via) -> egui::Response {
+    let response = ui.add_enabled(zoomed, egui::Button::new("Auto Extents").small())
+        .on_hover_text("Reset value zoom");
+    if response.clicked() {
+        ui_action_from(ui.ctx(), widget_source(&response, via), "graph_value", "Auto Extents", || serde_json::json!({"before": before()}));
     }
-    clicked
+    response
 }
 
-pub(crate) fn lock_button(ui: &mut Ui, locked: bool, available: bool) -> bool {
+pub(crate) fn lock_button(ui: &mut Ui, locked: bool, available: bool) -> egui::Response {
     ui.add_enabled(available || locked, egui::Button::new("Lock Selection").small().selected(locked))
         .on_hover_text("Pin graph markers · Click again to unpin")
-        .clicked()
 }
 
 #[cfg(test)]

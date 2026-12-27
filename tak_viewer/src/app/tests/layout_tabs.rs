@@ -154,7 +154,7 @@ fn layout_tabs_limit_counts_thirty_distinct_files_across_views() {
 }
 
 #[test]
-fn layout_tabs_limit_counts_displayed_files_during_replacement() {
+fn v2a_01_only_a_primary_replacement_can_use_the_displayed_files_place() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.hold_loads = true;
@@ -167,7 +167,7 @@ fn layout_tabs_limit_counts_displayed_files_during_replacement() {
     let displayed = PathBuf::from("strict_limit_29.tak");
     let extra = PathBuf::from("strict_limit_30.tak");
     assert_eq!(app.views[slot].path(), Some(displayed.as_path()));
-    assert!(!app.allow_open_file(&extra, Some(slot)), "a displayed file counts while replacing it");
+    assert!(app.allow_open_file(&extra, Some(slot)), "the outgoing primary leaves this slot");
     assert!(!app.allow_replace_overlay(&extra, slot), "an overlay replacement must pass the cap");
 
     // Replacing by a source already being opened elsewhere is allowed, but its old

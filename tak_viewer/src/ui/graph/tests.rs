@@ -1360,10 +1360,11 @@ fn a_hovered_curve_is_thick_and_lighter_in_every_lane_and_its_name_plain_text_by
     let light = |c: Color32| theme::lerp(c, Color32::WHITE, HOVER_LIGHTEN);
     assert_eq!(thick(&shapes), vec![light(theme::AXIS_X), light(theme::AXIS_Y), light(theme::AXIS_Z)]);
     assert!(thick(&base).is_empty());
+    let label = "LKNE  50.00 mm · 2000";
     let rest: Vec<_> = shapes
         .iter()
         .filter(|c| !matches!(&c.shape, Shape::Path(p) if p.stroke.width == super::HOVER_W))
-        .filter(|c| !matches!(&c.shape, Shape::Text(t) if t.galley.job.text == "LKNE  50.0 mm · 2000"))
+        .filter(|c| !matches!(&c.shape, Shape::Text(t) if t.galley.job.text == label))
         .cloned()
         .collect();
     assert_eq!(rest, base, "the other curves, the texts and the background as they were");
@@ -1374,7 +1375,7 @@ fn a_hovered_curve_is_thick_and_lighter_in_every_lane_and_its_name_plain_text_by
     let (text, r) = d.hover_text.clone().unwrap();
     assert_eq!(text, "LKNE");
     assert!((r.min - (p + HOVER_TEXT_AT)).length() < 1e-3, "{r:?} {p:?}");
-    let galley = shapes.iter().find_map(|c| if let Shape::Text(t) = &c.shape { (t.galley.job.text == "LKNE  50.0 mm · 2000").then(|| t.clone()) } else { None }).unwrap();
+    let galley = shapes.iter().find_map(|c| if let Shape::Text(t) = &c.shape { (t.galley.job.text == label).then(|| t.clone()) } else { None }).unwrap();
     assert_eq!(galley.galley.job.sections[0].format.font_id.size, super::HOVER_FONT);
     assert_eq!(galley.galley.job.sections[0].format.color, theme::HUD_TEXT);
     // The mouse off every curve: back to the very same picture.

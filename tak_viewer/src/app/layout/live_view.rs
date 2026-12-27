@@ -4,7 +4,18 @@ use crate::app::{egui, TakViewerApp, View, MAX_VIEWS};
 use crate::platform::control::Request;
 use crate::ui::dock::EditorLayout;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use tak_core::view_data::ViewData;
+
+pub(in crate::app) fn unique_marker(data: &ViewData, name: &str) -> Result<usize, String> {
+    let mut matches = data.markers.iter().enumerate().filter(|(_, m)| m.name == name);
+    let (index, first) = matches.next().ok_or_else(|| format!("마커 '{name}'을 찾을 수 없어요."))?;
+    if let Some((_, second)) = matches.next() {
+        let choices = [first, second].into_iter().chain(matches.map(|(_, m)| m))
+            .map(|m| tak_core::tak::uid_hex(&m.uid)).collect::<Vec<_>>().join(", ");
+        return Err(format!("'{name}' 이름이 여러 개예요. 마커 번호는 {choices}예요."));
+    }
+    Ok(index)
+}
 
 fn contains(layout: &EditorLayout, slot: u8) -> bool {
     match layout {
@@ -15,7 +26,7 @@ fn contains(layout: &EditorLayout, slot: u8) -> bool {
     }
 }
 
-fn ready(view: &View) -> bool {
+pub(super) fn ready(view: &View) -> bool {
     view.loading.is_none()
         && view.remote_loading.is_none()
         && view.waiting_shared_path().is_none()
@@ -42,18 +53,9 @@ fn validate(view: &View, request: &Request) -> Result<Option<Vec<usize>>, String
     if names.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    // First exact match, as in --only.
-    let mut indices = HashMap::new();
-    for (index, marker) in view.data.as_ref().unwrap().markers.iter().enumerate() {
-        indices.entry(marker.name.as_str()).or_insert(index);
-    }
     let mut selected = Vec::new();
     for name in names.split(',').map(str::trim) {
-        selected.push(
-            *indices
-                .get(name)
-                .ok_or_else(|| format!("마커 '{name}'을 찾을 수 없어요."))?,
-        );
+        selected.push(unique_marker(view.data.as_ref().unwrap(), name)?);
     }
     Ok(Some(selected))
 }
@@ -86,9 +88,16 @@ impl TakViewerApp {
                                 .remote
                                 .as_ref()
                                 .map(|r| format!("{}:{}", r.host, r.path))
-                                .or_else(|| v.target().map(|p| p.to_string_lossy().into_owned()));
+                                .or_else(|| {
+                                    // Hidden mirrors can still display the pre-save snapshot.
+                                    let doc = v.edit_document.as_ref().and_then(|d| d.try_lock().ok());
+                                    let saved = doc.as_ref().and_then(|d| d.save_path()).filter(|_| ready(v));
+                                    saved.or_else(|| v.target()).map(|p| p.to_string_lossy().into_owned())
+                                });
+                            let (token, unsaved) = self.view_discard_state(Some(t.id), k, v);
                             json!({"view": k + 1, "file": file, "ready": ready(v),
-                           "file_id": v.data.as_ref().map(|_| v.file_id)})
+                           "discard_token": token, "unsaved": unsaved,
+                           "file_id": v.data.as_ref().map(|_| v.live_file_id())})
                         })
                     })
                     .collect();
@@ -98,15 +107,54 @@ impl TakViewerApp {
         let slot = self.open_views().contains(&self.active).then_some(self.active + 1);
         let v = self.view();
         let loaded = slot.is_some() && ready(v);
+        let pivot = v.display_follow_target().unwrap_or(v.cam.pivot);
+        let (token, unsaved) = self.view_discard_state(active, self.active, v);
+        // Keep the same conservative flag as marker_dirty when the lock is unavailable.
+        let dirty = v.edit_document.as_ref().is_some_and(|session|
+            session.try_lock().map_or(true, |doc| doc.is_dirty()));
         json!({
             "tab": tab, "tab_id": active, "view": slot, "tabs": summaries,
-            "file_id": loaded.then_some(v.file_id), "busy": self.live_busy(ctx),
+            "file_id": loaded.then_some(v.live_file_id()), "busy": self.live_busy(ctx),
+            "dirty": dirty, "comments_unsaved": self.comments_unsaved(self.active),
+            "discard_token": token, "unsaved": unsaved,
+            "exit_discard_token": self.exit_discard_token(),
+            "close_tokens": self.close_tokens(), "overlay_tokens": self.overlay_tokens(),
             "ready": loaded, "frame": loaded.then_some(v.pb.frame),
             "first": loaded.then_some(v.pb.first), "last": loaded.then_some(v.pb.last),
             "playing": loaded && v.pb.playing,
+            "speed": v.pb.speed, "reverse": v.pb.reverse(),
+            "working_range": loaded.then(|| v.pb.working_range()),
+            "camera": loaded.then(|| json!({"preset": v.cam.preset.label(), "follow": v.cam.follow,
+                "pivot": [pivot.x,pivot.y,pivot.z], "yaw": v.cam.yaw,
+                "pitch": v.cam.pitch, "distance": v.cam.distance, "fov_y": v.cam.fov_y})),
+            "display": self.control_display(ctx),
+            "tab_discard_token": self.tab_discard_token(),
             "selected": if loaded { v.selected_names() } else { Vec::new() },
             "range": loaded.then_some(v.range).flatten()
         })
+    }
+
+    pub(in crate::app) fn check_live_guards(&self, request: &Request) -> Result<(), String> {
+        let active = self.layout_tabs.active_id();
+        if request.if_tab.is_some() && request.if_tab != active {
+            return Err("현재 탭이 바뀌었어요.".into());
+        }
+        let target = match request.tab {
+            Some(n) => n.checked_sub(1).and_then(|k| self.layout_tabs.tabs().get(k)).map(|t| t.id),
+            None => request.tab_id.or(active),
+        };
+        if request.if_target.is_some() && (request.if_target != target
+            || target.and_then(|id| self.layout_tabs.tab(id)).is_none()) {
+            return Err("대상 탭이 바뀌었어요.".into());
+        }
+        if let Some(expected) = request.if_file {
+            let (views, current, slots) = target.and_then(|id| self.live_layout(id)).ok_or("열린 탭이 없어요.")?;
+            let slot = request.view.map_or(current, |v| v.saturating_sub(1));
+            if !slots.contains(&slot) || !ready(&views[slot]) || views[slot].live_file_id() != expected {
+                return Err(format!("대상 파일이 바뀌었어요. 예상한 파일 번호는 {expected}예요."));
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::app) fn live_view(
@@ -123,6 +171,7 @@ impl TakViewerApp {
             }
         }
         if request.is_state() {
+            self.check_live_guards(request)?;
             return Ok(self.live_state(ctx));
         }
         if let Some(reason) = self.live_busy(ctx) {
@@ -171,7 +220,7 @@ impl TakViewerApp {
             };
             target.sync_shared();
             if let Some(expected) = request.if_file {
-                if !ready(target) || target.file_id != expected {
+                if !ready(target) || target.live_file_id() != expected {
                     return Err(format!("대상 파일이 바뀌었어요. 예상한 파일 번호는 {expected}예요."));
                 }
             }
@@ -240,6 +289,21 @@ mod tests {
         }
         app.new_layout_tab();
         app
+    }
+
+    #[test]
+    fn d7b_state_checks_target_and_file_even_without_a_view_change() {
+        let ctx = egui::Context::default();
+        let mut app = two_tabs();
+        app.live_view(&Request { tab: Some(1), view: Some(1), ..Default::default() }, 0., &ctx).unwrap();
+        for r in [
+            Request { if_target: Some(999), ..Default::default() },
+            Request { if_file: Some(999), ..Default::default() },
+        ] {
+            assert!(app.live_view(&r, 0., &ctx).is_err());
+        }
+        let ok = Request { if_file: Some(1), if_target: app.layout_tabs.active_id(), ..Default::default() };
+        assert_eq!(app.live_view(&ok, 0., &ctx).unwrap()["file_id"], 1);
     }
 
     #[test]

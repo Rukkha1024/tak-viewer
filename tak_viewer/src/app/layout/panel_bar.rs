@@ -1,6 +1,8 @@
 //! Panel buttons of the top bar, after Help: one press shows a panel or closes it. The look says
 //! where the panel is. Shares the row with the recording sign and the side icons at its right end.
 use crate::app::*;
+use crate::model::action_source::Via;
+use crate::ui::action_queue::widget_source;
 use egui::{vec2, Color32, Sense, Stroke, Ui};
 
 /// The buttons in screen order.
@@ -100,14 +102,16 @@ impl TakViewerApp {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for ((pane, name), galley) in BUTTONS[..fit].iter().zip(&galleys) {
-                if button(ui, name, galley.clone(), shown(&self.dock, *pane), *pane == Pane::Anatomy && self.settings.scene.anatomy).clicked() { pressed = Some((*pane, *name)); }
+                let response = button(ui, name, galley.clone(), shown(&self.dock, *pane), *pane == Pane::Anatomy && self.settings.scene.anatomy);
+                if response.clicked() { pressed = Some((*pane, *name, widget_source(&response, Via::Button))); }
             }
             if fit < BUTTONS.len() {
                 ui.menu_button("···", |ui| for (pane, name) in &BUTTONS[fit..] {
                     let mut on = if *pane == Pane::Anatomy { self.settings.scene.anatomy } else { shown(&self.dock, *pane) == Shown::Front };
-                    if ui.checkbox(&mut on, *name).changed() {
+                    let response = ui.checkbox(&mut on, *name);
+                    if response.changed() {
                         ui.close_menu();
-                        pressed = Some((*pane, *name));
+                        pressed = Some((*pane, *name, widget_source(&response, Via::Menu)));
                     }
                 });
             }
@@ -115,29 +119,32 @@ impl TakViewerApp {
         if let Some(sign) = sign {
             ui.label(RichText::new(sign).color(Color32::from_rgb(255, 100, 100)).strong());
         }
-        if let Some((pane, name)) = pressed.filter(|_| self.capture.is_none()) {
-            self.log_menu("Panels", name);
-            self.press_panel(pane);
+        if let Some((pane, name, source)) = pressed.filter(|_| self.capture.is_none()) {
+            self.with_source(source, |app| {
+                app.log_menu("Panels", name);
+                let before = (app.settings.scene.anatomy, app.settings.graph_float);
+                app.press_panel(pane);
+                app.remember_app_source("layout", source);
+                if before != (app.settings.scene.anatomy, app.settings.graph_float) {
+                    app.remember_app_source("options", source);
+                }
+            });
         }
     }
 
     /// Closed or covered → shown in front. In front → closed.
     fn press_panel(&mut self, pane: Pane) {
-        if pane == Pane::Anatomy {
-            if shown(&self.dock, pane) == Shown::Front {
-                self.settings.scene.anatomy = false;
-                self.hide_pane(pane);
-            } else {
-                self.settings.scene.anatomy = true;
-                self.show_pane(pane);
-            }
-            return;
-        }
-        match shown(&self.dock, pane) {
-            Shown::Front => self.hide_pane(pane),
-            // GRAPH in front takes the graph that floats over the 3D views.
-            _ if pane == Pane::Graph => self.set_graph_float(false),
-            _ => self.show_pane(pane),
+        self.set_panel_open(pane, shown(&self.dock, pane) != Shown::Front);
+    }
+
+    pub(in crate::app) fn set_panel_open(&mut self, pane: Pane, open: bool) {
+        if pane == Pane::Anatomy { self.settings.scene.anatomy = open; }
+        if !open {
+            self.hide_pane(pane);
+        } else if pane == Pane::Graph {
+            self.set_graph_float(false);
+        } else {
+            self.show_pane(pane);
         }
     }
 }

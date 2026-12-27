@@ -1,5 +1,7 @@
 //! Menu bar with the side toggles, and the status bar.
 use super::*;
+use crate::model::action_source::Via;
+use crate::ui::action_queue::widget_source;
 use super::comment::SAVED_NOTE_S;
 
 /// Height of the status bar at the bottom of the window.
@@ -45,6 +47,11 @@ fn side_toggle(ui: &mut egui::Ui, side: Side, on: bool) -> egui::Response {
 }
 
 impl TakViewerApp {
+    pub(super) fn reset_panel_layout(&mut self) {
+        self.settings.reset_panels(&mut self.dock, &mut self.hidden);
+        self.settings.graph_float = true;
+        self.activate(self.active);
+    }
     pub(super) fn update_preview(&self) -> Option<crate::platform::update::Preview> {
         self.auto.as_ref().and_then(|shot| shot.output.update_preview)
     }
@@ -55,54 +62,72 @@ impl TakViewerApp {
             if self.dirty_prompt.is_some() { ui.disable(); }
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    crate::model::action_source::PanelDraw::menu(ctx, "File");
                     let command = |mac, other| if cfg!(target_os = "macos") { mac } else { other };
-                    if ui.button(command("Open File… (Cmd+O)", "Open File… (Ctrl+O)")).clicked() {
-                        self.log_menu("File", "Open File…");
-                        ui.close_menu();
-                        self.pick_file(ctx, false);
+                    let item = ui.button(command("Open File… (Cmd+O)", "Open File… (Ctrl+O)"));
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("File", "Open File…");
+                            ui.close_menu();
+                            app.pick_file(ctx, false);
+                        });
                     }
-                    if ui
+                    let item = ui
                         .button(format!("Open Beside… (Max {MAX_VIEWS})"))
-                        .on_hover_text("Ctrl+Enter in Explorer opens beside. Ctrl+click only picks files.")
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.log_menu("File", "Open Beside…");
-                        self.pick_file(ctx, true);
+                        .on_hover_text("Ctrl+Enter in Explorer opens beside. Ctrl+click only picks files.");
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            ui.close_menu();
+                            app.log_menu("File", "Open Beside…");
+                            app.pick_file(ctx, true);
+                        });
                     }
-                    if ui
+                    let item = ui
                         .add_enabled(!self.workspace.is_full(), egui::Button::new(format!("{} · Max {MAX_ROOTS}", command("Add Folder… (Cmd+Shift+O)", "Add Folder… (Ctrl+Shift+O)"))))
-                        .on_disabled_hover_text(format!("저장 폴더 {MAX_ROOTS}개가 다 찼어요. Explorer에서 ✕로 하나 빼세요."))
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.log_menu("File", "Add Folder…");
-                        self.pick_folder();
+                        .on_disabled_hover_text(format!("저장 폴더 {MAX_ROOTS}개가 다 찼어요. Explorer에서 ✕로 하나 빼세요."));
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            ui.close_menu();
+                            app.log_menu("File", "Add Folder…");
+                            app.pick_folder();
+                        });
                     }
-                    if ui.button(command("Open by Path… (Cmd+L)", "Open by Path… (Ctrl+L)")).clicked() {
-                        self.log_menu("File", "Open by Path…");
-                        ui.close_menu();
-                        self.open_path_dialog();
+                    let item = ui.button(command("Open by Path… (Cmd+L)", "Open by Path… (Ctrl+L)"));
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("File", "Open by Path…");
+                            ui.close_menu();
+                            app.open_path_dialog();
+                        });
                     }
-                    if ui.add_enabled(self.view().data.is_some(), egui::Button::new(command("Save (Cmd+S)", "Save (Ctrl+S)"))).clicked() {
-                        self.log_menu("File", "Save");
-                        ui.close_menu();
-                        self.save_markers(ctx, self.active, false, false);
+                    let item = ui.add_enabled(self.view().data.is_some(), egui::Button::new(command("Save (Cmd+S)", "Save (Ctrl+S)")));
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("File", "Save");
+                            ui.close_menu();
+                            app.save_markers(ctx, app.active, false, false);
+                        });
                     }
-                    if ui.add_enabled(self.view().data.is_some(), egui::Button::new("Save As…")).clicked() {
-                        self.log_menu("File", "Save As…");
-                        ui.close_menu();
-                        self.save_markers(ctx, self.active, true, false);
+                    let item = ui.add_enabled(self.view().data.is_some(), egui::Button::new("Save As…"));
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("File", "Save As…");
+                            ui.close_menu();
+                            app.save_markers(ctx, app.active, true, false);
+                        });
                     }
                     // The active view's TAK as `.takm` (dim, with the reason).
                     if !self.current_path().is_some_and(tak_core::c3d::command::is_c3d) {
                         let takm = self.takm_allowed(self.current_path());
-                        if ui.add_enabled(takm.is_ok(), egui::Button::new("Save as .takm")).clicked() {
-                            self.log_menu("File", "Save as .takm");
-                            ui.close_menu();
-                            if let Ok(t) = takm.clone() {
-                                self.save_takm(ctx, t);
-                            }
+                        let item = ui.add_enabled(takm.is_ok(), egui::Button::new("Save as .takm"));
+                        if item.clicked() {
+                            self.with_source(widget_source(&item, Via::Menu), |app| {
+                                app.log_menu("File", "Save as .takm");
+                                ui.close_menu();
+                                if let Ok(t) = takm.clone() {
+                                    app.save_takm(ctx, t);
+                                }
+                            });
                         }
                         if let Err(why) = &takm {
                             self.log_notice("File menu", Some(why));
@@ -110,118 +135,168 @@ impl TakViewerApp {
                         }
                     }
                     let file = self.view().path().filter(|_| self.view().data.is_some() && self.view().remote.is_none()).map(Path::to_path_buf);
-                    if ui.add_enabled(file.is_some(), egui::Button::new("Export to C3D…")).clicked() {
-                        self.log_menu("File", "Export to C3D…");
-                        ui.close_menu();
-                        self.open_c3d_export(ctx, file.into_iter().collect());
+                    let item = ui.add_enabled(file.is_some(), egui::Button::new("Export to C3D…"));
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("File", "Export to C3D…");
+                            ui.close_menu();
+                            app.open_c3d_export(ctx, file.into_iter().collect());
+                        });
                     }
                     ui.separator();
                     ui.menu_button("Recent Folders", |ui| {
+                        crate::model::action_source::PanelDraw::menu(ctx, "File / Recent Folders");
                         if self.settings.recent_workspaces.is_empty() {
                             ui.label("None");
                         }
                         for r in self.settings.recent_workspaces.clone() {
-                            if ui.button(&r).on_hover_text("Add to Workspace").clicked() {
-                                self.log_menu("File → Recent Folders", &r);
-                                ui.close_menu();
-                                self.open_workspace(PathBuf::from(r));
+                            let item = ui.button(&r).on_hover_text("Add to Workspace");
+                            if item.clicked() {
+                                self.with_source(widget_source(&item, Via::Menu), |app| {
+                                    app.log_menu("File → Recent Folders", &r);
+                                    ui.close_menu();
+                                    app.open_workspace(PathBuf::from(r));
+                                });
                             }
                         }
                     });
                     ui.menu_button("Recent Files", |ui| {
+                        crate::model::action_source::PanelDraw::menu(ctx, "File / Recent Files");
                         if self.settings.recent.is_empty() {
                             ui.label("None");
                         }
                         for r in self.settings.recent.clone() {
-                            if ui.button(&r).clicked() {
-                                self.log_menu("File → Recent Files", &r);
-                                ui.close_menu();
-                                self.open(ctx, PathBuf::from(r));
+                            let item = ui.button(&r);
+                            if item.clicked() {
+                                self.with_source(widget_source(&item, Via::Menu), |app| {
+                                    app.log_menu("File → Recent Files", &r);
+                                    ui.close_menu();
+                                    app.open(ctx, PathBuf::from(r));
+                                });
                             }
                         }
                     });
-                    if ui
+                    let item = ui
                         .add_enabled(self.view().data.is_some() && self.capture.is_none(), egui::Button::new(command("Save Captures (Cmd+Shift+S)", "Save Captures (Ctrl+Shift+S)")))
-                        .on_hover_text("Save images to experiments/tak_captures/.")
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.log_menu("File", "Save Captures");
-                        self.start_menu_capture();
+                        .on_hover_text("Save images to experiments/tak_captures/.");
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            ui.close_menu();
+                            app.log_menu("File", "Save Captures");
+                            app.start_menu_capture();
+                        });
                     }
                     if let Some(p) = self.current_path().and_then(workspace::to_wsl_path) {
-                        if ui.button("Copy WSL Path").on_hover_text(&p).clicked() {
-                            self.log_menu("File", "Copy WSL Path");
-                            ui.close_menu();
-                            ctx.output_mut(|o| o.copied_text = p);
+                        let item = ui.button("Copy WSL Path").on_hover_text(&p);
+                        if item.clicked() {
+                            self.with_source(widget_source(&item, Via::Menu), |app| {
+                                app.log_menu("File", "Copy WSL Path");
+                                ui.close_menu();
+                                ctx.output_mut(|o| o.copied_text = p);
+                            });
                         }
                     }
                     ui.separator();
-                    if ui.button("Exit").clicked() {
-                        self.log_menu("File", "Exit");
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    let item = ui.button("Exit");
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("File", "Exit");
+                            app.action_log.exit_source = Some(app.action_source());
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        });
                     }
                 });
                 let view_menu = ui.menu_button("View", |ui| {
+                    crate::model::action_source::PanelDraw::menu(ctx, "View");
                     ui.spacing_mut().item_spacing.y = 3.0;
                     let mut recording = self.action_log.elapsed().is_some();
-                    if ui.checkbox(&mut recording, action_log_writer::LABEL).changed() {
-                        self.toggle_action_log(ctx);
+                    let item = ui.checkbox(&mut recording, action_log_writer::LABEL);
+                    if item.changed() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.toggle_action_log(ctx);
+                        });
                     }
                     ui.separator();
                     ui.label(RichText::new("Panel Groups").color(theme::TEXT_DIM));
                     for (side, label) in SIDE_TOGGLES {
                         let mut on = dock::side_open(&self.dock, self.dock_area, side);
-                        if ui.checkbox(&mut on, label).changed() {
-                            self.log_menu("View", label);
-                            self.toggle_side(side);
+                        let item = ui.checkbox(&mut on, label);
+                        if item.changed() {
+                            self.with_source(widget_source(&item, Via::Menu), |app| {
+                                app.log_menu("View", label);
+                                app.toggle_side(side);
+                            });
                         }
                     }
                     ui.separator();
                     ui.label(RichText::new("Layout").color(theme::TEXT_DIM));
                     let mut float = self.graph_floats();
-                    if ui.checkbox(&mut float, "Float Graph").on_hover_text("Turn off to use the Graph panel.").changed() {
-                        self.log_menu("View", "Float Graph");
-                        self.set_graph_float(float);
+                    let item = ui.checkbox(&mut float, "Float Graph").on_hover_text("Turn off to use the Graph panel.");
+                    if item.changed() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("View", "Float Graph");
+                            app.remember_app_source("layout", app.action_source());
+                            app.remember_app_source("options", app.action_source());
+                            app.set_graph_float(float);
+                        });
                     }
-                    if ui.button("Reset Layout").clicked() {
-                        self.log_menu("View", "Reset Layout");
-                        ui.close_menu();
-                        self.settings.reset_panels(&mut self.dock, &mut self.hidden);
-                        self.settings.graph_float = true;
-                        self.activate(self.active);
+                    let item = ui.button("Reset Layout");
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("View", "Reset Layout");
+                            app.remember_app_source("layout", app.action_source());
+                            app.remember_app_source("options", app.action_source());
+                            ui.close_menu();
+                            app.reset_panel_layout();
+                        });
                     }
                     ui.separator();
                     ui.label(RichText::new("3D View").color(theme::TEXT_DIM));
                     self.camera_menu(ui);
+                    let mut changed = None;
+                    let mut option = |ui: &mut egui::Ui, value: &mut bool, name: &'static str| {
+                        let response = ui.checkbox(value, name);
+                        if response.changed() {
+                            let source = widget_source(&response, Via::Menu);
+                            changed = Some(source);
+                            action_queue::ui_action_from(ui.ctx(), source, "menu", name,
+                                || serde_json::json!({"menu":"View", "checked":*value}));
+                            ui.ctx().request_repaint();
+                        }
+                    };
                     let s = &mut self.settings.scene;
-                    ui.checkbox(&mut s.grid, "Floor Grid");
-                    ui.checkbox(&mut s.axes, "Origin Axes");
-                    ui.checkbox(&mut s.names, "Marker Names (L)");
-                    ui.checkbox(&mut s.unlabeled, "Unlabeled Markers");
-                    ui.checkbox(&mut s.sticks, "Marker Sticks");
-                    ui.add_enabled_ui(s.sticks, |ui| ui.checkbox(&mut s.standard_sticks, "  Use Standard Sticks"));
-                    ui.checkbox(&mut s.plates, "Force plate");
-                    ui.checkbox(&mut s.asset_names, "Asset Names");
-                    ui.checkbox(&mut s.history, "Marker Trails (250 Frames)");
-                    ui.checkbox(&mut s.measurements, "Distance / Angle");
-                    ui.checkbox(&mut s.marker_colors, "Marker Colors");
-                    if ui.checkbox(&mut s.center_of_mass, "Center of Mass (COM)").changed() {
-                        ui.ctx().request_repaint();
-                    }
-                    ui.checkbox(&mut s.anatomy, "Anatomy");
+                    option(ui, &mut s.grid, "Floor Grid");
+                    option(ui, &mut s.axes, "Origin Axes");
+                    option(ui, &mut s.names, "Marker Names (L)");
+                    option(ui, &mut s.unlabeled, "Unlabeled Markers");
+                    option(ui, &mut s.sticks, "Marker Sticks");
+                    ui.add_enabled_ui(s.sticks, |ui| option(ui, &mut s.standard_sticks, "  Use Standard Sticks"));
+                    option(ui, &mut s.plates, "Force plate");
+                    option(ui, &mut s.asset_names, "Asset Names");
+                    option(ui, &mut s.history, "Marker Trails (250 Frames)");
+                    option(ui, &mut s.measurements, "Distance / Angle");
+                    option(ui, &mut s.marker_colors, "Marker Colors");
+                    option(ui, &mut s.center_of_mass, "Center of Mass (COM)");
+                    option(ui, &mut s.anatomy, "Anatomy");
+                    if let Some(source) = changed { self.remember_app_source("options", source); }
                     ui.separator();
-                    if ui.button("Fit View (Shift+F)").clicked() {
-                        self.log_menu("View", "Fit View (Shift+F)");
-                        ui.close_menu();
-                        self.fit_all();
+                    let item = ui.button("Fit View (Shift+F)");
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("View", "Fit View (Shift+F)");
+                            ui.close_menu();
+                            app.fit_all();
+                        });
                     }
                     ui.separator();
-                    if ui.button("Settings…").clicked() {
-                        self.log_menu("View", "Settings…");
-                        ui.close_menu();
-                        self.hotkey_window.close();
-                        self.show_settings = true;
+                    let item = ui.button("Settings…");
+                    if item.clicked() {
+                        self.with_source(widget_source(&item, Via::Menu), |app| {
+                            app.log_menu("View", "Settings…");
+                            ui.close_menu();
+                            app.hotkey_window.close();
+                            app.show_settings = true;
+                        });
                     }
                 });
                 if self.no_persist && crate::anatomy::driver::view_menu_open() {
@@ -235,9 +310,14 @@ impl TakViewerApp {
                 }
                 let update_preview = self.update_preview();
                 let menu = crate::platform::update::help_menu(ui, !self.no_persist, update_preview);
-                if menu.controls { self.log_menu("Help", "Controls"); self.show_help = true; }
-                if menu.check { self.log_menu("Help", "Check for Updates"); self.updater.open(ctx); }
-                if menu.about { self.anatomy.show_about = true; }
+                if menu.open { crate::model::action_source::PanelDraw::menu(ctx, "Help"); }
+                if let Some(item) = menu.source.as_ref() {
+                    self.with_source(widget_source(item, Via::Menu), |app| {
+                        if menu.controls { app.log_menu("Help", "Controls"); app.show_help = true; }
+                        if menu.check { app.log_menu("Help", "Check for Updates"); app.updater.open(ctx); }
+                        if menu.about { app.log_menu("Help", "About"); app.anatomy.show_about = true; }
+                    });
+                }
                 self.panel_bar(ui);
                 // Side toggles at the right end (VS Code layout controls): left, bottom, right.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -245,8 +325,9 @@ impl TakViewerApp {
                     for (side, label) in SIDE_TOGGLES.into_iter().rev() {
                         let on = dock::side_open(&self.dock, self.dock_area, side);
                         let tip = format!("{label}\n{}", if on { "Click to hide." } else { "Click to show." });
-                        if side_toggle(ui, side, on).on_hover_text(tip).clicked() && self.capture.is_none() {
-                            self.toggle_side(side);
+                        let item = side_toggle(ui, side, on).on_hover_text(tip);
+                        if item.clicked() && self.capture.is_none() {
+                            self.with_source(widget_source(&item, Via::Button), |app| app.toggle_side(side));
                         }
                     }
                 });
@@ -261,7 +342,7 @@ impl TakViewerApp {
         let now = ctx.input(|i| i.time);
         let frame = egui::Frame::none().fill(theme::STATUS_BG).inner_margin(egui::Margin::symmetric(10.0, 0.0));
         let mut show_warnings = false;
-        let mut open_comments = false;
+        let mut open_comments = None;
         let footer = egui::TopBottomPanel::bottom("status").exact_height(STATUS_H).frame(frame).show(ctx, |ui| {
             if self.dirty_prompt.is_some() { ui.disable(); }
             ui.horizontal_centered(|ui| {
@@ -291,7 +372,9 @@ impl TakViewerApp {
                         }
                         if !d.take.warnings.is_empty() {
                             let warn = egui::Label::new(text(format!("⚠ Warnings {}", d.take.warnings.len())).strong()).sense(egui::Sense::click());
-                            if ui.add(warn).on_hover_text("Show read warnings").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            let item = ui.add(warn).on_hover_text("Show read warnings").on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if item.clicked() {
+                                self.log_action_from(widget_source(&item, Via::Button), "warnings", "Show read warnings", || serde_json::Value::Null);
                                 show_warnings = true;
                             }
                         }
@@ -300,7 +383,8 @@ impl TakViewerApp {
                             let label = if warn { text(format!("⚠ {s}")).strong() } else { text(s) };
                             let item = ui.add(egui::Label::new(label).sense(egui::Sense::click())).on_hover_text(format!("{tip}\nClick to show Comments.")).on_hover_cursor(egui::CursorIcon::PointingHand);
                             if item.clicked() {
-                                open_comments = true;
+                                self.log_action_from(widget_source(&item, Via::Button), "comments", "Show Comments", || serde_json::Value::Null);
+                                open_comments = Some(widget_source(&item, Via::Button));
                             }
                         }
                         if let Some(t) = self.views[self.active].comments.saved_at {
@@ -364,9 +448,10 @@ impl TakViewerApp {
         if let Some(regions) = &mut self.shot_regions {
             regions.record("footer", footer.response.rect);
         }
-        open_comments |= ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("ssh_open_comments"))).unwrap_or(false);
-        if open_comments {
-            self.show_pane(Pane::Comments);
+        let requested = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("ssh_open_comments"))).unwrap_or(false);
+        if let Some(source) = open_comments.or_else(|| requested.then(|| self.action_source())) {
+            self.remember_app_source("layout", source);
+            self.with_source(source, |app| app.show_pane(Pane::Comments));
         }
         if show_warnings {
             self.show_warnings = true;

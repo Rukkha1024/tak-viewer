@@ -6,6 +6,8 @@ pub(in crate::app) mod types;
 
 use super::*;
 use crate::ui::comment_list::ListAction;
+use crate::model::action_source::{ActionSource, By, Via};
+use crate::ui::action_queue::widget_source;
 use self::note as comment_note;
 
 /// The status bar says "saved" this long after a comment was written (seconds).
@@ -15,6 +17,7 @@ pub(super) const SAVED_NOTE_S: f64 = 3.0;
 /// selected markers when `M` went down, and the view's `Playback::wraps` then.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Hold {
+    pub(super) source: ActionSource,
     pub(super) slot: usize,
     pub(super) file_id: usize,
     pub(super) start: i64,
@@ -84,9 +87,10 @@ impl TakViewerApp {
             n => format!("{n} markers"),
         };
         let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let save_note=if v.remote.as_ref().is_some_and(|r|r.path.to_ascii_lowercase().ends_with(".tak")) {"Ctrl+S saves to the server."} else {"Saves in this file."};
+        let save_note=if v.remote.as_ref().is_some_and(|r|r.path.to_ascii_lowercase().ends_with(".tak")) {concat!(command_key!(), "+S saves to the server.")} else {"Saves in this file."};
         Ok(format!(
-            "Tap M: {frames} + {markers}.\nHold M during play to mark those frames.\nCtrl+click in 3D or Labeling to pick more markers.\n{name} · {save_note} Ctrl+Z to undo."
+            "Tap M: {frames} + {markers}.\nHold M during play to mark those frames.\n{key}+click in 3D or Labeling to pick more markers.\n{name} · {save_note} {key}+Z to undo.",
+            key = command_key!(),
         ))
     }
 
@@ -366,6 +370,8 @@ impl TakViewerApp {
         self.views[slot].picked = Some(id);
         self.views[slot].comment_marker_draft = field == Field::Markers;
         self.comment_edit = Some(e);
+        self.log_action("comment_edit_start", "Started editing Comment", ||
+            serde_json::json!({"id":id, "field":format!("{field:?}")}));
     }
 
     /// Esc (or the edit cannot go on: another row clicked, its list not drawn, a delete): the
@@ -373,6 +379,11 @@ impl TakViewerApp {
     /// nothing of it is left in the undo history.
     pub(super) fn cancel_comment_edit(&mut self) {
         let Some(e) = self.comment_edit.take() else { return };
+        self.log_action("comment_edit_cancel", "Cancelled Comment edit", ||
+            serde_json::json!({"id":e.id, "field":format!("{:?}", e.field)}));
+        if e.frame_before.is_some() && self.views[e.slot].file_id == e.file_id && self.views[e.slot].pb.playing {
+            self.action_log.playback_edit(e.slot, self.action_source());
+        }
         let v = &mut self.views[e.slot];
         v.comment_marker_draft = false;
         if e.field == Field::Markers && v.file_id == e.file_id && v.data.is_some() {
@@ -419,6 +430,7 @@ impl TakViewerApp {
                 e.frame_before = Some(before);
             }
         }
+        if self.views[slot].pb.playing { self.action_log.playback_edit(slot, self.action_source()); }
         let v = &mut self.views[slot];
         v.pb.playing = false;
         v.pb.set_frame(frame, now);
@@ -441,6 +453,10 @@ impl TakViewerApp {
         match &self.comment_edit {
             None => return true,
             Some(e) if e.field == Field::Type => self.cancel_comment_edit(),
+            Some(e) if matches!(e.field, Field::Text | Field::Frames)
+                && [Via::List, Via::Button].iter().any(|&via| self.action_source() == ActionSource::user(By::Mouse, Some(via))) => {
+                self.with_source(ActionSource::user(By::Mouse, Some(Via::TextField)), |app| app.save_comment_edit(ctx));
+            }
             Some(_) => self.save_comment_edit(ctx),
         }
         self.comment_edit.is_none()
@@ -551,14 +567,14 @@ impl TakViewerApp {
         let Some(e) = &self.comment_edit else { return };
         let v = &self.views[e.slot];
         if v.file_id != e.file_id || v.data.is_none() || v.comments.list.get(e.id).is_none() {
-            self.drop_comment_edit();
+            self.with_source(ActionSource::program(), |app| app.drop_comment_edit());
             return;
         }
         let number = v.comments.list.number(e.id);
         if let Some(e) = &mut self.comment_edit { e.number = number; }
         let Some(e) = &self.comment_edit else { return };
         if e.field != Field::Type && self.press_leaves_comment_edit(ctx, e) {
-            self.leave_comment_edit(ctx);
+            self.with_source(ActionSource::user(By::Mouse, Some(Via::TextField)), |app| app.leave_comment_edit(ctx));
             return;
         }
         // The type list (type-combo): a mouse button pressed outside the list and its box, or
@@ -575,11 +591,12 @@ impl TakViewerApp {
                 })
             });
             if elsewhere {
-                self.cancel_comment_edit();
+                self.with_source(ActionSource::user(By::Mouse, Some(Via::List)), |app| app.cancel_comment_edit());
                 return;
             }
         }
         // Another text field with the keyboard (e.g. the Labels search) keeps its keys.
+        let route = if e.field == Field::Type { Via::List } else { Via::TextField };
         let own = |f: egui::Id| (0..3).any(|w| f == comment_list::box_id(e.file_id, e.id, w));
         if ctx.memory(|m| m.focused()).is_some_and(|f| !own(f)) {
             return;
@@ -593,9 +610,9 @@ impl TakViewerApp {
         }
         let (enter, esc) = (loose_key(ctx, Key::Enter).is_some(), loose_key(ctx, Key::Escape).is_some());
         if enter {
-            self.save_comment_edit(ctx);
+            self.with_source(ActionSource::user(By::Keyboard, Some(route)), |app| app.save_comment_edit(ctx));
         } else if esc {
-            self.cancel_comment_edit();
+            self.with_source(ActionSource::user(By::Keyboard, Some(route)), |app| app.cancel_comment_edit());
         }
         if enter || esc {
             // Its boxes are gone: they let go of the keyboard.
@@ -631,10 +648,10 @@ impl TakViewerApp {
         if self.hold.is_some() && !typing && loose_key(ctx, Key::Escape).is_some() {
             self.hold = None;
         }
-        for (_, pressed, repeat) in hold_keys(ctx, typing) {
+        for (stroke, pressed, repeat) in hold_keys(ctx, typing) {
             match (pressed, repeat) {
                 (true, false) if self.hold.is_none() && !lost && self.capture.is_none() => {
-                    if !self.edit_key_refused(ctx, "Comment") { self.start_hold(ctx); }
+                    if !self.edit_key_refused(ctx, "Comment") { self.with_source(stroke.source(), |app| app.start_hold(ctx)); }
                 }
                 (true, _) => {}
                 (false, _) => self.end_hold(ctx, false),
@@ -653,7 +670,7 @@ impl TakViewerApp {
         }
         let markers = self.selected_names(slot);
         let v = &self.views[slot];
-        self.hold = Some(Hold { slot, file_id: v.file_id, start: v.pb.frame, markers, wraps: v.pb.wraps });
+        self.hold = Some(Hold { source: self.action_source(), slot, file_id: v.file_id, start: v.pb.frame, markers, wraps: v.pb.wraps });
     }
 
     /// The hold ends: `M` went up (`wrapped` false) at the current frame, or playback wrapped
@@ -668,7 +685,7 @@ impl TakViewerApp {
         }
         let end = if wrapped { v.pb.outgoing_endpoint() } else { v.pb.frame };
         let (start, end) = if !wrapped && end == h.start { v.range.unwrap_or((end, end)) } else { tak_core::frame_ranges::ordered_range(h.start, end, v.pb.first, v.pb.last) };
-        self.add_comment(ctx, h.slot, h.markers, start, end);
+        self.with_source(h.source, |app| app.add_comment(ctx, h.slot, h.markers, start, end));
     }
 
     /// Playback wrapped while `M` is held: close at the outgoing endpoint once.
@@ -689,13 +706,11 @@ impl TakViewerApp {
             self.comments.failed.push((tag, path, event));
         } else if self.comments.writer_start.is_some() {
             self.comments.waiting.push((tag, path, vec![event]));
-            self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
-            self.views[slot].comments.pending += 1;
+            self.views[slot].comments.queued_here(1);
             self.comments.outstanding += 1;
             ctx.request_repaint_after(Duration::from_millis(30));
         } else if self.comments.writer.as_ref().is_some_and(|writer| writer.send(tag, path.clone(), event.clone())) {
-            self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
-            self.views[slot].comments.pending += 1;
+            self.views[slot].comments.queued_here(1);
             self.comments.outstanding += 1;
         } else {
             self.views[slot].comments.failed = Some("저장 작업이 멈췄어요.".into());
@@ -781,6 +796,8 @@ impl TakViewerApp {
                 self.comments.failed.push((d.tag, d.path.clone(), d.event.clone()));
             }
             if let Some(conflict) = &d.conflict {
+                self.log_action_from(ActionSource::program(), "comment_reload", "Reloaded Comment after conflict", ||
+                    serde_json::json!({"file_id":d.tag, "id":conflict.id}));
                 self.history.forget_comment(&d.path, conflict.id);
             }
             for (_, host) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
@@ -845,7 +862,7 @@ impl TakViewerApp {
             text += " · 저장 못 함";
             tip += &format!("\n\n새 Comment를 파일에 저장하지 못했어요. 화면에는 있지만 뷰어를 끄면 사라져요.\n이유: {e}");
         } else if c.pending > 0 {
-            if self.views[slot].remote.as_ref().is_some_and(|r|r.path.to_ascii_lowercase().ends_with(".tak")) && !self.remote_saving(slot) {text += " · Ctrl+S";} else {text += " · saving…";}
+            if self.views[slot].remote.as_ref().is_some_and(|r|r.path.to_ascii_lowercase().ends_with(".tak")) && !self.remote_saving(slot) {text += concat!(" · ", command_key!(), "+S");} else {text += " · saving…";}
         } else if c.saved_at.is_some_and(|t| now - t < SAVED_NOTE_S) {
             text += " · saved";
         }
@@ -860,7 +877,7 @@ impl TakViewerApp {
         let slot = self.comment_edit.as_ref().map_or(self.active, |e| e.slot);
         let write = self.comment_writable(slot).map(|_| ());
         if self.views[slot].remote.as_ref().is_some_and(|r| !r.path.to_ascii_lowercase().ends_with(".takm")) {
-            ui.label(RichText::new("Ctrl+S saves Comments to the server.").size(11.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new(concat!(command_key!(), "+S saves Comments to the server.")).size(11.0).color(theme::TEXT_DIM));
         }
         if self.shows_tak(slot) {
             self.tak_comments_tab(ui, slot);
@@ -868,7 +885,10 @@ impl TakViewerApp {
         }
         if let Some(reason) = self.views[slot].comments.id_error.clone() {
             ui.label(RichText::new(format!("Comment 번호를 준비하지 못했어요. {reason}")).color(theme::WARN));
-            if ui.button("Retry Comment IDs").clicked() {
+            let retry = ui.button("Retry Comment IDs");
+            if retry.clicked() {
+                self.log_action_from(widget_source(&retry, Via::Button), "comment_retry_ids",
+                    "Retry Comment IDs", || serde_json::json!({"view":slot + 1}));
                 let ctx = ui.ctx().clone();
                 self.retry_comment_ids(&ctx, slot);
             }
@@ -921,28 +941,35 @@ impl TakViewerApp {
         line(ui, self.no_comment_reason(slot).to_owned(), theme::WARN);
         if tak.as_deref().is_some_and(tak_core::c3d::command::is_c3d) { return; }
         ui.add_space(4.0);
-        let mut clicked = false;
+        let mut clicked = None;
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            clicked = ui.add_enabled(allowed.is_ok(), egui::Button::new("Save as .takm")).clicked();
+            let button = ui.add_enabled(allowed.is_ok(), egui::Button::new("Save as .takm"));
+            clicked = button.clicked().then(|| widget_source(&button, Via::Button));
         });
         match (&allowed, self.takm_working()) {
             (_, Some(w)) => line(ui, w, theme::TEXT_DIM),
             (Err(why), None) => line(ui, why.clone(), theme::TEXT_DIM),
             (Ok(_), None) => line(ui, "Save and open a .takm copy.".to_owned(), theme::TEXT_DIM),
         }
-        if let (true, Ok(tak)) = (clicked, allowed) {
+        if let (Some(source), Ok(tak)) = (clicked, allowed) {
             let ctx = ui.ctx().clone();
-            self.save_takm(&ctx, tak);
+            self.with_source(source, |app| app.save_takm(&ctx, tak));
         }
     }
 
     pub(super) fn after_comments_tab(&mut self, now: f64, ctx: &egui::Context) {
         let out = std::mem::take(&mut self.comment_out);
+        let source = out.source.unwrap_or_else(ActionSource::program);
+        self.with_source(source, |app| app.apply_comment_action(now, ctx, out));
+    }
+
+    fn apply_comment_action(&mut self, now: f64, ctx: &egui::Context, out: comment_list::ListOut) {
         if !out.drawn && !self.leave_comment_edit(ctx) {
             self.drop_comment_edit();
         }
         if let Some(frame) = out.scrub {
+            self.remember_frame_source(out.slot, "Comment frame", ActionSource::user(By::Mouse, Some(Via::TextField)));
             self.scrub_comment_frame(frame, now);
         }
         let slot = out.slot;
@@ -953,16 +980,22 @@ impl TakViewerApp {
             Some(ListAction::MultiSelect { .. } | ListAction::Select(_) | ListAction::Goto(_) | ListAction::Edit(..))
                 if !self.leave_comment_edit(ctx) => {}
             Some(ListAction::MultiSelect { id, ctrl, shift }) => {
+                self.remember_view_source(slot, "selection", self.action_source());
                 self.comment_gesture(slot, id, ctrl, shift);
             }
             Some(ListAction::Select(id)) => {
                 self.select_row(slot, id);
             }
             Some(ListAction::Goto(id)) => {
+                self.remember_view_source(slot, "selection", self.action_source());
+                self.remember_frame_source(slot, "Comment", self.action_source());
                 self.views[slot].goto_comment(id, now);
             }
             Some(ListAction::Delete(id)) => self.delete_comment(ctx, slot, id),
-            Some(ListAction::Sort(key)) => self.set_comment_sort(self.comment_sort.clicked(key)),
+            Some(ListAction::Sort(key)) => {
+                self.remember_app_source("sort", self.action_source());
+                self.set_comment_sort(self.comment_sort.clicked(key));
+            }
             Some(ListAction::Edit(id, field)) => {
                 if slot == self.active {
                     self.start_comment_edit(id, field);
@@ -998,6 +1031,7 @@ impl TakViewerApp {
     /// A single click on comment `id`'s row (or Type box) in view `slot` (v0.27.3): the comment
     /// and its markers are selected, the frame and playback stay (`View::select_comment`).
     fn select_row(&mut self, slot: usize, id: u64) {
+        self.remember_view_source(slot, "selection", self.action_source());
         self.views[slot].select_comment(id);
     }
 }

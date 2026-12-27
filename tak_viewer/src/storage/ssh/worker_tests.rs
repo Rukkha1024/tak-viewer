@@ -175,6 +175,32 @@ fn a_taken_name_that_cannot_be_read_is_not_told_as_saved() {
 }
 
 #[test]
+fn a_refused_conversion_uses_the_server_save_words() {
+    let dir = TempDir::new("ssh_convert_refused");
+    let path = recording(&dir, "a.tak");
+    for code in ["io_error", "codec_unavailable", "source_changed", "verification_failed", "invalid_request", "busy"] {
+        let detail = if code == "busy" { "English server detail /한글" } else { "English server detail" };
+        let mut manager = local_host(&format!("answer = Server.dispatch
+def refuse(self, request, send_first=None):
+    if request.get('op') == 'takm_convert':
+        raise Failure('{code}', '{detail}')
+    return answer(self, request, send_first)
+Server.dispatch = refuse"), &dir);
+        let answer = manager.convert(at(&path)).unwrap();
+        let message = answer.recv_timeout(std::time::Duration::from_secs(60)).unwrap().err().unwrap();
+        if matches!(code, "invalid_request" | "busy") {
+            assert_eq!(message, "서버에서 저장을 마치지 못했어요.");
+        } else {
+            assert_eq!(message, write_refusal(&format!("{code}: {detail}"), &CancelToken::default(), true));
+        }
+        assert!(!message.contains("English server detail"));
+        assert!(!dir.join("a.takm").exists());
+    }
+    let local = "저장할 위치를 정해 주세요.";
+    assert_eq!(write_refusal(local, &CancelToken::default(), true), local);
+}
+
+#[test]
 fn a_save_that_was_refused_gives_its_reason_in_plain_words() {
     let dir = TempDir::new("ssh_save_refused");
     let path = recording(&dir, "a.takm");

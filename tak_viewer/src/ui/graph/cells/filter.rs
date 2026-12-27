@@ -1,6 +1,8 @@
 //! Filter steps of one device, inside the filter box of `controls.rs`. Values and workers are in
 //! `model/device_filter.rs`.
 use crate::model::device_filter::{new_step, Device, NAMES};
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{widget_source, text_source};
 use eframe::egui::{self, Color32, RichText, Ui};
 use tak_core::signal::{self, Step};
 
@@ -8,15 +10,18 @@ use tak_core::signal::{self, Step};
 pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, recording: bool) {
     let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("device_filter.controls"));
     let computing = device.pending();
+    let mut source = None;
     let before = recording.then(|| device.settings.clone());
     ui.horizontal(|ui| {
-        ui.checkbox(&mut device.settings.enabled, "Filter");
+        let check = ui.checkbox(&mut device.settings.enabled, "Filter");
+        if check.changed() { source = Some(widget_source(&check, Via::Button)); }
         ui.label(
             RichText::new(fs.map_or("fs = ? Hz".into(), |v| format!("fs = {} Hz", tak_core::summary::rate_text(v))))
                 .small()
                 .color(crate::ui::theme::TEXT_DIM),
         );
-        ui.checkbox(&mut device.settings.show_raw, "Show raw");
+        let check = ui.checkbox(&mut device.settings.show_raw, "Show raw");
+        if check.changed() { source = Some(widget_source(&check, Via::Button)); }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_sized(
                 [96.0, 18.0],
@@ -65,14 +70,14 @@ pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, record
                                 ui.spacing_mut().interact_size.x = 18.0;
                                 match step {
                                     Step::MovingRms { window_ms } => number(
-                                        ui,
+                                        ui, &mut source,
                                         window_ms,
                                         " ms",
                                         !window_ms.is_finite() || *window_ms <= 0.0,
                                     ),
                                     Step::LowPass { cutoff_hz, .. }
                                     | Step::HighPass { cutoff_hz, .. } => {
-                                        number(ui, cutoff_hz, " Hz", cutoff_invalid(*cutoff_hz, fs))
+                                        number(ui, &mut source, cutoff_hz, " Hz", cutoff_invalid(*cutoff_hz, fs))
                                     }
                                     Step::BandPass {
                                         low_hz, high_hz, ..
@@ -81,14 +86,14 @@ pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, record
                                         low_hz, high_hz, ..
                                     } => {
                                         number(
-                                            ui,
+                                            ui, &mut source,
                                             low_hz,
                                             "",
                                             cutoff_invalid(*low_hz, fs) || *low_hz >= *high_hz,
                                         );
                                         ui.label("–");
                                         number(
-                                            ui,
+                                            ui, &mut source,
                                             high_hz,
                                             " Hz",
                                             cutoff_invalid(*high_hz, fs) || *low_hz >= *high_hz,
@@ -118,9 +123,10 @@ pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, record
                                             ui.visuals_mut().override_text_color =
                                                 Some(Color32::LIGHT_RED);
                                         }
-                                        typed(ui, order, !(1..=8).contains(order), 28.0);
+                                        typed(ui, &mut source, order, !(1..=8).contains(order), 28.0);
                                     });
-                                    ui.checkbox(zero_phase, "Zero-lag");
+                                    let check = ui.checkbox(zero_phase, "Zero-lag");
+                                    if check.changed() { source = Some(widget_source(&check, Via::Button)); }
                                 }
                                 _ => {
                                     ui.label("");
@@ -129,19 +135,19 @@ pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, record
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().button_padding = egui::vec2(1.0, 0.0);
-                                if ui
-                                    .add_enabled(i > 0, egui::Button::new("↑").small())
-                                    .clicked()
-                                {
+                                let arrow = ui.add_enabled(i > 0, egui::Button::new("↑").small());
+                                if arrow.clicked() {
+                                    source = Some(widget_source(&arrow, Via::Button));
                                     swap = Some((i, i - 1));
                                 }
-                                if ui
-                                    .add_enabled(i + 1 < len, egui::Button::new("↓").small())
-                                    .clicked()
-                                {
+                                let arrow = ui.add_enabled(i + 1 < len, egui::Button::new("↓").small());
+                                if arrow.clicked() {
+                                    source = Some(widget_source(&arrow, Via::Button));
                                     swap = Some((i, i + 1));
                                 }
-                                if ui.small_button("×").clicked() {
+                                let close = ui.small_button("×");
+                                if close.clicked() {
+                                    source = Some(widget_source(&close, Via::Button));
                                     remove = Some(i);
                                 }
                             });
@@ -177,16 +183,18 @@ pub(super) fn controls(ui: &mut Ui, device: &mut Device, fs: Option<f64>, record
     }
     ui.menu_button("+ Add", |ui| {
         for (i, name) in NAMES.iter().enumerate() {
-            if ui.button(*name).clicked() {
+            let item = ui.button(*name);
+            if item.clicked() {
+                source = Some(widget_source(&item, Via::Menu));
                 device.settings.steps.push(new_step(i, fs));
                 device.settings.enabled = true;
                 ui.close_menu();
             }
         }
     });
-    if let Some(before) = before.filter(|before| before != &device.settings) {
+    if let (Some(source), Some(before)) = (source, before.filter(|before| before != &device.settings)) {
         let after = &device.settings;
-        crate::ui::action_queue::ui_action(ui.ctx(), "device_filter", "Changed device filter", ||
+        crate::ui::action_queue::ui_action_from(ui.ctx(), source, "device_filter", "Changed device filter", ||
             serde_json::json!({
                 "before": {"enabled": before.enabled, "show_raw": before.show_raw, "steps": format!("{:?}", before.steps)},
                 "after": {"enabled": after.enabled, "show_raw": after.show_raw, "steps": format!("{:?}", after.steps)},
@@ -234,6 +242,7 @@ struct NumericDraft {
 
 fn typed<T: Copy + ToString + std::str::FromStr>(
     ui: &mut Ui,
+    action: &mut Option<ActionSource>,
     value: &mut T,
     invalid: bool,
     width: f32,
@@ -265,6 +274,7 @@ fn typed<T: Copy + ToString + std::str::FromStr>(
         || response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     {
         if let Ok(parsed) = draft.text.parse::<T>() {
+            *action = Some(text_source(&response));
             *value = parsed;
             draft.source = value.to_string();
         }
@@ -273,8 +283,8 @@ fn typed<T: Copy + ToString + std::str::FromStr>(
     ui.ctx().data_mut(|d| d.insert_temp(id, draft));
 }
 
-fn number(ui: &mut Ui, value: &mut f64, suffix: &str, invalid: bool) {
-    typed(ui, value, invalid, 48.0);
+fn number(ui: &mut Ui, action: &mut Option<ActionSource>, value: &mut f64, suffix: &str, invalid: bool) {
+    typed(ui, action, value, invalid, 48.0);
     if !suffix.is_empty() {
         ui.label(suffix.trim());
     }

@@ -16,6 +16,7 @@ enum Work {
 }
 
 pub(in crate::app) struct Job {
+    request: history::action_log::Request,
     pick: Pick,
     identity: Option<Target>,
     replay: Option<bool>,
@@ -145,8 +146,9 @@ impl TakViewerApp {
         self.start_progress_at(ctx, pick, replay, None);
     }
 
-    fn start_progress_at(&mut self, ctx: &egui::Context, pick: Pick, replay: Option<bool>, resolved: Option<ProgressSource>) {
+    fn start_progress_at(&mut self, ctx: &egui::Context, pick: Pick, replay: Option<bool>, resolved: Option<(ProgressSource, history::action_log::Request)>) {
         let resumed = resolved.is_some();
+        let (resolved, ticket) = resolved.unzip();
         let source = resolved.or_else(|| match &pick.target {
             Target::Row(_, source) if pick.stamp.is_some() => Some(source.clone()),
             _ => None,
@@ -177,6 +179,9 @@ impl TakViewerApp {
             None
         };
         if let Some(message) = refused {
+            if let Some(request) = ticket.as_ref() {
+                self.action_log.result(request, "progress_failed", "Progress save refused", || serde_json::json!({"after":pick.after.0}));
+            }
             if resumed { self.progress_batch_failed(&pick, message); }
             self.takm_note = Some((message.into(), ctx.input(|i| i.time)));
             return;
@@ -199,7 +204,10 @@ impl TakViewerApp {
                         }
                         Ok(source)
                     }));
-                    self.progress_job = Some(Job { pick, identity, replay, work });
+                    let request = self.action_request("progress_request", "Save Progress", || serde_json::json!({
+                        "before":before, "after":after,
+                    }));
+                    self.progress_job = Some(Job { request, pick, identity, replay, work });
                     return;
                 };
                 let wake = ctx.clone();
@@ -226,6 +234,9 @@ impl TakViewerApp {
                     wake.request_repaint();
                 });
                 if started.is_err() {
+                    if let Some(request) = ticket.as_ref() {
+                        self.action_log.result(request, "progress_failed", "Progress save could not start", || serde_json::json!({"after":after}));
+                    }
                     self.takm_note = Some((
                         "저장 작업을 시작할 수 없어요.".into(),
                         ctx.input(|i| i.time),
@@ -250,7 +261,10 @@ impl TakViewerApp {
         if replay.is_none() {
             self.observe(true);
         }
-        self.progress_job = Some(Job { pick, identity, replay, work });
+        let request = ticket.unwrap_or_else(|| self.action_request("progress_request", "Save Progress", || serde_json::json!({
+            "before":before, "after":after,
+        })));
+        self.progress_job = Some(Job { request, pick, identity, replay, work });
     }
 
     pub(in crate::app) fn poll_progress_write(&mut self, ctx: &egui::Context) {
@@ -264,7 +278,7 @@ impl TakViewerApp {
         let result = match &job.work {
             Work::Resolve(rx) => match rx.try_recv() {
                 Ok(Ok(source)) => {
-                    self.start_progress_at(ctx, job.pick, job.replay, Some(source));
+                    self.start_progress_at(ctx, job.pick, job.replay, Some((source, job.request)));
                     return;
                 }
                 Ok(Err(reason)) => Err(reason),
@@ -306,6 +320,7 @@ impl TakViewerApp {
             },
         };
         if let Err(reason) = result {
+            self.action_log.result(&job.request, "progress_failed", "Progress save failed", || serde_json::json!({"after":state.0}));
             if let Target::Remote(location) = &job.pick.target {
                 self.progress_batch_failed(&job.pick, Self::ssh_reason(&reason));
                 self.ssh_failure_note(&location.host, "Save Progress", &reason, reason.clone(), now);
@@ -315,7 +330,10 @@ impl TakViewerApp {
             }
             return;
         }
-        self.finish_progress_history(job.pick, job.replay, now);
+        self.with_result(&job.request, |app| {
+            app.log_action("progress_complete", "Saved Progress", || serde_json::json!({"after":state.0}));
+            app.finish_progress_history(job.pick, job.replay, now);
+        });
     }
 
     fn apply_local_progress(

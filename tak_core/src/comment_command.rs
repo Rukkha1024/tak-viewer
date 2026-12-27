@@ -1,9 +1,10 @@
-//! Local TAKM Comment commands. The viewer supplies path resolution and its Comment clock.
+//! Comment commands. The viewer supplies path resolution and its Comment clock.
 
 use crate::cli_args::{self, CommandError};
 use crate::cli_json::{pretty_line, Envelope, Version};
 use crate::comment_types::TypeList;
 use crate::comments::{self, Comment, Event, Kind};
+use crate::file_stamp::link_count;
 use crate::tak::{fast_read::read_take_fast, is_take_path, MarkerKind, Take};
 use crate::takm;
 use serde::Serialize;
@@ -161,20 +162,6 @@ fn check_single_link(path: &Path) -> Result<(), String> {
         return Err("같은 파일에 이름이 여러 개라 Comment를 쓸 수 없어요. 별도 파일로 복사해 주세요.".into());
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn link_count(file: &fs::File) -> io::Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(file.metadata()?.nlink())
-}
-
-#[cfg(windows)]
-use crate::file_stamp::link_count;
-
-#[cfg(not(any(unix, windows)))]
-fn link_count(_: &fs::File) -> io::Result<u64> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "파일의 연결 수를 확인할 수 없어요."))
 }
 
 fn read_input<T: serde::de::DeserializeOwned>(bytes: &[u8], shape: &str) -> Result<T, String> {
@@ -374,21 +361,25 @@ impl<'a, R> Prepared<'a, R> {
         if let Some(reason) = damage {
             return Err(reason.to_owned());
         }
-        if parsed.cut {
-            return Err("마지막 Comment 기록이 잘렸거나 손상되어 수정하거나 지울 수 없어요.".into());
-        }
-        if parsed.skipped != 0 {
-            return Err(format!("읽지 못한 Comment 기록이 {}개라 수정하거나 지울 수 없어요.", parsed.skipped));
-        }
+        check_journal(&parsed)?;
         Ok(parsed)
     }
 }
 
-impl Prepared<'_, Row> {
-    fn plan(&mut self, options: AddOptions) -> Result<AddResult, String> {
-        let current = self.journal()?.0.comments();
+fn check_journal(parsed: &comments::Parsed) -> Result<(), String> {
+    if parsed.cut {
+        return Err("마지막 Comment 기록이 잘렸거나 손상되어 수정하거나 지울 수 없어요.".into());
+    }
+    if parsed.skipped != 0 {
+        return Err(format!("읽지 못한 Comment 기록이 {}개라 수정하거나 지울 수 없어요.", parsed.skipped));
+    }
+    Ok(())
+}
+
+impl AddResult {
+    fn plan(file: String, rows: Vec<Row>, current: &comments::Comments, options: AddOptions, types: &TypeList) -> Self {
         let mut result = AddResult {
-            file: self.path.display().to_string(),
+            file,
             added: Vec::new(),
             skipped_existing: Vec::new(),
             live_total: current.len(),
@@ -396,17 +387,16 @@ impl Prepared<'_, Row> {
             dry_run: options.dry_run,
             version: Version::new(1),
         };
-        let rows = std::mem::take(&mut self.rows);
         let mut seen = HashMap::new();
         if !options.allow_duplicates {
             for (index, c) in current.list().iter().enumerate() {
-                seen.entry(Row::from_comment(c).duplicate_key(self.types))
+                seen.entry(Row::from_comment(c).duplicate_key(types))
                     .or_insert(Some((current.number_at(index), c.id)));
             }
         }
         for (index, content) in rows.into_iter().enumerate() {
             if !options.allow_duplicates {
-                match seen.entry(content.duplicate_key(self.types)) {
+                match seen.entry(content.duplicate_key(types)) {
                     std::collections::hash_map::Entry::Occupied(previous) => {
                         result.skipped_existing.push(Skipped {
                             row: index + 1,
@@ -423,7 +413,31 @@ impl Prepared<'_, Row> {
             }
             result.added.push(Added { number: None, id: None, content });
         }
-        Ok(result)
+        result
+    }
+
+    fn events(&self, types: &TypeList, time: &str, label: &str) -> Vec<Event> {
+        self.added.iter().map(|added| {
+            let id = added.id.expect("reserved ID");
+            let mut event = Event::of(
+                Kind::Add,
+                &added.content.clone().into_comment(id, types),
+                time.to_owned(),
+                label.to_owned(),
+            );
+            // Keep agent notes separate from user intervals.
+            if let Some(operation) = &mut event.operation {
+                operation.insert_str(0, comments::AGENT_OPERATION_PREFIX);
+            }
+            event
+        }).collect()
+    }
+}
+
+impl Prepared<'_, Row> {
+    fn plan(&mut self, options: AddOptions) -> Result<AddResult, String> {
+        let current = self.journal()?.0.comments();
+        Ok(AddResult::plan(self.path.display().to_string(), std::mem::take(&mut self.rows), &current, options, self.types))
     }
 
     fn reserve(&self, result: &mut AddResult) -> Result<(), String> {
@@ -441,21 +455,7 @@ impl Prepared<'_, Row> {
     fn append(&self, result: &mut AddResult, time: &str) -> Result<(), String> {
         check_single_link(&self.actual)?;
         let label = comments::file_label(&self.path, self.before.0);
-        let mut events = Vec::with_capacity(result.added.len());
-        for added in &result.added {
-            let id = added.id.expect("reserved ID");
-            let mut event = Event::of(
-                Kind::Add,
-                &added.content.clone().into_comment(id, self.types),
-                time.to_owned(),
-                label.clone(),
-            );
-            // Mark the writer: result extraction must not take an agent's note for a user interval.
-            if let Some(operation) = &mut event.operation {
-                operation.insert_str(0, comments::AGENT_OPERATION_PREFIX);
-            }
-            events.push(event);
-        }
+        let events = result.events(self.types, time, &label);
         let (conflict, _) = takm::append_events_locked(&self.actual, &events, None)
             .map_err(|e| format!("Comment를 저장하지 못했어요. ({e})"))?;
         if conflict.is_some() {
@@ -519,6 +519,7 @@ pub fn add_with_types(
 
 mod batch;
 mod change;
+pub mod remote;
 
 /// Read live rows with timestamps, including legacy rows with duplicate IDs.
 pub fn list(path: &Path) -> Result<ListResult, String> {
@@ -533,6 +534,11 @@ fn list_by(
     let read_error = |e| format!(".takm을 읽지 못했어요. ({e})");
     takm::verify_fixed(&actual).map_err(read_error)?;
     let (parsed, note) = takm::read_comments_with_health(&actual).map_err(read_error)?;
+    let (result, total) = list_parsed(path.display().to_string(), by, &parsed);
+    Ok((result, total, note))
+}
+
+fn list_parsed(file: String, by: Option<&str>, parsed: &comments::Parsed) -> (ListResult, usize) {
     let (live, sources) = parsed.comments_with_sources();
     let comments = live
         .list()
@@ -554,17 +560,16 @@ fn list_by(
             })
         })
         .collect();
-    Ok((
+    (
         ListResult {
-            file: path.display().to_string(),
+            file,
             comments,
             skipped_lines: parsed.skipped + usize::from(parsed.cut),
             malformed_lines: parsed.skipped,
             cut_tail: parsed.cut,
         },
         live.len(),
-        note,
-    ))
+    )
 }
 
 pub fn check_output(path: &Path) -> Result<PathBuf, String> {
@@ -609,6 +614,10 @@ fn is_arg_path(s: &&str) -> bool {
 }
 
 fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
+    parse_for_target(args, false)
+}
+
+fn parse_for_target(args: &[String], remote: bool) -> Result<Command<'_>, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     match args.next() {
         Some("--list-comments") => {
@@ -654,7 +663,11 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
                     _ => return Err(format!("이 옵션은 쓸 수 없어요. ({arg})")),
                 }
             }
-            if list.dir.is_none() && (list.recursive || list.files.is_empty()) {
+            if remote {
+                if list.dir.is_some() || list.recursive || !list.files.is_empty() || list.output.is_some() || list.envelope {
+                    return Err("서버 파일 한 개만 지정해 주세요. 결과는 화면에 써요.".into());
+                }
+            } else if list.dir.is_none() && (list.recursive || list.files.is_empty()) {
                 return Err(
                     "--recursive는 --dir과 함께 써 주세요. 파일이나 폴더를 지정해 주세요.".into(),
                 );
@@ -668,6 +681,9 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
                 _ => Kind::Add,
             };
             let file = args.next_if(is_arg_path);
+            if remote && file.is_some() {
+                return Err("서버 파일은 --ssh-path에만 지정해 주세요.".into());
+            }
             let mut options = AddOptions::default();
             let mut from = None;
             let mut envelope = false;
@@ -687,7 +703,7 @@ fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
                     "--allow-duplicates" if kind == Kind::Add && !options.allow_duplicates => {
                         options.allow_duplicates = true
                     }
-                    "--envelope" if !envelope && file.is_none() => envelope = true,
+                    "--envelope" if !remote && !envelope && file.is_none() => envelope = true,
                     _ => return Err(format!("이 옵션은 쓸 수 없어요. ({arg})")),
                 }
             }

@@ -355,6 +355,14 @@ fn anatomy_notes_follow_the_threshold_and_include_each_static_pair() {
     ]);
 }
 
+pub enum PanelEvent {
+    Display,
+    Static,
+    Search { active: bool },
+    Expand { row: usize, expanded: bool },
+    Select(Pick),
+}
+
 pub struct Panel {
     pub pick: Option<Pick>,
     pub joint: Option<JointFocus>,
@@ -386,7 +394,7 @@ impl Panel {
         self.eye_key = Some(key);
     }
 
-    pub fn expand_named(&mut self, catalog: &Catalog, name: &str) {
+    pub fn expand_named(&mut self, catalog: &Catalog, name: &str) -> bool {
         if let Some(index) = catalog.rows.iter().position(|r| !r.children.is_empty() && r.name.eq_ignore_ascii_case(name)) {
             let mut row = Some(index);
             while let Some(i) = row {
@@ -394,7 +402,9 @@ impl Panel {
                 row = catalog.parent(i);
             }
             self.list_key = None;
+            return true;
         }
+        false
     }
     pub fn reveal(&mut self, catalog: &Catalog, pick: Pick) {
         self.pick = Some(pick);
@@ -416,28 +426,36 @@ impl Panel {
     /// Return true when the person asks to choose a static file.
     pub fn show(&mut self, ui: &mut Ui, on: &mut bool, display: &mut Display,
         scene: Option<&super::SceneFrame>, error: Option<&str>, notes: Option<Notes<'_>>,
-        has_file: bool) -> bool {
+        has_file: bool, mut event: impl FnMut(PanelEvent, &egui::Response)) -> bool {
         let ready = *on && scene.is_some() && error.is_none();
         ui.add_space(4.);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(on, "Show in 3D");
+            let check = ui.checkbox(on, "Show in 3D");
+            if check.changed() { event(PanelEvent::Display, &check); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(ready, |ui| {
-                    toggle(ui, &mut display.stretch, "Stretch");
-                    toggle(ui, &mut display.xray, "X-ray");
-                    toggle(ui, &mut display.gap_lines, "Marker Gaps");
+                    toggle(ui, &mut display.stretch, "Stretch", &mut event);
+                    toggle(ui, &mut display.xray, "X-ray", &mut event);
+                    toggle(ui, &mut display.gap_lines, "Marker Gaps", &mut event);
                 });
             });
         });
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, name) in ["Muscles", "Bones", "Tendons and fasciae", "Head"].into_iter().enumerate() {
-                    toggle(ui, &mut display.layers[i], name);
+                    toggle(ui, &mut display.layers[i], name, &mut event);
                 }
             });
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-26.).max(50.)));
-                if !self.search.is_empty() && ui.small_button("×").clicked() { self.search.clear(); }
+                let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-26.).max(50.)));
+                if search.lost_focus() { event(PanelEvent::Search { active: !self.search.is_empty() }, &search); }
+                if !self.search.is_empty() {
+                    let clear = ui.small_button("×");
+                    if clear.clicked() {
+                        self.search.clear();
+                        event(PanelEvent::Search { active: false }, &clear);
+                    }
+                }
             });
         });
         ui.separator();
@@ -445,7 +463,9 @@ impl Panel {
             if let Some(error) = error {
                 ui.label(error);
                 ui.label("몸 크기를 static에 맞춥니다.");
-                return ui.link("Pick Static…").clicked();
+                let pick = ui.link("Pick Static…");
+                if pick.clicked() { event(PanelEvent::Static, &pick); }
+                return pick.clicked();
             }
             if let Some(scene) = scene {
                 let renderer = &scene.renderer;
@@ -480,7 +500,9 @@ impl Panel {
                     if let Some(count) = count {
                         cell(ui, count, "hidden_count", &format!("{} hidden", self.hidden_count), Color32::GRAY, true, false);
                     }
-                    if cell(ui, link, "show_all", "Show all", Color32::from_rgb(60, 191, 255), true, false).clicked() {
+                    let show = cell(ui, link, "show_all", "Show all", Color32::from_rgb(60, 191, 255), true, false);
+                    if show.clicked() {
+                        event(PanelEvent::Display, &show);
                         display.show_all();
                         self.refresh_eyes(catalog, display);
                     }
@@ -506,22 +528,28 @@ impl Panel {
                         ui.painter().rect_filled(row_rect, 0., fill);
                         let (eye, caret, name) = name_columns(row_rect, depth);
                         let state = self.eyes[index];
-                        if eye_button(ui, eye, index, state) {
+                        let eye = eye_button(ui, eye, index, state);
+                        if eye.clicked() {
+                            event(PanelEvent::Display, &eye);
                             display.toggle_eye(r);
                         }
                         let dim = state == Eye::Hidden;
                         let sides = side_columns(row_rect);
                         if !r.children.is_empty() {
-                            if cell(ui, caret, ("expand", index),
+                            let expand = cell(ui, caret, ("expand", index),
                                 if self.expanded.contains(&index) || !self.search.is_empty() { "▼" } else { "›" },
-                                Color32::GRAY, true, false).clicked() {
+                                Color32::GRAY, true, false);
+                            if expand.clicked() {
                                 if !self.expanded.remove(&index) { self.expanded.insert(index); }
+                                event(PanelEvent::Expand { row:index, expanded:self.expanded.contains(&index) }, &expand);
                                 self.list_key = None;
                             }
                         }
                         let both = Pick { row: index, side: None };
                         let color = if dim { Color32::GRAY } else { ui.visuals().text_color() };
-                        if cell(ui, name, ("name", index), &r.name, color, false, false).clicked() {
+                        let label = cell(ui, name, ("name", index), &r.name, color, false, false);
+                        if label.clicked() {
+                            event(PanelEvent::Select(both), &label);
                             selection = Some(both);
                         }
                         for side in 0..2 {
@@ -545,7 +573,10 @@ impl Panel {
                                 else { ui.visuals().weak_text_color() };
                             let response = cell(ui, sides[side], ("side", index, side), &text, color,
                                 true, !dim && selected && !r.sides[side].is_empty());
-                            if !r.sides[side].is_empty() && response.clicked() { selection = Some(pick); }
+                            if !r.sides[side].is_empty() && response.clicked() {
+                                event(PanelEvent::Select(pick), &response);
+                                selection = Some(pick);
+                            }
                         }
                         if selection != self.pick { self.pick = selection; }
                     }
@@ -607,7 +638,7 @@ fn header_parts(mut name: egui::Rect) -> (egui::Rect, Option<egui::Rect>, egui::
     (name, count, link)
 }
 
-fn eye_button(ui: &mut Ui, rect: egui::Rect, index: usize, state: Eye) -> bool {
+fn eye_button(ui: &mut Ui, rect: egui::Rect, index: usize, state: Eye) -> egui::Response {
     let response = ui.interact(rect, ui.id().with(("eye", index)), egui::Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
     let color = if response.hovered() { Color32::WHITE }
@@ -626,7 +657,7 @@ fn eye_button(ui: &mut Ui, rect: egui::Rect, index: usize, state: Eye) -> bool {
         Eye::Mixed => painter.line_segment([at(-2.4, 0.), at(2.4, 0.)], egui::Stroke::new(1.8, color)),
         Eye::Hidden => painter.line_segment([at(-5., 6.), at(5., -6.)], stroke),
     };
-    response.on_hover_text(if state == Eye::Shown { "Hide" } else { "Show" }).clicked()
+    response.on_hover_text(if state == Eye::Shown { "Hide" } else { "Show" })
 }
 
 fn cell(ui: &mut Ui, rect: egui::Rect, key: impl std::hash::Hash, text: &str, color: Color32, centered: bool, selected: bool) -> egui::Response {
@@ -641,9 +672,13 @@ fn cell(ui: &mut Ui, rect: egui::Rect, key: impl std::hash::Hash, text: &str, co
     response.on_hover_text(text)
 }
 
-fn toggle(ui: &mut Ui, value: &mut bool, text: &str) {
+fn toggle(ui: &mut Ui, value: &mut bool, text: &str, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
     let color = if *value { Color32::from_rgb(0, 126, 193) } else { Color32::from_gray(55) };
-    if ui.add(egui::Button::new(text).fill(color)).clicked() { *value = !*value; }
+    let response = ui.add(egui::Button::new(text).fill(color));
+    if response.clicked() {
+        event(PanelEvent::Display, &response);
+        *value = !*value;
+    }
 }
 
 #[cfg(test)]

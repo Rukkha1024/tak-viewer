@@ -687,7 +687,8 @@ fn server_save_answer_after_a_painted_frame_clears_the_pending_comment() {
     let (tx, rx) = std::sync::mpsc::channel();
     let state = app.remote.edits.get_mut(&id).unwrap();
     assert_eq!(state.queued.len(), 1);
-    state.job = Some(RemoteWriteJob { location, rx, snapshot: None, count: 1, discard: false });
+    let request = crate::model::action_source::Request::detached(crate::model::action_source::ActionSource::program());
+    state.job = Some(RemoteWriteJob { request, location, rx, snapshot: None, count: 1, discard: false });
     assert!(!painted_frame(&ctx, &mut app, vec![]).shapes.is_empty());
     assert!(app.views[0].unsaved());
     assert!(app.remote_saving(0));
@@ -1037,7 +1038,8 @@ fn save_answered(ctx: &egui::Context, app: &mut TakViewerApp, failure: WriteFail
     let (tx, rx) = std::sync::mpsc::channel();
     assert!(tx.send(Err(failure)).is_ok());
     let state = app.remote.edits.entry(id).or_default();
-    state.job = Some(RemoteWriteJob { location, rx, snapshot: None, count: state.queued.len(), discard: false });
+    let request = crate::model::action_source::Request::detached(crate::model::action_source::ActionSource::program());
+    state.job = Some(RemoteWriteJob { request, location, rx, snapshot: None, count: state.queued.len(), discard: false });
     app.poll_remote_writes(ctx);
 }
 

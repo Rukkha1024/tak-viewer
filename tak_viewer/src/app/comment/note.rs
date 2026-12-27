@@ -2,6 +2,7 @@
 //! playback, `T` and every other key keep working right after the Comment is made.
 use crate::app::*;
 use crate::app::keys::plain_key_once;
+use crate::model::action_source::{ActionSource, By, Via};
 
 /// The text being typed. Enter sets `store`, done after drawing, so letters of the same frame
 /// are still taken. Esc goes through `app/input/escape.rs`.
@@ -29,7 +30,9 @@ impl TakViewerApp {
             // A click elsewhere stores what was typed, then does what it always does.
             let elsewhere = ctx.input(|i| i.events.iter().any(|e|
                 matches!(e, egui::Event::PointerButton { pos, pressed: true, .. } if !rect.contains(*pos))));
-            if elsewhere { self.finish_strip_note(ctx); }
+            if elsewhere {
+                self.with_source(ActionSource::user(By::Mouse, Some(Via::TextField)), |app| app.finish_strip_note(ctx));
+            }
             return true;
         }
         let free = !s.shot && self.hold.is_none() && self.comment_edit.is_none() && self.dirty_prompt.is_none()
@@ -63,6 +66,13 @@ impl TakViewerApp {
     /// Enter or leaving: the text goes into its Comment, one undo step. False when it could not
     /// be written: the field stays open with the text and a Notice says why.
     pub(in crate::app) fn finish_strip_note(&mut self, ctx: &egui::Context) -> bool {
+        if self.type_strip.as_ref().and_then(|s| s.note.as_ref()).is_some_and(|n| n.store) {
+            return self.with_source(ActionSource::user(By::Keyboard, Some(Via::TextField)), |app| app.store_strip_note(ctx));
+        }
+        self.store_strip_note(ctx)
+    }
+
+    fn store_strip_note(&mut self, ctx: &egui::Context) -> bool {
         let Some(s) = self.type_strip.as_mut() else { return true };
         let (slot, id, file_id) = (s.slot, s.id, s.file_id);
         let Some(note) = &mut s.note else { return true };

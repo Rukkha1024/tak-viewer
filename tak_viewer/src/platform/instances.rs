@@ -157,7 +157,36 @@ pub fn registry_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
     storage_dir(data_dir).map(|d| d.join("windows"))
 }
 
-pub fn register(dir: &Path, only: bool) -> io::Result<Registration> {
+/// Ordinary launch does only the original best-effort PID registration.
+/// The Comment type worker takes its own guard before loading writable settings.
+pub fn register(dir: Option<&Path>, only: bool) -> io::Result<(Option<File>, Option<Registration>)> {
+    if !only {
+        return Ok((None, dir.and_then(|dir| register_entry(dir, false).ok())));
+    }
+    let dir = dir.ok_or_else(|| io::Error::other("뷰어 창 목록 폴더를 찾을 수 없어요."))?;
+    let root = dir.parent().ok_or_else(|| io::Error::other("설정 폴더를 찾을 수 없어요."))?;
+    let guard = maintenance_file(root)?;
+    guard.try_lock_shared()?;
+    Ok((Some(guard), Some(register_entry(dir, true)?)))
+}
+
+/// Called only by the background Comment type worker.
+pub(crate) fn shared_settings(root: &Path) -> Option<File> {
+    let file = maintenance_file(root).ok()?;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn register_entry(dir: &Path, only: bool) -> io::Result<Registration> {
     let mut registration = lock_entry(dir, std::process::id())?;
     let snapshot_path = registration.path.with_extension("json");
     let initial = Snapshot {
@@ -207,6 +236,36 @@ fn write_snapshot(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes)?;
     fs::rename(tmp, path)
+}
+
+fn maintenance_file(dir: &Path) -> io::Result<File> {
+    let path = dir.join("maintenance.lock");
+    if tak_core::takm::in_input(&path) || path.is_symlink() {
+        return Err(io::Error::other("이 폴더는 사용할 수 없어요."));
+    }
+    fs::create_dir_all(dir)?;
+    OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)
+}
+
+pub(crate) fn exclusive(data: Option<&Path>) -> Result<File, String> {
+    let root = storage_dir(data).ok_or("설정 폴더를 찾지 못했어요.")?;
+    let fail = |e: io::Error| format!("창 목록을 확인하지 못했어요. ({e})");
+    let guard = maintenance_file(&root).map_err(fail)?;
+    let busy = "뷰어 창을 모두 닫고 다시 해 주세요.";
+    guard.try_lock().map_err(|_| busy)?;
+    // Older windows hold only a PID lock. An unreadable entry is not proof
+    // that the window has closed.
+    let dir = root.join("windows");
+    fs::create_dir_all(&dir).map_err(fail)?;
+    for entry in fs::read_dir(dir).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        let path = entry.path();
+        if entry_pid(&path).is_none() { continue; }
+        if !entry.file_type().map_err(fail)?.is_file() { return Err(busy.into()); }
+        let file = File::open(path).map_err(|_| busy)?;
+        file.try_lock().map_err(|_| busy)?;
+    }
+    Ok(guard)
 }
 
 fn lock_entry(dir: &Path, pid: u32) -> io::Result<Registration> {
@@ -467,6 +526,42 @@ mod tests {
 
     fn temp_dir(tag: &str) -> tak_core::test_support::TempDir {
         tak_core::test_support::TempDir::new(&format!("tak_viewer_instances_{tag}"))
+    }
+
+    #[test]
+    fn ordinary_start_without_settings_root() {
+        let (guard, entry) = register(None, false).unwrap();
+        assert!(guard.is_none() && entry.is_none());
+        assert!(register(None, true).is_err());
+        let tmp = temp_dir("first_run");
+        let dir = tmp.join("missing").join("windows");
+        let (guard, entry) = register(Some(&dir), false).unwrap();
+        assert!(guard.is_none() && entry.is_some());
+        assert!(!tmp.join("missing").join("maintenance.lock").exists());
+    }
+
+    #[test]
+    fn ordinary_start_with_read_only_settings() {
+        let tmp = temp_dir("read_only");
+        let dir = tmp.join("windows");
+        // Windows ignores a directory's read-only attribute. Protect the lock itself there.
+        #[cfg(windows)]
+        let protected = {
+            let path = tmp.join("maintenance.lock");
+            fs::write(&path, b"").unwrap();
+            path
+        };
+        #[cfg(not(windows))]
+        let protected = tmp.to_path_buf();
+        let original = fs::metadata(&protected).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&protected, read_only).unwrap();
+        let result = register(Some(&dir), false);
+        let strict = register(Some(&dir), true);
+        fs::set_permissions(&protected, original).unwrap();
+        assert!(result.unwrap().0.is_none());
+        assert!(strict.is_err());
     }
 
     #[test]

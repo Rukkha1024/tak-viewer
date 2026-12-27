@@ -203,6 +203,34 @@ fn a_batch_without_its_closed_tab_reuses_a_hidden_shared_source_and_restores_the
 }
 
 #[test]
+fn v2_join_12_batch_restore_from_hidden_tab_rejects_reused_uid_after_parent_change() {
+    let ctx = egui::Context::default();
+    let mut app = app(&ctx);
+    let first = app.layout_tabs.active_id().unwrap();
+    let path = "replaced_heel.takm";
+    show_names(&mut app, 0, path, 1, &["Heel", "Heel"]);
+    app.views[0].select(1, false);
+    app.views[0].link_labeling_to_scene(true);
+    let second = another_tab(&mut app);
+    dock::add_view(&mut app.dock, 0, dock::NOMINAL_AREA);
+    show_names(&mut app, 0, path, 2, &["Heel", "Heel"]);
+    Arc::make_mut(app.views[0].data.as_mut().unwrap()).markers[1].parent = Some([77; 16]);
+    app.switch_layout_tab_internal(first);
+    app.observe(false);
+    close_batch(&ctx, &mut app, first);
+    let archive = app.editor_batch.archives.values().next().unwrap().clone();
+    drop_later(app.layout_tabs.take_closed_tab(first));
+    app.hold_loads = true;
+    assert!(app.restore_editor_batch(&ctx, &archive, true));
+    let view = &app.views[0];
+    assert_eq!(app.layout_tabs.active_id(), Some(first));
+    assert!(view.shares_document(&app.layout_tabs.tab(second).unwrap().layout.as_ref().unwrap().views[0]));
+    assert!(view.pick_warning && view.selected.is_empty() && view.primary.is_none());
+    assert_eq!(view.labels.linked_pick.track, None);
+    assert!(view.edit_selection_state().selected.is_empty());
+}
+
+#[test]
 fn shared_marker_undo_falls_back_by_document_without_changing_the_surviving_views_selection() {
     let ctx = egui::Context::default();
     let mut app = app(&ctx);

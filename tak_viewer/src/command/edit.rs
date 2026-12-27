@@ -1,4 +1,4 @@
-//! One local document, ordered edits, one verified save. No window state.
+//! Ordered edits on one document. Remote publication belongs to the SSH command.
 use crate::storage::workspace;
 use same_file::Handle;
 use serde_json::{json, Value};
@@ -31,27 +31,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if source.to_string_lossy().contains("://") || (!c3d && !tak::is_take_path(&source) && !takm::is_takm_path(&source)) {
         return Err(format!("TAK, TAKM 또는 C3D 파일을 지정해 주세요. ({})", source.display()));
     }
-    let mut from = None;
-    let mut out = None;
-    let mut dry_run = false;
-    while let Some(flag) = args.next() {
-        let slot = match flag {
-            "--from" if from.is_none() => &mut from,
-            "--out" if out.is_none() => &mut out,
-            "--dry-run" if !dry_run => {
-                dry_run = true;
-                continue;
-            }
-            "--from" | "--out" | "--dry-run" => return Err(format!("{flag}는 한 번만 쓸 수 있어요.")),
-            _ => return Err(format!("알 수 없는 옵션이에요. ({flag})")),
-        };
-        let path = workspace::resolve_path(cli_args::next_value(&mut args, flag, ValuePolicy::NonEmpty)?);
-        if path.as_os_str().is_empty() || path.to_string_lossy().contains("://") {
-            return Err(format!("{flag} 뒤에 로컬 파일 경로를 써 주세요."));
-        }
-        *slot = Some(path);
-    }
-    let from = from.ok_or("--from 뒤에 편집 목록 파일을 써 주세요.")?;
+    let (from, out, dry_run) = parse_flags(args, true)?;
     let out = out.ok_or("--out 뒤에 새 파일 이름을 써 주세요.")?;
     if c3d {
         tak_core::c3d::Opened::check_copy_destination(&out)
@@ -65,6 +45,75 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err(format!("input/ 밖의 새 TAKM을 지정해 주세요. ({})", out.display()));
     }
     Ok(Options { source, from, out, dry_run })
+}
+
+fn parse_flags<'a>(
+    mut args: std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    local: bool,
+) -> Result<(PathBuf, Option<PathBuf>, bool), String> {
+    let mut from = None;
+    let mut out = None;
+    let mut dry_run = false;
+    while let Some(flag) = args.next() {
+        let slot = match flag {
+            "--out" | "--dry-run" if !local => return Err(format!("서버 편집 목록에는 {flag}를 쓸 수 없어요.")),
+            "--from" if from.is_none() => &mut from,
+            "--out" if out.is_none() => &mut out,
+            "--dry-run" if !dry_run => {
+                dry_run = true;
+                continue;
+            }
+            "--from" | "--out" | "--dry-run" => return Err(format!("{flag}는 한 번만 쓸 수 있어요.")),
+            _ => return Err(format!("알 수 없는 옵션이에요. ({flag})")),
+        };
+        let value = cli_args::next_value(&mut args, flag, ValuePolicy::NonEmpty)?;
+        let path = workspace::resolve_path(value);
+        if path.as_os_str().is_empty() || value.contains("://") {
+            return Err(format!("{flag} 뒤에 로컬 파일 경로를 써 주세요."));
+        }
+        *slot = Some(path);
+    }
+    let from = from.ok_or("--from 뒤에 편집 목록 파일을 써 주세요.")?;
+    Ok((from, out, dry_run))
+}
+
+pub(crate) fn remote_from(args: &[String]) -> Result<PathBuf, String> {
+    parse_flags(args.iter().map(String::as_str).peekable(), false).map(|flags| flags.0)
+}
+
+fn apply(
+    source: &Path,
+    input: PreparedInput,
+    bytes: &[u8],
+    streams: &CreationStreams,
+    scale: f32,
+) -> Result<(Vec<Value>, tak_core::edit::DocumentSnapshot), String> {
+    let mut doc = EditDocument::unloaded(source.to_path_buf());
+    doc.install_prepared(doc.revision(), input).map_err(|e| format!("{}: {e}", source.display()))?;
+    let rows = batch::apply_rows(&mut doc, bytes, streams, scale)?;
+    Ok((rows, doc.snapshot()))
+}
+
+pub(super) fn remote(
+    args: &[String],
+    target: &super::ssh_edit::Target,
+    loaded: &tak_core::remote::RemoteTake,
+) -> Result<(Value, tak_core::edit::DocumentSnapshot), CommandError> {
+    let from = remote_from(args).map_err(CommandError::Argument)?;
+    let bytes = fs::read(&from).map_err(|e| CommandError::Failure(format!("{}: {e}", from.display())))?;
+    let streams = &loaded.edit_streams;
+    let (input, take) = streams.prepare(&loaded.take.path, loaded.take.file_size as usize)
+        .map_err(CommandError::Failure)?;
+    let scale = batch::unit_scale(&take);
+    drop(take);
+    let creation = CreationStreams::from_streams(streams.nodes.to_vec(), streams.channels.to_vec());
+    let (rows, snapshot) = apply(&loaded.take.path, input, &bytes, &creation, scale)
+        .map_err(CommandError::Failure)?;
+    let receipt = json!({
+        "producer": cli_json::PRODUCER, "schema": 1, "source": target.path,
+        "out": target.output, "dry_run": !target.save, "rows": rows,
+    });
+    Ok((receipt, snapshot))
 }
 
 // FileVersion deliberately ignores Comment appends. Keep the physical suffix too,
@@ -145,9 +194,7 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
     let scale = batch::unit_scale(&take);
     drop(take);
     let streams = CreationStreams::read_from_path(&source).map_err(edit_error)?;
-    let mut doc = EditDocument::unloaded(source.clone());
-    doc.install_prepared(doc.revision(), input).map_err(edit_error)?;
-    let rows = batch::apply_rows(&mut doc, &bytes, &streams, scale)?;
+    let (rows, snapshot) = apply(&source, input, &bytes, &streams, scale)?;
     let unchanged = || FileVersion::capture(&source).is_ok_and(|current| current == version)
         && stamp(&source).is_ok_and(|current| current == before);
     let conflict = || format!("원본이 바뀌었거나 다시 확인할 수 없어요. ({})", source.display());
@@ -156,7 +203,7 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
         // Writer compares the reopened temporary file with the requested snapshot,
         // then publishes with create-if-absent under the destination lock.
         let saved = TakmSave.save(SaveRequest {
-            snapshot: doc.snapshot(),
+            snapshot,
             source: source.clone(),
             destination: out.clone(),
             expected_source: version.clone(),
@@ -219,6 +266,17 @@ mod tests {
     fn c3d_edit_refuses_takm_output_before_opening_the_recipe() {
         assert!(parse(&args(&["a.C3D", "--from", "absent.json", "--out", "copy.takm"]))
             .err().unwrap().contains("C3D"));
+    }
+
+    #[test]
+    fn remote_marker_flags_accept_exactly_one_local_row_file() {
+        assert_eq!(remote_from(&args(&["--from", "edits.json"])).unwrap(), PathBuf::from("edits.json"));
+        for tail in [
+            "", "--from", "--from a --from b", "--from a --out new.takm",
+            "source.takm --from a", "--from ssh://host/file", "--from a --other",
+        ] {
+            assert!(remote_from(&args(&tail.split_whitespace().collect::<Vec<_>>())).is_err(), "{tail}");
+        }
     }
 
     #[test]

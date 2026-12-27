@@ -1,6 +1,55 @@
 use super::*;
 fn show(ui: &mut Ui, groups: &[Group], full: bool, collapsed: &mut bool) -> Option<EditorAction> {
-    super::show(ui, groups, full, collapsed, &EditorSelection::default())
+    super::show(ui, groups, full, collapsed, &EditorSelection::default(), &mut None).map(|(source, action)| {
+        assert_eq!(serde_json::json!(source)["by"], "mouse");
+        action
+    })
+}
+
+#[test]
+fn v2a_02_editors_dropping_007_keeps_009_as_shift_start() {
+    let rows: Vec<_> = (3..=10).map(|slot| EditorRowId {
+        tab_id: 1, slot, file_slot: 0, path: format!("{slot:03}.takm").into(),
+    }).collect();
+    let mut picks = EditorSelection::default();
+    for i in [0, 4, 6, 4] { picks.click(&rows, rows[i].clone(), i != 0, false); }
+    picks.click(&rows, rows[7].clone(), false, true);
+    assert_eq!(picks.selected, rows[6..].iter().cloned().collect());
+}
+
+#[test]
+fn v2a_02_editors_use_occurrence_order_and_restart_after_anchor_closes() {
+    let mut rows = displayed_rows(&sample());
+    rows[2].path = rows[0].path.clone();
+    let mut picks = EditorSelection::default();
+    for i in [0, 2, 1, 1] { picks.click(&rows, rows[i].clone(), true, false); }
+    picks.click(&rows, rows[1].clone(), true, true);
+    picks.click(&rows, rows[2].clone(), true, true);
+    assert_eq!(picks.selected, BTreeSet::from([rows[0].clone(), rows[2].clone()]));
+    rows.pop();
+    picks.retain(&rows);
+    picks.click(&rows, rows[1].clone(), false, true);
+    assert_eq!(picks.selected, BTreeSet::from([rows[1].clone()]));
+}
+
+#[test]
+fn v2a_03_editor_conversions_count_each_ready_source_once() {
+    use crate::storage::ssh::RemoteLocation;
+    let local = entry("walk.TAK", None, false);
+    let remote = RemoteLocation { host: "lab".into(), path: "/trials/walk.tak".into() };
+    let mut server = entry("opaque", None, false);
+    server.remote = Some(remote.clone());
+    let mut offline = server.clone();
+    offline.remote.as_mut().unwrap().host = "offline".into();
+    offline.connected = false;
+    let mut loading = entry("loading.tak", None, false);
+    loading.loading = true;
+    let rows = [local.clone(), server.clone(), offline, loading, local, server,
+        entry("input/blocked.tak", None, false), entry("already.takm", None, false), entry("walk.c3d", None, false)];
+    let batch = menu::Conversions::editors(rows.iter());
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.local, [PathBuf::from("walk.TAK")]);
+    assert_eq!(batch.remote, [remote]);
 }
 
 #[test]
@@ -50,7 +99,7 @@ fn selection_count_is_visible_even_while_folded() {
     selection.all(&displayed_rows(&groups));
     let mut collapsed = true;
     let out = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| { super::show(ui, &groups, false, &mut collapsed, &selection); });
+        egui::CentralPanel::default().show(ctx, |ui| { super::show(ui, &groups, false, &mut collapsed, &selection, &mut None); });
     });
     fn all_text(shape: &egui::Shape, text: &mut String) {
         match shape { egui::Shape::Text(s) => text.push_str(s.galley.text()), egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| all_text(s, text)), _ => {} }
@@ -63,7 +112,7 @@ fn selection_count_is_visible_even_while_folded() {
 fn entry(path: &str, mark: Option<usize>, outside: bool) -> Entry {
     let path = PathBuf::from(path);
     let add_folder = outside.then(|| path.parent().unwrap().to_path_buf());
-    Entry { path, host: None, mark, hidden: false, loading: false, progress: None, remote: None, connected: true, dirty: false, add_folder }
+    Entry { path, host: None, mark, hidden: false, loading: false, progress: None, remote: None, remote_windows: false, connected: true, dirty: false, add_folder }
 }
 
 /// Two views: view 0 (active) with b laid over it, view 2 with c from outside WORKSPACE.

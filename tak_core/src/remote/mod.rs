@@ -6,7 +6,7 @@ pub use progressive::PreviewMotion;
 mod command;
 mod write;
 mod archive;
-pub use write::{RemoteEditStreams, RemoteProgress, RemoteWriteOutcome};
+pub use write::{RemoteEditStreams, RemoteEditTarget, RemoteProgress, RemoteWriteOutcome};
 pub use command::{python_tokens, PYTHON_NOT_FOUND};
 use crate::tak::Take;
 use serde_json::{json, Value};

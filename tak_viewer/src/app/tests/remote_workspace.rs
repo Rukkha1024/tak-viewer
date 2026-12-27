@@ -82,6 +82,42 @@ fn remote_workspace_child_keys_retain_server_address_and_reject_traversal() {
 }
 
 #[test]
+fn v2_check_03_remote_conversion_uses_the_servers_input_folder_rules_in_both_lists() {
+    use crate::ui::explorer::menu::Conversions;
+    let ctx = egui::Context::default();
+    for (platform, parent, allowed) in [
+        ("windows", r"E:\InPuT", false),
+        ("windows", r"\\lab\share\INPUT. ", false),
+        ("windows", "E:/Input .", false),
+        ("windows", r"E:\input-data", true),
+        ("linux", "/lab/InPuT", false),
+        ("linux", "/lab/input. ", true),
+        ("linux", r"/lab/a\input", true),
+    ] {
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let _ssh = app.remote.manager.fake_open_list();
+        let alias = "CHO_workstation".to_owned();
+        app.remote.manager.platform_overrides.insert(alias.clone(), platform.into());
+        app.workspace.poll_remote(&mut app.remote.manager);
+        let root = workspace::RemoteRoot { alias, path: parent.into(), platform: platform.into() };
+        let path = root.key().join("walk.TAK");
+        let (_, loc) = workspace::remote_address(&path).unwrap();
+        let key = loc.memory_key();
+        let (_, rx) = std::sync::mpsc::channel();
+        app.views[0].show(views::sample_data(key.to_str().unwrap(), &["A"]), rx, 1, 1.0, 0.0);
+        app.views[0].remote = Some(loc.clone());
+        let groups = app.editor_groups(&[0]);
+        let selected = [path, PathBuf::from("local.tak")];
+        let workspace = Conversions::workspace(&app.workspace, &selected);
+        let editors = Conversions::editors(groups.iter().flat_map(|group| &group.entries));
+        let expected: Vec<_> = allowed.then_some(loc).into_iter().collect();
+        assert_eq!(workspace.local, [PathBuf::from("local.tak")]);
+        assert_eq!(workspace.remote, expected, "WORKSPACE {platform} {parent}");
+        assert_eq!(editors.remote, expected, "OPEN EDITORS {platform} {parent}");
+    }
+}
+
+#[test]
 fn remote_workspace_highlight_prefers_the_deepest_saved_remote_root() {
     let root = workspace::RemoteRoot { alias: "test".into(), path: "/data".into(), platform: "linux".into() };
     let nested = workspace::RemoteRoot { path: "/data/sub".into(), ..root.clone() };

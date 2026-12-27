@@ -8,6 +8,10 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Shape,
 const GUTTER_VALUES_H: f32 = 28.0;
 const GUTTER_UNIT_H: f32 = 44.0;
 
+pub(in crate::ui) fn frame_step(span: f64, width: f32) -> f64 {
+    nice_step(span, f64::from(width / 80.0))
+}
+
 pub(super) fn nice_step(span: f64, target: f64) -> f64 {
     let raw = (span / target.max(1.0)).max(1.0);
     let mag = 10f64.powf(raw.log10().floor());
@@ -40,7 +44,7 @@ impl DecorationGeometry {
 
     fn ticks(&self) -> Vec<f64> {
         let (lo, hi) = (f64::from_bits(self.frames.0), f64::from_bits(self.frames.1));
-        let step = nice_step(hi - lo, (self.plot_x.1 / 80.0) as f64);
+        let step = frame_step(hi - lo, self.plot_x.1);
         let mut ticks = Vec::new();
         let first = (lo / step).ceil() * step;
         let mut t = if first == 0.0 { 0.0 } else { first };
@@ -132,10 +136,11 @@ fn lane_decoration(painter: &egui::Painter, key: &LaneDecorationKey, lane: &Lane
         shapes.extend(Shape::dashed_line(&[pos2(x, lr.top()), pos2(x, lr.bottom())], Stroke::new(1.0_f32, theme::GRAPH_GRID), 2.0, 3.0));
     }
     let (lo, hi) = (f64::from_bits(key.range.0), f64::from_bits(key.range.1));
-    if lo.is_finite() && key.values && key.gutter > 0.0 {
+    if !lo.is_finite() || !key.values { return shapes; }
+    let digits = decimals((lo, hi));
+    if key.gutter > 0.0 {
         if key.lane_h >= GUTTER_VALUES_H {
             let font = FontId::proportional(10.0);
-            let digits = decimals((lo, hi));
             let mut unit = if key.lane_h >= GUTTER_UNIT_H { lane.unit } else { "" };
             let width = |unit: &str| [lo, hi].map(|v| painter.layout_no_wrap(value_text(v, digits, unit), font.clone(), theme::TEXT_DIM).size().x)
                 .into_iter().fold(0.0, f32::max);
@@ -144,11 +149,11 @@ fn lane_decoration(painter: &egui::Painter, key: &LaneDecorationKey, lane: &Lane
                 decoration_text(&mut shapes, painter, at, anchor, value_text(value, digits, unit), font.clone(), theme::TEXT_DIM);
             }
         }
-    } else if lo.is_finite() && key.values {
+    } else {
         let font = FontId::proportional(11.0);
         let top = if key.index == 0 && key.tag_w > 0.0 { vec2(key.tag_w + 6.0, 6.0) } else { vec2(4.0, 2.0) };
-        decoration_text(&mut shapes, painter, lr.left_top() + top, Align2::LEFT_TOP, format!("{hi:.2} {}", lane.unit), font.clone(), theme::TEXT_DIM);
-        decoration_text(&mut shapes, painter, lr.left_bottom() + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, format!("{lo:.2} {}", lane.unit), font, theme::TEXT_DIM);
+        decoration_text(&mut shapes, painter, lr.left_top() + top, Align2::LEFT_TOP, value_text(hi, digits, lane.unit), font.clone(), theme::TEXT_DIM);
+        decoration_text(&mut shapes, painter, lr.left_bottom() + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, value_text(lo, digits, lane.unit), font, theme::TEXT_DIM);
     }
     shapes
 }
@@ -189,4 +194,30 @@ impl Decorations {
         self.nav = Some(NavDecoration { key, background, ticks });
         #[cfg(test)] { self.builds += 1; }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shown_07_same_value_labels_inside_and_outside_the_plot() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let painter = ctx.debug_painter();
+        let rect = Rect::from_min_size(pos2(90., 0.), vec2(700., 100.));
+        let geometry = DecorationGeometry {
+            rect, clip: rect, plot_x: (90., 700.), frames: (0f64.to_bits(), 1696f64.to_bits()),
+            pixels_per_point: 1., options: Default::default(),
+        };
+        let lane = Lane { letter: "Fx".into(), color: Color32::WHITE, runs: Default::default(), unit: "" };
+        for gutter in [0., 90.] {
+            for (lo, want) in [(-24.87_f64, "49.8"), (48.75, "49.8"), (49.0, "49.75")] {
+                let key = LaneDecorationKey {
+                    geometry: geometry.clone(), index: 0, lane_h: 100., range: (lo.to_bits(), 49.75f64.to_bits()),
+                    values: true, tag_w: 0., watermark: Color32::WHITE, gutter, color: Color32::WHITE,
+                };
+                let labels: Vec<_> = lane_decoration(&painter, &key, &lane).into_iter().filter_map(|s|
+                    if let Shape::Text(t) = s { Some(t.galley.text().trim().to_owned()) } else { None }).collect();
+                assert!(labels.iter().any(|s| s == want), "gutter {gutter}, expected {want}, got {labels:?}");
+            }
+        }
+    });
 }

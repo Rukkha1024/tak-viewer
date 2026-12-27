@@ -124,6 +124,13 @@ pub fn letters_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
+pub const BYTES_PER_MB: f64 = 1_048_576.0;
+
+/// Match the Windows Explorer unit in lists, transfers and conversion reports.
+pub fn file_size_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / BYTES_PER_MB)
+}
+
 /// The last part of a path to show. Empty for `/` or `..`.
 pub fn file_name(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()

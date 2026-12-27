@@ -2,9 +2,15 @@
 
 `.tak`과 `.takm`의 마커와 움직임을 3D로 살펴보는 Windows와 macOS 프로그램이에요. 주석을 달려면 `.takm` 사본을 만들어 사용해요. 파일 읽기 성공은 Motive와의 호환성이나 동등한 동작을 검증했다는 뜻이 아니에요.
 
-현재 공개물은 소스 코드예요. 별도 실행 파일이나 시험용 촬영 데이터는 포함하지 않아요. 아직 사용 허가 조건(라이선스)을 정하지 않았어요.
+아직 사용 허가 조건(라이선스)을 정하지 않았어요.
 
 ## 설치와 빌드
+
+Windows 64비트에서는 [최신 버전](https://github.com/Rukkha1024/tak-viewer/releases/latest)에서
+`tak_viewer-windows-x64.zip`을 받아 압축을 풀고 `tak_viewer.exe`를 실행해요.
+함께 들어 있는 `THIRD-PARTY-NOTICES.txt`에 사용한 프로그램과 자료의 이용 조건이 있어요.
+
+### 소스 코드로 직접 만들기
 
 Windows에서 Git, Rust와 Cargo, Microsoft C++ 빌드 도구의 **C++를 사용한 데스크톱 개발**을 설치해요. 저장소는 ZIP 대신 `git clone`으로 받아요.
 

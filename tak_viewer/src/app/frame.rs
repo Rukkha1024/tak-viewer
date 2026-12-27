@@ -1,14 +1,20 @@
 //! One frame of the window: order of polling, keys, bars, docked panes and floating windows.
 use super::*;
+use crate::model::action_source::{ActionSource, By, Via};
+use crate::ui::action_queue::widget_source;
 use egui_dock::DockArea;
+
+pub(super) fn layout_strip_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, egui::Id::new("whole_layout_strip"))
+}
 
 /// Draws each pane inside its dock tab (the layout itself is in `ui/dock.rs`).
 struct Tabs<'a> {
     title_family: egui::FontFamily,
     app: &'a mut TakViewerApp,
-    ssh_actions: Vec<crate::storage::ssh::SshAction>,
+    ssh_actions: Vec<(crate::model::action_source::ActionSource, crate::storage::ssh::SshAction)>,
     action: Option<Action>,
-    ws_action: Option<WsAction>,
+    ws_action: Option<(crate::model::action_source::ActionSource, WsAction)>,
     /// View pressed this frame (becomes the active one).
     pressed_view: Option<usize>,
     /// View whose tab ✕ was pressed this frame.
@@ -23,7 +29,7 @@ struct Tabs<'a> {
     shown: Vec<Pane>,
     /// The views on screen in reading order (OPEN EDITORS groups) and what a click there asked.
     order: Vec<usize>,
-    ed_action: Option<crate::ui::explorer::open_editors::EditorAction>,
+    ed_action: Option<(crate::model::action_source::ActionSource, crate::ui::explorer::open_editors::EditorAction)>,
 }
 
 impl Tabs<'_> {
@@ -121,7 +127,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
                 // OPEN EDITORS on top (`ui/explorer/open_editors.rs`), the WORKSPACE tree under it.
                 let groups = app.editor_groups(&self.order);
                 app.editor_selection.retain(&crate::ui::explorer::open_editors::displayed_rows(&groups));
-                if let Some(a) = crate::ui::explorer::open_editors::show(ui, &groups, app.workspace.is_full(), &mut app.explorer.editors_collapsed, &app.editor_selection) {
+                if let Some(a) = crate::ui::explorer::open_editors::show(ui, &groups, app.workspace.is_full(), &mut app.explorer.editors_collapsed, &app.editor_selection, &mut app.explorer.folder_source) {
                     self.ed_action = Some(a);
                 }
                 let current = app.view().remote.as_ref().and_then(|l| app.workspace.key_for_remote(l)).or_else(|| app.view().target().map(Path::to_path_buf));
@@ -155,6 +161,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
                         self.ws_action = Some(a);
                     }
                 });
+                if let Some(source) = app.explorer.folder_source.take() { app.remember_app_source("folders", source); }
                 self.ssh_actions = app.ssh_section(ui);
                 // Folders the Explorer expanded to show the open file are no action of their own
                 // (a folder added in the same frame still is).
@@ -251,6 +258,11 @@ impl egui_dock::TabViewer for Tabs<'_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut Pane, response: &egui::Response) {
+        if response.clicked() || response.dragged() {
+            let source = widget_source(response, Via::Panel);
+            self.app.remember_app_source("layout", source);
+            if let Pane::View(k) = *tab { self.app.action_log.tab_source = Some((k, source)); }
+        }
         let shown = self.shown.contains(tab);
         let closeable = self.closeable(tab);
         // Clipped to the visible part of the tab (the row scrolls when tabs do not fit).
@@ -304,11 +316,13 @@ impl Drop for GraphFrame {
 impl TakViewerApp {
     /// One UI frame. Called by the window backend (`eframe::App::update`) and by `--headless`.
     pub fn frame(&mut self, ctx: &egui::Context) {
+        self.action_log.tab_source = None;
         self.log_frame_begin(ctx);
         if self.orbit_frame(ctx) {
             self.log_frame_end(ctx);
             return;
         }
+        if self.action_log.on() { self.action_log.drawn.fill(None); }
         self.orbit = None;
         if self.updater.poll() {
             self.exit_approved = true;
@@ -319,7 +333,7 @@ impl TakViewerApp {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
-            self.updater.show(ctx, self.window.others_open, false, None);
+            let _ = self.updater.show(ctx, self.window.others_open, false, None);
             return;
         }
         // A subsequent frame starts only after the preceding frame was handed to the
@@ -360,7 +374,8 @@ impl TakViewerApp {
         self.layout_time = now;
         if !self.no_persist && !self.exit_approved && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_exit(ctx);
+            let source = self.action_log.exit_source.take().unwrap_or(ActionSource::user(By::Unknown, Some(Via::Window)));
+            self.with_source(source, |app| app.request_exit(ctx));
         }
         // All graphs share one new lane picture per frame, also over its passes (they have the same
         // input time), until `GraphFrame` ends it.
@@ -370,45 +385,48 @@ impl TakViewerApp {
 
         if ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty())
             || !self.desktop_hover.paths.is_empty() || self.desktop_hover.position.is_some() {
-            self.read_desktop_drop(ctx);
+            self.with_source(ActionSource::user(By::Mouse, Some(Via::FileDrop)), |app| app.read_desktop_drop(ctx));
         }
         let global_keys = !hotkey_open && !self.typing(ctx) && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()
             && self.capture.is_none() && !self.scene_marker_menu.is_open()
             && !crate::ui::explorer::menu::is_open(ctx)
             && !ctx.input(|input| input.key_down(Key::M)) && !ctx.memory(|m| m.any_popup_open());
-        if global_keys && exact_key(ctx, Key::O, true, true, false).is_some() {
-            self.pick_folder();
+        if let Some(stroke) = global_keys.then(|| exact_key(ctx, Key::O, true, true, false)).flatten() {
+            self.with_source(stroke.source(), |app| app.pick_folder());
         }
-        if global_keys && exact_key(ctx, Key::O, true, false, false).is_some() {
-            self.pick_file(ctx, false);
+        if let Some(stroke) = global_keys.then(|| exact_key(ctx, Key::O, true, false, false)).flatten() {
+            self.with_source(stroke.source(), |app| app.pick_file(ctx, false));
         }
-        if global_keys && exact_key(ctx, Key::L, true, false, false).is_some() {
-            self.open_path_dialog();
+        if let Some(stroke) = global_keys.then(|| exact_key(ctx, Key::L, true, false, false)).flatten() {
+            self.with_source(stroke.source(), |app| app.open_path_dialog());
         }
-        if global_keys && exact_key(ctx, Key::T, true, true, false).is_some() { self.reopen_layout_item_with_context(ctx); }
-        if global_keys && exact_key(ctx, Key::T, true, false, false).is_some() { self.new_layout_tab(); }
-        if global_keys && exact_key(ctx, Key::Tab, true, true, false).or_else(|| exact_key(ctx, Key::PageUp, true, false, false)).is_some() {
-            self.step_layout_tab(-1);
+        let tab_keys = global_keys;
+        if let Some(stroke) = tab_keys.then(|| exact_key(ctx, Key::T, true, true, false)).flatten() { self.with_source(stroke.source(), |app| app.reopen_layout_item_with_context(ctx)); }
+        if let Some(stroke) = tab_keys.then(|| exact_key(ctx, Key::T, true, false, false)).flatten() { self.with_source(stroke.source(), |app| app.new_layout_tab()); }
+        if let Some(stroke) = tab_keys.then(|| exact_key(ctx, Key::Tab, true, true, false).or_else(|| exact_key(ctx, Key::PageUp, true, false, false))).flatten() {
+            self.with_source(stroke.source(), |app| app.step_layout_tab(-1));
         }
-        if global_keys && exact_key(ctx, Key::Tab, true, false, false).or_else(|| exact_key(ctx, Key::PageDown, true, false, false)).is_some() {
-            self.step_layout_tab(1);
+        if let Some(stroke) = tab_keys.then(|| exact_key(ctx, Key::Tab, true, false, false).or_else(|| exact_key(ctx, Key::PageDown, true, false, false))).flatten() {
+            self.with_source(stroke.source(), |app| app.step_layout_tab(1));
         }
-        if global_keys && key_focus::target(ctx) != key_focus::Target::Workspace
-            && !ctx.input(|i| i.pointer.any_pressed()) && exact_key(ctx, Key::F2, false, false, false).is_some() {
-            if let Some(id) = self.layout_tabs.active_id() { self.layout_strip.begin_rename(&self.layout_tabs, id); }
+        if let Some(stroke) = (tab_keys && key_focus::target(ctx) != key_focus::Target::Workspace
+            && !ctx.input(|i| i.pointer.any_pressed())).then(|| exact_key(ctx, Key::F2, false, false, false)).flatten() {
+            if let Some(id) = self.layout_tabs.active_id() { if self.layout_strip.begin_rename(&self.layout_tabs, id) {
+                self.log_action_from(stroke.source(), "tab_rename_start", "Rename layout tab", || serde_json::json!({"id":id}));
+            } }
         }
         // Side toggles (VS Code keys). Ctrl+Alt+B first: Ctrl+B also matches it.
         for (key, alt, side) in [(Key::B, true, Side::Right), (Key::B, false, Side::Left), (Key::J, false, Side::Bottom)] {
-            if global_keys && exact_key(ctx, key, true, false, alt).is_some() {
-                self.toggle_side(side);
+            if let Some(stroke) = global_keys.then(|| exact_key(ctx, key, true, false, alt)).flatten() {
+                self.with_source(stroke.source(), |app| app.toggle_side(side));
             }
         }
         if global_keys {
-            if exact_key(ctx, Key::PageDown, false, false, false).is_some() {
-                self.step_file(ctx, 1);
+            if let Some(stroke) = exact_key(ctx, Key::PageDown, false, false, false) {
+                self.with_source(stroke.source(), |app| app.step_file(ctx, 1));
             }
-            if exact_key(ctx, Key::PageUp, false, false, false).is_some() {
-                self.step_file(ctx, -1);
+            if let Some(stroke) = exact_key(ctx, Key::PageUp, false, false, false) {
+                self.with_source(stroke.source(), |app| app.step_file(ctx, -1));
             }
         }
 
@@ -426,17 +444,15 @@ impl TakViewerApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        if !hotkey_open && self.labeling_reorder && self.dirty_prompt.is_none() && self.hold.is_none()
-            && self.comment_edit.is_none() && !self.scene_marker_menu.is_open()
-            && exact_key(ctx, Key::Escape, false, false, false).is_some()
+        if let Some(stroke) = (!hotkey_open && self.labeling_reorder && self.dirty_prompt.is_none() && self.hold.is_none()
+            && self.comment_edit.is_none() && !self.scene_marker_menu.is_open()).then(|| exact_key(ctx, Key::Escape, false, false, false)).flatten()
         {
-            self.log_action("label_reorder", "Finished label order editing", || serde_json::json!({"enabled": false}));
+            self.log_action_from(stroke.source(), "label_reorder", "Finished label order editing", || serde_json::json!({"enabled": false}));
             self.labeling_reorder = false;
             ctx.memory_mut(|memory| memory.close_popup());
             egui::DragAndDrop::clear_payload(ctx);
-        } else if !hotkey_open && self.remote.manager.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)
-            && loose_key(ctx, Key::Escape).is_some() {
-            self.log_action("ssh", "Canceled SSH work", || serde_json::json!({"command": "Cancel"}));
+        } else if let Some(stroke) = (!hotkey_open && self.remote.manager.is_busy() && !matches!(key_focus::target(ctx), key_focus::Target::Workspace | key_focus::Target::Editors)).then(|| loose_key(ctx, Key::Escape)).flatten() {
+            self.log_action_from(stroke.source(), "ssh", "Canceled SSH work", || serde_json::json!({"command": "Cancel"}));
             self.remote.manager.cancel_all();
         }
         // Background loads: markers ready? Then force plates / EMG.
@@ -480,8 +496,8 @@ impl TakViewerApp {
                 self.handle_keys(ctx, now);
             }
         }
-        if global_keys && exact_key(ctx, Key::S, true, true, false).is_some() {
-            self.start_menu_capture();
+        if let Some(stroke) = global_keys.then(|| exact_key(ctx, Key::S, true, true, false)).flatten() {
+            self.with_source(stroke.source(), |app| app.start_menu_capture());
         }
         self.log_playback_edges(ctx);
         // A reverse-playback screenshot holds its initial frame for a repeatable picture.
@@ -490,10 +506,11 @@ impl TakViewerApp {
             for k in self.open_views() {
                 let pb = &mut self.views[k].pb;
                 let before = pb.frame;
+                let was_playing = (pb.playing, pb.wraps);
                 if pb.tick(now) || pb.playing {
                     ctx.request_repaint();
                 }
-                self.log_playback_tick(k, before);
+                self.log_playback_tick(k, before, was_playing);
             }
         }
         self.close_hold_on_wrap(ctx);
@@ -585,9 +602,17 @@ impl TakViewerApp {
         let graph_was_front = dock::graph_in_front(&self.dock);
         let drawn = std::mem::replace(&mut self.dock, dock_state);
         self.dock_area = area;
+        // egui_dock may skip the moving tab's button on drop. Match the actual moved pane.
+        if let Some(pane) = self.dock_drag.filter(|_| self.action_log.on() && dock_before.is_none() && ctx.input(|i| i.pointer.primary_released())) {
+            if drawn.find_tab(&pane) != self.dock.find_tab(&pane) {
+                self.remember_app_source("layout", ActionSource::user(By::Mouse, Some(Via::Panel)));
+            }
+        }
         // Closed by their × (or their window's), or from the tab's menu.
         if dock_before.is_none() && Pane::PANELS.iter().any(|p| dock::has(&drawn, *p) && !dock::has(&self.dock, *p)) {
-            self.panels_closed(&drawn);
+            let source = action_queue::window_close_source(ctx);
+            self.remember_app_source("layout", source);
+            self.with_source(source, |app| app.panels_closed(&drawn));
         }
         // Its tab clicked: room for it, and the floating graph goes or comes.
         if dock::graph_in_front(&self.dock) != graph_was_front {
@@ -606,10 +631,11 @@ impl TakViewerApp {
             if let Some(regions) = &mut self.shot_regions {
                 regions.record("Layout Tabs", rect);
             }
-            let actions = egui::Area::new(egui::Id::new("whole_layout_strip"))
+            let strip = layout_strip_layer();
+            let actions = egui::Area::new(strip.id)
                 // Command screenshots need the final tab colors even on a fast first load.
                 .fade_in(self.auto.is_none())
-                .order(egui::Order::Foreground)
+                .order(strip.order)
                 .fixed_pos(rect.min)
                 .show(ctx, |ui| {
                     ui.set_min_width(rect.width());
@@ -618,9 +644,9 @@ impl TakViewerApp {
                     let rename_shortcut = key_focus::target(ctx) != key_focus::Target::Workspace
                         && !ctx.input(|i| i.pointer.any_pressed()) && !crate::ui::explorer::menu::is_open(ctx);
                     ui.add_enabled_ui(self.dirty_prompt.is_none(), |ui|
-                        self.layout_strip.show(ui, &self.layout_tabs, rename_shortcut)).inner
+                        self.layout_strip.show_sourced(ui, &self.layout_tabs, rename_shortcut)).inner
                 }).inner;
-            for action in actions { self.layout_strip_action(ctx, action); }
+            for (action, source) in actions { self.with_source(source, |app| app.layout_strip_action(ctx, action)); }
         } else {
             self.layout_strip.wheel.clear_region();
         }
@@ -629,31 +655,35 @@ impl TakViewerApp {
         if self.dirty_prompt.is_none() && focused != self.focused_tab {
             self.focused_tab = focused;
             if let Some(Pane::View(k)) = focused {
-                self.activate(usize::from(k));
+                let source = self.action_log.tab_source.filter(|(view, _)| *view == k).map(|(_, source)| source)
+                    .or_else(|| (pressed_view == Some(usize::from(k))).then(|| ActionSource::user(By::Mouse, Some(Via::Scene))))
+                    .unwrap_or_else(ActionSource::program);
+                self.with_source(source, |app| app.activate(usize::from(k)));
             }
         }
         if let Some(k) = pressed_view.filter(|_| self.dirty_prompt.is_none()) {
             if k != self.active {
-                self.activate(k);
+                self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)), |app| app.activate(k));
             }
         }
         if let Some(k) = closed_view {
-            self.close_view(k);
+            let source = action_queue::window_close_source(ctx);
+            self.with_source(source, |app| app.close_view(k));
         }
         if let Some(k) = view_to_new_tab {
-            self.move_view_to_new_tab(k);
+            self.with_source(ActionSource::user(By::Mouse, Some(Via::Panel)), |app| app.move_view_to_new_tab(k));
         }
         if std::mem::take(&mut self.graph_to_panel) {
             self.set_graph_float(false);
         }
         self.after_comments_tab(now, ctx);
         // A type clicked on the strip: that type for its comment, and the strip closes.
-        if let Some(t) = self.strip_pick.take() {
+        if let Some((t, source)) = self.strip_pick.take() {
             // Kept open while its text is being typed.
             let strip = if self.strip_writing() { self.type_strip.clone() } else { self.type_strip.take() };
             if let Some(s) = strip.filter(|s| !s.shot) {
                 if self.views[s.slot].file_id == s.file_id {
-                    self.set_comment_type(ctx, s.slot, s.id, &t);
+                    self.with_source(source, |app| app.set_comment_type(ctx, s.slot, s.id, &t));
                 }
             }
         }
@@ -662,28 +692,30 @@ impl TakViewerApp {
         }
         let deck_action = self.deck_action.take().filter(|_| self.dirty_prompt.is_none());
         match deck_action {
-            Some((slot, DeckAction::MakeComment)) => self.make_comment(ctx, slot),
-            Some((slot, DeckAction::DeleteComment(id))) => self.delete_comment(ctx, slot, id),
-            Some((_, DeckAction::GotoComment(_))) | None => {}
+            Some((slot, DeckAction::MakeComment, source)) => self.with_source(source, |app| app.make_comment(ctx, slot)),
+            Some((slot, DeckAction::DeleteComment(id), source)) => self.with_source(source, |app| app.delete_comment(ctx, slot, id)),
+            Some((_, DeckAction::GotoComment(_), _)) | None => {}
         }
         self.apply(action, now);
-        if let Some((slot, uid)) = self.marker_click.take().filter(|_| self.dirty_prompt.is_none()) { self.label_sample(ctx, slot, uid); }
+        if let Some((slot, uid)) = self.marker_click.take().filter(|_| self.dirty_prompt.is_none()) { self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)), |app| app.label_sample(ctx, slot, uid)); }
         self.apply_scene_marker_menu(ctx);
-        if let Some(a) = ws_action {
-            self.explorer_action(ctx, a);
+        if let Some((source, a)) = ws_action {
+            self.with_source(source, |app| app.explorer_action(ctx, a));
         }
-        if let Some(a) = ed_action {
-            self.editor_action(ctx, a);
+        if let Some((source, a)) = ed_action {
+            self.with_source(source, |app| app.editor_action(ctx, a));
         }
         let probe_row = self.remote.probe_row.take();
-        for action in ssh_actions.into_iter().chain(probe_row) {
-            self.remote_action(ctx, action);
+        for (source, action) in ssh_actions.into_iter().chain(probe_row.map(|a| (crate::model::action_source::ActionSource::program(), a))) {
+            self.with_source(source, |app| app.remote_action(ctx, action));
         }
         // A name tag of a laid-over view clicked: hide / show, ✕ = take it off.
         // (The press on the tag chose its view above, `pressed_view`.)
-        if std::mem::take(&mut self.apply_view_overlays) { self.lay_picked_views(ctx); }
-        if let Some((slot, which, close)) = self.overlay_click.take() {
-            self.name_tag_click(slot, which, close);
+        if let Some(source) = self.apply_view_overlays.take() {
+            self.with_source(source, |app| app.lay_picked_views(ctx));
+        }
+        if let Some((slot, which, close, source)) = self.overlay_click.take() {
+            self.with_source(source, |app| app.name_tag_click(slot, which, close));
         }
         // Explorer file being dragged: its name follows the pointer.
         if let (Some(file), Some(p)) = (egui::DragAndDrop::payload::<explorer::FileDrag>(ctx), ctx.pointer_hover_pos()) {
@@ -697,7 +729,7 @@ impl TakViewerApp {
         }
         if let Some((slot, zone, path)) = self.file_drop.take() {
             egui::DragAndDrop::clear_payload(ctx);
-            self.drop_file(ctx, slot, zone, path);
+            self.with_source(ActionSource::user(By::Mouse, Some(Via::FileDrop)), |app| app.drop_file(ctx, slot, zone, path));
         }
         let label = self.view().data.as_ref().and_then(|_| self.view_label(self.active, &self.open_views()));
         let title = crate::platform::version::window_title(label.as_deref());
@@ -706,7 +738,7 @@ impl TakViewerApp {
             self.window.title_shown = title;
         }
 
-        self.small_windows(ctx, area, hotkey_open);
+        let restart = self.small_windows(ctx, area, hotkey_open);
         if !self.desktop_hover.paths.is_empty() { self.paint_desktop_drop(ctx); }
         if let Some(regions) = &mut self.shot_regions {
             regions.freeze();
@@ -721,19 +753,27 @@ impl TakViewerApp {
         self.editor_list_keys(ctx);
         self.workspace_list_keys(ctx);
         let focus = key_focus::target(ctx);
-        if global_keys && focus != key_focus::Target::Workspace && !key_focus::keys_blocked(ctx)
-            && exact_key(ctx, Key::F2, false, false, false).is_some() {
-            if let Some(id) = self.layout_tabs.active_id() { self.layout_strip.begin_rename(&self.layout_tabs, id); }
+        if let Some(stroke) = (tab_keys && focus != key_focus::Target::Workspace && !key_focus::keys_blocked(ctx)).then(|| exact_key(ctx, Key::F2, false, false, false)).flatten() {
+            if let Some(id) = self.layout_tabs.active_id() { if self.layout_strip.begin_rename(&self.layout_tabs, id) {
+                self.log_action_from(stroke.source(), "tab_rename_start", "Rename layout tab", || serde_json::json!({"id":id}));
+            } }
         }
-        if global_keys && focus != key_focus::Target::Editors && !key_focus::keys_blocked(ctx)
-            && self.view().data.is_some() && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()
-            && exact_key(ctx, Key::S, true, false, false).is_some() {
-            self.save_markers(ctx, self.active, false, false);
+        if let Some(stroke) = (global_keys && focus != key_focus::Target::Editors && !key_focus::keys_blocked(ctx)
+            && self.view().data.is_some() && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()).then(|| exact_key(ctx, Key::S, true, false, false)).flatten() {
+            self.with_source(stroke.source(), |app| app.save_markers(ctx, app.active, false, false));
         }
         self.marker_focus_keys(ctx);
         self.follow_scene_key(ctx);
         // Last: what a person changed this frame becomes an undo action (`app/history/undo.rs`).
         self.log_frame_end(ctx);
+        // Record Restart on the clicked tab before exit checks can reveal a hidden edit.
+        if let Some(button) = restart {
+            if self.dirty_prompt.is_some() {
+                self.updater.cancel_restart();
+            } else {
+                self.with_source(widget_source(&button, Via::Button), |app| app.request_exit(ctx));
+            }
+        }
         self.observe_frame(ctx);
         self.suspend_pattern_build_if_busy();
         let local_progress = self.explorer.progress.has_work();

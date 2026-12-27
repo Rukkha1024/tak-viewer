@@ -5,11 +5,17 @@ pub(crate) mod check;
 mod coverage_tests;
 
 pub(crate) mod edit;
+pub(crate) mod frames;
 pub(crate) mod headless;
 pub(crate) mod help_shot;
+pub(crate) mod read_actions;
 pub(crate) mod send;
+pub(crate) mod ssh_comments;
+pub(crate) mod ssh_edit;
 pub(crate) mod ssh_probe;
 pub(crate) mod ssh_progress_probe;
 pub(crate) mod ssh_timeline;
 pub(crate) mod takes;
+pub(crate) mod types;
+pub(crate) mod update;
 pub(crate) mod window;

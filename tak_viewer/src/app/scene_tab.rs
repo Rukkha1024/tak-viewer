@@ -1,6 +1,7 @@
 //! A 3D view: scene, floating graphs, playback bar and the cheap repaint during a paused orbit.
 use super::*;
 use crate::ui::playback::CommentBar;
+use crate::model::action_source::{ActionSource, By, Via, unknown_source};
 
 // During a paused right drag only one scene changes. Keep the rest of the paint
 // lists, including shapes in front of that scene (tags, graphs, and selection border).
@@ -64,7 +65,16 @@ fn draw_marker_gaps(driver: Option<&crate::anatomy::driver::Driver>, v: &View, o
 impl TakViewerApp {
     /// Motive Shift+F: zoom to fit all (applied when the 3D view size is known).
     pub(super) fn fit_all(&mut self) {
-        self.view_mut().fit_all();
+        self.fit_view_from(self.active, self.action_source());
+    }
+
+    pub(super) fn fit_view_from(&mut self, slot: usize, source: ActionSource) {
+        let view = &mut self.views[slot];
+        view.fit_all();
+        if view.fit_pending {
+            view.fit_source = self.action_log.request(source, "fit_request", "Fit whole view",
+                || serde_json::json!({"view":slot+1,"file_id":view.file_id}));
+        }
     }
 
     /// One 3D view tab: the 3D (framing, picking, click / box selection, click on a force plate)
@@ -131,13 +141,22 @@ impl TakViewerApp {
         });
         let quick_available = self.quick_label_available(ui.ctx(), slot);
         let float = self.graph_floats() && !capturing;
+        let mouse = ActionSource::user(By::Mouse, Some(Via::Scene));
+        let mut camera_source = None;
         let v = &mut self.views[slot];
         if v.fit_pending {
             if let Some((lo, hi)) = v.data.as_ref().and_then(|d| d.bounds) {
                 v.cam.frame_box(v3(lo.x, 0.0_f32.min(lo.y), lo.z), hi, rect.width() / rect.height().max(1.0));
+                if self.action_log.on() {
+                    let source = v.fit_source.as_ref().map_or_else(ActionSource::program, |ticket| self.action_log.result_source(ticket));
+                    self.action_log.emit(source, "fit_view", "Framed view",
+                        serde_json::json!({"view":slot+1,"file_id":v.file_id,"camera":action_log::camera_json(v.cam)}));
+                    camera_source = Some(source);
+                }
             }
             v.fit_pending = false;
             v.preview_fit = (v.remote.is_none() && v.data.as_ref().is_some_and(|d| d.is_preview() || d.bounds.is_none())).then_some(v.cam);
+            if v.preview_fit.is_none() { v.fit_source = None; }
         }
         v.scene_rect = rect;
         // A press on this view (3D, bar or name tag), not on a menu or list popped over it.
@@ -167,6 +186,7 @@ impl TakViewerApp {
         let overlay_frames = std::array::from_fn::<_, { views::OVERLAY_LIMIT }, _>(|i| v.overlay_frame_at(i));
         let export = capturing || self.auto.is_some();
         let layers = scene::Layers {
+            recording: self.action_log.on(),
             playing: v.pb.playing,
             export,
             own: v.shown[0] || !v.has_overlays(),
@@ -185,16 +205,22 @@ impl TakViewerApp {
         let overlay_shown = layers.overlays.iter().any(Option::is_some) && v.data.is_some();
         let measurement = v.measurement(layers.own && scene_opts.measurements && !v.is_ssh_preview());
         let display_frame = v.data.as_ref().map_or(v.pb.frame, |data| data.display_frame(v.pb.frame));
+        // The timeline below can move the cursor after this scene has painted.
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("painted_frame", slot)), display_frame));
         let com = (scene_opts.center_of_mass && own_shown).then(|| self.com.frame(slot, v.file_id, display_frame)).flatten();
         for &cover in &covers {
             key_focus::region(ui, cover, key_focus::Target::Markers(slot));
         }
+        let camera_before = self.action_log.on().then(|| v.cam);
         let out = ui
             .allocate_new_ui(egui::UiBuilder::new().max_rect(input), |ui| {
                 let _span=crate::platform::bench_timing::span_view("scene.build",Some(slot));
                 scene::show(ui, rect, row, tag_size, &covers, v.data.as_deref(), display_frame, &mut v.cam, scene_opts, &v.selected, v.primary, measurement, v.plate, hud.as_deref(), legacy_capture, follow_target, layers, com)
             })
             .inner;
+        if self.action_log.on() { self.action_log.drawn[slot] = out.drawn; }
+        if camera_before.is_some_and(|before| before != v.cam) { camera_source = Some(mouse); }
         if own_shown {
             draw_marker_gaps(self.anatomy.driver.as_ref(), v, scene_opts, display_frame, follow_target, rect, export, ui.painter());
         }
@@ -245,6 +271,9 @@ impl TakViewerApp {
         if let Some(id) = out.anatomy_pick {
             if let Some(anatomy) = &v.anatomy {
                 self.anatomy.panel.click(&anatomy.renderer.catalog, &id);
+                if self.action_log.on() {
+                    self.action_log.emit(mouse, "anatomy_pick", "Picked anatomy structure", serde_json::json!({"view":slot+1,"id":id}));
+                }
                 ui.ctx().request_repaint();
             }
         }
@@ -278,6 +307,7 @@ impl TakViewerApp {
         if let Some(m) = out.double_clicked.filter(|_| !quick_edit) {
             v.select(m, false);
             v.focus_selected();
+            camera_source = Some(mouse);
         }
         if scene_selection && !editing && self.hold.is_none() {
             v.link_labeling_to_scene(self.settings.labeling_link);
@@ -310,6 +340,8 @@ impl TakViewerApp {
         if let Some(reason) = deck.working_range_error {
             self.takm_note = Some((reason.into(), now));
         }
+        let deck_source = deck.action_source.unwrap_or_else(unknown_source);
+        let goto_comment = matches!(deck.action, Some(DeckAction::GotoComment(_)));
         match deck.action {
             // During an edit of the COMMENTS pane a block click only moves the frame (the
             // selection is the edit's).
@@ -323,7 +355,7 @@ impl TakViewerApp {
                 v.goto_comment(id, now);
                 self.comment_scroll = Some((v.file_id, id));
             }
-            Some(other) => self.deck_action = Some((slot, other)),
+            Some(other) => self.deck_action = Some((slot, other, deck_source)),
             None => {}
         }
         // Last, so they are on top of the 3D for the mouse and no other widget's id moves (the
@@ -335,6 +367,9 @@ impl TakViewerApp {
         let pset = &mut self.settings.plate_channels[slot];
         let frame = v.pb.frame;
         let mut goto = None;
+        let mut graph_options = None;
+        let mut panel_source = None;
+        let mut plate_closed = None;
         if v.is_ssh_preview() {
             if let Some(area) = v.graph_rect {
                 let paint = ui.painter().with_clip_rect(rect);
@@ -371,7 +406,14 @@ impl TakViewerApp {
             };
             let mut over_row = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             over_row.set_clip_rect(rect);
+            let id = g.plot_id;
+            let before = self.action_log.on().then(|| graph::action_log_extent(ui.ctx(), id)).flatten();
             let out = graph_float::show(&mut over_row, rect, name_tag, slot, Kind::Marker, gbox, opacity, g);
+            if before.is_some() && before != graph::action_log_extent(ui.ctx(), id) {
+                self.action_log.mark_motion(slot, "graph_time", ActionSource::user(By::Mouse, Some(Via::Graph)));
+            }
+            graph_options = out.source;
+            if out.to_panel { panel_source = out.source; }
             goto = out.goto;
             self.graph_to_panel |= out.to_panel;
         }
@@ -399,10 +441,17 @@ impl TakViewerApp {
             };
             let mut over_row = ui.new_child(egui::UiBuilder::new().id_salt("plate_float").max_rect(rect));
             over_row.set_clip_rect(rect);
+            let id = g.plot_id;
+            let before = self.action_log.on().then(|| graph::action_log_extent(ui.ctx(), id)).flatten();
             let out = graph_float::show(&mut over_row, rect, name_tag, slot, kind, pbox, opacity, g);
+            if before.is_some() && before != graph::action_log_extent(ui.ctx(), id) {
+                self.action_log.mark_motion(slot, "graph_time", ActionSource::user(By::Mouse, Some(Via::Graph)));
+            }
+            graph_options = out.source.or(graph_options);
             goto = goto.or(out.goto);
             if out.close {
                 v.plate = None;
+                plate_closed = out.source;
             }
             if let Some(chosen) = out.lanes {
                 *pset = chosen;
@@ -418,8 +467,8 @@ impl TakViewerApp {
             key_focus::region(ui, r, key_focus::Target::Blocked);
             let type_now = v.comments.list.get(id).map(|c| c.comment_type.clone()).unwrap_or_default();
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("type_strip", slot)).max_rect(r));
-            if let Some(t) = playback::type_strip(&mut child, r, &buttons, &type_now, &self.comment_types.types) {
-                self.strip_pick = Some(t.to_owned());
+            if let Some((t, source)) = playback::type_strip(&mut child, r, &buttons, &type_now, &self.comment_types.types) {
+                self.strip_pick = Some((t.to_owned(), source));
             }
             if let Some(s) = self.type_strip.as_mut() {
                 let typing = s.note.as_mut().map(|note| (&mut note.text, !note.store));
@@ -448,6 +497,17 @@ impl TakViewerApp {
                 }
             }
         }
+        if let Some(source) = camera_source { self.remember_view_source(slot, "camera", source); }
+        if scene_selection { self.remember_view_source(slot, "selection", mouse); }
+        if out.plate.is_some() { self.remember_view_source(slot, "plate", mouse); }
+        if let Some(source) = plate_closed { self.remember_view_source(slot, "plate", source); }
+        if let Some(source) = graph_options { self.remember_app_source("options", source); }
+        if let Some(source) = panel_source { self.remember_app_source("layout", source); }
+        if goto_comment {
+            self.remember_view_source(slot, "selection", deck_source);
+            self.remember_view_source(slot, "frame", deck_source);
+        }
+        if goto.is_some() { self.remember_view_source(slot, "frame", ActionSource::user(By::Mouse, Some(Via::Graph))); }
         if let Some(t) = &tag {
             dock::paint_view_tag(ui, &over, t, chosen, true);
             if let Some(order) = self.view_pick_order(slot) { dock::paint_view_pick(&over, t.rect, order); }
@@ -470,26 +530,38 @@ impl TakViewerApp {
         let view = &mut self.views[slot];
         let Some(data) = view.data.as_deref() else { return false; };
         let frame = data.display_frame(view.pb.frame);
+        #[cfg(test)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("painted_frame", slot)), frame));
         let scene = &self.settings.scene;
         let measurement = view.measurement(scene.measurements && !view.is_ssh_preview());
         let layers = scene::Layers {
+            recording: self.action_log.on(),
             anatomy: view.anatomy.as_ref().filter(|a| scene.anatomy && a.file_id == view.file_id
                 && a.frame_index == frame),
             ..Default::default()
         };
         let com = scene.center_of_mass.then(|| self.com.frame(slot, view.file_id, frame)).flatten();
         ctx.graphics_mut(|layers| *layers = background.clone());
+        // Replaying the paint lists skips Area::show. Keep all visible areas
+        // together so egui preserves their order and does not restart their fades.
+        ctx.memory_mut(|memory| {
+            for layer in memory.areas().visible_layer_ids() {
+                memory.areas_mut().move_to_top(layer);
+            }
+        });
         let mut ui = egui::Ui::new(ctx.clone(), drag.layer, drag.owner.with("orbit"),
             egui::UiBuilder::new().max_rect(drag.rect));
         let response = ui.interact(drag.rect, drag.owner, egui::Sense::click_and_drag());
-        scene::show_response(&mut ui, response, drag.rect, drag.tag, &drag.covers,
+        let out = scene::show_response(&mut ui, response, drag.rect, drag.tag, &drag.covers,
             Some(data), frame, &mut view.cam, scene, &view.selected, view.primary, measurement,
             view.plate, None, false, None, layers, com);
+        if self.action_log.on() { self.action_log.drawn[slot] = out.drawn; }
         draw_marker_gaps(self.anatomy.driver.as_ref(), view, scene, frame, None, drag.rect, false, ui.painter());
         ctx.graphics_mut(|layers| {
             let list = layers.entry(drag.layer);
             for item in &drag.foreground { list.add(item.clip_rect, item.shape.clone()); }
         });
+        self.remember_view_source(slot, "camera", ActionSource::user(By::Mouse, Some(Via::Scene)));
         true
     }
 }

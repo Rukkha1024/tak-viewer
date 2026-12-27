@@ -22,7 +22,7 @@ pub const USAGE: &str =
   --overlay FILE (repeat)   --hide 1|2|3   --hover NAME
   --comments   --pick-comment ID   --edit-comment ID[:markers|frames|comment|type]   --type-strip ID
   --edit-tools   --edit-pattern   --edit-split   --edit-bottom   --menu-capture
-  --shot-update menu|ready|progress|restart (headless screenshot only)
+  --shot-update menu|ready|progress|restart|download|offline|missing|damaged|swap|readonly|renamed|recovery|busy|log|current (headless screenshot only)
   --settings-file COPY.ron (headless screenshot only, read-only)
 종료 코드: 0 완료, 1 실패, 2 인자 오류.";
 
@@ -129,6 +129,14 @@ fn panel_name(value: &str) -> Option<&'static str> {
         .find(|name| name.eq_ignore_ascii_case(value))
 }
 
+/// The window and an explicit screenshot copy share eframe's outer map and inner app value.
+pub(crate) fn decode_settings(bytes: &[u8]) -> Result<Box<crate::app::Settings>, String> {
+    let storage: BTreeMap<String, String> = ron::de::from_bytes(bytes)
+        .map_err(|e| format!("설정 파일 형식을 확인해 주세요. {e}"))?;
+    let app = storage.get(eframe::APP_KEY).ok_or("앱 설정이 없어요.")?;
+    ron::from_str(app).map_err(|e| format!("앱 설정을 읽을 수 없어요. {e}"))
+}
+
 /// Peel off the new screenshot options before parsing the existing shot options.
 pub fn parse(args: &[String]) -> Result<(Options, Vec<String>), String> {
     let mut options = Options::default();
@@ -181,10 +189,7 @@ pub fn parse(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 if options.settings_path.is_some() { return Err("설정 파일은 하나만 지정해 주세요.".into()); }
                 let path = workspace::resolve_path(&value(arg, &mut input)?);
                 let bytes = std::fs::read(&path).map_err(|e| format!("설정 파일을 읽을 수 없어요. {e}"))?;
-                let storage: BTreeMap<String, String> = ron::de::from_bytes(&bytes)
-                    .map_err(|e| format!("설정 파일 형식을 확인해 주세요. {e}"))?;
-                let app = storage.get(eframe::APP_KEY).ok_or("앱 설정이 없어요.")?;
-                options.settings = Some(ron::from_str(app).map_err(|e| format!("앱 설정을 읽을 수 없어요. {e}"))?);
+                options.settings = Some(decode_settings(&bytes)?);
                 options.settings_path = Some(path);
             }
             "--shot-marker-order" => {

@@ -1,4 +1,6 @@
 //! State and background work for open files, views and graphs.
+pub(crate) mod action_replay;
+pub(crate) mod action_source;
 pub(crate) mod body;
 pub(crate) mod c3d_export;
 pub(crate) mod camera;

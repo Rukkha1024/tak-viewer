@@ -16,6 +16,8 @@ mod filter;
 pub(super) use self::content::CellGraph;
 
 use self::content::{cell_name, chip_text, device_title, display_badge, Content, CurveGraph, Shown};
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{ui_action_from, view_source, widget_source};
 use self::controls::{elided, filter_box, list, toolbar};
 use crate::ui::{
     graph::{self, conveniences::ValueZoom, lanes::{LaneCache, SpanCache}, tracks},
@@ -119,11 +121,14 @@ pub struct State {
     strip: graph::Strip,
     /// Places drawn last.
     visible: Vec<usize>,
+    /// Value lanes actually offered by each cell on the last draw.
+    value_lanes: [usize; model::MAX_CELLS],
     spans: SpanCache,
     lookup: MarkerLookup,
     /// Closed groups of the list, and its open plate and device rows.
-    closed_groups: [bool; 4],
-    expanded: HashSet<usize>,
+    pub(crate) closed_groups: [bool; 4],
+    pub(crate) expanded: HashSet<usize>,
+    pub(crate) list_scroll: f32,
     save_name: Option<String>,
     focus_name: bool,
     filter: Option<FilterBox>,
@@ -236,6 +241,7 @@ pub struct Pane<'a> {
 
 #[derive(Default)]
 pub struct Out {
+    pub action_source: Option<ActionSource>,
     pub action: Option<Action>,
     pub toggle_lock: bool,
     pub fit: bool,
@@ -251,6 +257,10 @@ pub struct Out {
 }
 
 impl State {
+    pub(crate) fn log_boxes(&self) -> (Option<usize>, bool) {
+        (self.filter.as_ref().map(|f| f.shown), self.save_name.is_some())
+    }
+
     pub fn arrangement(&self) -> Arrangement {
         Arrangement { layout: self.layout.clone(), list_open: self.list_open, enlarged: self.enlarged }
     }
@@ -345,6 +355,10 @@ impl State {
     pub fn zoomed(&self) -> bool {
         self.runtimes.iter().flatten().any(|cell| !cell.zoom.is_auto())
     }
+
+    pub(crate) fn drawn_value_lanes(&self, at: usize) -> usize {
+        self.value_lanes.get(at).copied().unwrap_or_default()
+    }
     pub fn reset_zoom(&mut self) {
         for cell in self.runtimes.iter_mut().flatten() { cell.zoom = ValueZoom::default(); }
     }
@@ -367,7 +381,10 @@ impl State {
     pub fn apply(&mut self, data: &ViewData, edit: Edit) {
         match edit {
             Edit::List(open) => return self.list_open = open,
-            Edit::Enlarge(at) => return self.enlarged = at,
+            Edit::Enlarge(at) => {
+                self.value_lanes.fill(0);
+                return self.enlarged = at;
+            }
             _ => {}
         }
         let Some(before) = &self.layout else { return };
@@ -407,6 +424,7 @@ impl State {
             Edit::List(_) | Edit::Enlarge(_) => return,
         };
         if next == *before { return; }
+        self.value_lanes.fill(0);
         // The enlarged cell stays so wherever it moves. A new cell ends it.
         let dropped_on = |was| matches!(edit_at, Some(at) if at == was);
         self.enlarged = self.enlarged.and_then(|was| {
@@ -456,6 +474,16 @@ impl State {
         self.list_open = true;
         self.expanded.insert(di);
         self.filter = Some(FilterBox { devices: vec![di], shown: di, at: egui::Pos2::ZERO, busy: false });
+    }
+
+    pub(crate) fn take_overlay_warning(&mut self) -> bool {
+        let mut warning = false;
+        for runtime in self.runtimes.iter_mut().flatten() {
+            if let Body::Markers(cache) = &mut runtime.body {
+                warning |= std::mem::take(&mut cache.overlay_warning);
+            }
+        }
+        warning
     }
 
     #[cfg(test)]
@@ -526,6 +554,7 @@ pub fn show(ui: &mut Ui, st: &mut State, p: Pane<'_>) -> Out {
     let mut out = Out::default();
     if !ui.is_visible() { return out; }
     st.drawn_in = ui.ctx().cumulative_pass_nr();
+    st.value_lanes.fill(0);
     st.menus.clear();
     st.on_screen.clear();
     #[cfg(test)] st.marks.clear();
@@ -650,6 +679,8 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
     let target = payload.as_ref().and(pointer).and_then(|p| places.iter().copied().find(|&at| grid.rect(at).contains(p)));
 
     // 1. The mouse in every cell and strip: one extent, one range.
+    let mouse = crate::ui::action_queue::graph_pointer();
+    let before = p.recording.then(|| (graph::action_log_extent(ui.ctx(), extent), *p.range, p.tracks.scroll_offset()));
     let mut goto = None;
     let mut inputs = Vec::new();
     for s in &shown {
@@ -664,14 +695,17 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
                 }).inner;
                 None
             }
-            Content::Markers(_) | Content::Device { .. } | Content::Curves { .. } => Some(graph::Place::cell(
-                s.body().with_max_x(s.body().right() - column.inset), column.gutter, st.lane_count(s),
-            )),
+            Content::Markers(_) | Content::Device { .. } | Content::Curves { .. } => {
+                let lanes = st.lane_count(s);
+                if drawing { st.value_lanes[s.at] = lanes; }
+                Some(graph::Place::cell(s.body().with_max_x(s.body().right() - column.inset), column.gutter, lanes))
+            }
         };
         let input = place.map(|place| {
             let keep_out = if payload.is_some() { s.rect } else { Rect::NOTHING };
             let zoom = st.runtimes[s.at].as_mut().map(|r| &mut r.zoom);
             let input = graph::input(ui, extent, cell_id(extent, s.at), &place, keep_out, take, Some(frame), Some(p.range), zoom);
+            if input.value_drag_lane.is_some() { view_source(ui.ctx(), slot, "graph_value", None, mouse); }
             goto = goto.or(input.goto);
             (place, input)
         });
@@ -690,7 +724,20 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
     key_focus::region(ui, row, Target::GraphStrip(slot));
 
     // 2. The current frame stays in view.
+    let manual = p.recording.then(|| graph::action_log_extent(ui.ctx(), extent)).flatten();
     graph::follow(ui.ctx(), extent, take, frame);
+    if let Some((time, range, scroll)) = before {
+        if range != *p.range { view_source(ui.ctx(), slot, "range", None, mouse); }
+        if scroll != p.tracks.scroll_offset() { view_source(ui.ctx(), slot, "graph_scroll", None, mouse); }
+        let after = graph::action_log_extent(ui.ctx(), extent);
+        if after != manual {
+            view_source(ui.ctx(), slot, "graph_time", None, ActionSource::program());
+            ui_action_from(ui.ctx(), ActionSource::program(), "graph_follow", "Followed frame",
+                || serde_json::json!({"slot":slot, "frame":frame, "extent":after}));
+        } else if time.is_some() && time != manual {
+            view_source(ui.ctx(), slot, "graph_time", None, mouse);
+        }
+    }
 
     st.on_screen = shown.iter().filter(|s| matches!(s.content, Content::Markers(_) | Content::Tracks)).map(|s| s.at).collect();
     let drawn: Vec<usize> = shown.iter().map(|s| s.at).collect();
@@ -717,7 +764,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
             let (body, band) = tracks_rects(s, &grid);
             key_focus::region(ui, body, Target::Graph(slot, s.at));
             key_focus::region(ui, band, Target::Graph(slot, s.at));
-            if rows.click.is_some() { out.click = rows.click; }
+            if rows.click.is_some() { out.action_source = Some(mouse); out.click = rows.click; }
             tracks::paint(ui, p.tracks, rows, data, file_id, frame, p.selected, *p.range, p.comments, p.picked);
         } else if let Content::Text(text) = s.content {
             ui.painter().rect_filled(s.body(), 0.0, theme::GRAPH_BG);
@@ -725,7 +772,11 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         } else if let Content::NoStatic(text) = s.content {
             ui.painter().rect_filled(s.body(), 0.0, theme::GRAPH_BG);
             let id = ui.id().with(("pick static", s.at));
-            out.pick_static |= ui.add_enabled_ui(p.enabled && payload.is_none(), |ui| no_static(ui, s.body(), id, text)).inner;
+            let pick = ui.add_enabled_ui(p.enabled && payload.is_none(), |ui| no_static(ui, s.body(), id, text)).inner;
+            if pick.clicked() {
+                out.action_source = Some(widget_source(&pick, Via::Button));
+                out.pick_static = true;
+            }
         }
         chip_row(ui, st, s, &p, &values, filled > 1, alone.is_some(), ready && p.enabled, edit, out);
     }
@@ -743,6 +794,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
             // Taken here also when let go beside the cells: the drag is over.
             egui::DragAndDrop::take_payload::<Payload>(ui.ctx());
             if let Some(at) = target {
+                out.action_source = Some(mouse);
                 *edit = match payload.from {
                     Some(from) => (from != at).then_some(Edit::Move(from, at)),
                     None => Some(Edit::Drop(at, payload.items.clone())),
@@ -758,7 +810,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
     if let Some(open) = st.filter.as_mut().filter(|open| open.at == egui::Pos2::ZERO) { open.at = area.min + vec2(20.0, 24.0); }
     filter_box(ui, st, &p);
     st.close_lost_menu(ui.ctx());
-    if out.action.is_none() { out.action = goto.map(Action::GotoFrame); }
+    if out.action.is_none() && goto.is_some() { out.action_source = Some(mouse); out.action = goto.map(Action::GotoFrame); }
 }
 
 /// Key of a cell's own drags. The first one's is the extent's (benchmarks look it up).
@@ -809,7 +861,7 @@ fn message(ui: &Ui, rect: Rect, text: &str) {
 }
 
 /// Why the static gives no angles, and `Pick Static…` below it. True when that was clicked.
-fn no_static(ui: &Ui, rect: Rect, id: Id, text: &str) -> bool {
+fn no_static(ui: &Ui, rect: Rect, id: Id, text: &str) -> egui::Response {
     const GAP: f32 = 7.0;
     let font = FontId::proportional(11.0);
     let why = ui.painter().layout(text.to_owned(), font.clone(), theme::TEXT_DIM, (rect.width() - 12.0).max(20.0));
@@ -831,7 +883,7 @@ fn no_static(ui: &Ui, rect: Rect, id: Id, text: &str) -> bool {
     let response = ui.interact(place.expand2(vec2(6.0, 3.0)).intersect(rect), id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hover = "Same person and day, .tak or .takm";
-    if both { response.on_hover_text(hover) } else { response.on_hover_text(format!("{text}\n{hover}")) }.clicked()
+    if both { response.on_hover_text(hover) } else { response.on_hover_text(format!("{text}\n{hover}")) }
 }
 
 /// A cell the list or a drag points at.
@@ -911,7 +963,10 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
     let sense = if joint.is_some() { Sense::click_and_drag() } else { Sense::drag() };
     let grip = ui.interact(Rect::from_min_max(chip.min, cross.left_bottom()), id, if ready { sense } else { Sense::hover() });
     if grip.clicked() && ready && joint.is_some() {
+        out.action_source = Some(widget_source(&grip, Via::Graph));
         st.joint_focus = if focused { None } else { joint };
+        ui_action_from(ui.ctx(), widget_source(&grip, Via::Graph), "graph_joint", "Changed joint focus",
+            || serde_json::json!({"slot":p.slot,"cell":s.at,"focused":!focused}));
         ui.ctx().request_repaint();
     }
     if ready && grip.drag_started() {
@@ -922,7 +977,7 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
     if !about.is_empty() { grip.on_hover_text(about); }
     let close = ui.interact(cross, id.with("close"), Sense::click()).on_hover_text("Close cell");
     painter.text(cross.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), if close.hovered() { theme::TEXT } else { theme::TEXT_DIM });
-    if close.clicked() && ready { *edit = Some(Edit::Close(s.at)); }
+    if close.clicked() && ready { out.action_source = Some(widget_source(&close, Via::Button)); *edit = Some(Edit::Close(s.at)); }
 
     // Beside the chip, while there is room.
     let x = std::cell::Cell::new(chip.right() + 4.0);
@@ -938,7 +993,7 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
                 .on_hover_text(if enlarged { "Show all cells (Esc)" } else { "Enlarge this cell" });
             if enlarged { painter.rect_filled(rect, 2.0, theme::ACTIVE_VIEW); }
             enlarge_icon(&painter, rect.center(), if enlarged { Color32::WHITE } else { theme::TEXT });
-            if response.clicked() { *edit = Some(Edit::Enlarge((!enlarged).then_some(s.at))); }
+            if response.clicked() { out.action_source = Some(widget_source(&response, Via::Button)); *edit = Some(Edit::Enlarge((!enlarged).then_some(s.at))); }
         }
     }
     if turned {
@@ -959,11 +1014,11 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
                 if response.clicked() { ui.memory_mut(|m| m.toggle_popup(list_id)); }
                 let offer = LaneSet::first(p.data.devices[*di].channels.len());
                 let picked = egui::popup::popup_below_widget(ui, list_id, &response, egui::popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                    let picked = crate::ui::graph::float::lanes_list(ui, *lanes, offer);
+                    let picked = crate::ui::graph::float::lanes_with_source(ui, *lanes, offer);
                     key_focus::region(ui, ui.min_rect().expand(8.0), Target::GraphTools(p.slot));
                     picked
                 }).flatten();
-                if let Some(set) = picked { *edit = Some(Edit::Lanes(s.at, set)); }
+                if let Some((set, source)) = picked { out.action_source = Some(source); *edit = Some(Edit::Lanes(s.at, set)); }
             }
         }
     }
@@ -988,7 +1043,11 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
                 painter.add(egui::Shape::closed_line(funnel.iter().map(|v| c + *v).collect(), Stroke::new(1.0_f32, color)));
             }
         }
-        if response.clicked() { st.toggle_filter(&[*di], rect.left_bottom() + vec2(0.0, 2.0)); }
+        if response.clicked() {
+            st.toggle_filter(&[*di], rect.left_bottom() + vec2(0.0, 2.0));
+            ui_action_from(ui.ctx(), widget_source(&response, Via::Button), "graph_filter", "Toggled filter box",
+                || serde_json::json!({"slot":p.slot, "device":di, "open":st.filter.is_some()}));
+        }
     }
 }
 
@@ -1037,16 +1096,16 @@ fn merge_buttons(ui: &mut Ui, st: &mut State, row: Rect, p: &Pane<'_>, out: &mut
     child.spacing_mut().item_spacing.x = TOOL_GAP;
     child.spacing_mut().button_padding.y = 0.0;
     let mut buttons = |ui: &mut Ui| for (title, up) in [("Merge Down", false), ("Merge Up", true)] {
-        if ui.add_enabled(can_merge, egui::Button::new(RichText::new(title).size(10.5)).small())
+        let merge = ui.add_enabled(can_merge, egui::Button::new(RichText::new(title).size(10.5)).small())
             .on_disabled_hover_text("두 줄을 선택해 주세요. 한 줄 이상은 이름이 있어야 해요.")
             .on_hover_text(match (free_rows, up) {
                 (1, true) => "Keep the named track",
                 (1, false) => "Keep the free track",
                 (_, true) => "Keep the upper track",
                 (_, false) => "Keep the lower track",
-            })
-            .clicked()
-        {
+            });
+        if merge.clicked() {
+            out.action_source = Some(widget_source(&merge, if row.width() < 210.0 { Via::Menu } else { Via::Button }));
             out.merge = Some(up);
         }
     };

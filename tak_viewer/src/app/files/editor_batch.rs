@@ -32,6 +32,7 @@ impl ClosePlan {
 }
 
 struct PendingBatch {
+    request: crate::model::action_source::Request,
     plan: ClosePlan,
     origin: Option<u64>,
     prompts: Vec<Occurrence>,
@@ -143,12 +144,18 @@ impl TakViewerApp {
             prompts.push(removed[0]);
         }
         prompts.sort_by_key(|owner| displayed.iter().position(|row| Occurrence::of(row) == *owner).unwrap_or(usize::MAX));
-        self.editor_batch.pending = Some(PendingBatch { plan, origin: self.layout_tabs.active_id(), prompts, next: 0, current: None, discards: BTreeSet::new() });
+        let request = self.action_request("editor_batch_request", "Close editors", || serde_json::json!({"editors":plan.rows.len()}));
+        self.editor_batch.pending = Some(PendingBatch { request, plan, origin: self.layout_tabs.active_id(), prompts, next: 0, current: None, discards: BTreeSet::new() });
         self.advance_editor_batch(ctx);
     }
 
     pub(in crate::app) fn advance_editor_batch(&mut self, ctx: &egui::Context) {
-        let Some(mut pending) = self.editor_batch.pending.take() else { return };
+        let Some(pending) = self.editor_batch.pending.take() else { return };
+        let request = pending.request.clone();
+        self.with_result(&request, |app| app.continue_editor_batch(ctx, pending));
+    }
+
+    fn continue_editor_batch(&mut self, ctx: &egui::Context, mut pending: PendingBatch) {
         if !pending.plan.valid(&self.editor_rows()) {
             self.notice = Some("열린 파일 목록이 바뀌어 묶음 닫기를 취소했어요.".into());
             if let Some(tab) = pending.origin { self.batch_switch(tab); }

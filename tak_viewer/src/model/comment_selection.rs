@@ -1,15 +1,16 @@
 //! Comment selection is per view/file. Ranks preserve recency; a range has one rank,
 //! so its representative fallback follows the current sorted order.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, Eq)]
 pub struct CommentSelection {
-    ranks: BTreeMap<u64, u64>,
+    ranks: Arc<BTreeMap<u64, u64>>,
     pub anchor: Option<u64>,
     pub representative: Option<u64>,
     clock: u64,
     order: Vec<u64>,
-    range_base: Option<BTreeMap<u64, u64>>,
+    range_base: Option<Arc<BTreeMap<u64, u64>>>,
     range_additive: Option<bool>,
 }
 
@@ -23,6 +24,7 @@ impl PartialEq for CommentSelection {
 }
 
 impl CommentSelection {
+    pub(crate) fn shared_ranks(&self) -> Arc<BTreeMap<u64, u64>> { self.ranks.clone() }
     pub fn set_order(&mut self, order: &[u64]) { self.order = order.to_vec(); }
     pub fn prune(&mut self, live: &[u64]) {
         let live_set: std::collections::BTreeSet<_> = live.iter().copied().collect();
@@ -40,7 +42,7 @@ impl CommentSelection {
     pub fn clear(&mut self) { *self = Self::default(); }
     pub fn single(&mut self, id: u64) {
         self.clear();
-        self.ranks.insert(id, 1);
+        Arc::make_mut(&mut self.ranks).insert(id, 1);
         self.clock = 1;
         self.anchor = Some(id);
         self.representative = Some(id);
@@ -51,7 +53,7 @@ impl CommentSelection {
             .or_else(|| self.ranks.keys().copied().next())
     }
     pub fn remove(&mut self, id: u64, order: &[u64]) {
-        self.ranks.remove(&id);
+        Arc::make_mut(&mut self.ranks).remove(&id);
         if self.representative == Some(id) { self.representative = self.fallback(order); }
         if self.anchor == Some(id) { self.anchor = self.representative; }
         self.range_base = None;
@@ -65,10 +67,11 @@ impl CommentSelection {
                 .zip(order.iter().position(|x| *x == id)) {
                 if self.range_additive != Some(ctrl) { self.range_base = None; }
                 self.range_additive = Some(ctrl);
-                let base = self.range_base.get_or_insert_with(|| if ctrl { self.ranks.clone() } else { BTreeMap::new() }).clone();
+                let base = self.range_base.get_or_insert_with(|| if ctrl { self.ranks.clone() } else { Arc::default() }).clone();
                 self.clock += 1;
                 self.ranks = base;
-                for item in &order[a.min(b)..=a.max(b)] { self.ranks.insert(*item, self.clock); }
+                let ranks = Arc::make_mut(&mut self.ranks);
+                for item in &order[a.min(b)..=a.max(b)] { ranks.insert(*item, self.clock); }
                 self.representative = Some(id);
                 return;
             }
@@ -79,7 +82,7 @@ impl CommentSelection {
             if self.contains(id) { self.remove(id, order); }
             else {
                 self.clock += 1;
-                self.ranks.insert(id, self.clock);
+                Arc::make_mut(&mut self.ranks).insert(id, self.clock);
                 self.anchor = Some(id);
                 self.representative = Some(id);
             }
@@ -90,8 +93,9 @@ impl CommentSelection {
         self.range_base = None;
         self.range_additive = None;
         self.clock += 1;
-        for id in order { self.ranks.entry(*id).or_insert(self.clock); }
-        self.ranks.retain(|id, _| order.contains(id));
+        let ranks = Arc::make_mut(&mut self.ranks);
+        for id in order { ranks.entry(*id).or_insert(self.clock); }
+        ranks.retain(|id, _| order.contains(id));
         if !self.representative.is_some_and(|id| self.contains(id)) {
             self.representative = order.first().copied();
             self.anchor = self.representative;

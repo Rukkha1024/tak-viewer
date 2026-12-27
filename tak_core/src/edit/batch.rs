@@ -123,6 +123,35 @@ fn runs(frames: impl IntoIterator<Item = u32>) -> Vec<[u32; 2]> {
 /// Apply an array to a private copy. File policy and publication belong to the caller.
 pub fn apply_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::CreationStreams,
                   unit_scale: f32) -> Result<Vec<Value>, String> {
+    stage_rows(doc, bytes, streams, unit_scale, |_| {})
+}
+
+/// One history item for the window. Retain the two endpoints, never every intermediate state.
+pub fn prepare_rows(doc: &EditDocument, bytes: &[u8], streams: &label::CreationStreams,
+                    unit_scale: f32, selection: EditSelection) -> Result<(Option<EditPatch>, Vec<Value>), String> {
+    let mut staged = doc.clone();
+    let mut last: Option<EditPatch> = None;
+    let mut touched = BTreeSet::new();
+    let receipts = stage_rows(&mut staged, bytes, streams, unit_scale, |p| {
+        touched.extend(p.changes.iter().map(|c| c.uid));
+        let mut next = p.clone();
+        if let Some(previous) = last.take() {
+            next.affected.first = next.affected.first.min(previous.affected.first);
+            next.affected.last = next.affected.last.max(previous.affected.last);
+            next.result.samples += previous.result.samples;
+            next.result.gaps += previous.result.gaps;
+            next.result.skipped += previous.result.skipped;
+        }
+        last = Some(next);
+    })?;
+    if let Some(patch) = &mut last {
+        patch.start_at(&doc.snapshot(), selection, touched);
+    }
+    Ok((last, receipts))
+}
+
+fn stage_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::CreationStreams,
+              unit_scale: f32, mut applied: impl FnMut(&EditPatch)) -> Result<Vec<Value>, String> {
     let rows::Rows(rows) = serde_json::from_slice(bytes).map_err(|e| format!("편집 목록을 읽을 수 없어요. {e}"))?;
     if rows.is_empty() { return Err("편집 목록이 비었어요.".into()); }
     let mut staged = doc.clone();
@@ -148,6 +177,7 @@ pub fn apply_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::Creatio
         }.map_err(|e| format!("{number}행({op})을 적용할 수 없어요. {e}"))?;
         if let Some(p) = &patch {
             staged.apply(p, true).map_err(|e| format!("{number}행({op})을 적용할 수 없어요. {e}"))?;
+            applied(p);
         }
         receipts.push(report.receipt(number, &op, &s, patch.as_ref()));
     }

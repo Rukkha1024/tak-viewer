@@ -1,7 +1,50 @@
 //! What is picked and looked at in a view: markers, Comments, range, plate and the saved spot.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tak_core::tak::{MarkerKind, Uid};
+use tak_core::view_data::MarkerView;
+
+pub const UNCERTAIN_PICK: &str = "어느 마커인지 구별할 수 없어 선택하지 않았어요.";
+
+/// Native UIDs survive reordering. Imported C3D IDs are only column numbers in one disk image.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum MarkerIdentity {
+    Native { uid: Uid, parent: Option<Uid>, slot: Option<i32> },
+    Column { digest: [u8; 32], number: usize },
+    Unavailable,
+}
+
+impl MarkerIdentity {
+    pub fn of(data: &ViewData, m: &MarkerView) -> Self {
+        if let Some(handle) = &data.c3d {
+            if let Ok(file) = handle.try_lock() {
+                if let Some(number) = file.disk_column(m.uid) {
+                    return Self::Column { digest: file.disk_digest(), number };
+                }
+            }
+            return Self::Unavailable;
+        }
+        if tak_core::c3d::command::is_c3d(&data.take.path) { return Self::Unavailable; }
+        Self::Native { uid: m.uid, parent: m.parent, slot: m.slot }
+    }
+
+    /// Keep the order of the picks that still identify exactly one marker.
+    pub(crate) fn resolve(data: &ViewData, keys: &[Self]) -> Vec<usize> {
+        let by_id = unique_indices(data.markers.iter().map(|m| Self::of(data, m)));
+        keys.iter().filter(|&&id| id != Self::Unavailable)
+            .filter_map(|id| by_id.get(id).copied().flatten()).collect()
+    }
+}
+
+/// A second occurrence makes a key unusable, including repeated UID/parent/slot triples.
+fn unique_indices<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> HashMap<K, Option<usize>> {
+    let mut out = HashMap::new();
+    for (i, key) in keys.enumerate() {
+        out.entry(key).and_modify(|v| *v = None).or_insert(Some(i));
+    }
+    out
+}
 
 /// Remembered files (`Spot`), most recent first.
 pub const MAX_SPOTS: usize = 50;
@@ -41,6 +84,9 @@ pub struct Spot {
     /// Older settings store Labels order; restoring them puts their primary last.
     pub selected: Vec<String>,
     pub primary: Option<String>,
+    /// In click order, primary last. Older settings have names only.
+    #[serde(default)]
+    pub identities: Vec<MarkerIdentity>,
     /// Name of the chosen force plate (its graph floats over the 3D). Not in settings saved
     /// before v0.11.0.
     #[serde(default)]
@@ -53,7 +99,7 @@ impl Spot {
     pub fn with_camera_of(self, older: Option<Spot>) -> Spot {
         match older {
             Some(older) if self.distance <= 0.0 =>
-                Spot { frame: self.frame, selected: self.selected, primary: self.primary, plate: self.plate, ..older },
+                Spot { frame: self.frame, selected: self.selected, primary: self.primary, identities: self.identities, plate: self.plate, ..older },
             _ => self,
         }
     }
@@ -70,7 +116,7 @@ pub struct Restore {
     pub comment_selection: Option<crate::model::comment_selection::CommentSelection>,
     pub list_anchors: Option<[panels::ListSelectionState; 2]>,
     pub linked_pick: Option<panels::LinkedLabelPick>,
-    /// Exact markers. The names in `spot` stand in for them in a file read anew.
+    /// The live edit document takes precedence over the on-disk identities.
     pub edit_selection: Option<EditSelection>,
     pub edit_document: Option<EditSession>,
 }
@@ -102,6 +148,19 @@ pub fn recall<'a>(list: &'a [Spot], path: &Path) -> Option<&'a Spot> {
 }
 
 impl View {
+    /// Name-only launch options can drive a linked selection or a pinned graph.
+    pub fn named_picks(&mut self, names: &str) -> Vec<usize> {
+        let Some(d) = &self.data else { return Vec::new() };
+        let by_name = unique_indices(d.markers.iter().map(|m| m.name.as_str()));
+        names.split(',').map(str::trim).filter(|n| !n.is_empty()).filter_map(|n| {
+            match by_name.get(n) {
+                Some(Some(i)) => Some(*i),
+                Some(None) => { self.pick_warning = true; None }
+                None => None,
+            }
+        }).collect()
+    }
+
     /// Where the file of `target` is looked at. While it is being read the file before it can
     /// still be on screen, and that position is not its own.
     pub fn target_spot(&self) -> Option<Spot> {
@@ -133,6 +192,7 @@ impl View {
     pub fn spot(&self) -> Option<Spot> {
         let d = self.data.as_ref()?;
         let name = |m: usize| d.markers.get(m).map(|m| m.name.clone());
+        let order = self.ordered_selection();
         let pivot = self.follow_target.filter(|_| self.cam.follow).unwrap_or(self.cam.pivot);
         Some(Spot {
             path: d.take.path.to_string_lossy().into_owned(),
@@ -143,14 +203,14 @@ impl View {
             distance: if self.fit_pending || self.unmoved_preview() { 0.0 } else { self.cam.distance },
             fov_y: self.cam.fov_y,
             camera_mode: (self.cam.preset, self.cam.follow),
-            selected: self.ordered_selection().into_iter().filter_map(name).collect(),
+            identities: order.iter().filter_map(|&i| d.markers.get(i)).map(|m| MarkerIdentity::of(d, m)).collect(),
+            selected: order.into_iter().filter_map(name).collect(),
             primary: self.primary.and_then(name),
             plate: self.plate.and_then(|p| d.plates.get(p)).map(|p| p.name.clone()),
         })
     }
 
-    /// Go back to a remembered spot. Markers and the plate are found by name; missing ones are
-    /// skipped.
+    /// Use names only for old settings. A changed recording must never redirect a saved pick.
     /// A camera that does not make sense (old or damaged settings) is replaced by framing.
     pub fn apply_spot(&mut self, spot: &Spot, now: f64) {
         self.pb.set_frame(spot.frame, now);
@@ -168,18 +228,42 @@ impl View {
         let finite = spot.pivot.iter().chain([&spot.yaw, &spot.pitch, &spot.distance, &spot.fov_y]).all(|v| v.is_finite());
         if finite && cam.distance > 0.0 && cam.fov_y > 0.0 {
             self.cam = cam;
+            self.fit_pending = false;
         } else {
             self.fit_pending = true;
         }
         let Some(d) = &self.data else { return };
-        let find = |name: &str| d.markers.iter().position(|m| m.name == name);
-        self.selected = spot.selected.iter().filter_map(|n| find(n)).collect();
-        self.selection_order = spot.selected.iter().filter_map(|n| find(n)).collect();
-        self.primary = spot.primary.as_deref().and_then(find).filter(|m| self.selected.contains(m));
         // Plates are known with the markers (their forces come later).
         self.plate = spot.plate.as_deref().and_then(|n| d.plates.iter().position(|p| p.name == n));
+        self.apply_spot_markers(spot);
+    }
+
+    /// A closed view can join a new document without changing its own camera or time.
+    pub(super) fn apply_spot_markers(&mut self, spot: &Spot) {
+        let Some(d) = &self.data else { return };
+        self.selection_order.clear();
+        self.primary = None;
+        self.pick_warning = false;
+        if !spot.identities.is_empty() {
+            self.selection_order = MarkerIdentity::resolve(d, &spot.identities);
+            self.pick_warning = self.selection_order.len() != spot.identities.len();
+        } else if !spot.selected.is_empty() {
+            let names = unique_indices(d.markers.iter().map(|m| &m.name));
+            for name in &spot.selected {
+                match names.get(name) {
+                    Some(Some(i)) => {
+                        self.selection_order.push(*i);
+                        if spot.primary.as_ref() == Some(name) { self.primary = Some(*i); }
+                    }
+                    _ => self.pick_warning = true,
+                }
+            }
+        }
+        self.selected = self.selection_order.iter().copied().collect();
         self.normalize_selection();
         self.labels.scroll_to = self.primary;
+        self.restore_link = true;
+        self.labels.linked_pick = Default::default();
     }
 
     /// Set the frame range from two ends in any order (kept inside the file's frames).
@@ -432,6 +516,14 @@ impl View {
     }
 
     /// Closest complete gap strictly ahead of or behind the playhead.
+    pub(crate) fn jump_selected_gap(&mut self, forward: bool, now: f64) -> bool {
+        let Some((first, last)) = self.next_selected_gap(forward) else { return false };
+        self.set_range(first, last);
+        let middle = first + (last - first) / 2;
+        self.pb.step(middle - self.pb.frame, now);
+        true
+    }
+
     pub fn next_selected_gap(&self, forward: bool) -> Option<(i64, i64)> {
         let data = self.data.as_ref()?;
         let ranges = self.selected.iter().filter_map(|&index| Some(&data.markers.get(index)?.gaps));
@@ -446,12 +538,16 @@ impl View {
 
     /// Fit all selected points visible at the current frame.
     pub fn focus_selected(&mut self) {
-        if self.has_overlays() && !self.shown[0] { return; }
-        let Some(data) = &self.data else { return };
+        self.try_focus_selected();
+    }
+
+    pub(crate) fn try_focus_selected(&mut self) -> bool {
+        if self.has_overlays() && !self.shown[0] { return false; }
+        let Some(data) = &self.data else { return false };
         let mut positions = self.selected.iter().filter_map(|&index| {
             data.markers.get(index)?.position(self.pb.frame)
         });
-        let Some(first) = positions.next() else { return };
+        let Some(first) = positions.next() else { return false };
         let (mut lo, mut hi) = (first, first);
         for point in positions {
             lo = v3(lo.x.min(point.x), lo.y.min(point.y), lo.z.min(point.z));
@@ -461,5 +557,6 @@ impl View {
             self.scene_rect.width() / self.scene_rect.height().max(1.0)
         } else { 1.0 };
         self.cam.fit_box(lo, hi, aspect);
+        true
     }
 }

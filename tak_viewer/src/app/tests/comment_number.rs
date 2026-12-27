@@ -64,7 +64,7 @@ fn comment_number_after_a_second_opening_is_the_next_one_in_the_list_block_and_m
     }
     app.quiet();
     app.delete_comments(&ctx, 0, &[1025], true);
-    assert_eq!(note(&app), "Comment 2 deleted · Ctrl+Z");
+    assert_eq!(note(&app), concat!("Comment 2 deleted · ", command_key!(), "+Z"));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
     assert!(note(&app).contains("Comment 2 added"), "{}", note(&app));
     run_frame(&ctx, &mut app, &[(ctrl(), Key::Y)]);
@@ -82,7 +82,7 @@ fn comment_number_closes_up_after_a_delete_and_comes_back_with_undo() {
     let mut app = comments_tab_app(&ctx, &dir, false);
     assert_eq!(row_numbers(&ctx, &mut app), ["1", "2", "3"]);
     app.delete_comments(&ctx, 0, &[1025], true);
-    assert_eq!(note(&app), "Comment 2 deleted · Ctrl+Z", "the number it had");
+    assert_eq!(note(&app), concat!("Comment 2 deleted · ", command_key!(), "+Z"), "the number it had");
     assert_eq!(ids(&app), [1, 21504]);
     assert_eq!(row_numbers(&ctx, &mut app), ["1", "2"]);
     assert_eq!(block_texts(&app)[1], "2 | 2");

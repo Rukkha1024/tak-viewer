@@ -34,6 +34,10 @@ pub struct Request {
     pub if_target: Option<u64>,
     pub if_file: Option<usize>,
     pub frame: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_settings: bool,
     pub select: Option<String>,
     pub range: Option<[i64; 2]>,
     #[serde(default)]
@@ -42,11 +46,63 @@ pub struct Request {
     pub view: Option<usize>,
     pub if_tab: Option<u64>,
     pub if_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "edit_rows")]
+    pub edit: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_as: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub save: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "discard_token")]
+    pub discard: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+// Legacy booleans have no authority. Ask the window for a description of the work at risk.
+fn discard_token<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    match serde_json::Value::deserialize(input)? {
+        serde_json::Value::Bool(_) => Ok(Some(String::new())),
+        serde_json::Value::String(token) => Ok(Some(token)),
+        _ => Err(serde::de::Error::custom("버릴 작업의 확인 번호를 적어 주세요.")),
+    }
+}
+
+// Preserve duplicate keys for the shared row reader. Explicit null is invalid.
+fn edit_rows<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Box<serde_json::value::RawValue>>, D::Error> {
+    let rows = Box::<serde_json::value::RawValue>::deserialize(input)?;
+    if !rows.get().starts_with('[') {
+        return Err(serde::de::Error::custom("편집 목록은 배열로 보내 주세요."));
+    }
+    Ok(Some(rows))
 }
 
 impl Request {
     pub fn kind(&self) -> Kind {
-        if self.is_state() {
+        if self.edit.is_some() || self.undo || self.redo {
+            Kind::Edit
+        } else if self.save || self.save_as.is_some() {
+            Kind::Save
+        } else if self.open.is_some() || self.next || self.previous {
+            Kind::Open
+        } else if self.close || self.exit {
+            Kind::Close
+        } else if !self.changes_view() && self.set.is_none() {
             Kind::Read
         } else {
             Kind::View
@@ -78,20 +134,46 @@ impl Request {
     }
 
     pub fn is_state(&self) -> bool {
-        self.frame.is_none()
+        self.kind() == Kind::Read
+    }
+
+    fn changes_view(&self) -> bool {
+        !(self.frame.is_none()
             && self.select.is_none()
             && self.range.is_none()
             && !self.clear_range
             && self.tab.is_none()
             && self.tab_id.is_none()
-            && self.view.is_none()
+            && self.view.is_none())
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        let actions = [self.changes_view(), self.edit.is_some(), self.undo, self.redo,
+            self.open.is_some(), self.next, self.previous, self.close, self.exit,
+            self.save, self.save_as.is_some(), self.set.is_some(), self.list_settings];
+        if actions.into_iter().filter(|v| *v).count() > 1 {
+            return Err("파일이나 편집 명령은 한 번에 하나씩 보내 주세요.".into());
+        }
+        if self.discard.is_some() && !matches!(self.kind(), Kind::Open | Kind::Close)
+            && !matches!(self.set.as_deref(), Some("tab=close" | "overlay=all" | "overlay=2" | "overlay=3"
+                | "close=others" | "close=saved" | "close=all")) {
+            return Err("--discard는 파일을 바꾸거나 닫을 때만 쓸 수 있어요.".into());
+        }
+        if self.dry_run && self.edit.is_none() && self.kind() != Kind::Save {
+            return Err("--dry-run은 편집이나 저장에만 쓸 수 있어요.".into());
+        }
+        if self.open.as_ref().is_some_and(|p| p.as_os_str().is_empty())
+            || self.save_as.as_ref().is_some_and(|p| p.trim().is_empty()) {
+            return Err("파일 경로를 적어 주세요.".into());
+        }
         if self.id.as_ref().is_some_and(|s| s.trim().is_empty() || s.len() > 128) {
             return Err("요청 번호는 1~128바이트로 적어 주세요.".into());
         }
-        if self.lookup && (self.id.is_none() || !self.is_state()) {
+        if self.list_settings && (self.if_window.is_some() || self.if_tab.is_some()
+            || self.if_target.is_some() || self.if_file.is_some()) {
+            return Err("설정 목록은 창에 연결하지 않아요. 창이나 파일 확인 옵션을 빼 주세요.".into());
+        }
+        if self.lookup && (self.id.is_none() || !self.is_state() || self.list_settings) {
             return Err("결과를 조회할 때는 요청 번호를 쓰고 변경 명령은 빼 주세요.".into());
         }
         if self.kind.is_some_and(|k| k != self.kind()) {

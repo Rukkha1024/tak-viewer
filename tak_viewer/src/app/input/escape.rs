@@ -35,7 +35,7 @@ pub(in crate::app) struct Escape {
     spent: bool,
     /// egui drops text focus on Esc before the app sees the key, so the last frame's is kept.
     text: Option<egui::Id>,
-    pub(in crate::app) cancel_dirty: bool,
+    pub(in crate::app) cancel_dirty: Option<crate::model::action_source::ActionSource>,
     /// Windows in the order they appeared, for when egui's top layer is not one of them.
     shown: Vec<AppWindow>,
 }
@@ -112,6 +112,12 @@ impl TakViewerApp {
             take(ctx);
             return;
         }
+        // is_escape accepts only unmodified Escape presses.
+        let source = crate::model::action_source::ActionSource::key(Key::Escape, Modifiers::NONE);
+        self.with_source(source, |app| app.dispatch_escape(ctx));
+    }
+
+    fn dispatch_escape(&mut self, ctx: &egui::Context) {
         self.escape.spent = false;
         let asking = self.dirty_prompt.is_some() || self.overlay_prompt().is_some();
         // A capture, a held M and a key being recorded keep their own Esc.
@@ -124,7 +130,7 @@ impl TakViewerApp {
             self.close_window(window);
         } else if asking {
             take(ctx);
-            self.escape.cancel_dirty = true;
+            self.escape.cancel_dirty = Some(self.action_source());
         } else if self.strip_writing() {
             // The text field of a new Comment: its Comment stays without text.
             take(ctx);
@@ -145,6 +151,7 @@ impl TakViewerApp {
                 take(ctx);
             } else if self.anatomy.panel.pick.take().is_some() {
                 take(ctx);
+                self.log_action("escape", "Cleared anatomy pick", || serde_json::json!({"view": self.active + 1, "pick": null}));
             } else {
                 return;
             }

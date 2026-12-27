@@ -58,6 +58,202 @@ fn explorer_test_workspace(ctx: &egui::Context, dir: &Path) -> TakViewerApp {
 }
 
 #[test]
+fn bundle1_actions_02_shift_uses_the_last_remaining_pick_in_both_lists() {
+    let names = ["003.tak", "007.tak", "009.tak", "010.tak"];
+    for editors in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = comment_dir("bundle1_picks");
+        let mut app = if editors {
+            let (mut app, files) = overlay_app(&ctx, &dir, &names);
+            lay_over(&ctx, &mut app, &files[1]);
+            overlay_arrive(&ctx, &mut app, 0);
+            app.open_side(&ctx, files[2].clone());
+            arrive(&ctx, &mut app, 1);
+            lay_over(&ctx, &mut app, &files[3]);
+            overlay_arrive(&ctx, &mut app, 1);
+            assert_eq!(app.editor_rows().into_iter().map(|r| r.path).collect::<Vec<_>>(), files);
+            app
+        } else {
+            let all = (3..=10).map(|n| format!("{n:03}.tak")).collect::<Vec<_>>();
+            take_files(&dir, &all.iter().map(String::as_str).collect::<Vec<_>>());
+            explorer_test_workspace(&ctx, &dir)
+        };
+        let _log = super::shortcut_routes::record(&ctx, &mut app, "bundle1_picks_log");
+        let mut expected = Vec::new();
+        for (index, picked) in [(0usize, vec![0usize]), (1, vec![0, 1]), (2, vec![0, 1, 2]), (1, vec![0, 2]), (3, vec![2, 3])] {
+            let out = frame_with(&ctx, &mut app, vec![]);
+            let at = if editors {
+                editor_texts(&out, place_of(&app, Pane::Explorer)).into_iter()
+                    .find(|(_, text, _)| text.starts_with(names[index])).unwrap().0.left_center() + egui::vec2(12., 0.)
+            } else {
+                explorer_point(&out, names[index])
+            };
+            click_with(&ctx, &mut app, at, if index == 3 { Modifiers::SHIFT } else { Modifiers::CTRL });
+            let paths: BTreeSet<_> = picked.into_iter().map(|i| dir.join(names[i])).collect();
+            if editors {
+                let selected = &app.editor_selection.selected;
+                assert_eq!(selected.iter().map(|row| row.path.clone()).collect::<BTreeSet<_>>(), paths);
+                expected.push(serde_json::json!(format!("{selected:?}")));
+            } else {
+                assert_eq!(app.explorer.selection.selected, paths);
+                expected.push(serde_json::json!(paths));
+            }
+        }
+        let rows = super::shortcut_routes::finish(&mut app, false);
+        let kind = if editors { "editor_selection" } else { "workspace_selection" };
+        let events = rows.iter().filter(|r| r["kind"] == kind).collect::<Vec<_>>();
+        assert_eq!(events.len(), 5, "{kind}");
+        for (row, after) in events.into_iter().zip(expected) {
+            assert_eq!(row["source"]["by"], "mouse", "{row}");
+            assert_eq!(row["source"]["via"], "list", "{row}");
+            assert!(row["source"]["shortcut"].is_null());
+            assert_eq!(row["details"]["data"]["parts"][0]["data"]["after"], after);
+        }
+        assert!(!rows.iter().any(|r| r["kind"] == "load_request" || r["kind"] == "overlay_visibility"));
+    }
+}
+
+#[test]
+fn bundle1_actions_03_menu_logs_three_conversions_for_five_picked_files() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("bundle1_convert");
+    let local = dir.to_path_buf();
+    let offline = workspace::RemoteRoot { alias: "offline".into(), path: "/data".into(), platform: "linux".into() }.key();
+    let names = ["a.tak", "b.tak", "c.tak"];
+    let sample = tak_core::sample_tak::sample_tak();
+    for name in names { std::fs::write(local.join(name), &sample).unwrap(); }
+    // Cached names from before a disconnect stay visible. No connection or host is needed.
+    let remote = workspace::Listing::Ready {
+        dirs: vec![],
+        files: ["d.tak", "e.tak"].into_iter().map(|name| workspace::WsFile {
+            path: offline.join(name), name: name.into(), size: 0, modified: None,
+        }).collect(),
+    };
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.workspace = Workspace::from_listings(vec![local.clone(), offline.clone()], [
+        (local.clone(), workspace::list_dir(&local)), (offline.clone(), remote),
+    ].into());
+    for root in [&local, &offline] { app.explorer.expand(&mut app.workspace, root); }
+    let _log = super::shortcut_routes::record(&ctx, &mut app, "bundle1_convert_log");
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let first = explorer_point(&out, "a.tak");
+    click_with(&ctx, &mut app, first, Modifiers::CTRL);
+    click_with(&ctx, &mut app, explorer_point(&out, "e.tak"), Modifiers::SHIFT);
+    assert_eq!(app.explorer.picked_paths().len(), 5);
+    // The selection count inserts a line above the file rows.
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let menu = right_click_explorer(&ctx, &mut app, explorer_point(&out, "a.tak"));
+    assert!(!text_rects(&menu, "5 selected").is_empty());
+    pick_explorer_menu(&ctx, &mut app, &menu, "Save 3 TAK as .takm");
+    assert!(app.explorer_remote_saves.is_empty());
+    until_batch_done(&ctx, &mut app);
+    assert_eq!(app.takm_note.as_ref().unwrap().0, "Saved 3");
+    assert!(app.remote_convert.is_none() && !app.remote.manager.workers_running());
+    let rows = super::shortcut_routes::finish(&mut app, false);
+    let events = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).collect::<Vec<_>>();
+    let menu = events("explorer_menu");
+    let batches = events("convert_batch");
+    let requests = events("convert_request");
+    let results = events("convert_result");
+    let done = events("convert_batch_result");
+    assert_eq!((menu.len(), batches.len(), requests.len(), results.len(), done.len()), (1, 1, 3, 3, 1));
+    assert_eq!(menu[0]["details"]["data"]["command"], "Convert");
+    assert_eq!(batches[0]["details"]["data"]["files"], 3);
+    assert_eq!(done[0]["details"]["saved"], 3);
+    assert_eq!(done[0]["source"]["cause"], batches[0]["seq"]);
+    for row in menu.iter().chain(&batches).chain(&requests).chain(&results).chain(&done) {
+        assert_eq!(row["source"]["by"], "mouse", "{row}");
+        assert_eq!(row["source"]["via"], "context_menu", "{row}");
+    }
+    for (i, name) in names.into_iter().enumerate() {
+        let path = local.join(name);
+        assert_eq!(requests[i]["details"]["data"]["file"], serde_json::json!(path));
+        assert_eq!(requests[i]["source"]["cause"], batches[0]["seq"]);
+        assert_eq!(results[i]["source"]["cause"], requests[i]["seq"]);
+        assert!(path.with_extension("takm").is_file());
+        assert_eq!(std::fs::read(path).unwrap(), sample);
+    }
+}
+
+#[test]
+fn v2a_03_workspace_queues_only_the_three_available_takes() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("convert_mixed_workspace");
+    let mut paths: Vec<_> = ["a.tak", "b.TAK", "c.tak"].map(|name| dir.join(name)).into();
+    for path in &paths { std::fs::write(path, tak_core::sample_tak::sample_tak()).unwrap(); }
+    let offline = workspace::RemoteRoot { alias: "offline".into(), path: "/data".into(), platform: "linux".into() }.key();
+    paths.extend([offline.join("4.tak"), offline.join("5.tak"), dir.join("skip.c3d"),
+        dir.join("done.takm"), dir.join("input/keep.tak")]);
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.workspace_menu_command(&ctx, explorer::menu::Command::Convert, paths);
+    assert_eq!(app.takm_batch_working().as_deref(), Some("Saving 1/3 as .takm… a.tak"));
+    assert!(app.explorer_remote_saves.is_empty());
+    until_batch_done(&ctx, &mut app);
+    assert_eq!(app.takm_note.as_ref().unwrap().0, "Saved 3");
+    for name in ["a.takm", "b.takm", "c.takm"] { assert!(dir.join(name).is_file()); }
+    assert!(app.ssh_note.is_none());
+}
+
+#[test]
+fn v2a_03_disconnected_workspace_takes_never_enter_the_server_queue() {
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    let root = workspace::RemoteRoot { alias: "offline".into(), path: "/data".into(), platform: "linux".into() }.key();
+    app.workspace_menu_command(&ctx, explorer::menu::Command::Convert, vec![root.join("4.tak"), root.join("5.tak")]);
+    assert!(app.explorer_remote_saves.is_empty());
+    assert!(app.remote_convert.is_none() && app.takm_job.is_none());
+    assert!(app.ssh_note.is_none() && app.takm_note.is_none());
+}
+
+#[test]
+fn v2a_03_editor_batch_ignores_input_and_rows_that_are_already_takm() {
+    use explorer::open_editors::EditorAction;
+    let ctx = egui::Context::default();
+    let dir = comment_dir("convert_mixed_editors");
+    std::fs::create_dir(dir.join("input")).unwrap();
+    let (mut app, paths) = overlay_app(&ctx, &dir, &["done.takm", "input/guarded.tak", "pending.tak"]);
+    app.open_side(&ctx, paths[1].clone());
+    arrive(&ctx, &mut app, 1);
+    app.open_side(&ctx, paths[2].clone());
+    let rows = app.editor_rows();
+    assert_eq!(rows.len(), 3);
+    app.editor_action(&ctx, EditorAction::Command {
+        command: explorer::menu::Command::Convert, row: rows[0].clone(), selected: rows.into_iter().collect(),
+    });
+    assert!(app.takm_batch.is_none() && app.takm_job.is_none());
+    assert!(app.takm_note.is_none() && app.explorer_remote_saves.is_empty());
+}
+
+#[test]
+fn v2_check_04_scoped_search_tooltip_uses_the_recording_size() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("scoped_search_size");
+    let sub = dir.join("trials");
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join("walk.c3d");
+    std::fs::File::create(&path).unwrap().set_len(1_572_864).unwrap();
+    let mut app = explorer_test_workspace(&ctx, &dir);
+    app.set_folder_scope(Some(dir.to_path_buf()), false);
+    app.explorer.filter = "walk".into();
+    ctx.style_mut(|s| {
+        s.animation_time = 0.0;
+        s.interaction.tooltip_delay = 0.0;
+        s.interaction.show_tooltips_only_when_still = false;
+    });
+    let out = explorer_wait(&ctx, &mut app, |app, out|
+        !app.folder_find_running() && !text_rects(out, "walk.c3d").is_empty());
+    // A later size change cannot affect the cached search row until the next search.
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(0).unwrap();
+    let at = explorer_point(&out, "walk.c3d");
+    frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let expected = format!("1.5 MB\n{}", path.display());
+    assert!(painted(&out).iter().any(|shape| matches!(shape,
+        egui::Shape::Text(t) if t.galley.text().contains(&expected))));
+}
+
+#[test]
 fn explorer_workspace_menu_dispatches_copy_path_name_paste_and_subfolder_add() {
     let dir = comment_dir("explorer_menu_copy");
     let source = dir.join("copy-source.takm");
@@ -163,12 +359,24 @@ fn explorer_folder_search_chip_lists_nested_hits_and_clears_scope() {
     make_takm(&dir.join("outside.takm"));
     let ctx = egui::Context::default();
     let mut app = explorer_test_workspace(&ctx, &dir);
+    let _log = super::shortcut_routes::record(&ctx, &mut app, "route_scoped_search");
     let out = frame_with(&ctx, &mut app, vec![]);
     let menu = right_click_explorer(&ctx, &mut app, explorer_point(&out, "scope-child"));
     click_at(&ctx, &mut app, explorer_point(&menu, "Find in Folder…"));
     let out = explorer_wait(&ctx, &mut app, |_, out| !text_rects(out, "inner-match.takm").is_empty());
     assert_eq!(app.explorer.scope.as_deref(), Some(sub.as_path()));
     assert!(text_rects(&out, "outside.takm").is_empty());
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("inner".into())]);
+    assert_eq!(app.explorer.filter, "inner");
+    let out = explorer_wait(&ctx, &mut app, |app, _| !app.folder_find_running());
+    let rows = super::shortcut_routes::finish(&mut app, false);
+    let requests: Vec<_> = rows.iter().filter(|r| r["kind"] == "folder_find").collect();
+    assert_eq!(requests.len(), 2);
+    for (request, by) in requests.iter().zip(["mouse", "keyboard"]) {
+        assert_eq!(request["source"]["by"], by);
+        let result = rows.iter().find(|r| r["kind"] == "folder_found" && r["source"]["cause"] == request["seq"]).unwrap();
+        assert_eq!(result["source"]["by"], by);
+    }
     click_at(&ctx, &mut app, explorer_point(&out, "in scope-child ×"));
     assert!(app.explorer.scope.is_none());
     undo_key(&ctx, &mut app);
@@ -255,9 +463,17 @@ fn explorer_cut_paste_with_empty_system_clipboard_clears_and_undo_restores_file_
     click_with(&ctx, &mut app, explorer_point(&out, "move-me.takm"), Modifiers::CTRL);
     frame_with(&ctx, &mut app, vec![egui::Event::Cut]);
     click_at(&ctx, &mut app, explorer_point(&out, "new-home"));
+    let _log = super::shortcut_routes::record(&ctx, &mut app, "paste_release");
+    frame_with(&ctx, &mut app, vec![egui::Event::Key {
+        key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
     let release = egui::Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: false, repeat: false, modifiers: Modifiers::CTRL };
     frame_with(&ctx, &mut app, vec![release]);
     until_files_done(&ctx, &mut app);
+    let rows = super::shortcut_routes::finish(&mut app, false);
+    let paste = rows.iter().find(|r| r["details"]["data"]["command"] == "Paste").unwrap();
+    assert_eq!(paste["source"]["by"], "keyboard");
+    assert!(paste["source"]["shortcut"].is_null());
     assert!(destination.exists() && !source.exists());
     assert!(app.explorer.clipboard.is_none());
     undo_key(&ctx, &mut app);

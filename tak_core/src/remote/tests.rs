@@ -55,6 +55,24 @@ mod tests {
     }
 
     #[test]
+    fn server_plan_supplies_dot_stem_destination_and_imported_comments() {
+        let fixture = Fixture::new(false);
+        let name = fixture.1.join("..tak");
+        std::fs::copy(&fixture.0, &name).unwrap();
+        let csv = fixture.1.join("..tak.comments.csv");
+        let tail = crate::comments::header_line() + "t,add,9,M,0,1,,old,1,,file,,operation=one\r\n";
+        std::fs::write(csv, &tail).unwrap();
+        let mut remote = session();
+        let cancel = CancelToken::default();
+        let plan = remote.edit_target(name.to_str().unwrap(), false, true, &cancel).unwrap();
+        assert!(plan.destination.ends_with("..tak.takm"));
+        assert_eq!(plan.imported, Some((tail.as_bytes().to_vec(), 10)));
+        let saved = remote.submit_patch(&plan.source, Some((&[], &[])), &[], &cancel).unwrap().unwrap();
+        assert_eq!(saved.path, plan.destination);
+        assert_eq!(remote.open(&saved.path, &cancel).unwrap().comments, tail.as_bytes());
+    }
+
+    #[test]
     fn progressive_helper_matches_old_open_and_analog_bytes_with_takm_comments() {
         let fixture = Fixture::new(true);
         let path = fixture.0.to_str().unwrap();
@@ -857,6 +875,30 @@ mod fake_tests {
     }
     fn identity() -> Value {
         json!([1, 2, 1000, 4, 5, 1, 2, 1000, 4, 5])
+    }
+
+    #[test]
+    fn interrupted_upload_never_requests_publication_and_lost_reply_never_retries() {
+        let cancel = CancelToken::default();
+        for final_sent in [false, true] {
+            let mut replies = vec![Ok((json!({"identity": identity()}), vec![])), Ok((json!({}), vec![]))];
+            if final_sent {
+                replies.extend([Ok((json!({}), vec![])), Ok((json!({}), vec![]))]);
+            }
+            replies.push(Err("lost".into()));
+            let (mut remote, requests) = session(replies);
+            let source = remote.stat("walk.takm", &cancel).unwrap();
+            let result = remote.submit_patch(&source, Some((b"nodes", b"channels")), &[], &cancel);
+            if final_sent {
+                assert_eq!(result.unwrap().unwrap_err(), "lost");
+            } else {
+                assert_eq!(result.unwrap_err(), "lost");
+            }
+            let calls = requests.lock().unwrap();
+            assert_eq!(calls.iter().filter(|r| r["op"] == "takm_save_patch").count(), final_sent as usize);
+            if final_sent { assert_eq!(calls.last().unwrap()["verify_published"], true); }
+            assert!(calls.iter().all(|r| r["path"] == "walk.takm"));
+        }
     }
 
     #[test]

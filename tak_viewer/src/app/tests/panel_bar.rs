@@ -117,6 +117,42 @@ fn a_panel_button_shows_a_closed_or_covered_panel_and_closes_the_one_in_front() 
 }
 
 #[test]
+fn panel_buttons_keep_their_source_on_display_changes() {
+    use super::shortcut_routes::{finish, record};
+    for (name, field) in [("Anatomy", "scene"), ("Graph", "graph_float")] {
+        let ctx = egui::Context::default();
+        let mut app = start_with_v6_panels(&ctx);
+        app.set_graph_float(true);
+        app.quiet();
+        let _log = record(&ctx, &mut app, "route_panel_button");
+        press_bar(&ctx, &mut app, name);
+        let rows = finish(&mut app, false);
+        let menu = rows.iter().find(|row| row["kind"] == "menu" && row["details"]["data"]["item"] == name).unwrap();
+        assert_eq!(menu["source"]["by"], "mouse");
+        assert_eq!(menu["source"]["via"], "button");
+        let change = rows.iter().find(|row| row["details"]["data"]["parts"].as_array()
+            .is_some_and(|parts| parts.iter().any(|part| !part["data"]["after"][field].is_null()))).unwrap();
+        assert_eq!(change["source"], menu["source"]);
+    }
+}
+
+#[test]
+fn panel_drag_keeps_the_mouse_on_drop() {
+    use super::shortcut_routes::{finish, record};
+    let ctx = egui::Context::default();
+    let mut app = started_with(&ctx, "()");
+    let _log = record(&ctx, &mut app, "route_panel_drag");
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let title = text_rects(&out, Pane::Explorer.title()).into_iter().find(|r| r.top() > BAR_H).unwrap();
+    drag(&ctx, &mut app, title.center(), egui::pos2(731., 127.));
+    settle(&ctx, &mut app);
+    let rows = finish(&mut app, false);
+    let moved = rows.iter().find(|row| row["kind"] == "panel_layout").unwrap();
+    assert_eq!(moved["source"]["by"], "mouse");
+    assert_eq!(moved["source"]["via"], "panel");
+}
+
+#[test]
 fn a_panel_button_follows_tabs_and_hidden_sides() {
     let ctx = egui::Context::default();
     let mut app = start_with_v6_panels(&ctx);

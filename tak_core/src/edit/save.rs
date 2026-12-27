@@ -26,6 +26,19 @@ fn conflict() -> EditError { EditError::FileChangedOnDisk }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileVersion { path: PathBuf, digest: Option<[u8; 32]> }
 impl FileVersion {
+    /// Create-only callers pin the parent and keep the final component literal.
+    /// Never adopt an existing destination's digest, even if it appears later.
+    pub fn vacant(path: &Path) -> Result<Self, EditError> {
+        let parent = path.parent().ok_or(EditError::UnsupportedLayout)?;
+        let name = path.file_name().ok_or(EditError::UnsupportedLayout)?;
+        let candidate = takm::canonical_target(parent).map_err(error)?.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self { path: candidate, digest: None }),
+            Ok(_) => Err(error("이미 쓰고 있는 이름이에요. 새 파일 이름을 지정해 주세요.")),
+            Err(e) => Err(error(e)),
+        }
+    }
+
     pub fn capture(path: &Path) -> Result<Self, EditError> {
         let path = takm::canonical_target(path).map_err(error)?;
         let digest = match File::open(&path) {
@@ -58,7 +71,8 @@ impl FileVersion {
 
 /// A previously captured file that can no longer be read or verified is also a conflict.
 fn check_version(path: &Path, expected: &FileVersion) -> Result<(), EditError> {
-    match FileVersion::capture(path) {
+    let current = if expected.exists() { FileVersion::capture(path) } else { FileVersion::vacant(path) };
+    match current {
         Ok(current) if current == *expected => Ok(()),
         _ => Err(conflict()),
     }
@@ -435,9 +449,12 @@ fn backup_destination(source: &Path, path: PathBuf) -> Result<Temp, EditError> {
 fn save_inner(request: SaveRequest, records: &Records<'_>, mut inject: impl FnMut(&str) -> Result<(), EditError>) -> Result<SaveOutcome, EditError> {
     if !request.snapshot.is_loaded() { return Err(EditError::NotLoaded); }
     if request.source.to_string_lossy().contains("://") || request.destination.to_string_lossy().contains("://") { return Err(error("원격 파일은 저장할 수 없어요")); }
+    let creating = !request.expected_destination.exists();
+    if creating { check_version(&request.destination, &request.expected_destination)?; }
     if !takm::is_takm_path(&request.destination) || takm::in_input(&request.destination) { return Err(error("input/ 밖의 TAKM으로 저장해야 해요")); }
     let source_path = takm::canonical_target(&request.source).map_err(error)?;
-    let destination = takm::canonical_target(&request.destination).map_err(error)?;
+    let destination = if creating { request.expected_destination.path().to_owned() }
+        else { takm::canonical_target(&request.destination).map_err(error)? };
     if !takm::is_takm_path(&destination) || takm::in_input(&destination) { return Err(error("안전하지 않은 저장 경로예요")); }
     let rescue = match records { Records::Memory(rescue, list) => Some((*rescue, *list)), Records::File(_) => None };
     // The name now belongs to another recording or version. Never replace that.
@@ -465,7 +482,8 @@ fn save_inner(request: SaveRequest, records: &Records<'_>, mut inject: impl FnMu
     let guard_source = || if rescue.is_some() { Ok(None) } else { guard_digest(&source_path) };
     check_source()?;
     check_version(&destination, &request.expected_destination)?;
-    let dest_before = guard_digest(&destination)?;
+    let guard_destination = || if creating { Ok(None) } else { guard_digest(&destination) };
+    let dest_before = guard_destination()?;
     let source_before = guard_source()?;
     let save_v2 = rescue.is_some() || source_path != destination || {
         let input = File::open(&source_path).map_err(error)?;
@@ -497,7 +515,7 @@ fn save_inner(request: SaveRequest, records: &Records<'_>, mut inject: impl FnMu
     // replace a file that this process still has open ("액세스가 거부되었습니다", os error 5).
     drop(data);
     inject("after_validate")?;
-    if guard_source()? != source_before || guard_digest(&destination)? != dest_before { return Err(conflict()); }
+    if guard_source()? != source_before || guard_destination()? != dest_before { return Err(conflict()); }
     check_source()?;
     check_version(&destination, &request.expected_destination)?;
     let temp_version = FileVersion::capture(&tmp.0)?;
@@ -572,6 +590,19 @@ mod tests {
         comments::Event { time: "2026-01-01T00:00:00+00:00".into(), kind: comments::Kind::Add, id,
             markers: vec!["M".into()], start: 1, end: 2, comment_type: String::new(), text: format!("event {id}"),
             shown_a: "1".into(), shown_b: String::new(), file_a: file, file_b: String::new(), shown_c: String::new(), file_c: String::new(), operation: None, expected: None }
+    }
+    #[test]
+    fn d7_save_as_rejects_late_arrival_at_publication() {
+        let f = Fixture::new("late_arrival");
+        let output = f.dir.join("new.takm");
+        let mut request = f.request(&f.tak, &output);
+        request.expected_destination = FileVersion::vacant(&output).unwrap();
+        let result = save_inner(request, &Records::File(&[]), |stage| {
+            if stage == "before_replace" { std::fs::write(&output, b"occupied").unwrap(); }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"occupied");
     }
     fn saved(f: &mut Fixture) -> (PathBuf, SaveOutcome) {
         f.edit(1.0);

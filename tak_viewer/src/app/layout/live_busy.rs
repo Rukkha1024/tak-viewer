@@ -3,7 +3,9 @@ use crate::app::{egui, TakViewerApp};
 
 impl TakViewerApp {
     pub(in crate::app) fn live_busy(&self, ctx: &egui::Context) -> Option<String> {
-        let reason = if self.dirty_prompt.is_some() || self.overlay_prompt().is_some() {
+        let reason = if self.window.live_open.is_some() {
+            "파일 경로를 확인하고 있어요."
+        } else if self.dirty_prompt.is_some() || self.overlay_prompt().is_some() {
             "저장할지 선택을 기다리고 있어요."
         } else if self.marker_edit().is_some() || self.views.iter().any(|v| v.comment_marker_draft) {
             "댓글에 넣을 마커를 고르고 있어요."
@@ -24,6 +26,8 @@ impl TakViewerApp {
             || !self.desktop_hover.paths.is_empty()
         {
             "마우스로 누르거나 끌고 있어요."
+        } else if self.view().edit_document.as_ref().is_some_and(|session| session.try_lock().is_err()) {
+            "편집 문서를 사용 중이에요. 잠시 뒤 다시 시도해 주세요."
         } else if self.views.iter().any(|v| v.edit_refresh.is_some())
             || self
                 .marker_ui
@@ -56,7 +60,7 @@ impl TakViewerApp {
             // are part of the workspace. egui_dock 0.14 names each floating surface by index.
             || ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| match layer.order {
                 egui::Order::Background => false,
-                egui::Order::Foreground => layer.id != egui::Id::new("whole_layout_strip"),
+                egui::Order::Foreground => *layer != crate::app::frame::layout_strip_layer(),
                 egui::Order::Middle => !self.dock.iter_surfaces().enumerate().any(|(i, surface)| {
                     matches!(surface, egui_dock::Surface::Window(..))
                         && layer.id == egui::Id::new(format!("window {:?}", egui_dock::SurfaceIndex(i)))

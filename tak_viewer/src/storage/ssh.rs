@@ -16,7 +16,7 @@ use tak_core::{
 };
 
 pub const REMOTE_DRAG_NOTE: &str =
-    "원격 파일은 끌어 놓을 수 없어요. 눌러서 열거나 Ctrl+클릭으로 옆 화면에 열어 주세요.";
+    concat!("원격 파일은 끌어 놓을 수 없어요. 눌러서 열거나 ", command_key!(), "+클릭으로 옆 화면에 열어 주세요.");
 pub const LOST_NOTE: &str = "연결이 끊겼어요. 받은 마커는 계속 볼 수 있어요.";
 pub const CHANGED_NOTE: &str = "서버의 파일이 바뀌었어요. 다시 열면 처음부터 읽어요.";
 const ENDED_NOTE: &str = "SSH 연결이 끝났어요. 다시 연결해 주세요.";
@@ -903,7 +903,7 @@ impl SshManager {
                     .values()
                     .any(|op| op.kind == OperationKind::List || op.kind == OperationKind::Connect)
             }) {
-                return Some(format!("{} · Loading list… {:.1} MB", host.alias, self.received_bytes(&host.alias) as f64 / 1e6));
+                return Some(format!("{} · Loading list… {}", host.alias, tak_core::take_paths::file_size_mb(self.received_bytes(&host.alias))));
             }
         }
         None
@@ -1372,9 +1372,20 @@ fn finish_error(emit: &impl Fn(WorkerEvent) -> bool, id: u64, cancel: &CancelTok
     !ended
 }
 
-/// Why the server did not take a save, in words. `connected`: the session goes on.
+const WRITE_FAILED: &str = "서버에서 저장을 마치지 못했어요.";
+
+/// Save keeps the diagnostic for an unknown refusal. Conversion shows only the sentence.
 fn write_refusal(error: &str, cancel: &CancelToken, connected: bool) -> String {
-    let words = match server_code(error) {
+    match write_reason(error, cancel, connected) {
+        Some(words) => words.to_owned(),
+        None if server_code(error).is_none() && !error.is_ascii() => error.to_owned(),
+        None => format!("{WRITE_FAILED} ({error})"),
+    }
+}
+
+/// Shared reasons for a refused save or conversion. `connected`: the session goes on.
+fn write_reason(error: &str, cancel: &CancelToken, connected: bool) -> Option<&'static str> {
+    Some(match server_code(error) {
         _ if cancel.is_cancelled() => "저장을 취소했어요.",
         Some("source_changed") => "파일을 연 뒤 서버의 원본이 바뀌었어요. 다시 열어 주세요.",
         Some("codec_unavailable") => "서버에 TAKM 압축 패키지가 없어요.",
@@ -1383,11 +1394,8 @@ fn write_refusal(error: &str, cancel: &CancelToken, connected: bool) -> String {
         Some("payload_too_large") => "저장할 내용이 너무 커요.",
         Some("verification_failed") => "서버에 쓴 내용이 보낸 것과 달라요. 서버의 파일을 확인해 주세요.",
         _ if !connected => LOST_NOTE,
-        // A refusal of this app, before anything was sent.
-        None if !error.is_ascii() => error,
-        _ => return format!("서버에서 저장을 마치지 못했어요. ({error})"),
-    };
-    words.to_owned()
+        _ => return None,
+    })
 }
 
 fn host_worker(
@@ -1516,10 +1524,8 @@ fn serve_host(mut session: RemoteSession, out: &Outgoing, initial_path: String, 
                 if cancel.is_cancelled() { emit(WorkerEvent::Done(id)); continue; }
                 let result = session.stat(&location.path, &cancel).and_then(|source| session.convert(&source, &cancel));
                 emit(WorkerEvent::Done(id));
-                let _ = reply.send(result.map_err(|error| match classify_error(&error).0 {
-                    SshErrorKind::Changed => CHANGED_NOTE.to_owned(),
-                    SshErrorKind::Lost => LOST_NOTE.to_owned(),
-                    SshErrorKind::Failed => format!("서버에서 .takm으로 만들지 못했어요: {error}"),
+                let _ = reply.send(result.map_err(|error| {
+                    write_reason(&error, &cancel, session.is_alive()).unwrap_or(WRITE_FAILED).to_owned()
                 }));
                 ctx.request_repaint();
             }

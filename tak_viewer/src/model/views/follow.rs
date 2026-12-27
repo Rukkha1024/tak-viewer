@@ -20,6 +20,12 @@ impl View {
 
     /// Keep automatic motion out of the manual camera state observed by undo.
     pub(crate) fn update_follow_target(&mut self) -> Option<Vec3> {
+        let point = self.display_follow_target();
+        if self.cam.follow { self.follow_target = point; }
+        point
+    }
+
+    pub(crate) fn display_follow_target(&self) -> Option<Vec3> {
         if !self.cam.follow {
             return None;
         }
@@ -36,7 +42,7 @@ impl View {
             }
             if count > 0 {
                 let [x, y, z] = sum.map(|axis| (axis / count as f64) as f32);
-                self.follow_target = Some(v3(x, y, z));
+                return Some(v3(x, y, z));
             }
         }
         self.follow_target

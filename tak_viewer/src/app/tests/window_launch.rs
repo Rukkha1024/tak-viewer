@@ -290,6 +290,14 @@ fn only_closing_last_keeps_newest_normal_save_and_reads_legacy_ron() {
         Some(vec![startup_tab("tab1", &named, StartupView::default())]),
     );
     assert_eq!(only.settings.graph_opacity, 47);
+    let mut request = crate::platform::control::Request {
+        set: Some("opacity=23".into()), ..Default::default()
+    };
+    request.prepare();
+    only.agent_request(request.id.as_deref().unwrap(), request.kind(), &request, 0., &ctx).unwrap();
+    assert_eq!(only.settings.graph_opacity, 23);
+    only.save(&mut storage);
+    assert_eq!(storage.get_string(eframe::APP_KEY).as_deref(), Some(old));
     assert_eq!(only.settings.workspace_roots, ["old workspace"]);
     assert_eq!(only.settings.views, [(0, "a.tak".into())]);
     assert_eq!(only.auto_save_interval(), Duration::MAX);

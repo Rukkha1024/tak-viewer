@@ -258,8 +258,7 @@ impl TakViewerApp {
         if self.capture.is_some() {
             return;
         }
-        self.log_action("capture_request", "Save Captures", || serde_json::Value::Null);
-        self.capture = Some(CaptureRun::new(CapturePlan {
+        let mut run = CaptureRun::new(CapturePlan {
             tak: d.take.path.clone(),
             out: None,
             frames: FrameSpec::List(vec![self.view().pb.frame]),
@@ -272,7 +271,9 @@ impl TakViewerApp {
             sheet: true,
             size: [0.0, 0.0],
             exit_when_done: false,
-        }));
+        });
+        run.request = self.action_request("capture_request", "Save Captures", || serde_json::Value::Null);
+        self.capture = Some(run);
     }
 
     fn finish_command(&mut self, ctx: &egui::Context, success: bool) {
@@ -300,6 +301,8 @@ impl TakViewerApp {
     }
 
     fn fail_capture(&mut self, ctx: &egui::Context, run: &CaptureRun, msg: String) {
+        self.action_log.result(&run.request, "capture", "Could not save captures", ||
+            serde_json::json!({"saved":false, "reason":msg}));
         if run.plan.exit_when_done {
             eprintln!("capture: {msg}");
             self.finish_command(ctx, false);
@@ -543,7 +546,7 @@ impl TakViewerApp {
             Some(d) => run.finish(&d, workspace::to_wsl_path(&capture::absolute(&d.take.path))),
             None => vec![],
         };
-        self.log_action("capture", "Finished saving captures", || serde_json::json!({
+        self.log_action_from(self.result_source(&run.request), "capture", "Finished saving captures", || serde_json::json!({
             "folder": run.out_dir.as_deref().map(action_queue::path_text), "saved": !run.output_failed, "pictures": run.records.len(),
         }));
         let v = self.view_mut();

@@ -1,4 +1,6 @@
 use crate::app::TakViewerApp;
+use crate::model::action_source::{ActionSource, By, Via};
+use crate::ui::action_queue::widget_source;
 use crate::ui::labeling::LabelingState;
 use eframe::egui::{self, menu, Button, Pos2, Response, RichText, ScrollArea, Ui};
 use tak_core::edit::LabelKey;
@@ -10,7 +12,7 @@ pub(in crate::app) struct Menu {
     root: menu::MenuRootManager,
     owner: Option<(usize, usize)>,
     catalog: Option<Vec<CatalogRow>>,
-    pending: Option<(usize, usize, Action)>,
+    pending: Option<(usize, usize, Action, ActionSource)>,
     drawn: bool,
     shot_hover: Option<Pos2>,
     shot_visible_since: Option<f64>,
@@ -132,7 +134,7 @@ const LIST_WIDTH: f32 = 200.0;
 const NAME_WIDTH: f32 = 104.0;
 
 /// `left`: the rows are names in two columns, this many of them on the left.
-fn show_labels(ui: &mut Ui, rows: &[CatalogRow], left: Option<usize>) -> Option<LabelKey> {
+fn show_labels(ui: &mut Ui, rows: &[CatalogRow], left: Option<usize>) -> Option<(LabelKey, ActionSource)> {
     let gap = ui.spacing().item_spacing;
     let left = left.unwrap_or(rows.len());
     let two = left < rows.len() && left > 0;
@@ -175,16 +177,17 @@ fn show_labels(ui: &mut Ui, rows: &[CatalogRow], left: Option<usize>) -> Option<
     }).inner
 }
 
-fn show_label(ui: &mut Ui, row: &CatalogRow, width: f32, height: f32) -> Option<LabelKey> {
+fn show_label(ui: &mut Ui, row: &CatalogRow, width: f32, height: f32) -> Option<(LabelKey, ActionSource)> {
     match row {
         CatalogRow::Group(name, children, left) => {
             ui.menu_button(name, |ui| show_labels(ui, children, Some(*left))).inner.flatten()
         }
         CatalogRow::Label(name, key) => {
             let response = ui.add_sized([width, height], Button::new(name).truncate());
-            let clicked = response.on_hover_text(name).clicked();
+            let response = response.on_hover_text(name);
+            let clicked = response.clicked();
             if clicked { ui.close_menu(); }
-            clicked.then_some(*key)
+            clicked.then(|| (*key, widget_source(&response, Via::ContextMenu)))
         }
     }
 }
@@ -204,8 +207,9 @@ fn label_menu_edge(ui: &Ui, menu: egui::Rect) -> f32 {
 fn marker_info(ui: &mut Ui, marker: &MarkerView, frame: i64) {
     ui.label(RichText::new(&marker.name).strong());
     if let Some(p) = marker.position(frame) {
-        for (axis, value) in [("X", p.x), ("Y", p.y), ("Z", p.z)] {
-            ui.label(format!("{axis}  {:.2} mm", value * 1000.0));
+        let mm = tak_core::view_data::capture_xyz_mm([p.x, p.y, p.z]);
+        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(mm) {
+            ui.label(format!("{axis}  {value:.2} mm"));
         }
     } else {
         ui.label("No point at this frame");
@@ -217,6 +221,28 @@ enum Shot {
     Menu,
     Info,
     Label,
+}
+
+#[cfg(test)]
+#[test]
+fn shown_10_both_marker_views_match_capture_at_half_a_hundredth_mm() {
+    let mut take = crate::model::views::sample_take("point.takm", &["M"]);
+    take.trajectories[0].xyz = (0..10).map(|_| [1.191625, -1.191625, 0.0]).collect();
+    let data = ViewData::build(take);
+    let ctx = egui::Context::default();
+    let out = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            marker_info(ui, &data.markers[0], 0);
+            crate::ui::panels::selected_pane(ui, &data, 0, &Default::default(), Some(0), None);
+        });
+    });
+    let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text()),
+        _ => None,
+    }).collect();
+    for text in ["X  1191.63 mm", "Y  -1191.63 mm", "1191.63  -1191.63  0.00"] {
+        assert!(labels.contains(&text), "missing {text} in {labels:?}");
+    }
 }
 
 static SHOT: std::sync::OnceLock<Shot> = std::sync::OnceLock::new();
@@ -275,12 +301,14 @@ impl TakViewerApp {
         }
         let mut root = std::mem::take(&mut self.scene_marker_menu.root);
         if let Some((index, pos)) = picked.zip(response.interact_pointer_pos()) {
-            self.log_action("scene_marker_menu", "Opened 3D marker menu", || serde_json::json!({
+            let source = ActionSource::user(By::Mouse, Some(Via::Scene));
+            self.log_action_from(source, "scene_marker_menu", "Opened 3D marker menu", || serde_json::json!({
                 "view": slot + 1, "marker": self.views[slot].data.as_ref().and_then(|d| d.markers.get(index)).map(|m| &m.name),
             }));
             let view = &mut self.views[slot];
             if !view.selected.contains(&index) {
                 view.select(index, false);
+                self.remember_view_source(slot, "selection", source);
             }
             self.scene_marker_menu.owner = Some((slot, file_id));
             self.scene_marker_menu.catalog = None;
@@ -389,21 +417,14 @@ impl TakViewerApp {
                     .color(crate::ui::theme::TEXT_DIM)).extend());
             }
 
-            let action = if let Some(key) = label.inner.flatten() {
-                Some(Action::Label(key))
-            } else if ui
-                .add_enabled(
-                    can_edit && selection.named,
-                    Button::new("Unlabel Marker(s)"),
-                )
-                .clicked()
-            {
-                Some(Action::Unlabel)
+            let action = if let Some((key, source)) = label.inner.flatten() {
+                Some((Action::Label(key), source))
             } else {
-                None
+                let response = ui.add_enabled(can_edit && selection.named, Button::new("Unlabel Marker(s)"));
+                response.clicked().then(|| (Action::Unlabel, widget_source(&response, Via::ContextMenu)))
             };
-            if let Some(action) = action {
-                self.scene_marker_menu.pending = Some((slot, file_id, action));
+            if let Some((action, source)) = action {
+                self.scene_marker_menu.pending = Some((slot, file_id, action, source));
                 ui.close_menu();
             }
 
@@ -444,18 +465,20 @@ impl TakViewerApp {
             self.scene_marker_menu.root = menu::MenuRootManager::default();
             self.scene_marker_menu.catalog = None;
         }
-        if let Some((slot, file_id, action)) = self.scene_marker_menu.pending.take() {
+        if let Some((slot, file_id, action, source)) = self.scene_marker_menu.pending.take() {
             if self.views[slot].file_id != file_id || self.dirty_prompt.is_some() {
                 return;
             }
-            self.log_menu("3D marker", match action {
-                Action::Label(..) => "Label Marker",
-                Action::Unlabel => "Unlabel Marker(s)",
+            self.with_source(source, |app| {
+                app.log_menu("3D marker", match action {
+                    Action::Label(..) => "Label Marker",
+                    Action::Unlabel => "Unlabel Marker(s)",
+                });
+                match action {
+                    Action::Label(key) => app.labeling_action(ctx, slot, crate::ui::labeling::LabelingAction::LabelMarker(key)),
+                    Action::Unlabel => app.unlabel_selected(ctx, slot),
+                }
             });
-            match action {
-                Action::Label(key) => self.labeling_action(ctx, slot, crate::ui::labeling::LabelingAction::LabelMarker(key)),
-                Action::Unlabel => self.unlabel_selected(ctx, slot),
-            }
         }
     }
 

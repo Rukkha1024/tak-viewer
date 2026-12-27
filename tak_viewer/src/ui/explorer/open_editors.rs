@@ -1,4 +1,5 @@
 
+use super::{ActionSource, Via, widget_source};
 use crate::ui::explorer::{chevron, file_icon, ACTIVE_SEL_BG, BUTTON_BG, FG, FG_DIM, HOVER_BG, ICON_FG, SIDEBAR_BG, TAK_ICON};
 use crate::ui::explorer::menu::{self as menu, Command, Section};
 use crate::ui::{scene, theme};
@@ -40,6 +41,7 @@ pub struct Entry {
     pub loading: bool,
     pub progress: Option<crate::storage::take_progress::State>,
     pub remote: Option<crate::storage::ssh::RemoteLocation>,
+    pub remote_windows: bool,
     pub connected: bool,
     pub dirty: bool,
     /// The file's folder, when it is inside no WORKSPACE folder (`폴더 추가` adds it).
@@ -74,64 +76,23 @@ impl Group {
     }
 }
 
-/// The range basis is frozen for a Ctrl+Shift sequence, so shrinking the range removes
-/// only the previous temporary range, preserving the selections made before it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EditorSelection {
-    pub selected: BTreeSet<EditorRowId>,
-    pub anchor: Option<EditorRowId>,
-    range_basis: Option<BTreeSet<EditorRowId>>,
-}
+pub type EditorSelection = super::interaction::FileSelection<EditorRowId>;
 
 impl EditorSelection {
     pub fn click(&mut self, rows: &[EditorRowId], id: EditorRowId, ctrl: bool, shift: bool) {
-        let Some(end) = rows.iter().position(|row| row == &id) else { return };
+        if !rows.contains(&id) { return; }
         self.retain(rows);
-        if shift {
-            if let Some(start) = self.anchor.as_ref().and_then(|anchor| rows.iter().position(|row| row == anchor)) {
-                if !ctrl { self.range_basis = None; }
-                let mut chosen = if ctrl { self.range_basis.get_or_insert_with(|| self.selected.clone()).clone() } else { BTreeSet::new() };
-                chosen.extend(rows[start.min(end)..=start.max(end)].iter().cloned());
-                self.selected = chosen;
-                return;
-            }
-        }
-        self.range_basis = None;
-        if ctrl {
-            if !self.selected.remove(&id) { self.selected.insert(id.clone()); }
-            self.anchor = if self.selected.contains(&id) { Some(id) } else { self.selected.iter().next().cloned() };
-        } else {
-            self.selected = BTreeSet::from([id.clone()]);
-            self.anchor = Some(id);
-        }
-    }
-
-    pub fn all(&mut self, rows: &[EditorRowId]) {
-        self.selected = rows.iter().cloned().collect();
-        if !self.anchor.as_ref().is_some_and(|id| self.selected.contains(id)) { self.anchor = rows.first().cloned(); }
-        self.range_basis = None;
+        self.pick(rows, id, ctrl, shift);
     }
 
     pub fn clear(&mut self) { *self = Self::default(); }
 
-    pub fn retain(&mut self, rows: &[EditorRowId]) {
-        self.selected.retain(|id| rows.contains(id));
-        if !self.anchor.as_ref().is_some_and(|id| rows.contains(id)) { self.anchor = self.selected.iter().next().cloned(); }
-        if let Some(basis) = &mut self.range_basis { basis.retain(|id| rows.contains(id)); }
-    }
-
     pub fn remap_occurrences(&mut self, remap: &std::collections::BTreeMap<(u64, usize), usize>) {
-        let update = |id: &EditorRowId| { let mut id = id.clone(); if let Some(slot) = remap.get(&(id.tab_id, id.slot)) { id.slot = *slot; } id };
-        self.selected = self.selected.iter().map(update).collect();
-        self.anchor = self.anchor.as_ref().map(update);
-        self.range_basis = self.range_basis.as_ref().map(|basis| basis.iter().map(update).collect());
+        self.remap(|id| if let Some(slot) = remap.get(&(id.tab_id, id.slot)) { id.slot = *slot; });
     }
 
     pub fn rebind(&mut self, old: &Path, new: &Path) {
-        let update = |id: &EditorRowId| { let mut id = id.clone(); if id.path == old { id.path = new.to_path_buf(); } id };
-        self.selected = self.selected.iter().map(update).collect();
-        self.anchor = self.anchor.as_ref().map(update);
-        self.range_basis = self.range_basis.as_ref().map(|basis| basis.iter().map(update).collect());
+        self.remap(|id| if id.path == old { id.path = new.to_path_buf(); });
     }
 }
 
@@ -232,7 +193,7 @@ pub fn fit(name: &str, suffix: &str, folder_w: f32, avail: f32, width: impl Fn(&
 
 /// The section: header, then the groups (or the empty line). Drawn at the top of the Explorer
 /// pane; it paints the whole pane's background (the WORKSPACE part paints its own again).
-pub fn show(ui: &mut Ui, groups: &[Group], ws_full: bool, collapsed: &mut bool, selection: &EditorSelection) -> Option<EditorAction> {
+pub fn show(ui: &mut Ui, groups: &[Group], ws_full: bool, collapsed: &mut bool, selection: &EditorSelection, fold: &mut Option<ActionSource>) -> Option<(ActionSource, EditorAction)> {
     let mut action = None;
     ui.painter().rect_filled(ui.max_rect(), 0.0, SIDEBAR_BG);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -241,6 +202,7 @@ pub fn show(ui: &mut Ui, groups: &[Group], ws_full: bool, collapsed: &mut bool, 
     ui.painter().with_clip_rect(h).text(pos2(h.left() + 20.0, h.center().y), Align2::LEFT_CENTER, title(groups), FontId::proportional(11.5), FG);
     if hresp.clicked() {
         *collapsed = !*collapsed;
+        *fold = Some(widget_source(&hresp, Via::Panel));
     }
     let preview_selection = menu::preview(Section::Editors).filter(|names| names.len() > 1).map(|names| {
         let mut picked = EditorSelection::default();
@@ -262,7 +224,7 @@ pub fn show(ui: &mut Ui, groups: &[Group], ws_full: bool, collapsed: &mut bool, 
         return None;
     }
     let max_h = (ui.available_height() * 0.5).max(ROW_H * 3.0);
-    ScrollArea::vertical().id_salt("open_editors").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+    let list = ScrollArea::vertical().id_salt("open_editors").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         for g in groups {
             group_header(ui, g);
@@ -273,6 +235,7 @@ pub fn show(ui: &mut Ui, groups: &[Group], ws_full: bool, collapsed: &mut bool, 
             }
         }
     });
+    crate::model::action_source::Scroll::Editors.record(ui.ctx(), list.state.offset.y);
     action
 }
 
@@ -300,19 +263,18 @@ fn entry_name(entry: &Entry) -> String {
 
 fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &EditorSelection) -> menu::Menu {
     if selected.selected.contains(row) && selected.selected.len() > 1 {
-        let mut takes = std::collections::HashSet::new();
+        let mut entries = Vec::new();
         let mut local = std::collections::HashSet::new();
         let mut progress = false;
         for group in groups {
             for (index, entry) in group.entries.iter().enumerate() {
                 if !selected.selected.contains(&group.row_id(index)) { continue; }
-                if menu::take(entry_path(entry)) && entry.connected && !entry.loading && menu::may_write(entry_path(entry)) {
-                    takes.insert(entry.path.clone());
-                }
+                entries.push(entry);
                 if entry.remote.is_none() { local.insert(&entry.path); }
                 progress |= menu::takm(entry_path(entry)) && entry.connected && !entry.loading;
             }
         }
+        let takes = menu::Conversions::editors(entries.into_iter());
         return menu::batch(selected.selected.len(), takes.len(), local.len(), progress, 0, 0, false, true);
     }
     menu::editors_file(menu::take(entry_path(entry)), entry.connected && !entry.loading && menu::may_write(entry_path(entry)),
@@ -321,7 +283,7 @@ fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &Ed
         row.file_slot == 0 && groups.iter().any(|g| g.tab_id == row.tab_id && g.slot == row.slot && g.entries.len() > 1))
 }
 
-fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &EditorSelection, groups: &[Group]) -> Option<EditorAction> {
+fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &EditorSelection, groups: &[Group]) -> Option<(ActionSource, EditorAction)> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     if !ui.is_rect_visible(rect) { return None; }
     let resp = ui.interact(rect, ui.id().with(("open-editor-row", g.tab_id, g.slot, j, &e.path)), Sense::click());
@@ -379,9 +341,9 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
     let target = e.remote.clone().map_or_else(|| crate::storage::take_progress::Target::Local(e.path.clone()),
         crate::storage::take_progress::Target::Remote);
     let mark_id = ui.id().with(("editor-progress", g.tab_id, g.slot, j));
-    if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, rect.left(), mark_id, target,
+    if let Some((source, pick)) = crate::ui::explorer::progress_mark::row_mark(ui, rect, rect.left(), mark_id, target,
         e.progress, None, e.connected) {
-        return Some(EditorAction::Progress(pick));
+        return Some((source, EditorAction::Progress(pick)));
     }
     // Name, then the folder dim. Too narrow: the folder goes, then the name is cut in the middle
     // with its ending kept (`fit`); × and button stay.
@@ -408,33 +370,36 @@ fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &E
     p.with_clip_rect(text_clip).galley(pos2(rect.left() + NAME_X, cy - galley.size().y / 2.0), galley, FG);
 
     let preview = menu::preview(Section::Editors).is_some() && menu::matches_preview(Section::Editors, &entry_name(e));
-    if let Some(command) = menu::popup(ui, &resp, Section::Editors, preview, || editor_menu(groups, e, &row_id, selection)) {
+    if let Some((source, command)) = menu::popup(ui, &resp, Section::Editors, preview, || editor_menu(groups, e, &row_id, selection)) {
         let selected = if selected { selection.selected.clone() } else { BTreeSet::from([row_id.clone()]) };
-        return Some(EditorAction::Command { command, row: row_id, selected });
+        return Some((source, EditorAction::Command { command, row: row_id, selected }));
     }
     if resp.secondary_clicked() && !selected {
-        return Some(EditorAction::Select { id: row_id, ctrl: false, shift: false });
+        return Some((widget_source(&resp, Via::List), EditorAction::Select { id: row_id, ctrl: false, shift: false }));
     }
     let modifiers = ui.input(|input| input.modifiers);
     if (modifiers.ctrl || modifiers.command || modifiers.shift) && (resp.clicked() || x_resp.clicked() || button.as_ref().is_some_and(|(_, _, response)| response.clicked())) {
-        return Some(EditorAction::Select { id: g.row_id(j), ctrl: modifiers.ctrl || modifiers.command, shift: modifiers.shift });
+        let source = if resp.clicked() { widget_source(&resp, Via::List) }
+            else if x_resp.clicked() { widget_source(&x_resp, Via::Button) }
+            else { widget_source(&button.as_ref().unwrap().2, Via::Button) };
+        return Some((source, EditorAction::Select { id: g.row_id(j), ctrl: modifiers.ctrl || modifiers.command, shift: modifiers.shift }));
     }
     if x_resp.clicked() {
-        return Some(if j == 0 { EditorAction::Close(g.tab_id, g.slot) } else { EditorAction::OverlayOff(g.tab_id, g.slot, row_id.file_slot - 1) });
+        return Some((widget_source(&x_resp, Via::Button), if j == 0 { EditorAction::Close(g.tab_id, g.slot) } else { EditorAction::OverlayOff(g.tab_id, g.slot, row_id.file_slot - 1) }));
     }
     if let Some((dir, _, b)) = button {
         if b.clicked() {
-            return Some(if ws_full { EditorAction::Full } else { EditorAction::AddFolder(dir.clone()) });
+            return Some((widget_source(&b, Via::Button), if ws_full { EditorAction::Full } else { EditorAction::AddFolder(dir.clone()) }));
         }
     }
     if !resp.clicked() {
         return None;
     }
     // A view with a file laid over it: the row is that file's name tag (1 / 2).
-    Some(match e.mark {
+    Some((widget_source(&resp, Via::List), match e.mark {
         Some(which) => EditorAction::ToggleShown(g.tab_id, g.slot, which),
         None => EditorAction::Activate(g.tab_id, g.slot),
-    })
+    }))
 }
 
 #[cfg(test)]

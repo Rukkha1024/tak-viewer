@@ -43,7 +43,7 @@ pub(super) enum MarkerCommand {
     },
 }
 impl MarkerCommand {
-    fn selection(&self) -> &EditSelection {
+    pub(super) fn selection(&self) -> &EditSelection {
         match self {
             Self::Label { request, .. } => &request.selection,
             Self::Unlabel(r) => &r.selection,
@@ -60,13 +60,14 @@ impl MarkerCommand {
 
 pub(super) struct Prepared {
     pub(super) input: PreparedInput,
-    session: PreparedSession,
+    pub(super) session: PreparedSession,
     pub(super) content: Option<NativeContentCheck>,
 }
 
 pub(super) type SampleHide = (Uid, u32, u32);
 
 pub(super) struct EditDone {
+    pub(super) live: Option<(crate::platform::control::Ticket, Result<serde_json::Value, String>)>,
     pub(super) patch: Option<EditPatch>,
     pub(super) view: Option<tak_core::view_data::ViewData>,
     pub(super) message: String,
@@ -82,7 +83,7 @@ pub(super) enum MarkerJob {
     Prepare {
         document: DocumentId,
         revision: Revision,
-        command: MarkerCommand,
+        command: Dispatch,
         rx: mpsc::Receiver<Result<Prepared, String>>,
     },
     Edit {
@@ -258,7 +259,7 @@ fn calculate_marker_edit(
         None
     };
     trace_timing("edit view rebuild", rebuilding);
-    Ok(EditDone { patch, view, message, detail, prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })
+    Ok(EditDone { patch, view, message, detail, live: None, prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })
 }
 
 pub(super) fn read_marker_input(
@@ -362,17 +363,7 @@ impl TakViewerApp {
         None
     }
 
-    pub(super) fn start_marker_command(&mut self, ctx: &egui::Context, slot: usize, command: MarkerCommand) {
-        self.log_action("edit_request", match command {
-            MarkerCommand::Merge { up, .. } => if up { "Merge Up" } else { "Merge Down" },
-            MarkerCommand::Label { .. } => "Assign label",
-            MarkerCommand::Unlabel(_) => "Unlabel",
-            MarkerCommand::Delete(_) => "Remove Marker",
-            MarkerCommand::Definition { .. } => "Edit Markerset",
-            MarkerCommand::Fill { .. } => "Fill gaps",
-            MarkerCommand::Smooth { .. } => "Smooth",
-        }, || serde_json::json!({"view": slot + 1, "selection":
-            crate::app::history::action_log::selection_json(&self.views[slot], &self.views[slot].selection())}));
+    pub(super) fn sync_marker_command_view(&mut self, slot: usize) {
         self.views[slot].sync_shared();
         // A shared tab can become editable before the first panel paint. Bind
         // its UI now so the next poll cannot retire the newly queued command.
@@ -380,25 +371,37 @@ impl TakViewerApp {
             && self.views[slot].data.as_ref().is_some_and(|data| data.c3d.is_some()) {
             self.refresh_marker_ui(slot);
         }
+    }
+
+    pub(super) fn start_marker_command(&mut self, ctx: &egui::Context, slot: usize, command: MarkerCommand) {
+        let (command, ticket) = Dispatch::new(self, slot, command);
+        self.sync_marker_command_view(slot);
         let now = ctx.input(|i| i.time);
-        let is_label = matches!(command, MarkerCommand::Label { .. });
+        let is_label = matches!(*command, MarkerCommand::Label { .. });
         let benchmark = self.edit_benchmark.as_ref().filter(|_| {
-            matches!(command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
+            matches!(*command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
         });
         let allow_capture = (is_label && self.label_shot_in_progress(slot)) || benchmark.is_some();
         if let Some(reason) = self.marker_command_block(slot, allow_capture) {
+            self.action_log.edit_result(ticket, "refused", Some(reason));
             self.takm_note = Some((reason.into(), now));
             return;
         }
         let view = &self.views[slot];
         let Some(document) = view.edit_document.clone() else {
+            self.action_log.edit_result(ticket, "failed", Some("document unavailable"));
             return;
         };
         self.marker_ui[slot].detached_job_selection = false;
         let Some(data) = view.data.clone() else {
+            self.action_log.edit_result(ticket, "failed", Some("missing markers"));
             return;
         };
-        let Ok(doc) = document.lock() else { return };
+        let Ok(doc) = document.lock() else {
+            self.action_log.edit_result(ticket, "failed", Some("document unavailable"));
+            return;
+        };
+        self.marker_ui[slot].edit_ticket = ticket;
         let (id, revision, loaded) = (doc.id(), doc.revision(), doc.snapshot().is_loaded());
         let path = doc.source_path().to_path_buf();
         let worker_doc = doc.clone();
@@ -423,6 +426,7 @@ impl TakViewerApp {
         }
         let remote = view.remote.as_ref().and_then(|location| self.remote.manager.documents.get(location)).cloned();
         if view.remote.is_some() && remote.is_none() {
+            self.marker_ui[slot].fail_edit(&self.action_log, "remote document unavailable");
             drop_later(ready);
             self.takm_note=Some(("서버 편집 자료가 없어요. SSH 목록에서 파일을 다시 열어 주세요.".into(),now));
             return;
@@ -505,7 +509,7 @@ impl TakViewerApp {
                             checked
                         }));
                         let calculated = calculate_marker_edit(
-                            &document.snapshot(), &raw.session, &data, command, timing,
+                            &document.snapshot(), &raw.session, &data, command.into_command(), timing,
                             warmed.as_ref().map(|(_, solve)| &solve.input),
                             verified_hides,
                         );
@@ -567,10 +571,11 @@ impl TakViewerApp {
         ctx: &egui::Context,
         slot: usize,
         id: DocumentId,
-        command: MarkerCommand,
+        command: Dispatch,
         prepared_pattern: Option<(PatternKey, PreparedSolve)>,
     ) {
         let Some(session) = self.marker_sessions.get(&id).cloned() else {
+            self.marker_ui[slot].fail_edit(&self.action_log, "missing edit session");
             drop_later(prepared_pattern);
             self.takm_note = Some((
                 "원본 편집 정보를 찾을 수 없어요. 다시 열어 주세요.".into(),
@@ -584,22 +589,24 @@ impl TakViewerApp {
             .as_ref()
             .and_then(|d| d.lock().ok().map(|d| d.snapshot()))
         else {
+            self.marker_ui[slot].fail_edit(&self.action_log, "snapshot unavailable");
             drop_later(prepared_pattern);
             return;
         };
         let Some(data) = view.data.clone() else {
+            self.marker_ui[slot].fail_edit(&self.action_log, "missing markers");
             drop_later(prepared_pattern);
             return;
         };
         let selection = command.selection().clone();
         let timing = self.edit_benchmark.as_ref().filter(|_| {
-            matches!(command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
+            matches!(*command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
         }).map(|bench| bench.timing.clone());
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::spawn(move || {
             let result = calculate_marker_edit(
-                &snapshot, &session, &data, command, timing.as_ref(),
+                &snapshot, &session, &data, command.into_command(), timing.as_ref(),
                 prepared_pattern.as_ref().map(|(_, ready)| &ready.input),
                 None,
             ).map(|mut done| {
@@ -619,6 +626,8 @@ impl TakViewerApp {
     pub(in crate::app) fn poll_marker_jobs(&mut self, ctx: &egui::Context) {
         for slot in self.open_views() {
             if self.marker_ui[slot].file_id != self.views[slot].file_id {
+                self.marker_ui[slot].fail_edit(&self.action_log, "file changed");
+                if let Some(job) = &self.marker_ui[slot].save { job.log_discard(&self.action_log); }
                 let old = std::mem::take(&mut self.marker_ui[slot]);
                 self.marker_ui[slot].file_id = self.views[slot].file_id;
                 drop_later(Some(old));
@@ -646,7 +655,10 @@ impl TakViewerApp {
                         self.takm_note =
                             Some(("편집 자료 준비가 중단됐어요.".into(), ctx.input(|i| i.time)))
                     }
-                    Ok(Err(reason)) => self.takm_note = Some((reason, ctx.input(|i| i.time))),
+                    Ok(Err(reason)) => {
+                        self.action_log.edit_result(self.marker_ui[slot].edit_ticket.take(), "failed", Some(&reason));
+                        self.takm_note = Some((reason, ctx.input(|i| i.time)));
+                    }
                     Ok(Ok(prepared)) => {
                         let same = self.views[slot].edit_document.as_ref().is_some_and(|s| {
                             s.lock()
@@ -657,6 +669,7 @@ impl TakViewerApp {
                             && self.views[slot].edit_selection_state() != *command.selection())
                         {
                             drop_later(Some(prepared));
+                            self.marker_ui[slot].fail_edit(&self.action_log, "selection or file changed");
                             self.takm_note = Some((
                                 "선택이나 파일이 바뀌어 편집을 취소했어요.".into(),
                                 ctx.input(|i| i.time),
@@ -671,6 +684,7 @@ impl TakViewerApp {
                             .map_err(|_| "편집 문서를 열 수 없어요.".to_owned())
                             .and_then(|mut d| d.install_prepared(revision, prepared.input).map_err(edit_error));
                         if let Err(reason) = installed {
+                            self.action_log.edit_result(self.marker_ui[slot].edit_ticket.take(), "failed", Some(&reason));
                             self.takm_note = Some((reason, ctx.input(|i| i.time)));
                             continue;
                         }
@@ -695,7 +709,10 @@ impl TakViewerApp {
                         self.takm_note =
                             Some(("마커 편집이 중단됐어요.".into(), ctx.input(|i| i.time)))
                     }
-                    Ok(Err(reason)) => self.takm_note = Some((reason, ctx.input(|i| i.time))),
+                    Ok(Err(reason)) => {
+                        self.action_log.edit_result(self.marker_ui[slot].edit_ticket.take(), "refused", Some(&reason));
+                        self.takm_note = Some((reason, ctx.input(|i| i.time)));
+                    }
                     Ok(Ok(mut done)) => {
                         let same = self.views[slot]
                             .edit_document
@@ -704,6 +721,7 @@ impl TakViewerApp {
                         if !same || (!self.marker_ui[slot].detached_job_selection
                             && self.views[slot].edit_selection_state() != selection) {
                             drop_later(Some(done));
+                            self.marker_ui[slot].fail_edit(&self.action_log, "selection or file changed");
                             self.takm_note = Some((
                                 "선택이나 파일이 바뀌어 편집을 취소했어요.".into(),
                                 ctx.input(|i| i.time),
@@ -719,6 +737,7 @@ impl TakViewerApp {
                             });
                             if !matches {
                                 drop_later(Some((prepared, session, done)));
+                                self.marker_ui[slot].fail_edit(&self.action_log, "revision changed");
                                 continue;
                             }
                             **current.as_mut().expect("matching document is locked") = prepared;
@@ -727,9 +746,16 @@ impl TakViewerApp {
                         }
                         let retained_selection = self.marker_ui[slot].detached_job_selection
                             .then(|| self.views[slot].edit_selection_state());
+                        let changed = done.patch.is_some();
                         if let Some(patch) = done.patch {
                             mark(self.edit_bench_timing(slot), Stamp::CommitStart);
-                            match self.commit_marker_edit(slot, Arc::new(patch)) {
+                            let patch = Arc::new(patch);
+                            let committed = if let Some(ticket) = self.marker_ui[slot].edit_ticket.clone() {
+                                self.with_result(&ticket, |app| app.commit_marker_edit_from(slot, patch, done.live.is_some()))
+                            } else {
+                                self.commit_marker_edit_from(slot, patch, done.live.is_some())
+                            };
+                            match committed {
                                 Ok(()) => {
                                     mark(self.edit_bench_timing(slot), Stamp::CommitEnd);
                                     self.keep_rest_of_source(document);
@@ -738,6 +764,7 @@ impl TakViewerApp {
                                     }
                                     if let Some(view) = done.view {
                                         if let Err(error) = self.publish_marker_view(slot, view) {
+                                            self.marker_ui[slot].fail_edit(&self.action_log, "publish failed");
                                             drop_later(done.reuse_pattern);
                                             self.takm_note =
                                                 Some((edit_error(error), ctx.input(|i| i.time)));
@@ -747,6 +774,7 @@ impl TakViewerApp {
                                     }
                                 }
                                 Err(error) => {
+                                    self.marker_ui[slot].fail_edit(&self.action_log, "commit failed");
                                     drop_later(done.view);
                                     drop_later(done.reuse_pattern);
                                     self.takm_note =
@@ -764,6 +792,17 @@ impl TakViewerApp {
                             }
                         }
                         self.marker_ui[slot].detached_job_selection = false;
+                        let request = self.marker_ui[slot].edit_ticket.take();
+                        if let Some((_, Err(_))) = &done.live {
+                            // The reply can quote the submitted rows. The caller already has it.
+                            self.action_log.edit_result(request, "refused", Some("batch refused"));
+                        } else {
+                            self.action_log.edit_outcome(request, "accepted", None, Some(changed));
+                        }
+                        if let Some((ticket, receipt)) = done.live {
+                            ticket.finish(receipt);
+                            if done.message.is_empty() { continue; }
+                        }
                         self.note_detail = (!done.detail.is_empty()).then(|| (done.message.clone(), done.detail));
                         self.takm_note = Some((done.message, ctx.input(|i| i.time)));
                         mark(self.edit_bench_timing(slot), Stamp::Ready);
@@ -799,6 +838,9 @@ impl TakViewerApp {
                         }
                     }
                 },
+            }
+            if self.marker_ui[slot].job.is_none() {
+                self.marker_ui[slot].fail_edit(&self.action_log, "preparation or calculation failed");
             }
         }
     }

@@ -27,6 +27,8 @@ impl std::fmt::Debug for Opened {
 pub struct Opened {
     resolved: Option<PathBuf>,
     disk_digest: [u8; 32],
+    /// Appended columns use editor UIDs until the file is opened afresh.
+    saved_columns: HashMap<tak::Uid, usize>,
     pub(super) source: Source,
     original: Vec<u8>,
     saved: Option<(PathBuf, Vec<u8>)>,
@@ -83,6 +85,15 @@ fn position(bytes: &[u8], axes: [Axis; 3], factor: f32) -> [f32; 3] {
 impl Opened {
     /// Computed on the reader or save worker. Do not scan bytes on the screen thread.
     pub fn disk_digest(&self) -> [u8; 32] { self.disk_digest }
+    /// One-based column in the last successfully written image, if this track is on disk.
+    pub fn disk_column(&self, uid: tak::Uid) -> Option<usize> {
+        let n = u128::from_le_bytes(uid);
+        if n > 0 && n <= self.take().trajectories.len() as u128 {
+            Some(n as usize)
+        } else {
+            self.saved_columns.get(&uid).copied()
+        }
+    }
     pub fn export_source(&self) -> Source { self.source.clone() }
 
     pub fn take(&self) -> &Take {
@@ -236,6 +247,7 @@ pub(super) fn decode(path: &Path, b: Vec<u8>) -> Result<Opened> {
     Ok(Opened {
         resolved: None,
         disk_digest: sha2::Sha256::digest(&b).into(),
+        saved_columns: HashMap::new(),
         source: Source {
             take,
             devices,

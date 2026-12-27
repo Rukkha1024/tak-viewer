@@ -6,17 +6,19 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+sha2 = "0.10"
 tak_core = { path = "../tak_core" }
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 ron = "0.8"
 same-file = "1"
 png = "0.18"
 egui_dock = { version = "0.14", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winit = { version = "0.30", default-features = false }
@@ -44,4 +46,3 @@ path = "src/main.rs"
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
 tak_core = { path = "../tak_core", features = ["test-support"] }
-sha2 = "0.10"

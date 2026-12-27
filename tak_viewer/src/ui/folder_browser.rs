@@ -3,6 +3,8 @@
 
 use crate::model::folder_browser::{Browser, TreeRow};
 use crate::storage::file_ops::Op;
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{path_text, widget_source, text_source, ui_action_from};
 use crate::storage::folder_reader::{Column, Entry};
 use crate::ui::explorer::{ACTIVE_SEL_BG, FOCUS_OUTLINE, HOVER_BG, OTHER_SEL_BG};
 use crate::ui::input::{raw_press, select_all};
@@ -91,7 +93,7 @@ pub(super) fn cut_middle(ui: &Ui, text: &str, width: f32) -> String {
 
 /// `problem` = an error of the lower part, such as a file name that cannot be used. All errors
 /// stand at one place (user). Returns the folder to make.
-pub(super) fn show(ui: &mut Ui, area: Rect, browser: &mut Browser, problem: Option<&str>) -> Option<Op> {
+pub(super) fn show(ui: &mut Ui, area: Rect, browser: &mut Browser, problem: Option<&str>) -> Option<(ActionSource, Op)> {
     top_row(ui, Rect::from_min_max(area.min, pos2(area.right(), area.top() + TOP_H - GAP)), browser);
     let panes = Rect::from_min_max(pos2(area.left(), area.top() + TOP_H), area.max);
     let tree = Rect::from_min_max(panes.min, pos2(panes.left() + TREE_W, panes.bottom()));
@@ -111,7 +113,8 @@ fn top_row(ui: &mut Ui, row: Rect, browser: &mut Browser) {
         let rect = next(24.0);
         let response = button(ui, rect, name, on, BOX);
         icon(ui.painter(), rect.min + vec2(6.0, 5.0), lines, 1.2, if on { theme::TEXT } else { OFF });
-        if response.on_hover_text(name).clicked() { clicked = Some(name); }
+        let response = response.on_hover_text(name);
+        if response.clicked() { clicked = Some((widget_source(&response, Via::Button), name)); }
     }
     let path = next(row.width() - 3.0 * (24.0 + GAP) - 150.0 - 84.0 - 2.0 * GAP);
     let step = show_path(ui, path, browser);
@@ -120,17 +123,23 @@ fn top_row(ui: &mut Ui, row: Rect, browser: &mut Browser) {
     let on = browser.can_name_folder();
     let response = button(ui, rect, "New Folder", on, BOX);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, "New Folder", font(), if on { theme::TEXT } else { OFF });
-    if response.clicked() { browser.start_draft(); }
-    match (clicked, above) {
+    if response.clicked() {
+        browser.start_draft();
+        ui_action_from(ui.ctx(), widget_source(&response, Via::Button), "c3d_new_folder", "Opened new folder field", || serde_json::json!({"folder": path_text(browser.here())}));
+    }
+    match (clicked.map(|(_, name)| name), above) {
         (Some("Back"), _) => browser.go_back(),
         (Some("Forward"), _) => browser.go_forward(),
         (Some(_), Some(above)) => browser.go(None, above),
-        _ => if let Some(step) = step { browser.go(None, step); }
+        _ => if let Some((_, step)) = &step { browser.go(None, step.clone()); }
+    }
+    if let Some(source) = clicked.map(|(source, _)| source).or_else(|| step.map(|(source, _)| source)) {
+        ui_action_from(ui.ctx(), source, "c3d_folder", "Changed C3D folder", || serde_json::json!({"folder": path_text(browser.here())}));
     }
 }
 
 /// The way to this folder. A long one loses its first folders.
-fn show_path(ui: &mut Ui, rect: Rect, browser: &Browser) -> Option<PathBuf> {
+fn show_path(ui: &mut Ui, rect: Rect, browser: &Browser) -> Option<(ActionSource, PathBuf)> {
     const SEP: f32 = 8.0;
     ui.interact(rect, ui.id().with("path"), Sense::hover()).on_hover_ui(|ui| { ui.label(browser.here().display().to_string()); });
     ui.painter().rect_filled(rect, 2.0, theme::PANEL_BG_DARK);
@@ -151,7 +160,7 @@ fn show_path(ui: &mut Ui, rect: Rect, browser: &Browser) -> Option<PathBuf> {
         let at = Rect::from_min_size(pos2(x, rect.top()), vec2(widths[k], rect.height())).intersect(rect);
         let response = ui.interact(at, ui.id().with(("path step", k)), Sense::click());
         let end = words(&p, pos2(x, y), name, if response.hovered() { Color32::WHITE } else { theme::TEXT }).right();
-        if response.clicked() { clicked = Some(path.clone()); }
+        if response.clicked() { clicked = Some((widget_source(&response, Via::Button), path.clone())); }
         x = if k + 1 < steps.len() { sep(end) } else { end };
     }
     clicked
@@ -168,14 +177,19 @@ fn show_search(ui: &mut Ui, rect: Rect, browser: &mut Browser) {
         let hint = format!("Search {}", browser.steps().last().map_or("", |(name, _)| name));
         words(&ui.painter().with_clip_rect(inner), inner.left_center(), hint, theme::TEXT_DIM);
     }
-    field(ui, inner, id, &mut browser.search, theme::TEXT);
+    let field = field(ui, inner, id, &mut browser.search, theme::TEXT);
+    if field.lost_focus() { ui_action_from(ui.ctx(), text_source(&field), "c3d_search", "Committed C3D search", || serde_json::json!({"query": browser.search})); }
     let at = rect.min + vec2(130.0, 5.0);
     if browser.search.is_empty() {
         ui.painter().circle_stroke(at + vec2(5.0, 5.0), 4.0, Stroke::new(1.1_f32, theme::TEXT_DIM));
         icon(ui.painter(), at, &[&[[8.2, 8.2], [11.2, 11.2]]], 1.1, theme::TEXT_DIM);
     } else {
         icon(ui.painter(), at, CLEAR, 1.1, theme::TEXT);
-        if ui.interact(Rect::from_min_size(at, vec2(12.0, 12.0)).expand(4.0), ui.id().with("clear search"), Sense::click()).clicked() { browser.search.clear(); }
+        let clear = ui.interact(Rect::from_min_size(at, vec2(12.0, 12.0)).expand(4.0), ui.id().with("clear search"), Sense::click());
+        if clear.clicked() {
+            browser.search.clear();
+            ui_action_from(ui.ctx(), widget_source(&clear, Via::Button), "c3d_search", "Cleared C3D search", || serde_json::json!({"query": ""}));
+        }
     }
 }
 
@@ -212,7 +226,10 @@ fn show_tree(ui: &mut Ui, pane: Rect, browser: &mut Browser) {
             let text = tree_row(ui, rect, row, k);
             if !text.0.clicked() { continue; }
             let on_arrow = text.0.interact_pointer_pos().is_some_and(|at| at.x < text.1);
-            click = Some(if row.path.is_none() || (on_arrow && row.fold.is_some()) { Click::Fold(k) } else { Click::Go(k) });
+            let fold = row.path.is_none() || (on_arrow && row.fold.is_some());
+            click = Some(if fold { Click::Fold(k) } else { Click::Go(k) });
+            ui_action_from(ui.ctx(), widget_source(&text.0, Via::List), "c3d_folder", if fold { "Toggled C3D folder" } else { "Changed C3D folder" }, ||
+                serde_json::json!({"folder": row.path.as_deref().map(path_text), "name": row.name, "expanded": fold.then(|| row.fold.map(|open| !open))}));
         }
     });
     match click {
@@ -252,7 +269,7 @@ fn tree_row(ui: &Ui, rect: Rect, row: &TreeRow, k: usize) -> (Response, f32) {
     (response, text)
 }
 
-fn show_list(ui: &mut Ui, pane: Rect, browser: &mut Browser, problem: Option<&str>) -> Option<Op> {
+fn show_list(ui: &mut Ui, pane: Rect, browser: &mut Browser, problem: Option<&str>) -> Option<(ActionSource, Op)> {
     header(ui, Rect::from_min_size(pane.min, vec2(pane.width(), HEADER_H)), browser);
     let body = Rect::from_min_max(pane.min + vec2(0.0, HEADER_H), pane.max);
     let naming = usize::from(browser.draft.is_some());
@@ -272,7 +289,12 @@ fn show_list(ui: &mut Ui, pane: Rect, browser: &mut Browser, problem: Option<&st
             let entry = &folder.entries[rows[k - naming] as usize];
             let rect = Rect::from_min_size(first + vec2(0.0, k as f32 * ROW_H), vec2(pane.width() - 2.0 * SIDE, ROW_H));
             let response = list_row(ui, rect, columns, entry, k, browser.picked.as_ref() == Some(&entry.path), search);
-            if response.double_clicked() && entry.is_dir { open = Some(entry.path.clone()); } else if response.clicked() { pick = Some(entry.path.clone()); }
+            if response.clicked() {
+                let go = response.double_clicked() && entry.is_dir;
+                if go { open = Some(entry.path.clone()); } else { pick = Some(entry.path.clone()); }
+                ui_action_from(ui.ctx(), widget_source(&response, Via::List), "c3d_folder", if go { "Opened C3D folder" } else { "Selected C3D row" }, ||
+                    serde_json::json!({"path": path_text(&entry.path), "opened": go}));
+            }
         }
         first
     });
@@ -301,7 +323,10 @@ fn header(ui: &Ui, rect: Rect, browser: &mut Browser) {
             end += 15.0;
         }
         if let (Column::Name, Some(progress)) = (column, &progress) { words(ui.painter(), pos2(end + 6.0, y), progress, theme::TEXT_DIM); }
-        if response.clicked() { browser.sort_by(column); }
+        if response.clicked() {
+            browser.sort_by(column);
+            ui_action_from(ui.ctx(), widget_source(&response, Via::Button), "c3d_sort", "Sorted C3D rows", || serde_json::json!({"column": name, "down": browser.sort.down}));
+        }
     }
 }
 
@@ -324,7 +349,7 @@ fn list_row(ui: &Ui, rect: Rect, (date, size): (f32, f32), entry: &Entry, k: usi
 }
 
 /// The first row while a new folder gets its name: Enter or a click elsewhere makes it, Esc does not.
-fn name_folder(ui: &mut Ui, row: Rect, browser: &mut Browser) -> Option<Op> {
+fn name_folder(ui: &mut Ui, row: Rect, browser: &mut Browser) -> Option<(ActionSource, Op)> {
     icon(ui.painter(), pos2(row.left() + 4.0, row.center().y - 6.0), FOLDER, 1.0, ICON);
     let area = Rect::from_min_max(row.min + vec2(24.0, 1.0), pos2(row.left() + 244.0, row.bottom() - 1.0));
     ui.painter().rect(area.shrink(0.5), 0.0, BOX, Stroke::new(1.0_f32, FOCUS_OUTLINE));
@@ -339,5 +364,5 @@ fn name_folder(ui: &mut Ui, row: Rect, browser: &mut Browser) -> Option<Op> {
     }
     if raw_press(ui, Key::Escape) { browser.draft = None; return None; }
     let outside = ui.input(|i| i.focused && i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !area.contains(at)));
-    if raw_press(ui, Key::Enter) || outside { browser.commit_draft() } else { None }
+    if raw_press(ui, Key::Enter) || outside { browser.commit_draft().map(|op| (text_source(&response), op)) } else { None }
 }

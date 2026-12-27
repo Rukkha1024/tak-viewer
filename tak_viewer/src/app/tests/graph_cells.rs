@@ -1037,7 +1037,7 @@ fn a_held_m_leaves_the_cells_alone() {
     let before = cells_layout(&app);
     let cross = cells_texts(&app, &out, "×")[0].center();
     let view = &app.views[0];
-    app.hold = Some(Hold { slot: 0, file_id: view.file_id, start: 0, markers: vec![], wraps: view.pb.wraps });
+    app.hold = Some(Hold { source: crate::model::action_source::ActionSource::shortcut("M"), slot: 0, file_id: view.file_id, start: 0, markers: vec![], wraps: view.pb.wraps });
     click_at(&ctx, &mut app, cross);
     assert!(app.hold.is_some());
     assert_eq!(cells_layout(&app), before);
@@ -1271,7 +1271,7 @@ fn a_doubled_name_stays_unresolved_and_says_so() {
     cells_edit(&mut app, crate::ui::graph::cells::Edit::Load(loaded));
     for _ in 0..2 { frame_with(&ctx, &mut app, vec![]); }
     let out = frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(cells_texts(&app, &out, "Several markers have this name").len(), 1);
+    assert_eq!(cells_texts(&app, &out, cell_model::UNCERTAIN_GRAPH).len(), 1);
 }
 
 #[test]

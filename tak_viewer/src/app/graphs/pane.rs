@@ -1,6 +1,7 @@
 //! The app side of the GRAPH pane: what it shows and saves, its lock, the `F` keys and the cells the
 //! next file starts with.
 use crate::ui::graph::cells as graph_cells;
+use crate::model::action_source::unknown_source;
 use crate::app::{exact_key, graph, key_focus, undo, Action, Key, TakViewerApp, View};
 use eframe::egui::{self, Ui};
 use graph::{conveniences::LockedSelection, tracks};
@@ -53,37 +54,55 @@ impl TakViewerApp {
             start: &|| settings.graph_start(),
             presets: &|| settings.graph_layouts(),
         });
+        let source = out.action_source.unwrap_or_else(unknown_source);
+        let edited = out.edit.is_some();
         if let Some(edit) = out.edit {
             view.graph.apply(&data, edit);
+            self.action_log.mark_motion(slot, "graph_time", source);
         }
         if out.fit {
             fit_graph(view, ui.ctx(), false);
+            self.action_log.mark_motion(slot, "graph_time", source);
+            self.action_log.mark_motion(slot, "graph_value", source);
         }
         let changed_focus = (before_focus != view.graph.joint_focus).then_some(view.graph.joint_focus);
         let mut note = view.graph.note.take().map(|note| match note {
             graph_cells::Note::Changed(text) | graph_cells::Note::Refused(text) => text.to_owned(),
         });
+        if edited { self.remember_view_source(slot, "graph_cells", source); }
+        match &out.action {
+            Some(Action::GotoFrame(_)) => self.remember_frame_source(slot, "Graph", source),
+            Some(Action::GraphOver3d) => {
+                self.remember_app_source("layout", source);
+                self.remember_app_source("options", source);
+            }
+            Some(Action::ChoosePlate(_)) => self.remember_view_source(slot, "plate", source),
+            None => {}
+        }
         if let Some(preset) = out.preset {
-            note = Some(format!("{} · Ctrl+Z to undo", self.settings.change_graph_layouts(preset)));
+            self.remember_app_source("options", source);
+            note = Some(format!(concat!("{} · ", command_key!(), "+Z to undo"), self.settings.change_graph_layouts(preset)));
         }
         if let Some(text) = note {
             self.history.note = Some((text, ui.input(|i| i.time)));
         }
         if out.toggle_lock {
-            self.toggle_graph_lock(slot);
+            self.with_source(source, |app| app.toggle_graph_lock(slot));
         }
         if let Some(up) = out.merge {
-            self.merge_selected_tracks(ui.ctx(), slot, up);
+            self.with_source(source, |app| app.merge_selected_tracks(ui.ctx(), slot, up));
         }
         if let Some(click) = out.click {
             self.graph_row_click(slot, click);
+            self.remember_view_source(slot, "selection", source);
         }
         if let Some(on) = out.auto_dir {
             self.settings.com_auto_dir = on;
+            self.remember_app_source("options", source);
             ui.ctx().request_repaint();
         }
         if out.pick_static {
-            self.pick_static(slot);
+            self.with_source(source, |app| app.pick_static(slot));
             ui.ctx().request_repaint();
         }
         if let Some(focus) = changed_focus {
@@ -101,15 +120,23 @@ impl TakViewerApp {
         let Some(view) = self.views.iter().find(|v| v.file_id == source.file_id) else { return };
         let Some(data) = &view.data else { return };
         let front = view.graph.front;
-        if (data.edit_revision, front) == (source.revision, source.front) { return; }
+        // Saving an edited C3D publishes new column identities at the same edit revision.
+        let image = std::sync::Arc::as_ptr(data) as usize;
+        if (data.edit_revision, front, image) == (source.revision, source.front, source.image) { return; }
+        source.image = image;
         (source.revision, source.front) = (data.edit_revision, front);
-        self.settings.graph_start = Some(source.layout.remembered(data, front));
+        // Reopening a retained tab can have rebound its pins to a fresh document.
+        if let Some(layout) = &view.graph.layout {
+            self.settings.graph_start = Some(layout.remembered(data, front));
+        }
     }
 
     /// Esc: the enlarged cell of the clicked GRAPH goes back among the others.
     pub(in crate::app) fn shrink_graph_cell(&mut self, ctx: &egui::Context) -> bool {
         let Some(slot) = key_focus::target(ctx).graph() else { return false };
-        self.comment_edit.is_none() && self.views[slot].graph.enlarged.take().is_some()
+        let shrunk = self.comment_edit.is_none() && self.views[slot].graph.enlarged.take().is_some();
+        if shrunk { self.remember_view_source(slot, "graph_cells", self.action_source()); }
+        shrunk
     }
 
     pub(in crate::app) fn toggle_graph_lock(&mut self, slot: usize) {
@@ -138,13 +165,14 @@ impl TakViewerApp {
             || self.hold.is_some() || self.comment_edit.is_some() || self.view().data.is_none() {
             return;
         }
-        let whole = exact_key(ctx, Key::F, false, true, false).is_some();
-        let selected = exact_key(ctx, Key::F, false, false, false).is_some();
-        if !(whole || selected) {
-            return;
-        }
+        let whole = exact_key(ctx, Key::F, false, true, false);
+        let selected = exact_key(ctx, Key::F, false, false, false);
+        let Some(stroke) = whole.or(selected) else { return };
+        let source = stroke.source();
         if let Some(slot) = key_focus::target(ctx).graph() {
-            fit_graph(&mut self.views[slot], ctx, whole);
+            fit_graph(&mut self.views[slot], ctx, whole.is_some());
+            self.action_log.mark_motion(slot, "graph_time", source);
+            self.action_log.mark_motion(slot, "graph_value", source);
             return;
         }
         let pointer = ctx.input(|input| input.pointer.hover_pos());
@@ -154,8 +182,10 @@ impl TakViewerApp {
                 && !view.plate_rect.is_some_and(|r| r.contains(p))
         }));
         if let Some(slot) = slot {
-            let view = &mut self.views[slot];
-            if whole { view.fit_all(); } else { view.focus_selected(); }
+            if whole.is_some() { self.fit_view_from(slot, source); } else {
+                self.views[slot].focus_selected();
+                self.remember_view_source(slot, "camera", source);
+            }
             ctx.request_repaint();
         }
     }
@@ -166,9 +196,9 @@ impl TakViewerApp {
             fit_graph(view, ctx, false);
         }
         if probe.magnification != 1.0 { view.graph.magnify(probe.magnification); }
-        let (Some(names), Some(data)) = (&probe.lock, &view.data) else { return };
-        let selected: std::collections::BTreeSet<_> = names.split(',').map(str::trim)
-            .filter_map(|name| data.markers.iter().position(|m| m.name == name)).collect();
+        let Some(names) = &probe.lock else { return };
+        let selected: std::collections::BTreeSet<_> = view.named_picks(names).into_iter().collect();
+        let Some(data) = &view.data else { return };
         if let Some(&first) = selected.first() {
             let (shown, total) = graph::lanes::graphed(data, &selected, first);
             view.graph_view.lock = Some(LockedSelection::new(data, &shown, total));
@@ -178,11 +208,11 @@ impl TakViewerApp {
     }
 }
 
-/// Where `Settings::graph_start` came from: file, the cells with their UIDs, and the names' state.
+/// The view that last chose `Settings::graph_start` and the state of its names.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct GraphSource {
     file_id: usize,
-    layout: crate::model::graph_cells::Layout,
+    image: usize,
     revision: Option<tak_core::edit::Revision>,
     front: Option<tak_core::biomech::direction::Horizontal>,
 }
@@ -193,7 +223,8 @@ pub(in crate::app) fn remember(settings: &mut crate::app::Settings, source: &mut
     if let (Some(layout), Some(data)) = (&view.graph.layout, &view.data) {
         let front = view.graph.front;
         settings.graph_start = Some(layout.remembered(data, front));
-        *source = Some(GraphSource { file_id: view.file_id, layout: layout.clone(), revision: data.edit_revision, front });
+        *source = Some(GraphSource { file_id: view.file_id, image: std::sync::Arc::as_ptr(data) as usize,
+            revision: data.edit_revision, front });
     }
 }
 
@@ -226,7 +257,7 @@ fn playback_flow(pb: &tak_core::playback::Playback) -> crate::ui::graph::Flow {
 }
 
 /// Playback stays in the fitted range too, as in Motive (user). The frame and the yellow range stay.
-fn fit_graph(view: &mut View, ctx: &egui::Context, whole: bool) {
+pub(in crate::app) fn fit_graph(view: &mut View, ctx: &egui::Context, whole: bool) {
     let Some(data) = &view.data else { return };
     let range = if whole { Some((data.start_frame, data.end_frame)) } else { view.range };
     if let Some(range) = range {

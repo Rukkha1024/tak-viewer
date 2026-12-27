@@ -2,6 +2,17 @@ use super::*;
 use tak_core::test_support::args;
 
 #[test]
+fn v2c_12_old_window_command_still_selects_unique_names_only() {
+    let tabs = only(&["--only", "--select", "Heel,Toe", "walk.takm"]);
+    let mut view = View::default();
+    let (_, rx) = std::sync::mpsc::channel();
+    view.show(crate::model::views::sample_data("walk.takm", &["Heel", "Heel", "Toe"]), rx, 1, 1., 0.);
+    select_markers(&mut view, tabs[0].select.as_deref());
+    assert!(view.pick_warning);
+    assert_eq!(view.ordered_selection(), [2]);
+}
+
+#[test]
 fn c3d_primary_and_overlay_accept_view_options_but_not_comment_selection() {
     let Some(Command::Only(tabs)) = parse(&args(&["--only", "--frame", "7", "a.C3D",
         "--overlay", "b.c3d"])).unwrap() else { panic!("only") };

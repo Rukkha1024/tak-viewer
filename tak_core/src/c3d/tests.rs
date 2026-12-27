@@ -180,6 +180,64 @@ fn exact_rates_survive_edit_save_and_undo() {
 }
 
 #[test]
+fn v2c_13_c3d_collision_preserves_other_cells_and_undo_restores_file() {
+    use crate::edit::{label::*, EditDocument};
+    let dir = crate::test_support::TempDir::new("displaced");
+    let path = dir.join("collision.c3d");
+    let mut src = source(vec![device(1, true, 3.)]);
+    src.take.trajectories = vec![
+        marker(1, "A", true, &[(10, [1., 2., 3.]), (12, [4., 5., 6.])]),
+        marker(2, "B", true, &[(10, [7., 8., 9.]), (12, [1., 0., 2.])]),
+        marker(3, "C", true, &[(10, [0.13, 0.24, 0.35])]),
+    ];
+    src.save(&Options::default(), &path, Taken::Refuse).unwrap();
+    let mut original = std::fs::read(&path).unwrap();
+    let at = (read(&original).data_start - 1) * 512;
+    original[at + 12..at + 16].copy_from_slice(&0.25_f32.to_le_bytes());
+    std::fs::write(&path, &original).unwrap();
+    let mut file = open(&path).unwrap();
+    let (input, streams) = file.prepare().unwrap();
+    let mut doc = EditDocument::unloaded(path.clone());
+    doc.install_prepared(doc.revision(), input).unwrap();
+    let before = doc.snapshot();
+    let target = before.track(&before.track_order()[0]).unwrap().label.unwrap();
+    let patch = LabelEditor::with_creation_streams(&streams).label(&before, &LabelRequest {
+        source: before.track_order()[1], target, current_frame: 0,
+        scope: LabelScope::SelectedOrAll { range: Some((0, 0)) },
+        backward: true, forward: true, increment: false, visible_labels: vec![], selection: Default::default(),
+    }).unwrap().unwrap();
+    doc.apply(&patch, true).unwrap();
+    let edited = doc.snapshot();
+    file.save(Some(&edited)).unwrap();
+    assert_eq!(file.disk_column(edited.track_order()[3]), Some(4));
+    let reopened = open(&path).unwrap();
+    let tracks = &reopened.take().trajectories;
+    assert_eq!(tracks.len(), 4);
+    assert_eq!(tracks[3].kind, MarkerKind::Unlabeled);
+    assert_eq!(&tracks[3].frames[..], &[0]);
+    assert_eq!(tracks[3].xyz[0], file.take().trajectories[0].xyz[0]);
+    let saved = std::fs::read(&path).unwrap();
+    let start = (read(&saved).data_start - 1) * 512;
+    let stride = (original.len() - at) / 3;
+    for frame in 0..3 {
+        let old = &original[at + stride * frame..][..stride];
+        let new = &saved[start + (stride + 16) * frame..][..stride + 16];
+        assert_eq!(&new[64..], &old[48..]);
+        if frame == 0 {
+            assert_eq!(&new[..16], &old[16..32]);
+            assert_eq!(&new[32..48], &old[32..48]);
+            assert_eq!(&new[48..64], &old[..16]);
+        } else {
+            assert_eq!(&new[..48], &old[..48]);
+        }
+    }
+    doc.apply(&patch, false).unwrap();
+    file.save(Some(&doc.snapshot())).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(file.disk_column(edited.track_order()[3]), None);
+}
+
+#[test]
 fn split_tracks_continue_labels_and_keep_original_columns() {
     use crate::edit::{delete::*, label::*, EditDocument, EditSelection};
     let dir = crate::test_support::TempDir::new("c3d_split");

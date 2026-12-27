@@ -67,6 +67,7 @@ fn action_log_records_headless_camera_playback_seeks_held_key_and_search() {
     dock::hide(&mut app.dock, Pane::Explorer);
     frame_with(&ctx, &mut app, vec![]);
     let path = app.finish_action_log().unwrap().unwrap();
+    super::shortcut_routes::check_reader(&path);
     let lines: Vec<Value> = std::fs::read_to_string(path).unwrap().lines()
         .map(|line| serde_json::from_str(line).unwrap()).collect();
     let of_kind = |kind: &str| lines.iter().filter(|line| line["kind"] == kind).collect::<Vec<_>>();
@@ -78,7 +79,23 @@ fn action_log_records_headless_camera_playback_seeks_held_key_and_search() {
         assert_ne!(b[0]["details"]["before"], b[0]["details"]["after"]);
         b[0]
     };
-    pair("camera_start", "camera_end");
+    let camera = pair("camera_start", "camera_end");
+    assert_eq!(camera["source"]["by"], "mouse");
+    assert_eq!(camera["source"]["via"], "scene");
+    for (kind, by, via) in [
+        ("playback_start", "keyboard", "shortcut"),
+        ("step_start", "keyboard", "shortcut"),
+        ("scrub_start", "mouse", "timeline"),
+        ("scrub_end", "mouse", "timeline"),
+    ] {
+        let rows = of_kind(kind);
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row["source"]["by"], by, "{row}");
+            assert_eq!(row["source"]["via"], via, "{row}");
+        }
+    }
+    assert_eq!(of_kind("playback_stop")[0]["source"]["actor"], "program");
     assert_eq!(pair("scrub_start", "scrub_end")["details"]["after"], 5);
     let step = pair("step_start", "step_end");
     assert_eq!(step["details"]["key"], "Right");
@@ -93,6 +110,9 @@ fn action_log_records_headless_camera_playback_seeks_held_key_and_search() {
     assert_eq!(frames[0]["details"]["after"], 4);
     assert_eq!(frames[1]["details"]["context"]["control"], "Frame field");
     assert_eq!(frames[1]["details"]["after"], 3);
+    assert_eq!(frames[0]["source"]["by"], "mouse");
+    assert_eq!(frames[1]["source"]["by"], "keyboard");
+    assert_eq!(frames[1]["source"]["via"], "text_field");
     assert_eq!(of_kind("search")[0]["details"]["data"]["query"], "committed marker search");
     let selection = of_kind("selection");
     assert!(selection.iter().any(|l| l["text"].as_str().unwrap().contains("markers M (1)")));
@@ -100,6 +120,32 @@ fn action_log_records_headless_camera_playback_seeks_held_key_and_search() {
     let closed = layouts.iter().find(|l| l["text"].as_str().unwrap().contains("Closed EXPLORER")).unwrap();
     let changed = &closed["details"]["data"]["parts"][0]["data"];
     assert_ne!(changed["before"], changed["after"]);
+}
+
+#[test]
+fn action_log_deferred_fit_keeps_request_during_unrelated_step_and_reports_wrap() {
+    use crate::model::action_source::{ActionSource, By, Via};
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    let temp = tak_core::test_support::TempDir::new("deferred_fit");
+    app.start_test_action_log(&ctx, temp.join("actions"));
+    app.with_source(ActionSource::user(By::Mouse, Some(Via::Menu)), |app| app.fit_all());
+    key_down(&ctx, &mut app, Key::ArrowRight);
+    key_up(&ctx, &mut app, Key::ArrowRight);
+    let now = ctx.input(|input| input.time);
+    let pb = &mut app.views[0].pb;
+    pb.rate = 1200.;
+    pb.looping = true;
+    pb.play(now);
+    frame_with(&ctx, &mut app, vec![]);
+    let log = std::fs::read_to_string(app.finish_action_log().unwrap().unwrap()).unwrap();
+    let rows: Vec<serde_json::Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let row = |kind: &str| rows.iter().find(|line| line["kind"] == kind).unwrap_or_else(|| panic!("missing {kind} in {log}"));
+    assert_eq!(row("fit_view")["source"]["cause"], row("fit_request")["seq"]);
+    assert_eq!(row("fit_view")["source"]["via"], "menu");
+    assert_eq!(row("fit_view")["source"]["by"], "mouse");
+    assert_eq!(row("step_start")["source"]["by"], "keyboard");
+    assert_eq!(row("playback_wrap")["source"]["actor"], "program");
 }
 
 #[test]

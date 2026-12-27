@@ -2,6 +2,7 @@
 use super::*;
 use crate::ui::action_queue::path_text;
 use crate::app::edit::PanelSetting;
+use crate::model::action_source::ActionSource;
 use crate::ui::labeling::LabelingMode;
 use serde_json::{json, Value};
 use tak_core::edit::{EditSelection, Revision};
@@ -215,10 +216,10 @@ pub(in crate::app) struct TabSnapshot {
     pub(super) plate_channels: Vec<LaneSet>,
 }
 
-/// During replacement the old file can still be drawn. Undo must retain the incoming
-/// file's restore state, rather than assigning the old file's frame or selection to it.
+/// As in View::take_restore, use the incoming state until the target is on screen.
+/// Its first pose has already consumed Restore while the full read is still pending.
 pub(super) fn pending_view(v: &View) -> bool {
-    v.loading.is_some() || v.remote_loading.is_some() || v.waiting_shared_path().is_some()
+    v.path() != v.target()
 }
 
 fn layout_spot(v: &View) -> Option<Spot> {
@@ -404,7 +405,7 @@ pub(in crate::app) enum Part {
     /// A comment added or deleted; `cleared` = the picked range adding it cleared.
     Comment { file: PathBuf, change: Change, cleared: Range },
     /// One entire marker command, including selection / armed label, in global order.
-    MarkerEdit { file: PathBuf, patch: Arc<EditPatch> },
+    MarkerEdit { file: PathBuf, patch: Arc<EditPatch>, by_command: bool },
     Layout { before: Box<LayoutSnap>, after: Box<LayoutSnap> },
     ViewTransfer(Box<crate::app::layout::controller::ViewTransfer>),
     /// One atomic primary-file conversion across active and hidden layout tabs.
@@ -574,7 +575,7 @@ impl Part {
                 pair("file_clipboard", "Changed file clipboard", values(json!(clip(before)), json!(clip(after))))
             }
             Part::FolderScope { before, after } => pair("folder_scope", "Changed Find in Folder scope",
-                values(json!(before.as_deref().map(path_text)), json!(after.as_deref().map(path_text)))),
+                values(json!(before.is_some()), json!(after.is_some()))),
             Part::EditorBatch { archive, close_after } => pair("editor_batch", if *close_after { "Closed open editors" } else { "Reopened closed editors" },
                 json!({"batch": archive.id, "count": archive.rows.len()})),
             Part::Options { before, after } => {
@@ -612,9 +613,8 @@ impl Part {
                 }
             }
             Part::Folders { before, after } => {
-                let folders = |s: &Folders| json!({"roots": s.roots.iter().map(|p| path_text(p)).collect::<Vec<_>>(),
-                    "names": s.names.iter().map(|(p, name)| (path_text(p), name)).collect::<BTreeMap<_, _>>(),
-                    "expanded": s.expanded.iter().map(|p| path_text(p)).collect::<BTreeSet<_>>(),
+                let folders = |s: &Folders| json!({"root_count": s.roots.len(),
+                    "name_count": s.names.len(), "expanded_count": s.expanded.len(),
                     "workspace_folded": s.section_collapsed, "editors_folded": s.editors_collapsed});
                 pair("workspace_folders", "Changed workspace folders or folds", values(folders(before), folders(after)))
             }
@@ -633,7 +633,7 @@ impl Part {
         (kind, text, data)
     }
 
-    pub(super) fn inner(&self) -> &Part {
+    pub(in crate::app) fn inner(&self) -> &Part {
         match self { Part::View { part, .. } => part.inner(), _ => self }
     }
 
@@ -704,6 +704,61 @@ impl Part {
 /// `a` and `b` are the same comment but for its type.
 fn only_type(a: &Comment, b: &Comment) -> bool {
     a.comment_type != b.comment_type && Comment { comment_type: b.comment_type.clone(), type_meaning: b.type_meaning.clone(), ..a.clone() } == *b
+}
+
+/// Slot reuse, duplicated files and layout tabs must not borrow one another's input.
+type SourceTarget = (Option<layout_tabs::TabId>, usize, usize);
+pub(in crate::app) type SourceKey = (Option<SourceTarget>, &'static str);
+
+#[derive(Clone, PartialEq)]
+pub(in crate::app) struct Origin {
+    source: ActionSource,
+    control: Option<&'static str>,
+    already_logged: bool,
+}
+
+impl Part {
+    fn source_key(&self, app: &TakViewerApp) -> SourceKey {
+        let target = match self {
+            Part::View { tab, slot, .. } => Some((*tab, *slot, app.views[*slot].file_id)),
+            _ => None,
+        };
+        let name = match self.inner() {
+            Part::Frame { .. } => "frame",
+            Part::Camera { .. } => "camera",
+            Part::Selection { .. } => "selection",
+            Part::PanelSetting { .. } => "panel_setting",
+            Part::LabelingMode { .. } => "labeling_mode",
+            Part::Range { .. } => "range",
+            Part::PlaybackControls { .. } => "playback_controls",
+            Part::Plate { .. } => "plate",
+            Part::GraphLock { .. } => "graph_lock",
+            Part::Speed { .. } => "speed",
+            Part::Folds { .. } => "folds",
+            Part::GraphCells { .. } => "graph_cells",
+            Part::Comment { .. } => "comment",
+            Part::MarkerEdit { .. } => "marker_edit",
+            Part::Progress(_) => "progress",
+            Part::Files(_) => "files",
+            Part::CommentTypes(_) => "comment_types",
+            Part::Layout { .. } | Part::ViewTransfer(_) => "layout",
+            Part::TakmSwitch { .. } => "takm_switch",
+            Part::EditorSelection { .. } => "editor_selection",
+            Part::WorkspaceSelection { .. } => "workspace_selection",
+            Part::FileClipboard { .. } => "file_clipboard",
+            Part::FolderScope { .. } => "folder_scope",
+            Part::EditorBatch { .. } => "editor_batch",
+            Part::Options { .. } => "options",
+            Part::Folders { .. } => "folders",
+            Part::Sort { .. } => "sort",
+            Part::TabSwitch { .. } => "tab_switch",
+            Part::TabRename { .. } => "tab_rename",
+            Part::TabMove { .. } => "tab_move",
+            Part::TabLifecycle { .. } => "tab_lifecycle",
+            Part::View { .. } => unreachable!("inner removes the view wrapper"),
+        };
+        (target, name)
+    }
 }
 
 /// The app's undo / redo history (never saved).
@@ -777,7 +832,7 @@ impl History {
     }
 
     /// The actions Ctrl+Z (`redo` false) or Ctrl+Y takes from, newest last.
-    pub(super) fn stack(&self, redo: bool) -> &Vec<Vec<Part>> { if redo { &self.redo } else { &self.undo } }
+    pub(in crate::app) fn stack(&self, redo: bool) -> &Vec<Vec<Part>> { if redo { &self.redo } else { &self.undo } }
 
     /// The stack a replayed action leaves and the one it goes to.
     pub(super) fn stacks(&mut self, redo: bool) -> (&mut Vec<Vec<Part>>, &mut Vec<Vec<Part>>) {
@@ -803,7 +858,7 @@ impl History {
         for part in self.undo.iter_mut().chain(&mut self.redo).flatten() {
             match part.inner_mut() {
                 Part::Frame { file, .. } | Part::Selection { file, .. } | Part::Comment { file, .. } if file == old => *file = new.to_path_buf(),
-                Part::MarkerEdit { file, patch } if file == old && edits_of.is_none_or(|id| patch.document_id() == id) => *file = new.to_path_buf(),
+                Part::MarkerEdit { file, patch, .. } if file == old && edits_of.is_none_or(|id| patch.document_id() == id) => *file = new.to_path_buf(),
                 _ => {}
             }
         }
@@ -892,15 +947,110 @@ impl History {
 }
 
 impl TakViewerApp {
-    pub(in crate::app) fn push_history(&mut self, parts: Vec<Part>) {
+    pub(in crate::app) fn remember_app_source(&mut self, part: &'static str, source: ActionSource) {
         if self.action_log.on() {
-            let logged: Vec<_> = parts.iter().filter(|part| !part.is_noop() && !self.log_gesture_covers(part))
-                .map(|part| part.action_log(self)).collect();
-            if let Some(part) = logged.first() {
-                let (kind, text) = part.kind_text();
-                self.log_history_parts(kind, text.to_owned(), logged);
+            self.action_log.origins.insert((None, part), Origin { source, control: None, already_logged: false });
+        }
+    }
+
+    pub(in crate::app) fn remember_view_source(&mut self, slot: usize, part: &'static str, source: ActionSource) {
+        if self.action_log.on() {
+            self.action_log.mark_motion(slot, part, source);
+            let target = (self.layout_tabs.active_id(), slot, self.views[slot].file_id);
+            self.action_log.origins.insert((Some(target), part), Origin { source, control: None, already_logged: false });
+        }
+    }
+
+    /// An agent can report its change immediately, even during playback. Keep it
+    /// in the same undo step when the comparison finally runs, without logging twice.
+    pub(in crate::app) fn remember_logged_source(&mut self, slot: usize, part: &'static str, source: ActionSource) {
+        if self.action_log.on() {
+            self.action_log.mark_motion(slot, part, source);
+            let target = (self.layout_tabs.active_id(), slot, self.views[slot].file_id);
+            self.action_log.origins.insert((Some(target), part), Origin { source, control: None, already_logged: true });
+        }
+    }
+
+    pub(in crate::app) fn remember_logged_app_source(&mut self, part: &'static str, source: ActionSource) {
+        if self.action_log.on() {
+            self.action_log.origins.insert((None, part), Origin { source, control: None, already_logged: true });
+        }
+    }
+
+    pub(in crate::app) fn remember_frame_source(&mut self, slot: usize, control: &'static str, source: ActionSource) {
+        if self.action_log.on() {
+            self.action_log.mark_motion(slot, "frame", source);
+            let target = (self.layout_tabs.active_id(), slot, self.views[slot].file_id);
+            self.action_log.origins.insert((Some(target), "frame"), Origin { source, control: Some(control), already_logged: false });
+        }
+    }
+
+    pub(in crate::app) fn clear_history_sources(&mut self) {
+        self.action_log.origins.clear();
+    }
+
+    pub(super) fn shortcut_pending(&self) -> bool {
+        self.action_log.origins.values().any(|origin| origin.source.named_shortcut())
+    }
+
+    pub(super) fn expire_compared_sources(&mut self) {
+        if self.action_log.origins.is_empty() { return; }
+        let tab = self.layout_tabs.active_id();
+        let frame_edit = self.frame_edit();
+        let marker_edit = self.marker_edit();
+        self.action_log.origins.retain(|(target, part), origin| {
+            let Some((owner, slot, id)) = *target else { return false };
+            let view = &self.views[slot];
+            owner == tab && id == view.file_id && (view.loading.is_some()
+                || (*part == "frame" && ((view.pb.playing && origin.already_logged) || frame_edit == Some((slot, id))))
+                || (*part == "selection" && marker_edit == Some((slot, id))))
+        });
+    }
+
+    pub(in crate::app) fn push_history_from(&mut self, source: ActionSource, parts: Vec<Part>) {
+        self.record_history(parts, Some(source), false);
+    }
+
+    pub(in crate::app) fn push_history(&mut self, parts: Vec<Part>) {
+        self.record_history(parts, None, false);
+    }
+
+    fn record_history(&mut self, parts: Vec<Part>, explicit: Option<ActionSource>, observed: bool) {
+        self.log_parts(&parts, explicit, observed);
+        self.keep_history(parts);
+    }
+
+    pub(super) fn log_parts(&mut self, parts: &[Part], explicit: Option<ActionSource>, observed: bool) {
+        if self.action_log.on() {
+            // Keep the undo step intact. Split only its output, preserving part order.
+            let mut groups: Vec<(Origin, Vec<LoggedPart>)> = Vec::new();
+            for part in parts {
+                let key = part.source_key(self);
+                let pending = self.action_log.origins.remove(&key);
+                if part.is_noop() || self.log_gesture_covers(part) { continue; }
+                if observed && pending.is_none() && matches!(part.inner(), Part::Frame { .. })
+                    && key.0.is_some_and(|(_, slot, _)| self.action_log.playback_moved(slot)) { continue; }
+                if observed && pending.as_ref().is_some_and(|origin| origin.already_logged) { continue; }
+                let origin = explicit.map(|source| Origin { source, control: None, already_logged: false }).or(pending)
+                    .unwrap_or_else(|| Origin {
+                        source: if observed { crate::model::action_source::unknown_source() } else { self.action_source() },
+                        control: None,
+                        already_logged: false,
+                    });
+                if groups.last().is_none_or(|(last, _)| *last != origin) {
+                    groups.push((origin, Vec::new()));
+                }
+                groups.last_mut().unwrap().1.push(part.action_log(self));
+            }
+            for (origin, logged) in groups {
+                let (kind, label) = logged[0].kind_text();
+                let text = origin.control.map_or_else(|| label.to_owned(), |name| format!("{name}: {label}"));
+                self.log_history_parts(origin.source, kind, text, logged);
             }
         }
+    }
+
+    pub(super) fn keep_history(&mut self, parts: Vec<Part>) {
         if parts.iter().all(Part::is_noop) { return; }
         self.history.seen += 1;
         #[cfg(test)]
@@ -934,18 +1084,18 @@ impl TakViewerApp {
 
     pub(super) fn log_history_replay(&self, parts: &[Part], redo: bool) {
         if self.action_log.on() {
-            self.log_history_parts(if redo { "redo" } else { "undo" }, if redo { "Redo" } else { "Undo" }.into(),
+            self.log_history_parts(self.action_source(), if redo { "redo" } else { "undo" }, if redo { "Redo" } else { "Undo" }.into(),
                 parts.iter().map(|part| part.action_log(self)).collect());
         }
     }
 
-    fn log_history_parts(&self, kind: &'static str, text: String, parts: Vec<LoggedPart>) {
+    fn log_history_parts(&self, source: ActionSource, kind: &'static str, text: String, parts: Vec<LoggedPart>) {
         let defer = parts.iter().any(|p| matches!(p, LoggedPart::DeletedComments { .. }));
         let details = move || json!({"parts": parts.into_iter().map(LoggedPart::into_json).collect::<Vec<_>>()});
         if defer {
-            self.log_deferred_action(kind, text, details);
+            self.log_deferred_action(source, kind, text, details);
         } else {
-            self.log_action(kind, text, details);
+            self.log_action_from(source, kind, text, details);
         }
     }
 

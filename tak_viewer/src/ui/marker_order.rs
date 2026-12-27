@@ -1,6 +1,8 @@
 //! Summary and entry point for the Labeling pane's Reorder mode.
 
 use super::theme;
+use super::action_queue::widget_source;
+use crate::model::action_source::{ActionSource, Via};
 use eframe::egui::{self, RichText, Ui};
 
 pub enum Action {
@@ -8,7 +10,7 @@ pub enum Action {
     UseFileOrder,
 }
 
-pub fn show(ui: &mut Ui, summaries: &[String], can_reset: bool) -> Option<Action> {
+pub fn show(ui: &mut Ui, summaries: &[String], can_reset: bool) -> Option<(Action, ActionSource)> {
     ui.separator();
     ui.label("Labeled marker order");
     let mut action = None;
@@ -19,11 +21,13 @@ pub fn show(ui: &mut Ui, summaries: &[String], can_reset: bool) -> Option<Action
         } else {
             ui.label(RichText::new(summaries.join(" · ")).color(theme::TEXT_DIM));
         }
-        if ui.button("Go to Labeling").clicked() {
-            action = Some(Action::GoToLabeling);
+        let button = ui.button("Go to Labeling");
+        if button.clicked() {
+            action = Some((Action::GoToLabeling, widget_source(&button, Via::Button)));
         }
-        if ui.add_enabled(can_reset, egui::Button::new("Use file order")).clicked() {
-            action = Some(Action::UseFileOrder);
+        let button = ui.add_enabled(can_reset, egui::Button::new("Use file order"));
+        if button.clicked() {
+            action = Some((Action::UseFileOrder, widget_source(&button, Via::Button)));
         }
     });
     action

@@ -163,7 +163,7 @@ pub struct Change {
     pub after: TypeList,
 }
 
-fn save(path: &Path, next: TypeList, expected: Option<&TypeList>) -> Result<Change, String> {
+pub(crate) fn save(path: &Path, next: TypeList, expected: Option<&TypeList>) -> Result<Change, String> {
     let error = |e| format!("Comment 종류를 저장할 수 없어요. ({e})");
     let dir = path
         .parent()
@@ -214,6 +214,7 @@ impl Store {
         let worker = thread::Builder::new()
             .name("comment-types".into())
             .spawn(move || {
+                let guard = path.parent().and_then(instances::shared_settings);
                 let publish = |event| {
                     if updates.send(event).is_ok() {
                         wake();
@@ -233,7 +234,11 @@ impl Store {
                     }
                     match requests.recv_timeout(CHECK_EVERY) {
                         Ok(request) => {
-                            let result = save(&path, request.next, request.expected.as_ref());
+                            let result = if guard.is_some() {
+                                save(&path, request.next, request.expected.as_ref())
+                            } else {
+                                Err("설정을 잠글 수 없어 Comment 종류를 저장하지 못했어요.".into())
+                            };
                             observed = None;
                             publish(Update::Saved(result));
                         }
@@ -335,6 +340,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ordinary_start_during_command_keeps_types_read_only_after_timeout() {
+        let dir = TempDir::new("comment_types_busy");
+        let data = Some(dir.as_path());
+        let lock = instances::exclusive(data).unwrap();
+        let registry = instances::registry_dir(data).unwrap();
+        let window = instances::register(Some(&registry), false).unwrap();
+        assert!(window.0.is_none() && window.1.is_some());
+        assert!(instances::register(Some(&registry), true).is_err());
+        let file = dir.join(FILE_NAME);
+        let store = Store::start(file.clone(), || {}).unwrap();
+        await_snapshot(&store, &TypeList::default());
+        drop(lock);
+        // PID registration still protects this window when the worker gave up.
+        assert!(instances::exclusive(data).is_err());
+        assert!(store.save(example("Busy"), None));
+        assert!(matches!(store.updates.recv_timeout(Duration::from_secs(5)), Ok(Update::Saved(Err(_)))));
+        assert!(!file.exists());
+        drop(store);
+        drop(window);
+        assert!(instances::exclusive(data).is_ok());
     }
 
     #[test]

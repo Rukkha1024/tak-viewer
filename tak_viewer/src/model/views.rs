@@ -3,7 +3,7 @@
 //! marker data, the editable document and Comments; each keeps its own frame and camera.
 //! A view may carry a second file laid over its 3D (`Overlay`, plan step 7): not a view of its
 //! own, it follows that view's frame and camera and is drawn as white rings only.
-//! `Spot` = where a file was being viewed (frame, camera, selected marker names, chosen force
+//! `Spot` = where a file was being viewed (frame, camera, selected markers, chosen force
 //! plate). The app keeps the latest `MAX_SPOTS` in the settings and puts a file back there when
 //! it is opened again.
 //! Layout of the views (which slots are on screen, where) is in `ui/dock.rs`.
@@ -18,7 +18,7 @@ pub use self::load::{CommentState, CommentsLoad, FirstPaint, LoadMsg, C3D_NO_COM
 #[cfg(test)]
 pub use self::load::HeldMarkers;
 pub use self::overlay::{overlay_mismatch, Overlay, OverlayLoad, FILE_SLOTS, OVERLAY_LIMIT};
-pub use self::selection::{recall, remember, Range, Restore, Selection, Spot};
+pub use self::selection::{recall, remember, MarkerIdentity, Range, Restore, Selection, Spot, UNCERTAIN_PICK};
 
 // Shared by the parts through `use super::*`. A name with one user is imported there.
 use crate::model::camera::{Camera, Preset};
@@ -144,12 +144,14 @@ pub enum Change {
 }
 
 pub struct View {
+    pub(crate) open_request: Option<crate::model::action_source::Request>,
     pub editor_revision: u64,
     #[cfg(test)]
     pub background_work_checks: std::cell::Cell<usize>,
     pub data: Option<Arc<ViewData>>,
     /// Optional, display-only anatomy supplied by the calibration/pose owner.
     pub anatomy: Option<crate::anatomy::SceneFrame>,
+    pub skeleton_choice: Option<(usize, String)>,
     shared_file: Option<SharedFile>,
     shared_generation: u64,
     /// Lazy, per-file marker document; preparing raw records never delays markers-first open.
@@ -163,6 +165,8 @@ pub struct View {
     shown_identity: Option<PathBuf>,
     /// Identity bound to an admitted primary read or shared-reader wait.
     pending_identity: Option<PathBuf>,
+    /// The incoming reader must not replace the displayed document's stamp on failure.
+    pending_source_stamp: Option<SourceStamp>,
     fresh_open_candidate: Option<RetainedDocument>,
     /// Typed remote address. The path inside ViewData is an opaque memory identity only.
     pub remote: Option<crate::storage::ssh::RemoteLocation>,
@@ -170,6 +174,8 @@ pub struct View {
     pub remote_loading: Option<(u64, crate::storage::ssh::RemoteLocation, PathBuf)>,
     /// Unique for each file shown in this app (egui ids, Labels reset, graph cache).
     pub file_id: usize,
+    // Save As rotates the public guard without changing the ID used by Comment queues.
+    pub live_binding: Option<(usize, usize)>,
     pub cam: Camera,
     pub follow_target: Option<Vec3>,
     pub pb: Playback,
@@ -199,6 +205,8 @@ pub struct View {
     /// Just shown (its spot, framing and Labels set by the app, not by a person): the undo
     /// history (`app/history/undo.rs`) takes it as it is once the framing is done (v0.16.0).
     pub fresh: bool,
+    pub pick_warning: bool,
+    pub restore_link: bool,
     /// The comment file of the file being opened, still coming (read after the markers).
     pub comments_rx: Option<Receiver<CommentsLoad>>,
     pub labels: LabelsState,
@@ -244,6 +252,8 @@ pub struct View {
     pub analog_ms: Option<f64>,
     /// Frame the whole take once the 3D size is known (new file without a remembered spot).
     pub fit_pending: bool,
+    /// User fit survives hidden tabs and the preview → full-data handoff.
+    pub(crate) fit_source: Option<crate::model::action_source::Request>,
     /// The camera that framed the local preview on screen, or that was left on a file with nothing
     /// to frame. Unmoved when the full motion arrives → framed once more. Unmoved when the file
     /// is left → not remembered.
@@ -270,11 +280,13 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         View {
+            open_request: None,
             editor_revision: 0,
             #[cfg(test)]
             background_work_checks: std::cell::Cell::new(0),
             data: None,
             anatomy: None,
+            skeleton_choice: None,
             shared_file: None,
             shared_generation: 0,
             edit_document: None,
@@ -284,6 +296,7 @@ impl Default for View {
             source_stamp: None,
             shown_identity: None,
             pending_identity: None,
+            pending_source_stamp: None,
             fresh_open_candidate: None,
             remote: None,
             remote_warning: None,
@@ -292,6 +305,7 @@ impl Default for View {
             local_stage_incomplete: false,
             remote_loading: None,
             file_id: 0,
+            live_binding: None,
             cam: Camera::default(),
             follow_target: None,
             pb: Playback::new(0, 0, 100.0),
@@ -305,6 +319,8 @@ impl Default for View {
             range: None,
             comments: CommentState::default(),
             fresh: false,
+            pick_warning: false,
+            restore_link: false,
             comments_rx: None,
             labels: LabelsState::default(),
             tracks: Default::default(),
@@ -334,6 +350,7 @@ impl Default for View {
             markers_ms: None,
             analog_ms: None,
             fit_pending: false,
+            fit_source: None,
             preview_fit: None,
             scene_rect: egui::Rect::NOTHING,
             graph_rect: None,
@@ -358,7 +375,8 @@ impl View {
     pub fn bound_identity(&self, path: &Path) -> Option<PathBuf> {
         if self.loading.as_ref().is_some_and(|(target, _)| target == path)
             || self.waiting_shared.as_deref() == Some(path) {
-            return self.pending_identity.clone().or_else(|| Self::stamp_identity(self.source_stamp.as_ref()));
+            let stamp = if self.local_stage_shown { &self.source_stamp } else { &self.pending_source_stamp };
+            return self.pending_identity.clone().or_else(|| Self::stamp_identity(stamp.as_ref()));
         }
         if self.path() == Some(path) {
             return if self.loading.is_some() || self.waiting_shared.is_some() {
@@ -395,6 +413,7 @@ impl View {
 
     pub fn fresh_open_source_stamp(&self) -> Option<SourceStamp> {
         self.fresh_open_candidate.as_ref().and_then(|candidate| candidate.source_stamp.clone())
+            .or_else(|| self.pending_source_stamp.clone())
     }
 
     /// Set only after starting the new load: every new load/cancellation clears an old candidate.
@@ -457,6 +476,11 @@ impl View {
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
+    pub fn live_file_id(&self) -> usize {
+        self.live_binding.filter(|(owner, _)| *owner == self.file_id)
+            .map_or(self.file_id, |(_, guard)| guard)
+    }
+
     pub fn document_id(&self) -> Option<DocumentId> {
         self.edit_document.as_ref()?.lock().ok().map(|doc| doc.id())
     }
@@ -482,9 +506,15 @@ impl View {
         };
         let mut restore = std::mem::take(&mut self.restore);
         self.cancel_load();
+        // A waiter can join a fresh reader of the same path. Only the original
+        // live document knows its editor UIDs. Otherwise use the saved Spot.
+        if !restore.edit_document.as_ref().is_some_and(|old| Arc::ptr_eq(old, &document)) {
+            restore.edit_selection = None;
+        }
         drop_later(restore.edit_document.replace(document));
         if restore.edit_selection.as_ref().is_some_and(|kept| kept.selected.iter().any(|uid| !data.markers.iter().any(|m| m.uid == *uid))) {
             restore.edit_selection = None;
+            restore.linked_pick = None;
         }
         self.restore = restore;
         self.source_stamp = stamp;
@@ -550,7 +580,18 @@ impl View {
             self.sync_shared_file(&shared);
             return true;
         }
-        let selection = self.uid_selection();
+        let spot = self.spot();
+        let mut lost_lock = false;
+        if let Some(old) = self.data.as_ref() {
+            if let Some(layout) = &mut self.graph.layout {
+                *layout = layout.remembered(old, self.graph.front);
+                layout.canonicalize(&data);
+            }
+            if let Some(lock) = self.graph_view.lock.take() {
+                self.graph_view.lock = lock.rebound(old, &data);
+                lost_lock = self.graph_view.lock.is_none();
+            }
+        }
         let frame = self.pb.frame;
         let plate_name = self.plate.and_then(|index| self.data.as_ref()?.plates.get(index).map(|plate| plate.name.clone()));
         self.cancel_load();
@@ -558,8 +599,14 @@ impl View {
         drop_later(Some(std::mem::replace(&mut self.filters,filters)));
         drop_later(self.edit_document.replace(document));
         self.edit_refresh = None;
-        self.edit_selection = Some(selection);
+        self.edit_selection = None;
         self.install_shared_data(data);
+        if let Some(spot) = spot { self.apply_spot_markers(&spot); }
+        if self.pick_warning {
+            self.armed_label = None;
+            self.labels.list_selection = Default::default();
+        }
+        self.pick_warning |= lost_lock;
         self.source_stamp = stamp;
         self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref());
         comments.install(&mut self.comments);
@@ -647,6 +694,20 @@ impl View {
             if let Some(id) = self.picked { self.select_comment(id); }
             self.comment_selection = selection;
         }
+    }
+
+    /// Hidden mirrors may still display an older failure after the writer has recovered.
+    pub fn comment_write_state(&self) -> (usize, Option<Instant>, Option<String>, u64) {
+        if let Some(shared) = &self.shared_file {
+            if let Ok(state) = shared.0.try_lock() {
+                if self.shared_generation != state.generation {
+                    let c = &state.comments;
+                    return (c.pending, c.pending_since, c.failed.clone(), c.list.revision());
+                }
+            }
+        }
+        let c = &self.comments;
+        (c.pending, c.pending_since, c.failed.clone(), c.list.revision())
     }
 
     pub fn sync_shared(&mut self) -> bool {
@@ -752,7 +813,17 @@ impl View {
     /// EDITORS row. Comments of a file on this computer are written at once and never mark it, a failed
     /// write is told in the status bar.
     pub fn unsaved(&self) -> bool {
-        self.marker_dirty() || (self.remote.is_some() && (self.comments.pending > 0 || self.comments.failed.is_some()))
+        self.marker_dirty() || self.unsaved_remote_comments()
+    }
+
+    fn unsaved_remote_comments(&self) -> bool {
+        self.remote.is_some() && (self.comments.pending > 0 || self.comments.failed.is_some())
+    }
+
+    /// Same title rule for a recording. Never wait on an editor to draw a frame.
+    pub(crate) fn try_unsaved(&self) -> Option<bool> {
+        if self.unsaved_remote_comments() { return Some(true); }
+        self.edit_document.as_ref().map_or(Some(false), |d| d.try_lock().ok().map(|doc| doc.is_dirty()))
     }
 
     /// The file on screen.
@@ -1053,6 +1124,7 @@ pub(crate) fn sample_restore(path: &str, marker: &str) -> Restore {
         spot: Some(Spot {
             path: path.into(), frame: 4, pivot: [0.0; 3], yaw: 0.75, pitch: 0.25, distance: 4.0, fov_y: 0.7,
             camera_mode: (Preset::Perspective, false), selected: vec![marker.into()], primary: Some(marker.into()), plate: None,
+            identities: vec![MarkerIdentity::Native { uid, parent: None, slot: None }],
         }),
         range: Some(Some((2, 6))),
         playback_controls: Some(playback.controls()),

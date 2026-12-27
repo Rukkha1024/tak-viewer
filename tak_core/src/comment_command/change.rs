@@ -83,9 +83,28 @@ pub(super) struct Receipt {
 impl Prepared<'_, Request> {
     fn plan_changes(&self, dry_run: bool) -> Result<Receipt, String> {
         let parsed = self.healthy_journal()?;
+        let mut plan = Receipt::plan(self.path.display().to_string(), &self.rows, &parsed, self.types, dry_run)?;
+        let file = fs::File::open(&self.actual).map_err(read_error)?;
+        let len = file.metadata().map_err(read_error)?.len();
+        if takm::v2::is_archive(&file, len).map_err(read_error)? {
+            let archive = takm::v2::Archive::open(&file, len).map_err(read_error)?;
+            plan.journal_used = Some(archive.journal().map_err(read_error)?.append_offset
+                - takm::v2_write::comment_header(archive.fixed_len()));
+        }
+        Ok(plan)
+    }
+
+    fn prepare_events(&self, plan: &mut Receipt, time: &str) -> Result<(), String> {
+        let label = comments::file_label(&self.path, self.before.0);
+        plan.prepare_events(time, label)
+    }
+}
+
+impl Receipt {
+    fn plan(file: String, rows: &[Request], parsed: &comments::Parsed, types: &TypeList, dry_run: bool) -> Result<Self, String> {
         let (live, sources) = parsed.comments_with_sources();
         let mut changes = Vec::new();
-        for (i, request) in self.rows.iter().enumerate() {
+        for (i, request) in rows.iter().enumerate() {
             let id = request.id;
             let error = |reason: &str| format!("{}번째 행: Comment {id} {reason}", i + 1);
             if live.id_is_ambiguous(id) {
@@ -101,7 +120,7 @@ impl Prepared<'_, Request> {
                 return Err(error("이전 내용과 새 내용이 같아요."));
             }
             let after = request.replacement.clone().map(|row| {
-                let mut comment = row.into_comment(id, self.types);
+                let mut comment = row.into_comment(id, types);
                 if comment.comment_type == before.comment_type {
                     comment.type_meaning.clone_from(&before.type_meaning);
                 }
@@ -112,17 +131,10 @@ impl Prepared<'_, Request> {
                 source_time: source.time.clone(), writer: comments::writer_of(source),
             });
         }
-        let file = fs::File::open(&self.actual).map_err(read_error)?;
-        let len = file.metadata().map_err(read_error)?.len();
-        let journal_used = if takm::v2::is_archive(&file, len).map_err(read_error)? {
-            let archive = takm::v2::Archive::open(&file, len).map_err(read_error)?;
-            Some(archive.journal().map_err(read_error)?.append_offset
-                - takm::v2_write::comment_header(archive.fixed_len()))
-        } else { None };
         Ok(Receipt {
-            file: self.path.display().to_string(),
+            file,
             changes,
-            journal_used, forward: Vec::new(), inverse: Vec::new(),
+            journal_used: None, forward: Vec::new(), inverse: Vec::new(),
             live_total: live.len(),
             fixed_unchanged: true,
             dry_run,
@@ -130,8 +142,8 @@ impl Prepared<'_, Request> {
         })
     }
 
-    fn prepare_events(&self, plan: &mut Receipt, time: &str) -> Result<(), String> {
-        let label = comments::file_label(&self.path, self.before.0);
+    fn prepare_events(&mut self, time: &str, label: String) -> Result<(), String> {
+        let plan = self;
         for change in &plan.changes {
             let after = change.after.as_ref();
             let mut event = Event::of(if after.is_some() { Kind::Edit } else { Kind::Delete },
@@ -159,6 +171,23 @@ impl Prepared<'_, Request> {
         Ok(())
     }
 
+}
+
+pub(super) fn remote(
+    file: String, rows: &[Value], take: &Take, parsed: &comments::Parsed,
+    kind: Kind, options: AddOptions, types: &TypeList, time: &str, label: String,
+) -> Result<(Receipt, Vec<Event>), String> {
+    let requests = validate(rows, take, kind, types)?;
+    let mut plan = Receipt::plan(file, &requests, parsed, types, options.dry_run)?;
+    plan.prepare_events(time, label)?;
+    if kind == Kind::Delete && !options.dry_run {
+        plan.live_total -= requests.len();
+    }
+    let events = std::mem::take(&mut plan.forward);
+    Ok((plan, events))
+}
+
+impl Prepared<'_, Request> {
     /// Append inverse events only for changes that reached disk. Never truncate a journal.
     fn write_changes(&self, plan: &mut Receipt, undo: bool) -> Result<usize, String> {
         let live = self.healthy_journal()?.comments();

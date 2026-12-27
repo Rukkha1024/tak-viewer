@@ -1,0 +1,214 @@
+//! Graph, plate and anatomy controls share the pane operations.
+use super::{flag, graph, index, pair, scalar, TakViewerApp};
+use crate::anatomy::panel::JointFocus;
+use crate::model::graph_cells::{self as cells, Cell, Layout};
+use graph::cells::Edit;
+#[cfg(test)]
+mod tests;
+impl TakViewerApp {
+    pub(super) fn hidden_structure_ids(&self) -> Vec<&str> {
+        let view = self.view();
+        let Some(scene) = view.anatomy.as_ref().filter(|a| a.file_id == view.file_id) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<_> = self.settings.scene.anatomy_display.hidden.iter()
+            .filter_map(|&i| scene.renderer.model.structures.get(i))
+            .map(|structure| structure.id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(super) fn display_control(&mut self, k: &str, s: &str) -> Result<(), String> {
+        let bad = || format!("이 화면에서 쓸 수 없는 값이에요. {k}={s}");
+        let slot = self.active;
+        if k == "values" && s != "auto" && !crate::ui::dock::graph_in_front(&self.dock) {
+            return Err("그래프 패널을 먼저 열어 주세요.".into());
+        }
+        let v = &mut self.views[slot];
+        let data = v.data.as_ref().ok_or_else(bad)?;
+        match k {
+            "joint" | "pick" | "expand" | "hide" | "search"
+                if !self.settings.scene.anatomy
+                    || !v.anatomy.as_ref().is_some_and(|scene| scene.file_id == v.file_id) => {
+                return Err("인체 모형을 먼저 표시해 주세요.".into());
+            }
+            "skeleton" if v.remote.is_none() => {
+                if s.is_empty() || data.take.assets.iter().filter(|a| a.name == s).count() != 1 {
+                    return Err(bad());
+                }
+                v.skeleton_choice = Some((v.file_id, s.into()));
+                self.restart_body_model(slot);
+            }
+            "lock" => {
+                let on = flag(s)?;
+                if on != v.graph_view.lock.is_some() {
+                    self.toggle_graph_lock(slot);
+                }
+                if self.views[slot].graph_view.lock.is_some() != on {
+                    return Err("그래프에 표시할 마커를 골라 주세요.".into());
+                }
+            }
+            "values" if s == "auto" => v.graph.reset_zoom(),
+            "values" if s.contains(',') => {
+                let (cell, rest) = pair(s)?;
+                let (lane, dy) = pair(rest)?;
+                let at = index(cell, cells::MAX_CELLS)?;
+                let lanes = v.graph.drawn_value_lanes(at);
+                if lanes == 0 {
+                    return Err(format!("이 칸에 확대할 그래프 선이 없어요. {s}"));
+                }
+                let lane = index(lane, lanes)?;
+                let delta = scalar(dy, -10000., 10000.)?;
+                v.graph
+                    .zoom_mut(at)
+                    .ok_or_else(bad)?
+                    .drag(lane, delta as f32);
+            }
+            "values" => {
+                if !(0..cells::MAX_CELLS).any(|at| v.graph.drawn_value_lanes(at) > 0) {
+                    return Err("지금 확대할 그래프 선이 없어요.".into());
+                }
+                v.graph.magnify(scalar(s, 1. / 64., 64.)?);
+            }
+            "lines" => {
+                let plate = v.plate.filter(|&p| p < data.plates.len())
+                    .ok_or("힘판을 먼저 골라 주세요.")?;
+                if data.analog_pending { return Err("힘판 자료를 읽고 있어요.".into()); }
+                let offer = graph::lanes::plate_offer(data, plate);
+                let mut bits = 0;
+                for name in s.split(',') {
+                    let i = graph::float::PLATE_LANES
+                        .iter()
+                        .position(|p| p.0 == name)
+                        .ok_or_else(bad)?;
+                    if !offer.has(i) { return Err(format!("이 힘판에는 {name} 선이 없어요.")); }
+                    bits |= 1 << i;
+                }
+                *self.settings.plate_channels.get_mut(slot).ok_or_else(bad)? =
+                    graph::float::LaneSet(bits);
+            }
+            "plate" => {
+                let target = if s == "off" {
+                    None
+                } else {
+                    Some(index(s, data.plates.len())?)
+                };
+                if target != v.plate {
+                    v.toggle_plate(target.or(v.plate).unwrap())
+                }
+            }
+            "layers" if s.len() == 4 && s.bytes().all(|b| matches!(b, b'0' | b'1')) => {
+                self.settings.scene.anatomy_display.layers =
+                    std::array::from_fn(|i| s.as_bytes()[i] == b'1');
+            }
+            "search" => self.anatomy.panel.search = s.into(),
+            "joint" => {
+                let focus = if s == "none" {
+                    None
+                } else {
+                    let (a, b) = pair(s)?;
+                    let f = JointFocus {
+                        reference: a.into(),
+                        moving: b.into(),
+                    };
+                    f.graph_joint().ok_or_else(bad)?;
+                    Some(f)
+                };
+                v.graph.joint_focus = focus.as_ref().and_then(JointFocus::graph_joint);
+                self.set_anatomy_joint_focus(focus);
+            }
+            "pick" | "expand" | "hide" => {
+                let c = &v
+                    .anatomy
+                    .as_ref()
+                    .ok_or("인체 모형을 먼저 표시해 주세요.")?
+                    .renderer
+                    .catalog;
+                match k {
+                    "expand" => {
+                        if !self.anatomy.panel.expand_named(c, s) {
+                            return Err(bad());
+                        }
+                    }
+                    "pick" => self.anatomy.panel.reveal(
+                        c,
+                        c.index(s)
+                            .and_then(|i| c.structure_pick(i))
+                            .ok_or_else(bad)?,
+                    ),
+                    _ if s == "none" => self.settings.scene.anatomy_display.show_all(),
+                    _ => {
+                        if s.split(',').any(|id| c.index(id).is_none()) {
+                            return Err(bad());
+                        }
+                        self.settings.scene.anatomy_display.hide_ids(c, s);
+                    }
+                }
+            }
+            "graph" | "list" | "shape" | "cell" | "enlarge" => {
+                let layout = v.graph.layout.as_ref();
+                let count = layout.map_or(0, |l| l.cells.len());
+                let edit = match k {
+                    "list" => Edit::List(flag(s)?),
+                    "shape" => {
+                        let (a, b) = pair(s)?;
+                        Edit::Reshape(index(a, cells::SIDE)? + 1, index(b, cells::SIDE)? + 1)
+                    }
+                    "cell" => {
+                        let (a, name) = pair(s)?;
+                        let at = index(a, count)?;
+                        if name == "close" {
+                            if layout.unwrap().cells[at].is_none() {
+                                return Err(format!("이미 빈 칸이에요. {a}"));
+                            }
+                            Edit::Close(at)
+                        } else {
+                            let i = crate::app::layout::live_view::unique_marker(data, name)?;
+                            Edit::Drop(
+                                at,
+                                vec![cells::marker_cell(data, i, Default::default())
+                                    .ok_or_else(bad)?],
+                            )
+                        }
+                    }
+                    "enlarge" => Edit::Enlarge(if s == "off" {
+                        None
+                    } else {
+                        let at = index(s, count)?;
+                        if layout.unwrap().cells.iter().flatten().count() < 2 {
+                            return Err("확대하려면 그래프가 두 칸 이상 필요해요.".into());
+                        }
+                        if layout.unwrap().cells[at].is_none() {
+                            return Err(bad());
+                        }
+                        Some(at)
+                    }),
+                    _ => match s {
+                        "channels" => Edit::Load(Layout::channels()),
+                        "combined" => Edit::Load(Layout::stacked(vec![Cell::Combined])),
+                        "tracks" => Edit::Load(Layout::stacked(vec![Cell::Tracks])),
+                        "plates"
+                            if data
+                                .devices
+                                .iter()
+                                .any(|d| d.plate.is_some() && !d.channels.is_empty()) =>
+                        {
+                            Edit::Load(Layout::plates(data))
+                        }
+                        "emg" => Edit::Fill(
+                            data.devices
+                                .iter()
+                                .position(|d| d.plate.is_none() && !d.channels.is_empty())
+                                .ok_or_else(bad)?,
+                        ),
+                        _ => return Err(bad()),
+                    },
+                };
+                v.graph.layout.get_or_insert_with(Layout::channels);
+                v.graph.apply(data, edit);
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+}

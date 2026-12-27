@@ -16,6 +16,22 @@ pub(in crate::app) enum PanelSetting {
     MaxFrequency(String),
 }
 
+#[cfg(test)]
+#[test]
+fn shown_06_rigid_body_title_keeps_the_parent_prefix() {
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    let mut take = crate::model::views::sample_take("group.takm", &["M"]);
+    let track = &mut take.trajectories[0];
+    track.kind = tak_core::tak::MarkerKind::OtherParent;
+    track.parent_uid = Some([17; 16]);
+    track.slot = Some(1);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[0].show(tak_core::view_data::ViewData::build(take), rx, 1, 1.0, 0.0);
+    app.refresh_marker_ui(0);
+    assert_eq!(app.marker_ui[0].labeling.groups[0].title, "Other Group 11111111");
+}
+
 impl TakViewerApp {
     pub(in crate::app) fn quick_label_available(&self, ctx: &egui::Context, slot: usize) -> bool {
         !self.views[slot].is_ssh_preview()
@@ -189,10 +205,8 @@ impl TakViewerApp {
                     GroupKind::AssetExtra => group.asset.and_then(|i| data.take.assets.get(i))
                         .map(|asset| format!("{} · Extra Markers", asset.name))
                         .unwrap_or_else(|| "Extra Markers".into()),
-                    GroupKind::OtherParent => asset_uid.map(|uid| format!("Other Parent {}", &tak_core::tak::uid_hex(&uid)[..8]))
-                        .unwrap_or_else(|| "Other Parent".into()),
                     GroupKind::Unknown => "Unknown Membership".into(),
-                    _ => group.title.clone(),
+                    _ => crate::ui::panels::group_title(group, asset_uid),
                 },
                 collapsed: view.labels.collapsed.contains(&(id as usize)),
                 labels: rows,
@@ -346,6 +360,7 @@ impl TakViewerApp {
             return;
         }
         self.observe(true);
+        self.remember_app_source("options", self.action_source());
         self.settings.marker_orders = orders;
         if clear_legacy {
             self.settings.marker_order.clear();
@@ -391,8 +406,8 @@ impl TakViewerApp {
         };
         self.marker_ui[slot].labeling.scroll_to = None;
         self.marker_ui[slot].labeling.scroll_to_track = None;
-        if let Some(action) = action {
-            self.labeling_action(ui.ctx(), slot, action);
+        if let Some((action, source)) = action {
+            self.with_source(source, |app| app.labeling_action(ui.ctx(), slot, action));
         }
     }
 
@@ -409,8 +424,8 @@ impl TakViewerApp {
             }
         }
         self.refresh_marker_ui(slot);
-        if let Some(action) = edit_tools::show(ui, &self.marker_ui[slot].tools) {
-            self.tools_action(ui.ctx(), slot, action);
+        if let Some((action, source)) = edit_tools::show(ui, &self.marker_ui[slot].tools) {
+            self.with_source(source, |app| app.tools_action(ui.ctx(), slot, action));
         }
     }
 

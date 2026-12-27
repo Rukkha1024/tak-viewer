@@ -84,7 +84,6 @@ impl TakViewerApp {
             dialog = dialog.set_directory(folder);
         }
         if let Some(still) = self.ask_for_static(dialog) {
-            self.log_action("static_pick", "Picked a static", || serde_json::json!({ "view": slot + 1, "file": take, "static": still }));
             self.choose_body_static(slot, still);
         }
     }

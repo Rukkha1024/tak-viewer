@@ -512,11 +512,34 @@ fn fixed_marker_follows_its_uid_after_an_edit() {
     let mut l = Layout::stacked(vec![heel.clone()]);
     l.canonicalize(&edited);
     assert_eq!(l.cells[0].as_ref().unwrap().saved_name(), "RHEE");
-    // Saved text has no UID: the next file is searched by name.
+    // Saved text keeps a file-scoped binding. The live UID is discarded.
     let saved: Cell = ron::from_str(&ron::to_string(&heel).unwrap()).unwrap();
     assert!(matches!(&saved, Cell::Marker { uid: None, .. }));
-    assert_eq!(edited.markers[saved.marker(&edited).unwrap()].name, "LHEE");
+    assert_eq!(saved.marker(&edited), Some(at));
 }
+#[test]
+fn v2c_12_graph_pins_and_overlay_never_choose_the_first_tie() {
+    let mut take = crate::model::views::sample_take("same.takm", &["Heel", "Heel"]);
+    in_group(&mut take, [90; 16], "Set", 0..2);
+    let data = ViewData::build(take.clone());
+    let pin = Layout::stacked(vec![mark(&data, 1, None), mark(&data, 0, None)]).remembered(&data, None);
+    let text = ron::to_string(&pin).unwrap();
+    assert!(!text.contains("same.takm"));
+    let pin: Layout = ron::from_str(&text).unwrap();
+    let mut lookup = MarkerLookup::default();
+    let shared = std::sync::Arc::new(data);
+    for (i, cell) in pin.cells.iter().flatten().enumerate() {
+        assert_eq!(lookup.find(&shared, 1, cell), Some(1 - i));
+    }
+    let old: Cell = ron::from_str(r#"Marker(name:"Heel",group:"Set",axes:7)"#).unwrap();
+    assert_eq!(old.marker(&shared), None);
+    assert_eq!(tak_core::view_data::same_name(&shared, 1, &shared), Some(1));
+    take.trajectories[1].uid = [77; 16];
+    let changed = ViewData::build(take);
+    assert_eq!(pin.loaded(&changed).cells[0].as_ref().unwrap().marker(&changed), None);
+    assert_eq!(tak_core::view_data::same_name(&shared, 1, &changed), None);
+}
+
 #[test]
 fn ambiguous_name_stays_unresolved() {
     let mut take = crate::model::views::sample_take("a", &["LHEE", "LHEE", "LHEE", "RHEE", "RHEE", "Loose"]);
@@ -525,7 +548,7 @@ fn ambiguous_name_stays_unresolved() {
     let data = std::sync::Arc::new(ViewData::build(take));
     let title = |i: usize| group_title(&data, i).to_owned();
     let find = |name: &str, group: &str| {
-        Cell::Marker { name: name.into(), group: group.into(), uid: None, axes: Axes::default() }.marker(&data)
+        Cell::Marker { name: name.into(), group: group.into(), uid: None, binding: None, axes: Axes::default() }.marker(&data)
     };
     assert_eq!(find("LHEE", &title(0)), Some(0), "group and name");
     assert_eq!(find("LHEE", "Other"), None);
@@ -534,7 +557,7 @@ fn ambiguous_name_stays_unresolved() {
     assert_eq!(find("Loose", ""), None, "an unlabeled marker is never found by name");
     assert_eq!(marker_cell(&data, 5, Axes::default()).unwrap().marker(&data), Some(5));
     let mut lookup = MarkerLookup::default();
-    let missing = Cell::Marker { name: "RHEE".into(), group: String::new(), uid: None, axes: Axes::default() };
+    let missing = Cell::Marker { name: "RHEE".into(), group: String::new(), uid: None, binding: None, axes: Axes::default() };
     assert_eq!((lookup.find(&data, 1, &missing), lookup.find(&data, 1, &missing)), (None, None));
     assert_eq!(lookup.scans, 1);
 }

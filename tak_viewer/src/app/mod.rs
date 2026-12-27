@@ -142,9 +142,12 @@ struct AppWindow {
     /// This window in the open-window list (`instances.rs`). None for command line runs.
     registration: Option<Registration>,
     control: Option<crate::platform::control::Inbox>,
+    live_open: Option<layout::LiveOpen>,
     registry_checked: Option<Instant>,
     /// Named-file launches read settings but never write back their temporary layout.
     settings_read_only: bool,
+    /// Failed recovery blocks only app.ron. Keep ordinary edit and command permissions.
+    settings_blocked: bool,
     launch: Option<window_launch::LaunchProgress>,
     failures: BTreeMap<(layout_tabs::TabId, usize), crate::platform::instances::WindowView>,
     /// Another viewer window is open: no periodic save; the last window to close saves.
@@ -259,7 +262,7 @@ pub struct TakViewerApp {
     editor_selection: crate::ui::explorer::open_editors::EditorSelection,
     editor_batch: editor_batch::EditorBatchState,
     /// A playback bar's comment request this frame: (view, what), applied after drawing.
-    deck_action: Option<(usize, DeckAction)>,
+    deck_action: Option<(usize, DeckAction, crate::model::action_source::ActionSource)>,
     /// `M` is being held: a comment from its start frame to the frame where it goes up.
     hold: Option<Hold>,
     /// Ctrl+Z / Ctrl+Y for every action, one history for the whole app (`app/history/undo.rs`, v0.16.0).
@@ -288,15 +291,15 @@ pub struct TakViewerApp {
     /// button until the next action elsewhere; and the type clicked on it this frame (applied
     /// after drawing).
     type_strip: Option<TypeStrip>,
-    strip_pick: Option<String>,
+    strip_pick: Option<(String, crate::model::action_source::ActionSource)>,
     /// Why a file could not be laid over a view (plain Korean) and when: shown in
     /// the status bar for a few seconds (`app/overlay/mod.rs`).
     overlay_note: Option<(String, f64)>,
     /// A click on a view's overlay name tag this frame: (view, which file, ✕), applied after
     /// drawing.
-    overlay_click: Option<(usize, usize, bool)>,
+    overlay_click: Option<(usize, usize, bool, crate::model::action_source::ActionSource)>,
     view_picks: overlay::ViewPicks,
-    apply_view_overlays: bool,
+    apply_view_overlays: Option<crate::model::action_source::ActionSource>,
     overlay_menu_shot: Option<egui::Pos2>,
     /// "`.takm`으로 저장" running in the background (`app/files/takm.rs`), one at a time.
     takm_job: Option<takm_save::Job>,
@@ -306,7 +309,7 @@ pub struct TakViewerApp {
     /// `Find in Folder…` search and its results (`app/files/file_ops.rs`).
     folder_find: Option<file_ops_app::FolderFind>,
     explorer_progress_read: Option<explorer_menu_app::ProgressRead>,
-    explorer_remote_saves: std::collections::VecDeque<crate::storage::ssh::RemoteLocation>,
+    explorer_remote_saves: std::collections::VecDeque<(crate::model::action_source::ActionSource, crate::storage::ssh::RemoteLocation)>,
     explorer_paste_seen: bool,
     /// Many TAK files saved as `.takm` one after another (`app/files/takm_batch.rs`).
     takm_batch: Option<takm_batch::Batch>,
@@ -346,13 +349,13 @@ pub struct TakViewerApp {
 }
 
 impl TakViewerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, auto: Option<AutoShot>, capture_plan: Option<CapturePlan>, startup: Option<Vec<StartupTab>>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, auto: Option<AutoShot>, capture_plan: Option<CapturePlan>, startup: Option<Vec<StartupTab>>, checked: settings::SettingsCheck) -> Self {
         #[cfg(windows)]
         if cc.gl.is_some() && auto.is_none() && capture_plan.is_none() {
             crate::anatomy::device_started();
         }
         let interactive = auto.is_none() && capture_plan.is_none();
-        let mut app = Self::build_window(&cc.egui_ctx, cc.storage, initial, auto, capture_plan, startup);
+        let mut app = Self::build_checked(&cc.egui_ctx, cc.storage, initial, auto, capture_plan, startup, checked);
         if interactive { app.window.control = Some(crate::platform::control::Inbox::start(&cc.egui_ctx)); }
         #[cfg(windows)] app.desktop_hover.set_window(cc);
         app
@@ -422,19 +425,40 @@ impl TakViewerApp {
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
         initial: Vec<PathBuf>,
+        auto: Option<AutoShot>,
+        capture_plan: Option<CapturePlan>,
+        startup: Option<Vec<StartupTab>>,
+    ) -> Self {
+        Self::build_checked(ctx, storage, initial, auto, capture_plan, startup, Ok(None))
+    }
+
+    fn build_checked(
+        ctx: &egui::Context,
+        storage: Option<&dyn eframe::Storage>,
+        initial: Vec<PathBuf>,
         mut auto: Option<AutoShot>,
         capture_plan: Option<CapturePlan>,
         startup: Option<Vec<StartupTab>>,
+        checked: settings::SettingsCheck,
     ) -> Self {
         let launch_started = startup.as_ref().map(|_| Instant::now());
         theme::install_fonts(ctx);
         theme::apply(ctx);
         // Only an explicit headless screenshot copy can override fresh settings.
         let no_persist = auto.is_some() || capture_plan.is_some();
+        let (saved, copy) = match checked {
+            Ok(Some(settings::SettingsFile::Loaded(saved))) => (Some(saved), Ok(None)),
+            copy => (None, copy),
+        };
+        let mut settings_blocked = false;
         let mut settings: Settings = if no_persist {
             auto.as_mut().and_then(|shot| shot.output.settings.take()).map(|s| *s).unwrap_or_default()
+        } else if let Some(saved) = saved {
+            *saved
         } else {
-            storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default()
+            let loaded = storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY));
+            settings_blocked = loaded.is_none() && storage.is_some_and(|s| s.get_string(eframe::APP_KEY).is_some());
+            loaded.unwrap_or_default()
         };
         settings.migrate();
         if crate::anatomy::driver::enabled() {
@@ -572,7 +596,7 @@ impl TakViewerApp {
             overlay_note: None,
             overlay_click: None,
             view_picks: Default::default(),
-            apply_view_overlays: false,
+            apply_view_overlays: None,
             overlay_menu_shot: None,
             takm_job: None,
             progress_job: None,
@@ -603,8 +627,10 @@ impl TakViewerApp {
             window: AppWindow {
                 registration: None,
                 control: None,
+                live_open: None,
                 registry_checked: None,
                 settings_read_only: startup.is_some(),
+                settings_blocked,
                 launch: None,
                 failures: BTreeMap::new(),
                 others_open: false,
@@ -648,6 +674,7 @@ impl TakViewerApp {
             app.overlay_args(ctx, &list);
         }
         if crate::anatomy::driver::panel_open() { app.show_pane(Pane::Anatomy); }
+        app.apply_settings_copy(copy);
         app
     }
 
@@ -741,6 +768,7 @@ impl eframe::App for TakViewerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_live_open(ctx);
         if let Some((batch, session)) = self.window.control.as_ref().and_then(|inbox| inbox.next()) {
             let now = ctx.input(|i| i.time);
             batch.apply(&session, self.window.settings_read_only, |id, kind, request| {
@@ -787,7 +815,7 @@ impl eframe::App for TakViewerApp {
 
     /// Only normal windows write the app's settings and eframe's UI memory.
     fn persist_egui_memory(&self) -> bool {
-        !self.no_persist && !self.window.settings_read_only
+        !self.no_persist && !self.window.settings_read_only && !self.window.settings_blocked
     }
 }
 

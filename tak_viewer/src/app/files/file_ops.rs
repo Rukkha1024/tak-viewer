@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use tak_core::take_paths;
 
 pub(in crate::app) struct Job {
+    request: crate::model::action_source::Request,
     rx: Receiver<Outcome>,
     /// None = a new change; Some(redo) = an undo (false) or redo (true) of `record`.
     replay: Option<bool>,
@@ -108,6 +109,9 @@ impl TakViewerApp {
             }
         };
         let record = match &work { Work::Undo(done) => Some(done.clone()), Work::Run(_) => None };
+        let request = self.action_request("file_request", "Change files", || serde_json::json!({
+            "files":files.iter().map(|path| action_queue::path_text(path)).collect::<Vec<_>>(), "redo": replay,
+        }));
         let started = work_queue::try_spawn("explorer-files", ctx, move || {
             // Check the entire batch before its first write. Path components include the file
             // itself and its ancestors, never a sibling with the same name prefix.
@@ -126,13 +130,15 @@ impl TakViewerApp {
             }
         });
         let Ok(rx) = started else {
+            self.action_log.result(&request, "file_result", "File operation could not start", ||
+                serde_json::json!({"failed":true}));
             self.takm_note = Some(("파일 작업을 시작할 수 없어요.".into(), now));
             return false;
         };
         if replay.is_none() {
             self.observe(true);
         }
-        self.file_job = Some(Job { rx, replay, record, name_edit: false, for_export: false, cut_clipboard: None });
+        self.file_job = Some(Job { request, rx, replay, record, name_edit: false, for_export: false, cut_clipboard: None });
         true
     }
 
@@ -152,6 +158,14 @@ impl TakViewerApp {
             }
             Err(TryRecvError::Disconnected) => Outcome { done: None, skipped: vec!["파일 작업이 끝나지 않았어요. 폴더를 확인해 주세요.".into()] },
         };
+        let request = job.request.clone();
+        self.with_result(&request, |app| app.finish_file_job(ctx, job, out));
+    }
+
+    fn finish_file_job(&mut self, ctx: &egui::Context, job: Job, out: Outcome) {
+        self.log_action("file_result", "Finished file operation", || serde_json::json!({
+            "done": out.done.as_ref().map(Done::label), "skipped": out.skipped,
+        }));
         if job.for_export {
             self.c3d_folder_made(&out);
             if out.done.is_none() { return; }
@@ -159,7 +173,7 @@ impl TakViewerApp {
         let now = ctx.input(|i| i.time);
         if let Some(done) = &out.done {
             if let Done::Moved(pairs) = done {
-                for (from, to) in pairs { self.explorer.selection.moved(from, to); }
+                self.explorer.selection.moved_files(pairs);
             }
             for dir in done.folders() {
                 self.workspace.relist(&dir);
@@ -206,7 +220,8 @@ impl TakViewerApp {
                     if cut_clipboard.is_some() { self.explorer.clipboard = None; }
                     self.push_history(vec![Part::Files(Arc::new(Change { done, cut_clipboard }))]);
                     self.history.merge_open = false;
-                    self.takm_note = Some((skipped.map_or_else(|| format!("{label} · Ctrl+Z"), |s| format!("{label} · Ctrl+Z · {s}")), now));
+                    let key = command_key!();
+                    self.takm_note = Some((skipped.map_or_else(|| format!("{label} · {key}+Z"), |s| format!("{label} · {key}+Z · {s}")), now));
                 } else if let Some(s) = skipped {
                     self.takm_note = Some((s, now));
                 }
@@ -217,11 +232,12 @@ impl TakViewerApp {
 
 /// `Find in Folder…`: every subfolder of `dir`, on a worker; the screen reads `found`.
 pub(in crate::app) struct FolderFind {
+    request: crate::model::action_source::Request,
     pub(in crate::app) dir: PathBuf,
     pub(in crate::app) needle: String,
-    rx: Option<Receiver<(Vec<PathBuf>, bool)>>,
-    /// Matching `.tak` / `.takm` files, sorted; `cut` = stopped at the cap.
-    pub(in crate::app) found: Vec<PathBuf>,
+    rx: Option<Receiver<(Vec<workspace::WsFile>, bool)>>,
+    /// Matching recordings in path order. Stop at the cap.
+    pub(in crate::app) found: Vec<workspace::WsFile>,
     pub(in crate::app) cut: bool,
 }
 
@@ -231,9 +247,19 @@ pub(in crate::app) const FIND_CAP: usize = 2000;
 impl TakViewerApp {
     pub(in crate::app) fn find_in_folder(&mut self, ctx: &egui::Context, dir: PathBuf, needle: String) {
         let (d, n) = (dir.clone(), needle.clone());
-        let rx = work_queue::spawn(ctx, move || crate::storage::file_ops::find_in_folder(&d, &n, FIND_CAP));
+        let rx = work_queue::spawn(ctx, move || {
+            let (paths, cut) = crate::storage::file_ops::find_in_folder(&d, &n, FIND_CAP);
+            let files = paths.into_iter().map(|path| {
+                let name = take_paths::file_name_or_path(&path);
+                let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+                // A scoped search has no live Progress reader.
+                workspace::WsFile { path, name, size, modified: None }
+            }).collect();
+            (files, cut)
+        });
         // A new search replaces the old one (its worker's answer is dropped).
-        self.folder_find = Some(FolderFind { dir, needle, rx: Some(rx), found: vec![], cut: false });
+        let request = self.action_request("folder_find", "Search folder", || serde_json::json!({"folder":action_queue::path_text(&dir)}));
+        self.folder_find = Some(FolderFind { request, dir, needle, rx: Some(rx), found: vec![], cut: false });
     }
 
     pub(in crate::app) fn poll_folder_find(&mut self) {
@@ -241,9 +267,11 @@ impl TakViewerApp {
         let Some(rx) = &find.rx else { return };
         match rx.try_recv() {
             Ok((found, cut)) => { find.found = found; find.cut = cut; find.rx = None; self.explorer.invalidate_rows(); }
-            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => { find.rx = None; self.explorer.invalidate_rows(); }
         }
+        self.action_log.result(&find.request, "folder_found", "Finished folder search", ||
+            serde_json::json!({"files":find.found.len(), "cut":find.cut}));
     }
 
     pub(in crate::app) fn folder_find_running(&self) -> bool {

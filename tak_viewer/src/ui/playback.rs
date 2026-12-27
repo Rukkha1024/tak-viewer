@@ -1,6 +1,8 @@
 //! Playback bar, one under each 3D view: timeline with the Comment band, buttons, frame and speed
 //! boxes, and the strip of Comment types over it. After the control deck of Motive 3's Edit mode.
 use super::theme;
+use super::action_queue::{seek_from, view_source, widget_source, text_source};
+use crate::model::action_source::{ActionSource, Via};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Id, Rect, RichText, Sense, Stroke, Ui};
 use tak_core::comments::Comments;
 use tak_core::frame_ranges::ordered_range;
@@ -20,7 +22,7 @@ pub const TIMELINE_H: f32 = SEEK_H + BAND_H;
 /// right edge (both zones, so a range lines up with the ticks).
 const TIMELINE_PAD: f32 = 6.0;
 /// Hover text of the band strip.
-const BAND_TIP: &str = "Drag to pick a range. Click or press Esc to clear.\nV / B sets the yellow start / end to this frame. [ / ] sets the green range.\nTap M to add a Comment for the range and picked markers.\nHold M during play to mark those frames.\nRight-click a Comment to delete it. Ctrl+Z / Ctrl+Y undo / redo.";
+const BAND_TIP: &str = concat!("Drag to pick a range. Click or press Esc to clear.\nV / B sets the yellow start / end to this frame. [ / ] sets the green range.\nTap M to add a Comment for the range and picked markers.\nHold M during play to mark those frames.\nRight-click a Comment to delete it. ", command_key!(), "+Z / ", command_key!(), "+Y undo / redo.");
 /// A comment block is at least this wide (a one-frame comment stays visible and clickable).
 pub const BLOCK_MIN_W: f32 = 4.0;
 /// Text on a comment block (dark on orange).
@@ -296,14 +298,15 @@ pub fn type_button(kind: &str, selected: bool) -> egui::Button<'_> {
 }
 
 /// Draw the strip and return the clicked type.
-pub fn type_strip<'a>(ui: &mut Ui, whole: Rect, buttons: &[Rect], now: &str, types: &'a tak_core::comment_types::TypeList) -> Option<&'a str> {
+pub fn type_strip<'a>(ui: &mut Ui, whole: Rect, buttons: &[Rect], now: &str, types: &'a tak_core::comment_types::TypeList) -> Option<(&'a str, ActionSource)> {
     ui.painter().rect_filled(whole, 4.0, theme::PANEL_BG);
     ui.painter().rect_stroke(whole, 4.0, Stroke::new(1.0_f32, theme::COMMENT));
     let mut picked = None;
     for (t, r) in types.names().zip(buttons) {
         let b = type_button(t, now == t).wrap_mode(egui::TextWrapMode::Truncate).min_size(r.size());
-        if ui.put(*r, b).clicked() {
-            picked = Some(t);
+        let response = ui.put(*r, b);
+        if response.clicked() {
+            picked = Some((t, widget_source(&response, Via::Button)));
         }
     }
     picked
@@ -344,6 +347,7 @@ pub struct CommentBar<'a> {
 pub struct DeckOut {
     /// Something for the app to do with comments.
     pub action: Option<DeckAction>,
+    pub action_source: Option<ActionSource>,
     pub working_range_error: Option<&'static str>,
 }
 
@@ -394,7 +398,7 @@ pub fn deck(
                             out.working_range_error = ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.add_enabled_ui(working_enabled, |ui| {
-                                        super::working_range::fields(ui, fields_id, pb, now)
+                                        super::working_range::fields(ui, fields_id, pb, now, slot)
                                     }).inner
                                 },
                             ).inner;
@@ -404,14 +408,15 @@ pub fn deck(
                 } else {
                     transport_narrow(ui, pb, slot, now, &comments.make, working_enabled)
                 };
-                if make {
+                if let Some(source) = make {
+                    out.action_source = Some(source);
                     out.action = Some(DeckAction::MakeComment);
                 }
             });
         });
         if !inline_fields && data.is_some() {
             out.working_range_error = ui.add_enabled_ui(working_enabled, |ui| {
-                super::working_range::fields(ui, fields_id, pb, now)
+                super::working_range::fields(ui, fields_id, pb, now, slot)
             }).inner;
         }
     });
@@ -458,7 +463,7 @@ fn timeline(
         if let Some(pos) = resp.interact_pointer_pos() {
             let before = pb.frame;
             pb.set_frame(frame_at(pos.x), now);
-            crate::ui::action_queue::ui_seek(ui.ctx(), slot, before, pb.frame, "Timeline", resp.dragged());
+            seek_from(ui.ctx(), widget_source(&resp, Via::Timeline), slot, before, pb.frame, "Timeline", resp.dragged());
         }
     }
     // Band strip: its own shade, the comment blocks, the range as a yellow dashed box with a
@@ -514,6 +519,7 @@ fn timeline(
     // Blocks take plain clicks and right clicks (added after the band, so they are on top for
     // clicks); a drag still goes to the band below them, which only they do not sense.
     let mut action = None;
+    let mut action_source = None;
     for (index, b) in blocks.iter().enumerate() {
         let r = block_rect(b);
         let block_resp = ui.interact(r, ui.id().with(("comment_block", slot, b.id)), Sense::click());
@@ -538,7 +544,7 @@ fn timeline(
                     ui.label(RichText::new(&c.text).italics());
                 }
                 let right = if comments.can_delete {
-                    "Right-click to delete. Ctrl+Z to undo."
+                    concat!("Right-click to delete. ", command_key!(), "+Z to undo.")
                 } else {
                     "이 파일의 Comment는 쓸 수 없어서 지울 수도 없어요 (상태 줄에 마우스를 올려 이유를 보세요)"
                 };
@@ -546,11 +552,16 @@ fn timeline(
             }
         });
         if block_resp.clicked() {
+            action_source = Some(widget_source(&block_resp, Via::Timeline));
             action = Some(DeckAction::GotoComment(b.id));
         }
         if block_resp.secondary_clicked() && comments.can_delete {
+            action_source = Some(widget_source(&block_resp, Via::Timeline));
             action = Some(DeckAction::DeleteComment(b.id));
         }
+    }
+    if band_resp.dragged() || band_resp.clicked() {
+        view_source(ui.ctx(), slot, "range", None, widget_source(&band_resp, Via::Timeline));
     }
     if band_resp.dragged() {
         // From the frame under the press to the frame under the pointer; the frame stays.
@@ -579,10 +590,8 @@ fn timeline(
     }
     // Ticks.
     let total = pb.last - pb.first;
-    let target = (bar.width() / 90.0).max(2.0) as i64;
-    let raw = (total / target).max(1);
-    let mag = 10i64.pow((raw as f64).log10().floor().max(0.0) as u32);
-    let step = [1, 2, 5, 10].iter().map(|k| k * mag).find(|s| *s >= raw).unwrap_or(10 * mag);
+    // The graph's full extent runs half a frame beyond each end.
+    let step = super::graph::frame_step(total as f64 + 1.0, bar.width()) as i64;
     let mut f = (pb.first + step - 1).div_euclid(step) * step;
     while f <= pb.last {
         let x = x_of(f);
@@ -594,19 +603,44 @@ fn timeline(
     let cx = x_of(pb.frame);
     p.line_segment([pos2(cx, rect.top()), pos2(cx, rect.bottom())], Stroke::new(2.0_f32, theme::TEXT));
     let strip = Rect::from_min_max(whole.left_bottom(), tracks.max);
-    super::working_range::strip(ui, strip, Id::new(("working_range_strip", slot, file_id)), pb, now, x_of, frame_at, working_enabled);
-    DeckOut { action, ..DeckOut::default() }
+    super::working_range::strip(ui, strip, Id::new(("working_range_strip", slot, file_id)), pb, now, x_of, frame_at, working_enabled, slot);
+    DeckOut { action, action_source, ..DeckOut::default() }
 }
 
 /// `Comment` button at the right end of a wide bar. True when pressed.
-fn comment_button(ui: &mut Ui, make: &Result<String, String>) -> bool {
+fn comment_button(ui: &mut Ui, make: &Result<String, String>) -> Option<ActionSource> {
     let button = egui::Button::new(RichText::new("Comment").size(13.0)).shortcut_text("M").min_size(vec2(30.0, 24.0));
     let resp = ui.add_enabled(make.is_ok(), button);
     let resp = match make {
         Ok(tip) => resp.on_hover_text(tip),
         Err(why) => resp.on_disabled_hover_text(why),
     };
-    pressed_even_dim(ui, &resp)
+    pressed_even_dim(ui, &resp).then(|| widget_source(&resp, Via::Button))
+}
+
+#[cfg(test)]
+#[test]
+fn shown_08_frame_numbers_use_graph_spacing_at_750_points() {
+    let mut take = crate::model::views::sample_take("frames.takm", &["M"]);
+    take.end_frame = 1696;
+    let data = ViewData::build(take);
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(750.0 + 2.0 * TIMELINE_PAD, 90.0));
+    let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            let mut comments = CommentBar {
+                list: &Comments::default(), blocks: &mut BlockCache::default(), make: Ok(String::new()),
+                can_delete: false, held: None, picked: None, draft: None,
+            };
+            timeline(ui, 0, &data, &mut Playback::new(0, 1696, 100.0), &mut None, None,
+                &mut HeatCache::default(), 1, 0.0, &mut comments, true);
+        });
+    });
+    let ticks: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.text().parse::<i64>().ok(),
+        _ => None,
+    }).collect();
+    assert_eq!(ticks, [0, 200, 400, 600, 800, 1000, 1200, 1400, 1600]);
 }
 
 /// A click on the `Comment` button, also when it is dim: the app then says why nothing happens
@@ -617,24 +651,30 @@ fn pressed_even_dim(ui: &Ui, resp: &egui::Response) -> bool {
 
 pub const SPEEDS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 
-fn btn(ui: &mut Ui, text: &str, tip: &str) -> bool {
-    ui.add(egui::Button::new(RichText::new(text).size(15.0)).min_size(vec2(30.0, 24.0))).on_hover_text(tip).clicked()
+fn btn(ui: &mut Ui, slot: usize, text: &str, tip: &'static str, part: &'static str) -> bool {
+    let response = ui.add(egui::Button::new(RichText::new(text).size(15.0)).min_size(vec2(30.0, 24.0))).on_hover_text(tip);
+    if response.clicked() {
+        view_source(ui.ctx(), slot, part, (part == "frame").then_some(tip), widget_source(&response, Via::Button));
+    }
+    response.clicked()
 }
 
 /// −1 · play / pause · +1 (both bar widths).
-fn step_buttons(ui: &mut Ui, pb: &mut Playback, now: f64, working_enabled: bool) {
-    if btn(ui, "◀", "Back 1 Frame (←)") {
+fn step_buttons(ui: &mut Ui, slot: usize, pb: &mut Playback, now: f64, working_enabled: bool) {
+    if btn(ui, slot, "◀", "Back 1 Frame (←)", "frame") {
         pb.step(-1, now);
     }
     let play = if pb.playing { "⏸" } else { "▶" };
-    if btn(ui, play, "Play / Pause (Space)") {
+    if btn(ui, slot, play, "Play / Pause (Space)", "playback") {
         pb.toggle(now);
     }
     let reverse = egui::Button::new("Reverse").selected(pb.reverse()).min_size(vec2(30.0, 24.0));
-    if ui.add_enabled(working_enabled, reverse).on_hover_text("Switch playback direction").clicked() {
+    let reverse = ui.add_enabled(working_enabled, reverse).on_hover_text("Switch playback direction");
+    if reverse.clicked() {
+        view_source(ui.ctx(), slot, "playback_controls", None, widget_source(&reverse, Via::Button));
         pb.set_reverse(!pb.reverse(), now);
     }
-    if btn(ui, "▶|", "Next Frame (→)") {
+    if btn(ui, slot, "▶|", "Next Frame (→)", "frame") {
         pb.step(1, now);
     }
 }
@@ -665,7 +705,7 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
             if let Ok(f) = text.trim().parse::<i64>() {
                 let before = pb.frame;
                 pb.set_frame(f, now);
-                crate::ui::action_queue::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", false);
+                seek_from(ui.ctx(), text_source(&resp), slot, before, pb.frame, "Frame field", false);
             }
         }
         ui.data_mut(|d| d.insert_temp(id, text));
@@ -690,7 +730,7 @@ fn frame_field(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
             let before = pb.frame;
             pb.playing = false;
             pb.set_frame(f, now);
-            crate::ui::action_queue::ui_seek(ui.ctx(), slot, before, pb.frame, "Frame field", true);
+            seek_from(ui.ctx(), widget_source(&resp, Via::TextField), slot, before, pb.frame, "Frame field", true);
         }
     }
     ui.label(RichText::new(format!("/ {}", pb.last)).color(theme::TEXT_DIM));
@@ -700,7 +740,10 @@ fn speed_box(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
     let mut speed = pb.speed;
     egui::ComboBox::from_id_salt(("speed", slot)).width(52.0).selected_text(format!("{speed}x")).show_ui(ui, |ui| {
         for s in SPEEDS {
-            ui.selectable_value(&mut speed, s, format!("{s}x"));
+            let choice = ui.selectable_value(&mut speed, s, format!("{s}x"));
+            if choice.changed() {
+                view_source(ui.ctx(), slot, "speed", None, widget_source(&choice, Via::List));
+            }
         }
     });
     if speed != pb.speed {
@@ -709,17 +752,17 @@ fn speed_box(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64) {
 }
 
 fn transport(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64, working_enabled: bool, inline_fields: bool) {
-    if btn(ui, "⏮", "First Frame (Home)") {
+    if btn(ui, slot, "⏮", "First Frame (Home)", "frame") {
         pb.step(i64::MIN / 2, now);
     }
-    if btn(ui, "⏪", "Back 10 Frames (↓)") {
+    if btn(ui, slot, "⏪", "Back 10 Frames (↓)", "frame") {
         pb.step(-10, now);
     }
-    step_buttons(ui, pb, now, working_enabled);
-    if btn(ui, "⏩", "Next 10 Frames (↑)") {
+    step_buttons(ui, slot, pb, now, working_enabled);
+    if btn(ui, slot, "⏩", "Next 10 Frames (↑)", "frame") {
         pb.step(10, now);
     }
-    if btn(ui, "⏭", "Last Frame (End)") {
+    if btn(ui, slot, "⏭", "Last Frame (End)", "frame") {
         pb.step(i64::MAX / 2, now);
     }
     ui.separator();
@@ -735,11 +778,11 @@ fn transport(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64, working_enab
 
 /// Narrow bar: −1 · play · +1 · frame on the left, speed and ⋯ (처음 · −10 · +10 · 끝 · time ·
 /// Comment) on the right. True when `Comment` was chosen in the ⋯ menu.
-fn transport_narrow(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64, make: &Result<String, String>, working_enabled: bool) -> bool {
-    step_buttons(ui, pb, now, working_enabled);
+fn transport_narrow(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64, make: &Result<String, String>, working_enabled: bool) -> Option<ActionSource> {
+    step_buttons(ui, slot, pb, now, working_enabled);
     frame_field(ui, pb, slot, now);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let made = more_menu(ui, pb, now, make);
+        let made = more_menu(ui, slot, pb, now, make);
         speed_box(ui, pb, slot, now);
         made
     })
@@ -748,11 +791,17 @@ fn transport_narrow(ui: &mut Ui, pb: &mut Playback, slot: usize, now: f64, make:
 
 /// ⋯ button (three painted dots: the font may not have "⋯") and its menu. True when its
 /// `Comment` item was chosen.
-fn more_menu(ui: &mut Ui, pb: &mut Playback, now: f64, make: &Result<String, String>) -> bool {
+fn more_menu(ui: &mut Ui, slot: usize, pb: &mut Playback, now: f64, make: &Result<String, String>) -> Option<ActionSource> {
     let button = egui::Button::new("").min_size(vec2(30.0, 24.0));
-    let mut made = false;
+    let mut made = None;
     let r = egui::menu::menu_custom_button(ui, button, |ui| {
-        let item = |ui: &mut Ui, text: &str, key: &str| ui.add(egui::Button::new(text).shortcut_text(key)).clicked();
+        let item = |ui: &mut Ui, text: &'static str, key: &str| {
+            let response = ui.add(egui::Button::new(text).shortcut_text(key));
+            if response.clicked() {
+                view_source(ui.ctx(), slot, "frame", Some(text), widget_source(&response, Via::Menu));
+            }
+            response.clicked()
+        };
         let mut step = None;
         if item(ui, "⏮  First Frame", "Home") {
             step = Some(i64::MIN / 2);
@@ -775,7 +824,7 @@ fn more_menu(ui: &mut Ui, pb: &mut Playback, now: f64, make: &Result<String, Str
             Err(why) => comment.on_disabled_hover_text(why),
         };
         if pressed_even_dim(ui, &comment) {
-            made = true;
+            made = Some(widget_source(&comment, Via::Menu));
             ui.close_menu();
         }
         if let Some(d) = step {

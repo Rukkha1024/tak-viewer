@@ -328,3 +328,28 @@ fn frame_cost_of_the_export_window() {
     let [closed, open] = &mut times;
     println!("closed median {:.3} ms, p95 {:.3} | open median {:.3} ms, p95 {:.3}", at(closed, 0.5), at(closed, 0.95), at(open, 0.5), at(open, 0.95));
 }
+
+#[test]
+fn shortcut_export_from_name_or_button_keeps_the_route_through_completion() {
+    for (by, via) in [("keyboard", "text_field"), ("mouse", "button")] {
+        let ctx = egui::Context::default();
+        let (dir, path, mut app) = opened(&ctx);
+        let _log = super::shortcut_routes::record(&ctx, &mut app, "export_routes");
+        window_at(&ctx, &mut app, vec![path], &dir);
+        if by == "keyboard" {
+            press(&ctx, &mut app, "walk.c3d");
+            run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
+        } else {
+            press(&ctx, &mut app, "Export");
+        }
+        assert!(app.c3d_window.is_none());
+        wait(&ctx, &mut app, |app| app.c3d_job.is_none());
+        let rows = super::shortcut_routes::finish(&mut app, false);
+        for kind in ["export_c3d", "export_c3d_done"] {
+            let row = rows.iter().find(|r| r["kind"] == kind).unwrap();
+            assert_eq!(row["source"]["by"], by);
+            assert_eq!(row["source"]["via"], via);
+            assert!(row["source"]["shortcut"].is_null());
+        }
+    }
+}

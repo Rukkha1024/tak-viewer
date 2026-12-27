@@ -5,6 +5,21 @@ use eframe::{App, Storage};
 use crate::command::window::StartupView;
 
 #[test]
+fn v2a_15_unreadable_settings_cannot_be_saved_without_a_copy() {
+    let mut storage = FileLike::default();
+    storage.kv.insert(eframe::APP_KEY.into(), "(speed:invalid".into());
+    let mut app = TakViewerApp::build(&egui::Context::default(), Some(&storage), vec![], None, None);
+    assert_eq!(app.settings.speed, Settings::default().speed);
+    // Closing a normal window calls save even with periodic saves disabled.
+    app.save(&mut storage);
+    storage.flush();
+    assert_eq!(storage.writes, 0, "closing must preserve the unreadable settings");
+    assert_eq!(storage.kv[eframe::APP_KEY], "(speed:invalid");
+    assert!(!app.persist_egui_memory());
+    assert_eq!(app.auto_save_interval(), Duration::MAX);
+}
+
+#[test]
 fn every_window_save_writes_the_file_even_without_changes() {
     // The last window to close must overwrite what another window saved before.
     let mut app = window_app();
@@ -122,8 +137,20 @@ fn only_window_saves_and_undoes_the_type_list_without_writing_app_ron() {
     run_frame(&ctx, &mut app, &[(ctrl(), Key::A)]);
     frame_with(&ctx, &mut app, vec![egui::Event::Text("Range bad X".into())]);
     assert!(!types_path.exists(), "draft changes stay in memory");
+    app.start_test_action_log(&ctx, dir.join("settings_log"));
     click(&mut app, "Save", 0);
     wait(&mut app);
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows: Vec<_> = std::fs::read_to_string(path).unwrap().lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()).collect();
+    let request = rows.iter().find(|r| r["kind"] == "comment_types_request").unwrap();
+    assert_eq!(request["source"]["by"], "mouse");
+    assert_eq!(request["source"]["via"], "button");
+    for kind in ["comment_types_saved", "comment_types"] {
+        let result = rows.iter().find(|r| r["kind"] == kind).unwrap();
+        assert_eq!(result["source"]["by"], "mouse");
+        assert_eq!(result["source"]["cause"], request["seq"]);
+    }
     let custom = comment_types::read(Some(&types_path)).types;
     assert_eq!(custom.names().collect::<Vec<_>>(), ["Range OK", "Range bad X", "Feet OK", "File OK"]);
     assert_eq!(custom.meaning("Feet OK"), Some("두 발이 정상이에요."));
@@ -264,4 +291,169 @@ fn settings_from_before_the_floating_graph_keep_hidden_panes_and_views() {
     let mut again = Settings { layout: Some(dock), layout_version: 4, ..back.clone() };
     let (dock, _) = again.take_layout();
     assert!(dock::has(&dock, Pane::Graph) && !again.graph_float, "graph in its pane, not floating");
+}
+
+fn settings_options(path: &Path, persist_window: bool) -> eframe::NativeOptions {
+    eframe::NativeOptions { persistence_path: Some(path.to_owned()), persist_window, ..Default::default() }
+}
+
+#[test]
+fn bundle1_actions_15_damaged_settings_log_one_notice_and_preserve_the_original() {
+    use crate::app::settings::SettingsFile;
+    for blocked in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = tak_core::test_support::TempDir::new("bundle1_settings");
+        let path = dir.join("app.ron");
+        let broken = "(speed:invalid,private_field:DO_NOT_RECORD";
+        let bytes = ron::to_string(&BTreeMap::from([(eframe::APP_KEY, broken)])).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        if blocked { std::fs::hard_link(&path, dir.join("other")).unwrap(); }
+        let mut options = settings_options(&path, true);
+        let checked = TakViewerApp::prepare_settings_copy(&mut options);
+        let retained = match &checked {
+            Ok(Some(SettingsFile::Copied(copy))) if !blocked => copy.clone(),
+            Err(original) if blocked => original.clone(),
+            _ => panic!("unexpected settings recovery, blocked={blocked}"),
+        };
+        let mut storage = FileLike::default();
+        storage.kv.insert(eframe::APP_KEY.into(), broken.into());
+        let mut app = TakViewerApp::build_checked(&ctx, Some(&storage), vec![], None, None, None, checked);
+        let message = app.notice.clone().unwrap();
+        assert!(message.contains(&retained.display().to_string()));
+        assert!(message.contains(if blocked { "저장하지 않아요" } else { "복사했어요" }));
+        let _log = super::shortcut_routes::record(&ctx, &mut app, "bundle1_settings_log");
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+        run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
+        assert!(app.notice.is_none());
+        app.save(&mut storage);
+        storage.flush();
+        assert_eq!(storage.writes, if blocked { 0 } else { 1 });
+        let rows = super::shortcut_routes::finish(&mut app, false);
+        let notices = rows.iter().filter(|r| r["kind"] == "notice" && r["details"]["data"]["channel"] == "notice")
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["details"]["data"]["notice"], message);
+        assert_eq!(notices[0]["source"]["actor"], "program");
+        let dismissals = rows.iter().filter(|r| r["kind"] == "escape" && r["details"]["data"]["window"] == "Notice")
+            .collect::<Vec<_>>();
+        assert_eq!(dismissals.len(), 1);
+        assert_eq!(dismissals[0]["source"]["shortcut"], Key::Escape.name());
+        assert!(!serde_json::to_string(&rows).unwrap().contains("DO_NOT_RECORD"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_to_string(retained).unwrap(), bytes);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn v2a_15_damaged_settings_get_one_exact_copy_before_saving() {
+    use crate::app::settings::SettingsFile;
+    let broken_app = ron::to_string(&BTreeMap::from([
+        (eframe::APP_KEY, "(speed:invalid"), ("other", "이 값도 보관"),
+    ])).unwrap();
+    for bytes in [b"".as_slice(), b"\xff{", br#"{"window":"old"}"#, broken_app.as_bytes()] {
+        let dir = tak_core::test_support::TempDir::new("settings_copy");
+        let path = dir.join("app.ron");
+        std::fs::write(&path, bytes).unwrap();
+        let mut options = settings_options(&path, true);
+        let checked = TakViewerApp::prepare_settings_copy(&mut options);
+        let Ok(Some(SettingsFile::Copied(copy))) = &checked else { panic!("missing copy of {bytes:?}") };
+        assert_eq!(copy.parent(), Some(dir.as_path()));
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let name = copy.file_name().unwrap().to_str().unwrap();
+        let time = name.strip_prefix("app_").unwrap().strip_suffix(".ron").unwrap();
+        let (day, clock) = time.trim_end_matches('Z').split_once('-').unwrap();
+        assert_eq!((day.len(), clock.len()), (8, 6));
+        assert!(day.bytes().chain(clock.bytes()).all(|b| b.is_ascii_digit()));
+        assert!(options.persist_window);
+        assert_eq!(options.persistence_path.as_ref(), Some(&path));
+        let location = copy.display().to_string();
+        let mut storage = FileLike::default();
+        storage.kv.extend(ron::de::from_bytes::<BTreeMap<String, String>>(bytes).unwrap_or_default());
+        let mut app = TakViewerApp::build_checked(
+            &egui::Context::default(), Some(&storage), vec![], None, None, None, checked,
+        );
+        assert_eq!(app.settings.speed, Settings::default().speed);
+        let notice = app.notice.take().unwrap();
+        assert!(notice.contains("복사했어요") && notice.contains(&location), "{notice}");
+        assert_eq!(app.auto_save_interval(), AUTO_SAVE);
+        for _ in 0..2 {
+            app.save(&mut storage);
+            storage.flush();
+        }
+        assert_eq!(storage.writes, 2);
+        assert!(eframe::get_value::<Settings>(&storage, eframe::APP_KEY).is_some());
+        assert!(app.notice.is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read(location).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn v2a_15_same_second_does_not_replace_an_earlier_copy() {
+    let dir = tak_core::test_support::TempDir::new("settings_same_second");
+    let path = dir.join("app.ron");
+    let copy = |bytes: &[u8]| crate::app::settings::copy_settings(&path, bytes, "20261227-094000").unwrap();
+    let before = copy(b"before");
+    let after = copy(b"after");
+    assert_eq!(after, dir.join("app_20261227-094000_2.ron"));
+    assert_eq!(std::fs::read(before).unwrap(), b"before");
+    assert_eq!(std::fs::read(after).unwrap(), b"after");
+}
+
+#[test]
+fn v2a_15_failure_disables_native_window_and_app_writes_through_exit() {
+    let dir = tak_core::test_support::TempDir::new("settings_unavailable");
+    let path = dir.join("app.ron");
+    let other = dir.join("other");
+    std::fs::write(&other, b"do not change").unwrap();
+    std::fs::hard_link(&other, &path).unwrap();
+    let mut options = settings_options(&path, true);
+    let checked = TakViewerApp::prepare_settings_copy(&mut options);
+    assert_eq!(checked.as_ref().err(), Some(&path));
+    assert!(!options.persist_window, "eframe saves geometry before App::save");
+    assert_eq!(options.persistence_path, Some(PathBuf::new()), "None would use personal settings");
+    let mut app = TakViewerApp::build_checked(&egui::Context::default(), None, vec![], None, None, None, checked);
+    assert!(!app.window.settings_read_only && !app.no_persist, "normal window still permits edits");
+    let notice = app.notice.take().unwrap();
+    assert!(notice.contains("저장하지 않아요") && notice.contains(&path.display().to_string()));
+    let mut storage = FileLike::default();
+    for other_open in [true, false] {
+        app.set_registration(None, other_open);
+        assert!(!app.persist_egui_memory());
+        assert_eq!(app.auto_save_interval(), Duration::MAX);
+        app.save(&mut storage);
+        storage.flush();
+    }
+    assert_eq!(storage.writes, 0);
+    assert!(app.notice.is_none());
+    assert_eq!(std::fs::read(path).unwrap(), b"do not change");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[test]
+fn v2a_15_first_start_old_settings_and_read_only_runs_make_no_copy() {
+    let dir = tak_core::test_support::TempDir::new("settings_normal");
+    let path = dir.join("app.ron");
+    let mut options = settings_options(&path, true);
+    let launch = |options: &mut eframe::NativeOptions| {
+        let checked = TakViewerApp::prepare_settings_copy(options);
+        TakViewerApp::build_checked(&egui::Context::default(), None, vec![], None, None, None, checked)
+    };
+    let fresh = launch(&mut options);
+    assert!(fresh.notice.is_none() && fresh.persist_egui_memory());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let old = ron::to_string(&BTreeMap::from([(eframe::APP_KEY, "(speed:0.75,)")])).unwrap();
+    std::fs::write(&path, old.as_bytes()).unwrap();
+    let loaded = launch(&mut options);
+    assert_eq!(loaded.settings.speed, 0.75);
+    assert!(loaded.notice.is_none() && loaded.persist_egui_memory());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    std::fs::write(&path, b"broken").unwrap();
+    let mut read_only = settings_options(&path, false);
+    assert!(matches!(TakViewerApp::prepare_settings_copy(&mut read_only), Ok(None)));
+    assert_eq!(read_only.persistence_path.as_ref(), Some(&path));
+    assert_eq!(std::fs::read(path).unwrap(), b"broken");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }

@@ -1,5 +1,7 @@
 //! Settings-only names. Draft text stays outside Settings until Enter/blur.
 use crate::model::graph_cells::ChannelNames;
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{text_source, widget_source};
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeMap;
 
@@ -9,7 +11,8 @@ struct Editor {
     drafts: BTreeMap<(String, usize), String>,
 }
 
-pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: &mut ChannelNames) {
+pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: &mut ChannelNames) -> Option<ActionSource> {
+    let mut source = None;
     let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("settings.channel_names"));
     for (device, channels) in names.iter() {
         let count = channels.keys().max().map_or(0, |n| n + 1);
@@ -20,7 +23,7 @@ pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: 
     ui.strong("Channel names");
     if catalog.is_empty() {
         ui.label("Open a file with analog devices");
-        return;
+        return None;
     }
     let id = ui.id().with("channel_name_editor");
     let mut editor = ui
@@ -71,6 +74,7 @@ pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: 
                             response.surrender_focus();
                         } else if enter || response.lost_focus() {
                             let value = draft.trim().to_owned();
+                            if current != value { source = Some(text_source(&response)); }
                             if value.is_empty() {
                                 if let Some(channels) = names.get_mut(&device) {
                                     channels.remove(&ci);
@@ -95,7 +99,9 @@ pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: 
                     }
                 });
         });
-    if ui.button("Reset").clicked() {
+    let reset = ui.button("Reset");
+    if reset.clicked() {
+        source = Some(widget_source(&reset, Via::Button));
         names.remove(&device);
         editor.drafts.retain(|(d, _), _| d != &device);
     }
@@ -105,4 +111,5 @@ pub fn show(ui: &mut Ui, mut catalog: BTreeMap<String, (String, usize)>, names: 
             .weak(),
     );
     ui.ctx().data_mut(|d| d.insert_temp(id, editor));
+    source
 }

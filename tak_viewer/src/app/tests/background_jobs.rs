@@ -24,7 +24,10 @@ fn explorer_jobs_answer_before_they_wake_the_window() {
     app.find_in_folder(&ctx, dir.to_path_buf(), "walk".into());
     assert_eq!(wakes.next(|| app.poll_folder_find()), None);
     assert!(!app.folder_find_running());
-    assert_eq!(app.folder_find.as_ref().unwrap().found, [dir.join("sub/walk.tak")]);
+    let found = &app.folder_find.as_ref().unwrap().found;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, dir.join("sub/walk.tak"));
+    assert_eq!(found[0].size, 1);
 
     let (ctx, wakes) = TestWakes::new();
     app.save_folder_takm(&ctx, dir.to_path_buf());

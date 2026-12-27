@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::action_source::By;
 use crate::model::folder_browser::Start;
 use crate::storage::folder_reader::tests::{write, Gate};
 use egui::{Event as Input, Modifiers, PointerButton, Pos2, Vec2};
@@ -8,7 +9,7 @@ use tak_core::test_support::TempDir;
 
 const OPEN: OpenTake = OpenTake { whole: (0, 1965), working: (100, 900), rate: 119.88 };
 
-struct Screen { ctx: egui::Context, window: Window, size: Vec2, texts: Vec<(String, Rect, Color32)>, frame: Rect, event: Option<Event>, time: f64 }
+struct Screen { ctx: egui::Context, window: Window, size: Vec2, texts: Vec<(String, Rect, Color32)>, frame: Rect, event: Option<(ActionSource, Event)>, time: f64 }
 
 impl Screen {
     /// A window at `Walk` with two walks, `Day 1`, and `count` files to write.
@@ -183,7 +184,7 @@ fn the_name_box_holds_the_final_name_and_never_a_taken_one() {
     screen.press_at(at, 1);
     screen.step(vec![Input::Text("x".into())]);
     screen.key(Key::Enter);
-    assert!(matches!(&screen.event, Some(Event::Export(chosen)) if chosen.names[0].contains('x')));
+    assert!(matches!(&screen.event, Some((source, Event::Export(chosen))) if *source == ActionSource::user(By::Keyboard, Some(Via::TextField)) && chosen.names[0].contains('x')));
 }
 
 #[test]
@@ -197,7 +198,7 @@ fn several_files_show_three_names_and_the_rest_on_a_click() {
     for k in 4..=12 { assert!(screen.find(&format!("walk_{k:02}.c3d")).is_some(), "{k}"); }
     screen.press("+9 more");
     screen.press("Export");
-    assert!(matches!(&screen.event, Some(Event::Export(chosen)) if chosen.names.len() == 12 && chosen.frames.is_none()));
+    assert!(matches!(&screen.event, Some((source, Event::Export(chosen))) if *source == ActionSource::user(By::Mouse, Some(Via::Button)) && chosen.names.len() == 12 && chosen.frames.is_none()));
     let few = Screen::ready(&TempDir::new("c3d_window_few"), 2, None);
     assert!(few.find("2 files").is_some() && few.texts.iter().all(|(text, ..)| !text.contains("more")));
 }
@@ -251,7 +252,12 @@ fn clicks_sort_the_list_open_folders_and_follow_the_path() {
     let row = screen.texts.iter().filter(|(text, ..)| text == "Day 1").map(|(_, rect, _)| rect.center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
     screen.press_at(row, 1);
     assert_eq!(screen.window.browser.here(), dir.join("Walk"));
+    crate::ui::action_queue::start_ui_queue(&screen.ctx);
     screen.press_at(row, 2);
+    let events = crate::ui::action_queue::drain_ui_queue(&screen.ctx);
+    assert!(events.iter().any(|event| matches!(event,
+        crate::ui::action_queue::UiAction::Event("c3d_folder", _, data, source)
+        if data["opened"] == true && *source == ActionSource::user(By::Mouse, Some(Via::List)))));
     screen.settle();
     assert_eq!(screen.window.browser.here(), dir.join("Walk/Day 1"));
     let step = screen.texts.iter().find(|(text, rect, _)| text == "Gait" && rect.top() < screen.frame.top() + 70.0).unwrap().1.center();

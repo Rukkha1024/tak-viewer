@@ -39,7 +39,8 @@ impl FileBase {
 }
 
 /// The state last recorded.
-pub(super) struct Base {
+#[derive(Clone)]
+pub(in crate::app) struct Base {
     pub(super) views: [Option<FileBase>; MAX_VIEWS],
     pub(super) layout: LayoutSnap,
     options: Options,
@@ -79,13 +80,30 @@ impl TakViewerApp {
         }
     }
 
-    /// End of every frame: record what a person changed (see the module text). Not while a
-    /// mouse button is down, a text field has the keyboard or a capture runs.
+    /// Only the recorder compares intermediate shortcuts during a drag.
+    /// Text fields and captures still defer all comparisons.
     pub(in crate::app) fn observe_frame(&mut self, ctx: &egui::Context) {
-        if self.capture.is_some() || ctx.input(|i| i.pointer.any_down()) || self.typing(ctx) {
+        if self.capture.is_some() || self.typing(ctx) {
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            if self.action_log.on() && self.shortcut_pending() && !self.no_persist
+                && !self.overlay_owner_scope && !self.history.quiet_all {
+                let held = self.action_log.held.take().or_else(|| self.history.base.clone());
+                if let Some(mut snapshot) = held {
+                    self.compare_for_log(&mut snapshot);
+                    self.action_log.held = Some(snapshot);
+                    self.expire_compared_sources();
+                }
+            }
             return;
         }
         self.observe(true);
+        // A no-op click must not label the next change to the same control. A playing
+        // frame and draft fields have not been compared yet, so keep those entries.
+        if self.action_log.on() {
+            self.expire_compared_sources();
+        }
     }
 
     /// Compare the state with the base; `record` = push what changed as actions (false = only
@@ -93,6 +111,7 @@ impl TakViewerApp {
     pub(in crate::app) fn observe(&mut self, record: bool) {
         if self.overlay_owner_scope { return; }
         let record = record && !self.no_persist;
+        let held = self.action_log.held.take();
         let Some(mut base) = self.history.base.take() else {
             self.history.base = Some(Box::new(self.base_now()));
             return;
@@ -111,6 +130,34 @@ impl TakViewerApp {
             self.history.base = Some(base);
             return;
         }
+        let quiet_layout = std::mem::take(&mut self.history.quiet_layout);
+        let separate = held.is_some();
+        if let Some(mut snapshot) = held.filter(|_| record && self.action_log.on()) {
+            self.compare_for_log_with_layout(&mut snapshot, quiet_layout);
+        }
+        let (files, app) = self.compare_base(&mut base, record, quiet_layout, false);
+        self.history.base = Some(base);
+        for parts in [files, app] {
+            if !separate { self.log_parts(&parts, None, true); }
+            self.keep_history(parts);
+        }
+    }
+
+    fn compare_for_log(&mut self, snapshot: &mut Base) {
+        self.compare_for_log_with_layout(snapshot, self.history.quiet_layout);
+    }
+
+    fn compare_for_log_with_layout(&mut self, snapshot: &mut Base, quiet_layout: bool) {
+        if snapshot.layout.tab != self.layout_tabs.active_id() {
+            *snapshot = self.base_now();
+            return;
+        }
+        let (files, app) = self.compare_base(snapshot, true, quiet_layout, true);
+        self.log_parts(&files, None, true);
+        self.log_parts(&app, None, true);
+    }
+
+    fn compare_base(&mut self, base: &mut Base, record: bool, quiet_layout: bool, logging_only: bool) -> (Vec<Part>, Vec<Part>) {
         let mut file_parts = Vec::new();
         let mut app_parts = Vec::new();
         // The document arrives after a markers-first open. `rebind_saved_history` tells by it
@@ -124,7 +171,6 @@ impl TakViewerApp {
         }
         let marker_edit = self.marker_edit();
         let frame_edit = self.frame_edit();
-        let quiet_layout = std::mem::take(&mut self.history.quiet_layout);
         let shape = dock::shape(&self.dock);
         let same_files = (0..MAX_VIEWS).all(|k| {
             let v = &self.views[k];
@@ -150,7 +196,7 @@ impl TakViewerApp {
             if v.fresh {
                 // Just shown with its spot / framing: taken as it is once the framing is done.
                 if !v.fit_pending {
-                    v.fresh = false;
+                    if !logging_only { v.fresh = false; }
                     base.views[k] = FileBase::of(v);
                 }
                 continue;
@@ -206,7 +252,7 @@ impl TakViewerApp {
                 let before = std::mem::replace(&mut b.cells, after.clone());
                 // The first arrangement of a file is no action, and not the user's choice.
                 if before.layout.is_some() {
-                    if record && before.layout != after.layout {
+                    if record && !logging_only && before.layout != after.layout {
                         graph_conveniences::remember(&mut self.settings, &mut self.graph_source, v);
                     }
                     parts.push(Part::GraphCells { file: b.file.clone(), before, after });
@@ -238,10 +284,7 @@ impl TakViewerApp {
                 app_parts.push(Part::Sort { before, after: self.comment_sort });
             }
         }
-        self.history.base = Some(base);
-        // What belongs to files first, then what belongs to the whole app.
-        self.push_history(file_parts);
-        self.push_history(app_parts);
+        (file_parts, app_parts)
     }
 
     /// A comment was added, edited or deleted in view `slot` (its line is on its way to the
@@ -267,14 +310,21 @@ impl TakViewerApp {
         }
         if !self.no_persist {
             let parts = parts.into_iter().map(|part| self.view_undo_part(slot, part)).collect();
-            self.push_history(parts);
+            // Selection and frame are companions of this commit, not separate input.
+            self.push_history_from(self.action_source(), parts);
         }
     }
 
     /// Publish a prepared marker edit as exactly one global history action. Stale/no-op jobs
     /// never call `History::push`; selection is carried inside the same patch.
     pub(in crate::app) fn commit_marker_edit(&mut self, slot: usize, patch: Arc<EditPatch>) -> Result<(), EditError> {
-        let result = self.commit_marker_edit_ref(slot, &patch);
+        self.commit_marker_edit_from(slot, patch, false)
+    }
+
+    pub(in crate::app) fn commit_marker_edit_from(
+        &mut self, slot: usize, patch: Arc<EditPatch>, by_command: bool,
+    ) -> Result<(), EditError> {
+        let result = self.commit_marker_edit_ref(slot, &patch, by_command);
         if result.is_err() {
             // A rejected worker result can own the last copy of full-length edited tracks.
             drop_later(Some(patch));
@@ -282,7 +332,7 @@ impl TakViewerApp {
         result
     }
 
-    fn commit_marker_edit_ref(&mut self, slot: usize, patch: &Arc<EditPatch>) -> Result<(), EditError> {
+    fn commit_marker_edit_ref(&mut self, slot: usize, patch: &Arc<EditPatch>, by_command: bool) -> Result<(), EditError> {
         let explicit_remote_probe=self.remote.write_probe && self.views.get(slot).is_some_and(|view|view.remote.is_some());
         if self.no_persist && !explicit_remote_probe && !self.label_shot_in_progress(slot)
             && !self.edit_benchmark_view(slot)
@@ -292,7 +342,7 @@ impl TakViewerApp {
         self.observe(true);
         let file = self.views.get(slot).and_then(View::path).ok_or(EditError::NotLoaded)?.to_path_buf();
         self.views[slot].apply_marker_patch(patch, true)?;
-        self.push_history(vec![self.view_undo_part(slot, Part::MarkerEdit { file, patch: patch.clone() })]);
+        self.push_history(vec![self.view_undo_part(slot, Part::MarkerEdit { file, patch: patch.clone(), by_command })]);
         self.observe(false);
         Ok(())
     }
@@ -330,4 +380,64 @@ impl TakViewerApp {
     pub(in crate::app) fn quiet(&mut self) {
         self.observe(false);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn late_compare_preserves_target_part_and_undo_boundary() {
+    use crate::model::action_source::{ActionSource, By, Via};
+    use serde_json::{json, Value};
+    let temp = tak_core::test_support::TempDir::new("late_compare");
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    for slot in 0..2 {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let view = &mut app.views[slot];
+        view.show(crate::model::views::sample_data("same.tak", &["M"]), rx, slot + 1, 1.0, 0.0);
+        view.fresh = false;
+        view.fit_pending = false;
+    }
+    app.quiet();
+    app.start_test_action_log(&ctx, temp.join("log"));
+    let mouse = ActionSource::user(By::Mouse, Some(Via::Button));
+    let key = ActionSource::user(By::Keyboard, Some(Via::TextField));
+    let pointer = |pressed| egui::RawInput {
+        events: vec![egui::Event::PointerButton {
+            pos: egui::pos2(40., 50.), button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    app.views[0].pb.frame = 4;
+    app.remember_frame_source(0, "Next frame", mouse);
+    app.views[0].range = Some((1, 3));
+    app.remember_view_source(0, "range", key);
+    app.views[1].pb.frame = 7;
+    app.remember_view_source(1, "frame", ActionSource::agent());
+    let seen = app.history.seen;
+    let _ = ctx.run(pointer(true), |ctx| app.observe_frame(ctx));
+    assert_eq!(app.history.seen, seen);
+    let _ = ctx.run(pointer(false), |ctx| {
+        app.with_source(ActionSource::program(), |app| app.observe_frame(ctx));
+    });
+    assert_eq!(app.history.seen, seen + 1);
+    assert!(app.history.undo.is_empty());
+    // Neither an already consumed hint nor a stale hint for a replaced file may win.
+    app.remember_view_source(1, "range", mouse);
+    app.views[1].file_id += 1;
+    app.quiet();
+    app.views[1].range = Some((2, 4));
+    app.views[0].pb.frame = 5;
+    app.observe(true);
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows = std::fs::read_to_string(path).unwrap().lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["kind"] == "frame" || v["kind"] == "range").collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0]["source"], json!(mouse));
+    assert!(rows[0]["text"].as_str().unwrap().starts_with("Next frame:"));
+    assert_eq!(rows[1]["source"], json!(key));
+    assert_eq!(rows[2]["source"], json!(ActionSource::agent()));
+    assert_eq!(rows[3]["source"]["actor"], "unknown");
+    assert_eq!(rows[3]["details"]["data"]["parts"].as_array().unwrap().len(), 2);
 }

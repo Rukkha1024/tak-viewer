@@ -47,10 +47,11 @@ fn export(args: &[String], resolve: fn(&str) -> PathBuf) -> Result<(Envelope<Vec
     for (source, name) in files.into_iter().zip(free_names(&dir, &wanted)) {
         let output = dir.join(name);
         let result = Source::read(&source).and_then(|take| {
+            let options = command.bounds.resolve(&command.options, take.take())?;
             if command.dry_run {
-                take.write(&command.options, &mut io::sink()).map(|report| (output.clone(), report))
+                take.write(&options, &mut io::sink()).map(|report| (output.clone(), report))
             } else {
-                take.save(&command.options, &output, Taken::Number)
+                take.save(&options, &output, Taken::Number)
             }
         });
         items.push(match result {

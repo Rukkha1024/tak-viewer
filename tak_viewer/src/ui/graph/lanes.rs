@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tak_core::comments::Comments;
 use tak_core::frame_ranges::merge;
-use tak_core::tak::MarkerKind;
+use tak_core::view_data::same_name;
 use tak_core::view_data::{DeviceView, ViewData, FZ_CHANNEL};
 
 /// Lanes of the selected markers' X / Y / Z graph, built once per (file, graphed markers)
@@ -19,6 +19,7 @@ use tak_core::view_data::{DeviceView, ViewData, FZ_CHANNEL};
 /// The visible graph builds all selected markers on a worker, then publishes them together.
 #[derive(Default)]
 pub struct LaneCache {
+    pub overlay_warning: bool,
     /// `--hover` / `--bench-hover` (agent only, v0.29.0): the graph is drawn as if the pointer
     /// were on this graphed marker's curve (its place in `graphed`), `graph::Drawn::set_hover_force`.
     pub hover_at: Option<usize>,
@@ -71,6 +72,7 @@ struct MarkerJob {
 }
 
 struct PreparedMarkers {
+    overlay_warning: bool,
     key: MarkerJobKey,
     lanes: Vec<Lane>,
     more: Vec<Vec<Lane>>,
@@ -79,19 +81,6 @@ struct PreparedMarkers {
     third: Vec<Vec<Lane>>,
     gaps: Vec<(i64, i64)>,
     names: Vec<String>,
-}
-
-/// The marker of `other` with the name of `data`'s marker `mi` (dashed lanes): none
-/// for an unlabeled marker (its name is no label) and none among `other`'s unlabeled ones; of
-/// several, the one in a group of the same title (the same asset), else the first.
-fn same_name(data: &ViewData, mi: usize, other: &ViewData) -> Option<usize> {
-    let m = &data.markers[mi];
-    if m.kind == MarkerKind::Unlabeled {
-        return None;
-    }
-    let found: Vec<usize> = (0..other.markers.len()).filter(|&k| other.markers[k].kind != MarkerKind::Unlabeled && other.markers[k].name == m.name).collect();
-    let title = &data.groups[m.group].title;
-    found.iter().copied().find(|&k| other.groups[other.markers[k].group].title == *title).or(found.first().copied())
 }
 
 impl LaneCache {
@@ -180,6 +169,7 @@ impl LaneCache {
                 let mut pair = None;
                 let mut more_pairs = Vec::new();
                 let mut third = Vec::new();
+                let mut overlay_warning = false;
                 for (index, &mi) in key.markers.iter().enumerate() {
                     if is_cancelled() {
                         return;
@@ -192,8 +182,12 @@ impl LaneCache {
                     }
                     for (slot, other) in overlays.iter().enumerate().filter_map(|(i, o)| Some((i, o.as_deref()?))) {
                         let shift = (data.start_frame - other.start_frame) as f64;
-                        let mut dashed = same_name(&data, mi, other)
-                            .map_or_else(Vec::new, |found| marker_lanes(other, found, key.axes));
+                        let matched = same_name(&data, mi, other);
+                        let marker = &data.markers[mi];
+                        let free = tak_core::tak::MarkerKind::Unlabeled;
+                        overlay_warning |= matched.is_none() && marker.kind != free
+                            && other.markers.iter().any(|m| m.kind != free && m.name == marker.name);
+                        let mut dashed = matched.map_or_else(Vec::new, |found| marker_lanes(other, found, key.axes));
                         for point in dashed
                             .iter_mut()
                             .flat_map(|lane| std::sync::Arc::make_mut(&mut lane.runs).iter_mut())
@@ -246,6 +240,7 @@ impl LaneCache {
                     names = names.into_iter().flat_map(|name| [name.clone(), name.clone(), name]).collect();
                 }
                 let _ = tx.send(PreparedMarkers {
+                    overlay_warning,
                     key,
                     lanes,
                     more,
@@ -264,6 +259,7 @@ impl LaneCache {
                 Ok(result) => {
                     self.async_job = None;
                     if self.async_key.as_ref() == Some(&result.key) {
+                        self.overlay_warning = result.overlay_warning;
                         let count = result.key.markers.len();
                         self.lanes = result.lanes;
                         self.gaps = result.gaps;

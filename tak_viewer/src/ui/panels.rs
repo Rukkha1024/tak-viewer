@@ -49,14 +49,7 @@ pub fn kind_label(kind: MarkerKind) -> &'static str {
 }
 
 pub(crate) fn gaps_text(fill_pct: f32) -> String {
-    let g = 100.0 - fill_pct;
-    if g <= 0.0 {
-        String::new()
-    } else if g < 0.5 {
-        "<1%".to_owned()
-    } else {
-        format!("{:.0}%", g)
-    }
+    super::labeling::coverage_text(100.0 - f64::from(fill_pct))
 }
 
 // ───────────────────────────── Labels ─────────────────────────────
@@ -274,6 +267,15 @@ pub(crate) fn label_cell(rect: Rect, column: usize, columns: usize) -> Rect {
 
 // ───────────────────────── Selected marker ─────────────────────────
 
+/// Keep the original group title for matching saved graphs and overlays.
+pub(crate) fn group_title(group: &tak_core::view_data::Group, parent: Option<tak_core::tak::Uid>) -> String {
+    if group.kind == GroupKind::OtherParent {
+        parent.map_or_else(|| "Other Group".into(), |uid| format!("Other Group {}", &uid_hex(&uid)[..8]))
+    } else {
+        group.title.clone()
+    }
+}
+
 /// Facts about the selected marker (its graph is `graph_pane`).
 pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeSet<usize>, primary: Option<usize>, measurement: Option<crate::ui::scene::measurement::Measurement>) -> Option<Action> {
     let Some(mi) = primary.filter(|m| *m < data.markers.len()) else {
@@ -309,10 +311,8 @@ pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeS
             tak_core::view_data::GroupKind::AssetExtra => group.asset
                 .and_then(|index| data.take.assets.get(index))
                 .map_or_else(|| "Extra Markers".to_owned(), |asset| format!("{} · Extra Markers", asset.name)),
-            tak_core::view_data::GroupKind::OtherParent => m.parent
-                .map_or_else(|| "Other Group".to_owned(), |uid| format!("Other Group {}", &uid_hex(&uid)[..8])),
             tak_core::view_data::GroupKind::Unknown => "Unknown Group".to_owned(),
-            _ => group.title.clone(),
+            _ => group_title(group, m.parent),
         };
         row(ui, "Group", group_name);
         row(ui, "slot", m.slot.map_or("-".into(), |s| s.to_string()));
@@ -322,13 +322,13 @@ pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeS
             row(ui, "Points / Gaps", "Loading…".into());
             row(ui, "Gaps / Longest", "Loading…".into());
         } else {
-            row(ui, "Points / Gaps", format!("{} / {}", m.n_samples, if m.gaps.is_empty() { "0%".into() } else { gaps_text(m.fill_pct) }));
+            row(ui, "Points / Gaps", format!("{} / {}", m.n_samples, gaps_text(m.fill_pct)));
             row(ui, "Gaps / Longest", format!("{} / {} frames", m.gaps.len(), m.max_gap));
         }
         match m.position(frame) {
             Some(p) => {
-                let scale = crate::ui::scene::measurement::DISPLAY_MM_PER_UNIT as f32;
-                row(ui, "X Y Z (mm)", format!("{:.2}  {:.2}  {:.2}", p.x * scale, p.y * scale, p.z * scale));
+                let [x, y, z] = tak_core::view_data::capture_xyz_mm([p.x, p.y, p.z]);
+                row(ui, "X Y Z (mm)", format!("{x:.2}  {y:.2}  {z:.2}"));
             }
             None => row(ui, "X Y Z", "No point at this frame".into()),
         }
@@ -337,8 +337,41 @@ pub fn selected_pane(ui: &mut Ui, data: &ViewData, frame: i64, selected: &BTreeS
 }
 
 /// GRAPH pane button: put the graph back over the 3D views (`ui/graph/float.rs`).
-pub(super) fn over_3d_button(ui: &mut Ui) -> bool {
-    ui.add(egui::Button::new(RichText::new("Float Graph").small()).small()).on_hover_text("Move Graph over 3D.").clicked()
+pub(super) fn over_3d_button(ui: &mut Ui) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new("Float Graph").small()).small()).on_hover_text("Move Graph over 3D.")
+}
+
+#[cfg(test)]
+#[test]
+fn shown_05_partial_tracks_never_look_empty_or_complete() {
+    for (present, missing) in [
+        (0.0, "100%"), (5.0 / 1697.0 * 100.0, ">99%"), (0.5, ">99%"),
+        (1.0, "99%"), (50.0, "50%"), (99.0, "1%"), (99.5, "<1%"), (99.9, "<1%"), (100.0, "0%"),
+    ] {
+        assert_eq!(gaps_text(present), missing, "{present}% present");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shown_05_one_point_in_a_long_take_is_still_present() {
+    let present = 100.0_f32 / 30_000_000.0;
+    assert_eq!(gaps_text(present), ">99%");
+    assert_eq!(gaps_text(0.0), "100%");
+}
+
+#[cfg(test)]
+#[test]
+fn shown_05_one_missing_frame_survives_rounded_frame_counts() {
+    let mut take = crate::model::views::sample_take("long.takm", &["partial", "full"]);
+    // An exact presence list avoids constructing millions of samples.
+    let end = 1_i64 << 24;
+    take.end_frame = end;
+    let data = ViewData::build_local_preview(take, 0, vec![vec![(0, end - 1)], vec![(0, end)]], false);
+    assert_eq!(data.markers[0].gaps, [(end, end)]);
+    assert!(data.markers[0].fill_pct < 100.0);
+    assert_eq!(gaps_text(data.markers[0].fill_pct), "<1%");
+    assert_eq!(gaps_text(data.markers[1].fill_pct), "0%");
 }
 
 #[cfg(test)]

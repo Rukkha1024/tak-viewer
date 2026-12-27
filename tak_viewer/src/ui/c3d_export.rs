@@ -1,6 +1,8 @@
 //! The `Export to C3D` window, 760 × 600: folder part above (`folder_browser.rs`), below it file
 //! names, buttons and four setting lines. In a low viewer only the two panes get shorter (user).
 
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{widget_source, text_source, ui_action_from};
 use crate::model::c3d_export::{first_options, first_range, Edge, OpenTake, Range};
 use crate::model::folder_browser::Browser;
 use crate::storage::file_ops::{check_name, Op};
@@ -103,7 +105,7 @@ fn frame_height(ctx: &egui::Context) -> f32 {
 /// Height of the two panes in a viewer area of this height.
 fn pane_height(area: f32, frame: f32) -> f32 { ((area - 2.0 * MARGIN).min(HEIGHT) - frame - TOP_H - LOWER).max(LEAST_PANES) }
 
-pub fn show(ctx: &egui::Context, area: Rect, window: &mut Window, locked: bool, picture: bool) -> (Option<Event>, Option<Rect>) {
+pub fn show(ctx: &egui::Context, area: Rect, window: &mut Window, locked: bool, picture: bool) -> (Option<(ActionSource, Event)>, Option<Rect>) {
     window.browser.poll();
     let frame = frame_height(ctx);
     let panes = pane_height(area.height(), frame);
@@ -122,14 +124,16 @@ pub fn show(ctx: &egui::Context, area: Rect, window: &mut Window, locked: bool, 
             ui.set_clip_rect(body.expand(2.0).intersect(ui.clip_rect()));
             let problem = window.name_problem();
             let upper = Rect::from_min_size(body.min, vec2(WIDTH, TOP_H + panes));
-            if let Some(op) = folders::show(ui, upper, &mut window.browser, problem.as_deref()) { event = Some(Event::MakeFolder(op)); }
+            if let Some((source, op)) = folders::show(ui, upper, &mut window.browser, problem.as_deref()) { event = Some((source, Event::MakeFolder(op))); }
             let lower = names(ui, Rect::from_min_size(pos2(body.left(), upper.bottom() + 8.0), vec2(WIDTH, 24.0)), window);
             event = event.take().or(lower);
             let line = upper.bottom() + 40.5;
             ui.painter().hline(body.x_range(), line, Stroke::new(1.0_f32, theme::GRAPH_SEP));
             settings(ui, Rect::from_min_max(pos2(body.left(), line + 8.5), body.max), window);
         });
-    if !open { event = Some(Event::Cancel); }
+    if !open {
+        event = Some((crate::ui::action_queue::window_close_source(ctx), Event::Cancel));
+    }
     (event, shown.map(|shown| shown.response.rect))
 }
 
@@ -143,10 +147,10 @@ fn text_button(ui: &Ui, rect: Rect, name: &str, on: bool, fill: Color32, color: 
 }
 
 /// File name or the names of several files, `Export` and `Cancel`.
-fn names(ui: &mut Ui, row: Rect, window: &mut Window) -> Option<Event> {
+fn names(ui: &mut Ui, row: Rect, window: &mut Window) -> Option<(ActionSource, Event)> {
     let y = row.center().y;
     let area = Rect::from_min_size(row.min + vec2(100.0, 0.0), vec2(518.0, row.height()));
-    let mut entered = false;
+    let mut entered = None;
     if window.single() {
         label(ui, row.left() + 88.0, y, "File name");
         ui.painter().rect_filled(area, 2.0, BOX);
@@ -155,8 +159,10 @@ fn names(ui: &mut Ui, row: Rect, window: &mut Window) -> Option<Event> {
         window.fill_name(typing);
         let response = field(ui, area.shrink2(vec2(8.0, 0.0)), id, &mut window.name, Color32::WHITE);
         if response.lost_focus() {
-            entered = ui.input(|i| i.key_pressed(Key::Enter));
-            if !entered { window.name_typed(); }
+            let source = text_source(&response);
+            if ui.input(|i| i.key_pressed(Key::Enter)) { entered = Some(source); }
+            else { window.name_typed(); }
+            ui_action_from(ui.ctx(), source, "c3d_name", "Committed C3D name", || serde_json::json!({"name": window.name}));
         }
     } else {
         label(ui, row.left() + 88.0, y, &format!("{} files", window.browser.wanted().len()));
@@ -166,10 +172,13 @@ fn names(ui: &mut Ui, row: Rect, window: &mut Window) -> Option<Event> {
     let on = window.can_export();
     let export = Rect::from_min_size(pos2(area.right() + 12.0, row.top()), vec2(60.0, row.height()));
     let (fill, color) = if on { (EXPORT, Color32::WHITE) } else { (EXPORT_OFF, OFF) };
-    let clicked = text_button(ui, export, "Export", on, fill, color).clicked();
-    let cancel = Rect::from_min_size(pos2(export.right() + 6.0, row.top()), vec2(50.0, row.height()));
-    if text_button(ui, cancel, "Cancel", true, BOX, theme::TEXT).clicked() { return Some(Event::Cancel); }
-    (on && window.browser.draft.is_none() && (clicked || entered)).then(|| Event::Export(window.chosen()))
+    let export = text_button(ui, export, "Export", on, fill, color);
+    let cancel = Rect::from_min_size(pos2(export.rect.right() + 6.0, row.top()), vec2(50.0, row.height()));
+    let cancel = text_button(ui, cancel, "Cancel", true, BOX, theme::TEXT);
+    if cancel.clicked() { return Some((widget_source(&cancel, Via::Button), Event::Cancel)); }
+    if !on || window.browser.draft.is_some() { return None; }
+    let source = export.clicked().then(|| widget_source(&export, Via::Button)).or(entered)?;
+    Some((source, Event::Export(window.chosen())))
 }
 
 /// At most three names, a numbered one white.
@@ -187,7 +196,11 @@ fn several_names(ui: &mut Ui, area: Rect, browser: &Browser) {
     if rest == 0 { return; }
     let link = words(ui.painter(), pos2(x, area.center().y), more, MORE);
     let response = ui.interact(link.expand(3.0), ui.id().with("more names"), Sense::click());
-    if response.clicked() { ui.memory_mut(|m| m.toggle_popup(more_list())); }
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(more_list()));
+        let open = ui.memory(|m| m.is_popup_open(more_list()));
+        ui_action_from(ui.ctx(), widget_source(&response, Via::Button), "c3d_names", "Toggled C3D names", || serde_json::json!({"open": open}));
+    }
     let below = response.with_new_rect(Rect::from_min_size(area.min - vec2(1.0, 0.0), vec2(area.width() + 2.0, area.height() + 1.0)));
     egui::popup::popup_below_widget(ui, more_list(), &below, egui::popup::PopupCloseBehavior::CloseOnClickOutside, |ui| {
         const ROW: f32 = 22.0;
@@ -229,12 +242,19 @@ fn choice(ui: &mut Ui, left: f32, row: Rect, name: &str, shown: &str, rows: impl
 }
 
 /// The small arrow after a changed value.
-fn reset(ui: &Ui, left: f32, row: Rect, name: &str, changed: bool) -> bool {
-    if !changed { return false; }
+fn reset(ui: &Ui, left: f32, row: Rect, name: &str, changed: bool) -> Option<Response> {
+    if !changed { return None; }
     let at = pos2(left + 8.0, row.center().y - 5.0);
     let response = ui.interact(Rect::from_min_size(at, vec2(12.0, 10.0)).expand(4.0), ui.id().with(("reset", name)), Sense::click());
     icon(ui.painter(), at, RESET, 1.1, if response.hovered() { Color32::WHITE } else { ICON });
-    response.on_hover_text("First value").clicked()
+    let response = response.on_hover_text("First value");
+    response.clicked().then_some(response)
+}
+
+fn option(response: &Response, via: Via, name: &str, value: impl serde::Serialize) {
+    let source = if via == Via::TextField && !response.dragged() { text_source(response) }
+        else { widget_source(response, via) };
+    ui_action_from(&response.ctx, source, "c3d_option", "Changed C3D option", || serde_json::json!({"option": name, "value": value}));
 }
 
 fn settings(ui: &mut Ui, area: Rect, window: &mut Window) {
@@ -257,28 +277,49 @@ fn settings(ui: &mut Ui, area: Rect, window: &mut Window) {
     name(ui, right, row, "Zero Based");
     let options = &mut window.options;
     if switch(ui, pos2(right, row.center().y), "Zero Based", options.zero_based) { options.zero_based ^= true; }
-    if reset(ui, right + 24.0, row, "Zero Based", options.zero_based != first.zero_based) { options.zero_based = first.zero_based; }
+    if let Some(button) = reset(ui, right + 24.0, row, "Zero Based", options.zero_based != first.zero_based) {
+        options.zero_based = first.zero_based;
+        option(&button, Via::Button, "Zero Based", options.zero_based);
+    }
 
     let row = line(2);
     name(ui, left, row, "Units");
     let end = choice(ui, left, row, "Units", options.units.label(), |ui| {
-        for units in Units::ALL { ui.selectable_value(&mut options.units, units, units.label()); }
+        for units in Units::ALL {
+            let row = ui.selectable_value(&mut options.units, units, units.label());
+            if row.changed() { option(&row, Via::List, "Units", units.label()); }
+        }
     });
-    if reset(ui, end, row, "Units", options.units != first.units) { options.units = first.units; }
+    if let Some(button) = reset(ui, end, row, "Units", options.units != first.units) {
+        options.units = first.units;
+        option(&button, Via::Button, "Units", options.units.label());
+    }
     name(ui, right, row, "Scale");
     let area = Rect::from_min_size(pos2(right, row.top()), vec2(40.0, row.height()));
-    ui.put(area, egui::DragValue::new(&mut options.scale).speed(0.01).range(0.001..=1000.0).min_decimals(2).max_decimals(4));
-    if reset(ui, area.right(), row, "Scale", options.scale != first.scale) { options.scale = first.scale; }
+    let scale = ui.put(area, egui::DragValue::new(&mut options.scale).speed(0.01).range(0.001..=1000.0).min_decimals(2).max_decimals(4));
+    if scale.changed() && (!scale.has_focus() || scale.dragged()) || scale.lost_focus() { option(&scale, Via::TextField, "Scale", options.scale); }
+    if let Some(button) = reset(ui, area.right(), row, "Scale", options.scale != first.scale) {
+        options.scale = first.scale;
+        option(&button, Via::Button, "Scale", options.scale);
+    }
 
     let row = line(3);
     name(ui, left, row, "X · Y · Z Axis");
     let mut x = left;
     for (k, name) in ["X Axis", "Y Axis", "Z Axis"].into_iter().enumerate() {
         let mut axis = options.axes[k];
-        x = choice(ui, x, row, name, axis.label(), |ui| for a in Axis::ALL { ui.selectable_value(&mut axis, a, a.label()); }) + 26.0;
+        let mut changed = None;
+        x = choice(ui, x, row, name, axis.label(), |ui| for a in Axis::ALL {
+            let pick = ui.selectable_value(&mut axis, a, a.label());
+            if pick.changed() { changed = Some(pick); }
+        }) + 26.0;
         set_axis(&mut options.axes, k, axis);
+        if let Some(pick) = changed { option(&pick, Via::List, "Axes", options.axes.map(Axis::label)); }
     }
-    if reset(ui, x - 26.0, row, "Axes", options.axes != first.axes) { options.axes = first.axes; }
+    if let Some(button) = reset(ui, x - 26.0, row, "Axes", options.axes != first.axes) {
+        options.axes = first.axes;
+        option(&button, Via::Button, "Axes", options.axes.map(Axis::label));
+    }
 }
 
 /// One end of the range. Files that are not open, and several files, give all their frames:
@@ -292,25 +333,39 @@ fn edge(ui: &mut Ui, left: f32, row: Rect, window: &mut Window, end: bool) {
     };
     let frame = |range: Range| { let (first, last) = range.frames(&open); if end { last } else { first } };
     let mut picked = None;
+    let mut change = None;
     let name = if end { "End Frame" } else { "Start Frame" };
     let mut x = choice(ui, left, row, name, now.label(end), |ui| {
         let number = Edge::Custom(frame(window.range));
         for (edge, chosen) in [(Edge::Take, now == Edge::Take), (Edge::Working, now == Edge::Working), (number, matches!(now, Edge::Custom(_)))] {
-            if ui.selectable_label(chosen, RichText::new(edge.label(end))).clicked() { picked = Some(edge); }
+            let item = ui.selectable_label(chosen, RichText::new(edge.label(end)));
+            if item.clicked() {
+                picked = Some(edge);
+                change = Some((item, Via::List));
+            }
         }
     });
     if let Edge::Custom(_) = now {
         let mut number = frame(window.range);
         let area = Rect::from_min_size(pos2(x + 8.0, row.top()), vec2(56.0, row.height()));
-        if ui.put(area, egui::DragValue::new(&mut number).range(open.whole.0..=open.whole.1)).changed() { picked = Some(Edge::Custom(number)); }
+        let input = ui.put(area, egui::DragValue::new(&mut number).range(open.whole.0..=open.whole.1));
+        if input.changed() { picked = Some(Edge::Custom(number)); }
+        if input.changed() && (!input.has_focus() || input.dragged()) || input.lost_focus() { change = Some((input, Via::TextField)); }
         x = area.right();
     } else {
         x = words(ui.painter(), pos2(x + 8.0, y), frame(window.range), theme::TEXT_DIM).right();
     }
     let first = first_range(Some(&open));
     let first = if end { first.end } else { first.start };
-    if reset(ui, x, row, name, now != first) { picked = Some(first); }
+    if let Some(button) = reset(ui, x, row, name, now != first) {
+        picked = Some(first);
+        change = Some((button, Via::Button));
+    }
     if let Some(edge) = picked { window.range.set(end, edge, &open); }
+    if let Some((response, via)) = change {
+        let range = window.range;
+        option(&response, via, name, (range.start.label(false), range.end.label(true), range.frames(&open)));
+    }
 }
 
 fn switch(ui: &Ui, left: egui::Pos2, name: &str, on: bool) -> bool {
@@ -320,6 +375,7 @@ fn switch(ui: &Ui, left: egui::Pos2, name: &str, on: bool) -> bool {
     ui.painter().rect_filled(rect, 6.0, Color32::from_rgb(0x1a, 0x1a, 0x1a));
     let knob = if on { (rect.right() - 6.0, theme::ACCENT) } else { (rect.left() + 6.0, theme::TEXT_DIM) };
     ui.painter().circle_filled(pos2(knob.0, rect.center().y), 4.0, knob.1);
+    if response.clicked() { option(&response, Via::Button, name, !on); }
     response.clicked()
 }
 

@@ -206,6 +206,39 @@ fn a_batch_brings_back_both_views_of_one_file_as_they_were() {
 }
 
 #[test]
+fn a_batch_closed_on_the_first_pose_keeps_its_state_in_another_slot() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("editor_batch_first_pose");
+    let (mut app, files) = overlay_app(&ctx, &dir, &["a.takm", "b.takm", "c.takm", "d.takm"]);
+    app.open_side(&ctx, files[2].clone());
+    arrive_all(&ctx, &mut app);
+    app.activate(0);
+    app.open(&ctx, files[1].clone());
+    let take = views::sample_take(files[1].to_str().unwrap(), &["M", "N"]);
+    app.views[0].hold_stage(tak_core::view_data::ViewData::build_ssh_first_pose(take, 0));
+    frame_with(&ctx, &mut app, vec![]);
+    let view = &mut app.views[0];
+    assert!(view.local_stage_visible() && view.loading.is_some());
+    view.select(1, false);
+    view.range = Some((2, 7));
+    view.pb.set_working_range(0, 8, 0.0);
+    view.cam.yaw += 0.7;
+    view.labels.list_selection[0].anchor = Some([1; 16]);
+    view.labels.linked_pick.track = Some([2; 16]);
+    let expected = seen(view);
+    app.observe(false);
+    for row in app.editor_rows().into_iter().filter(|row| row.path == files[1]) { app.editor_selection.selected.insert(row); }
+    app.close_selected_editors(&ctx);
+    app.open_side(&ctx, files[3].clone());
+    arrive_all(&ctx, &mut app);
+    app.reopen_layout_item_with_context(&ctx);
+    let slot = app.views.iter().position(|view| view.target() == Some(&files[1])).unwrap();
+    assert_ne!(slot, 0);
+    arrive(&ctx, &mut app, slot);
+    assert_eq!(seen(&app.views[slot]), expected);
+}
+
+#[test]
 fn a_file_closed_while_it_is_read_takes_nothing_from_the_one_shown_before() {
     let ctx = egui::Context::default();
     let dir = comment_dir("editor_batch_unread");

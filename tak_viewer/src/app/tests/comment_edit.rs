@@ -1,6 +1,47 @@
 use crate::app::*;
 use super::support::*;
 
+#[test]
+fn comment_edit_routes_survive_double_click_enter_click_away_and_escape() {
+    let ctx = egui::Context::default();
+    let dir = comment_dir("action_comment_cells");
+    two_comments_on_disk(&dir);
+    let mut app = comments_tab_app(&ctx, &dir, false);
+    app.start_test_action_log(&ctx, dir.join("comment_log"));
+    for (id, key) in [(1, Some(Key::Enter)), (2, None), (1, Some(Key::Escape))] {
+        let [_, _, cell, _] = cells_of(&ctx, &mut app, id);
+        double_click(&ctx, &mut app, cell);
+        frame_with(&ctx, &mut app, vec![]);
+        assert!(app.comment_edit.is_some());
+        frame_with(&ctx, &mut app, vec![egui::Event::Text("changed".into())]);
+        if let Some(key) = key {
+            run_frame(&ctx, &mut app, &[(Modifiers::NONE, key)]);
+        } else {
+            let [_, other, _, _] = cells_of(&ctx, &mut app, 1);
+            tap(&ctx, &mut app, other);
+        }
+        assert!(app.comment_edit.is_none());
+        until_saved(&ctx, &mut app);
+    }
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows: Vec<_> = std::fs::read_to_string(path).unwrap().lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .filter(|v| matches!(v["kind"].as_str(), Some("comment_edit_start" | "comment_edit" | "comment_edit_cancel")))
+        .collect();
+    let expected = [
+        ("comment_edit_start", "mouse", "list"), ("comment_edit", "keyboard", "text_field"),
+        ("comment_edit_start", "mouse", "list"), ("comment_edit", "mouse", "text_field"),
+        ("comment_edit_start", "mouse", "list"), ("comment_edit_cancel", "keyboard", "text_field"),
+    ];
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    for (row, (kind, by, via)) in rows.iter().zip(expected) {
+        assert_eq!(row["kind"], kind);
+        assert_eq!(row["source"]["by"], by);
+        assert_eq!(row["source"]["via"], via);
+        assert!(row["source"]["shortcut"].is_null());
+    }
+}
+
 /// One frame with these events and Shift held or not.
 fn frame_shift(ctx: &egui::Context, app: &mut TakViewerApp, events: Vec<egui::Event>, shift: bool) -> egui::FullOutput {
     let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 960.0));

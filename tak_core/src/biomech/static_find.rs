@@ -211,7 +211,7 @@ impl fmt::Display for StaticUnavailable {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoStatic => output.write_str("같은 날 static 파일이 없어요."),
-            Self::UnnamedTake => output.write_str("파일 이름에서 날짜와 사람을 찾을 수 없어요."),
+            Self::UnnamedTake => output.write_str("두 파일 이름 모두 날짜_사람_ 형식으로 시작해야 해요. 예를 들어 000001_tsta_처럼 써 주세요."),
             Self::RemoteTake => output.write_str("원격 파일은 static 파일을 직접 골라 주세요."),
             Self::CaptureDayMismatch(dates) => write!(output, "{dates}"),
         }

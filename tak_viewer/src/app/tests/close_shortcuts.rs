@@ -102,7 +102,7 @@ fn ctrl_w_respects_exact_modifiers_text_popup_comment_edit_and_held_m() {
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     assert_eq!(app.open_views(), vec![0, 1], "physical M still has priority");
     key_up(&ctx, &mut app, Key::M);
-    app.hold = Some(Hold { slot: 1, file_id: app.views[1].file_id, start: 0, markers: vec![], wraps: 0 });
+    app.hold = Some(Hold { source: crate::model::action_source::ActionSource::shortcut("M"), slot: 1, file_id: app.views[1].file_id, start: 0, markers: vec![], wraps: 0 });
     run_frame(&ctx, &mut app, &[(ctrl(), Key::W)]);
     assert_eq!(app.open_views(), vec![0, 1]);
     assert!(app.hold.is_some());

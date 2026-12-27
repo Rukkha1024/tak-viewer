@@ -6,7 +6,8 @@ mod replay;
 pub(in crate::app) use self::records::{EditorBatchArchive, History, Part, MAX_UNDO};
 
 // Shared by the parts through `use super::*`. A name with one user is imported there.
-use self::observe::Base;
+pub(in crate::app) use self::observe::Base;
+pub(in crate::app) use self::records::{SourceKey, Origin};
 use self::records::{Folders, LayoutSnap, Options, TabSnapshot};
 use super::action_log;
 use crate::app::*;

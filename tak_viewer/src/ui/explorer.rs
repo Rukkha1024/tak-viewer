@@ -3,6 +3,8 @@ pub mod open_editors;
 pub(crate) mod progress_mark;
 pub mod ssh;
 
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{path_text, widget_source, text_source, ui_action_from};
 use crate::model::views::MAX_VIEWS;
 use self::menu::{Command, Section};
 use crate::ui::input::select_all;
@@ -12,6 +14,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichTe
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tak_core::take_paths::file_size_mb as mb;
 
 mod interaction;
 pub use interaction::{Clipboard, EditKind, Selection};
@@ -68,6 +71,8 @@ pub struct ExplorerState {
     pub clipboard: Option<Clipboard>,
     pub focused_folder: Option<PathBuf>,
     pub scope: Option<PathBuf>,
+    /// A changed query can wait for the previous folder search to finish.
+    pub pending_search: Option<(String, ActionSource)>,
     pub focus_search: bool,
     disk_edit: Option<interaction::DiskEdit>,
     rows: Option<Arc<Rows>>,
@@ -88,6 +93,7 @@ pub struct ExplorerState {
     /// The OPEN EDITORS section above is folded (`explorer/open_editors.rs`; undo keeps it with the
     /// folders, like `section_collapsed`).
     pub editors_collapsed: bool,
+    pub folder_source: Option<ActionSource>,
     /// Goes up whenever `expanded` changes (`keep_watch`).
     folds_rev: u64,
     /// (workspace revision, `folds_rev`) when the watcher last got its folder set.
@@ -261,7 +267,7 @@ struct RowsKey {
 pub struct ScopedRows<'a> {
     pub dir: &'a Path,
     pub needle: &'a str,
-    pub found: &'a [PathBuf],
+    pub found: &'a [WsFile],
     pub running: bool,
     pub capped: bool,
 }
@@ -378,10 +384,10 @@ fn build_rows(key: RowsKey, ws: &Workspace, expanded: &HashSet<PathBuf>, scope: 
     edit: Option<interaction::RowEdit>) -> Arc<Rows> {
     let mut rows = if let Some(dir) = &key.scope {
         let scope = scope.filter(|scope| scope.dir == dir && scope.needle == key.needle);
-        let mut rows: Vec<_> = scope.into_iter().flat_map(|scope| scope.found).map(|path| {
-            let folder = path.parent().and_then(|parent| parent.strip_prefix(dir).ok())
+        let mut rows: Vec<_> = scope.into_iter().flat_map(|scope| scope.found).map(|file| {
+            let folder = file.path.parent().and_then(|parent| parent.strip_prefix(dir).ok())
                 .filter(|relative| !relative.as_os_str().is_empty()).map(|relative| relative.display().to_string());
-            Row::File { depth: 0, file: WsFile { path: path.clone(), name: crate::storage::file_ops::name_of(path), size: 0, modified: None }, folder }
+            Row::File { depth: 0, file: file.clone(), folder }
         }).collect();
         if rows.is_empty() || scope.is_some_and(|scope| scope.capped) {
             let text = match scope {
@@ -427,7 +433,7 @@ fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOpti
             let local = |p: &Path| !crate::storage::workspace::is_remote_root_key(p);
             let connected = |p: &Path| crate::storage::workspace::remote_address(p).is_some_and(|(root, _)| ws.remote_connected(&root.alias));
             return menu::batch(paths.len(),
-                paths.iter().filter(|p| menu::take(p) && (if local(p) { menu::may_write(p) } else { connected(p) })).count(),
+                menu::Conversions::workspace(ws, &paths).len(),
                 paths.iter().filter(|p| local(p)).count(),
                 paths.iter().any(|p| menu::takm(p) && (local(p) || connected(p))),
                 paths.iter().filter(|p| can_change_file(p, options.open_files)).count(),
@@ -554,23 +560,20 @@ fn row_button(ui: &Ui, row: Rect, right_offset: f32, id: egui::Id, icon: Icon) -
     resp
 }
 
-fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> bool {
+fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> Option<ActionSource> {
     let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.hovered() {
         ui.painter().rect_filled(r.shrink(1.0), 4.0, Color32::from_rgba_unmultiplied(0x5a, 0x5d, 0x5e, 0x50));
     }
     draw_icon(ui.painter(), r, icon, if enabled { ICON_FG } else { FG_DIM.gamma_multiply(0.6) });
-    resp.on_hover_text(tip).clicked()
-}
-
-fn mb(size: u64) -> String {
-    format!("{:.1} MB", size as f64 / 1_048_576.0)
+    let resp = resp.on_hover_text(tip);
+    resp.clicked().then(|| widget_source(&resp, Via::Button))
 }
 
 /// `current` = file of the active 3D view (blue row), `others` = files of the other views and the
 /// files laid over views (grey rows).
 pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[PathBuf], st: &mut ExplorerState,
-    ssh: &mut crate::storage::ssh::SshManager, options: MenuOptions<'_>) -> Option<WsAction> {
+    ssh: &mut crate::storage::ssh::SshManager, options: MenuOptions<'_>) -> Option<(ActionSource, WsAction)> {
     let mut action = None;
     // The pane below the OPEN EDITORS section (drawn first, `explorer/open_editors.rs`).
     let full = ui.available_rect_before_wrap();
@@ -619,6 +622,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
     );
     if hresp.clicked() {
         st.section_collapsed = !st.section_collapsed;
+        st.folder_source = Some(widget_source(&hresp, Via::Panel));
     }
     let hovered = hresp.hovered();
     hresp.on_hover_text(format!("Saved folders (max {MAX_ROOTS}).\nOpen a folder to see its files. Use ↻ to refresh SSH."));
@@ -629,17 +633,19 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         let full_tip = format!("{MAX_ROOTS}개가 다 찼어요. ✕로 하나 뺀 뒤 추가하세요.");
-        if icon_button(&mut child, Icon::AddFolder, if full_list { &full_tip } else { "Add Folder (Ctrl+Shift+O)" }, !full_list) {
-            action = Some(WsAction::PickFolder);
+        if let Some(source) = icon_button(&mut child, Icon::AddFolder, if full_list { &full_tip } else { concat!("Add Folder (", command_key!(), "+Shift+O)") }, !full_list) {
+            action = Some((source, WsAction::PickFolder));
         }
-        if icon_button(&mut child, Icon::Path, if full_list { &full_tip } else { "Add by Path (Ctrl+L)" }, !full_list) {
-            action = Some(WsAction::EnterPath);
+        if let Some(source) = icon_button(&mut child, Icon::Path, if full_list { &full_tip } else { concat!("Add by Path (", command_key!(), "+L)") }, !full_list) {
+            action = Some((source, WsAction::EnterPath));
         }
-        if icon_button(&mut child, Icon::Refresh, "Refresh Open Folders", true) {
+        if let Some(source) = icon_button(&mut child, Icon::Refresh, "Refresh Open Folders", true) {
             let dirs = expanded_dirs(ws, st, true);
             ws.refresh(&dirs);
+            ui_action_from(ui.ctx(), source, "workspace_refresh", "Refreshed open folders", || serde_json::json!({"folder_count": dirs.len()}));
         }
-        if icon_button(&mut child, Icon::CollapseAll, "Collapse All", true) {
+        if let Some(source) = icon_button(&mut child, Icon::CollapseAll, "Collapse All", true) {
+            st.folder_source = Some(source);
             st.expanded.clear();
             st.folds_rev += 1;
         }
@@ -658,14 +664,13 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                 ui.label(RichText::new("No saved folders").color(FG));
                 ui.label(RichText::new(format!("Add up to {MAX_ROOTS} folders.")).color(FG_DIM).small());
                 let w = (ui.available_width() - 20.0).max(120.0);
-                if ui
-                    .add(egui::Button::new(RichText::new("Add Folder").color(Color32::WHITE)).fill(BUTTON_BG).min_size(vec2(w, 26.0)))
-                    .clicked()
-                {
-                    action = Some(WsAction::PickFolder);
+                let add = ui.add(egui::Button::new(RichText::new("Add Folder").color(Color32::WHITE)).fill(BUTTON_BG).min_size(vec2(w, 26.0)));
+                if add.clicked() {
+                    action = Some((widget_source(&add, Via::Button), WsAction::PickFolder));
                 }
-                if ui.add(egui::Button::new(RichText::new("Add by Path").color(Color32::WHITE)).fill(BUTTON_BG).min_size(vec2(w, 26.0))).clicked() {
-                    action = Some(WsAction::EnterPath);
+                let button = ui.add(egui::Button::new(RichText::new("Add by Path").color(Color32::WHITE)).fill(BUTTON_BG).min_size(vec2(w, 26.0)));
+                if button.clicked() {
+                    action = Some((widget_source(&button, Via::Button), WsAction::EnterPath));
                 }
             });
         });
@@ -676,8 +681,9 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
     ui.add_space(4.0);
     if let Some(dir) = &st.scope {
         let chip = format!("in {} ×", folder_name(dir));
-        if ui.add(egui::Button::new(RichText::new(chip).size(11.0))).clicked() {
-            action = Some(WsAction::Scope(None));
+        let button = ui.add(egui::Button::new(RichText::new(chip).size(11.0)));
+        if button.clicked() {
+            action = Some((widget_source(&button, Via::Button), WsAction::Scope(None)));
         }
     }
     ui.horizontal(|ui| {
@@ -685,9 +691,12 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
         let w = ui.available_width() - 8.0;
         egui::Frame::none().fill(INPUT_BG).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
             let response = ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Find Files").frame(false).desired_width(w - 12.0));
+            if response.changed() && st.scope.is_some() {
+                st.pending_search = Some((st.filter.clone(), text_source(&response)));
+            }
             if std::mem::take(&mut st.focus_search) { response.request_focus(); }
             if response.lost_focus() {
-                crate::ui::action_queue::ui_action(ui.ctx(), "search", "Committed file search", ||
+                ui_action_from(ui.ctx(), text_source(&response), "search", "Committed file search", ||
                     serde_json::json!({"query": st.filter, "folder": st.scope.as_deref().map(crate::ui::action_queue::path_text)}));
             }
         });
@@ -698,7 +707,11 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
     if action.is_none() {
         if let Some(dir) = &st.scope {
             if options.scoped.as_ref().is_none_or(|scope| scope.dir != dir || (!scope.running && scope.needle != needle)) {
-                action = Some(WsAction::Search(dir.clone(), needle.clone()));
+                let source = st.pending_search.take().filter(|(query, _)| *query == st.filter)
+                    .map_or_else(ActionSource::program, |(_, source)| source);
+                action = Some((source, WsAction::Search(dir.clone(), needle.clone())));
+            } else if options.scoped.as_ref().is_some_and(|scope| scope.needle == needle) {
+                st.pending_search = None;
             }
         }
     }
@@ -735,7 +748,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
     // Raw events: Escape counts even if another handler consumed the key.
     let esc = ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. })));
     st.progress.show();
-    area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+    let list = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
         for row in &rows[range] {
             // File rows can also be dragged onto a 3D view.
             let depth = row.depth();
@@ -800,6 +813,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             st.rename_started = false;
                         } else if !focused {
                             rename_done = Some((path.clone(), (!esc).then(|| buf.clone())));
+                            if !esc { st.folder_source = Some(text_source(&edit)); }
                         }
                     } else {
                         let buttons = if remote.is_some() { 72.0 } else { 50.0 };
@@ -816,16 +830,22 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             p.with_clip_rect(rect).text(pos2(rect.right() - buttons - 1.0, rect.center().y), Align2::RIGHT_CENTER, "not connected", FontId::proportional(11.0), FG_DIM);
                         }
                         let x = row_button(ui, rect, 14.0, egui::Id::new(("ws_remove_root", path)), Icon::Remove);
-                        if x.on_hover_text("Remove from Workspace").clicked() {
+                        let x = x.on_hover_text("Remove from Workspace");
+                        if x.clicked() {
+                            st.folder_source = Some(widget_source(&x, Via::Button));
                             remove = Some(path.clone());
                         }
                         let pen = row_button(ui, rect, 36.0, egui::Id::new(("ws_rename_root", path)), Icon::Rename);
-                        if pen.on_hover_text("Change the name shown here.").clicked() {
+                        let pen = pen.on_hover_text("Change the name shown here.");
+                        if pen.clicked() {
+                            ui_action_from(ui.ctx(), widget_source(&pen, Via::Button), "workspace_rename", "Opened folder label editor", || serde_json::json!({"path": path_text(path)}));
                             rename_start = Some(path.clone());
                         }
                         if remote.is_some() {
                             let refresh = row_button(ui, rect, 58.0, egui::Id::new(("ws_refresh_remote", path)), Icon::Refresh);
-                            if refresh.on_hover_text("Refresh this server folder.").clicked() {
+                            let refresh = refresh.on_hover_text("Refresh this server folder.");
+                            if refresh.clicked() {
+                                ui_action_from(ui.ctx(), widget_source(&refresh, Via::Button), "workspace_refresh", "Refreshed server folder", || serde_json::json!({"path": path_text(path)}));
                                 ws.relist(path);
                                 ws.request(path);
                             }
@@ -840,9 +860,12 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                     } else {
                         format!("{display}\n{wsl}\n\nRight-click to rename or remove.")
                     };
-                    let resp = resp.on_hover_text(tip);
+                    let resp = resp.on_hover_ui(|ui| {
+                        crate::model::action_source::PanelDraw::visible(ui.ctx(), ("root", path));
+                        ui.label(tip);
+                    });
                     if resp.clicked() || resp.secondary_clicked() { st.focused_folder = Some(path.clone()); }
-                    if let Some(command) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, name), || {
+                    if let Some((source, command)) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, name), || {
                         let named = named.then_some(own.as_str());
                         if remote.is_some() {
                             menu::remote_folder(false, true, named)
@@ -850,14 +873,19 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             menu::workspace_folder(true, named, !missing, menu::may_write(path), st.clipboard.is_some(), false)
                         }
                     }) {
+                        if matches!(command, Command::ResetShown | Command::RemoveRoot) { st.folder_source = Some(source); }
+                        if matches!(command, Command::RenameShown | Command::ResetShown | Command::RemoveRoot) {
+                            ui_action_from(ui.ctx(), source, "explorer_menu", "Chose folder menu item", || serde_json::json!({"command": format!("{command:?}"), "path": path_text(path)}));
+                        }
                         match command {
                             Command::RenameShown => rename_start = Some(path.clone()),
                             Command::ResetShown => reset_name = Some(path.clone()),
                             Command::RemoveRoot => remove = Some(path.clone()),
-                            _ => action = Some(WsAction::Command(command, vec![path.clone()])),
+                            _ => action = Some((source, WsAction::Command(command, vec![path.clone()]))),
                         }
                     }
                     if resp.clicked() && !*missing {
+                        st.folder_source = Some(widget_source(&resp, Via::List));
                         toggle = Some(path.clone());
                     }
                 }
@@ -865,10 +893,11 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                     chevron(p, pos2(tw + TWISTIE * 0.5, rect.center().y), *open, ICON_FG);
                     p.with_clip_rect(rect).text(pos2(label_x, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), FG);
                     if resp.clicked() {
+                        st.folder_source = Some(widget_source(&resp, Via::List));
                         toggle = Some(path.clone());
                     }
                     if resp.clicked() || resp.secondary_clicked() { st.focused_folder = Some(path.clone()); }
-                    if let Some(command) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, name), || {
+                    if let Some((source, command)) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, name), || {
                         let can_add = !full_list && !ws.roots().contains(path);
                         if crate::storage::workspace::is_remote_root_key(path) {
                             menu::remote_folder(can_add, false, None)
@@ -876,7 +905,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             menu::workspace_folder(false, None, true, menu::may_write(path), st.clipboard.is_some(), can_add)
                         }
                     }) {
-                        action = Some(WsAction::Command(command, vec![path.clone()]));
+                        action = Some((source, WsAction::Command(command, vec![path.clone()])));
                     }
                 }
                 Row::File { file, folder, .. } => {
@@ -914,34 +943,35 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
                             (st.progress.target(&file.path),
                              cached.map(|(_, value)| value), cached.map(|(stamp, _)| stamp), true)
                         };
-                        if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, label_x, resp.id.with("progress"),
+                        if let Some((source, pick)) = crate::ui::explorer::progress_mark::row_mark(ui, rect, label_x, resp.id.with("progress"),
                             target, progress, stamp, connected) {
-                            action = Some(WsAction::Progress(pick));
+                            action = Some((source, WsAction::Progress(pick)));
                         }
                     }
                     let tip = if let Some((_, location)) = crate::storage::workspace::remote_address(&file.path) {
-                        format!("{}:{}\n\nClick to open. Ctrl+Enter to open beside.\n원격 파일은 끌어 놓거나 얹을 수 없어요.", location.host, location.path)
+                        format!(concat!("{}:{}\n\nClick to open. ", command_key!(), "+Enter to open beside.\n원격 파일은 끌어 놓거나 얹을 수 없어요."), location.host, location.path)
                     } else { format!(
-                        "{}\n{}\n{}\n\nClick to open. Ctrl+Enter to open beside (max {MAX_VIEWS}).\nDrop in the middle to replace or at an edge to add a view.",
+                        concat!("{}\n{}\n{}\n\nClick to open. ", command_key!(), "+Enter to open beside (max {MAX_VIEWS}).\nDrop in the middle to replace or at an edge to add a view."),
                         mb(file.size),
                         file.path.display(),
-                        to_wsl_path(&file.path).unwrap_or_default()
+                        to_wsl_path(&file.path).unwrap_or_default(),
+                        MAX_VIEWS = MAX_VIEWS,
                     ) };
                     let resp = resp.on_hover_text(tip);
                     if !remote { resp.dnd_set_drag_payload(FileDrag(file.path.clone())); }
                     if resp.clicked() || resp.secondary_clicked() { st.focused_folder = None; }
-                    if let Some(command) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, &file.name),
+                    if let Some((source, command)) = menu::popup(ui, &resp, Section::Workspace, menu::matches_preview(Section::Workspace, &file.name),
                         || file_menu(st, ws, &file.path, &options)) {
                         let paths = if selected { st.picked_paths() } else { vec![file.path.clone()] };
-                        action = Some(WsAction::Command(command, paths));
+                        action = Some((source, WsAction::Command(command, paths)));
                     } else if resp.clicked() {
                         let modifiers = ui.input(|i| i.modifiers);
                         let ctrl = modifiers.command || modifiers.ctrl;
                         let shift = modifiers.shift;
-                        action = Some(WsAction::Select { path: file.path.clone(), ctrl, shift,
-                            open: !ctrl && !shift && !is_current, plain: !ctrl && !shift });
+                        action = Some((widget_source(&resp, Via::List), WsAction::Select { path: file.path.clone(), ctrl, shift,
+                            open: !ctrl && !shift && !is_current, plain: !ctrl && !shift }));
                     } else if resp.secondary_clicked() && !selected {
-                        action = Some(WsAction::Select { path: file.path.clone(), ctrl: false, shift: false, open: false, plain: false });
+                        action = Some((widget_source(&resp, Via::List), WsAction::Select { path: file.path.clone(), ctrl: false, shift: false, open: false, plain: false }));
                     }
                 }
                 Row::Note { text, .. } => {
@@ -959,6 +989,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, current: Option<&Path>, others: &[P
             }
         }
     });
+    crate::model::action_source::Scroll::Explorer.record(ui.ctx(), list.state.offset.y);
     if let Some((path, name)) = rename_done {
         if let Some(n) = name {
             ws.set_name(&path, &n);

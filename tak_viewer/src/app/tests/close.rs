@@ -127,11 +127,8 @@ fn last_close_incoming_file_uses_its_pending_spot_instead_of_the_displayed_file(
     app.views[0].pb.set_frame(1, 0.0);
     app.views[0].select(0, false);
     app.views[0].range = Some((0, 2));
-    let mut incoming = app.views[0].spot().unwrap();
-    incoming.path = path.to_string_lossy().into_owned();
+    let mut incoming = views::sample_restore(path.to_str().unwrap(), "N").spot.unwrap();
     incoming.frame = 8;
-    incoming.selected = vec!["N".into()];
-    incoming.primary = Some("N".into());
     views::remember(&mut app.settings.file_memory, incoming.clone());
     app.open(&ctx, path.clone());
     frame_with(&ctx, &mut app, vec![]);

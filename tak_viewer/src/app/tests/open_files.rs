@@ -169,6 +169,20 @@ fn a_takm_lays_over_its_tak_and_a_tak_over_a_takm() {
 }
 
 #[test]
+fn v2c_12_old_settings_do_not_guess_a_duplicate_or_lose_the_folder() {
+    let text = r#"(workspace_roots:["/walk"],file_memory:[(path:"same.takm",frame:3,
+        pivot:(0.0,0.0,0.0),yaw:0.0,pitch:0.0,distance:2.0,fov_y:0.7,
+        selected:["Heel"],primary:Some("Heel"))])"#;
+    let settings: Settings = ron::from_str(text).unwrap();
+    assert_eq!(settings.workspace_roots.len(), 1);
+    let mut view = View::default();
+    view.restore.spot = views::recall(&settings.file_memory, Path::new("same.takm")).cloned();
+    view.show(views::sample_data("same.takm", &["Heel", "Heel"]), std::sync::mpsc::channel().1, 1, 1., 0.);
+    assert_eq!(view.pb.frame, 3);
+    assert!(view.pick_warning && view.primary.is_none() && view.selected.is_empty());
+}
+
+#[test]
 fn saved_views_and_spots_of_takm_files_come_back() {
     let (_dir_guard, f) = takm_dir("restore");
     let (tak, takm) = (f[0].clone(), f[1].clone());
@@ -184,6 +198,7 @@ fn saved_views_and_spots_of_takm_files_come_back() {
         fov_y: 0.7,
         camera_mode: Default::default(),
         selected: vec!["M".into()],
+        identities: vec![],
         primary: Some("M".into()),
         plate: None,
     };
@@ -288,6 +303,7 @@ fn command_line_runs_do_not_use_or_fill_the_memory() {
         fov_y: 0.7,
         camera_mode: Default::default(),
         selected: vec![],
+        identities: vec![],
         primary: None,
         plate: None,
     }];

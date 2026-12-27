@@ -1,5 +1,7 @@
 //! Unsaved work: the question before closing or replacing a file, and exit.
 use super::*;
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::widget_source;
 
 #[derive(Clone)]
 pub(in crate::app) enum PendingTransition {
@@ -32,10 +34,13 @@ pub(in crate::app) enum PendingTransition {
     OverlayBridgeComplete,
     Undo {
         redo: bool,
+        skipped: usize,
     },
     Exit,
 }
 pub(in crate::app) struct DirtyPrompt {
+    request: history::action_log::Request,
+    retry_source: ActionSource,
     pub(in crate::app) slot: usize,
     pub(in crate::app) transition: PendingTransition,
     pub(in crate::app) saving: bool,
@@ -62,6 +67,8 @@ impl TakViewerApp {
             || self.marker_job_running(slot)
         {
             self.dirty_prompt = Some(DirtyPrompt {
+                request: self.action_request("dirty_pending", "Waiting for unsaved changes", || serde_json::json!({"view":slot + 1})),
+                retry_source: self.action_source(),
                 slot,
                 transition,
                 saving: self.marker_saving(slot),
@@ -80,16 +87,22 @@ impl TakViewerApp {
 
     pub(in crate::app) fn cancel_pending_marker_job(&mut self, slot: usize) {
         if let Some(ui) = self.marker_ui.get_mut(slot) {
+            ui.fail_edit(&self.action_log, "cancelled");
             drop_later(ui.job.take());
         }
     }
 
     pub(in crate::app) fn request_exit(&mut self, ctx: &egui::Context) {
         if self.progress_job.is_some() {
+            self.updater.cancel_restart();
             self.takm_note = Some(("진행 상태를 저장 중이에요. 저장이 끝난 뒤 닫아 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        if self.dirty_prompt.is_some() || !self.leave_comment_edit(ctx) || !self.finish_strip_note(ctx) { return; }
+        if self.dirty_prompt.is_some() { return; }
+        if !self.leave_comment_edit(ctx) || !self.finish_strip_note(ctx) {
+            self.updater.cancel_restart();
+            return;
+        }
         for slot in self.open_views() {
             if self.guard_primary_dirty(slot, PendingTransition::Exit) { return; }
             if self.guard_overlay_exit(slot) { return; }
@@ -106,11 +119,18 @@ impl TakViewerApp {
             self.switch_layout_tab_internal(id);
             self.request_exit(ctx);
         } else if !self.updater.restart_if_requested(ctx) {
+            self.action_log.exit_source = Some(self.action_source());
             self.exit_approved = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
+    pub(in crate::app) fn finish_prompt(&mut self, ctx: &egui::Context, prompt: DirtyPrompt) {
+        self.with_result(&prompt.request, |app| {
+            app.log_action("dirty_continue", "Continued after unsaved changes", || serde_json::json!({"view":prompt.slot + 1}));
+            app.finish_transition(ctx, prompt.transition);
+        });
+    }
     pub(in crate::app) fn finish_transition(&mut self, ctx: &egui::Context, transition: PendingTransition) {
         match transition {
             PendingTransition::EditorBatch => self.advance_editor_batch(ctx),
@@ -126,7 +146,7 @@ impl TakViewerApp {
             PendingTransition::OverlayOff { slot, index: Some(index) } => self.overlay_off_at(slot, index),
             PendingTransition::ReplaceOverlay { slot, index, path, quiet } => self.start_overlay_at(ctx, slot, index, path, quiet),
             PendingTransition::OverlayBridgeComplete => self.finish_overlay_dirty_bridge(),
-            PendingTransition::Undo { redo } => self.undo_redo(ctx, redo),
+            PendingTransition::Undo { redo, skipped } => self.resume_undo_redo(ctx, redo, skipped),
             PendingTransition::Exit => self.request_exit(ctx),
         }
     }
@@ -143,7 +163,7 @@ impl TakViewerApp {
         };
         if self.defer_editor_batch_discard(ctx, slot) { return; }
         if self.discard_editor_work(ctx, slot) {
-            if let Some(prompt) = self.dirty_prompt.take() { self.finish_transition(ctx, prompt.transition); }
+            if let Some(prompt) = self.dirty_prompt.take() { self.finish_prompt(ctx, prompt); }
         }
     }
 
@@ -152,17 +172,17 @@ impl TakViewerApp {
         self.discard_remote_comments(slot);
         let document = self.views[slot].document_id();
         for (view, ui) in self.views.iter().zip(&mut self.marker_ui) {
-            if view.document_id() == document { ui.discard_work(); }
+            if view.document_id() == document { ui.discard_work(&self.action_log); }
         }
         for tab in self.layout_tabs.tabs_mut() {
             if let Some(runtime) = &mut tab.layout {
                 for (view, ui) in runtime.views.iter().zip(&mut runtime.marker_ui) {
-                    if view.document_id() == document { ui.discard_work(); }
+                    if view.document_id() == document { ui.discard_work(&self.action_log); }
                 }
             }
         }
         if let Some(document) = document {
-            if let Some(mut ui) = self.overlay_marker_ui.remove(&document) { ui.discard_work(); drop_later(Some(ui)); }
+            if let Some(mut ui) = self.overlay_marker_ui.remove(&document) { ui.discard_work(&self.action_log); drop_later(Some(ui)); }
         }
         let tag = self.views[slot].file_id;
         let old_waiting: usize = self.comments.waiting.iter().map(|(_, _, events)| events.len()).sum();
@@ -170,6 +190,7 @@ impl TakViewerApp {
         self.comments.outstanding = self.comments.outstanding.saturating_sub(old_waiting - self.comments.waiting.iter().map(|(_, _, events)| events.len()).sum::<usize>());
         if let Some(writer) = &self.comments.writer { writer.cancel_tag(tag); }
         self.views[slot].comments.pending = 0;
+        self.views[slot].comments.pending_here = 0;
         self.views[slot].comments.pending_since = None;
         let paths: Vec<_> = self
             .comments.failed
@@ -214,7 +235,7 @@ impl TakViewerApp {
         let pending_comments = self.views[slot].comments.pending > 0 && self.views[slot].remote.is_none();
         let esc = std::mem::take(&mut self.escape.cancel_dirty);
         // Usually done within a frame or two; do not flash a question the user need not answer.
-        if !esc && prompt.retrying_comments && !saving && pending_comments && prompt.started.elapsed() < Duration::from_millis(300) {
+        if esc.is_none() && prompt.retrying_comments && !saving && pending_comments && prompt.started.elapsed() < Duration::from_millis(300) {
             ctx.request_repaint_after(Duration::from_millis(15));
             return;
         }
@@ -225,7 +246,7 @@ impl TakViewerApp {
             .and_then(Path::file_name)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut choice = 0;
+        let mut decision = None;
         egui::Window::new("Unsaved changes")
             .collapsible(false)
             .resizable(false)
@@ -242,32 +263,30 @@ impl TakViewerApp {
                     ui.label("Waiting for the edit. You can discard it.");
                 }
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !saving && !computing && !pending_comments,
-                            egui::Button::new("Save"),
-                        )
-                        .clicked()
-                    {
-                        choice = 1;
-                    }
-                    if ui.button("Discard").clicked()
-                    {
-                        choice = 2;
-                    }
-                    if ui.button("Cancel").clicked()
-                    {
-                        choice = 3;
+                    for (choice, title) in [(1, "Save"), (2, "Discard"), (3, "Cancel")] {
+                        let enabled = choice != 1 || (!saving && !computing && !pending_comments);
+                        let response = ui.add_enabled(enabled, egui::Button::new(title));
+                        if response.clicked() {
+                            decision = Some((choice, widget_source(&response, Via::Button)));
+                        }
                     }
                 });
             });
-        if esc { choice = 3; }
+        if let Some(source) = esc { decision = Some((3, source)); }
+        let Some((choice, source)) = decision else { return };
+        self.with_source(source, |app| app.dirty_choice(ctx, slot, choice));
+    }
+
+    fn dirty_choice(&mut self, ctx: &egui::Context, slot: usize, choice: u8) {
+        if choice == 1 {
+            self.log_menu("Unsaved changes", "Save");
+        }
         match choice {
             1 if self.comments_unsaved(slot) => self.retry_comments_and_transition(ctx, slot),
             1 if self.views[slot].marker_dirty() => self.save_markers(ctx, slot, false, true),
             1 => {
                 if let Some(prompt) = self.dirty_prompt.take() {
-                    self.finish_transition(ctx, prompt.transition);
+                    self.finish_prompt(ctx, prompt);
                 }
             }
             2 => {
@@ -312,7 +331,9 @@ impl TakViewerApp {
             }
         });
         self.views[slot].comments.failed = None;
+        let source = self.action_source();
         if let Some(prompt) = &mut self.dirty_prompt {
+            prompt.retry_source = source;
             prompt.saving = true;
             prompt.retrying_comments = true;
             prompt.started = Instant::now();
@@ -358,9 +379,10 @@ impl TakViewerApp {
                 prompt.saving = false;
             }
         } else if self.views[slot].marker_dirty() {
-            self.save_markers(ctx, slot, false, true);
+            let source = self.dirty_prompt.as_ref().unwrap().retry_source;
+            self.with_source(source, |app| app.save_markers(ctx, slot, false, true));
         } else if let Some(prompt) = self.dirty_prompt.take() {
-            self.finish_transition(ctx, prompt.transition);
+            self.finish_prompt(ctx, prompt);
         }
     }
 }

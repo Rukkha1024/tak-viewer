@@ -914,6 +914,15 @@ fn missing_label_donor<'a>(
         .ok_or_else(|| other("같은 파일에 확인된 마커 기록이 없어 새 궤적을 만들 수 없어요."))?;
     Ok((donor.as_ref(), declaration.name.clone()))
 }
+/// Share Unlabel's safe fallback. Preserve the collision target's trailer when it is ordinary.
+fn free_template<'a>(input: &'a DocumentSnapshot, target: Option<&'a RawTrack>) -> Result<&'a RawTrack, EditError> {
+    let tracks = || input.track_order().iter().filter_map(|id| input.track(id)).map(Arc::as_ref);
+    tracks().find(|t| t.label.is_none() && strict_track(t).is_ok())
+        .or_else(|| target.filter(|t| common_marker(t)))
+        .or_else(|| tracks().find(|t| common_marker(t)))
+        .ok_or_else(|| other("이름 없는 점을 만들 때 본뜰 마커 기록이 없어요."))
+}
+
 fn common_marker(t: &RawTrack) -> bool {
     if strict_track(t).is_err() {
         return false;
@@ -997,11 +1006,7 @@ impl<'a> LabelEditor<'a> {
         displaced: Vec<RawSample>,
     ) -> Result<TrackChange, EditError> {
         let proof = self.proof(input, 1)?;
-        let donor = input.track_order().iter().filter_map(|id| input.track(id))
-            .find(|track| track.label.is_none() && strict_track(track).is_ok())
-            .map(Arc::as_ref)
-            .or_else(|| common_marker(destination).then_some(destination))
-            .ok_or_else(|| other("이름 없는 마커 기록을 만들 수 없어요."))?;
+        let donor = free_template(input, Some(destination))?;
         let name = released_name(&source.name, &input.tracks().map(|t| t.name.clone()).collect());
         let uid = new_uid(&proof, input, &HashSet::new());
         let created = new_track(donor, uid, name, None, displaced)?;
@@ -1234,21 +1239,7 @@ impl<'a> LabelEditor<'a> {
         }
         verify_edit_tracks(work.iter().map(|(track, _, _)| track.as_ref()))?;
         let proof = self.proof(input, work.len())?;
-        let donor = input
-            .track_order()
-            .iter()
-            .filter_map(|uid| input.track(uid))
-            .find(|t| t.label.is_none() && strict_track(t).is_ok())
-            .or_else(|| {
-                input
-                    .track_order()
-                    .iter()
-                    .filter_map(|uid| input.track(uid))
-                    .find(|t| common_marker(t))
-            })
-            .ok_or_else(|| {
-                other("같은 파일에 본뜰 마커 기록이 없어 라벨을 해제할 수 없어요.")
-            })?;
+        let donor = free_template(input, None)?;
         let mut used_names: HashSet<String> = input.tracks().map(|t| t.name.clone()).collect();
         let mut pending = HashSet::new();
         let mut changes = Vec::with_capacity(work.len() * 2);

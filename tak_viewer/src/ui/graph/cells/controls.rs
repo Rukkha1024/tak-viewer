@@ -1,6 +1,8 @@
 //! Controls beside the cells: toolbar, shape menu, list of what the file has, filter box.
 use super::content::{device_title, display_badge};
 use super::filter;
+use crate::ui::action_queue::{ui_action_from, view_source, widget_source, text_source};
+use crate::model::action_source::{Via, By, ActionSource};
 use super::{
     Edit, FilterBox, Out, Pane, Payload, Preset, State, AUTO_DIR, AXES, BADGE_BG, BUTTON_BG, TOOL_GAP,
 };
@@ -51,7 +53,7 @@ pub(super) fn toolbar(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout
         let open = st.list_open;
         let arrow = ui.add(egui::Button::new(if open { "◀" } else { "▶" }).small().min_size(vec2(20.0, 18.0)))
             .on_hover_text(if open { "Close the list" } else { "Markers, body, force plates and EMG to show" });
-        if arrow.clicked() { *edit = Some(Edit::List(!open)); }
+        if arrow.clicked() { out.action_source = Some(widget_source(&arrow, Via::Button)); *edit = Some(Edit::List(!open)); }
         shape_button(ui, st, p, layout, edit, out);
         // The rest from the right; what has no room goes to the menu, the right one first.
         let lockable = layout.cells.iter().flatten().any(|c| matches!(c, Cell::Selected { .. } | Cell::Combined));
@@ -59,18 +61,24 @@ pub(super) fn toolbar(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout
         let scales = || serde_json::json!(st.zoom_scales().iter().zip(&layout.cells).filter_map(|(scales, cell)| cell.as_ref().map(|_| scales)).collect::<Vec<_>>());
         let names = ["Float Graph", "Zoom Fit", "Auto Extents", "Lock Selection"];
         let mut auto = false;
-        let mut item = |ui: &mut Ui, i: usize| {
-            let clicked = match i {
-                0 => { let c = panels::over_3d_button(ui); if c { out.action = Some(Action::GraphOver3d); } c }
-                1 => { let c = graph::conveniences::fit_button(ui, p.range.is_some()); out.fit |= c; c }
-                2 => { let c = graph::conveniences::auto_button(ui, zoomed, scales); auto |= c; c }
-                _ => {
-                    let c = graph::conveniences::lock_button(ui, p.locked, lockable && !p.graphed.0.is_empty());
-                    out.toggle_lock |= c;
-                    c
-                }
+        let mut item = |ui: &mut Ui, i: usize, via: Via| {
+            let response = match i {
+                0 => panels::over_3d_button(ui),
+                1 => graph::conveniences::fit_button(ui, p.range.is_some(), via),
+                2 => graph::conveniences::auto_button(ui, zoomed, scales, via),
+                _ => graph::conveniences::lock_button(ui, p.locked, lockable && !p.graphed.0.is_empty()),
             };
-            if clicked { ui.close_menu(); }
+            if response.clicked() {
+                let source = widget_source(&response, via);
+                out.action_source = Some(source);
+                match i {
+                    0 => out.action = Some(Action::GraphOver3d),
+                    1 => { out.fit = true; view_source(ui.ctx(), p.slot, "graph_time", None, source); }
+                    2 => { auto = true; view_source(ui.ctx(), p.slot, "graph_value", None, source); }
+                    _ => out.toggle_lock = true,
+                }
+                ui.close_menu();
+            }
         };
         let pad = 2.0 * ui.spacing().button_padding.x;
         let font = egui::TextStyle::Small.resolve(ui.style());
@@ -82,9 +90,9 @@ pub(super) fn toolbar(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout
         };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if fit < names.len() {
-                ui.menu_button("···", |ui| for i in fit..names.len() { item(ui, i); });
+                ui.menu_button("···", |ui| for i in fit..names.len() { item(ui, i, Via::Menu); });
             }
-            for i in (0..fit).rev() { item(ui, i); }
+            for i in (0..fit).rev() { item(ui, i, Via::Button); }
         });
         auto
     });
@@ -134,6 +142,7 @@ fn shape_menu(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: 
             let response = ui.interact(square(row, col).expand2((STEP - CELL) / 2.0), ui.id().with(("shape", row, col)), Sense::click());
             if response.hovered() { pointed = Some((row + 1, col + 1)); }
             if response.clicked() {
+                out.action_source = Some(widget_source(&response, Via::Menu));
                 *edit = Some(Edit::Reshape(row + 1, col + 1));
                 chosen = true;
             }
@@ -153,7 +162,9 @@ fn shape_menu(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: 
     let plates = devices.iter().any(|d| d.plate.is_some() && !d.channels.is_empty());
     let other = devices.iter().position(|d| d.plate.is_none() && !d.channels.is_empty());
     let mut ready = |ui: &mut Ui, on: bool, name: &str, make: &dyn Fn() -> Option<Edit>| {
-        if ui.add_enabled(on, egui::SelectableLabel::new(false, name)).clicked() {
+        let choice = ui.add_enabled(on, egui::SelectableLabel::new(false, name));
+        if choice.clicked() {
+            out.action_source = Some(widget_source(&choice, Via::Menu));
             *edit = make();
             chosen = true;
         }
@@ -173,8 +184,10 @@ fn shape_menu(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: 
         ui.painter().galley(pos2(row.left() + 4.0, row.center().y - name.size().y / 2.0), name, theme::TEXT);
         ui.painter().text(cross.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), if delete.hovered() { theme::TEXT } else { theme::TEXT_DIM });
         if delete.clicked() {
+            out.action_source = Some(widget_source(&delete, Via::Button));
             out.preset = Some(Preset::Delete(i));
         } else if response.clicked() {
+            out.action_source = Some(widget_source(&response, Via::Menu));
             *edit = Some(Edit::Load(preset.loaded(p.data)));
             chosen = true;
         }
@@ -188,8 +201,9 @@ fn shape_menu(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, edit: 
             let field = ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(88.0).char_limit(64));
             if std::mem::take(&mut st.focus_name) { field.request_focus(); }
             let named = !name.trim().is_empty();
-            let save = ui.add_enabled(named, egui::Button::new("Save").fill(theme::ACTIVE_VIEW)).clicked();
-            if named && (save || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            let save = ui.add_enabled(named, egui::Button::new("Save").fill(theme::ACTIVE_VIEW));
+            if named && (save.clicked() || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                out.action_source = Some(if save.clicked() { widget_source(&save, Via::Button) } else { text_source(&field) });
                 let mut layout = layout.clone();
                 layout.name = name.trim().to_owned();
                 out.preset = Some(Preset::Save(layout.remembered(p.data, st.front)));
@@ -218,6 +232,7 @@ struct Rows<'a, 'b> {
     ui: &'a mut Ui,
     layout: &'b Layout,
     edit: &'b mut Option<Edit>,
+    source: Option<ActionSource>,
     /// Lit cell under the pointer.
     outlined: Option<usize>,
 }
@@ -277,7 +292,7 @@ impl Rows<'_, '_> {
             (_, false) => format!("Add a {text} cell"),
         });
         if !matches!(control, Cell::Selected { .. }) { self.point(&response, &control); }
-        if response.clicked() { *self.edit = Some(Edit::Click(control)); }
+        if response.clicked() { self.source = Some(widget_source(&response, Via::List)); *self.edit = Some(Edit::Click(control)); }
     }
 
     /// The name of a row: a click adds or closes `control`, a drag carries `items` to a cell.
@@ -286,7 +301,7 @@ impl Rows<'_, '_> {
         let response = self.title(row, id, left, text, on, items);
         if let Some(control) = control {
             self.point(&response, &control);
-            if response.clicked() { *self.edit = Some(Edit::Click(control)); }
+            if response.clicked() { self.source = Some(widget_source(&response, Via::List)); *self.edit = Some(Edit::Click(control)); }
         }
         response
     }
@@ -305,15 +320,15 @@ impl Rows<'_, '_> {
     }
 
     /// ▶ / ▼ in front of a row. Returns whether it was clicked.
-    fn fold(&mut self, row: &Row, id: Id, left: f32, open: bool) -> bool {
+    fn fold(&mut self, row: &Row, id: Id, left: f32, open: bool) -> egui::Response {
         let rect = Rect::from_min_size(row.rect.min + vec2(left, 0.0), vec2(13.0, ROW_H));
         let response = self.ui.interact(rect, id, Sense::click());
         theme::triangle(self.ui.painter(), rect.center(), if open { theme::Arrow::Down } else { theme::Arrow::Right }, if response.hovered() { theme::TEXT } else { theme::TEXT_DIM });
-        response.clicked()
+        response
     }
 
     /// The filter badge of `devices`, or `Filter`, right of `left`. Clicked: where the box opens.
-    fn filter(&mut self, row: &mut Row, id: Id, left: f32, badge: Option<&str>, same: bool) -> Option<egui::Pos2> {
+    fn filter(&mut self, row: &mut Row, id: Id, left: f32, badge: Option<&str>, same: bool) -> Option<(egui::Pos2, ActionSource)> {
         let text = if same { badge.unwrap_or("Filter") } else { "Mixed" };
         let galley = elided(self.ui.painter(), &[(text.to_owned(), if badge.is_some() { Color32::WHITE } else { theme::TEXT_DIM })], 9.5, (row.right - row.rect.left() - left - 6.0).max(24.0));
         let rect = Rect::from_min_size(pos2(row.right - galley.size().x - 6.0, row.rect.center().y - 7.0), vec2(galley.size().x + 6.0, 14.0));
@@ -322,7 +337,7 @@ impl Rows<'_, '_> {
         if badge.is_some() { self.ui.painter().rect_filled(rect, 2.0, BADGE_BG); }
         else if response.hovered() { self.ui.painter().rect_filled(rect, 2.0, BUTTON_BG); }
         self.ui.painter().galley(rect.min + vec2(3.0, (rect.height() - galley.size().y) / 2.0), galley, theme::TEXT);
-        response.clicked().then(|| rect.left_bottom())
+        response.clicked().then(|| (rect.left_bottom(), widget_source(&response, Via::Button)))
     }
 
     fn checkbox(&mut self, id: Id, left: f32, text: &str, control: Cell) -> egui::Response {
@@ -339,7 +354,7 @@ impl Rows<'_, '_> {
         let whole = Row { rect: row.rect.with_min_x(row.rect.left()), right: row.right };
         let square = self.ui.interact(Rect::from_min_max(pos2(row.rect.left(), row.rect.top()), pos2(tick.right() + 4.0, row.rect.bottom())), id.with("tick"), Sense::click());
         self.point(&square, &control);
-        if square.clicked() { *self.edit = Some(Edit::Click(control.clone())); }
+        if square.clicked() { self.source = Some(widget_source(&square, Via::List)); *self.edit = Some(Edit::Click(control.clone())); }
         self.name(&whole, id, left + 17.0, text, Some(control), || items)
     }
 }
@@ -353,9 +368,9 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
     let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("graph_cells.list"));
     let data = p.data;
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().id_salt(("graph_list", p.file_id)).auto_shrink([false, false]).show(ui, |ui| {
+    let list = egui::ScrollArea::vertical().id_salt(("graph_list", p.file_id)).auto_shrink([false, false]).show(ui, |ui| {
         let base = ui.id().with("graph_rows");
-        let mut rows = Rows { ui, layout, edit, outlined: None };
+        let mut rows = Rows { ui, layout, edit, outlined: None, source: None };
 
         if header(&mut rows, st, base, 0, "Markers", None).0 {
             let marker_row = |rows: &mut Rows<'_, '_>, key: usize, name: &str, cell: &dyn Fn(Axes) -> Cell| {
@@ -405,11 +420,13 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
                 if let Some(plate) = device.plate {
                     let chosen = p.chosen_plate == Some(plate);
                     row.right -= 2.0;
-                    if rows.button(&mut row, id.with("3d"), "3D", 21.0, chosen.then_some(theme::ACTIVE_VIEW)).on_hover_text("Graph over the 3D view").clicked() {
+                    let plate_button = rows.button(&mut row, id.with("3d"), "3D", 21.0, chosen.then_some(theme::ACTIVE_VIEW)).on_hover_text("Graph over the 3D view");
+                    if plate_button.clicked() {
+                        out.action_source = Some(widget_source(&plate_button, Via::Button));
                         out.action = Some(Action::ChoosePlate(plate));
                     }
                 }
-                if rows.fold(&row, id.with("fold"), 4.0, unfolded) { toggle(&mut st.expanded, di); }
+                toggle(&mut st.expanded, di, &rows.fold(&row, id.with("fold"), 4.0, unfolded));
                 rows.name(&row, id, 18.0, &device_title(data, di), model::items(data, di).into_iter().next(), || model::items(data, di));
                 if unfolded {
                     let id = id.with("filter");
@@ -437,8 +454,8 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
                     let left = row.right + 2.0;
                     fill_channels(&mut rows, id, left, row.rect, di);
                     let unfolded = st.expanded.contains(&di);
-                    if rows.fold(&row, id.with("fold"), 4.0, unfolded) { toggle(&mut st.expanded, di); }
-                    if rows.name(&row, id, 18.0, &device_title(data, di), None, || model::items(data, di)).clicked() { toggle(&mut st.expanded, di); }
+                    toggle(&mut st.expanded, di, &rows.fold(&row, id.with("fold"), 4.0, unfolded));
+                    toggle(&mut st.expanded, di, &rows.name(&row, id, 18.0, &device_title(data, di), None, || model::items(data, di)));
                     if !unfolded { continue; }
                     let id = id.with("filter");
                     let mut row = rows.row(id);
@@ -451,14 +468,27 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
                 }
             }
         }
+        if rows.source.is_some() { out.action_source = rows.source; }
         rows.outlined
-    }).inner
+    });
+    if p.recording {
+        if st.list_scroll != list.state.offset.y {
+            view_source(ui.ctx(), p.slot, "graph_scroll", None, ActionSource::user(By::Mouse, Some(Via::Graph)));
+        }
+        st.list_scroll = list.state.offset.y;
+    }
+    list.inner
 }
 
 /// `auto dir` of the COM cell, at the right end of `row`. Blue like its tag in the cell while on.
 fn auto_dir_button(rows: &mut Rows<'_, '_>, row: &mut Row, id: Id, on: bool, out: &mut Out) {
     let response = rows.button(row, id, AUTO_DIR, 40.0, on.then_some(BADGE_BG));
-    if response.on_hover_text("Center of Mass follows the walking direction.\nWalk both ways: AP plus = forward, ML plus = one side of the body. Gray = turning.\nOne way only: nothing is turned.").clicked() {
+    let response = response.on_hover_text("Center of Mass follows the walking direction.\nWalk both ways: AP plus = forward, ML plus = one side of the body. Gray = turning.\nOne way only: nothing is turned.");
+    if response.clicked() {
+        let source = widget_source(&response, Via::Button);
+        ui_action_from(rows.ui.ctx(), source, "graph_auto_dir", "Changed automatic direction",
+            || serde_json::json!({"enabled":!on}));
+        out.action_source = Some(source);
         out.auto_dir = Some(!on);
     }
 }
@@ -472,7 +502,8 @@ fn body_rows(rows: &mut Rows<'_, '_>, st: &mut State, p: &Pane<'_>, base: Id, ou
     let fits = [("Fill grid", 44.0), ("Fill", 20.0)].into_iter().find(|(_, width)| left + width <= head.right);
     if let Some((text, width)) = fits {
         let fill = rows.button(&mut Row { rect: head.rect, right: left + width }, base.with("body").with("fill"), text, width, None);
-        if fill.on_hover_text("All cells become the six joint angles").clicked() { *rows.edit = Some(Edit::FillJoints); }
+        let fill = fill.on_hover_text("All cells become the six joint angles");
+        if fill.clicked() { rows.source = Some(widget_source(&fill, Via::Button)); *rows.edit = Some(Edit::FillJoints); }
     }
     if !open { return; }
     // Its lanes have their names once the result is there.
@@ -496,12 +527,16 @@ fn body_rows(rows: &mut Rows<'_, '_>, st: &mut State, p: &Pane<'_>, base: Id, ou
                 Cell::Joint { joint, side }, &model::joint_about(joint, side));
         }
         let both = sides.iter().all(|cell| rows.layout.lit(cell).is_some());
-        if rows.title(&row, id, 16.0, joint.name(), both, || sides.to_vec()).clicked() { *rows.edit = Some(Edit::Joint(joint)); }
+        let joint_name = rows.title(&row, id, 16.0, joint.name(), both, || sides.to_vec());
+        if joint_name.clicked() { rows.source = Some(widget_source(&joint_name, Via::List)); *rows.edit = Some(Edit::Joint(joint)); }
     }
 }
 
-fn toggle(set: &mut HashSet<usize>, di: usize) {
+fn toggle(set: &mut HashSet<usize>, di: usize, response: &egui::Response) {
+    if !response.clicked() { return; }
     if !set.remove(&di) { set.insert(di); }
+    ui_action_from(&response.ctx, widget_source(response, Via::List), "graph_fold", "Toggled device",
+        || serde_json::json!({"device":di, "expanded":set.contains(&di)}));
 }
 
 /// Group title. Returns whether the group is open.
@@ -510,14 +545,19 @@ fn header(rows: &mut Rows<'_, '_>, st: &mut State, base: Id, group: usize, title
     let id = base.with(("group", group));
     let row = rows.row(id);
     let open = !st.closed_groups[group];
-    let clicked = rows.fold(&row, id.with("fold"), 2.0, open);
+    let arrow = rows.fold(&row, id.with("fold"), 2.0, open);
     let rect = Rect::from_min_size(row.rect.min + vec2(16.0, 0.0), vec2(if group >= 2 { 30.0 } else { 80.0 }, ROW_H));
     let response = rows.ui.interact(rect, id, if items.is_some() { Sense::click_and_drag() } else { Sense::click() });
     rows.ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, title, FontId::proportional(11.5), theme::TEXT);
     if let Some(items) = items.filter(|_| response.drag_started()) {
         response.dnd_set_drag_payload(Payload { label: title.to_owned(), items: items(), from: None });
     }
-    if clicked || response.clicked() { st.closed_groups[group] = open; }
+    if arrow.clicked() || response.clicked() {
+        st.closed_groups[group] = open;
+        let source = widget_source(if arrow.clicked() { &arrow } else { &response }, Via::List);
+        ui_action_from(rows.ui.ctx(), source, "graph_fold", "Toggled graph group",
+            || serde_json::json!({"group":title, "expanded":!open}));
+    }
     (open, row)
 }
 
@@ -528,14 +568,18 @@ fn fill_button(rows: &mut Rows<'_, '_>, id: Id, left: f32, row: Rect) -> egui::R
 
 fn fill_channels(rows: &mut Rows<'_, '_>, id: Id, left: f32, row: Rect, di: usize) {
     let response = fill_button(rows, id, left, row).on_hover_text("All cells become these channels");
-    if response.clicked() { *rows.edit = Some(Edit::Fill(di)); }
+    if response.clicked() { rows.source = Some(widget_source(&response, Via::List)); *rows.edit = Some(Edit::Fill(di)); }
 }
 
 fn filter_button(rows: &mut Rows<'_, '_>, row: &mut Row, st: &mut State, p: &Pane<'_>, id: Id, devices: &[usize]) {
     let badges: Vec<_> = devices.iter().map(|&di| display_badge(&display_of(p.filters, di)).map(str::to_owned)).collect();
     let same = badges.iter().all(|b| *b == badges[0]);
     // Right of the title and, for EMG, of `Fill grid`.
-    if let Some(at) = rows.filter(row, id, 95.0, badges[0].as_deref().filter(|_| same), same) { st.toggle_filter(devices, at); }
+    if let Some((at, source)) = rows.filter(row, id, 95.0, badges[0].as_deref().filter(|_| same), same) {
+        st.toggle_filter(devices, at);
+        ui_action_from(rows.ui.ctx(), source, "graph_filter", "Toggled filter box",
+            || serde_json::json!({"slot":p.slot, "devices":devices, "open":st.filter.is_some()}));
+    }
 }
 
 impl State {
@@ -558,9 +602,22 @@ pub(super) fn filter_box(ui: &Ui, st: &mut State, p: &Pane<'_>) {
             ui.horizontal(|ui| {
                 for &di in &open.devices {
                     if open.devices.len() == 1 { ui.label(RichText::new(device_title(p.data, di)).strong()); }
-                    else { ui.selectable_value(&mut open.shown, di, device_title(p.data, di)); }
+                    else {
+                        let choice = ui.selectable_value(&mut open.shown, di, device_title(p.data, di));
+                        if choice.changed() {
+                            ui_action_from(ui.ctx(), widget_source(&choice, Via::List), "graph_filter", "Selected filter device",
+                                || serde_json::json!({"slot":p.slot, "device":di}));
+                        }
+                    }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = ui.small_button("×").clicked());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cross = ui.small_button("×");
+                    close = cross.clicked();
+                    if close {
+                        ui_action_from(ui.ctx(), widget_source(&cross, Via::Button), "graph_filter", "Closed filter box",
+                            || serde_json::json!({"slot":p.slot}));
+                    }
+                });
             });
             let mut guard = p.filters.lock().unwrap();
             let filter = guard.devices.entry(open.shown).or_default();
@@ -570,7 +627,18 @@ pub(super) fn filter_box(ui: &Ui, st: &mut State, p: &Pane<'_>) {
         });
     });
     let busy = std::mem::replace(&mut open.busy, key_focus::text_input_focused(ui.ctx()) || key_focus::other_popup_open(ui.ctx(), id));
-    if !busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+    let escape = ui.input(|i| i.events.iter().find_map(|event| match event {
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. } if !busy =>
+            Some(ActionSource::key(egui::Key::Escape, *modifiers)),
+        _ => None,
+    }));
+    if let Some(source) = escape {
+        if !close {
+            ui_action_from(ui.ctx(), source, "graph_filter", "Closed filter box",
+                || serde_json::json!({"slot":p.slot}));
+        }
+        close = true;
+    }
     // Also after a click in a list of the box, which lies on a layer of its own.
     if close { key_focus::give(ui.ctx(), Target::GraphTools(p.slot)); } else { st.filter = Some(open); }
 }

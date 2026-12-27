@@ -674,6 +674,7 @@ pub fn stat_key(p: &Path) -> Option<TimedStamp> { TimedStamp::at(p) }
 
 /// State of one capture run, driven frame by frame by the app.
 pub struct CaptureRun {
+    pub(crate) request: crate::model::action_source::Request,
     pub plan: CapturePlan,
     pub out_dir: Option<PathBuf>,
     pub shots: Vec<(i64, ViewPreset)>,
@@ -700,6 +701,7 @@ pub struct PendingImage {
 impl CaptureRun {
     pub fn new(plan: CapturePlan) -> Self {
         CaptureRun {
+            request: crate::model::action_source::Request::detached(crate::model::action_source::ActionSource::agent()),
             plan,
             out_dir: None,
             shots: vec![],

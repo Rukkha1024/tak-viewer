@@ -20,6 +20,12 @@
 //! themselves and a plain window run stops with exit 2 instead of waiting forever unseen.
 //! TAK reading and calculations live in the `tak_core` crate (no GUI); this program only draws.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// For static help and notes only. Never rewrite a file name, user binding or recorded stroke.
+#[cfg(target_os = "macos")]
+macro_rules! command_key { () => { "Cmd" }; }
+#[cfg(not(target_os = "macos"))]
+macro_rules! command_key { () => { "Ctrl" }; }
+
 pub(crate) mod command;
 pub(crate) mod model;
 pub(crate) mod pictures;
@@ -74,12 +80,23 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--send") {
         std::process::exit(command::send::run(&args[2..]));
     }
+    let first = if args.get(1).is_some_and(|s| s == "--headless") { 2 } else { 1 };
+    if let Some(code) = command::update::run(&args[first..]) { std::process::exit(code); }
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("{}", version::VERSION);
+        std::process::exit(0);
+    }
     #[cfg(windows)]
     if cpu_graphics::chosen() {
         cpu_graphics::load().unwrap_or_else(|error| cli_exit(1, &error));
     }
-    let first = if args.get(1).is_some_and(|s| s == "--headless") { 2 } else { 1 };
+    if command::ssh_edit::matches(&args[first..]) {
+        std::process::exit(command::ssh_edit::run(&args[first..]));
+    }
     match args.get(first).map(String::as_str) {
+        Some("--body-numbers") => std::process::exit(command::frames::run(&args[first + 1..], true)),
+        Some("--overlay-numbers") => std::process::exit(command::frames::run(&args[first + 1..], false)),
+        Some("--comment-types") => std::process::exit(command::types::run(&args[first + 1..])),
         Some("--numbers") => std::process::exit(tak_core::numbers_command::run(&args[first + 1..], workspace::literal_path)),
         Some("--list-takes") => {
             command::takes::run(&args[first + 1..]).unwrap_or_else(|(code, error)| cli_exit(code, &error));
@@ -161,6 +178,9 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--save-c3d") {
         std::process::exit(tak_core::c3d::command::run_save(&args[3..], workspace::resolve_path));
     }
+    if args.get(1).map(String::as_str) == Some("--read-actions") {
+        std::process::exit(command::read_actions::run(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--summary") {
         std::process::exit(summary_command::run(&args[2..], workspace::resolve_path));
     }
@@ -184,10 +204,6 @@ fn main() -> eframe::Result<()> {
     }
     if let Err(error)=device_filter::take_probe(&mut args){eprintln!("{error}");std::process::exit(2);}
     if let Err(error)=anatomy::driver::take_args(&mut args){cli_exit(2,&error);}
-    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
-        println!("{}", version::VERSION);
-        std::process::exit(0);
-    }
     if matches!(args.get(1).map(String::as_str), Some("--dump" | "--dump-fast")) {
         // WSL paths (/home/..., /mnt/c/...) -> Windows paths, like the other commands.
         // Without this, an output under /mnt/c/... was written via \\wsl.localhost\...\mnt\c and failed.
@@ -466,6 +482,7 @@ fn usage() -> String {
         "Headless drop preview: --drop-preview x,y <incoming files …> last, with --screenshot",
         BENCH_USAGE,
         &bench_load_usage,
+        command::read_actions::USAGE,
         "Action log demo: tak_viewer --action-log-demo TAKE OUT_DIR",
         "tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json\nDevice screenshot or benchmark: --device-chain DEVICE=CHAIN (repeat) --device-open DEVICE --device-bypass\nDevice grid: --device-grid CxR --device-cells CELLS --device-list folded --device-fill DEVICE --channel-names NAMES --device-drag DEVICE:CELL --device-pane-size WxH",
         comment_types::LIST_USAGE,
@@ -480,9 +497,13 @@ fn usage() -> String {
         comment_command::USAGE,
         window_command::USAGE,
         tak_core::numbers_command::USAGE,
+        command::types::USAGE,
+        command::frames::USAGE,
+        command::update::USAGE,
         command::takes::USAGE,
         summary_command::USAGE,
         command::edit::USAGE,
+        command::ssh_edit::USAGE,
         biomech_command::USAGE,
         tak_core::takm::USAGE,
         tak_core::takm::verify::USAGE,
@@ -508,21 +529,25 @@ fn run_window(
 ) -> eframe::Result<()> {
     let command_run = capture.is_some() || auto.is_some();
     let only = startup.is_some();
-    let data = instances::data_dir_override().unwrap_or_else(|error| cli_exit(2, &error));
-    let types_path = comment_types::path(data.as_deref());
-    let registry = if command_run { None } else { instances::registry_dir(data.as_deref()) };
-    let registration = registry.and_then(|dir| match instances::register(&dir, only) {
-        Ok(entry) => Some(entry),
-        Err(error) if only => cli_exit(1, &format!("뷰어 창 목록에 이 창을 등록할 수 없어요. {error}")),
+    let data = match instances::data_dir_override() {
+        Ok(data) => Some(data),
+        Err(error) if only || command_run => cli_exit(2, &error),
         Err(_) => None,
-    });
-    if only && registration.is_none() { cli_exit(1, "뷰어 창 목록 폴더를 찾을 수 없어요."); }
+    };
+    let types_path = data.as_ref().and_then(|dir| comment_types::path(dir.as_deref()));
+    let (_settings_guard, registration) = if command_run {
+        (None, None)
+    } else {
+        let dir = data.as_ref().and_then(|dir| instances::registry_dir(dir.as_deref()));
+        instances::register(dir.as_deref(), only)
+            .unwrap_or_else(|e| cli_exit(1, &format!("설정 잠금이나 창 등록에 실패했어요. {e}")))
+    };
     let others_at_start = registration.as_ref().is_some_and(|r| r.others_alive());
     let min_size = auto.as_ref().and_then(|shot| shot.output.size)
         .map_or([900.0, 600.0], |[w, h]| [w.min(900.0), h.min(600.0)]);
     let command_result = command_run.then(|| std::rc::Rc::new(std::cell::Cell::new(None)));
     let app_result = command_result.clone();
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(version::window_title(None))
             .with_inner_size(size)
@@ -534,10 +559,13 @@ fn run_window(
             Some(PathBuf::from("/dev/null"))
         } else if command_run {
             None
+        } else if let Some(dir) = &data {
+            dir.as_ref().map(|dir| dir.join("app.ron"))
         } else {
-            data.map(|dir| dir.join("app.ron"))
+            // None selects personal storage. An empty path cannot read or create a file.
+            Some(PathBuf::new())
         },
-        persist_window: !command_run && !only,
+        persist_window: data.is_some() && !command_run && !only,
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(app::install_keypad_message_hook)),
         #[cfg(windows)]
@@ -548,11 +576,12 @@ fn run_window(
         },
         ..Default::default()
     };
+    let settings = app::TakViewerApp::prepare_settings_copy(&mut options);
     let opened = eframe::run_native(
         "tak_viewer",
         options,
         Box::new(move |cc| {
-            let mut app = app::TakViewerApp::new(cc, initial, auto, capture, startup);
+            let mut app = app::TakViewerApp::new(cc, initial, auto, capture, startup, settings);
             app.native_command_result = app_result;
             app.use_comment_types(types_path, &cc.egui_ctx, command_run);
             app.set_registration(registration, others_at_start);

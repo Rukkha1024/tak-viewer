@@ -2,7 +2,6 @@
 use crate::app::*;
 use crate::platform::desktop_drop::Target;
 use dock::DropZone;
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Refusal { Views, Files, Center }
@@ -35,20 +34,12 @@ impl TakViewerApp {
         slots.is_empty() || (slots.len() == 1 && self.views[slots[0]].target().is_none())
     }
 
-    /// Preview only: use worker-resolved incoming identities and already bound source IDs.
-    /// No canonicalization, metadata or file reads on the drawing thread.
-    fn desktop_preview_identities(&self) -> HashSet<PathBuf> {
-        let mut ids = HashSet::new();
-        for v in self.live_views() {
-            for p in [v.path().map(Path::to_path_buf), v.shared_target()] .into_iter().flatten() {
-                ids.insert(v.bound_identity(&p).unwrap_or(p));
-            }
-            for p in v.overlay_paths().map(Path::to_path_buf).chain(v.overlay_owners().filter_map(View::shared_target)) {
-                ids.insert(v.overlay_bound_identity(&p).unwrap_or(p));
-            }
+    fn desktop_replacement(&self, target: Target) -> Option<usize> {
+        match target {
+            Target::View(slot, DropZone::Center) => Some(slot),
+            Target::Fallback => Some(self.active),
+            _ => None,
         }
-        if let Some((_, destination)) = self.takm_reserved_replacement() { ids.insert(destination); }
-        ids
     }
 
     pub(in crate::app) fn desktop_refusal(&self, target: Target, paths: &[PathBuf], identities: Option<&[PathBuf]>) -> Option<Refusal> {
@@ -63,7 +54,8 @@ impl TakViewerApp {
             Target::Fallback => self.open_views().len() + paths.len() - 1,
         };
         if count > MAX_VIEWS { return Some(Refusal::Views); }
-        let mut ids = self.desktop_preview_identities();
+        // Hover uses bound and worker-resolved identities only. Never query the disk here.
+        let mut ids = self.open_file_identities_with(self.desktop_replacement(target), Path::to_path_buf);
         ids.extend(identities.unwrap_or(paths).iter().map(|path| self.bound_in_views(path).unwrap_or_else(|| path.clone())));
         (ids.len() > MAX_OPEN_FILES).then_some(Refusal::Files)
     }
@@ -85,7 +77,7 @@ impl TakViewerApp {
             self.refuse_desktop_drop(r, &paths[0]);
             return;
         }
-        if !self.allow_open_files(&paths, None) { return; }
+        if !self.allow_open_files(&paths, self.desktop_replacement(target)) { return; }
         let creating = self.layout_tabs.active_id().is_none() || target == Target::NewTab;
         if target == Target::NewTab { self.new_layout_tab(); }
         match target {

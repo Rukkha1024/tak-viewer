@@ -6,6 +6,30 @@ fn f(dir: &Path, name: &str) -> WsFile {
     WsFile { path: dir.join(name), name: name.into(), size: 0, modified: None }
 }
 
+#[test]
+fn v2a_02_workspace_dropping_007_keeps_009_as_shift_start() {
+    let rows: Vec<PathBuf> = (3..=10).map(|i| format!("{i:03}.c3d").into()).collect();
+    let mut picks = Selection::default();
+    for i in [0, 4, 6, 4] { picks.click(&rows, rows[i].clone(), i != 0, false); }
+    picks.click(&rows, rows[7].clone(), false, true);
+    assert_eq!(picks.selected, rows[6..].iter().cloned().collect());
+    let deletable: Vec<_> = picks.selected.iter().filter(|p| can_change_file(p, &rows[..1])).cloned().collect();
+    assert_eq!(deletable, rows[6..], "003 open, only 009 and 010 eligible");
+}
+
+#[test]
+fn v2a_02_workspace_removing_anchor_uses_pick_order_after_rename() {
+    let mut rows: Vec<PathBuf> = (1..=6).map(|i| format!("{i}.takm").into()).collect();
+    let mut picks = Selection::default();
+    for i in [0, 5, 2, 1] { picks.click(&rows, rows[i].clone(), true, false); }
+    let renamed = PathBuf::from("3b.takm");
+    picks.moved(&rows[2], &renamed);
+    rows[2] = renamed;
+    picks.click(&rows, rows[1].clone(), true, false);
+    picks.click(&rows, rows[3].clone(), false, true);
+    assert_eq!(picks.selected, rows[2..=3].iter().cloned().collect());
+}
+
 fn labels(rows: &[Row]) -> Vec<String> {
     rows.iter()
         .map(|r| match r {

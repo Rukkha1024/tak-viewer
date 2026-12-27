@@ -124,7 +124,12 @@ fn assert_state(actual: &DocumentSnapshot, expected: &DocumentSnapshot) {
 fn save_and_reopen(dir: &Path, document: &EditDocument, name: &str) {
     let source = document.source_path();
     let before = std::fs::read(source).unwrap();
-    let destination = dir.join(name);
+    save_checked(document, dir.join(name));
+    assert_eq!(std::fs::read(source).unwrap(), before);
+}
+
+fn save_checked(document: &EditDocument, destination: std::path::PathBuf) {
+    let source = document.source_path();
     let snapshot = document.snapshot();
     TakmSave
         .save(SaveRequest {
@@ -149,12 +154,57 @@ fn save_and_reopen(dir: &Path, document: &EditDocument, name: &str) {
             track.records.translation_header[..header(track)]
         );
     }
-    assert_eq!(std::fs::read(source).unwrap(), before);
 }
 
 #[test]
 fn two_click_swap_preserves_raw_bytes_and_round_trips_each_state() {
     check_two_click_swap(fixture());
+}
+
+#[test]
+fn v2c_13_unusual_destination_without_unnamed_track() {
+    let bytes = crate::sample_tak::unusual_label_target();
+    for archive in [false, true] {
+        let (dir, mut document, mut streams) = fixture_from(&bytes);
+        if archive {
+            let path = dir.join("archive.takm");
+            let legacy = std::fs::read(document.source_path()).unwrap();
+            crate::takm::write_v2_from_v1(&mut std::fs::File::create(&path).unwrap(), &legacy).unwrap();
+            document = load(&path);
+            streams = CreationStreams::read_from_path(&path).unwrap();
+        }
+        let before = document.snapshot();
+        assert!(!common_marker(before.track(&A).unwrap()));
+        assert!(common_marker(before.track(&B).unwrap()));
+        assert!(before.tracks().all(|t| t.label.is_some()));
+        let path = document.source_path().to_owned();
+        let patch = LabelEditor::with_creation_streams(&streams)
+            .label(&before, &assignment(B, KEY_A)).unwrap().unwrap();
+        assert!(common_marker(displacements(&patch)));
+        document.apply(&patch, true).unwrap();
+        save_checked(&document, path.clone());
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(crate::takm::v2::is_archive(&file, file.metadata().unwrap().len()).unwrap(), archive);
+        drop(file);
+        document.mark_saved(&document.snapshot(), path.clone()).unwrap();
+        document.apply(&patch, false).unwrap();
+        save_checked(&document, path.clone());
+        assert_state(&load(&path).snapshot(), &before);
+        check_two_click_swap((dir, document, streams));
+    }
+}
+
+#[test]
+fn v2c_13_no_verified_template_leaves_the_document_untouched() {
+    let mut bytes = crate::sample_tak::unusual_label_target();
+    let at = bytes.windows(8).position(|s| s == b"t\0r\0u\0e\0").unwrap();
+    bytes[at..at + 8].copy_from_slice(b"T\0R\0U\0E\0");
+    let (_dir, document, streams) = fixture_from(&bytes);
+    let snapshot = document.snapshot();
+    let error = LabelEditor::with_creation_streams(&streams).label(&snapshot, &assignment(B, KEY_A)).unwrap_err();
+    assert!(error.to_string().contains("본뜰 마커"));
+    assert_state(&document.snapshot(), &snapshot);
+    assert!(!document.is_dirty());
 }
 
 #[test]

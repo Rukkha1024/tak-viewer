@@ -89,6 +89,7 @@ impl Drop for Overlay {
 
 /// An overlay load, an existing shared file, or a wait for the app's already running reader.
 pub struct OverlayLoad {
+    pub(crate) request: Option<crate::model::action_source::Request>,
     pub path: PathBuf,
     /// Canonical identity captured when this pending overlay was admitted.
     pub identity: Option<PathBuf>,
@@ -203,6 +204,7 @@ impl View {
         self.cancel_overlay_load(index);
         let (_tx, rx) = channel();
         self.overlay_loads[index] = Some(OverlayLoad {
+            request: None,
             path, identity: None, rx, quiet, started: Instant::now(), source: None, shared: None, waiting_shared: true,
             launch_deferred: false,
             #[cfg(test)] held: None,
@@ -224,6 +226,7 @@ impl View {
         source.start_load(ctx, path.clone(), None);
         let (_, rx) = source.loading.take().expect("overlay reader started");
         self.overlay_loads[index] = Some(OverlayLoad {
+            request: None,
             path,
             identity: None,
             rx,
@@ -241,7 +244,7 @@ impl View {
     pub fn hold_overlay(&mut self, index: usize, path: PathBuf, quiet: bool) {
         self.cancel_overlay_load(index);
         let (tx, rx) = channel();
-        self.overlay_loads[index] = Some(OverlayLoad { path, identity: None, rx, quiet, started: Instant::now(), held: Some(tx), source: None, shared: None, waiting_shared: false, launch_deferred: false });
+        self.overlay_loads[index] = Some(OverlayLoad { request: None, path, identity: None, rx, quiet, started: Instant::now(), held: Some(tx), source: None, shared: None, waiting_shared: false, launch_deferred: false });
     }
 
     /// The overlay's markers, once they are in and this view shows its own file (not while

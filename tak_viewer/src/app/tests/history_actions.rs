@@ -153,7 +153,7 @@ fn one_history_for_the_app_kept_with_a_new_file_and_off_while_m_is_held_or_typin
     assert_eq!(steps(&app, 0), (2, 0), "a new file does not empty the history");
     run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
     assert_eq!(steps(&app, 0), (2, 0), "nothing is dropped");
-    assert_eq!(note(&app), "a.takm 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요.");
+    assert_eq!(note(&app), concat!("a.takm 파일이 닫혀 있어요. ", command_key!(), "+Shift+T로 다시 연 뒤 해 주세요."));
     assert_eq!(tail_read(&dir_a.join("a.takm")).unwrap().unwrap().comments().len(), 2, "a.tak's comments stay");
 }
 

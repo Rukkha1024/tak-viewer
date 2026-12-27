@@ -138,6 +138,76 @@ class WriteV2Tests(unittest.TestCase):
         self.assertEqual((self.source.stat().st_size, self.source.stat().st_mtime_ns),
                          (before.st_size, before.st_mtime_ns))
 
+    def batch_fixture(self, layout):
+        self.source = self.directory / f"batch{layout}.tak"
+        self.source.write_bytes(compound(self.streams))
+        self.output = self.source.with_suffix(".takm")
+        self.request("takm_convert", self.source, takm_layout=layout,
+                     expected_identity=self.version(self.source))
+
+    def test_comment_append_keeps_open_writer_on_same_file(self):
+        second = COMMENT.replace(b"add,1", b"add,2").replace(b"event-one", b"event-two")
+        for layout in (1, 2):
+            with self.subTest(layout=layout):
+                self.batch_fixture(layout)
+                with self.output.open("r+b") as held:
+                    self.assertTrue(self.append(COMMENT)["verified"])
+                    self.assertTrue(os.path.samestat(os.fstat(held.fileno()), self.output.stat()))
+                    held.seek(0)
+                    self.assertEqual(held.read(), self.output.read_bytes())
+                    if layout == 2:
+                        _, _, offset, ordinal, _, _ = self.read()
+                        held.seek(offset)
+                        name = f"comments/{ordinal:016d}-{hashlib.sha256(second).hexdigest()}.csv"
+                        helper.v2_write_member(held, name, second)
+                        held.write(bytes(1024))
+                    else:
+                        held.seek(0, os.SEEK_END)
+                        held.write(second)
+                    held.flush()
+                    os.fsync(held.fileno())
+                tail = self.read()[1] if layout == 2 else self.output.read_bytes()
+                self.assertTrue(tail.endswith(COMMENT + second))
+
+    def test_comment_append_never_needs_delete_sharing(self):
+        for layout in (1, 2):
+            with self.subTest(layout=layout):
+                self.batch_fixture(layout)
+                with self.output.open("rb") as reader, patch.object(
+                    os, "replace", side_effect=PermissionError("no delete sharing")
+                ), patch.object(tempfile, "mkstemp", side_effect=AssertionError("unexpected staging")):
+                    self.assertTrue(self.append(COMMENT)["verified"])
+                    self.assertEqual(reader.read(), self.output.read_bytes())
+
+    def test_interrupted_in_place_flush_preserves_batch_and_retry(self):
+        events = COMMENT + COMMENT.replace(b"add,1", b"add,2").replace(b"event-one", b"event-two")
+        for layout in (1, 2):
+            with self.subTest(layout=layout):
+                self.batch_fixture(layout)
+                with patch.object(os, "fsync", side_effect=BrokenPipeError("lost reply")):
+                    with self.assertRaisesRegex(BrokenPipeError, "lost reply"):
+                        self.append(events)
+                written = self.output.read_bytes()
+                tail = self.read()[1] if layout == 2 else written
+                self.assertTrue(tail.endswith(events))
+                self.append(events)
+                self.assertEqual(written, self.output.read_bytes())
+
+    def test_input_refused_before_lock_or_upload(self):
+        self.convert()
+        protected = self.directory / "Input" / "nested"
+        protected.mkdir(parents=True)
+        for src in (self.source, self.output):
+            path = protected / src.name
+            before = src.read_bytes()
+            path.write_bytes(before)
+            for op in ("patch_begin", "takm_convert", "takm_save_patch", "takm_append"):
+                with self.assertRaisesRegex(helper.Failure, "under input/"):
+                    self.request(op, path, expected_identity=self.version(path), part_lengths=[0, 0, 0])
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(list(protected.glob("*.tak-viewer-lock")))
+                self.assertFalse(list(protected.glob("*.part")))
+
     def test_v2_journal_repair_and_retry_keep_fixed_body(self):
         self.convert()
         self.append(COMMENT)

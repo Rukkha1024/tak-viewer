@@ -71,6 +71,70 @@ fn texts(out: &egui::FullOutput) -> Vec<String> {
 }
 
 #[test]
+fn shown_11_red_band_tracks_the_drawn_plate_channels() {
+    use crate::ui::graph::float::LaneSet;
+    let data = Arc::new(crate::model::views::sample_with_plates("plate.takm", &["M"]));
+    let bands = |di: usize, lanes: LaneSet| {
+        let plate = Cell::Plate { device: data.devices[di].title.clone(), lanes };
+        let mut bench = Bench::new(vec2(640., 360.), Layout::stacked(vec![plate]));
+        bench.data = data.clone();
+        bench.draw();
+        let out = bench.draw();
+        let plot = bench.plot(0);
+        let mut ranges: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == theme::NAV_GAP => {
+                let frame = |x: f32| (x - plot.left()) / plot.width() * 10. - 0.5;
+                Some(((frame(r.rect.left()) + 0.5).round() as i64, (frame(r.rect.right()) - 0.5).round() as i64))
+            }
+            _ => None,
+        }).collect();
+        ranges.sort_unstable();
+        ranges
+    };
+    assert_eq!(bands(0, LaneSet::first(3)), [(4, 5)]);
+    assert_eq!(bands(0, LaneSet::first(4)), [(4, 5), (8, 8)]);
+    assert!(bands(0, LaneSet::first(2)).is_empty());
+    assert!(bands(1, LaneSet::first(3)).is_empty(), "zero is a record");
+}
+
+#[test]
+fn shown_11_empty_plate_channel_marks_the_full_span_in_both_graphs() {
+    use crate::ui::graph::{float::LaneSet, lanes::PlateCache};
+    let mut take = crate::model::views::sample_with_plates("empty.takm", &["M"]).take;
+    // Plate 2 records zeros on Fx and Fy, but has no Fz records at all.
+    let fz = &mut take.analog[1].channels[2];
+    fz.frames = Default::default();
+    fz.values = Default::default();
+    let data = ViewData::build(take);
+    let mut floating = PlateCache::default();
+    assert!(floating.get(&data, 1, 1, LaneSet::first(2)).1.is_empty());
+    assert_eq!(floating.get(&data, 1, 1, LaneSet::first(3)).1, &[(0, 9)]);
+    assert!(data.devices[1].channels[2].per_frame.is_empty());
+    let plate = Cell::Plate { device: data.devices[1].title.clone(), lanes: LaneSet::first(3) };
+    let mut bench = Bench::new(vec2(640., 360.), Layout::stacked(vec![plate]));
+    bench.data = Arc::new(data);
+    bench.draw();
+    let out = bench.draw();
+    let plot = bench.plot(0);
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+        if r.fill == theme::NAV_GAP && r.rect.x_range() == plot.x_range())));
+}
+
+#[test]
+fn ordinary_marker_frame_counts_lanes_once_per_pass() {
+    let layout = Layout::stacked(vec![Cell::Selected { axes: Axes::default() }]);
+    let mut bench = Bench::new(vec2(480.0, 624.0), layout);
+    bench.draw();
+    let before = bench.ctx.cumulative_pass_nr();
+    content::LANE_COUNTS.with(|n| n.set(0));
+    bench.draw();
+    let passes = bench.ctx.cumulative_pass_nr() - before;
+    assert!(passes > 0);
+    assert_eq!(content::LANE_COUNTS.with(|n| n.get()), passes);
+    assert_eq!(bench.st.drawn_value_lanes(0), 3);
+}
+
+#[test]
 fn lanes_fill_a_tall_pane() {
     for (layout, height) in [(Layout::channels(), 624.0), (Layout::stacked(vec![Cell::Combined]), 624.0), (Layout::channels(), 180.0)] {
         let mut bench = Bench::new(vec2(480.0, height), layout);

@@ -1,4 +1,7 @@
 use crate::app::*;
+use crate::model::action_source::{ActionSource, By, Via};
+use crate::ui::action_queue::{text_source, ui_action_from, widget_source};
+use serde_json::json;
 use egui::Color32;
 use std::borrow::Cow;
 use std::fmt;
@@ -10,7 +13,13 @@ const ALT: u8 = 2;
 const SHIFT: u8 = 4;
 const CMD: u8 = 8;
 const COMMAND: u8 = if cfg!(target_os = "macos") { CMD } else { CTRL };
-const MODIFIERS: [(&str, u8); 4] = [("Ctrl", CTRL), ("Alt", ALT), ("Shift", SHIFT), ("Cmd", CMD)];
+use crate::model::action_source::MODIFIERS;
+
+impl ActionSource {
+    pub(crate) fn key(key: Key, modifiers: Modifiers) -> Self {
+        Stroke::new(key, modifiers).source()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) struct Stroke {
@@ -19,6 +28,10 @@ pub(in crate::app) struct Stroke {
 }
 
 impl Stroke {
+    pub(in crate::app) fn source(self) -> ActionSource {
+        ActionSource::stroke(self.key.name(), self.mods)
+    }
+
     pub(in crate::app) fn new(key: Key, modifiers: Modifiers) -> Self {
         Self {
             key,
@@ -429,9 +442,9 @@ impl TakViewerApp {
                 .map(|row| (stroke, row.clone()))
         });
         let refused = !commands.is_empty() && self.edit_key_refused(ctx, "Comment");
-        for (_, row) in commands {
+        for (stroke, row) in commands {
             if refused { break; }
-            self.make_typed_comment(ctx, self.active, &row.name, Some(row.meaning));
+            self.with_source(stroke.source(), |app| app.make_typed_comment(ctx, app.active, &row.name, Some(row.meaning)));
         }
     }
 }
@@ -439,6 +452,7 @@ impl TakViewerApp {
 #[derive(Default)]
 pub(in crate::app) struct Window {
     pub open: bool,
+    binding_source: Option<ActionSource>,
     filter: String,
     record_keys: bool,
     recorded: Option<Stroke>,
@@ -475,6 +489,10 @@ const ZEBRA: Color32 = Color32::from_rgb(0x24, 0x24, 0x25);
 const SEARCH_BG: Color32 = Color32::from_rgb(0x30, 0x30, 0x31);
 
 impl Window {
+    pub(in crate::app) fn binding_source(&self) -> ActionSource {
+        self.binding_source.unwrap_or_else(ActionSource::program)
+    }
+
     pub(in crate::app) fn open(&mut self) {
         self.open = true;
         self.focus_search = !self.record_keys;
@@ -495,6 +513,7 @@ impl Window {
         if self.draft.is_none() && !self.record_keys {
             return;
         }
+        let mut searched = false;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 if let Some(stroke) = pressed_stroke(event) {
@@ -507,6 +526,7 @@ impl Window {
                             }
                         }
                     } else if self.record_keys {
+                        searched = true;
                         if (stroke.key, stroke.mods) == (Key::Escape, 0) {
                             self.record_keys = false;
                             self.focus_search = true;
@@ -525,6 +545,10 @@ impl Window {
                 )
             });
         });
+        if searched {
+            ui_action_from(ctx, ActionSource::user(By::Keyboard, Some(Via::TextField)),
+                "hotkey_search", "Changed shortcut search", || json!({"record":self.record_keys}));
+        }
     }
 
     pub(in crate::app) fn show(
@@ -536,6 +560,7 @@ impl Window {
         can_edit: bool,
         locked: bool,
     ) -> bool {
+        self.binding_source = None;
         if !locked {
             self.finish_edit(ctx, types, bindings, can_edit);
         }
@@ -569,19 +594,27 @@ impl Window {
                 ui.add_enabled_ui(self.draft.is_none(), |ui| {
                     let back_rect =
                         egui::Rect::from_min_size(header.min, egui::vec2(88.0, header.height()));
-                    back = ui
+                    let back_button = ui
                         .put(
                             back_rect,
                             egui::Button::new(RichText::new("< Settings").color(theme::TEXT_DIM))
                                 .frame(false),
-                        )
-                        .clicked();
+                        );
+                    back = back_button.clicked();
+                    if back {
+                        ui_action_from(ctx, widget_source(&back_button, Via::Button),
+                            "hotkey_back", "Returned to Settings", || json!({}));
+                    }
                     let close_rect = egui::Rect::from_min_size(
                         egui::pos2(header.right() - 22.0, header.top()),
                         egui::vec2(22.0, header.height()),
                     );
-                    close =
-                        icon_button(ui, close_rect, Icon::Clear, "Close Hotkey", false).clicked();
+                    let close_button = icon_button(ui, close_rect, Icon::Clear, "Close Hotkey", false);
+                    close = close_button.clicked();
+                    if close {
+                        ui_action_from(ctx, widget_source(&close_button, Via::Button),
+                            "window_close", "Closed Hotkey", || json!({"window":"Hotkey"}));
+                    }
                 });
                 paint_text(
                     ui,
@@ -599,9 +632,10 @@ impl Window {
                     ui.label("이 창에서는 단축키를 저장할 수 없어요.");
                 }
                 let height = (area.height() - 140.0).clamp(52.0, 376.0);
-                if let Some((name, action)) = self.table(ui, types, bindings, height, can_edit) {
+                if let Some((name, action, source)) = self.table(ui, types, bindings, height, can_edit) {
                     match action {
                         RowAction::Edit => {
+                            ui_action_from(ctx, source, "hotkey_edit", "Started shortcut edit", || json!({"name":name}));
                             self.draft = Some(Draft {
                                 name: name.to_owned(),
                                 stroke: None,
@@ -609,9 +643,11 @@ impl Window {
                             });
                         }
                         RowAction::Clear => {
+                            self.binding_source = Some(source);
                             bindings.insert(name.to_owned(), String::new());
                         }
                         RowAction::Reset => {
+                            self.binding_source = Some(source);
                             bindings.remove(name);
                         }
                     }
@@ -649,40 +685,40 @@ impl Window {
             right -= 24.0;
             icon
         };
-        if icon_button(
+        let sort = icon_button(
             ui,
             tool_rect(),
             Icon::Sort,
             "Sort by Precedence",
             self.sort_by_precedence,
-        )
-        .clicked()
-            && interactive
-        {
+        );
+        if sort.clicked() && interactive {
             self.sort_by_precedence = !self.sort_by_precedence;
+            ui_action_from(ui.ctx(), widget_source(&sort, Via::Button), "hotkey_sort",
+                "Sorted shortcuts", || json!({"precedence":self.sort_by_precedence}));
         }
-        if icon_button(
+        let record = icon_button(
             ui,
             tool_rect(),
             Icon::Record,
             "Record Keys",
             self.record_keys,
-        )
-        .clicked()
-            && interactive
-        {
+        );
+        if record.clicked() && interactive {
             self.record_keys = !self.record_keys;
             self.focus_search = !self.record_keys;
+            ui_action_from(ui.ctx(), widget_source(&record, Via::Button), "hotkey_record",
+                "Changed Record Keys", || json!({"record":self.record_keys}));
         }
         let has_query = if self.record_keys {
             self.recorded.is_some()
         } else {
             !self.filter.is_empty()
         };
-        if has_query
-            && icon_button(ui, tool_rect(), Icon::Clear, "Clear search", false).clicked()
-            && interactive
-        {
+        let clear = has_query.then(|| icon_button(ui, tool_rect(), Icon::Clear, "Clear search", false));
+        if let Some(clear) = clear.filter(|r| r.clicked() && interactive) {
+            ui_action_from(ui.ctx(), widget_source(&clear, Via::Button), "hotkey_search",
+                "Cleared shortcut search", || json!({"cleared":true}));
             if self.record_keys {
                 self.recorded = None;
             } else {
@@ -723,6 +759,10 @@ impl Window {
             if interactive && ui.is_visible() && std::mem::take(&mut self.focus_search) {
                 input.request_focus();
             }
+            if input.changed() {
+                ui_action_from(ui.ctx(), text_source(&input), "hotkey_search",
+                    "Changed shortcut search", || json!({"cleared":self.filter.is_empty()}));
+            }
             interactive && input.has_focus()
         };
         ui.painter().rect_stroke(
@@ -746,7 +786,7 @@ impl Window {
         bindings: &Bindings,
         height: f32,
         can_edit: bool,
-    ) -> Option<(&'a str, RowAction)> {
+    ) -> Option<(&'a str, RowAction, ActionSource)> {
         let id = ui.make_persistent_id("hotkey_rows");
         let interactive = self.draft.is_none() && ui.is_enabled();
         let query = self.filter.to_lowercase();
@@ -941,23 +981,24 @@ impl Window {
                         egui::Vec2::splat(20.0),
                     );
                     let pencil = (picked || (hovered && interactive))
-                        && icon_button(
+                        .then(|| icon_button(
                             ui,
                             pencil_rect,
                             Icon::Pencil(row.id),
                             "Edit keybinding",
                             false,
-                        )
-                        .clicked();
+                        )).filter(|r| r.clicked());
                     if !interactive {
                         continue;
                     }
                     let double_click = previous_row_click == Some(row.id)
                         && (response.double_clicked_by(primary)
                             || response.triple_clicked_by(primary));
-                    if pencil || double_click {
+                    if pencil.is_some() || double_click {
                         self.selected = Some(row.id);
-                        action = Some((name, RowAction::Edit));
+                        let source = pencil.as_ref().map_or_else(
+                            || widget_source(&response, Via::List), |r| widget_source(r, Via::Button));
+                        action = Some((name, RowAction::Edit, source));
                     }
                     if picked
                         && response.has_focus()
@@ -966,7 +1007,7 @@ impl Window {
                     {
                         let clear = loose_key(ui.ctx(), Key::Delete).or(loose_key(ui.ctx(), Key::Backspace));
                         if clear.is_some() {
-                            action = Some((name, RowAction::Clear));
+                            action = Some((name, RowAction::Clear, ActionSource::user(By::Keyboard, Some(Via::List))));
                         }
                     }
                     response.context_menu(|ui| {
@@ -983,8 +1024,9 @@ impl Window {
                                 RowAction::Reset,
                             ),
                         ] {
-                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                                action = Some((name, command));
+                            let item = ui.add_enabled(enabled, egui::Button::new(label));
+                            if item.clicked() {
+                                action = Some((name, command, widget_source(&item, Via::ContextMenu)));
                                 ui.close_menu();
                             }
                         }
@@ -1021,6 +1063,7 @@ impl Window {
                 return;
             }
             bindings.insert(draft.name.clone(), stroke.to_string());
+            self.binding_source = Some(ActionSource::user(By::Keyboard, Some(Via::Dialog)));
         };
         self.draft = None;
         if let Some(id) = self.selected {

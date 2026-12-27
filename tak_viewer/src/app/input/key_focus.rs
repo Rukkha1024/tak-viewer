@@ -20,6 +20,10 @@ pub(in crate::app) fn select_visible(view: &mut View, options: &SceneOptions) {
 }
 
 impl TakViewerApp {
+    pub(in crate::app) fn select_visible_linked(&mut self, slot: usize) {
+        select_visible(&mut self.views[slot], &self.settings.scene);
+        self.views[slot].link_labeling_to_scene(self.settings.labeling_link);
+    }
     fn cell_at(&self, focus: Target) -> Option<ClickedCell> {
         let (slot, at) = focus.cell()?;
         let view = &self.views[slot];
@@ -131,18 +135,18 @@ impl TakViewerApp {
             _ => None,
         };
         if let Target::Scene(slot) = focus {
-            if exact_key(ctx, Key::A, true, false, false).is_some() && self.open_views().contains(&slot) {
-                select_visible(&mut self.views[slot], &self.settings.scene);
-                self.views[slot].link_labeling_to_scene(self.settings.labeling_link);
+            if let Some(stroke) = exact_key(ctx, Key::A, true, false, false).filter(|_| self.open_views().contains(&slot)) {
+                self.select_visible_linked(slot);
+                self.remember_view_source(slot, "selection", stroke.source());
                 ctx.request_repaint();
             }
         } else if let Some((slot, list)) = list {
-            if exact_key(ctx, Key::A, true, false, false).is_some() && self.open_views().contains(&slot) {
-                self.labeling_select_all(ctx, slot, list);
+            if let Some(stroke) = exact_key(ctx, Key::A, true, false, false).filter(|_| self.open_views().contains(&slot)) {
+                self.with_source(stroke.source(), |app| app.labeling_select_all(ctx, slot, list));
             }
         }
-        if !matches!(focus, Target::Comments | Target::Editors | Target::Workspace)
-            && exact_key(ctx, Key::Delete, false, false, false).is_some() && !self.edit_key_refused(ctx, "Delete") {
+        if let Some(stroke) = (!matches!(focus, Target::Comments | Target::Editors | Target::Workspace))
+            .then(|| exact_key(ctx, Key::Delete, false, false, false)).flatten().filter(|_| !self.edit_key_refused(ctx, "Delete")) {
             let slot = match focus {
                 Target::Markers(slot) | Target::Scene(slot) | Target::Graph(slot, _) | Target::NamedMarkers(slot) | Target::UnlabeledMarkers(slot) => Some(slot),
                 _ => None,
@@ -152,15 +156,17 @@ impl TakViewerApp {
             }
             if let Some(slot) = slot.filter(|slot| self.open_views().contains(slot)
                 && self.views[*slot].picked.is_none()) {
-                self.request_marker_delete(ctx, slot);
+                self.with_source(stroke.source(), |app| app.request_marker_delete(ctx, slot));
             }
         }
         // An editing list consumes Esc first. Else preserve the existing range-first rule.
         if !self.explorer.is_renaming(ctx.cumulative_pass_nr()) {
-            if !self.view_picks.is_empty() && exact_key(ctx, Key::Escape, false, false, false).is_some() {
-                self.log_action("view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
+            if let Some(stroke) = (!self.view_picks.is_empty()).then(|| exact_key(ctx, Key::Escape, false, false, false)).flatten() {
+                self.log_action_from(stroke.source(), "view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
                 self.view_picks.clear();
-            } else if focus != Target::Workspace && exact_key(ctx, Key::Escape, false, false, false).is_some() {
+            } else if let Some(stroke) = (focus != Target::Workspace).then(|| exact_key(ctx, Key::Escape, false, false, false)).flatten() {
+                let part = if self.views[self.active].range.is_some() { "range" } else { "selection" };
+                self.remember_view_source(self.active, part, stroke.source());
                 let view = &mut self.views[self.active];
                 if view.range.is_some() { view.range = None; }
                 else { view.clear_selection(); view.picked = None; }

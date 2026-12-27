@@ -143,7 +143,7 @@ fn edits_of_a_closed_file_wait_for_it_and_the_others_go_on() {
     app.undo_redo(&ctx, false);
     assert_eq!(height(&app, 0, 4), a, "the edit of the open file");
     app.undo_redo(&ctx, false);
-    assert_eq!(app.history.note.as_ref().unwrap().0, "b.tak 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요.");
+    assert_eq!(app.history.note.as_ref().unwrap().0, concat!("b.tak 파일이 닫혀 있어요. ", command_key!(), "+Shift+T로 다시 연 뒤 해 주세요."));
     assert_eq!(app.history.undo.len(), 1, "nothing is lost");
     std::mem::swap(&mut app.views[1], &mut shut);
     app.quiet();

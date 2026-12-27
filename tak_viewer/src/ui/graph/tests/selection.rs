@@ -151,6 +151,61 @@ fn graph_selection_bottom_navigation_strip_keeps_scrubbing_even_when_drag_enters
 }
 
 #[test]
+fn graph_reset_needs_two_nearby_clicks_in_the_same_cell() {
+    use eframe::egui::{self, pos2, vec2, Event, Id, Rect};
+    let extent = Id::new("shared time");
+    let first = pos2(150.0, 100.0);
+    for (cell, second, reset) in [(1, first, false), (0, first + vec2(40.0, 0.0), false),
+                                  (0, first + vec2(2.0, 1.0), true)] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(extent, ViewRange { lo: 100.0, hi: 200.0 }));
+        let place = super::Place::cell(Rect::from_min_max(pos2(50.0, 50.0), pos2(250.0, 150.0)), 0.0, 1);
+        let frame = |index: usize, events| {
+            let mut goto = None;
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    goto = super::input(ui, extent, extent.with(index), &place, Rect::NOTHING,
+                        (0, 399), None, None, None).goto;
+                });
+            });
+            goto
+        };
+        let click = |index, pos| {
+            frame(index, vec![Event::PointerMoved(pos)]);
+            frame(index, vec![graph_selection_button(pos, true)]);
+            frame(index, vec![graph_selection_button(pos, false)])
+        };
+        assert_eq!(click(0, first), Some(150));
+        let goto = click(cell, second);
+        let range = ctx.data(|d| d.get_temp::<ViewRange>(extent)).unwrap();
+        assert_eq!((range.lo, range.hi), if reset { (-0.5, 399.5) } else { (100.0, 200.0) });
+        assert_eq!(goto.is_none(), reset);
+    }
+}
+
+#[test]
+fn floating_graph_reset_keeps_plot_and_strip_clicks_separate() {
+    use eframe::egui::{pos2, Event, Id};
+    for side in [-1.0, 1.0] {
+        let mut g = HoverGraph::new(true, false);
+        let id = Id::new("g");
+        g.ctx.data_mut(|d| d.insert_temp(id, ViewRange { lo: 100.0, hi: 200.0 }));
+        let m = g.frame(vec![]).1.maps[2].unwrap();
+        let mut click = |dy| {
+            let p = pos2(m.x(150.0), m.bottom + dy);
+            g.frame(vec![Event::PointerMoved(p)]);
+            g.frame(vec![graph_selection_button(p, true)]);
+            g.frame(vec![graph_selection_button(p, false)]).2
+        };
+        assert_eq!(click(side), Some(150));
+        assert_eq!(click(-side), Some(150), "crossing the boundary still seeks");
+        assert_eq!(click(-side), None, "two clicks on one side reset time");
+        let range = g.ctx.data(|d| d.get_temp::<ViewRange>(id)).unwrap();
+        assert_eq!((range.lo, range.hi), (-0.5, 3999.5));
+    }
+}
+
+#[test]
 fn graph_selection_keeps_wheel_middle_pan_double_click_and_hover() {
     use eframe::egui::{vec2, Event, Id, Modifiers, MouseWheelUnit, PointerButton};
     let mut g = HoverGraph::new(true, false);

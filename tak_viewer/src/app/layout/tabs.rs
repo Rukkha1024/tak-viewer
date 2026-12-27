@@ -430,6 +430,10 @@ pub struct TabStrip {
 }
 
 impl TabStrip {
+    pub(in crate::app) fn action_state(&self) -> (Option<TabId>, Option<TabId>, f32) {
+        (self.rename.as_ref().map(|r| r.id), self.dragging, self.wheel.offset())
+    }
+
     pub fn is_renaming(&self) -> bool {
         self.rename.is_some()
     }
@@ -453,7 +457,15 @@ impl TabStrip {
         true
     }
 
+    #[cfg(test)]
     pub fn show<L, V>(&mut self, ui: &mut egui::Ui, model: &TabModel<L, V>, rename_shortcut: bool) -> Vec<TabAction> {
+        self.show_sourced(ui, model, rename_shortcut).into_iter().map(|(action, _)| action).collect()
+    }
+
+    pub(in crate::app) fn show_sourced<L, V>(&mut self, ui: &mut egui::Ui, model: &TabModel<L, V>, rename_shortcut: bool)
+        -> Vec<(TabAction, crate::model::action_source::ActionSource)> {
+        use crate::model::action_source::{ActionSource, By, Via};
+        use crate::ui::action_queue::{widget_source, ui_action_from};
         use crate::ui::{dock, theme};
         const BG: Color32 = theme::TAB_BAR_BG;
         const PLUS_HOVER: Color32 = theme::TAB_BG_INACTIVE;
@@ -470,10 +482,11 @@ impl TabStrip {
             && self.rename.is_none()
             && !ui.ctx().wants_keyboard_input()
             && !ui.memory(|memory| memory.any_popup_open())
-            && plain_key(ui.ctx(), Key::F2).is_some()
         {
-            if let Some(id) = model.active_id() {
-                self.begin_rename(model, id);
+            if let (Some(stroke), Some(id)) = (plain_key(ui.ctx(), Key::F2), model.active_id()) {
+                if self.begin_rename(model, id) {
+                    ui_action_from(ui.ctx(), stroke.source(), "tab_rename_start", "Rename layout tab", || serde_json::json!({"id":id}));
+                }
             }
         }
         let cancel = ui.is_enabled() && self.rename.is_some() && plain_key(ui.ctx(), Key::Escape).is_some();
@@ -627,19 +640,22 @@ impl TabStrip {
                                 );
                                 middle_close |= response.clicked_by(PointerButton::Middle);
                                 if response.clicked() {
-                                    actions.push(TabAction::Activate(tab.id));
+                                    actions.push((TabAction::Activate(tab.id), widget_source(&response, Via::Button)));
                                 }
                                 if response.drag_started_by(PointerButton::Primary) {
                                     self.dragging = Some(tab.id);
                                 }
                                 response.context_menu(|ui| {
-                                    if ui.button("Rename").clicked() {
-                                        actions.push(TabAction::Activate(tab.id));
-                                        context_rename = Some(tab.id);
+                                    let rename = ui.button("Rename");
+                                    if rename.clicked() {
+                                        let source = widget_source(&rename, Via::ContextMenu);
+                                        actions.push((TabAction::Activate(tab.id), source));
+                                        context_rename = Some((tab.id, source));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Close Tab").clicked() {
-                                        actions.push(TabAction::Close(tab.id));
+                                    let close_tab = ui.button("Close Tab");
+                                    if close_tab.clicked() {
+                                        actions.push((TabAction::Close(tab.id), widget_source(&close_tab, Via::ContextMenu)));
                                         ui.close_menu();
                                     }
                                 });
@@ -663,7 +679,10 @@ impl TabStrip {
                             let color = if active || close.hovered() { theme::TEXT } else { theme::TAB_CLOSE_DIM };
                             theme::paint_cross(ui.painter(), close_rect.center(), 3.0, false, Stroke::new(1.0_f32, color));
                             if close.clicked() || close.clicked_by(PointerButton::Middle) || middle_close {
-                                actions.push(TabAction::Close(tab.id));
+                                let source = if middle_close || close.clicked_by(PointerButton::Middle) {
+                                    ActionSource::user(By::Mouse, Some(Via::Button))
+                                } else { widget_source(&close, Via::Button) };
+                                actions.push((TabAction::Close(tab.id), source));
                             }
                         }
                         let (rect, response) = ui.allocate_exact_size(
@@ -684,7 +703,7 @@ impl TabStrip {
                             stroke,
                         );
                         if response.clicked() {
-                            actions.push(TabAction::New);
+                            actions.push((TabAction::New, widget_source(&response, Via::Button)));
                         }
                     });
                 });
@@ -698,10 +717,10 @@ impl TabStrip {
                 Ok(()) => {
                     actions.insert(
                         0,
-                        TabAction::Rename {
+                        (TabAction::Rename {
                             id,
                             name: state.text.clone(),
-                        },
+                        }, ActionSource::user(if enter { By::Keyboard } else { By::Mouse }, Some(Via::TextField))),
                     );
                     if let Some(input_id) = state.input_id {
                         ui.memory_mut(|memory| memory.surrender_focus(input_id));
@@ -744,9 +763,9 @@ impl TabStrip {
             }
         }
         self.rename = rename;
-        if let Some(id) = context_rename {
-            if self.rename.is_none() {
-                self.begin_rename(model, id);
+        if let Some((id, source)) = context_rename {
+            if self.rename.is_none() && self.begin_rename(model, id) {
+                ui_action_from(ui.ctx(), source, "tab_rename_start", "Rename layout tab", || serde_json::json!({"id":id}));
             }
         }
 
@@ -769,7 +788,7 @@ impl TabStrip {
                         if let Some(from) = drawn.iter().position(|(tab_id, _)| *tab_id == id) {
                             let to_index = gap.saturating_sub(usize::from(gap > from));
                             if to_index != from {
-                                actions.push(TabAction::Move { id, to_index });
+                                actions.push((TabAction::Move { id, to_index }, ActionSource::user(By::Mouse, Some(Via::Panel))));
                             }
                         }
                     }

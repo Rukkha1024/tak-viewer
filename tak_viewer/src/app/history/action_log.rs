@@ -1,27 +1,56 @@
 //! Record committed viewer actions and bounded gesture pairs through the background writer.
 
 use super::action_log_writer::{io_reason, ResultMessage, Writer, CLOSE_WAIT};
+pub(in crate::app) use super::action_log_writer::{PathSample, Request};
+use crate::model::action_source::{unknown_source, ActionSource};
 use crate::app::*;
 use crate::ui::action_queue::{clear_ui_queue, drain_ui_queue, path_text, start_ui_queue, UiAction};
 use serde_json::{json, Value};
+mod edit;
+mod panels;
+mod state;
+mod path;
+#[cfg(test)]
+mod recovery;
+#[cfg(test)]
+mod widget_routes;
 
 /// For `platform/update.rs` until its window moves to `ui/`. Everyone else calls `ui/action_queue.rs`.
-pub(crate) fn ui_action(ctx: &egui::Context, kind: &'static str, text: &'static str, details: impl FnOnce() -> Value) {
-    crate::ui::action_queue::ui_action(ctx, kind, text, details);
+pub(crate) fn ui_action(ctx: &egui::Context, response: Option<&egui::Response>, kind: &'static str, text: &'static str, details: impl FnOnce() -> Value) {
+    let source = response.map_or_else(|| crate::ui::action_queue::window_close_source(ctx),
+        |r| crate::ui::action_queue::widget_source(r, crate::model::action_source::Via::Button));
+    crate::ui::action_queue::ui_action_from(ctx, source, kind, text, details);
 }
 
 #[derive(Default)]
 pub(in crate::app) struct ActionLog {
+    pub(in crate::app) agent_request: Option<Request>,
+    pub(in crate::app) save_previews: Vec<(Request, std::sync::mpsc::Receiver<bool>)>,
+    agent_motion: BTreeMap<(usize, MotionKind), (Option<layout_tabs::TabId>, usize, ActionSource)>,
+    pub(in crate::app) held: Option<Box<super::undo::Base>>,
+    pub(in crate::app) origins: std::collections::HashMap<super::undo::SourceKey, super::undo::Origin>,
+    current: Option<ActionSource>,
+    pub(in crate::app) tab_source: Option<(u8, ActionSource)>,
+    zoom_key: Option<ActionSource>,
+    separator: Option<(usize, usize, ActionSource)>,
+    pub(in crate::app) exit_source: Option<ActionSource>,
+    pub(in crate::app) drawn: [Option<scene::Drawn>; MAX_VIEWS],
+    screen: Option<std::sync::Arc<state::Screen>>,
+    queue_ctx: Option<egui::Context>,
     writer: Option<Writer>,
     closing: Vec<Writer>,
     pub(in crate::app) note: Option<(String, f64)>,
     pub(in crate::app) keys: Vec<String>,
     sequence: u64,
     gestures: BTreeMap<(usize, MotionKind), Gesture>,
+    motion_sources: BTreeMap<(usize, MotionKind), ActionSource>,
+    tab_wheel: bool,
+    ended: BTreeMap<(usize, MotionKind), (u64, ActionSource)>,
     tracked: BTreeSet<(usize, MotionKind)>,
     notices: BTreeMap<&'static str, String>,
     previous: [Option<Motion>; MAX_VIEWS],
     tick_frames: [Option<i64>; MAX_VIEWS],
+    stops: [Option<(ActionSource, &'static str)>; MAX_VIEWS],
     pub(in crate::app) private_save_notice: Option<(String, f64)>,
     window: Option<egui::Rect>,
     window_pending: Option<(egui::Rect, f64)>,
@@ -74,7 +103,7 @@ impl MotionKind {
 type CellScales = [[f64; graph::conveniences::MAX_LANES]; crate::model::graph_cells::MAX_CELLS];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Measure {
+pub(in crate::app) enum Measure {
     Frame(i64),
     Camera(Camera),
     Range(Option<(i64, i64)>),
@@ -100,7 +129,7 @@ impl Measure {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Motion {
     id: usize,
     frame: i64,
@@ -147,6 +176,7 @@ impl Drop for ActionLog {
 }
 
 struct Gesture {
+    source: ActionSource,
     id: u64,
     file_id: usize,
     name: &'static str,
@@ -157,7 +187,7 @@ struct Gesture {
 }
 
 #[derive(Clone, Copy)]
-enum Release {
+pub(in crate::app) enum Release {
     Playback,
     Pointer,
     Key(Key),
@@ -165,6 +195,23 @@ enum Release {
 }
 
 impl ActionLog {
+    /// One frame may contain a key on one control and a drag in a different view.
+    pub(in crate::app) fn mark_motion(&mut self, slot: usize, part: &str, source: ActionSource) {
+        if !self.on() { return; }
+        let kind = match part {
+            "camera" => MotionKind::Camera,
+            "frame" => MotionKind::Scrub,
+            "playback" => MotionKind::Playback,
+            "range" => MotionKind::Range,
+            "working_range" => MotionKind::WorkingRange,
+            "graph_time" => MotionKind::GraphTime,
+            "graph_value" => MotionKind::GraphValue,
+            "graph_scroll" => MotionKind::GraphScroll,
+            _ => return,
+        };
+        self.motion_sources.insert((slot, kind), source);
+    }
+
     pub(in crate::app) fn on(&self) -> bool {
         self.writer.is_some()
     }
@@ -177,14 +224,78 @@ impl ActionLog {
         self.on() || !self.closing.is_empty()
     }
 
-    pub(in crate::app) fn emit(&self, kind: &'static str, text: impl Into<String>, details: Value) {
+    pub(in crate::app) fn emit(&self, source: ActionSource, kind: &'static str, text: impl Into<String>, details: Value) {
         if let Some(writer) = &self.writer {
-            writer.emit(kind, text, details);
+            writer.emit(source, kind, text, details);
         }
+    }
+
+    // Input from the drawing frame belongs to a person, never the live command.
+    fn keys_for(&self, source: ActionSource) -> &[String] {
+        if source.without_cause() == ActionSource::agent() { &[] } else { &self.keys }
+    }
+
+    fn active_agent_request(&self, source: ActionSource) -> Option<&Request> {
+        self.agent_request.as_ref().filter(|ticket| self.result_source(ticket) == source)
+    }
+
+    /// Even when off or overloaded keep the origin, with no link to a missing line.
+    pub(in crate::app) fn request(&self, source: ActionSource, kind: &'static str, text: &'static str,
+        details: impl FnOnce() -> Value) -> Option<Request> {
+        if let Some(ticket) = self.active_agent_request(source) { return Some(ticket.clone()); }
+        match &self.writer {
+            Some(writer) => writer.request(source, kind, text, details()),
+            None => Some(Request::detached(source)),
+        }
+    }
+
+    pub(in crate::app) fn result_source(&self, request: &Request) -> ActionSource {
+        self.writer.as_ref().map_or_else(|| request.source(), |writer| writer.result_source(request))
+    }
+
+    /// Results inherit the request source and cause within the original recording.
+    pub(in crate::app) fn result(&self, request: &Request, kind: &'static str, text: &'static str,
+        details: impl FnOnce() -> Value) {
+        if let Some(writer) = &self.writer {
+            writer.emit(self.result_source(request), kind, text, details());
+        }
+    }
+
+    /// Check before comparing the next drawn frame. Only a queued full snapshot clears this.
+    pub(in crate::app) fn needs_full_state(&self) -> bool {
+        self.writer.as_ref().is_some_and(Writer::needs_full)
+    }
+
+    /// Supply an object of absolute fields. Capture shared data lazily, serialize on the writer.
+    pub(in crate::app) fn state<F>(&self, source: ActionSource, full: bool, capture: impl FnOnce() -> F)
+    where F: FnOnce() -> Value + Send + 'static {
+        if let Some(writer) = &self.writer {
+            if !full || writer.retry_delay().is_none() {
+                writer.state_line(source, full, capture());
+            }
+        }
+    }
+
+    /// Supply one drawn sample. Use gesture_source for the opening source and id.
+    pub(in crate::app) fn path(&self, sample: impl FnOnce() -> (ActionSource, PathSample)) {
+        if let Some(writer) = &self.writer {
+            let (source, value) = sample();
+            writer.sample(source, value);
+        }
+    }
+
+    /// During a gesture, use its original source even if the input changed.
+    pub(in crate::app) fn gesture_source(&self, key: (usize, MotionKind)) -> Option<(u64, &ActionSource)> {
+        self.gestures.get(&key).map(|g| (g.id, &g.source))
     }
 
     pub(in crate::app) fn tracks(&self, slot: usize, kind: MotionKind) -> bool {
         self.tracked.contains(&(slot, kind))
+    }
+
+    pub(in crate::app) fn playback_moved(&self, slot: usize) -> bool {
+        let key = (slot, MotionKind::Playback);
+        self.gestures.contains_key(&key) || self.ended.contains_key(&key)
     }
 
     pub(in crate::app) fn covers_frame(&self, slot: usize, after: i64) -> bool {
@@ -192,8 +303,10 @@ impl ActionLog {
             || self.tracked.iter().any(|&(s, motion)| s == slot && matches!(motion, MotionKind::Step(_)))
     }
 
-    fn change(
+    /// Begin with a release condition or continue an open gesture. Only the first source sticks.
+    pub(in crate::app) fn change(
         &mut self,
+        source: ActionSource,
         slot: usize,
         file_id: usize,
         kind: MotionKind,
@@ -202,6 +315,16 @@ impl ActionLog {
         after: Measure,
         release: Option<Release>,
     ) {
+        if !self.on() { return; }
+        if self.gestures.get(&(slot, kind)).is_some_and(|g| {
+            g.file_id != file_id || source.changes_origin(g.source)
+                || release.is_some_and(|next| match (g.release, next) {
+                    (Release::Key(a), Release::Key(b)) => a != b,
+                    (a, b) => std::mem::discriminant(&a) != std::mem::discriminant(&b),
+                })
+        }) {
+            self.end((slot, kind));
+        }
         if let Some(gesture) = self.gestures.get_mut(&(slot, kind)) {
             gesture.after = after;
             if let (Release::Wheel(_), Some(Release::Wheel(deadline))) = (gesture.release, release)
@@ -228,13 +351,15 @@ impl ActionLog {
             let key = match release { Release::Key(key) => Some(key.name()), _ => None };
             let text = key.map_or_else(|| format!("{name} started"), |key| format!("{key}: frame step started"));
             self.emit(
+                source.clone(),
                 kind.kinds().0,
                 text,
-                json!({"gesture": id, "context": site, "before": before.json(), "keys": self.keys, "key": key}),
+                json!({"gesture": id, "context": site, "before": before.json(), "keys": self.keys_for(source), "key": key}),
             );
             self.gestures.insert(
                 (slot, kind),
                 Gesture {
+                    source,
                     id,
                     file_id,
                     name,
@@ -248,31 +373,60 @@ impl ActionLog {
         }
     }
 
-    fn end(&mut self, key: (usize, MotionKind)) {
+    pub(in crate::app) fn playback_edit(&mut self, slot: usize, source: ActionSource) {
+        if self.on() && self.gestures.contains_key(&(slot, MotionKind::Playback)) {
+            self.stops[slot] = Some((source, "edit"));
+        }
+    }
+
+    /// End once, keeping the original source and latest absolute value.
+    pub(in crate::app) fn end(&mut self, key: (usize, MotionKind)) {
         if let Some(g) = self.gestures.remove(&key) {
+            self.ended.insert(key, (g.id, g.source.clone()));
             let step = match g.release { Release::Key(key) => Some(key.name()), _ => None };
             let text = match (step, g.before, g.after) {
                 (Some(key), Measure::Frame(before), Measure::Frame(after)) => format!("{key}: frames {before} → {after}"),
                 _ => format!("{} ended", g.name),
             };
-            self.emit(key.1.kinds().1, text, json!({
+            let mut details = json!({
                 "gesture": g.id, "context": g.site, "before": g.before.json(), "after": g.after.json(),
-                "keys": self.keys, "key": step,
-            }));
+                "keys": self.keys_for(g.source), "key": step,
+            });
+            if key.1 == MotionKind::Playback {
+                let (stopper, reason) = self.stops[key.0].take().unwrap_or_else(|| (unknown_source(), "unknown"));
+                details["stopper"] = json!(stopper);
+                details["reason"] = json!(reason);
+            }
+            self.emit(g.source, key.1.kinds().1, text, details);
             self.tracked.insert(key);
         }
     }
 
     fn stop(&mut self) {
+        if let Some(ctx) = self.queue_ctx.take() { clear_ui_queue(&ctx); }
+        let last = self.screen.take();
         let keys: Vec<_> = self.gestures.keys().copied().collect();
         for key in keys {
+            if key.1 == MotionKind::Playback {
+                self.stops[key.0] = Some((ActionSource::program(), "recording"));
+            }
             self.end(key);
         }
         if let Some(mut writer) = self.writer.take() {
-            writer.stop();
+            if let Some(screen) = last {
+                writer.final_state(move || screen.json());
+            }
+            writer.stop_from(self.current.unwrap_or_else(ActionSource::program));
             self.closing.push(writer);
         }
+        self.held = None;
+        self.origins.clear();
+        self.stops.fill(None);
         self.keys.clear();
+        self.ended.clear();
+        self.motion_sources.clear();
+        self.agent_motion.clear();
+        self.tab_wheel = false;
         self.notices.clear();
         self.tracked.clear();
         self.previous.fill(None);
@@ -347,18 +501,49 @@ fn context(view: &View, slot: usize, tab: Option<u64>) -> Value {
 }
 
 impl TakViewerApp {
+    pub(in crate::app) fn action_source(&self) -> ActionSource {
+        self.action_log.current.unwrap_or_else(ActionSource::program)
+    }
+
+    /// Scope one dispatch, including nested callbacks. Never carry it to the next widget.
+    pub(in crate::app) fn with_source<T>(&mut self, source: ActionSource, run: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.action_log.current.replace(source);
+        let result = run(self);
+        self.action_log.current = previous;
+        result
+    }
+
+    pub(in crate::app) fn action_request(&self, kind: &'static str, text: &'static str,
+        details: impl FnOnce() -> Value) -> Request {
+        let source = self.action_source();
+        self.action_log.request(source, kind, text, || json!({
+            "context": context(self.view(), self.active, self.layout_tabs.active_id()),
+            "keys": self.action_log.keys_for(source), "data": details(),
+        })).unwrap_or_else(|| Request::detached(source))
+    }
+
+    pub(in crate::app) fn result_source(&self, request: &Request) -> ActionSource {
+        self.action_log.result_source(request)
+    }
+
+    pub(in crate::app) fn with_result<T>(&mut self, request: &Request, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.with_source(self.result_source(request), run)
+    }
+
     pub(in crate::app) fn toggle_action_log(&mut self, ctx: &egui::Context) {
         if self.action_log.on() {
+            self.prepare_log_stop();
             self.action_log.emit(
+                self.action_source(),
                 "menu",
                 "Record my actions",
                 json!({"menu": "View", "checked": false}),
             );
             self.action_log.stop();
-            clear_ui_queue(ctx);
         } else {
             self.start_action_log(ctx);
             self.action_log.emit(
+                self.action_source(),
                 "menu",
                 "Record my actions",
                 json!({"menu": "View", "checked": true}),
@@ -367,18 +552,21 @@ impl TakViewerApp {
     }
 
     pub(crate) fn start_action_log(&mut self, ctx: &egui::Context) {
-        self.start_action_log_with(ctx, |first, snapshot| Writer::start(ctx, first, snapshot));
+        let source = self.action_source();
+        self.start_action_log_with(ctx, |first, snapshot| Writer::start(ctx, source, first, snapshot));
     }
 
     #[cfg(test)]
     pub(in crate::app) fn start_test_action_log(&mut self, ctx: &egui::Context, base: PathBuf) {
-        self.start_action_log_with(ctx, |_, snapshot| Ok(Writer::test_start_with_snapshot(base, snapshot)));
+        let source = self.action_source();
+        self.start_action_log_with(ctx, |_, snapshot| Ok(Writer::test_start_from(base, source, snapshot)));
     }
 
     fn start_action_log_with(
         &mut self, ctx: &egui::Context,
-        start: impl FnOnce(Option<PathBuf>, Value) -> std::io::Result<Writer>,
+        start: impl FnOnce(Option<PathBuf>, Box<dyn FnOnce() -> Value + Send>) -> std::io::Result<Writer>,
     ) {
+        self.clear_history_sources();
         let tab = self.layout_tabs.active_id();
         let mut first = None;
         let mut files = Vec::new();
@@ -392,28 +580,53 @@ impl TakViewerApp {
                     if first.is_none() {
                         first = Some(file.to_path_buf());
                     }
-                    files.push(json!({"file": path_text(file), "layout_tab": layout.id, "view": slot + 1}));
+                    files.push((file.to_owned(), layout.id, slot + 1, None));
                 }
                 for index in 0..views::OVERLAY_LIMIT {
                     if let Some(file) = view.overlay_path_at(index) {
-                        files.push(json!({"file": path_text(file), "layout_tab": layout.id, "view": slot + 1, "overlay": index + 1}));
+                        files.push((file.to_owned(), layout.id, slot + 1, Some(index + 1)));
                     }
                 }
             }
         }
+        self.action_log.drawn.fill(None);
         let view = self.view();
-        let snapshot = json!({
-            "version": crate::platform::version::VERSION, "open_files": files,
-            "layout_tab": tab, "layout_name": self.layout_tabs.tabs().iter()
-                .find(|t| Some(t.id) == tab).map(|t| &t.name),
-            "active_view": self.active + 1, "frame": view.path().map(|_| view.pb.frame),
-            "selection": selection_json(view, &view.selection()), "camera": camera_json(view.cam),
+        let screen = std::sync::Arc::new(state::Screen::capture(self, ctx));
+        let initial = screen.clone();
+        let name = self.layout_tabs.tabs().iter().find(|t| Some(t.id) == tab).map(|t| t.name.clone());
+        let active = self.active + 1;
+        let frame = view.path().map(|_| view.pb.frame);
+        let camera = view.cam;
+        let data = view.data.clone();
+        let indices = view.ordered_selection();
+        let primary = view.primary;
+        let comment = view.picked;
+        let comments = view.comment_selection.shared_ranks();
+        let snapshot = Box::new(move || {
+            let marker = |i: usize| data.as_ref()?.markers.get(i).map(|m| &m.name);
+            let files = files.into_iter().map(|(file, id, slot, overlay)| {
+                let mut f = json!({"file":path_text(&file), "layout_tab":id, "view":slot});
+                if let Some(index) = overlay { f["overlay"] = json!(index); }
+                f
+            }).collect::<Vec<_>>();
+            json!({
+                "state":initial.json(), "version":crate::platform::version::VERSION, "open_files":files,
+                "layout_tab":tab, "layout_name":name, "active_view":active, "frame":frame,
+                "camera":camera_json(camera), "selection":{
+                    "markers":indices.iter().copied().filter_map(marker).collect::<Vec<_>>(),
+                    "indices":indices, "primary":primary.and_then(marker),
+                    "comment":comment, "comments":comments.keys().collect::<Vec<_>>(),
+                }
+            })
         });
         match start(first, snapshot) {
             Ok(writer) => {
+                self.action_log.screen = Some(screen);
+                self.action_log.queue_ctx = Some(ctx.clone());
                 self.action_log.writer = Some(writer);
                 self.action_log.note = None;
                 start_ui_queue(ctx);
+                crate::model::action_source::PanelDraw::recording(ctx, true);
             }
             Err(error) => {
                 self.action_log.note = Some((
@@ -424,8 +637,19 @@ impl TakViewerApp {
         }
     }
 
+    fn prepare_log_stop(&mut self) {
+        if let Some(ctx) = self.action_log.queue_ctx.clone() {
+            self.drain_actions(&ctx);
+            // Ending gestures can overflow even when no earlier sample was lost.
+            self.action_log.screen = Some(std::sync::Arc::new(state::Screen::capture(self, &ctx)));
+        }
+    }
+
     pub(crate) fn finish_action_log(&mut self) -> Result<Option<PathBuf>, String> {
-        self.log_action("window_exit", "Closed viewer window", || Value::Null);
+        self.prepare_log_stop();
+        self.end_recorded_edits();
+        let source = self.action_log.exit_source.take().unwrap_or_else(|| self.action_source());
+        self.log_action_from(source, "window_exit", "Closed viewer window", || Value::Null);
         self.action_log.finish()
     }
 
@@ -435,13 +659,20 @@ impl TakViewerApp {
         text: impl Into<String>,
         details: impl FnOnce() -> Value,
     ) {
-        if self.action_log.on() {
+        self.log_action_from(self.action_source(), kind, text, details);
+    }
+
+    pub(in crate::app) fn log_action_from(
+        &self, source: ActionSource, kind: &'static str, text: impl Into<String>, details: impl FnOnce() -> Value,
+    ) {
+        if self.action_log.on() && self.action_log.active_agent_request(source).is_none() {
             self.action_log.emit(
+                source,
                 kind,
                 text,
                 json!({
                     "context": context(self.view(), self.active, self.layout_tabs.active_id()),
-                    "keys": self.action_log.keys, "data": details(),
+                    "keys": self.action_log.keys_for(source), "data": details(),
                 }),
             );
         }
@@ -449,6 +680,13 @@ impl TakViewerApp {
 
     pub(in crate::app) fn log_menu(&self, menu: &str, item: &str) {
         self.log_action("menu", item, || json!({"menu": menu, "item": item}));
+    }
+
+    pub(in crate::app) fn log_box_close(&self, ctx: &egui::Context, name: &'static str) {
+        if self.action_log.on() {
+            self.log_action_from(crate::ui::action_queue::window_close_source(ctx), "window_close",
+                "Closed window", || json!({"window":name}));
+        }
     }
 
     pub(in crate::app) fn log_ssh_failure(&self, host: &str, action: &str, diagnostic: &str) {
@@ -483,12 +721,13 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn log_deferred_action(
-        &self, kind: &'static str, text: impl Into<String>, details: impl FnOnce() -> Value + Send + 'static,
+        &self, source: ActionSource, kind: &'static str, text: impl Into<String>, details: impl FnOnce() -> Value + Send + 'static,
     ) {
+        if self.action_log.active_agent_request(source).is_some() { return; }
         if let Some(writer) = &self.action_log.writer {
             let site = context(self.view(), self.active, self.layout_tabs.active_id());
-            let keys = self.action_log.keys.clone();
-            writer.emit_deferred(kind, text, move || json!({
+            let keys = self.action_log.keys_for(source).to_vec();
+            writer.emit_deferred(source, kind, text, move || json!({
                 "context": site, "keys": keys, "data": details(),
             }));
         }
@@ -505,7 +744,7 @@ impl TakViewerApp {
                 .get(channel)
                 .is_none_or(|old| old != message)
             {
-                self.log_action(
+                self.log_action_from(ActionSource::program(),
                     "notice",
                     message,
                     || json!({"channel": channel, "notice": message}),
@@ -514,6 +753,16 @@ impl TakViewerApp {
             }
         } else {
             self.action_log.notices.remove(channel);
+        }
+    }
+
+    // Window commands run before frame_begin clears the input from the previous draw.
+    pub(in crate::app) fn queue_agent_motion(&mut self, source: ActionSource) {
+        for (&key, &owner) in &self.action_log.motion_sources {
+            if source == owner {
+                let target = (self.layout_tabs.active_id(), self.views[key.0].file_id, source);
+                self.action_log.agent_motion.insert(key, target);
+            }
         }
     }
 
@@ -527,6 +776,16 @@ impl TakViewerApp {
             return;
         }
         self.action_log.tracked.clear();
+        if ctx.output(|o| o.num_completed_passes == 0) {
+            self.action_log.ended.clear();
+            self.action_log.motion_sources.clear();
+            self.action_log.tab_wheel = false;
+        }
+        for (key, (tab, file, source)) in std::mem::take(&mut self.action_log.agent_motion) {
+            if tab == self.layout_tabs.active_id() && self.views[key.0].file_id == file {
+                self.action_log.motion_sources.insert(key, source);
+            }
+        }
         self.action_log.tick_frames.fill(None);
         self.action_log.keys =
             if self.typing(ctx) || self.hotkey_window.open || self.dirty_prompt.is_some() {
@@ -552,11 +811,16 @@ impl TakViewerApp {
                 .get(&key)
                 .is_some_and(|gesture| gesture.file_id != view.file_id)
             {
+                self.action_log.stops[slot] = Some((ActionSource::program(), "file"));
                 self.action_log.end(key);
             }
             if view.pb.playing && view.data.is_some() {
                 let frame = Measure::Frame(view.pb.frame);
+                let source = self.action_log.gestures.get(&key).map(|g| g.source)
+                    .or_else(|| self.action_log.motion_sources.get(&key).copied())
+                    .unwrap_or_else(ActionSource::program);
                 self.action_log.change(
+                    source,
                     slot,
                     view.file_id,
                     key.1,
@@ -566,6 +830,13 @@ impl TakViewerApp {
                     Some(Release::Playback),
                 );
             } else if self.action_log.gestures.contains_key(&key) {
+                // The pair keeps the initiator. A separate pause names the control that stopped it.
+                let pause = self.action_log.motion_sources.get(&key).copied();
+                if let Some(source) = pause.or_else(|| self.action_log.motion_sources.get(&(slot, MotionKind::Scrub)).copied()) {
+                    self.action_log.stops[slot].get_or_insert((source, "control"));
+                    self.action_log.emit(source, "playback_pause", "Paused playback",
+                        json!({"context":context(view, slot, tab),"frame":view.pb.frame,"pause_requested":pause.is_some()}));
+                }
                 if let Some(gesture) = self.action_log.gestures.get_mut(&key) {
                     gesture.after = Measure::Frame(view.pb.frame);
                 }
@@ -576,10 +847,20 @@ impl TakViewerApp {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
-    pub(in crate::app) fn log_playback_tick(&mut self, slot: usize, before: i64) {
+    pub(in crate::app) fn log_playback_tick(&mut self, slot: usize, before: i64, (playing, wraps): (bool, u64)) {
         if !self.action_log.on() { return; }
         let view = &self.views[slot];
         let after = view.pb.frame;
+        if playing && (wraps != view.pb.wraps || !view.pb.playing) {
+            if !view.pb.playing && self.action_log.gestures.contains_key(&(slot, MotionKind::Playback)) {
+                self.action_log.stops[slot] = Some((ActionSource::program(), "end"));
+            }
+            let (kind, text) = if view.pb.playing { ("playback_wrap", "Playback wrapped") }
+                else { ("playback_stop", "Playback reached the end") };
+            self.action_log.emit(ActionSource::program(), kind, text, json!({
+                "context": context(view, slot, self.layout_tabs.active_id()), "before":before, "after":after, "wraps":view.pb.wraps
+            }));
+        }
         if before != after {
             self.action_log.tick_frames[slot] = Some(after);
             if let Some(motion) = self.action_log.previous[slot].as_mut().filter(|m| m.id == view.file_id) {
@@ -588,24 +869,33 @@ impl TakViewerApp {
         }
     }
 
-    pub(in crate::app) fn log_step_key(&mut self, slot: usize, key: Key, before: i64) {
+    pub(in crate::app) fn log_step_key(&mut self, slot: usize, key: Key, before: i64, source: ActionSource) {
         let view = &self.views[slot];
         let after = view.pb.frame;
         if !self.action_log.on() || before == after { return; }
         let tab = self.layout_tabs.active_id();
-        self.action_log.change(slot, view.file_id, MotionKind::Step(key), || context(view, slot, tab),
+        self.action_log.mark_motion(slot, "frame", source);
+        self.action_log.change(source, slot, view.file_id, MotionKind::Step(key), || context(view, slot, tab),
             Measure::Frame(before), Measure::Frame(after), Some(Release::Key(key)));
     }
 
-    pub(in crate::app) fn log_frame_end(&mut self, ctx: &egui::Context) {
-        if !self.action_log.on() {
-            return;
-        }
+    fn drain_actions(&mut self, ctx: &egui::Context) {
         let tab = self.layout_tabs.active_id();
         for action in drain_ui_queue(ctx) {
             match action {
-                UiAction::Event(kind, text, details) => self.log_action(kind, text, || details),
-                UiAction::Seek { slot, before, after, control, drag } => {
+                UiAction::Event(kind, text, details, source) => self.log_action_from(source, kind, text, || details),
+                UiAction::ViewSource { slot, part, control, source } => {
+                    self.action_log.mark_motion(slot, part, source);
+                    if let Some(control) = control {
+                        self.remember_frame_source(slot, control, source);
+                    } else {
+                        let target = if part == "working_range" { "playback_controls" } else { part };
+                        self.remember_view_source(slot, target, source);
+                    }
+                }
+                UiAction::Seek { slot, before, after, control, drag, source } => {
+                    // Both branches below already write the seek, even during playback.
+                    self.remember_logged_source(slot, "frame", source);
                     let view = &self.views[slot];
                     let site = || {
                         let mut site = context(view, slot, tab);
@@ -613,16 +903,28 @@ impl TakViewerApp {
                         site
                     };
                     if drag {
-                        self.action_log.change(slot, view.file_id, MotionKind::Scrub, site,
+                        self.action_log.change(source, slot, view.file_id, MotionKind::Scrub, site,
                             Measure::Frame(before), Measure::Frame(after), Some(Release::Pointer));
                     } else {
-                        self.action_log.emit("frame", format!("{control}: go to frame {after}"), json!({
-                            "context": site(), "before": before, "after": after, "keys": self.action_log.keys,
+                        self.action_log.emit(source, "frame", format!("{control}: go to frame {after}"), json!({
+                            "context": site(), "before": before, "after": after, "keys": self.action_log.keys_for(source),
                         }));
                         self.action_log.tracked.insert((slot, MotionKind::Scrub));
                     }
                 }
             }
+        }
+    }
+
+    pub(in crate::app) fn log_frame_end(&mut self, ctx: &egui::Context) {
+        if !self.action_log.on() {
+            return;
+        }
+        self.action_log.tab_wheel |= self.layout_strip.wheel.moved_by_wheel;
+        self.drain_actions(ctx);
+        self.record_separator(ctx);
+        if let Some((_, _, source)) = self.action_log.separator {
+            self.remember_app_source("layout", source);
         }
         if self.capture.is_none() && !self.history.quiet_all {
             self.log_playback_edges(ctx);
@@ -631,6 +933,7 @@ impl TakViewerApp {
         self.log_playback_edges(ctx);
         self.log_window_geometry(ctx);
         self.log_visible_notices(ctx.input(|i| i.time));
+        if !ctx.will_discard() { self.record_screen(ctx); }
     }
 
     fn log_window_geometry(&mut self, ctx: &egui::Context) {
@@ -658,7 +961,7 @@ impl TakViewerApp {
                         json!({"x": r.min.x, "y": r.min.y,
                         "width": r.width(), "height": r.height()})
                     };
-                    self.log_action(
+                    self.log_action_from(unknown_source(),
                         "window_geometry",
                         "Moved or resized viewer window",
                         || json!({"before": rect_json(before), "after": rect_json(rect)}),
@@ -708,11 +1011,10 @@ impl TakViewerApp {
     }
 
     fn log_motion(&mut self, ctx: &egui::Context) {
-        let (now, down, released, wheel) = ctx.input(|i| {
+        let (now, down, wheel) = ctx.input(|i| {
             (
                 i.time,
                 i.pointer.any_down(),
-                i.pointer.any_released(),
                 i.raw_scroll_delta != egui::Vec2::ZERO
                     || i.smooth_scroll_delta.length_sq() > 0.04
                     || i.zoom_delta() != 1.0,
@@ -782,14 +1084,19 @@ impl TakViewerApp {
                     continue;
                 }
                 let key = (slot, kind);
-                if release.is_some() || self.action_log.gestures.contains_key(&key) {
+                let source = self.action_log.motion_sources.get(&key).copied()
+                    .or_else(|| self.action_log.gestures.get(&key).map(|g| g.source));
+                let Some(source) = source else { continue };
+                if !source.pointer_motion() {
+                    self.action_log.end(key);
+                }
+                if source.pointer_motion() && (release.is_some() || self.action_log.gestures.contains_key(&key)) {
                     self.action_log
-                        .change(slot, view.file_id, kind, site, before, after, release);
+                        .change(source, slot, view.file_id, kind, site, before, after, release);
                 } else if matches!(kind, MotionKind::GraphTime | MotionKind::GraphValue)
-                    && (released || !self.action_log.keys.is_empty())
                 {
-                    self.action_log.emit(kind.kinds().2, kind.name(), json!({
-                        "context": site(), "before": before.json(), "after": after.json(), "keys": self.action_log.keys,
+                    self.action_log.emit(source, kind.kinds().2, kind.name(), json!({
+                        "context": site(), "before": before.json(), "after": after.json(), "keys": self.action_log.keys_for(source),
                     }));
                 }
             }
@@ -859,12 +1166,84 @@ mod tests {
     }
 
     #[test]
+    fn ordered_paths_state_and_request_results() {
+        let temp = tak_core::test_support::TempDir::new("action_format_two");
+        let mut log = ActionLog::default();
+        log.writer = Some(Writer::test_start(temp.join("record")));
+        let ticket = log.request(ActionSource::shortcut("C"), "edit_request", "Fill",
+            || json!({"request":{"method":"Cubic"}})).unwrap();
+        let sample = |yaw| {
+            log.path(|| {
+                let mut values = [0.; 16];
+                values[0] = yaw;
+                (ActionSource::program(), PathSample { gesture: 3, view: 1, what: "camera", fields: &["yaw"], values, changed: 1 })
+            });
+        };
+        for i in 0..17 { sample(i as f64); }
+        log.state(ActionSource::program(), false, || || json!({"frame": 8}));
+        log.result(&ticket, "edit_result", "Accepted", || json!({"accepted": true}));
+        sample(18.);
+        let path = log.finish().unwrap().unwrap();
+        let rows: Vec<Value> = std::fs::read_to_string(path).unwrap().lines()
+            .map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(rows[0]["details"]["format"], 2);
+        assert_eq!(rows[0]["seq"], 1);
+        let mut seq = 1;
+        for row in &rows {
+            assert_eq!(row["seq"], seq);
+            assert!(row["source"].is_object());
+            if row["kind"] == "path" {
+                let samples = row["details"]["samples"].as_array().unwrap();
+                assert_eq!(row["details"]["fields"], json!(["seq","ms","yaw"]));
+                assert_eq!(samples[0][1], row["elapsed_ms"]);
+                for sample in samples {
+                    assert_eq!(sample[0], seq);
+                    seq += 1;
+                }
+            } else {
+                seq += 1;
+            }
+        }
+        assert_eq!(rows[2]["details"]["samples"].as_array().unwrap().len(), 15);
+        assert_eq!(rows[3]["details"]["samples"][1][2], 16);
+        assert_eq!(rows[4]["details"], json!({"full":false,"frame":8}));
+        assert_eq!(rows[5]["source"]["cause"], rows[1]["seq"]);
+        assert_eq!(rows[5]["source"]["shortcut"], "C");
+        assert_eq!(rows[6]["details"]["samples"][0][2], 18);
+        assert_eq!(rows[7]["kind"], "stop");
+        assert_eq!(rows[7]["details"]["line_count"], rows.len());
+        println!("{}", rows[5]);
+        log.writer = Some(Writer::test_start(temp.join("next")));
+        log.result(&ticket, "late", "Late", || json!({}));
+        let lines = std::fs::read_to_string(log.finish().unwrap().unwrap()).unwrap();
+        let late = serde_json::from_str::<Value>(lines.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(late["kind"], "late");
+        assert_eq!(late["source"]["shortcut"], "C");
+        assert!(late["source"]["cause"].is_null());
+    }
+
+    #[test]
+    fn off_skips_capture_and_queue_work() {
+        let mut log = ActionLog::default();
+        assert!(!log.needs_full_state());
+        log.path(|| panic!("sample built"));
+        log.state::<fn() -> Value>(unknown_source(), true, || panic!("snapshot captured"));
+        assert!(log.request(unknown_source(), "edit_request", "Edit", || panic!("request built")).is_some());
+        log.change(unknown_source(), 0, 1, MotionKind::Scrub, || panic!("context built"),
+            Measure::Frame(1), Measure::Frame(2), Some(Release::Pointer));
+        assert_eq!(log.sequence, 0);
+        assert!(log.gestures.is_empty());
+        assert!(log.finish().unwrap().is_none());
+    }
+
+    #[test]
     fn gesture_frames_merge_and_stop_closes_open_gestures() {
         let temp = tak_core::test_support::TempDir::new("action_gesture");
         let mut log = ActionLog::default();
         log.writer = Some(Writer::test_start(temp.join("record")));
         for frame in 2..15 {
             log.change(
+                if frame == 2 { ActionSource::shortcut("C") } else { unknown_source() },
                 0,
                 23,
                 MotionKind::Scrub,
@@ -874,6 +1253,7 @@ mod tests {
                 Some(Release::Pointer),
             );
         }
+        assert_eq!(log.gesture_source((0, MotionKind::Scrub)).unwrap().1, &ActionSource::shortcut("C"));
         let path = log.finish().unwrap().unwrap();
         let lines: Vec<Value> = std::fs::read_to_string(path)
             .unwrap()
@@ -885,6 +1265,8 @@ mod tests {
             .map(|line| line["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["start", "scrub_start", "scrub_end", "stop"]);
+        assert_eq!(lines[1]["source"]["shortcut"], "C");
+        assert_eq!(lines[1]["source"], lines[2]["source"]);
         assert_eq!(lines[2]["details"]["before"], 1);
         assert_eq!(lines[2]["details"]["after"], 14);
         assert_eq!(
@@ -923,6 +1305,40 @@ mod tests {
     }
 
     #[test]
+    fn agent_seek_before_draw_does_not_claim_the_next_playback_sample() {
+        let temp = tak_core::test_support::TempDir::new("action_live_seek");
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.views[0].show(views::sample_data("seek.tak", &["M"]), rx, 1, 1.0, 0.0);
+        app.views[0].pb.playing = true;
+        app.start_test_action_log(&ctx, temp.join("record"));
+        let person = ActionSource::shortcut("Space");
+        app.action_log.mark_motion(0, "playback", person);
+        app.log_playback_edges(&ctx);
+        app.action_log.keys.push("Space".into());
+        let request = app.with_source(ActionSource::agent(), |a| a.action_request("agent", "Seek", || json!({})));
+        let source = app.result_source(&request);
+        app.views[0].pb.frame = 5;
+        app.remember_logged_source(0, "frame", source);
+        app.queue_agent_motion(source);
+        app.log_frame_begin(&ctx);
+        app.log_frame_end(&ctx);
+        app.log_frame_begin(&ctx);
+        app.views[0].pb.frame = 6;
+        app.log_frame_end(&ctx);
+        let rows: Vec<Value> = std::fs::read_to_string(app.finish_action_log().unwrap().unwrap()).unwrap()
+            .lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let command = rows.iter().find(|r| r["kind"] == "agent").unwrap();
+        assert_eq!(command["details"]["keys"], json!([]));
+        let seek = rows.iter().find(|r| r["details"]["what"] == "scrub").unwrap();
+        assert_eq!(seek["source"], json!(source));
+        assert_eq!(seek["source"]["cause"], command["seq"]);
+        let playing = rows.iter().find(|r| r["details"]["what"] == "playback").unwrap();
+        assert_eq!(playing["source"], json!(person));
+    }
+
+    #[test]
     fn a_seek_is_written_once_and_never_after_a_stop() {
         let temp = tak_core::test_support::TempDir::new("action_seek_once");
         let ctx = egui::Context::default();
@@ -942,7 +1358,7 @@ mod tests {
         app.log_frame_end(&ctx);
         seek(5, 7); // Still waiting when the recording stops.
         app.toggle_action_log(&ctx);
-        assert_eq!(frames(app.action_log.finish().unwrap().unwrap()), [(2, 5)]);
+        assert_eq!(frames(app.action_log.finish().unwrap().unwrap()), [(2, 5), (5, 7)]);
         seek(7, 9);
         assert!(action_queue::drain_ui_queue(&ctx).is_empty(), "the stop empties and closes the queue");
         app.start_test_action_log(&ctx, temp.join("second"));

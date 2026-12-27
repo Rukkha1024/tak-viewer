@@ -26,9 +26,21 @@ pub(crate) fn number(file: &std::fs::File) -> io::Result<(u64, u64)> {
     Ok((info[7] as u64, (info[11] as u64) << 32 | info[12] as u64))
 }
 
+/// In-place writes change all hard links to the open file.
+#[cfg(unix)]
+pub fn link_count(file: &std::fs::File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
 #[cfg(windows)]
-pub(crate) fn link_count(file: &std::fs::File) -> io::Result<u64> {
+pub fn link_count(file: &std::fs::File) -> io::Result<u64> {
     Ok(u64::from(windows_info(file)?[10]))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn link_count(_: &std::fs::File) -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "파일의 연결 수를 확인할 수 없어요."))
 }
 
 #[cfg(windows)]

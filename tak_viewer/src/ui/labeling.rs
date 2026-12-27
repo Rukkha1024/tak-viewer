@@ -2,6 +2,10 @@
 
 use super::panels::{label_cell, label_columns, label_row_pairs, LinkedLabelPick, LABELS_TWO_COL_MIN};
 use super::theme;
+use super::action_queue::{widget_source, text_source};
+use crate::model::action_source::{ActionSource, By, Via};
+
+type Choice = (LabelingAction, ActionSource);
 use crate::model::label_increment::IncrementMode;
 pub use super::panels::{MarkerList, SelectionGesture};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui};
@@ -499,7 +503,7 @@ fn label_scroll_offset(rows: &[ListRow], state: &LabelingState, pitch: f32) -> O
     }).map(|index| ((index as f32 - 3.0) * pitch).max(0.0))
 }
 
-fn coverage_text(fill_pct: f32) -> String {
+pub(super) fn coverage_text(fill_pct: f64) -> String {
     if fill_pct.is_nan() {
         "Loading…".into()
     } else if fill_pct > 0.0 && fill_pct <= 0.5 {
@@ -565,7 +569,7 @@ fn paint_row(
     } else {
         theme::LABEL_ABSENT
     };
-    let percent = p.layout_no_wrap(coverage_text(fill_pct), FontId::proportional(12.5), theme::TEXT);
+    let percent = p.layout_no_wrap(coverage_text(f64::from(fill_pct)), FontId::proportional(12.5), theme::TEXT);
     let left = rect.left() + 24.0 + grip_width;
     let percent_r = rect.right() - 8.0;
     let percent_left = percent_r - 44.0_f32.max(percent.size().x + 6.0);
@@ -595,7 +599,7 @@ fn paint_row(
     );
 }
 
-fn draw_headers(ui: &Ui, rect: Rect, count: usize, reorder: bool, action: &mut Option<LabelingAction>) {
+fn draw_headers(ui: &Ui, rect: Rect, count: usize, reorder: bool, action: &mut Option<Choice>) {
     let p = ui.painter();
     for col in 0..count {
         let r = label_cell(rect, col, count);
@@ -603,7 +607,7 @@ fn draw_headers(ui: &Ui, rect: Rect, count: usize, reorder: bool, action: &mut O
             let resp = ui.interact(r, ui.make_persistent_id(("label_sort", col)), Sense::click());
             if resp.clicked() {
                 let pct = resp.interact_pointer_pos().is_some_and(|pos| pos.x >= r.right() - 40.0);
-                *action = Some(LabelingAction::SortColumn(pct.then_some(col)));
+                *action = Some((LabelingAction::SortColumn(pct.then_some(col)), widget_source(&resp, Via::List)));
             }
         }
         p.text(
@@ -690,7 +694,7 @@ fn reorder_target(ui: &Ui, resp: &egui::Response, row: RowDrag, index: usize) ->
     })
 }
 
-fn order_menu(ui: &mut Ui, rect: Rect, reorder: Reorder, action: &mut Option<LabelingAction>) {
+fn order_menu(ui: &mut Ui, rect: Rect, reorder: Reorder, action: &mut Option<Choice>) {
     let popup_id = ui.make_persistent_id("labeling_order_options");
     let response = ui.interact(rect, ui.make_persistent_id("order_options_button"), Sense::click());
     if reorder.preview_menu {
@@ -715,7 +719,7 @@ fn order_menu(ui: &mut Ui, rect: Rect, reorder: Reorder, action: &mut Option<Lab
                 let item = ui.add_enabled(enabled, egui::Button::new(RichText::new(label).size(12.0))
                     .frame(false).min_size(vec2(0.0, 20.0)));
                 if item.clicked() {
-                    *action = Some(next);
+                    *action = Some((next, widget_source(&item, Via::Menu)));
                     ui.memory_mut(|memory| memory.close_popup());
                 }
                 item.on_disabled_hover_text(reason);
@@ -735,7 +739,7 @@ fn order_menu(ui: &mut Ui, rect: Rect, reorder: Reorder, action: &mut Option<Lab
     if !open { response.on_hover_text("Order options"); }
 }
 
-fn asset_picker(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<LabelingAction>) {
+fn asset_picker(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<Choice>) {
     let selected = state.shown_asset()
         .and_then(|id| state.assets.iter().find(|asset| asset.uid == id))
         .map(|asset| asset_name(asset, &state.assets))
@@ -746,12 +750,14 @@ fn asset_picker(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Opt
             .width(width)
             .truncate()
             .show_ui(ui, |ui| {
-                if ui.selectable_label(state.asset_filter.is_none(), "All").clicked() {
-                    *action = Some(LabelingAction::SetAssetFilter(None));
+                let response = ui.selectable_label(state.asset_filter.is_none(), "All");
+                if response.clicked() {
+                    *action = Some((LabelingAction::SetAssetFilter(None), widget_source(&response, Via::Menu)));
                 }
                 for asset in &state.assets {
-                    if ui.selectable_label(state.asset_filter == Some(asset.uid), asset_name(asset, &state.assets)).clicked() {
-                        *action = Some(LabelingAction::SetAssetFilter(Some(asset.uid)));
+                    let response = ui.selectable_label(state.asset_filter == Some(asset.uid), asset_name(asset, &state.assets));
+                    if response.clicked() {
+                        *action = Some((LabelingAction::SetAssetFilter(Some(asset.uid)), widget_source(&response, Via::Menu)));
                     }
                 }
             })
@@ -759,7 +765,7 @@ fn asset_picker(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Opt
     response.on_hover_text(selected).on_disabled_hover_text("3D 선택에 맞춰 표시하고 있어요.");
 }
 
-fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<LabelingAction>) {
+fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<Choice>) {
     let mut filter = state.filter.clone();
     let response = ui.add_sized([width, 24.0], egui::TextEdit::singleline(&mut filter)
         .id(ui.make_persistent_id("labeling_search"))
@@ -773,18 +779,18 @@ fn search(ui: &mut Ui, state: &LabelingState, width: f32, action: &mut Option<La
     ui.painter().circle_stroke(center, 2.5, stroke);
     ui.painter().line_segment([center + vec2(2.0, 2.0), center + vec2(4.0, 4.0)], stroke);
     if response.lost_focus() {
-        crate::ui::action_queue::ui_action(ui.ctx(), "search", "Committed marker search", ||
+        crate::ui::action_queue::ui_action_from(ui.ctx(), crate::ui::action_queue::text_source(&response), "search", "Committed marker search", ||
             serde_json::json!({"query": filter}));
     }
     if response.changed() {
-        *action = Some(LabelingAction::SetFilter(filter));
+        *action = Some((LabelingAction::SetFilter(filter), text_source(&response)));
     }
 }
 
 const RANGE_TITLE: &str = "Range (mm / frame)";
 const DIM_BOX: Color32 = Color32::from_gray(0x28);
 
-fn range_options(ui: &mut Ui, state: &LabelingState, scale: f32, action: &mut Option<LabelingAction>) {
+fn range_options(ui: &mut Ui, state: &LabelingState, scale: f32, action: &mut Option<Choice>) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
     let font = FontId::proportional(11. * scale);
     let title = |text: &str, color| {
@@ -829,7 +835,7 @@ fn range_options(ui: &mut Ui, state: &LabelingState, scale: f32, action: &mut Op
         field.visuals_mut().extreme_bg_color = ui.visuals().widgets.inactive.weak_bg_fill;
         let response = field.add(egui::DragValue::new(&mut value));
         if response.changed() {
-            *action = Some(update(value));
+            *action = Some((update(value), if response.dragged() { widget_source(&response, Via::Panel) } else { text_source(&response) }));
         }
         if name == "Max Spike" {
             response.on_hover_text("화면에 표시하는 거리 기준이에요. 파일의 단위는 확인되지 않았어요.");
@@ -845,7 +851,7 @@ fn range_options(ui: &mut Ui, state: &LabelingState, scale: f32, action: &mut Op
     if response.clicked() {
         checked = !checked;
         response.mark_changed();
-        *action = Some(LabelingAction::SetFragment(!checked));
+        *action = Some((LabelingAction::SetFragment(!checked), widget_source(&response, Via::Button)));
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, toggle.is_enabled(), checked, "All"));
     ui.painter().text(target.left_center(), Align2::LEFT_CENTER, "All", font, color);
@@ -862,7 +868,7 @@ fn range_options(ui: &mut Ui, state: &LabelingState, scale: f32, action: &mut Op
     }
 }
 
-fn controls(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut Option<LabelingAction>) {
+fn controls(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut Option<Choice>) {
     // A 365 pt panel leaves 353 pt after the dock margins.
     let scale = ui.available_width().clamp(203., 353.) / 353.;
     let size = 11. * scale;
@@ -888,9 +894,10 @@ fn controls(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut O
     };
     let (mut quick, button) = slot(quick_width, "QuickLabel  Q");
     let active = !reorder.enabled && state.mode == LabelingMode::QuickLabel;
-    if quick.add_enabled(!reorder.enabled, button.selected(active))
-        .on_disabled_hover_text(QUICK_REORDER).clicked() {
-        *action = Some(LabelingAction::SetMode(state.mode.toggled()));
+    let response = quick.add_enabled(!reorder.enabled, button.selected(active))
+        .on_disabled_hover_text(QUICK_REORDER);
+    if response.clicked() {
+        *action = Some((LabelingAction::SetMode(state.mode.toggled()), widget_source(&response, Via::Button)));
     }
     let why = if reorder.enabled {
         Some("순서 변경을 끝낸 뒤 라벨을 지울 수 있어요.")
@@ -902,15 +909,16 @@ fn controls(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut O
     if let Some(why) = why {
         response.on_disabled_hover_text(why);
     } else if response.clicked() {
-        *action = Some(LabelingAction::Unlabel);
+        *action = Some((LabelingAction::Unlabel, widget_source(&response, Via::Button)));
     }
     for (arrow, on, tip, change) in [
         ("←", state.backward, "Apply label backwards", LabelingAction::SetBackward(!state.backward)),
         ("→", state.forward, "Apply label forwards", LabelingAction::SetForward(!state.forward)),
     ] {
         let (mut cell, button) = slot(arrow_width, arrow);
-        if cell.add_enabled(!reorder.enabled, button.selected(on)).on_hover_text(tip).clicked() {
-            *action = Some(change);
+        let response = cell.add_enabled(!reorder.enabled, button.selected(on)).on_hover_text(tip);
+        if response.clicked() {
+            *action = Some((change, widget_source(&response, Via::Button)));
         }
     }
     let (mut increment, button) = slot(increment_width, "Increment");
@@ -921,23 +929,25 @@ fn controls(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut O
             (IncrementMode::Next, "Go to next label"),
             (IncrementMode::NextMissing, "Go to next unlabeled marker"),
         ] {
-            if ui.radio(state.increment == mode, title).clicked() {
-                *action = Some(LabelingAction::SetIncrement(mode));
+            let response = ui.radio(state.increment == mode, title);
+            if response.clicked() {
+                *action = Some((LabelingAction::SetIncrement(mode), widget_source(&response, Via::Menu)));
                 ui.close_menu();
             }
         }
     });
     let (mut order, button) = slot(reorder_width, if reorder.enabled { "Reorder: On" } else { "Reorder: Off" });
     let button = if reorder.enabled { button.fill(theme::PICKED_ROW) } else { button };
-    if order.add(button).clicked() {
-        *action = Some(LabelingAction::SetReorder(!reorder.enabled));
+    let response = order.add(button);
+    if response.clicked() {
+        *action = Some((LabelingAction::SetReorder(!reorder.enabled), widget_source(&response, Via::Button)));
     }
     if !reorder.enabled {
         range_options(ui, state, scale, action);
     }
 }
 
-fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut Option<LabelingAction>) {
+fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action: &mut Option<Choice>) {
     ui.horizontal(|ui| {
         let total: usize = state.groups.iter().map(|group| group.labels.len()).sum();
         let present = state.groups.iter().flat_map(|group| &group.labels)
@@ -958,8 +968,9 @@ fn labeling_header(ui: &mut Ui, state: &LabelingState, reorder: Reorder, action:
         asset_picker(ui, state, left.clamp(28.0, 96.0), action);
         if !reorder.enabled {
             let mut link = state.link_to_3d;
-            if ui.checkbox(&mut link, "Link to 3D Selection").changed() {
-                *action = Some(LabelingAction::SetLinkTo3d(link));
+            let response = ui.checkbox(&mut link, "Link to 3D Selection");
+            if response.changed() {
+                *action = Some((LabelingAction::SetLinkTo3d(link), widget_source(&response, Via::Button)));
             }
             return;
         }
@@ -1029,19 +1040,19 @@ fn list_heights(available: f32, split: f32) -> (f32, f32) {
 #[cfg(test)]
 pub(crate) fn show(ui: &mut Ui, state: &LabelingState, reorder: Reorder) -> Option<LabelingAction> {
     let mut split = DEFAULT_SPLIT;
-    show_with_split(ui, state, reorder, &mut split)
+    show_with_split(ui, state, reorder, &mut split).map(|(action, _)| action)
 }
 
-pub(crate) fn show_with_split(ui: &mut Ui, state: &LabelingState, reorder: Reorder, split: &mut f32) -> Option<LabelingAction> {
+pub(crate) fn show_with_split(ui: &mut Ui, state: &LabelingState, reorder: Reorder, split: &mut f32) -> Option<Choice> {
     let pane_width = ui.available_width();
     egui::Frame::none().inner_margin(egui::Margin { bottom: 6., ..Default::default() })
         .show(ui, |ui| show_content(ui, state, reorder, pane_width, split)).inner
 }
 
-fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width: f32, split: &mut f32) -> Option<LabelingAction> {
+fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width: f32, split: &mut f32) -> Option<Choice> {
     let mut action = None;
     let panel_height = ui.available_height();
-    egui::ScrollArea::vertical()
+    let pane = egui::ScrollArea::vertical()
         .id_salt("labeling_pane")
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -1102,7 +1113,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                             group_header(ui, rect, group_title(state, group), total,
                                 group.collapsed && needle.is_empty());
                             if resp.clicked() {
-                                action = Some(LabelingAction::ToggleGroup(group.id));
+                                action = Some((LabelingAction::ToggleGroup(group.id), widget_source(&resp, Via::List)));
                             }
                         }
                         ListRow::Labels(cells) => {
@@ -1118,7 +1129,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                     if let Some(parent) = paired {
                                         let resp = ui.interact(rect, ui.id().with(("append", parent, first + offset, col)), Sense::hover());
                                         if let Some(next) = column_target(ui, &resp, reorder.file_id, parent, col, None) {
-                                            action = Some(next);
+                                            action = Some((next, ActionSource::user(By::Mouse, Some(Via::List))));
                                         }
                                     }
                                     continue;
@@ -1146,7 +1157,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                 );
                                 if let Some(parent) = paired {
                                     if let Some(next) = column_target(ui, &resp, reorder.file_id, parent, col, Some(&row.name)) {
-                                        action = Some(next);
+                                        action = Some((next, ActionSource::user(By::Mouse, Some(Via::List))));
                                     }
                                 } else if draggable {
                                     let drag = RowDrag {
@@ -1155,19 +1166,19 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                         file_index: row.file_index,
                                     };
                                     if let Some(next) = reorder_target(ui, &resp, drag, index) {
-                                        action = Some(next);
+                                        action = Some((next, ActionSource::user(By::Mouse, Some(Via::List))));
                                     }
                                 }
                                 if reorder.enabled { continue; }
                                 let gesture = ui.input(|i| modifier_gesture(i.modifiers));
                                 if resp.clicked() {
-                                    action = Some(if let Some(gesture) = gesture {
+                                    action = Some((if let Some(gesture) = gesture {
                                         LabelingAction::SelectTracks { list: MarkerList::Named, uid: row.track_uid, gesture }
                                     } else if resp.double_clicked() && row.primary && row.track_uid.is_some() {
                                         LabelingAction::FrameSelected
                                     } else {
                                         LabelingAction::SelectLabel { key: row.key, track_uid: row.track_uid, additive: false }
-                                    });
+                                    }, widget_source(&resp, Via::List)));
                                 }
                                 if gesture.is_none() { resp.context_menu(|ui| {
                                     ui.add_enabled(false, egui::Button::new("Remove Marker"));
@@ -1185,7 +1196,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                                     if let Some(why) = why {
                                         unlabel.on_disabled_hover_text(why);
                                     } else if unlabel.clicked() {
-                                        action = Some(context_track_action(row, true));
+                                        action = Some((context_track_action(row, true), widget_source(&unlabel, Via::ContextMenu)));
                                         ui.close_menu();
                                     }
                                 }); }
@@ -1204,6 +1215,7 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                 }
             });
             use crate::ui::key_focus::{region, Target};
+            crate::model::action_source::Scroll::Named.record(ui.ctx(), list.state.offset.y);
             region(ui, list.inner_rect, if reorder.enabled { Target::Blocked } else { Target::NamedMarkers(state.view_slot) });
             draw_headers(
                 ui,
@@ -1217,8 +1229,9 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Changes apply to all files.").size(11.0).color(theme::TEXT_DIM));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_sized([64.0, 24.0], egui::Button::new(RichText::new("Done").size(11.0))).clicked() {
-                            action = Some(LabelingAction::SetReorder(false));
+                        let response = ui.add_sized([64.0, 24.0], egui::Button::new(RichText::new("Done").size(11.0)));
+                        if response.clicked() {
+                            action = Some((LabelingAction::SetReorder(false), widget_source(&response, Via::Button)));
                         }
                     });
                 });
@@ -1235,6 +1248,10 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
             if drag.dragged() {
                 let total = height + unlabeled_height;
                 *split = list_heights(total, (height + drag.drag_delta().y) / total).0 / total;
+            }
+            if drag.drag_stopped() {
+                crate::ui::action_queue::ui_action_from(ui.ctx(), widget_source(&drag, Via::Panel),
+                    "label_divider", "Resized marker lists", || serde_json::json!({"split":*split}));
             }
             let (free_header, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
             let mut unlabeled_scroll = egui::ScrollArea::vertical()
@@ -1280,20 +1297,20 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                         );
                         let gesture = ui.input(|i| modifier_gesture(i.modifiers));
                         if resp.clicked() || (resp.secondary_clicked() && !row.selected) {
-                            action = Some(if let Some(gesture) = gesture {
+                            action = Some((if let Some(gesture) = gesture {
                                 LabelingAction::SelectTracks { list: MarkerList::Unlabeled, uid: Some(row.uid), gesture }
                             } else if resp.double_clicked() && row.primary {
                                 LabelingAction::FrameSelected
                             } else {
                                 LabelingAction::SelectUnlabeled { uid: row.uid, additive: false }
-                            });
+                            }, widget_source(&resp, Via::List)));
                         }
                         if gesture.is_none() { resp.context_menu(|ui| {
                             let remove = ui.add_enabled(state.blocked_reason.is_none(), egui::Button::new("Remove Marker"));
                             if let Some(reason) = state.blocked_reason.as_deref() {
                                 remove.on_disabled_hover_text(reason);
                             } else if remove.clicked() {
-                                action = Some(LabelingAction::RemoveMarker);
+                                action = Some((LabelingAction::RemoveMarker, widget_source(&remove, Via::ContextMenu)));
                                 ui.close_menu();
                             }
                         }); }
@@ -1308,8 +1325,9 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                 let x = cell.right() - 40.0;
                 let y = cell.center().y;
                 let pct = Rect::from_min_max(pos2(x, cell.top()), cell.max);
-                if ui.interact(pct, ui.make_persistent_id(("free_sort", col)), Sense::click()).clicked() {
-                    action = Some(LabelingAction::SortUnlabeled);
+                let response = ui.interact(pct, ui.make_persistent_id(("free_sort", col)), Sense::click());
+                if response.clicked() {
+                    action = Some((LabelingAction::SortUnlabeled, widget_source(&response, Via::List)));
                 }
                 let font = FontId::proportional(12.0);
                 let title = if cell.width() >= 150.0 { "Unlabeled Markers" } else { "Unlabeled" };
@@ -1323,9 +1341,11 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                     ], theme::ACCENT, Stroke::NONE));
                 }
             }
+            crate::model::action_source::Scroll::Unlabeled.record(ui.ctx(), unlabeled_list.state.offset.y);
             region(ui, unlabeled_list.inner_rect, Target::UnlabeledMarkers(state.view_slot));
             parent.advance_cursor_after_rect(ui.min_rect());
         });
+    crate::model::action_source::Scroll::Labeling.record(ui.ctx(), pane.state.offset.y);
     action
 }
 

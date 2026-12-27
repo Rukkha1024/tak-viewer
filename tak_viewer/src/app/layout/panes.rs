@@ -92,6 +92,7 @@ impl TakViewerApp {
     /// Side toggle (menu bar buttons, Ctrl+B / Ctrl+J / Ctrl+Alt+B): hide everything docked on
     /// that side of the 3D views, or bring it back. The active view keeps the keyboard.
     pub(in crate::app) fn toggle_side(&mut self, side: Side) {
+        self.remember_app_source("layout", self.action_source());
         let nothing = !dock::side_open(&self.dock, self.dock_area, side) && self.hidden.is_empty(side);
         // Only closed panels of that side: they come back where they were closed.
         let closed: Vec<Pane> = self.settings.panel_places.iter().filter(|_| nothing).flat_map(|p| p.closed_on(side))

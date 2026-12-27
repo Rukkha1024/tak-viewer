@@ -68,19 +68,41 @@ impl TakViewerApp {
     }
 
     pub(super) fn anatomy_tab(&mut self, ui: &mut egui::Ui) {
+        use crate::model::action_source::Via;
+        use crate::ui::action_queue::{text_source, ui_action_from, widget_source};
+        use panel::PanelEvent;
+        let mut options = None;
+        let mut choose = None;
         let v = &self.views[self.active];
         let scene = v.anatomy.as_ref().filter(|a| a.file_id == v.file_id);
         let error = self.anatomy.driver.as_ref().and_then(|d| d.error.as_deref());
         let notes = self.anatomy.driver.as_ref().and_then(|d| d.notes_for(v));
         let before = (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick);
         if self.anatomy.panel.show(ui, &mut self.settings.scene.anatomy, &mut self.settings.scene.anatomy_display,
-            scene, error, notes, v.data.is_some()) {
+            scene, error, notes, v.data.is_some(), |event, response| {
+                let ctx = &response.ctx;
+                match event {
+                    PanelEvent::Display => options = Some(widget_source(response, Via::Button)),
+                    PanelEvent::Static => choose = Some(widget_source(response, Via::Button)),
+                    PanelEvent::Search { active } => {
+                        let source = if response.clicked() { widget_source(response, Via::Button) } else { text_source(response) };
+                        ui_action_from(ctx, source, "anatomy_search", "Applied anatomy search", || serde_json::json!({"active":active}));
+                    }
+                    PanelEvent::Expand { row, expanded } =>
+                        ui_action_from(ctx, widget_source(response, Via::List), "anatomy_expand", "Changed anatomy list", ||
+                            serde_json::json!({"row":row, "expanded":expanded})),
+                    PanelEvent::Select(pick) =>
+                        ui_action_from(ctx, widget_source(response, Via::List), "anatomy_pick", "Picked anatomy part", ||
+                            serde_json::json!({"row":pick.row,"side":pick.side})),
+                }
+            }) {
             let file = rfd::FileDialog::new().add_filter("Take", &["tak", "takm"]).pick_file();
             if let Some(path) = file {
-                self.choose_body_static(self.active, path);
+                self.with_source(choose.expect("static link clicked"), |app| app.choose_body_static(app.active, path));
                 ui.ctx().request_repaint();
             }
         }
+        if let Some(source) = options { self.remember_app_source("options", source); }
         if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick) {
             ui.ctx().request_repaint();
         }
@@ -89,7 +111,14 @@ impl TakViewerApp {
     /// The graph and anatomy must use the same chosen standing recording.
     pub(super) fn choose_body_static(&mut self, slot: usize, path: PathBuf) {
         let Some(data) = &self.views[slot].data else { return; };
+        self.log_action("static_pick", "Picked a static", || serde_json::json!({
+            "view": slot + 1, "file":action_queue::path_text(&data.take.path), "static":action_queue::path_text(&path),
+        }));
         self.angles.choose_static(&data.take.path, path);
+        self.restart_body_model(slot);
+    }
+
+    pub(super) fn restart_body_model(&mut self, slot: usize) {
         if slot == self.active && self.settings.scene.anatomy {
             if let Some(mut driver) = self.anatomy.driver.take() {
                 driver.cancel();
@@ -134,12 +163,21 @@ impl TakViewerApp {
                 ui.separator();
                 ui.label(RichText::new("A general body shape fitted to this take. These are not this person's own muscles or bones.").weak());
                 ui.horizontal(|ui| {
-                    close = ui.button("Close").clicked();
-                    if ui.button("Copy Credit").clicked() {
+                    let done = ui.button("Close");
+                    close = done.clicked();
+                    if close {
+                        crate::ui::action_queue::ui_action_from(ui.ctx(), crate::ui::action_queue::widget_source(&done, crate::model::action_source::Via::Button),
+                            "window_close", "Close About", || serde_json::Value::Null);
+                    }
+                    let copy = ui.button("Copy Credit");
+                    if copy.clicked() {
+                        crate::ui::action_queue::ui_action_from(ui.ctx(), crate::ui::action_queue::widget_source(&copy, crate::model::action_source::Via::Button),
+                            "copy_credit", "Copy Credit", || serde_json::Value::Null);
                         ui.ctx().output_mut(|out| out.copied_text = tak_core::anatomy::ATTRIBUTION.to_owned());
                     }
                 });
             });
+        if !open { self.log_box_close(ctx, "About"); }
         self.anatomy.show_about = open && !close;
     }
 }

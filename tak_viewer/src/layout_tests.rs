@@ -346,7 +346,7 @@ impl Tokens<'_> {
 // Only direct dependencies of the viewer, including platform-specific dependencies.
 fn external(name: &str) -> bool {
     matches!(name, "std" | "core" | "tak_core" | "eframe" | "rfd" | "serde" | "serde_json"
-        | "ron" | "same_file" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
+        | "ron" | "same_file" | "sha2" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
         | "winit" | "zstd" | "trash" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
 }
 
@@ -723,6 +723,136 @@ fn check(errors: Vec<String>) {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
+// A result can arrive in an unrelated input frame. Include tuple structs,
+// generic declarations and enum variants, regardless of the owning layer.
+fn job_declarations<'a>(tokens: &Tokens<'a>) -> Vec<(&'a str, Vec<&'a str>, bool)> {
+    let skip = tokens.tests("", &mut Findings::new(), &mut BTreeSet::new());
+    let words = &tokens.word;
+    let mut handles = BTreeSet::from(["Receiver", "JoinHandle"]);
+    for (i, word) in words.iter().enumerate() {
+        if skip[i] { continue; }
+        match *word {
+            "as" if i > 0 && handles.contains(words[i-1]) => { handles.insert(words[i+1]); }
+            "type" if words.get(i+1).is_some() => {
+                let declaration = &words[i..tokens.item_end(i)];
+                if declaration.iter().any(|word| handles.contains(word)) {
+                    handles.insert(words[i+1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut declarations = Vec::new();
+    for (i, pair) in words.windows(2).enumerate() {
+        if skip[i] || !matches!(pair[0], "struct" | "enum") { continue; }
+        let body: Vec<_> = (i+2..tokens.item_end(i)).filter(|&j| !skip[j]).map(|j| words[j]).collect();
+        let background = pair[1].ends_with("Job") || body.iter().any(|word| handles.contains(word));
+        declarations.push((pair[1], body, background));
+    }
+    declarations
+}
+
+#[test]
+fn background_work_detected_without_a_job_suffix() {
+    let tokens = lex(r#"
+        use std::sync::mpsc::Receiver as Rx;
+        type Reply = Rx<String>;
+        struct VsNewExport { rx: Receiver, count: usize }
+        enum Pending<T> { Idle, Running(std::sync::mpsc::Receiver<T>) }
+        struct Batch(Option<Rx<u32>>);
+        struct Read { result: Reply }
+        struct Task { worker: thread::JoinHandle<()> }
+        struct NamedJob;
+        struct Ordinary { #[cfg(test)] gate: Receiver<()>, text: String }
+        // struct Old { rx: Receiver }
+        #[cfg(test)] struct Fake(Receiver<()>);
+    "#);
+    let jobs: Vec<_> = job_declarations(&tokens).into_iter()
+        .filter_map(|(name, _, background)| background.then_some(name)).collect();
+    assert_eq!(jobs, ["VsNewExport", "Pending", "Batch", "Read", "Task", "NamedJob"]);
+}
+
+#[test]
+fn action_jobs_keep_their_request() {
+    let mut files = BTreeMap::new();
+    collect(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), "", &mut BTreeSet::new(), &mut files);
+    let mut required = BTreeMap::from([
+        ("app/comment/types.rs", vec![("PendingTypes", "request")]),
+        ("app/edit/dirty.rs", vec![("DirtyPrompt", "request")]),
+        // Prepare and Edit share one slot ticket throughout the two-stage job.
+        ("app/edit/mod.rs", vec![("MarkerUi", "edit_ticket")]),
+        ("app/edit/run.rs", vec![("MarkerJob", "companion")]),
+        ("app/edit/save_jobs.rs", vec![("SaveIntent", "request"), ("SaveJob", "request")]),
+        ("app/files/c3d.rs", vec![("Job", "request")]),
+        ("app/files/editor_batch.rs", vec![("PendingBatch", "request")]),
+        ("app/files/file_ops.rs", vec![("Job", "request"), ("FolderFind", "request")]),
+        ("app/files/menu.rs", vec![("ProgressRead", "request")]),
+        ("app/files/progress.rs", vec![("Job", "request")]),
+        ("app/files/progress_batch.rs", vec![("Batch", "request")]),
+        ("app/files/takm.rs", vec![("Job", "request")]),
+        ("app/files/takm_batch.rs", vec![("Batch", "request"), ("RemoteConvert", "request")]),
+        ("app/overlay/dirty.rs", vec![("OverlayDirty", "source")]),
+        ("app/layout/agent/navigation.rs", vec![("LiveOpen", "origin")]),
+        ("app/history/action_log.rs", vec![("ActionLog", "save_previews")]),
+        ("app/ssh.rs", vec![("RemoteRead", "request"), ("RemoteWriteJob", "request")]),
+        ("model/views.rs", vec![("View", "fit_source"), ("View", "open_request")]),
+        ("model/views/overlay.rs", vec![("OverlayLoad", "request")]),
+        ("pictures/capture.rs", vec![("CaptureRun", "request")]),
+    ]);
+    // Only these internal workers are covered by an owning request or
+    // maintain caches, render frames or run infrastructure without an action.
+    let mut internal = BTreeSet::from([
+        ("anatomy/driver.rs", "Work"), ("anatomy/driver.rs", "GapWorker"),
+        ("anatomy/driver.rs", "PoseJob"), ("anatomy/offscreen.rs", "Connection"),
+        ("anatomy/offscreen.rs", "Share"),
+        ("app/edit/bench.rs", "Pump"), ("app/edit/pattern.rs", "PatternState"),
+        ("app/files/editors.rs", "EditorCache"),
+        ("app/files/progress.rs", "Work"), // Job.request
+        ("app/files/takm.rs", "Phase"), // Job.request
+        ("app/history/action_log_writer.rs", "Writer"),
+        ("app/layout/agent/navigation.rs", "Source"), // LiveOpen.origin
+        ("app/mod.rs", "AppComments"), // Writer startup, independent of individual edits.
+        ("platform/control.rs", "Inbox"), // Transport before agent_request dispatch.
+        ("app/layout/hidden_work.rs", "HiddenWork"), ("app/mod.rs", "TakViewerApp"),
+        ("model/body/worker.rs", "Running"), ("model/comment_types.rs", "Store"),
+        ("model/device_filter.rs", "Device"), ("model/views/load.rs", "CommentState"),
+        ("model/views/load.rs", "Loaded"), // View.open_request
+        ("pictures/capture.rs", "PendingImage"), // CaptureRun.request
+        ("platform/desktop_drop.rs", "Hover"), ("platform/instances.rs", "Registration"),
+        ("platform/update.rs", "Updater"),
+        ("storage/folder_reader.rs", "Reader"), ("storage/ssh.rs", "SshManager"),
+        ("storage/take_progress.rs", "Worker"), ("storage/workspace.rs", "Workspace"),
+        ("ui/explorer.rs", "ExplorerState"), ("ui/explorer/interaction.rs", "DiskEdit"),
+        ("ui/graph/curves.rs", "Drawn"), ("ui/graph/curves.rs", "ShapeStream"),
+        ("ui/graph/curves.rs", "HoverJob"), ("ui/graph/lanes.rs", "MarkerJob"),
+    ]);
+    for (file, text) in &files {
+        if !file.ends_with(".rs") || file.ends_with("_tests.rs") || file.ends_with("/tests.rs") || file.contains("/tests/") {
+            continue;
+        }
+        let mut listed = required.remove(file.as_str()).unwrap_or_default();
+        let tokens = lex(text);
+        for (name, body, background) in job_declarations(&tokens) {
+            if background && !internal.remove(&(file.as_str(), name)) {
+                assert!(listed.iter().any(|&(ty, _)| ty == name),
+                    "{file}: new action job {name} needs a source field and test entry");
+            }
+            listed.retain(|&(ty, field)| {
+                if ty != name { return true; }
+                if field == "companion" { return false; }
+                let expected = if field == "source" { "ActionSource" } else { "Request" };
+                assert!(body.windows(2).enumerate().any(|(j, w)| {
+                    w == [field, ":"] && body[j+2..].iter().take_while(|&&s| s != ",").any(|&s| s == expected)
+                }), "{file}: {name}.{field} must retain {expected}");
+                false
+            });
+        }
+        assert!(listed.is_empty(), "{file}: missing action jobs {listed:?}");
+    }
+    assert!(required.is_empty(), "missing action job files {required:?}");
+    assert!(internal.is_empty(), "remove stale internal workers {internal:?}");
+}
+
 #[test]
 fn root_names() {
     check(audit().names.clone());
@@ -743,6 +873,19 @@ fn dependency_direction() {
 #[test]
 fn file_size() {
     check(compare("file over 1500 lines", &audit().sizes, SIZES.1, SIZES.0));
+}
+
+#[test]
+fn update_and_orbit_modules_use_the_shared_layers() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in [
+        "app/scene_tab.rs", "app/tests/orbit_tabs.rs", "command/update.rs",
+        "platform/update.rs", "platform/update/cli.rs", "platform/update/channel.rs",
+        "platform/update/messages.rs", "platform/update/public.rs",
+        "platform/update/public/cleanup.rs", "platform/update/public/swap.rs",
+    ] {
+        assert!(src.join(file).is_file(), "missing {file}. See {GUIDE}");
+    }
 }
 
 #[test]

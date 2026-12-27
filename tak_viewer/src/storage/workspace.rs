@@ -586,6 +586,10 @@ impl Workspace {
 
     /// List `dir` in the background unless it is already listed or being listed.
     pub fn request(&mut self, dir: &Path) {
+        self.request_with(dir, list_dir);
+    }
+
+    fn request_with(&mut self, dir: &Path, read: fn(&Path) -> Listing) {
         if self.listings.contains_key(dir) {
             return;
         }
@@ -599,7 +603,9 @@ impl Workspace {
         let Some(ctx) = &self.ctx else { return };
         let d = dir.to_path_buf();
         crate::platform::work_queue::spawn_into(self.tx.clone(), ctx, move || {
-            let listing = list_dir(&d);
+            let listing = crate::platform::work_queue::or_on_crash(
+                || read(&d), || Listing::Failed("폴더를 읽는 작업이 중간에 끝났어요.".into()),
+            );
             (d, listing)
         });
     }

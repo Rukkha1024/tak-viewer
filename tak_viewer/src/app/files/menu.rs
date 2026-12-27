@@ -3,12 +3,14 @@
 use crate::app::*;
 use crate::app::history::undo::Part;
 use crate::app::hotkeys::Stroke;
+use crate::model::action_source::ActionSource;
 use crate::storage::file_ops::{self, Op};
 use crate::storage::take_progress::{Pick, State, Target};
 use crate::ui::explorer::{Clipboard, EditKind};
 use crate::ui::explorer::menu::{self as menu, Command};
 
 pub(in crate::app) struct ProgressRead {
+    request: crate::model::action_source::Request,
     local: Option<std::sync::mpsc::Receiver<Vec<Pick>>>,
     remote: std::collections::VecDeque<(crate::storage::ssh::RemoteLocation, Option<State>)>,
     picks: Vec<Pick>,
@@ -72,6 +74,7 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn set_folder_scope(&mut self, after: Option<PathBuf>, focus: bool) {
+        self.explorer.pending_search = after.as_ref().map(|_| (self.explorer.filter.clone(), self.action_source()));
         self.explorer.scope = after;
         self.explorer.focus_search = focus;
         self.explorer.invalidate_rows();
@@ -115,11 +118,7 @@ impl TakViewerApp {
                 if let Some(location) = remote(path) { self.save_remote_takm(ctx, location); }
                 else { self.save_takm(ctx, path.clone()); }
             }
-            Convert => {
-                let local_paths = paths.iter().filter(|p| local(p) && !tak_core::c3d::command::is_c3d(p)).cloned().collect();
-                let remote_paths = paths.iter().filter(|p| menu::take(p)).filter_map(|p| remote(p)).collect();
-                self.convert_explorer_batch(ctx, local_paths, remote_paths);
-            }
+            Convert => self.convert_explorer_batch(ctx, menu::Conversions::workspace(&self.workspace, &paths)),
             ExportC3d => self.open_c3d_export(ctx, paths),
             ShowFiles => {
                 for p in paths.iter().filter(|p| local(p)) { file_ops::show_in_files(p); }
@@ -164,15 +163,18 @@ impl TakViewerApp {
         }
     }
 
-    pub(in crate::app) fn convert_explorer_batch(&mut self, ctx: &egui::Context, local: Vec<PathBuf>, remote: Vec<crate::storage::ssh::RemoteLocation>) {
-        if !local.is_empty() { self.save_takm_many(ctx, local); }
-        self.explorer_remote_saves.extend(remote);
+    pub(in crate::app) fn convert_explorer_batch(&mut self, ctx: &egui::Context, batch: menu::Conversions) {
+        if !batch.local.is_empty() { self.save_takm_many(ctx, batch.local); }
+        let source = self.action_source();
+        self.explorer_remote_saves.extend(batch.remote.into_iter().map(|location| (source, location)));
         self.poll_explorer_saves(ctx);
     }
 
     pub(in crate::app) fn poll_explorer_saves(&mut self, ctx: &egui::Context) {
         if self.remote_convert.is_none() && self.takm_job.is_none() && self.takm_batch.is_none() {
-            if let Some(location) = self.explorer_remote_saves.pop_front() { self.save_remote_takm(ctx, location); }
+            if let Some((source, location)) = self.explorer_remote_saves.pop_front() {
+                self.with_source(source, |app| app.save_remote_takm(ctx, location));
+            }
         }
     }
 
@@ -186,7 +188,8 @@ impl TakViewerApp {
         let after = State(Some(value));
         let local = work_queue::spawn(ctx, move ||
             paths.into_iter().filter_map(|path| crate::storage::take_progress::read_pick(path, after)).collect());
-        self.explorer_progress_read = Some(ProgressRead { local: Some(local), remote: remote.into(), picks: vec![], after, total });
+        let request = self.action_request("progress_read", "Read file progress", || serde_json::json!({"files":total}));
+        self.explorer_progress_read = Some(ProgressRead { request, local: Some(local), remote: remote.into(), picks: vec![], after, total });
     }
 
     pub(in crate::app) fn poll_explorer_progress(&mut self, ctx: &egui::Context) {
@@ -219,7 +222,10 @@ impl TakViewerApp {
             self.takm_note = Some((format!("진행 상태를 읽지 못한 파일 {missing}개가 있어요."), ctx.input(|i| i.time)));
         }
         read.picks.retain(|p| p.before.0.unwrap_or(0) != read.after.0.unwrap_or(0));
-        if !read.picks.is_empty() { self.set_progress_many(ctx, read.picks); }
+        self.with_result(&read.request, |app| {
+            app.log_action("progress_read_result", "Read file progress", || serde_json::json!({"missing":missing, "changes":read.picks.len()}));
+            if !read.picks.is_empty() { app.set_progress_many(ctx, read.picks); }
+        });
     }
 
     pub(in crate::app) fn workspace_list_keys(&mut self, ctx: &egui::Context) {
@@ -229,35 +235,37 @@ impl TakViewerApp {
             self.explorer_paste_seen = false;
             return;
         }
-        let hit = |key, ctrl, shift, alt| exact_key(ctx, key, ctrl, shift, alt);
-        let all = hit(Key::A, true, false, false).is_some();
-        let clear = hit(Key::Escape, false, false, false).is_some();
-        if all || clear {
+        let hit = |key, ctrl, shift, alt| exact_key(ctx, key, ctrl, shift, alt).map(Stroke::source);
+        let all = hit(Key::A, true, false, false);
+        let clear = hit(Key::Escape, false, false, false);
+        if let Some(source) = clear.or(all) {
             let before = self.explorer.selection.clone();
-            if all && !clear {
+            if clear.is_none() {
                 self.explorer.pick_all_files();
-                self.explorer.focused_folder = None;
             } else {
                 self.explorer.selection = Default::default();
-                self.explorer.focused_folder = None;
             }
-            self.record_workspace_selection(before);
+            self.explorer.focused_folder = None;
+            self.with_source(source, |app| app.record_workspace_selection(before));
         }
         let ClipboardKeys { copy, cut, paste: pasted, v_up } = clipboard_keys(ctx);
-        let paste_pressed = pasted.or_else(|| hit(Key::V, true, false, false));
-        let paste = paste_pressed.or_else(|| v_up.flatten().filter(|_| !self.explorer_paste_seen));
+        // The backend merges Ctrl+C and Ctrl+Insert into Copy. Only Key events prove a stroke.
+        let clipboard = |merged: Option<Stroke>, key| merged.map(|_| ActionSource::clipboard())
+            .or_else(|| hit(key, true, false, false));
+        let paste_pressed = clipboard(pasted, Key::V);
+        let paste = paste_pressed.or_else(|| v_up.flatten().filter(|_| !self.explorer_paste_seen).map(|_| ActionSource::clipboard()));
         self.explorer_paste_seen = v_up.is_none() && (self.explorer_paste_seen || paste_pressed.is_some());
-        let command = if hit(Key::Enter, true, false, false).is_some() { Command::Beside }
-            else if hit(Key::Enter, false, false, false).is_some() { Command::Open }
-            else if hit(Key::F2, false, false, false).is_some() { Command::Rename }
-            else if hit(Key::Delete, false, false, false).is_some() { Command::Delete }
-            else if hit(Key::C, false, true, true).is_some() { Command::CopyPath }
-            else if hit(Key::R, false, true, true).is_some() { Command::ShowFiles }
-            else if hit(Key::F, false, true, true).is_some() { Command::Find }
-            else if cut.or_else(|| hit(Key::X, true, false, false)).is_some() { Command::Cut }
-            else if copy.or_else(|| hit(Key::C, true, false, false)).is_some() { Command::Copy }
-            else if paste.is_some() { Command::Paste }
-            else { return };
+        let command = hit(Key::Enter, true, false, false).map(|s| (Command::Beside, s))
+            .or_else(|| hit(Key::Enter, false, false, false).map(|s| (Command::Open, s)))
+            .or_else(|| hit(Key::F2, false, false, false).map(|s| (Command::Rename, s)))
+            .or_else(|| hit(Key::Delete, false, false, false).map(|s| (Command::Delete, s)))
+            .or_else(|| hit(Key::C, false, true, true).map(|s| (Command::CopyPath, s)))
+            .or_else(|| hit(Key::R, false, true, true).map(|s| (Command::ShowFiles, s)))
+            .or_else(|| hit(Key::F, false, true, true).map(|s| (Command::Find, s)))
+            .or_else(|| clipboard(cut, Key::X).map(|s| (Command::Cut, s)))
+            .or_else(|| clipboard(copy, Key::C).map(|s| (Command::Copy, s)))
+            .or_else(|| paste.map(|s| (Command::Paste, s)));
+        let Some((command, source)) = command else { return };
         let paths = if let Some(folder) = &self.explorer.focused_folder {
             if !matches!(command, Command::Find | Command::Paste | Command::CopyPath | Command::ShowFiles) { return; }
             vec![folder.clone()]
@@ -267,7 +275,7 @@ impl TakViewerApp {
             if matches!(command, Command::Open | Command::Paste | Command::ShowFiles) { picked.truncate(1); }
             picked
         };
-        self.workspace_menu_command(ctx, command, paths);
+        self.with_source(source, |app| app.workspace_menu_command(ctx, command, paths));
     }
 }
 

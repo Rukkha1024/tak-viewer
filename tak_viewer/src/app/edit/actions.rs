@@ -52,6 +52,15 @@ pub(super) fn label_marker_source(view: &View) -> Result<Uid, &'static str> {
 
 impl TakViewerApp {
     pub(in crate::app) fn labeling_action(&mut self, ctx: &egui::Context, slot: usize, action: LabelingAction) {
+        match &action {
+            LabelingAction::SelectTracks { .. } | LabelingAction::SelectLabel { .. }
+            | LabelingAction::SelectUnlabeled { .. } | LabelingAction::StepLabel { .. }
+            | LabelingAction::EditContextTrack { .. } => self.remember_view_source(slot, "selection", self.action_source()),
+            LabelingAction::FrameSelected => self.remember_view_source(slot, "camera", self.action_source()),
+            LabelingAction::SortColumn(column) => self.log_action("marker_sort", "Sorted labels", || serde_json::json!({"column":column})),
+            LabelingAction::SortUnlabeled => self.log_action("marker_sort", "Sorted unlabeled markers", || serde_json::json!({})),
+            _ => {}
+        }
         match action {
             LabelingAction::SetReorder(enabled) => {
                 self.log_action("label_reorder", "Changed label order editing",
@@ -113,11 +122,13 @@ impl TakViewerApp {
             LabelingAction::SetMode(mode) => self.set_labeling_mode(mode),
             LabelingAction::SetIncrement(mode) => {
                 self.observe(true);
+                self.remember_app_source("options", self.action_source());
                 self.settings.labeling_increment = mode;
                 self.observe(true);
             }
             LabelingAction::SetLinkTo3d(link) => {
                 self.observe(true);
+                self.remember_app_source("options", self.action_source());
                 self.settings.labeling_link = link;
                 self.observe(true);
             }
@@ -148,6 +159,7 @@ impl TakViewerApp {
             LabelingAction::SetFilter(filter) => self.views[slot].labels.filter = filter,
             LabelingAction::ToggleGroup(id) => {
                 self.observe(true);
+                self.remember_view_source(slot, "folds", self.action_source());
                 let folds = &mut self.views[slot].labels.collapsed;
                 if !folds.remove(&(id as usize)) {
                     folds.insert(id as usize);
@@ -268,6 +280,13 @@ impl TakViewerApp {
     pub(in crate::app) fn unlabel_selected(&mut self, ctx: &egui::Context, slot: usize) {
         self.refresh_marker_ui(slot);
         if let Some(reason) = self.marker_ui[slot].labeling.unlabel_reason() {
+            let (range, frame) = (self.views[slot].range, self.views[slot].pb.frame);
+            let label = &self.marker_ui[slot].labeling;
+            let (backward, forward) = (label.backward, label.forward);
+            self.refused_edit(slot, "Unlabel", reason, move || serde_json::json!({
+                "target":"selection", "range":range, "scope":"selected_or_all",
+                "method":"unlabel", "settings":{"current_frame":frame,"backward":backward,"forward":forward}
+            }));
             self.takm_note = Some((format!("Unlabel · {reason}"), ctx.input(|i| i.time)));
             return;
         }
@@ -293,6 +312,11 @@ impl TakViewerApp {
         let view = &self.views[slot];
         let selection = view.edit_selection_state();
         if selection.selected.is_empty() {
+            let (range, frame) = (self.views[slot].range, self.views[slot].pb.frame);
+            self.refused_edit(slot, "Remove Marker", "마커를 선택해 주세요.", move || serde_json::json!({
+                "target":"selection", "range":range, "scope":"selected_or_current",
+                "method":"delete", "settings":{"current_frame":frame}
+            }));
             self.takm_note = Some(("Delete · 마커를 선택해 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
@@ -308,6 +332,11 @@ impl TakViewerApp {
         let view = &self.views[slot];
         let selection = view.edit_selection_state();
         if selection.selected.is_empty() {
+            let (range, frame) = (self.views[slot].range, self.views[slot].pb.frame);
+            self.refused_edit(slot, "Remove Marker", "마커를 선택해 주세요.", move || serde_json::json!({
+                "target":"selection", "range":range, "scope":"selected_or_current",
+                "method":"delete", "settings":{"current_frame":frame}
+            }));
             self.takm_note = Some(("Delete · 마커를 선택해 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
@@ -403,6 +432,12 @@ impl TakViewerApp {
         self.refresh_marker_ui(slot);
         let tools = &self.marker_ui[slot].tools;
         if let Some(reason) = tools.fill_reason_for(scope, method) {
+            let (range, frame) = (self.views[slot].range, self.views[slot].pb.frame);
+            let gap = tools.parsed_max_gap();
+            self.refused_edit(slot, "Fill gaps", reason, move || serde_json::json!({
+                "target":"selection", "range":range, "scope":format!("{scope:?}"),
+                "method":format!("{method:?}"), "settings":{"current_frame":frame,"max_gap":gap}
+            }));
             self.takm_note = Some((format!("Fill · {reason}"), ctx.input(|i| i.time)));
             return;
         }
@@ -425,6 +460,12 @@ impl TakViewerApp {
         self.refresh_marker_ui(slot);
         let tools = &self.marker_ui[slot].tools;
         if let Some(reason) = tools.smooth_reason(scope) {
+            let (range, frame) = (self.views[slot].range, self.views[slot].pb.frame);
+            let cutoff = tools.parsed_ui_cutoff();
+            self.refused_edit(slot, "Smooth", reason, move || serde_json::json!({
+                "target":"selection", "range":range, "scope":format!("{scope:?}"),
+                "method":"smooth", "settings":{"current_frame":frame,"cutoff_hz":cutoff}
+            }));
             self.takm_note = Some((format!("Smooth · {reason}"), ctx.input(|i| i.time)));
             return;
         }
@@ -479,43 +520,43 @@ impl TakViewerApp {
         let slot = self.active;
         self.refresh_marker_ui(slot);
         // Motive live row MOT-Q2: D toggles like Q.
-        if exact_key(ctx, Key::Q, false, false, false).or_else(|| exact_key(ctx, Key::D, false, false, false)).is_some() {
+        if let Some(stroke) = exact_key(ctx, Key::Q, false, false, false).or_else(|| exact_key(ctx, Key::D, false, false, false)) {
             let mode = self.labeling_mode.toggled();
-            self.labeling_action(ctx, slot, LabelingAction::SetMode(mode));
+            self.with_source(stroke.source(), |app| app.labeling_action(ctx, slot, LabelingAction::SetMode(mode)));
         }
-        if exact_key(ctx, Key::D, false, true, false).is_some() && !self.edit_key_refused(ctx, "Unlabel") {
-            self.unlabel_selected(ctx, slot);
+        if let Some(stroke) = exact_key(ctx, Key::D, false, true, false).filter(|_| !self.edit_key_refused(ctx, "Unlabel")) {
+            self.with_source(stroke.source(), |app| app.unlabel_selected(ctx, slot));
         }
-        if exact_key(ctx, Key::S, false, false, false).is_some() {
-            self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: true });
+        if let Some(stroke) = exact_key(ctx, Key::S, false, false, false) {
+            self.with_source(stroke.source(), |app| app.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: true }));
         }
-        if exact_key(ctx, Key::A, false, false, false).is_some() {
-            self.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: false });
+        if let Some(stroke) = exact_key(ctx, Key::A, false, false, false) {
+            self.with_source(stroke.source(), |app| app.labeling_action(ctx, slot, LabelingAction::StepLabel { forward: false }));
         }
-        if exact_key(ctx, Key::C, false, true, false).is_some() && !self.edit_key_refused(ctx, "Fill") {
-            self.fill_markers(
+        if let Some(stroke) = exact_key(ctx, Key::C, false, true, false).filter(|_| !self.edit_key_refused(ctx, "Fill")) {
+            self.with_source(stroke.source(), |app| app.fill_markers(
                 ctx,
                 slot,
                 edit_tools::FillScope::SelectedRange,
                 FillMethod::PatternBased,
-            );
+            ));
         }
-        if exact_key(ctx, Key::C, false, false, false).is_some() && !self.edit_key_refused(ctx, "Fill") {
-            self.fill_markers(
+        if let Some(stroke) = exact_key(ctx, Key::C, false, false, false).filter(|_| !self.edit_key_refused(ctx, "Fill")) {
+            self.with_source(stroke.source(), |app| app.fill_markers(
                 ctx,
                 slot,
                 edit_tools::FillScope::SelectedRange,
                 FillMethod::Cubic,
-            );
+            ));
         }
-        if exact_key(ctx, Key::X, true, false, true).is_some() && !self.edit_key_refused(ctx, "Smooth") {
-            self.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksAllFrames);
+        if let Some(stroke) = exact_key(ctx, Key::X, true, false, true).filter(|_| !self.edit_key_refused(ctx, "Smooth")) {
+            self.with_source(stroke.source(), |app| app.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksAllFrames));
         }
-        if exact_key(ctx, Key::X, false, true, false).is_some() && !self.edit_key_refused(ctx, "Smooth") {
-            self.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksSelectedRange);
+        if let Some(stroke) = exact_key(ctx, Key::X, false, true, false).filter(|_| !self.edit_key_refused(ctx, "Smooth")) {
+            self.with_source(stroke.source(), |app| app.smooth_markers(ctx, slot, edit_tools::SmoothScope::AllTracksSelectedRange));
         }
-        if exact_key(ctx, Key::X, false, false, false).is_some() && !self.edit_key_refused(ctx, "Smooth") {
-            self.smooth_markers(ctx, slot, edit_tools::SmoothScope::SelectedRange);
+        if let Some(stroke) = exact_key(ctx, Key::X, false, false, false).filter(|_| !self.edit_key_refused(ctx, "Smooth")) {
+            self.with_source(stroke.source(), |app| app.smooth_markers(ctx, slot, edit_tools::SmoothScope::SelectedRange));
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Send one view request or an ordered JSON list to an open window.
+//! Send one action or an ordered JSON list to an open window.
 
 use crate::platform::control::{self, Request};
 use crate::storage::workspace;
@@ -39,17 +39,49 @@ fn batch(text: &str) -> Result<Vec<Request>, String> {
             rows.len()
         ));
     }
+    let count = rows.len();
     rows.into_iter()
         .enumerate()
-        .map(|(i, request)| {
+        .map(|(i, mut request)| {
             let error = |message| format!("{}번째 요청을 확인해 주세요. {message}", i + 1);
             if request.deadline_ms.is_some() {
                 return Err(error("deadline_ms는 보낼 때 자동으로 정해요.".into()));
             }
             request.validate().map_err(error)?;
+            if request.list_settings && count != 1 {
+                return Err(error("설정 목록은 다른 요청과 함께 보낼 수 없어요.".into()));
+            }
+            if request.exit && i + 1 != count {
+                return Err(error("창 닫기는 마지막에만 쓸 수 있어요.".into()));
+            }
+            resolve_live_paths(&mut request).map_err(error)?;
             Ok(request)
         })
         .collect()
+}
+
+fn resolve_live_paths(request: &mut Request) -> Result<(), String> {
+    if let Some(path) = request.set.as_deref().and_then(|s| s.strip_prefix("static=")) {
+        let local = workspace::literal_path(path);
+        if !local.is_file() {
+            return Err(format!("정적 촬영 파일을 찾을 수 없어요. {path}"));
+        }
+        let absolute = std::env::current_dir().map_err(|e| e.to_string())?.join(local);
+        request.set = Some(format!("static={}", absolute.to_str().ok_or("파일 경로를 읽을 수 없어요.")?));
+    }
+    if let Some(path) = &mut request.open {
+        let local = workspace::literal_path(&path.to_string_lossy());
+        if !local.is_file() {
+            return Err(format!("열 파일을 찾을 수 없어요. {}", path.display()));
+        }
+        *path = std::env::current_dir().map_err(|e| e.to_string())?.join(local);
+    }
+    if let Some(path) = &mut request.save_as {
+        let local = workspace::literal_path(path);
+        *path = std::env::current_dir().map_err(|e| e.to_string())?.join(local)
+            .into_os_string().into_string().map_err(|_| "저장 경로를 읽을 수 없어요.")?;
+    }
+    Ok(())
 }
 
 fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
@@ -85,6 +117,31 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
         let mut value = || next_value(&mut args, flag, ValuePolicy::NonEmpty);
         match flag {
             "--state" if !state => state = true,
+            "--open" if request.open.is_none() => request.open = Some(value()?.into()),
+            "--next" if !request.next => request.next = true,
+            "--previous" if !request.previous => request.previous = true,
+            "--close" if !request.close => request.close = true,
+            "--exit" if !request.exit => request.exit = true,
+            "--discard" if request.discard.is_none() => {
+                request.discard = Some(args.next_if(|s| !s.starts_with("--")).unwrap_or("").into());
+            }
+            "--undo" if !request.undo => request.undo = true,
+            "--redo" if !request.redo => request.redo = true,
+            "--save" if !request.save => request.save = true,
+            "--save-as" if request.save_as.is_none() => request.save_as = Some(value()?.into()),
+            "--dry-run" if !request.dry_run => request.dry_run = true,
+            "--edit" if request.edit.is_none() => {
+                let path = value()?;
+                let mut rows = String::new();
+                let size = std::fs::File::open(workspace::literal_path(path))
+                    .and_then(|file| file.take(1048577).read_to_string(&mut rows))
+                    .map_err(|e| format!("편집 목록을 읽을 수 없어요. {path} {e}"))?;
+                if size > 1048576 {
+                    return Err(format!("편집 목록 크기가 1 MiB를 넘어요. {path}"));
+                }
+                request.edit = Some(serde_json::from_str(rows.trim_start_matches('\u{feff}'))
+                    .map_err(|e| format!("편집 목록을 확인해 주세요. {path} {e}"))?);
+            }
             "--frame" if request.frame.is_none() => request.frame = Some(number(flag, value()?)?),
             "--select" if request.select.is_none() => {
                 request.select = Some(next_value(&mut args, flag, ValuePolicy::AllowEmpty)?.into());
@@ -93,6 +150,8 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
                 request.range = Some([number(flag, value()?)?, number(flag, value()?)?]);
             }
             "--clear-range" if !request.clear_range => request.clear_range = true,
+            "--set" if request.set.is_none() => request.set = Some(value()?.into()),
+            "--list-settings" if !request.list_settings => request.list_settings = true,
             "--tab" if request.tab.is_none() && request.tab_id.is_none() => {
                 let tab = value()?;
                 if let Some(id) = tab.strip_prefix("id:") {
@@ -113,10 +172,11 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
             _ => return Err(format!("알 수 없거나 반복된 옵션이에요. {flag}")),
         }
     }
-    if state && !request.is_state() {
+    if state && (!request.is_state() || request.list_settings) {
         return Err("--state와 화면 변경을 함께 요청할 수 없어요.".into());
     }
     request.validate()?;
+    resolve_live_paths(&mut request)?;
     Ok((pid, vec![request]))
 }
 
@@ -138,7 +198,12 @@ fn report(
     }
     let ids: Vec<_> = requests.iter().map(|r| r.id.clone()).collect();
     output["ids"] = json!(ids);
-    let results = match send(pid, requests) {
+    let reply = if requests.len() == 1 && requests[0].list_settings {
+        Ok(vec![Ok(crate::app::layout::control_catalog())])
+    } else {
+        send(pid, requests)
+    };
+    let results = match reply {
         Ok(results) => results,
         Err(error) => {
             output["error"] = Value::String(error);
@@ -151,7 +216,8 @@ fn report(
             .into_iter()
             .zip(ids)
             .map(|(row, id)| match row {
-                Ok(state) if state["state_omitted"] == true => json!({"id":id,"ok":true,"state_omitted":true}),
+                Ok(state) if state["state_omitted"] == true && state.get("job").is_none() =>
+                    json!({"id":id,"ok":true,"state_omitted":true}),
                 Ok(state) => json!({"id":id,"ok": true, "state": state}),
                 Err(error) => json!({"id":id,"ok": false, "error": error}),
             })
@@ -172,6 +238,45 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn d9_catalogue_never_contacts_a_window() {
+        let (code, receipt) = report(&args("4294967295 --list-settings"), |_, _| {
+            panic!("local catalogue tried to connect")
+        });
+        assert_eq!(code, 0);
+        let state = &receipt["results"][0]["state"];
+        assert!(state["values"]["speed"].is_string());
+        assert!(state.get("window").is_none());
+        assert_eq!(report(&args("1 --list-settings --if-tab 7"), |_, _| unreachable!()).0, 2);
+        assert!(batch(r#"[{"list_settings":true},{"frame":2}]"#).is_err());
+    }
+
+    #[test]
+    fn live_switches_use_one_guarded_row() {
+        let (_, rows) = parse(&args("7 --set speed=2 --if-file 9")).unwrap();
+        assert_eq!(rows[0].set.as_deref(), Some("speed=2"));
+        assert_eq!(rows[0].kind(), control::Kind::View);
+        assert_eq!(rows[0].if_file, Some(9));
+        assert!(parse(&args("7 --list-settings")).unwrap().1[0].is_state());
+        for line in ["7 --set names=on --set grid=off", "7 --state --set tab=new",
+            "7 --list-settings --set names=off", "7 --set grid=off --discard X",
+            "7 --set tab=close --view 2", "7 --set speed=2 --exit"] {
+            assert!(parse(&args(line)).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn d7b_discard_token_round_trip_and_bare_refusal_input() {
+        let (_, rows) = parse(&args("7 --close --discard abc --if-file 3")).unwrap();
+        assert_eq!(rows[0].discard.as_deref(), Some("abc"));
+        let from_json = batch(r#"[{"close":true,"discard":"abc","if_file":3}]"#).unwrap();
+        assert_eq!(rows[0].discard, from_json[0].discard);
+        for line in ["7 --close --discard", "7 --discard --close"] {
+            assert_eq!(parse(&args(line)).unwrap().1[0].discard.as_deref(), Some(""));
+        }
+        assert_eq!(batch(r#"[{"close":true,"discard":true}]"#).unwrap()[0].discard.as_deref(), Some(""));
     }
 
     #[test]
@@ -206,6 +311,13 @@ mod tests {
             "7 --range 1 2 --clear-range",
             "7 --tab 0",
             "7 --state --view 1",
+            "7 --save --undo",
+            "7 --save --view 1",
+            "7 --next --previous",
+            "7 --state --exit",
+            "7 --discard",
+            "7 --close --dry-run",
+            "7 --lookup x --save",
             "7 --from a --frame 5",
         ] {
             let (code, receipt) = report(&args(line), |_, _| panic!("{line}"));
@@ -227,6 +339,11 @@ mod tests {
             r#"[{},{"id":"x","id":"y"}]"#,
             r#"[{},{"kind":"read","frame":2}]"#,
             r#"[{},{"kind":"edit"}]"#,
+            r#"[{},{"edit":null}]"#,
+            r#"[{},{"edit":{}}]"#,
+            r#"[{},{"kind":"view","close":true}]"#,
+            r#"[{},{"exit":true},{}]"#,
+            r#"[{},{"save":true,"save_as":"copy.takm"}]"#,
             r#"[{},{"deadline_ms":99}]"#,
             r#"[{},{"range":[1,2],"clear_range":true}]"#,
             "[{},[]]",

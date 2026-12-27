@@ -8,6 +8,7 @@ use crate::storage::take_progress::{Pick, Target};
 use std::collections::{HashSet, VecDeque};
 
 pub(in crate::app) struct Batch {
+    request: history::action_log::Request,
     pending: VecDeque<Pick>,
     done: Vec<Pick>,
     failed: Vec<String>,
@@ -44,7 +45,8 @@ impl TakViewerApp {
         if replay.is_none() {
             self.observe(true);
         }
-        self.progress_batch = Some(Batch { pending: run.into(), done: vec![], failed: vec![], replay, action, after });
+        let request = self.action_request("progress_batch", "Save Progress for files", || serde_json::json!({"files":run.len()}));
+        self.progress_batch = Some(Batch { request, pending: run.into(), done: vec![], failed: vec![], replay, action, after });
         self.advance_progress_batch(ctx);
     }
 
@@ -83,8 +85,9 @@ impl TakViewerApp {
             let name = crate::storage::file_ops::name_of(pick.target.path());
             self.takm_note = None;
             // `replay: Some(..)` keeps the single-file history untouched; the batch records it.
+            let request = batch.request.clone();
             self.progress_batch = Some(batch);
-            self.start_progress(ctx, pick, Some(true));
+            self.with_result(&request, |app| app.start_progress(ctx, pick, Some(true)));
             batch = self.progress_batch.take().expect("batch kept");
             if self.progress_job.is_some() {
                 self.progress_batch = Some(batch);
@@ -105,27 +108,32 @@ impl TakViewerApp {
         if !batch.failed.is_empty() {
             line += &format!(" · 못 바꾼 파일 {}개: {}", batch.failed.len(), batch.failed[0]);
         }
-        match batch.replay {
-            None => {
-                // Only the files that were written belong to the step.
-                if !batch.done.is_empty() {
-                    self.push_history(batch.done.into_iter().map(Part::Progress).collect());
-                    self.history.merge_open = false;
+        self.with_result(&batch.request, |app| {
+            app.log_action("progress_batch_complete", "Finished saving Progress", || serde_json::json!({
+                "changed":changed, "failed":batch.failed.len(),
+            }));
+            match batch.replay {
+                None => {
+                    // Only the files that were written belong to the step.
+                    if !batch.done.is_empty() {
+                        app.push_history(batch.done.into_iter().map(Part::Progress).collect());
+                        app.history.merge_open = false;
+                    }
+                    app.takm_note = Some((line, now));
                 }
-                self.takm_note = Some((line, now));
-            }
-            Some(redo) => {
-                let (from, to) = if redo { (&mut self.history.redo, &mut self.history.undo) } else { (&mut self.history.undo, &mut self.history.redo) };
-                let same = |a: &Vec<Part>| a.len() == batch.action.len() && a.iter().zip(&batch.action).all(|(p, q)| matches!(p, Part::Progress(p) if p.target == q.target && p.before == q.before && p.after == q.after));
-                if let Some(k) = from.iter().rposition(same) {
-                    let action = from.remove(k);
-                    to.push(action);
+                Some(redo) => {
+                    let (from, to) = if redo { (&mut app.history.redo, &mut app.history.undo) } else { (&mut app.history.undo, &mut app.history.redo) };
+                    let same = |a: &Vec<Part>| a.len() == batch.action.len() && a.iter().zip(&batch.action).all(|(p, q)| matches!(p, Part::Progress(p) if p.target == q.target && p.before == q.before && p.after == q.after));
+                    if let Some(k) = from.iter().rposition(same) {
+                        let action = from.remove(k);
+                        to.push(action);
+                    }
+                    let word = if redo { "Redo" } else { "Undo" };
+                    let more = app.history.skipped_words();
+                    app.history.note = Some((format!("{word} · {line}{more}"), now));
+                    app.history.merge_open = false;
                 }
-                let word = if redo { "Redo" } else { "Undo" };
-                let more = self.history.skipped_words();
-                self.history.note = Some((format!("{word} · {line}{more}"), now));
-                self.history.merge_open = false;
             }
-        }
+        });
     }
 }

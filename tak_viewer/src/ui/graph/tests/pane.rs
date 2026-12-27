@@ -226,6 +226,26 @@ fn several_markers_show_the_picked_ones_value_and_combined_shows_three() {
 }
 
 #[test]
+fn bundle_marker_cursor_matches_capture_at_half_steps() {
+    use eframe::egui::{pos2, Event};
+    for (raw, scale) in [(1.191625_f32, 1.0_f32), (-1.191625, 1.0), (1191.625, 0.001)] {
+        let expected = tak_core::view_data::capture_xyz_mm([raw * scale; 3])[0];
+        let sample = f64::from(raw) * (f64::from(scale) * 1000.0);
+        for span in [0.2, 20.0] {
+            let mut g = PaneGraph::new();
+            g.set_extent(1990.0, 2010.0);
+            g.lanes[1].runs = vec![vec![[1999.0, sample - span], [2000.0, sample], [2001.0, sample + span]]].into();
+            g.pass(vec![]);
+            let m = g.drawn.drew.maps[1].unwrap();
+            for _ in 0..2 { g.pass(vec![Event::PointerMoved(pos2(m.x(2000.0), m.y(sample)))]); }
+            assert_eq!(g.drawn.drew.hover_value, format!("  {expected:.2} mm · 2000"));
+            if span < 1.0 { assert_eq!(g.drawn.drew.values[1], [format!("{expected:.2} mm")]); }
+            assert_eq!(g.lanes[1].runs[0][1][1], sample);
+        }
+    }
+}
+
+#[test]
 fn hover_tells_value_and_frame_of_the_spike_under_the_pointer() {
     use eframe::egui::{pos2, Event};
     let mut g = PaneGraph::new();
@@ -236,13 +256,13 @@ fn hover_tells_value_and_frame_of_the_spike_under_the_pointer() {
     g.pass(vec![]);
     let m = g.drawn.drew.maps[1].unwrap();
     for _ in 0..2 { g.pass(vec![Event::PointerMoved(pos2(m.x(spike as f64), m.y(38.0)))]); }
-    assert_eq!(g.drawn.drew.hover_value, "  40.0 mm · 1700");
+    assert_eq!(g.drawn.drew.hover_value, "  40.00 mm · 1700");
     // Zoomed in, between two samples: the nearer frame.
     g.set_extent(1689.5, 1709.5);
     g.pass(vec![]);
     let m = g.drawn.drew.maps[1].unwrap();
     for _ in 0..2 { g.pass(vec![Event::PointerMoved(pos2(m.x(1694.3), m.y(0.0)))]); }
-    assert_eq!(g.drawn.drew.hover_value, "  0.0 mm · 1694");
+    assert_eq!(g.drawn.drew.hover_value, "  0.00 mm · 1694");
 }
 
 #[test]

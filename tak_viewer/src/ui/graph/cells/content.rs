@@ -53,6 +53,11 @@ impl Shown<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LANE_COUNTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl State {
     /// Curves of a visible cell, prepared on workers.
     pub(super) fn prepare(&mut self, ui: &Ui, p: &Pane<'_>, at: usize, cell: &Cell, content: &Content<'_>) {
@@ -104,6 +109,8 @@ impl State {
     }
 
     pub(super) fn lane_count(&self, s: &Shown<'_>) -> usize {
+        #[cfg(test)]
+        LANE_COUNTS.with(|n| n.set(n.get() + 1));
         match &s.content {
             Content::Device { channels, .. } => channels.len(),
             Content::Curves { places, .. } => places.len(),
@@ -117,19 +124,26 @@ impl State {
         let Some(runtime) = &mut self.runtimes[s.at] else { return Vec::new() };
         let zoom = &runtime.zoom;
         let mut nameless;
-        let (lanes, gaps, drawn) = match (&mut runtime.body, &s.content) {
+        // One channel per analog cell, up to six per plate. Borrow the recorded gaps even
+        // when a filter is on. Never copy or sort a whole take's gaps on the drawing thread.
+        let mut lists: [&[(i64, i64)]; PLATE_LANES.len()] = [&[]; PLATE_LANES.len()];
+        let (lanes, drawn) = match (&mut runtime.body, &s.content) {
             (Body::Markers(cache), Content::Markers(markers)) => {
                 let (lanes, gaps, drawn) = cache.get();
                 // A locked cell may not hold the picked marker: then the first one, named beside its value.
                 drawn.set_value_marker(p.primary.and_then(|m| markers.iter().position(|&k| k == m)).unwrap_or(0), s.cell == Cell::Combined);
-                (lanes, gaps, drawn)
+                lists[0] = gaps;
+                (lanes, drawn)
             }
-            (Body::Device(Some(graph)), Content::Device { .. }) => {
+            (Body::Device(Some(graph)), Content::Device { di, channels, .. }) => {
                 let graph = &mut **graph;
-                (&graph.lanes[..], &graph.signal.gaps[..], &mut graph.drawn)
+                for (list, &ci) in lists.iter_mut().zip(channels) {
+                    *list = &p.data.devices[*di].channels[ci].signal.gaps;
+                }
+                (&graph.lanes[..], &mut graph.drawn)
             }
             // A missing frame is a gap in the line, without a mark.
-            (Body::Curves(Some(graph)), Content::Curves { .. }) => (&graph.lanes[..], &[][..], &mut graph.drawn),
+            (Body::Curves(Some(graph)), Content::Curves { .. }) => (&graph.lanes[..], &mut graph.drawn),
             _ => return Vec::new(),
         };
         // Without a gutter the letter would lie on the curve; a one-line cell has it in its chip.
@@ -140,7 +154,7 @@ impl State {
         } else { lanes };
         let turns = if let Content::Curves { curves, .. } = &s.content { &curves.turns[..] } else { &[] };
         graph::paint(ui, place, input, drawn, &graph::Picture {
-            extent, take: (p.data.start_frame, p.data.end_frame), frame: p.frame, lanes, gaps, turns, look: &Look::pane(),
+            extent, take: (p.data.start_frame, p.data.end_frame), frame: p.frame, lanes, gaps: &lists, turns, look: &Look::pane(),
             spans, range: Some(*p.range), zoom: Some(zoom), value_outside: true, flow: Some(p.flow),
         })
     }
@@ -185,8 +199,9 @@ pub(super) fn chip_text(s: &Shown<'_>, p: &Pane<'_>) -> (Vec<(String, Color32)>,
             (head, tail, all)
         }
         (Cell::Marker { axes, .. }, Content::Markers(marker)) => {
-            let group = &data.groups[data.markers[marker[0]].group].title;
-            (vec![name(marker[0])], lines(*axes), format!("{} · {group}", data.markers[marker[0]].name))
+            let m = &data.markers[marker[0]];
+            let group = crate::ui::panels::group_title(&data.groups[m.group], m.parent);
+            (vec![name(marker[0])], lines(*axes), format!("{} · {group}", m.name))
         }
         (Cell::Marker { axes, name, .. }, _) => (vec![plain(name)], lines(*axes), name.clone()),
         (cell @ Cell::Com { axes, .. }, content) => {
@@ -252,7 +267,6 @@ pub(in crate::ui::graph) struct CellGraph {
     pub(in crate::ui::graph) key: (usize, Cell, usize, bool, u64),
     // Retain sources so pointer cache keys cannot be reused after a result is evicted.
     pub(in crate::ui::graph) _display: Display,
-    pub(in crate::ui::graph) signal: Arc<SignalView>,
     pub(in crate::ui::graph) lanes: Vec<Lane>,
     pub(in crate::ui::graph) drawn: graph::Drawn,
 }
@@ -354,7 +368,6 @@ impl CellGraph {
         Self {
             key: graph_key(data, cell, display, file_id),
             _display: display.clone(),
-            signal: output(channels[0]).clone(),
             lanes,
             drawn,
         }

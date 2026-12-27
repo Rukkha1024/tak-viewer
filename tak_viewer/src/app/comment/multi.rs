@@ -43,17 +43,19 @@ impl TakViewerApp {
     pub(in crate::app) fn comment_list_keys(&mut self, ctx: &egui::Context) {
         if key_focus::target(ctx) != key_focus::Target::Comments || key_focus::keys_blocked(ctx) { return; }
         let slot = self.active;
-        if exact_key(ctx, Key::A, true, false, false).is_some() {
+        if let Some(stroke) = exact_key(ctx, Key::A, true, false, false) {
+            self.remember_view_source(slot, "selection", stroke.source());
             let ids = self.comment_ids_in_order(slot);
             self.views[slot].comment_selection.all(&ids);
             self.follow_comment_representative(slot);
         }
-        if exact_key(ctx, Key::Escape, false, false, false).is_some() {
+        if let Some(stroke) = exact_key(ctx, Key::Escape, false, false, false) {
+            self.remember_view_source(slot, "selection", stroke.source());
             self.views[slot].clear_selection();
         }
-        if exact_key(ctx, Key::Delete, false, false, false).is_some() {
+        if let Some(stroke) = exact_key(ctx, Key::Delete, false, false, false) {
             let ids: Vec<_> = self.views[slot].comment_selection.ids().collect();
-            self.delete_comments(ctx, slot, &ids, false);
+            self.with_source(stroke.source(), |app| app.delete_comments(ctx, slot, &ids, false));
         }
     }
 
@@ -77,7 +79,8 @@ impl TakViewerApp {
             self.views[slot].picked = None;
         }
         let count = items.len();
-        let label = if count == 1 { format!("Comment {} deleted · Ctrl+Z", self.views[slot].comments.list.number(items[0].id)) } else { format!("{count} Comments deleted · Ctrl+Z") };
+        let key = command_key!();
+        let label = if count == 1 { format!("Comment {} deleted · {key}+Z", self.views[slot].comments.list.number(items[0].id)) } else { format!("{count} Comments deleted · {key}+Z") };
         self.push_comment(slot, if count == 1 && single { Change::Deleted(items[0].clone()) } else { Change::DeletedMany(items.into()) }, None);
         self.history.merge_open = false;
         self.history.note = Some((label, ctx.input(|i| i.time)));
@@ -120,8 +123,7 @@ impl TakViewerApp {
             let sent = self.comments.writer_start.is_none() && self.comments.writer.as_ref().is_some_and(|w| w.send_batch(tag, path.clone(), events.clone()));
             if sent || self.comments.writer_start.is_some() {
                 let count = events.len();
-                self.views[slot].comments.pending_since.get_or_insert_with(Instant::now);
-                self.views[slot].comments.pending += count;
+                self.views[slot].comments.queued_here(count);
                 self.comments.outstanding += count;
                 if !sent { self.comments.waiting.push((tag, path, events)); }
                 ctx.request_repaint_after(Duration::from_millis(30));

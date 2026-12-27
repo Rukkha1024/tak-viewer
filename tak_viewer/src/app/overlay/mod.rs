@@ -5,6 +5,8 @@ pub(in crate::app) mod dirty;
 
 use super::*;
 use tak_core::take_paths::file_name;
+use crate::model::action_source::Via;
+use crate::ui::action_queue::widget_source;
 use views::{FILE_SLOTS, OVERLAY_LIMIT};
 
 pub(super) const VIEW_OVERLAY_MENU: &str = "겹쳐 보기";
@@ -137,6 +139,27 @@ mod shared_overlay_tests {
     }
 
     #[test]
+    fn overlay_reply_keeps_the_opening_click_during_a_shortcut() {
+        use crate::model::action_source::{ActionSource, By};
+        let dir = tak_core::test_support::TempDir::new("overlay_source");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.start_test_action_log(&ctx, dir.join("record"));
+        app.with_source(ActionSource::user(By::Mouse, Some(Via::ContextMenu)), |app|
+            app.overlay_on(&ctx, "delayed.takm".into()));
+        let sender = app.views[0].overlay_loads[0].as_mut().unwrap().held.take().unwrap();
+        sender.send(views::LoadMsg::Markers(Ok((views::sample_data("delayed.takm", &["M"]), vec![])))).unwrap();
+        app.with_source(ActionSource::shortcut("Space"), |app| app.poll_overlays(&ctx));
+        let lines = std::fs::read_to_string(app.finish_action_log().unwrap().unwrap()).unwrap();
+        let rows = lines.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).collect::<Vec<_>>();
+        let request = rows.iter().find(|r| r["kind"] == "overlay_request").unwrap();
+        let result = rows.iter().find(|r| r["kind"] == "overlay_result").unwrap();
+        assert_eq!(result["source"]["cause"], request["seq"]);
+        assert_eq!(result["source"]["by"], "mouse");
+        assert_eq!(result["source"]["via"], "context_menu");
+    }
+
+    #[test]
     fn in_flight_overlay_is_one_reader_and_follower_waits_for_it() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
@@ -209,13 +232,13 @@ impl TakViewerApp {
                 if view.data.is_some() && view.loading.is_none() && view.waiting_shared_path().is_none()
                     && view.remote_loading.is_none() {
                     self.view_picks.toggle(slot, view.file_id);
-                    self.log_action("view_tag_pick", "Toggled view tag pick", || serde_json::json!({
+                    self.log_action_from(widget_source(response, Via::Scene), "view_tag_pick", "Toggled view tag pick", || serde_json::json!({
                         "view": slot + 1, "picked": self.view_pick_order(slot),
                     }));
                 }
             } else {
                 if !self.view_picks.0.is_empty() {
-                    self.log_action("view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
+                    self.log_action_from(widget_source(response, Via::Scene), "view_tag_pick", "Cleared view tag picks", || serde_json::Value::Null);
                 }
                 self.view_picks.clear();
             }
@@ -227,9 +250,12 @@ impl TakViewerApp {
     }
 
     pub(super) fn view_overlay_menu(&mut self, ui: &mut egui::Ui, slot: usize) {
-        if self.can_lay_picks(slot) && ui.button(VIEW_OVERLAY_MENU).clicked() {
-            self.log_menu("3D view tag", VIEW_OVERLAY_MENU);
-            self.apply_view_overlays = true;
+        if !self.can_lay_picks(slot) { return; }
+        let item = ui.button(VIEW_OVERLAY_MENU);
+        if item.clicked() {
+            let source = widget_source(&item, Via::ContextMenu);
+            self.with_source(source, |app| app.log_menu("3D view tag", VIEW_OVERLAY_MENU));
+            self.apply_view_overlays = Some(source);
             ui.close_menu();
         }
     }
@@ -253,6 +279,7 @@ impl TakViewerApp {
     }
 
     pub(super) fn lay_picked_views(&mut self, ctx: &egui::Context) {
+        self.remember_app_source("layout", self.action_source());
         self.prune_view_picks();
         let Some((&(base, _), sources)) = self.view_picks.0.split_first() else { return };
         let sources: Vec<_> = sources.iter().map(|&(slot, _)| slot).collect();
@@ -393,6 +420,14 @@ impl TakViewerApp {
             return;
         }
         self.cancel_overlay_reader(slot, index);
+        let request = self.action_request("overlay_request", "Load overlay", || serde_json::json!({
+            "view":slot + 1, "index":index, "path":action_queue::path_text(&path),
+        }));
+        self.begin_overlay_read(ctx, slot, index, path, quiet, identity);
+        if let Some(load) = &mut self.views[slot].overlay_loads[index] { load.request = Some(request); }
+    }
+
+    fn begin_overlay_read(&mut self, ctx: &egui::Context, slot: usize, index: usize, path: PathBuf, quiet: bool, identity: PathBuf) {
         if let Some(shared) = self.find_shared_file(&path, usize::MAX).or_else(|| self.find_shared_overlay_file(&path)) {
             self.views[slot].start_shared_overlay(index, path, shared, quiet);
             self.views[slot].set_overlay_pending_identity(index, identity);
@@ -421,12 +456,14 @@ impl TakViewerApp {
     pub(super) fn overlay_off(&mut self, slot: usize) {
         if !self.restoring_layout && self.guard_overlay_removal(slot, marker_edit::PendingTransition::OverlayOff { slot, index: None }) { return; }
         self.handoff_overlay_file_work(slot);
+        self.remember_app_source("layout", self.action_source());
         self.remove_view_overlays(slot);
     }
 
     pub(super) fn overlay_off_at(&mut self, slot: usize, index: usize) {
         if !self.restoring_layout && self.guard_overlay_slot_removal(slot, index, marker_edit::PendingTransition::OverlayOff { slot, index: Some(index) }) { return; }
         self.handoff_overlay_slot_work(slot, index);
+        self.remember_app_source("layout", self.action_source());
         self.cancel_overlay_reader(slot, index);
         drop_later(self.views[slot].take_overlay_at(index));
     }
@@ -450,7 +487,9 @@ impl TakViewerApp {
             let Some(path) = view.overlay_reading_path_at(index).map(Path::to_path_buf) else { continue };
             let identity = Self::bound_overlay_identity(view, &path);
             let quiet = view.overlay_loads[index].as_ref().is_some_and(|load| load.quiet);
+            let request = view.overlay_loads[index].as_mut().and_then(|load| load.request.take());
             view.wait_overlay_shared(index, path, quiet);
+            view.overlay_loads[index].as_mut().unwrap().request = request;
             view.set_overlay_pending_identity(index, identity.clone());
             promotions.push(identity);
         }
@@ -499,6 +538,7 @@ impl TakViewerApp {
         let v = &mut self.views[slot];
         if v.has_overlays() && (which == 0 || v.overlays[which - 1].is_some()) {
             v.shown[which] = !v.shown[which];
+            self.remember_app_source("layout", self.action_source());
         }
     }
 
@@ -528,6 +568,7 @@ impl TakViewerApp {
             v.poll_overlay_file_work_gated(ctx, |document| !document.is_some_and(|id| saving_documents.contains(&id)));
             for index in 0..OVERLAY_LIMIT {
                 let identity = v.overlay_loads[index].as_ref().and_then(|load| load.identity.clone());
+                let request = v.overlay_loads[index].as_ref().and_then(|load| load.request.clone());
                 let Some((path, result, quiet)) = v.poll_overlay_at(index) else { continue };
                 let result = result.map_err(|e| format!("얹을 수 없어요: {}을(를) 읽지 못했어요 ({e})", file_name(&path)))
                     .and_then(|overlay| {
@@ -555,12 +596,13 @@ impl TakViewerApp {
                         Err(e)
                     }
                 };
+                let accepted = status.is_ok();
                 if report_launch && quiet {
                     if let Some(tab) = tab {
                         launch_results.push((tab, slot, index, path.clone(), status));
                     }
                 }
-                arrived.push((path, identity));
+                arrived.push((path, identity, request, slot, index, accepted, tab));
             }
         };
         let hidden = self.hidden_overlay_locations();
@@ -586,7 +628,12 @@ impl TakViewerApp {
             drop_later(Some(old));
         }
         for why in notes { self.overlay_say(ctx, why); }
-        for (path, identity) in arrived {
+        for (path, identity, request, slot, index, accepted, tab) in arrived {
+            if let Some(request) = request {
+                self.action_log.result(&request, "overlay_result", "Finished loading overlay", ||
+                    serde_json::json!({"view":slot + 1, "index":index, "accepted":accepted, "tab":tab, "path":action_queue::path_text(&path)}));
+                if accepted && tab == active { self.remember_app_source("layout", self.result_source(&request)); }
+            }
             if let Some(identity) = identity {
                 *self.identity_candidate.borrow_mut() = Some((path.clone(), identity));
             }
@@ -618,13 +665,16 @@ impl TakViewerApp {
                 }
                 let path = requested.to_path_buf();
                 let quiet = view.overlay_loads[index].as_ref().is_some_and(|load| load.quiet);
+                let request = view.overlay_loads[index].as_mut().and_then(|load| load.request.take());
                 #[cfg(test)]
                 if self.hold_loads {
                     view.hold_overlay(index, path, quiet);
+                    view.overlay_loads[index].as_mut().unwrap().request = request;
                     view.set_overlay_pending_identity(index, wanted);
                     return;
                 }
                 view.start_overlay(index, ctx, path, quiet);
+                view.overlay_loads[index].as_mut().unwrap().request = request;
                 view.set_overlay_pending_identity(index, wanted);
                 return;
             }
@@ -721,7 +771,7 @@ impl TakViewerApp {
                 if self.can_lay_picks(slot) { response.context_menu(|ui| self.view_overlay_menu(ui, slot)); }
             }
             let modified = ui.input(|input| input.modifiers.ctrl || input.modifiers.command || input.modifiers.shift);
-            if response.clicked() && (i != 0 || !modified) { self.overlay_click = Some((slot, i, false)); }
+            if response.clicked() && (i != 0 || !modified) { self.overlay_click = Some((slot, i, false, widget_source(&response, Via::Scene))); }
             let fill = egui::Color32::from_black_alpha(if response.hovered() { 210 } else { 160 });
             painter.rect_filled(tag, 4.0, fill);
             let dim = |color: egui::Color32| if t.shown[i] { color } else { color.gamma_multiply(0.35) };
@@ -739,7 +789,7 @@ impl TakViewerApp {
             } else {
                 let bounds = t.close[i - 1];
                 let close = child.interact(bounds, child.id().with(("close", i)), egui::Sense::click());
-                if close.clicked() { self.overlay_click = Some((slot, i, true)); }
+                if close.clicked() { self.overlay_click = Some((slot, i, true, widget_source(&close, Via::Button))); }
                 if close.hovered() { painter.rect_filled(bounds.shrink(3.0), 3.0, egui::Color32::from_white_alpha(28)); }
                 theme::paint_cross(painter, bounds.center(), 4.0, true, egui::Stroke::new(1.0_f32, theme::TEXT));
             }

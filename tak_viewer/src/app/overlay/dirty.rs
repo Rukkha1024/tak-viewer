@@ -17,6 +17,7 @@ pub(in crate::app) struct LayoutRestoreFile {
 }
 
 pub(in crate::app) struct OverlayDirty {
+    source: crate::model::action_source::ActionSource,
     slot: usize,
     index: usize,
     transition: PendingTransition,
@@ -58,7 +59,7 @@ impl TakViewerApp {
         self.views[slot].sync_shared();
         if self.overlay_dirty.as_ref().is_some_and(|state| state.complete) {
             let state = self.overlay_dirty.take().expect("completed overlay prompt");
-            self.finish_transition(ctx, state.transition);
+            self.with_source(state.source, |app| app.finish_transition(ctx, state.transition));
         } else if had_overlay_prompt && self.overlay_dirty.is_none() && self.dirty_prompt.is_none() { self.restore_tab_close_origin(); }
         Some(result)
     }
@@ -85,7 +86,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn guard_overlay_dirty(&mut self, slot: usize, index: usize, transition: PendingTransition) -> bool {
         let ctx = egui::Context::default();
-        self.overlay_dirty = Some(OverlayDirty { slot, index, transition, complete: false });
+        self.overlay_dirty = Some(OverlayDirty { source: self.action_source(), slot, index, transition, complete: false });
         let dirty = self.with_overlay_owner_at(&ctx, slot, index, |app| app.guard_primary_dirty(slot, PendingTransition::OverlayBridgeComplete)).unwrap_or(false);
         if !dirty { self.overlay_dirty = None; }
         dirty
@@ -117,7 +118,7 @@ impl TakViewerApp {
                     && !app.marker_saving(slot) && !app.marker_job_running(slot) {
                     if let Some(prompt) = &mut app.dirty_prompt { prompt.saving = false; }
                     if !app.views[slot].marker_dirty() && !app.comments_unsaved(slot) {
-                        if let Some(prompt) = app.dirty_prompt.take() { app.finish_transition(ctx, prompt.transition); }
+                        if let Some(prompt) = app.dirty_prompt.take() { app.finish_prompt(ctx, prompt); }
                     }
                 }
             });
@@ -126,7 +127,7 @@ impl TakViewerApp {
             if !self.marker_saving(slot) && !self.marker_job_running(slot) {
                 if let Some(prompt) = &mut self.dirty_prompt { prompt.saving = false; }
                 if !self.views[slot].marker_dirty() && !self.comments_unsaved(slot) {
-                    if let Some(prompt) = self.dirty_prompt.take() { self.finish_transition(ctx, prompt.transition); }
+                    if let Some(prompt) = self.dirty_prompt.take() { self.finish_prompt(ctx, prompt); }
                 }
             }
         }

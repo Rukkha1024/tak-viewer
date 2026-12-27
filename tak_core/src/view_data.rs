@@ -191,7 +191,7 @@ impl SignalView {
         let mut runs = Vec::new();
         let mut run = Vec::new();
         let mut gaps = Vec::new();
-        let mut gap = None;
+        let mut gap = (values.is_empty() && start <= end).then_some(start);
         for (i, &v) in values.iter().enumerate() {
             let f = start + i as i64;
             if v.is_finite() {
@@ -401,9 +401,9 @@ pub(crate) fn detect_unit_scale(take: &Take) -> f32 {
 }
 
 /// Millimetres by the capture convention, rounded to two decimal places.
-pub fn capture_xyz_mm(xyz_metres: [f32; 3]) -> [f64; 3] {
-    xyz_metres.map(|v| (f64::from(v * 1000.0) * 100.0).round() / 100.0)
-}
+pub fn capture_mm(metres: f32) -> f64 { (f64::from(metres * 1000.0) * 100.0).round() / 100.0 }
+
+pub fn capture_xyz_mm(xyz_metres: [f32; 3]) -> [f64; 3] { xyz_metres.map(capture_mm) }
 
 impl MarkerView {
     pub fn position(&self, frame: i64) -> Option<Vec3> {
@@ -623,6 +623,37 @@ fn c3d_sticks(markers: &[MarkerView]) -> Vec<StickView> {
     sticks
 }
 
+/// Dashed lanes. A fallback name or group must be unique on both sides.
+pub fn same_name(data: &ViewData, mi: usize, other: &ViewData) -> Option<usize> {
+    let m = data.markers.get(mi)?;
+    if m.kind == MarkerKind::Unlabeled { return None; }
+    let named = |p: &MarkerView| p.kind != MarkerKind::Unlabeled && p.name == m.name;
+    let matches = |d: &ViewData, test: &dyn Fn(&MarkerView) -> bool| {
+        let mut found = d.markers.iter().enumerate().filter(|(_, p)| named(p) && test(p));
+        let (i, _) = found.next()?;
+        found.next().is_none().then_some(i)
+    };
+    if matches(data, &|_| true).is_some() {
+        if let Some(i) = matches(other, &|_| true) { return Some(i); }
+    }
+    let column = |d: &ViewData, p: &MarkerView| {
+        let file = d.c3d.as_ref()?.try_lock().ok()?;
+        Some((file.disk_digest(), file.disk_column(p.uid)?))
+    };
+    if data.c3d.is_some() || other.c3d.is_some() || crate::c3d::command::is_c3d(&data.take.path)
+        || crate::c3d::command::is_c3d(&other.take.path) {
+        let key = column(data, m)?;
+        return matches(other, &|p| column(other, p) == Some(key));
+    }
+    let exact = |p: &MarkerView| (p.uid, p.parent, p.slot) == (m.uid, m.parent, m.slot);
+    if matches(data, &exact).is_some() {
+        if let Some(i) = matches(other, &exact) { return Some(i); }
+    }
+    let title = &data.groups[m.group].title;
+    matches(data, &|p| data.groups[p.group].title == *title)?;
+    matches(other, &|p| other.groups[p.group].title == *title)
+}
+
 impl ViewData {
     pub fn build(take: Take) -> ViewData {
         Self::build_with_plate_devices(take, None)
@@ -803,7 +834,11 @@ impl ViewData {
                 in_range: tr.in_range,
                 preview_frames: preview_frame.map(|_| t.frames.clone()),
                 n_samples: if preview_frame.is_some() { tr.in_range } else { t.frames.len() },
-                fill_pct: if pose_frame.is_some() { f32::NAN } else { tr.in_range as f32 / frame_count * 100.0 },
+                fill_pct: if pose_frame.is_some() { f32::NAN } else {
+                    let pct = tr.in_range as f32 / frame_count * 100.0;
+                    // Large adjacent frame counts can round to the same f32. Only a gapless track is full.
+                    if pct == 100.0 && !tr.gaps.is_empty() { pct.next_down() } else { pct }
+                },
                 gaps: if pose_frame.is_some() { Vec::new() } else { tr.gaps },
                 max_gap: if pose_frame.is_some() { 0 } else { tr.max_gap },
                 segments: tr.segments,

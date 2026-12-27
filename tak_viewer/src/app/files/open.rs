@@ -71,6 +71,7 @@ impl TakViewerApp {
         if !workspace::is_remote_root_key(&root) {
             push_recent(&mut self.settings.recent_workspaces, root.to_string_lossy().into_owned());
         }
+        self.remember_app_source("folders", self.action_source());
         if !dock::has(&self.dock, Pane::Explorer) {
             self.show_pane(Pane::Explorer);
         }
@@ -93,6 +94,7 @@ impl TakViewerApp {
 
     /// "경로로 열기" window (Ctrl+L): empty path and name boxes, path box focused.
     pub(in crate::app) fn open_path_dialog(&mut self) {
+        self.log_action("open_path_dialog", "Open by Path", || serde_json::Value::Null);
         self.path_input = Some(String::new());
         self.path_name.clear();
         self.path_focus = true;
@@ -103,8 +105,12 @@ impl TakViewerApp {
         if let Some(last) = self.workspace.roots().last() {
             dialog = dialog.set_directory(last);
         }
-        if let Some(dir) = dialog.pick_folder() {
+        // Headless input tests exercise the same cancellation path without a native window.
+        let picked = if cfg!(test) { None } else { dialog.pick_folder() };
+        if let Some(dir) = picked {
             self.open_workspace(dir);
+        } else {
+            self.log_action("open_cancelled", "Canceled Add Folder dialog", || serde_json::Value::Null);
         }
     }
 
@@ -120,14 +126,15 @@ impl TakViewerApp {
             self.ssh_note = Some(("원격 파일은 SSH 목록에서 골라 여세요.".into(), ctx.input(|i| i.time)));
             return;
         }
-        let Some(cur) = self.current_path() else { return };
-        let Some(files) = self.workspace.siblings(cur) else { return };
-        let Some(k) = files.iter().position(|f| f.path == cur) else { return };
+        if let Some(path) = self.adjacent_take(delta) { self.open(ctx, path); }
+    }
+
+    pub(in crate::app) fn adjacent_take(&self, delta: i64) -> Option<PathBuf> {
+        let cur = self.current_path()?;
+        let files = self.workspace.siblings(cur)?;
+        let k = files.iter().position(|f| f.path == cur)?;
         let next = (k as i64 + delta).clamp(0, files.len() as i64 - 1) as usize;
-        if next != k {
-            let p = files[next].path.clone();
-            self.open(ctx, p);
-        }
+        (next != k).then(|| files[next].path.clone())
     }
 
     /// Open a file in the active view. Another view may already show the same shared document.
@@ -234,7 +241,14 @@ impl TakViewerApp {
         if self.dirty_prompt.is_some() { return; }
         let creating_tab = self.layout_tabs.active_id().is_none();
         let view = &self.views[slot];
-        if view.target() == Some(path.as_path()) && (view.loading.is_some() || !view.local_stage_incomplete()) {
+        // A link can now point at a different take. Compare the worker's new
+        // identity with the existing reader's binding, never the candidate itself.
+        let same = match self.identity_candidate.borrow().as_ref() {
+            Some((listed, identity)) if self.window.settings_read_only && listed == &path =>
+                view.target().and_then(|p| view.bound_identity(p)).as_ref() == Some(identity),
+            _ => view.target() == Some(path.as_path()),
+        };
+        if same && (view.loading.is_some() || !view.local_stage_incomplete()) {
             self.discard_identity_candidate();
             return;
         }
@@ -275,6 +289,9 @@ impl TakViewerApp {
         let pending_identity = self.known_identity(&path);
         if let Some(tab) = self.layout_tabs.active_id() { self.window.failures.remove(&(tab, slot)); }
         if creating_tab { self.observe(true); }
+        self.remember_app_source("layout", self.action_source());
+        self.views[slot].open_request = Some(self.action_request("load_request", "Read file", ||
+            serde_json::json!({"path":action_queue::path_text(&path),"view":slot + 1})));
         self.ensure_open_view(slot);
         self.remember(slot);
         // A file laid over this view goes with the file it was laid over.
@@ -284,6 +301,10 @@ impl TakViewerApp {
             self.next_file_id += 1;
             self.views[slot].restore = restore.into();
             drop_later(self.views[slot].show_shared_file(shared, self.next_file_id, self.settings.speed, ctx.input(|i| i.time)));
+            if let Some(request) = self.views[slot].open_request.take() {
+                self.action_log.result(&request, "load_result", "Show shared file", ||
+                    serde_json::json!({"file_id":self.views[slot].file_id,"view":slot + 1}));
+            }
             self.handoff_closed_file_work(slot);
             if let Some(old) = previous_load { self.promote_shared_waiter(ctx, &old); }
             self.error = None;
@@ -337,6 +358,14 @@ impl TakViewerApp {
         }
     }
 
+    /// If several views share a file, keep the pick in the active one.
+    pub(in crate::app) fn remember_open_views(&mut self, open: Vec<usize>) {
+        let active = self.active;
+        for slot in open.into_iter().filter(|&i| i != active).chain([active]) {
+            self.remember(slot);
+        }
+    }
+
     /// A 3D view dragged onto the layout tab row: a new tab with just that view (same loaded file,
     /// frame and camera), and the view leaves its first tab. A tab's only view already is a
     /// one-view tab and stays. Two undo steps: the first puts the view back, the second removes
@@ -377,6 +406,7 @@ impl TakViewerApp {
             }
         }
         let previous_layout = dock::editor_layout(&self.dock);
+        self.remember_app_source("layout", self.action_source());
         let previous_load = self.views[slot].loading.as_ref().map(|(path, _)| path.clone());
         self.cancel_pending_marker_job(slot);
         self.remember_closing(slot);
@@ -427,6 +457,16 @@ impl TakViewerApp {
                 self.finish_load(ctx, slot, path, result);
             }
             self.views[slot].poll_comments();
+            let view = &mut self.views[slot];
+            if std::mem::take(&mut view.restore_link) {
+                view.link_labeling_to_scene(self.settings.labeling_link);
+            }
+            let overlay_warning = std::mem::take(&mut view.lanes.overlay_warning) | view.graph.take_overlay_warning();
+            if std::mem::take(&mut view.pick_warning) {
+                self.takm_note = Some((views::UNCERTAIN_PICK.into(), ctx.input(|i| i.time)));
+            } else if overlay_warning {
+                self.takm_note = Some(("어느 마커인지 구별할 수 없어 점선을 뺐어요.".into(), ctx.input(|i| i.time)));
+            }
             self.views[slot].poll_analog();
             if !self.marker_saving(slot) { self.views[slot].request_emg(ctx); }
         }
@@ -451,6 +491,10 @@ impl TakViewerApp {
     }
 
     fn finish_load(&mut self, ctx: &egui::Context, slot: usize, path: PathBuf, result: Result<(), String>) {
+        if let Some(request) = self.views[slot].open_request.take() {
+            self.action_log.result(&request, "load_result", "Finished file read", ||
+                serde_json::json!({"file_id": self.views[slot].file_id, "view":slot + 1, "error":result.as_ref().err()}));
+        }
         match result {
             Ok(()) => {}
             Err(e) => {
@@ -542,7 +586,8 @@ impl TakViewerApp {
         if let Some(dir) = self.settings.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_path_buf())) {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(path) = dialog.pick_file() {
+        let picked = if cfg!(test) { None } else { dialog.pick_file() };
+        if let Some(path) = picked {
             if side {
                 self.open_side(ctx, path);
             } else {

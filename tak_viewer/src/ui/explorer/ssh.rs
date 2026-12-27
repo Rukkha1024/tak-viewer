@@ -1,5 +1,6 @@
 //! Third EXPLORER section (Figma option ②). Only visible cached file rows are painted.
 
+use super::{ActionSource, Via, widget_source, text_source, ui_action_from};
 use crate::ui::explorer::{
     chevron, file_icon, ACTIVE_SEL_BG, BUTTON_BG, FG, FG_DIM, HOVER_BG, ICON_FG, SIDEBAR_BG,
     TAK_ICON,
@@ -143,7 +144,7 @@ pub fn show(
     current: Option<&RemoteLocation>,
     workspace: &crate::storage::workspace::Workspace,
     beside: bool,
-) -> Vec<SshAction> {
+) -> Vec<(ActionSource, SshAction)> {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let mut actions = Vec::new();
     let mut inputs = Vec::new();
@@ -175,7 +176,7 @@ pub fn show(
         .galley(title_pos + vec2(0.35, 0.0), title, FG_DIM);
     if response.clicked() {
         manager.collapsed = !manager.collapsed;
-        crate::ui::action_queue::ui_action(ui.ctx(), "ssh", "Toggled SSH section", ||
+        ui_action_from(ui.ctx(), widget_source(&response, Via::Panel), "ssh", "Toggled SSH section", ||
             serde_json::json!({"collapsed": manager.collapsed}));
     }
     if manager.collapsed {
@@ -196,7 +197,7 @@ pub fn show(
     // Host rows are small. Directory contents alone use show_rows, so file count does not
     // determine frame work and connecting hosts remain visible above their own tree.
     let max_h = (ui.available_height() * 0.8).max(88.0);
-    ScrollArea::vertical().id_salt("ssh_hosts").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+    let list = ScrollArea::vertical().id_salt("ssh_hosts").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
         for host in &mut manager.hosts {
             let platform = match manager.platform_overrides.get(&host.alias).map(String::as_str) { Some("windows") => "Windows", _ => "Linux" };
             let status = match host.state { HostState::Connected => format!("{platform} · Connected"), HostState::Connecting => "Connecting…".to_owned(), HostState::Lost => format!("{platform} · Disconnected"), HostState::Off => platform.to_owned() };
@@ -224,13 +225,16 @@ pub fn show(
                 let right = chip_rect.left() - 7.0;
                 let platform_w = ui.fonts(|f| f.layout_no_wrap(status.clone(), FontId::proportional(11.0), FG_DIM).size().x);
                 let alias_rect = Rect::from_min_max(pos2(alias_left, rect.top()), pos2((right - platform_w - 8.0).max(alias_left), rect.bottom()));
+                if ui.is_rect_visible(alias_rect) {
+                    crate::model::action_source::PanelDraw::visible(ui.ctx(), ("host", &host.alias));
+                }
                 label(ui, &host.alias, alias_rect, FontId::proportional(12.0), FG);
                 if right > alias_left + platform_w { ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, &status, FontId::proportional(11.0), FG_DIM); }
                 if chip_response.clicked() {
-                    inputs.push(if matches!(host.state, HostState::Connected | HostState::Connecting) { Input::Disconnect(host.alias.clone()) } else { Input::Connect(host.alias.clone()) });
+                    inputs.push((widget_source(&chip_response, Via::Button), if matches!(host.state, HostState::Connected | HostState::Connecting) { Input::Disconnect(host.alias.clone()) } else { Input::Connect(host.alias.clone()) }));
                 } else if response.clicked() {
                     host.expanded = !host.expanded;
-                    crate::ui::action_queue::ui_action(ui.ctx(), "ssh_host_fold",
+                    ui_action_from(ui.ctx(), widget_source(&response, Via::List), "ssh_host_fold",
                         if host.expanded { "Expanded SSH host" } else { "Collapsed SSH host" },
                         || serde_json::json!({"host": host.alias, "expanded": host.expanded}));
                 }
@@ -238,7 +242,8 @@ pub fn show(
                     ui.label(RichText::new("Server Type").size(11.0).color(FG_DIM));
                     let enabled = matches!(host.state, HostState::Off | HostState::Lost);
                     for (name, value) in [("Linux", "linux"), ("Windows", "windows")] {
-                        if ui.add_enabled(enabled, egui::SelectableLabel::new(platform == name, name)).clicked() { inputs.push(Input::Platform(host.alias.clone(), value.into())); ui.close_menu(); }
+                        let control = ui.add_enabled(enabled, egui::SelectableLabel::new(platform == name, name));
+                        if control.clicked() { inputs.push((widget_source(&control, Via::ContextMenu), Input::Platform(host.alias.clone(), value.into()))); ui.close_menu(); }
                     }
                     ui.separator();
                     let setting = manager.python_settings.get(&host.alias);
@@ -257,7 +262,7 @@ pub fn show(
                                 ui.data_mut(|d| d.remove::<String>(id));
                                 ui.close_menu();
                             } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                inputs.push(Input::Python(host.alias.clone(), command));
+                                inputs.push((text_source(&edit), Input::Python(host.alias.clone(), command)));
                                 ui.data_mut(|d| d.remove::<String>(id));
                                 ui.close_menu();
                             } else { ui.data_mut(|d| d.insert_temp(id, command)); }
@@ -276,8 +281,9 @@ pub fn show(
                 let connected = host.state == HostState::Connected;
                 let (path_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!host.path.is_empty(), egui::Button::new(RichText::new("Add to WORKSPACE").size(11.0))).clicked() {
-                        actions.push(SshAction::AddWorkspace { location: RemoteLocation { host: host.alias.clone(), path: host.path.clone() }, platform: if platform == "Windows" { "windows" } else { "linux" }.into() });
+                    let control = ui.add_enabled(!host.path.is_empty(), egui::Button::new(RichText::new("Add to WORKSPACE").size(11.0)));
+                    if control.clicked() {
+                        actions.push((widget_source(&control, Via::Button), SshAction::AddWorkspace { location: RemoteLocation { host: host.alias.clone(), path: host.path.clone() }, platform: if platform == "Windows" { "windows" } else { "linux" }.into() }));
                     }
                 });
                 let refresh_rect = Rect::from_min_max(pos2(path_rect.right() - 23.0, path_rect.top()), path_rect.right_bottom());
@@ -285,9 +291,11 @@ pub fn show(
                 let input_rect = Rect::from_min_max(pos2(path_rect.left() + 26.0, path_rect.top() + 1.0), pos2((up_rect.left() - 4.0).max(path_rect.left() + 26.0), path_rect.bottom() - 1.0));
                 ui.painter().rect_filled(input_rect, 2.0, INPUT_BG);
                 ui.add_enabled_ui(connected, |ui| {
-                    if let (_, Some(path)) = path_input(ui, input_rect, &mut host.path_input, platform == "Windows") { inputs.push(Input::Navigate(host.alias.clone(), path)); }
-                    if ui.put(up_rect, egui::Button::new(RichText::new("↑").size(13.0)).frame(false)).clicked() { inputs.push(Input::Navigate(host.alias.clone(), parent_path(&host.path))); }
-                    if ui.put(refresh_rect, egui::Button::new(RichText::new("↻").size(13.0)).frame(false)).clicked() { inputs.push(Input::Refresh(host.alias.clone())); }
+                    if let (field, Some(path)) = path_input(ui, input_rect, &mut host.path_input, platform == "Windows") { inputs.push((text_source(&field), Input::Navigate(host.alias.clone(), path))); }
+                    let control = ui.put(up_rect, egui::Button::new(RichText::new("↑").size(13.0)).frame(false));
+                    if control.clicked() { inputs.push((widget_source(&control, Via::Button), Input::Navigate(host.alias.clone(), parent_path(&host.path)))); }
+                    let control = ui.put(refresh_rect, egui::Button::new(RichText::new("↻").size(13.0)).frame(false));
+                    if control.clicked() { inputs.push((widget_source(&control, Via::Button), Input::Refresh(host.alias.clone()))); }
                 });
                 let tree_height = (host.rows.len() as f32 * ROW_H).min(220.0);
                 ScrollArea::vertical().id_salt("tree").max_height(tree_height.max(ROW_H)).auto_shrink([false, true]).show_rows(ui, ROW_H, host.rows.len(), |ui, range| {
@@ -303,14 +311,14 @@ pub fn show(
                             TreeRow::Dir { path, name, expanded, .. } => {
                                 chevron(ui.painter(), pos2(x + 7.0, rect.center().y), *expanded, ICON_FG);
                                 label(ui, name, Rect::from_min_max(pos2(x + 20.0, rect.top()), rect.right_bottom()), FontId::proportional(12.0), FG);
-                                if response.clicked() && connected { inputs.push(folder_input(&host.alias, &host.path, path)); }
+                                if response.clicked() && connected { inputs.push((widget_source(&response, Via::List), folder_input(&host.alias, &host.path, path))); }
                                 let location = RemoteLocation { host: host.alias.clone(), path: path.clone() };
                                 let platform = if platform == "Windows" { "windows" } else { "linux" };
-                                if let Some(command) = menu::popup(ui, &response, Section::Ssh, menu::matches_preview(Section::Ssh, name), || {
+                                if let Some((source, command)) = menu::popup(ui, &response, Section::Ssh, menu::matches_preview(Section::Ssh, name), || {
                                     let saved = crate::storage::workspace::RemoteRoot { alias: host.alias.clone(), path: path.clone(), platform: platform.into() };
                                     menu::remote_folder(!workspace.is_full() && !workspace.roots().contains(&saved.key()), false, None)
                                 }) {
-                                    actions.push(SshAction::Menu { command, location, platform: platform.into() });
+                                    actions.push((source, SshAction::Menu { command, location, platform: platform.into() }));
                                 }
                             }
                             TreeRow::File { path, name, .. } => {
@@ -325,23 +333,23 @@ pub fn show(
                                 if ui.is_rect_visible(rect) {
                                     let state = host.visible_progress(&location.path);
                                     let id = ui.id().with(("ssh-progress", &location.path));
-                                    if let Some(pick) = crate::ui::explorer::progress_mark::row_mark(ui, rect, x, id,
+                                    if let Some((source, pick)) = crate::ui::explorer::progress_mark::row_mark(ui, rect, x, id,
                                         crate::storage::take_progress::Target::Remote(location.clone()), state, None, connected) {
-                                        actions.push(SshAction::Progress(pick));
+                                        actions.push((source, SshAction::Progress(pick)));
                                     }
                                 }
                                 if response.clicked() {
                                     if connected {
                                         let side = ui.input(|i| if cfg!(target_os = "macos") { i.modifiers.mac_cmd } else { i.modifiers.ctrl });
-                                        actions.push(SshAction::Open { location: location.clone(), side });
+                                        actions.push((widget_source(&response, Via::List), SshAction::Open { location: location.clone(), side }));
                                     } else {
-                                        actions.push(SshAction::Notice("연결 버튼을 눌러 다시 연결한 뒤 열어 주세요."));
+                                        actions.push((widget_source(&response, Via::List), SshAction::Notice("연결 버튼을 눌러 다시 연결한 뒤 열어 주세요.")));
                                     }
                                 }
-                                if response.drag_started() { actions.push(SshAction::Notice(REMOTE_DRAG_NOTE)); }
-                                if let Some(command) = menu::popup(ui, &response, Section::Ssh, preview, ||
+                                if response.drag_started() { actions.push((widget_source(&response, Via::List), SshAction::Notice(REMOTE_DRAG_NOTE))); }
+                                if let Some((source, command)) = menu::popup(ui, &response, Section::Ssh, preview, ||
                                     menu::remote_file(tak, connected, beside)) {
-                                    actions.push(SshAction::Menu { command, location, platform: String::new() });
+                                    actions.push((source, SshAction::Menu { command, location, platform: String::new() }));
                                 }
                             }
                             TreeRow::Note { text, .. } => label(ui, text, Rect::from_min_max(pos2(x + 4.0, rect.top()), rect.right_bottom()), FontId::proportional(11.0), FG_DIM),
@@ -351,10 +359,11 @@ pub fn show(
             });
         }
     });
-    for input in inputs {
+    crate::model::action_source::Scroll::Ssh.record(ui.ctx(), list.state.offset.y);
+    for (source, input) in inputs {
         // Record only explicit safe fields. Python commands, SSH config, keys and
         // subprocess output can contain credentials.
-        crate::ui::action_queue::ui_action(ui.ctx(), "ssh", "Used SSH control", || {
+        ui_action_from(ui.ctx(), source, "ssh", "Used SSH control", || {
             use serde_json::json;
             match &input {
                 Input::Connect(host) => json!({"command": "Connect", "host": host}),
@@ -383,7 +392,7 @@ pub fn show(
         };
         if let Err(message) = result {
             let (host, action) = input.target();
-            actions.push(SshAction::Failure { host: host.into(), action, message });
+            actions.push((source, SshAction::Failure { host: host.into(), action, message }));
         }
     }
     actions

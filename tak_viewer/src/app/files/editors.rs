@@ -147,7 +147,16 @@ impl TakViewerApp {
                 }
             }
             if let Some(cached) = cache.tabs.get(&tab.id) {
-                groups.extend(cached.groups.iter().cloned());
+                // The connection can change without a document or layout change.
+                groups.extend(cached.groups.iter().cloned().map(|mut group| {
+                    for entry in &mut group.entries {
+                        if let Some(loc) = &entry.remote {
+                            entry.connected = self.remote.manager.is_connected(&loc.host);
+                            entry.remote_windows = self.remote.manager.platform(&loc.host) == "windows";
+                        }
+                    }
+                    group
+                }));
             }
         }
         let closed: Vec<_> = cache
@@ -199,11 +208,12 @@ impl TakViewerApp {
                     mark: has_overlay.then_some(index),
                     hidden: view.has_overlays() && !view.shown[index],
                     loading: if index == 0 {
-                        view.loading.is_some()
+                        view.loading.is_some() || view.remote_loading.is_some() || view.waiting_shared_path().is_some()
                     } else {
                         view.overlay_loads[index - 1].is_some()
                     },
                     remote: remote.cloned(),
+                    remote_windows: remote.is_some_and(|loc| self.remote.manager.platform(&loc.host) == "windows"),
                     connected: remote.is_none_or(|loc| self.remote.manager.is_connected(&loc.host)),
                     progress: {
                         let owner = if index == 0 { Some(view) } else { view.overlays[index - 1].as_ref().map(views::Overlay::owner) };
@@ -349,19 +359,7 @@ impl TakViewerApp {
                     self.save_takm(ctx, entry.path.clone());
                 }
             }
-            Convert => {
-                let mut local = Vec::new();
-                let mut remote = Vec::new();
-                for entry in selection() {
-                    if !entry.connected || entry.loading { continue; }
-                    if let Some(location) = &entry.remote {
-                        if menu::take(entry_path(entry)) && !remote.contains(location) { remote.push(location.clone()); }
-                    } else if !tak_core::c3d::command::is_c3d(&entry.path) && !local.contains(&entry.path) {
-                        local.push(entry.path.clone());
-                    }
-                }
-                self.convert_explorer_batch(ctx, local, remote);
-            }
+            Convert => self.convert_explorer_batch(ctx, menu::Conversions::editors(selection())),
             ExportC3d => {
                 let paths = selection().filter(|entry| entry.remote.is_none()).map(|entry| entry.path.clone()).collect();
                 self.open_c3d_export(ctx, paths);
@@ -410,11 +408,14 @@ impl TakViewerApp {
 
     /// Close every view without unsaved edits (with its laid-over file).
     pub(in crate::app) fn close_saved_editors(&mut self, ctx: &egui::Context) {
+        self.begin_editor_batch(ctx, self.saved_editor_rows());
+    }
+
+    pub(in crate::app) fn saved_editor_rows(&self) -> BTreeSet<crate::ui::explorer::open_editors::EditorRowId> {
         let order = dock::views_reading_order(&self.dock).into_iter().map(usize::from).collect::<Vec<_>>();
-        let rows = self.editor_groups(&order).iter()
+        self.editor_groups(&order).iter()
             .filter(|group| group.entries.iter().all(|entry| !entry.dirty))
-            .flat_map(|group| (0..group.entries.len()).map(|k| group.row_id(k))).collect();
-        self.begin_editor_batch(ctx, rows);
+            .flat_map(|group| (0..group.entries.len()).map(|k| group.row_id(k))).collect()
     }
 
     pub(in crate::app) fn close_all_editors(&mut self, ctx: &egui::Context) {
@@ -469,14 +470,20 @@ impl TakViewerApp {
     pub(in crate::app) fn editor_list_keys(&mut self, ctx: &egui::Context) {
         if key_focus::target(ctx) != key_focus::Target::Editors || key_focus::keys_blocked(ctx)
             || self.typing(ctx) || self.capture.is_some() || self.hold.is_some() || self.comment_edit.is_some() || self.dirty_prompt.is_some() { return; }
-        if exact_key(ctx, Key::A, true, false, false).is_some() { self.select_all_editors(); }
-        if exact_key(ctx, Key::Escape, false, false, false).is_some() { self.clear_editor_selection(); }
-        if exact_key(ctx, Key::Delete, false, false, false).is_some() { self.close_selected_editors(ctx); }
-        if exact_key(ctx, Key::S, true, false, false).is_some() {
+        if let Some(stroke) = exact_key(ctx, Key::A, true, false, false) {
+            self.with_source(stroke.source(), Self::select_all_editors);
+        }
+        if let Some(stroke) = exact_key(ctx, Key::Escape, false, false, false) {
+            self.with_source(stroke.source(), Self::clear_editor_selection);
+        }
+        if let Some(stroke) = exact_key(ctx, Key::Delete, false, false, false) {
+            self.with_source(stroke.source(), |app| app.close_selected_editors(ctx));
+        }
+        if let Some(stroke) = exact_key(ctx, Key::S, true, false, false) {
             if self.editor_selection.selected.len() == 1 {
                 if let Some(id) = self.editor_selection.selected.first().cloned() {
-                    self.editor_menu_command(ctx, crate::ui::explorer::menu::Command::Save, id.clone(),
-                        std::collections::BTreeSet::from([id]));
+                    self.with_source(stroke.source(), |app| app.editor_menu_command(ctx,
+                        crate::ui::explorer::menu::Command::Save, id.clone(), std::collections::BTreeSet::from([id])));
                 }
             }
         }

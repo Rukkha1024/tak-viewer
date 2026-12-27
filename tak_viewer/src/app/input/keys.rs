@@ -98,8 +98,8 @@ impl TakViewerApp {
         self.undo_keys(ctx);
         // A focused 3D tab takes precedence, including the final view;
         // a panel keeps the last chosen 3D view as the shortcut's target.
-        if self.hold.is_none() && self.comment_edit.is_none() && !ctx.input(|i| i.key_down(Key::M))
-            && close_view_key(ctx).is_some()
+        if let Some(stroke) = (self.hold.is_none() && self.comment_edit.is_none() && !ctx.input(|i| i.key_down(Key::M)))
+            .then(|| close_view_key(ctx)).flatten()
         {
             let open = self.open_views();
             if !open.is_empty() {
@@ -108,7 +108,7 @@ impl TakViewerApp {
                     _ => self.active,
                 };
                 if open.contains(&slot) {
-                    self.close_view(slot);
+                    self.with_source(stroke.source(), |app| app.close_view(slot));
                 }
             }
             return;
@@ -119,54 +119,68 @@ impl TakViewerApp {
         self.marker_keys(ctx);
         // `T`: the selected comment's next type. A real press only (an auto-repeat
         // of a held T is used up and does nothing more).
-        if plain_key_once(ctx, Key::T).is_some() {
-            self.cycle_type(ctx);
+        if let Some(stroke) = plain_key_once(ctx, Key::T) {
+            self.with_source(stroke.source(), |app| app.cycle_type(ctx));
         }
         let edit_keys_allowed = self.hold.is_none() && self.comment_edit.is_none();
-        if edit_keys_allowed && !key_focus::keys_blocked(ctx) && plain_key_once(ctx, Key::L).is_some() {
+        if let Some(stroke) = (edit_keys_allowed && !key_focus::keys_blocked(ctx)).then(|| plain_key_once(ctx, Key::L)).flatten() {
             self.settings.scene.names = !self.settings.scene.names;
+            self.remember_app_source("options", stroke.source());
         }
         let slot = self.active;
         // Consume keys before widgets so a focused button/slider never steals Space or arrows.
         let pressed = |key: Key| exact_key(ctx, key, false, false, false);
-        if pressed(Key::Space).is_some() {
+        if let Some(stroke) = pressed(Key::Space) {
             self.views[slot].pb.toggle(now);
+            self.action_log.mark_motion(slot, "playback", stroke.source());
         }
         for (key, delta) in [(Key::ArrowRight, 1), (Key::ArrowLeft, -1), (Key::ArrowUp, 10),
             (Key::ArrowDown, -10), (Key::Home, i64::MIN / 2), (Key::End, i64::MAX / 2)] {
-            if pressed(key).is_some() {
+            if let Some(stroke) = pressed(key) {
                 let before = self.views[slot].pb.frame;
                 self.views[slot].pb.step(delta, now);
-                self.log_step_key(slot, key, before);
+                self.log_step_key(slot, key, before, stroke.source());
+                self.remember_view_source(slot, "frame", stroke.source());
             }
         }
         let v = &mut self.views[slot];
+        let before_gap = v.range;
         // Motive live2 §2: replace both flags and seek to the earlier middle frame.
-        let shift_z = edit_keys_allowed && exact_key(ctx, Key::Z, false, true, false).is_some();
-        let z = edit_keys_allowed && pressed(Key::Z).is_some();
+        let shift_z = edit_keys_allowed.then(|| exact_key(ctx, Key::Z, false, true, false)).flatten();
+        let z = edit_keys_allowed.then(|| pressed(Key::Z)).flatten();
         let mut no_gap = false;
-        if z || shift_z {
-            if let Some((first, last)) = v.next_selected_gap(z) {
-                v.set_range(first, last);
-                let middle = first + (last - first) / 2;
-                v.pb.step(middle - v.pb.frame, now);
+        if let Some(stroke) = z.or(shift_z) {
+            if v.jump_selected_gap(z.is_some(), now) {
+                self.remember_frame_source(slot, "Go to gap", stroke.source());
             } else {
                 if !v.selected.is_empty() {
                     v.range = None;
                 }
                 no_gap = true;
             }
+            self.log_range_key(slot, stroke, before_gap, no_gap);
         }
-        if edit_keys_allowed && pressed(Key::V).is_some() { v.range_start_here(); }
-        if edit_keys_allowed && pressed(Key::B).is_some() { v.range_end_here(); }
-        if edit_keys_allowed && exact_key(ctx, Key::B, false, true, false).is_some() { v.range = None; }
-        if edit_keys_allowed && exact_key(ctx, Key::V, false, true, false).is_some() {
-            if let Some(data) = &v.data { v.range = Some((data.start_frame, data.end_frame)); }
+        if edit_keys_allowed {
+            for (key, shift) in [(Key::V, false), (Key::B, false), (Key::B, true), (Key::V, true)] {
+                let Some(stroke) = exact_key(ctx, key, false, shift, false) else { continue };
+                let v = &mut self.views[slot];
+                let before = v.range;
+                match (key, shift) {
+                    (Key::V, false) => v.range_start_here(),
+                    (Key::B, false) => v.range_end_here(),
+                    (Key::B, true) => v.range = None,
+                    _ => if let Some(data) = &v.data { v.range = Some((data.start_frame, data.end_frame)); },
+                }
+                self.log_range_key(slot, stroke, before, false);
+            }
         }
-        // Keys and file tags toggle the same numbered slots.
+        // Snapshot each toggle before applying the next one.
         for (key, which) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2)] {
-            if pressed(key).is_some() && v.has_overlays() && (which == 0 || v.overlays[which - 1].is_some()) {
+            let v = &mut self.views[slot];
+            if let Some(stroke) = pressed(key).filter(|_| v.has_overlays() && (which == 0 || v.overlays[which - 1].is_some())) {
                 v.shown[which] = !v.shown[which];
+                self.log_action_from(stroke.source(), "overlay_visibility", "Toggle file visibility",
+                    || serde_json::json!({"view":slot + 1, "shown":self.views[slot].shown}));
             }
         }
         if no_gap {
@@ -175,6 +189,18 @@ impl TakViewerApp {
         if edit_keys_allowed && !ctx.input(|i| i.key_down(Key::M)) {
             self.working_range_keys(ctx, now);
         }
+    }
+
+    fn log_range_key(&mut self, slot: usize, stroke: Stroke, before: Option<(i64, i64)>, no_gap: bool) {
+        if !self.action_log.on() { return; }
+        let after = self.views[slot].range;
+        let text = if no_gap { "No gap found" } else if before == after { "Kept frame range" } else { "Changed frame range" };
+        self.log_action_from(stroke.source(), "range", text, || serde_json::json!({
+            "no_gap":no_gap, "parts":[{"kind":"range","text":text,"data":{
+                "layout_tab":self.layout_tabs.active_id(),"view":slot + 1,"data":{"before":before,"after":after}
+            }}]
+        }));
+        self.remember_logged_source(slot, "range", stroke.source());
     }
 
     fn working_range_keys(&mut self, ctx: &egui::Context, now: f64) {
@@ -186,6 +212,7 @@ impl TakViewerApp {
         // Two presses can arrive in one UI frame. Record each changed range separately.
         self.observe(true);
         for press in presses {
+            let stroke = press.stroke;
             let pb = &mut self.views[self.active].pb;
             let (start, end) = pb.working_range();
             let bounds = if press.modifiers.shift {
@@ -197,6 +224,8 @@ impl TakViewerApp {
             };
             pb.set_working_range(bounds.0, bounds.1, now);
             if pb.working_range() != (start, end) {
+                self.action_log.mark_motion(self.active, "working_range", stroke.source());
+                self.remember_view_source(self.active, "playback_controls", stroke.source());
                 self.observe(true);
             }
         }
@@ -209,11 +238,11 @@ impl TakViewerApp {
         // Not while a cell of the COMMENTS pane is edited (Enter / Esc first; its line at the
         // top says so).
         if self.hold.is_none() && self.comment_edit.is_none() {
-            if undo.is_some() {
-                self.undo_redo(ctx, false);
+            if let Some(stroke) = undo {
+                self.with_source(stroke.source(), |app| app.undo_redo(ctx, false));
             }
-            if redo.is_some() {
-                self.undo_redo(ctx, true);
+            if let Some(stroke) = redo {
+                self.with_source(stroke.source(), |app| app.undo_redo(ctx, true));
             }
         }
     }

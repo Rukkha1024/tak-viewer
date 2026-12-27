@@ -1,6 +1,14 @@
 use crate::app::*;
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::widget_source;
+use serde_json::json;
 use crate::model::comment_types::{self, Change, Snapshot, Store, Update};
 use tak_core::comment_types::{Definition, TypeList, MAX_MEANING, MAX_NAME, MAX_TYPES};
+
+struct PendingTypes {
+    request: action_log::Request,
+    replay: Option<(Change, bool)>,
+}
 
 #[derive(Default)]
 pub(in crate::app) struct State {
@@ -8,7 +16,7 @@ pub(in crate::app) struct State {
     snapshot: Option<Snapshot>,
     store: Option<Store>,
     draft: Option<Vec<Definition>>,
-    pending: Option<Option<(Change, bool)>>,
+    pending: Option<PendingTypes>,
     error: Option<String>,
 }
 
@@ -71,19 +79,23 @@ impl TakViewerApp {
         expected: Option<TypeList>,
         replay: Option<(Change, bool)>,
     ) {
-        let state = &mut self.comment_types;
-        if self.no_persist || state.pending.is_some() || !state.ready() {
+        if self.no_persist || self.comment_types.pending.is_some() || !self.comment_types.ready() {
             return;
         }
+        let request = self.action_request("comment_types_request", "Save Comment types", ||
+            json!({"count": next.rows().len(), "redo": replay.as_ref().map(|(_, redo)| redo)}));
+        let state = &mut self.comment_types;
         state.error = None;
         if state
             .store
             .as_ref()
             .is_some_and(|store| store.save(next, expected))
         {
-            state.pending = Some(replay);
+            state.pending = Some(PendingTypes { request, replay });
         } else {
             state.error = Some("Comment 종류를 저장할 수 없어요.".into());
+            self.action_log.result(&request, "comment_types_failed", "Could not save Comment types", ||
+                json!({"reason": "writer unavailable"}));
         }
     }
 
@@ -96,25 +108,35 @@ impl TakViewerApp {
         {
             match update {
                 Update::Loaded(snapshot) => {
-                    self.apply_comment_type_snapshot(snapshot);
+                    self.with_source(ActionSource::program(), |app| {
+                        if app.action_log.on() && app.comment_types.types != snapshot.types {
+                            app.log_action("comment_types_reload", "Reloaded Comment types", ||
+                                json!({"types":snapshot.types.rows()}));
+                        }
+                        app.apply_comment_type_snapshot(snapshot);
+                    });
                 }
                 Update::Saved(result) => {
-                    let replay = self.comment_types.pending.take().flatten();
-                    match result {
+                    let Some(PendingTypes { request, replay }) = self.comment_types.pending.take() else { continue };
+                    self.with_result(&request, |app| match result {
                         Ok(change) => {
-                            self.comment_types.draft = None;
-                            self.apply_comment_type_snapshot(Snapshot::saved(change.after.clone()));
-                            self.finish_comment_types_history(
+                            app.comment_types.draft = None;
+                            app.apply_comment_type_snapshot(Snapshot::saved(change.after.clone()));
+                            app.log_action("comment_types_saved", "Saved Comment types", ||
+                                json!({"count": change.after.rows().len()}));
+                            app.finish_comment_types_history(
                                 change,
                                 replay,
                                 ctx.input(|i| i.time),
                             );
                         }
                         Err(message) => {
-                            self.comment_types.error = Some(message.clone());
-                            self.history.note = Some((message, ctx.input(|i| i.time)));
+                            app.log_action("comment_types_failed", "Could not save Comment types", ||
+                                json!({"reason": message}));
+                            app.comment_types.error = Some(message.clone());
+                            app.history.note = Some((message, ctx.input(|i| i.time)));
                         }
-                    }
+                    });
                 }
             }
         }
@@ -168,7 +190,7 @@ impl TakViewerApp {
             .snapshot
             .as_ref()
             .is_some_and(|s| s.message().is_some());
-        let mut save = false;
+        let mut save = None;
         let mut cancel = false;
         ui.horizontal(|ui| {
             if ui
@@ -181,12 +203,12 @@ impl TakViewerApp {
                 draft.push(Definition::default());
                 state.error = None;
             }
-            save = ui
+            let response = ui
                 .add_enabled(
                     can_edit && (changed || needs_file),
                     egui::Button::new("Save"),
-                )
-                .clicked();
+                );
+            save = response.clicked().then(|| widget_source(&response, Via::Button));
             cancel = ui
                 .add_enabled(can_edit && changed, egui::Button::new("Cancel"))
                 .clicked();
@@ -196,10 +218,13 @@ impl TakViewerApp {
         });
         if cancel {
             self.close_comment_type_settings();
-        } else if save {
+        } else if let Some(source) = save {
             match TypeList::validate(draft.clone()) {
-                Ok(list) => self.save_comment_types(list, None, None),
-                Err(message) => self.comment_types.error = Some(message),
+                Ok(list) => self.with_source(source, |app| app.save_comment_types(list, None, None)),
+                Err(message) => {
+                    self.log_action_from(source, "comment_types_refused", "Invalid Comment types", || json!({}));
+                    self.comment_types.error = Some(message);
+                }
             }
         }
     }

@@ -8,11 +8,13 @@ pub(in crate::app) struct TabWheel {
     state: scroll_area::State,
     discrete: f32,
     precise: f32,
+    pub(in crate::app) moved_by_wheel: bool,
 }
 
 impl TabWheel {
     pub(in crate::app) fn clear_region(&mut self) {
         self.region = None;
+        self.moved_by_wheel = false;
         self.stop_gesture();
     }
 
@@ -25,7 +27,6 @@ impl TabWheel {
         self.region.map(|(rect, _)| rect.center())
     }
 
-    #[cfg(test)]
     pub(in crate::app) fn offset(&self) -> f32 {
         self.state.offset.x
     }
@@ -104,6 +105,7 @@ impl TabWheel {
         ui.data_mut(|data| data.remove::<scroll_area::State>(output.id));
         self.state = output.state;
         let offset = self.state.offset.x;
+        self.moved_by_wheel = delta != 0.0 && offset != previous_offset;
         let end = (output.content_size.x - output.inner_rect.width()).max(0.0);
         if (offset <= 0.0 && self.discrete > 0.0) || (offset >= end && self.discrete < 0.0) {
             self.discrete = 0.0;

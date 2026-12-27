@@ -102,34 +102,55 @@ impl TakViewerApp {
         for slot in playing { self.views[slot].pb.playing = true; }
     }
     pub(in crate::app) fn add_view_file_identities(view: &View, files: &mut HashSet<PathBuf>) {
-        Self::add_view_file_identities_keeping(view, files, |_| true);
+        Self::count_view_files(view, files, false, file_identity);
     }
 
-    pub(in crate::app) fn add_view_file_identities_keeping(view: &View, files: &mut HashSet<PathBuf>, keep_pending: impl Fn(usize) -> bool) {
-        // The displayed source and pending replacement both count until the switch completes.
-        if let Some(path) = view.path() { files.insert(Self::bound_primary_identity(view, path)); }
-        if let Some(path) = view.shared_target() { files.insert(Self::bound_primary_identity(view, &path)); }
-        for overlay in view.overlays.iter().flatten() {
-            files.insert(Self::bound_overlay_identity(view, &overlay.path));
+    /// Skip only the outgoing primary occurrence. Another view, overlay or pending
+    /// reader of that source still contributes its own reference to the set.
+    pub(in crate::app) fn count_view_files(
+        view: &View, files: &mut HashSet<PathBuf>, replacing: bool, fallback: impl Fn(&Path) -> PathBuf,
+    ) {
+        let primary = |owner: &View, path: &Path| owner.bound_identity(path).unwrap_or_else(|| fallback(path));
+        // An incoming reader takes the displayed file's place. A shared waiter
+        // owns no reader, so keep its previous file until the owner succeeds.
+        let reading = view.loading.is_some() || view.remote_loading.is_some();
+        if let Some(path) = view.path().filter(|_| !replacing && !reading) {
+            files.insert(primary(view, path));
         }
-        for (index, load) in view.overlay_loads.iter().enumerate() {
-            if let Some(load) = load.as_ref().filter(|_| keep_pending(index)) {
-                files.insert(Self::bound_overlay_identity(view, &load.path));
-            }
+        if let Some(path) = view.shared_target().filter(|_| !replacing || reading || view.waiting_shared_path().is_some()) {
+            files.insert(primary(view, &path));
+        }
+        for path in view.overlay_paths() {
+            files.insert(view.overlay_bound_identity(path).unwrap_or_else(|| fallback(path)));
         }
         for owner in view.overlay_owners() {
-            if let Some(path) = owner.shared_target() { files.insert(Self::bound_primary_identity(owner, &path)); }
+            if let Some(path) = owner.shared_target() { files.insert(primary(owner, &path)); }
         }
     }
 
-    pub(in crate::app) fn open_file_identities(&self, _exclude_active_slot: Option<usize>) -> HashSet<PathBuf> {
+    pub(in crate::app) fn open_file_identities(&self, exclude_active_slot: Option<usize>) -> HashSet<PathBuf> {
+        self.open_file_identities_with(exclude_active_slot, file_identity)
+    }
+
+    pub(in crate::app) fn open_file_identities_with(
+        &self, exclude_active_slot: Option<usize>, fallback: fn(&Path) -> PathBuf,
+    ) -> HashSet<PathBuf> {
         let mut files = HashSet::new();
-        for view in self.live_views() { Self::add_view_file_identities(view, &mut files); }
+        let replacing = exclude_active_slot.map(|slot| self.view_place(slot));
+        for (place, view) in self.live_places() {
+            Self::count_view_files(view, &mut files, Some(place) == replacing, fallback);
+        }
         if let Some((_, destination)) = self.takm_reserved_replacement() { files.insert(destination); }
         files
     }
 
     pub(in crate::app) fn allow_open_file(&mut self, path: &Path, exclude_active_slot: Option<usize>) -> bool {
+        if self.window.settings_read_only && self.identity_candidate.borrow().as_ref().is_some_and(|(p, _)| p == path) {
+            let files = self.open_file_identities(exclude_active_slot);
+            if files.len() < MAX_OPEN_FILES || files.contains(&self.known_identity(path)) { return true; }
+            self.notice_open_file_limit();
+            return false;
+        }
         self.allow_open_files(&[path.to_path_buf()], exclude_active_slot)
     }
 
@@ -152,7 +173,8 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn file_has_other_view(&self, slot: usize, path: &Path) -> bool {
-        let id = self.known_identity(path);
+        // Look up the outgoing view, even if a replacement has the same listed name.
+        let id = self.views[slot].bound_identity(path).unwrap_or_else(|| self.known_identity(path));
         self.other_views(slot).any(|view| Self::shows_identity(view, &id))
     }
 
@@ -401,6 +423,9 @@ impl TakViewerApp {
             if Self::waits_for_identity(view, &wanted) {
                 self.next_file_id += 1;
                 drop_later(view.show_shared_file(shared.clone(), self.next_file_id, speed, now));
+                if let Some(request) = view.open_request.take() {
+                    self.action_log.result(&request, "load_result", "Show shared file", || serde_json::json!({"file_id":view.file_id}));
+                }
             }
         }
         self.discard_identity_candidate_for(path);
@@ -410,7 +435,12 @@ impl TakViewerApp {
     pub(in crate::app) fn fail_shared_waiters(&mut self, path: &Path) {
         let wanted = self.known_identity(path);
         for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) {
-            if Self::waits_for_identity(view, &wanted) { view.clear_shared_wait(); }
+            if Self::waits_for_identity(view, &wanted) {
+                view.clear_shared_wait();
+                if let Some(request) = view.open_request.take() {
+                    self.action_log.result(&request, "load_result", "Shared read failed", || serde_json::json!({"failed":true}));
+                }
+            }
         }
         self.discard_identity_candidate_for(path);
     }
@@ -451,6 +481,10 @@ impl TakViewerApp {
             let Some(runtime) = self.layout_tabs.work_payload_mut(tab).and_then(|tab| tab.layout.as_mut()) else { continue };
             let view = &mut runtime.views[slot];
             if let Some((path, result)) = view.poll_local_open(ctx, speed, &mut self.next_file_id) {
+                if let Some(request) = view.open_request.take() {
+                    self.action_log.result(&request, "load_result", "Finished hidden file read", ||
+                        serde_json::json!({"file_id":view.file_id,"tab":tab,"view":slot + 1,"error":result.as_ref().err()}));
+                }
                 match result {
                     Ok(()) => arrived.push(path),
                     Err(reason) => {
@@ -507,7 +541,7 @@ impl TakViewerApp {
                 prompt.saving = false;
                 if !self.views[prompt.slot].marker_dirty() && !self.comments_unsaved(prompt.slot)
                     && !self.marker_job_running(prompt.slot) && self.views[prompt.slot].edit_refresh.is_none() {
-                    self.finish_transition(ctx, prompt.transition);
+                    self.finish_prompt(ctx, prompt);
                     return;
                 }
             }
@@ -868,6 +902,8 @@ impl TakViewerApp {
         }
         self.finish_layout_playback();
         let name = self.layout_tab_name(id);
+        // The last view closes through the tab path, bypassing close_view's file memory.
+        self.remember_open_views(self.open_views());
         if self.close_layout_tab_internal(id) {
             self.restore_tab_close_origin();
             self.observe(false);

@@ -5,6 +5,8 @@
 //! shape (`chosen` = false) the cells are a stack: one column that fills top to bottom, then
 //! the next column.
 use crate::ui::graph::float::LaneSet;
+use crate::model::views::MarkerIdentity;
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use tak_core::biomech::direction::Horizontal;
 use tak_core::edit::Revision;
@@ -14,6 +16,7 @@ use tak_core::view_data::ViewData;
 /// Most rows and most columns.
 pub const SIDE: usize = 4;
 pub const MAX_CELLS: usize = SIDE * SIDE;
+pub const UNCERTAIN_GRAPH: &str = "어느 마커인지 구별할 수 없어요.";
 pub const FULL: &str = "16 cells is the most. Close one with × first.";
 
 /// X / Y / Z lines of a marker cell: bit k = axis k. Never empty.
@@ -67,6 +70,17 @@ impl Axes {
     }
 }
 
+/// The graph preset travels between files. Compare paths without putting a file address in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkerBinding {
+    file: [u8; 32],
+    point: MarkerIdentity,
+}
+
+fn file_key(data: &ViewData) -> [u8; 32] {
+    Sha256::digest(data.take.path.as_os_str().as_encoded_bytes()).into()
+}
+
 /// Saved inside app.ron. `Settings::device_layouts` is also read by v0.98.1 and older, which
 /// know only the first three variants: never put another one there. `graph_layouts` and
 /// `graph_start` are saved with `value_text` / `layouts_text`, so new variants are safe there.
@@ -85,6 +99,8 @@ pub enum Cell {
         group: String,
         #[serde(skip)]
         uid: Option<Uid>,
+        #[serde(default)]
+        binding: Option<Box<MarkerBinding>>,
         axes: Axes,
     },
     /// The selected markers, X / Y / Z in one lane.
@@ -224,19 +240,24 @@ impl Cell {
     /// equal matches give `None`. Scans the marker list; every frame use `MarkerLookup`.
     /// This only finds what to draw, it never decides a marker's kind.
     pub fn marker(&self, data: &ViewData) -> Option<usize> {
-        let Self::Marker { name, group, uid, .. } = self else {
+        let Self::Marker { name, group, uid, binding, .. } = self else {
             return None;
         };
         if let Some(uid) = uid {
-            let found = match data.marker_order_handle().get() {
+            return match data.marker_order_handle().get() {
                 Some(order) => order.marker_by_uid.get(uid).copied(),
                 None => data.markers.iter().position(|m| {
                     m.uid == *uid && (m.kind != MarkerKind::Unlabeled || m.n_samples != 0)
                 }),
             };
-            if found.is_some() {
-                return found;
-            }
+        }
+        if let Some(saved) = binding.as_ref().filter(|b| b.file == file_key(data)) {
+            if saved.point == MarkerIdentity::Unavailable { return None; }
+            let mut matches = data.markers.iter().enumerate().filter(|(_, m)| {
+                (m.kind != MarkerKind::Unlabeled || m.n_samples != 0) && MarkerIdentity::of(data, m) == saved.point
+            });
+            let (i, _) = matches.next()?;
+            return matches.next().is_none().then_some(i);
         }
         let named: Vec<_> = (0..data.markers.len())
             .filter(|&i| {
@@ -253,6 +274,12 @@ impl Cell {
             ([one], _) | ([], [one]) => Some(*one),
             _ => None,
         }
+    }
+    /// Keep a refused pin visible instead of silently switching to the selection graph.
+    fn uncertain(&self, data: &ViewData) -> bool {
+        let Self::Marker { name, binding, .. } = self else { return false };
+        binding.as_ref().is_some_and(|b| b.file == file_key(data))
+            || data.markers.iter().filter(|m| m.kind != MarkerKind::Unlabeled && m.name == *name).nth(1).is_some()
     }
     /// This file has what the cell shows.
     pub fn fits(&self, data: &ViewData) -> bool {
@@ -273,11 +300,12 @@ impl Cell {
                 a == b && if y.len() == 1 { x == y } else { x.len() != 1 }
             }
             (
-                Self::Marker { name: an, group: ag, uid: au, axes: x },
-                Self::Marker { name: bn, group: bg, uid: bu, axes: y },
+                Self::Marker { name: an, group: ag, uid: au, axes: x, binding: ab },
+                Self::Marker { name: bn, group: bg, uid: bu, axes: y, binding: bb },
             ) => {
                 let same = match (au, bu) {
                     (Some(a), Some(b)) => a == b,
+                    _ if ab.is_some() || bb.is_some() => ab == bb,
                     _ => an == bn && ag == bg,
                 };
                 same && if y.len() == 1 { x == y } else { x.len() != 1 }
@@ -310,8 +338,8 @@ impl Cell {
         match (self, other) {
             (Self::Selected { .. }, Self::Selected { .. }) => true,
             (Self::Plate { device: a, .. }, Self::Plate { device: b, .. }) => a == b,
-            (Self::Marker { name: an, group: ag, uid: au, .. }, Self::Marker { name: bn, group: bg, uid: bu, .. }) => {
-                an == bn && ag == bg && au == bu
+            (Self::Marker { name: an, group: ag, uid: au, binding: ab, .. }, Self::Marker { name: bn, group: bg, uid: bu, binding: bb, .. }) => {
+                an == bn && ag == bg && au == bu && ab == bb
             }
             _ => self == other,
         }
@@ -355,6 +383,7 @@ pub fn marker_cell(data: &ViewData, marker: usize, axes: Axes) -> Option<Cell> {
         name: m.name.clone(),
         group: group_title(data, marker).to_owned(),
         uid: Some(m.uid),
+        binding: Some(Box::new(MarkerBinding { file: file_key(data), point: MarkerIdentity::of(data, m) })),
         axes,
     })
 }
@@ -364,8 +393,8 @@ pub fn marker_cell(data: &ViewData, marker: usize, axes: Axes) -> Option<Cell> {
 #[derive(Default)]
 pub struct MarkerLookup {
     key: Option<(usize, usize, Option<Revision>, usize)>,
-    /// Name, group and UID asked for, then the marker found with its UID.
-    found: Vec<((String, String, Option<Uid>), Option<(usize, Uid)>)>,
+    /// Include the saved point so two unresolved cells never share a lookup by name.
+    found: Vec<(Cell, Option<(usize, Uid)>)>,
     /// Names not found because several markers have them.
     several: Vec<(String, String)>,
     #[cfg(test)]
@@ -375,12 +404,12 @@ impl MarkerLookup {
     /// Why `find` just gave nothing.
     pub fn why(&self, cell: &Cell) -> &'static str {
         match cell {
-            Cell::Marker { name, group, .. } if self.several.iter().any(|(n, g)| n == name && g == group) => "Several markers have this name",
+            Cell::Marker { name, group, .. } if self.several.iter().any(|(n, g)| n == name && g == group) => UNCERTAIN_GRAPH,
             _ => "Not in this file",
         }
     }
     pub fn find(&mut self, data: &std::sync::Arc<ViewData>, file_id: usize, cell: &Cell) -> Option<usize> {
-        let Cell::Marker { name, group, uid, .. } = cell else {
+        let Cell::Marker { name, group, .. } = cell else {
             return None;
         };
         let key = (file_id, std::sync::Arc::as_ptr(data) as usize, data.edit_revision, data.markers.len());
@@ -389,7 +418,7 @@ impl MarkerLookup {
             self.found.clear();
             self.several.clear();
         }
-        let known = self.found.iter().find(|((n, g, u), _)| n == name && g == group && u == uid);
+        let known = self.found.iter().find(|(key, _)| key == cell);
         if let Some((_, found)) = known {
             match found {
                 None => return None,
@@ -402,11 +431,11 @@ impl MarkerLookup {
             self.scans += 1;
         }
         let found = cell.marker(data);
-        if found.is_none() && data.markers.iter().filter(|m| m.kind != MarkerKind::Unlabeled && m.name == *name).count() > 1 {
+        if found.is_none() && cell.uncertain(data) {
             self.several.push((name.clone(), group.clone()));
         }
         self.found.push((
-            (name.clone(), group.clone(), *uid),
+            cell.clone(),
             found.map(|i| (i, data.markers[i].uid)),
         ));
         found
@@ -509,6 +538,10 @@ impl Layout {
         if data.is_preview() || data.analog_pending && missing.any(|c| c.device().is_some()) {
             return None;
         }
+        if layout.cells.iter().flatten().any(|cell| cell.uncertain(data) && !cell.fits(data)) {
+            layout.canonicalize(data);
+            return Some(layout);
+        }
         Some(Self::channels())
     }
     /// A saved layout, ready to show. Its shape counts as chosen.
@@ -529,7 +562,7 @@ impl Layout {
         }
         out.by_name()
     }
-    /// Without marker UIDs, which mean nothing in another file.
+    /// Drop the live editor UID. A file-scoped binding can still identify the original point.
     pub fn by_name(mut self) -> Self {
         for cell in self.cells.iter_mut().flatten() {
             if let Cell::Marker { uid, .. } = cell { *uid = None; }
@@ -1161,7 +1194,7 @@ impl GraphProbe {
                 } else if let Some(axes) = word.strip_prefix("com:").and_then(axes_word) {
                     Cell::com(axes, None)
                 } else if let Some((name, axes)) = marker_word(word) {
-                    Cell::Marker { name: name.into(), group: String::new(), uid: None, axes }
+                    Cell::Marker { name: name.into(), group: String::new(), uid: None, binding: None, axes }
                 } else {
                     device_word(data, word)
                 }),

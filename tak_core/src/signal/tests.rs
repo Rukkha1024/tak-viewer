@@ -150,6 +150,22 @@ fn full_mirror_matches_first_order_graph_filter_on_repeated_reflections() {
 }
 
 #[test]
+fn shown_14_three_samples_work_for_every_two_way_filter() {
+    let x = [0., 1., 0.];
+    for order in 1..=8 {
+        for step in two_way_steps(2000., order) {
+            let (filter, _) = step.filter(2000.).unwrap().unwrap();
+            let done = process(&x, 2000., std::slice::from_ref(&step)).unwrap();
+            assert_eq!(done.skipped_runs, 0, "{step:?}");
+            assert_eq!(done.values, apply_filter(&x, &filter, true).unwrap().unwrap());
+            assert_ne!(done.values, x, "{step:?}");
+        }
+    }
+    let notch = notch(60., 30., 2000.).unwrap();
+    assert!(apply_filter(&x, &notch, true).unwrap().is_some());
+}
+
+#[test]
 fn two_way_filters_keep_or_clear_the_end_samples() {
     let wave = |n: usize| -> Vec<f64> {
         (0..n).map(|i| 3. + (i as f64 * 0.9).sin() + 0.02 * i as f64).collect()
@@ -159,15 +175,14 @@ fn two_way_filters_keep_or_clear_the_end_samples() {
             for step in two_way_steps(fs, order) {
                 let clears = matches!(step, Step::HighPass { .. } | Step::BandPass { .. });
                 let (filter, _) = step.filter(fs).unwrap().unwrap();
-                let limit = 3 * filter.order;
                 // The single filter and the chain take and leave the same runs.
-                for n in [1, 2, 3, 4, limit - 1, limit] {
-                    let x = wave(n.min(limit));
+                for n in [1, 2] {
+                    let x = wave(n);
                     let chain = process(&x, fs, std::slice::from_ref(&step)).unwrap();
                     assert!(apply_filter(&x, &filter, true).unwrap().is_none());
                     assert_eq!((chain.values, chain.skipped_runs), (x, 1));
                 }
-                for n in [limit + 1, limit + 2, 401, 9000] {
+                for n in [3, 4, 3 * filter.order, 3 * filter.order + 1, 401, 9000] {
                     let x = wave(n);
                     let y = apply_filter(&x, &filter, true).unwrap().unwrap();
                     let ends = if clears { [0., 0.] } else { [x[0], x[n - 1]] };
@@ -328,6 +343,7 @@ fn short_run_retains_entire_chain_and_reports_once_per_run() {
     }
     let smooth = lowpass_full_mirror(&x[..3], 6., 100.).unwrap();
     assert_ne!(smooth[1], x[1]);
+    x.extend([2., -1., f64::NAN, 3., f64::NAN]);
     x.extend((0..50).map(|i| i as f64));
     let out = process(
         &x,
@@ -343,12 +359,14 @@ fn short_run_retains_entire_chain_and_reports_once_per_run() {
         ],
     )
     .unwrap();
-    assert_eq!(out.skipped_runs, 1);
-    assert_eq!(&out.values[..3], &x[..3]);
+    assert_eq!(out.skipped_runs, 2);
+    assert_ne!(&out.values[..3], &x[..3]);
     assert!(out.values[3].is_nan());
-    assert_ne!(out.values[4], x[4]);
+    assert_eq!(&out.values[4..6], &x[4..6]);
+    assert_eq!(out.values[7], x[7]);
+    assert_ne!(out.values[9], x[9]);
     for order in [1, 4] {
-        let boundary = &x[4..4 + 3 * order];
+        let boundary = &x[4..6];
         let short = process(
             boundary,
             100.,
@@ -364,7 +382,7 @@ fn short_run_retains_entire_chain_and_reports_once_per_run() {
     }
     assert_eq!(
         process(
-            &vec![1.; 13],
+            &[1.; 3],
             100.,
             &[Step::LowPass {
                 cutoff_hz: 6.,

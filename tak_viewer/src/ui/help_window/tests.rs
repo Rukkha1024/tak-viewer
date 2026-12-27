@@ -35,6 +35,19 @@ fn is_key(token: &str) -> bool {
 }
 
 #[test]
+fn shown_09_controls_and_reopen_hint_use_the_platform_keys() {
+    let prefix = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let rows: Vec<_> = SECTIONS.iter().flat_map(|(_, rows)| rows.iter().map(|r| r.0)).collect();
+    for key in ["O", "Shift+O", "Z", "Shift+Z", "Enter", "Tab", "Alt+X", "S"] {
+        let expected = format!("{prefix}+{key}");
+        assert!(rows.iter().any(|row| tokens(row).any(|s| s == expected)), "{expected}");
+    }
+    assert!(rows.contains(&"Ctrl+W"));
+    assert!(!rows.contains(&"Cmd+W"));
+    assert_eq!(crate::ui::empty::REOPEN_HINT, format!("{prefix}+Shift+T   Reopen the last closed view or tab"));
+}
+
+#[test]
 fn help_keys_match_readme_and_rows_are_unique() {
     let readme = include_str!("../../../README.md");
     let controls = readme
@@ -57,7 +70,9 @@ fn help_keys_match_readme_and_rows_are_unique() {
     for (_, rows) in SECTIONS {
         for &(input, _) in *rows {
             assert!(input_rows.insert(input), "duplicate help row: {input}");
-            for key in tokens(input).filter(|key| is_key(key)) {
+            // The controls table uses the Windows spelling.
+            let canonical = input.replace("Cmd+", "Ctrl+");
+            for key in tokens(&canonical).filter(|key| is_key(key)) {
                 assert!(
                     documented.contains(key),
                     "undocumented input {key} in {input}"

@@ -3,6 +3,7 @@ use super::*;
 use super::layout::view_walk::ViewPlace as RemoteOwner;
 use crate::storage::ssh::{RemoteLocation, SshAction, SshErrorKind, SshEvent, WriteFailure};
 use std::sync::Arc;
+use tak_core::take_paths::file_size_mb;
 use tak_core::view_data::ViewData;
 
 const LOST: &str = "⚠ 연결이 끊겼어요. 받은 마커는 계속 볼 수 있어요.";
@@ -11,6 +12,7 @@ const CHANGED: &str = "⚠ 서버의 파일이 바뀌었어요. 다시 열면 �
 /// Requests keep their original layout identity while other layouts occupy the same slots.
 #[derive(Clone)]
 pub(super) struct RemoteRead {
+    request: crate::model::action_source::Request,
     owner: RemoteOwner,
     pub(super) location: RemoteLocation,
     file_id: Option<usize>,
@@ -137,6 +139,7 @@ impl TakViewerApp {
         let view = &self.views[slot];
         let loaded = view.remote_loading.as_ref().map(|load| load.0) != Some(request);
         self.remote.reads.insert(request, RemoteRead {
+            request: self.action_request("ssh_read", "Read remote file", || serde_json::json!({"view":slot + 1})),
             owner: self.view_place(slot), location,
             file_id: loaded.then_some(view.file_id),
             resume_frame: None,
@@ -365,7 +368,8 @@ impl TakViewerApp {
         match self.remote.manager.open_at(location.clone(), frame) {
             Ok(id) => {
                 if let Some(view) = self.remote_view_mut(owner) { view.own_remote_read(id, location.clone(), path.to_path_buf()); }
-                self.remote.reads.insert(id, RemoteRead { owner, location, file_id: None, resume_frame: None, document: None });
+                let request = self.action_request("ssh_read", "Resume remote read", || serde_json::Value::Null);
+                self.remote.reads.insert(id, RemoteRead { request, owner, location, file_id: None, resume_frame: None, document: None });
             }
             Err(reason) => {
                 self.finish_remote_waiters(path);
@@ -477,6 +481,7 @@ impl TakViewerApp {
             }
         }
         if created { self.observe(true); }
+        self.remember_app_source("layout", self.action_source());
         self.ensure_open_view(slot);
         self.cancel_pending_marker_job(slot);
         self.cancel_remote_load(slot);
@@ -640,6 +645,7 @@ impl TakViewerApp {
     }
 
     fn finish_remote_read(&mut self, request: u64, read: RemoteRead, message: &str) {
+        self.action_log.result(&read.request, "ssh_read_result", "Remote read stopped", || serde_json::json!({"stopped":true}));
         let mut force_wait = false;
         let mut preview = false;
         if let Some(owner) = self.resolve_remote_read(request, &read) {
@@ -705,6 +711,8 @@ impl TakViewerApp {
                     let proof = data.ssh_marker_proof.clone();
                     let milestone = if first_pose { "first_pose_installed" }
                         else if preview { "preview_installed" } else { "exact_installed" };
+                    self.action_log.result(&read.request, "ssh_read_result", "Received remote markers", ||
+                        serde_json::json!({"stage":milestone}));
                     if read.file_id.is_some() {
                         if first_pose || self.remote_view(owner).is_none_or(|view| !view.is_first_pose()) {
                             drop_later(Some(data));
@@ -770,6 +778,8 @@ impl TakViewerApp {
                         .map(|doc| remote_comment_label(&location, doc.fixed_len, data.take.file_size));
                     let pending = data.analog_pending;
                     let proof = data.ssh_marker_proof.clone();
+                    self.action_log.result(&read.request, "ssh_read_result", "Received exact remote markers", ||
+                        serde_json::json!({"stage":"exact_installed"}));
                     let view = self.remote_view_mut(owner.unwrap()).unwrap();
                     view.comments.label = label;
                     view.install_remote_saved(data);
@@ -862,7 +872,7 @@ impl TakViewerApp {
     }
 
     /// Root lays out WORKSPACE above this section with enough reserved space for SSH.
-    pub(super) fn ssh_section(&mut self, ui: &mut egui::Ui) -> Vec<SshAction> {
+    pub(super) fn ssh_section(&mut self, ui: &mut egui::Ui) -> Vec<(crate::model::action_source::ActionSource, SshAction)> {
         let current = self.view().remote.clone();
         let beside = self.open_views().len() < MAX_VIEWS;
         crate::ui::explorer::ssh::show(ui, &mut self.remote.manager, current.as_ref(), &self.workspace, beside)
@@ -879,10 +889,10 @@ impl TakViewerApp {
         if let Some((_, location, _)) = &v.remote_loading {
             ui.label(
                 text(format!(
-                    "{} · {} · Loading markers… {:.1} MB",
+                    "{} · {} · Loading markers… {}",
                     remote_name(location),
                     location.host,
-                    self.remote.manager.received_bytes(&location.host) as f64 / 1e6
+                    file_size_mb(self.remote.manager.received_bytes(&location.host))
                 ))
                 .strong(),
             );
@@ -912,7 +922,7 @@ impl TakViewerApp {
                 .any(|read| read.owner == self.view_place(self.active) && &read.location == location);
             let demo_pending = crate::storage::ssh::demo_state().as_deref() == Some("markers_ready");
             if data.analog_pending && pending || demo_pending {
-                ui.label(text(format!("Loading plates and EMG… {:.1} MB", self.remote.manager.received_bytes(&location.host) as f64 / 1e6)).strong());
+                ui.label(text(format!("Loading plates and EMG… {}", file_size_mb(self.remote.manager.received_bytes(&location.host)))).strong());
                 ui.label(text("Esc to cancel".into()));
             } else {
                 let r = ui.add(
@@ -982,7 +992,7 @@ impl TakViewerApp {
 #[cfg(test)]
 mod tests;
 
-const SAVED_UNREAD: &str = "서버에 저장했지만 다시 읽지 못했어요. 그래서 *가 남아 있어요. 연결을 확인하고 Ctrl+S를 한 번 더 눌러 주세요.";
+const SAVED_UNREAD: &str = concat!("서버에 저장했지만 다시 읽지 못했어요. 그래서 *가 남아 있어요. 연결을 확인하고 ", command_key!(), "+S를 한 번 더 눌러 주세요.");
 
 /// Remote Comments and save requests stay in memory; no opaque SSH identity reaches a disk API.
 #[derive(Default)]
@@ -994,6 +1004,7 @@ pub(super) struct RemoteEdits {
     unread: bool,
 }
 struct RemoteWriteJob {
+    request: crate::model::action_source::Request,
     location: RemoteLocation,
     rx: std::sync::mpsc::Receiver<Result<crate::storage::ssh::RemoteWritten, WriteFailure>>,
     snapshot: Option<tak_core::edit::DocumentSnapshot>,
@@ -1019,9 +1030,9 @@ impl TakViewerApp {
         self.views[slot].publish_shared_file();
         if self.views[slot].remote.as_ref().is_some_and(|r| !r.path.to_ascii_lowercase().ends_with(".takm")) {
             let note = if self.remote.write_probe {
-                "Comment를 화면에 두었어요. Ctrl+S로 서버에 저장해 주세요."
+                concat!("Comment를 화면에 두었어요. ", command_key!(), "+S로 서버에 저장해 주세요.")
             } else {
-                "Comment added. Ctrl+S saves it to the server."
+                concat!("Comment added. ", command_key!(), "+S saves it to the server.")
             };
             self.takm_note = Some((note.into(),ctx.input(|i|i.time)));
         }
@@ -1070,7 +1081,9 @@ impl TakViewerApp {
         let count = events.len();
         match self.remote.manager.write(location.clone(),snapshot.clone(),events,data) {
             Ok(rx) => {
-                state.job = Some(RemoteWriteJob {location:location.clone(),rx,snapshot,count,discard:false});
+                let request = self.action_request("ssh_save", "Save remote file", ||
+                    serde_json::json!({"comments":count,"markers":snapshot.is_some()}));
+                self.remote.edits.get_mut(&id).unwrap().job = Some(RemoteWriteJob {request,location:location.clone(),rx,snapshot,count,discard:false});
                 self.visit_remote_views(|_,view| {if view.document_id()==Some(id) {view.comments.failed=None;view.publish_shared_file();}});
                 if close_after { if let Some(prompt) = &mut self.dirty_prompt {prompt.saving=true;prompt.started=Instant::now();} }
                 let progress=if location.path.to_ascii_lowercase().ends_with(".tak") {format!("Saving {}.takm to server…",remote_name(&location).get(..remote_name(&location).len()-4).unwrap_or("File"))}
@@ -1095,7 +1108,7 @@ impl TakViewerApp {
         if !matches {return;}
         if let Some(prompt)=&mut self.dirty_prompt {prompt.saving=false;}
         let dirty=self.find_remote_owner(|_,view|view.document_id()==Some(id) && (view.marker_dirty()||view.comments.pending>0||view.comments.failed.is_some())).is_some();
-        if !dirty {if let Some(prompt)=self.dirty_prompt.take(){self.finish_transition(ctx,prompt.transition);}}
+        if !dirty {if let Some(prompt)=self.dirty_prompt.take(){self.finish_prompt(ctx,prompt);}}
     }
     pub(super) fn poll_remote_writes(&mut self,ctx:&egui::Context) {
         let ids:Vec<_> = self.remote.edits.keys().copied().collect();
@@ -1109,6 +1122,12 @@ impl TakViewerApp {
                 result => {
                     const ENDED: &str = "SSH 저장 작업이 중단됐어요.";
                     let result=result.unwrap_or_else(|_|Err(WriteFailure::NotSaved { words: ENDED.into(), error: ENDED.into() }));
+                    self.action_log.result(&job.request, "ssh_save_result", "Finished remote save", ||
+                        serde_json::json!({"saved":match &result {
+                            Ok(written) => !written.outcome.existing,
+                            Err(WriteFailure::NotShown(_)) => true,
+                            Err(WriteFailure::NotSaved { .. }) => false,
+                        }, "unread":matches!(&result, Err(WriteFailure::NotShown(_)))}));
                     match result {
                         Err(failure) => {
                             let host = &job.location.host;
@@ -1136,7 +1155,7 @@ impl TakViewerApp {
                             };
                             self.takm_note=Some((note.into(),ctx.input(|i|i.time)));
                             let prompt=self.dirty_prompt.take();
-                            self.remote_action(ctx,SshAction::Open{location:next,side:true});
+                            self.with_result(&job.request, |app| app.remote_action(ctx,SshAction::Open{location:next,side:true}));
                             self.dirty_prompt=prompt;
                             if let Some(prompt)=&mut self.dirty_prompt {prompt.saving=false;}
                             drop_later(Some(written));
@@ -1176,12 +1195,12 @@ impl TakViewerApp {
                             self.install_remote_marker_session(id,written.creation);
                             self.rebind_saved_history(&old,&key,id);
                             let name = remote_name(&next);
-                            let source_mb = written.outcome.source_bytes as f64 / 1e6;
-                            let output_mb = written.outcome.output_bytes as f64 / 1e6;
+                            let source_mb = file_size_mb(written.outcome.source_bytes);
+                            let output_mb = file_size_mb(written.outcome.output_bytes);
                             let note = if self.remote.write_probe {
-                                format!("서버에 {name} 저장했어요 · {source_mb:.1} MB → {output_mb:.1} MB · SHA-256 확인 완료")
+                                format!("서버에 {name} 저장했어요 · {source_mb} → {output_mb} · SHA-256 확인 완료")
                             } else {
-                                format!("Saved {name} to server · {source_mb:.1} MB → {output_mb:.1} MB · SHA-256 checked")
+                                format!("Saved {name} to server · {source_mb} → {output_mb} · SHA-256 checked")
                             };
                             self.takm_note=Some((note,now));
                             drop_later(Some(written.loaded));

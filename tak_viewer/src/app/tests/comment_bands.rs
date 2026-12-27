@@ -115,7 +115,7 @@ fn comments_without_a_marker_are_made_shown_by_number_keep_the_selection_on_clic
     assert_eq!((comment(&app, 3), app.views[0].range), (Some((vec![], 6, 8)), None));
     right_click_at(&ctx, &mut app, bar.band(4.5) - egui::vec2(0.0, 2.5));
     assert_eq!(comment(&app, 2), None);
-    assert_eq!(note(&app), "Comment 2 deleted · Ctrl+Z");
+    assert_eq!(note(&app), concat!("Comment 2 deleted · ", command_key!(), "+Z"));
     undo_key(&ctx, &mut app);
     assert_eq!(comment(&app, 2), Some((vec![], 2, 5)));
     file_matches_memory(&ctx, &mut app, &dir);
@@ -216,7 +216,7 @@ fn a_right_click_on_a_block_deletes_it_at_once_the_one_in_the_row_under_the_poin
     assert_eq!(ids(&app), vec![1, 2], "no menu: the block under the pointer (3) is gone at once");
     assert!(text_rects(&out, "Delete").is_empty(), "no Delete menu any more");
     assert_eq!(app.views[0].pb.frame, 0, "a right click does not jump");
-    assert_eq!(text_rects(&out, "Comment 3 deleted · Ctrl+Z").len(), 1, "a note in the status bar");
+    assert_eq!(text_rects(&out, concat!("Comment 3 deleted · ", command_key!(), "+Z")).len(), 1, "a note in the status bar");
     // Comment 1 alone again: the full height, the middle of the band hits it.
     right_click_at(&ctx, &mut app, bar.band(4.5));
     assert_eq!(ids(&app), vec![2]);

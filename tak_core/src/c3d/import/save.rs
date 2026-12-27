@@ -237,6 +237,17 @@ impl Opened {
         self.chosen_target(chosen, choice)
     }
 
+    /// A command cannot confirm replacement or report a non-Unicode destination.
+    pub fn live_target(&self, chosen: Option<&Path>) -> Result<SaveTarget> {
+        let choice = chosen.map(SaveChoice::capture).transpose()?;
+        if let Some(path) = chosen { Self::check_copy_destination(path)?; }
+        let target = self.chosen_target(chosen, choice)?;
+        if target.path().to_str().is_none() {
+            return err("저장 경로를 글자로 표시할 수 없어요.");
+        }
+        Ok(target)
+    }
+
     pub fn chosen_target(&self, chosen: Option<&Path>, choice: Option<SaveChoice>) -> Result<SaveTarget> {
         let current = self.current().0;
         let path = chosen.unwrap_or(current);
@@ -313,7 +324,12 @@ impl Opened {
         check: impl FnMut(&str) -> Result<()>) -> Result<PathBuf> {
         let extra = edited.map(columns::new_tracks).transpose()?.unwrap_or_default();
         let bytes = self.encode(edited, &extra)?;
-        self.publish_bytes(edited, target, bytes, check)
+        let path = self.publish_bytes(edited, target, bytes, check)?;
+        if edited.is_some() {
+            let first = self.take().trajectories.len() + 1;
+            self.saved_columns = extra.iter().enumerate().map(|(i, e)| (e.track.uid, first + i)).collect();
+        }
+        Ok(path)
     }
 
     fn publish_bytes(&mut self, edited: Option<&DocumentSnapshot>, target: SaveTarget, bytes: Vec<u8>,

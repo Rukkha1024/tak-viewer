@@ -114,10 +114,10 @@ impl Entry {
 }
 
 fn size_text(bytes: u64) -> String {
-    const MB: f64 = 1_048_576.0;
+    use tak_core::take_paths::{file_size_mb, BYTES_PER_MB as MB};
     match bytes as f64 {
         size if size >= 1024.0 * MB => format!("{:.1} GB", size / (1024.0 * MB)),
-        size if size >= 0.1 * MB => format!("{:.1} MB", size / MB),
+        size if size >= 0.1 * MB => file_size_mb(bytes),
         size => format!("{:.0} KB", (size / 1024.0).ceil()),
     }
 }

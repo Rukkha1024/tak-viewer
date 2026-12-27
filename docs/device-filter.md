@@ -17,7 +17,7 @@ Device graphs and marker Smooth share Butterworth coefficients and one end rule.
 - Zero-lag splits finite runs and filters each forward/backward inside its endless odd continuation → [Ends of a run](#ends-of-a-run). Disabled Zero-lag = zero-state causal single pass, no continuation.
 - References: [sosfiltfilt](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.sosfiltfilt.html), [iirnotch](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.iirnotch.html). `sosfiltfilt` default padlen = short copy, not this rule. Required error ≤1e-9 of the input range against scipy with the endless copy. Below about 0.1 Hz at 2,000 Hz f64 coefficients themselves limit accuracy: about 1e-8 at 0.01 Hz.
 - Demean subtracts finite full-record mean; Rectify takes absolute value. RMS window=round(fs×ms/1000), minimum1; centered, even length includes one extra left neighbor. Edge divisor = actual sample count within same finite run.
-- NaN/Inf separate runs; never join across gaps. Runs up to 3×actual transfer order (LP/HP3N, BP/BS6N) of the largest Zero-lag stage stay raw for entire chain; report skipped count. Raw limit only, end rule works from 3 samples. Require 0<cutoff<fs/2, low<high, 1≤N≤8.
+- NaN/Inf separate runs. Never join across gaps. Every Zero-lag filter works from three consecutive values, at every order. With any Zero-lag stage, keep runs of one or two values raw for the whole chain and count each skipped run once. Chains without Zero-lag keep processing all finite runs. Require 0<cutoff<fs/2, low<high, 1≤N≤8.
 
 ### Ends of a run
 

@@ -7,10 +7,13 @@ use crate::cli_args::{self, CommandError, ValuePolicy};
 use crate::{tak, takm};
 
 mod batch;
+mod choices;
 pub use batch::{run_batch, BATCH_USAGE};
 
 pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTIONS] FILE.tak|FILE.takm|FILE.c3d
   --frames START:END            frames of the take, both included (default: all)
+  --working-range A-B           each endpoint accepts a number, take or working
+  --names LABEL                 also accepts quoted window labels
   --unlabeled | --no-unlabeled  with or without unlabeled markers (default: with)
   --rename-unlabeled            name them _0001, _0002 (default: their own names)
   --names unique                marker name, with the asset name in front when two markers share it (default)
@@ -61,7 +64,9 @@ pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
             return Err(CommandError::Argument("마지막에 .tak, .takm 또는 .c3d 파일을 지정해 주세요.".into()));
         }
         let fail = |e: tak::TakError| CommandError::Failure(format!("C3D로 내보내지 못했어요. {e}"));
-        let (output, report) = Source::read(&source).and_then(|take| take.save(&command.options, &output, Taken::Refuse)).map_err(fail)?;
+        let take = Source::read(&source).map_err(fail)?;
+        let options = command.bounds.resolve(&command.options, take.take()).map_err(fail)?;
+        let (output, report) = take.save(&options, &output, Taken::Refuse).map_err(fail)?;
         println!("saved: {} ({} frames, {} markers, {} plates, {} analog channels)", output.display(),
             report.frames, report.markers, report.plates, report.analog_channels);
         Ok(0)
@@ -69,15 +74,15 @@ pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
 }
 
 #[derive(Debug)]
-struct Command<'a> { file: &'a str, output: &'a str, options: Options }
+struct Command<'a> { file: &'a str, output: &'a str, options: Options, bounds: choices::Bounds }
 
 fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
-    let Inputs { files, output, options, .. } = parse_inputs(args, false)?;
-    Ok(Command { file: files[0], output, options })
+    let Inputs { files, output, options, bounds, .. } = parse_inputs(args, false)?;
+    Ok(Command { file: files[0], output, options, bounds })
 }
 
 #[derive(Debug)]
-struct Inputs<'a> { files: Vec<&'a str>, output: &'a str, options: Options, dry_run: bool }
+struct Inputs<'a> { files: Vec<&'a str>, output: &'a str, options: Options, dry_run: bool, bounds: choices::Bounds }
 
 fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError> {
     let bad = |text: String| CommandError::Argument(text);
@@ -88,6 +93,7 @@ fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError
         args.next_if(|arg| !arg.starts_with('-') && is_c3d(Path::new(arg))).ok_or_else(|| bad("--export-c3d 뒤에 저장할 .c3d 파일을 써 주세요.".into()))?
     };
     let (mut files, mut options, mut dry_run) = (Vec::new(), Options::default(), false);
+    let mut bounds = choices::Bounds::default();
     while let Some(arg) = args.next() {
         if !arg.starts_with("--") {
             if !batch && !files.is_empty() { return Err(bad("파일은 하나만 써 주세요.".into())); }
@@ -97,10 +103,8 @@ fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError
         let mut value = || cli_args::next_value(&mut args, arg, ValuePolicy::NonEmpty).map_err(CommandError::Argument);
         match arg {
             "--dry-run" if batch => dry_run = true,
-            "--frames" => {
-                options.frames = Some(value()?.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).filter(|(a, b)| a <= b)
-                    .ok_or_else(|| bad("--frames 뒤에 시작:끝 순서로 프레임 번호를 써 주세요.".into()))?);
-            }
+            "--frames" => bounds.frames(value()?).map_err(bad)?,
+            "--working-range" => bounds.working(value()?).map_err(bad)?,
             "--scale" => options.scale = value()?.parse().ok().filter(|n: &f32| n.is_finite() && *n > 0.0).ok_or_else(|| bad("--scale 뒤에 0보다 큰 수를 써 주세요.".into()))?,
             "--zero-based" | "--one-based" => options.zero_based = arg == "--zero-based",
             "--unlabeled" | "--no-unlabeled" => options.unlabeled = arg == "--unlabeled",
@@ -115,13 +119,15 @@ fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError
             },
             "--names" => options.names = match value()? {
                 "unique" => NameSyntax::Unique, "marker" => NameSyntax::Marker, "asset:marker" => NameSyntax::AssetColonMarker, "asset_marker" => NameSyntax::AssetUnderscoreMarker,
-                _ => return Err(bad("--names 뒤에 unique, marker, asset:marker, asset_marker 가운데 하나를 써 주세요.".into())),
+                label => NameSyntax::IN_WINDOW.into_iter().find(|s| s.label() == label)
+                    .ok_or_else(|| bad(format!("이름 형식을 확인해 주세요. ({label})")))?,
             },
             _ => return Err(bad(format!("이 옵션을 알 수 없어요. ({arg})"))),
         }
     }
     if files.is_empty() { return Err(bad("마지막에 .tak, .takm 또는 .c3d 파일을 지정해 주세요.".into())); }
-    Ok(Inputs { files, output, options, dry_run })
+    options.frames = bounds.numeric().map_err(bad)?;
+    Ok(Inputs { files, output, options, dry_run, bounds })
 }
 
 fn axes(text: &str) -> Option<[Axis; 3]> {

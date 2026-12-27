@@ -77,6 +77,56 @@ fn the_step_behind_a_lost_tab_name_is_replayed(
 }
 
 #[test]
+fn comment_type_replay_counts_skipped_steps_in_both_directions() {
+    use crate::model::comment_types::{read, Change};
+    use tak_core::comment_types::{Definition, TypeList};
+    let dir = TempDir::new("skipped_types");
+    let path = dir.join("types.json");
+    let after = TypeList::validate(vec![Definition { name: "Feet".into(), meaning: "Check feet".into() }]).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&after).unwrap()).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.use_comment_types(Some(path.clone()), &ctx, false);
+    super::close_wait_until(&ctx, &mut app, |app| app.comment_types.ready());
+    let change = Change { before: TypeList::default(), after: after.clone() };
+    app.finish_comment_types_history(change, None, 0.0);
+    for (redo, word) in [(false, "Undo"), (true, "Redo")] {
+        skip_two_renames(&mut app, redo);
+        app.undo_redo(&ctx, redo);
+        super::close_wait_until(&ctx, &mut app, |app| !app.comment_types_saving());
+        assert_eq!(read(Some(&path)).types == after, redo);
+        assert_eq!(note(&app), format!("{word} · Comment types · 2 skipped"));
+    }
+}
+
+fn skip_two_renames(app: &mut TakViewerApp, redo: bool) {
+    let stack = if redo { &mut app.history.redo } else { &mut app.history.undo };
+    for id in [1001, 1002] {
+        stack.push(vec![undo::Part::TabRename { id, before: "A".into(), after: "B".into() }]);
+    }
+}
+
+#[test]
+fn conversion_replay_counts_skipped_steps_in_both_directions() {
+    use super::undo_save_as::{open_at, recording, settle};
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("skipped_conversion");
+    let source = recording(&dir, "a.tak");
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    open_at(&ctx, &mut app, 0, &source);
+    app.save_takm(&ctx, source);
+    super::close_wait_until(&ctx, &mut app, |app| app.takm_job.is_none());
+    settle(&ctx, &mut app);
+    assert_eq!(app.history.kinds(), ["TakmSwitch"]);
+    for (redo, word, name) in [(false, "Undo", "a.tak"), (true, "Redo", "a.takm")] {
+        skip_two_renames(&mut app, redo);
+        let said = replay(&ctx, &mut app, redo);
+        assert_eq!(app.views[0].path(), Some(dir.join(name).as_path()));
+        assert_eq!(said, format!("{word} · Open {name} · 2 skipped"));
+    }
+}
+
+#[test]
 fn a_file_rename_behind_a_lost_tab_name_is_undone_and_redone_on_the_disk() {
     let dir = TempDir::new("undo_skipped_file");
     let (a, b) = (dir.join("a.takm"), dir.join("b.takm"));

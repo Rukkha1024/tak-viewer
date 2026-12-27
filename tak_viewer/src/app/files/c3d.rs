@@ -16,8 +16,9 @@ use tak_core::edit::DocumentSnapshot;
 /// The open window and the files it is for.
 pub(in crate::app) struct Window { files: Vec<PathBuf>, pub(in crate::app) view: c3d_export::Window }
 
+use crate::model::action_source::Request;
 /// Files being written on a worker. An export asked for meanwhile waits its turn.
-pub(in crate::app) struct Job { files: Vec<String>, rx: Receiver<Done>, line: String, waiting: VecDeque<(Vec<Work>, Options)>, done: Done }
+pub(in crate::app) struct Job { request: Request, files: Vec<String>, rx: Receiver<Done>, line: String, waiting: VecDeque<(Vec<Work>, Options, Request)>, done: Done }
 
 struct Work {
     source: PathBuf,
@@ -106,10 +107,13 @@ impl TakViewerApp {
         let (event, rect) = c3d_export::show(ctx, area, &mut window.view, self.dirty_prompt.is_some(), self.auto.is_some());
         if let (Some(rect), Some(regions)) = (rect, &mut self.shot_regions) { regions.record("Export to C3D", rect); }
         match event {
-            Some(Event::Cancel) => return drop_later(Some(window)),
-            Some(Event::Export(chosen)) => return self.export_c3d(ctx, window, chosen),
-            Some(Event::MakeFolder(op)) => {
-                if self.file_op(ctx, op) {
+            Some((source, Event::Cancel)) => {
+                self.log_action_from(source, "c3d_cancel", "Closed C3D export", || serde_json::Value::Null);
+                return drop_later(Some(window));
+            }
+            Some((source, Event::Export(chosen))) => return self.with_source(source, |app| app.export_c3d(ctx, window, chosen)),
+            Some((source, Event::MakeFolder(op))) => {
+                if self.with_source(source, |app| app.file_op(ctx, op)) {
                     self.file_job.as_mut().expect("just started").for_export = true;
                 } else {
                     let why = self.takm_note.take().map_or_else(String::new, |(why, _)| why);
@@ -143,12 +147,12 @@ impl TakViewerApp {
             Work { source: source.clone(), opened, edited, output: chosen.folder.join(name), taken: Taken::Number }
         }).collect();
         drop_later(Some(window));
-        self.log_action("export_c3d", "Export to C3D", || serde_json::json!({
+        let request = self.action_request("export_c3d", "Export to C3D", || serde_json::json!({
             "files": work.iter().map(|w| action_queue::path_text(&w.source)).collect::<Vec<_>>(),
             "outputs": work.iter().map(|w| action_queue::path_text(&w.output)).collect::<Vec<_>>(), "options": options}));
         match &mut self.c3d_job {
-            Some(job) => job.waiting.push_back((work, options)),
-            None => self.c3d_job = Some(start(ctx, work, options)),
+            Some(job) => job.waiting.push_back((work, options, request)),
+            None => self.c3d_job = Some(start(ctx, work, options, request)),
         }
     }
 
@@ -156,23 +160,26 @@ impl TakViewerApp {
 
     pub(in crate::app) fn poll_c3d(&mut self, ctx: &egui::Context) {
         let Some(mut job) = self.c3d_job.take() else { return };
+        let first_saved = job.done.saved.len();
+        let file_count = job.files.len();
         match job.rx.try_recv() {
             Ok(done) => { job.done.saved.extend(done.saved); job.done.failed.extend(done.failed); }
             Err(TryRecvError::Empty) => { self.c3d_job = Some(job); return; }
             Err(TryRecvError::Disconnected) => job.done.failed.extend(job.files.drain(..).map(|file| (file, "내보내기가 중간에 멈췄어요. 다시 해 주세요.".into()))),
         }
-        if let Some((work, options)) = job.waiting.pop_front() {
-            self.c3d_job = Some(Job { waiting: job.waiting, done: job.done, ..start(ctx, work, options) });
+        self.log_action_from(self.result_source(&job.request), "export_c3d_done", "Finished C3D export", || serde_json::json!({
+            "saved": job.done.saved.len() - first_saved, "files": file_count,
+            "outputs": job.done.saved[first_saved..].iter().map(|(path, _)| action_queue::path_text(path)).collect::<Vec<_>>()}));
+        if let Some((work, options, request)) = job.waiting.pop_front() {
+            self.c3d_job = Some(Job { waiting: job.waiting, done: job.done, ..start(ctx, work, options, request) });
             return;
         }
         let note = job.done.note();
-        self.log_action("export_c3d_done", note.clone(), || serde_json::json!({"saved": job.done.saved.len(), "files": job.done.saved.len() + job.done.failed.len(),
-            "outputs": job.done.saved.iter().map(|(path, _)| action_queue::path_text(path)).collect::<Vec<_>>()}));
         self.takm_note = Some((note, ctx.input(|i| i.time)));
     }
 }
 
-fn start(ctx: &egui::Context, work: Vec<Work>, options: Options) -> Job {
+fn start(ctx: &egui::Context, work: Vec<Work>, options: Options, request: Request) -> Job {
     let line = if let [one] = work.as_slice() { format!("Exporting {}…", name_of(&one.output)) } else { format!("Exporting {} C3D files…", work.len()) };
     let files = work.iter().map(|item| name_of(&item.source)).collect();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -188,7 +195,7 @@ fn start(ctx: &egui::Context, work: Vec<Work>, options: Options) -> Job {
         let _ = tx.send(done);
         wake.request_repaint();
     }).expect("start the export thread");
-    Job { files, rx, line, waiting: VecDeque::new(), done: Done::default() }
+    Job { request, files, rx, line, waiting: VecDeque::new(), done: Done::default() }
 }
 
 fn write(work: &Work, options: &Options) -> Result<(PathBuf, Report), String> {

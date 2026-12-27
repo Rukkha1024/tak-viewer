@@ -1,5 +1,7 @@
 
 use crate::ui::dock;
+use crate::model::action_source::{ActionSource, By, Via};
+use crate::ui::action_queue::widget_source;
 use crate::ui::graph::{self, Drawn, Lane, Look};
 use crate::ui::theme;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2};
@@ -263,6 +265,7 @@ fn multi_tag(painter: &egui::Painter, keys: &[graph::Key<'_>], left_out: usize, 
 /// What the user did on the floating graph this frame.
 #[derive(Default)]
 pub struct Out {
+    pub(crate) source: Option<ActionSource>,
     /// Clicked / dragged inside the graph: go to this frame.
     pub goto: Option<i64>,
     /// Marker graph, "패널로" button: the graph goes back to the GRAPH pane.
@@ -403,11 +406,11 @@ pub fn resize(kind: Kind, b: &mut GraphBox, area: Rect, edges: Edges, delta: Vec
 }
 
 /// Small square button next to the name tag. `icon` paints into the button's rectangle.
-fn button(ui: &mut Ui, painter: &egui::Painter, rect: Rect, id: Id, tip: &str, icon: impl FnOnce(&egui::Painter, Rect, Color32)) -> bool {
+fn button(ui: &mut Ui, painter: &egui::Painter, rect: Rect, id: Id, tip: &str, icon: impl FnOnce(&egui::Painter, Rect, Color32)) -> Option<ActionSource> {
     let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
     painter.rect_filled(rect, 3.0, Color32::from_white_alpha(if resp.hovered() { 70 } else { 36 }));
     icon(painter, rect, if resp.hovered() { theme::TAB_TEXT_ACTIVE } else { theme::TEXT });
-    resp.clicked()
+    resp.clicked().then(|| widget_source(&resp, Via::Button))
 }
 
 /// Window outline with its left strip filled: the GRAPH panel beside EXPLORER.
@@ -436,7 +439,7 @@ fn lanes_icon(p: &egui::Painter, r: Rect, color: Color32) {
 /// The plate graph's list of lanes under its "줄" button: header "보일 줄", a check box per lane
 /// the plate offers in its lane color, forces and moments apart. Returns the lanes to show when
 /// one was checked or unchecked; the last one shown cannot be unchecked.
-pub(super) fn lanes_list(ui: &mut Ui, shown: LaneSet, offer: LaneSet) -> Option<LaneSet> {
+pub(super) fn lanes_with_source(ui: &mut Ui, shown: LaneSet, offer: LaneSet) -> Option<(LaneSet, ActionSource)> {
     ui.set_min_width(96.0);
     ui.label(RichText::new("Graph Lanes").small().color(theme::TEXT_DIM));
     let mut out = None;
@@ -450,7 +453,7 @@ pub(super) fn lanes_list(ui: &mut Ui, shown: LaneSet, offer: LaneSet) -> Option<
         let resp = ui.checkbox(&mut on, RichText::new(name).color(color).strong());
         let resp = if last { resp.on_hover_text("줄이 하나는 있어야 해요") } else { resp };
         if resp.clicked() && !last {
-            out = Some(LaneSet(if on { shown.0 | 1 << k } else { shown.0 & !(1 << k) }));
+            out = Some((LaneSet(if on { shown.0 | 1 << k } else { shown.0 & !(1 << k) }), widget_source(&resp, Via::List)));
         }
     }
     out
@@ -547,8 +550,10 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
         let grab: Option<Vec2> = ui.data(|d| d.get_temp::<Option<Vec2>>(grab_id)).flatten();
         if let (Some(p), Some(grab)) = (tag.interact_pointer_pos(), grab) {
             move_to(kind, b, area, tag_size, p - grab);
+            out.source = Some(ActionSource::user(By::Mouse, Some(Via::Graph)));
         }
     } else if tag.double_clicked() {
+        out.source = Some(widget_source(&tag, Via::Graph));
         b.collapsed = !b.collapsed;
     } else {
         tag.on_hover_text("Drag to move. Double-click to fold.");
@@ -588,7 +593,10 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
         let fold = |ui: &mut Ui, r: Rect| button(ui, &painter, r, id.with("fold"), fold_tip, |p, r, color| fold_icon(p, r, color, open));
         let folded = match kind {
             Kind::Marker => {
-                out.to_panel = button(ui, &painter, rects[0], id.with("panel"), "Open in the Graph Panel", panel_icon);
+                if let Some(source) = button(ui, &painter, rects[0], id.with("panel"), "Open in the Graph Panel", panel_icon) {
+                    out.to_panel = true;
+                    out.source = Some(source);
+                }
                 fold(ui, rects[1])
             }
             Kind::Plate { shown, offer } => {
@@ -600,7 +608,10 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
                     ui.memory_mut(|m| m.toggle_popup(list_id));
                 }
                 let close_list = egui::popup::PopupCloseBehavior::CloseOnClickOutside;
-                out.lanes = egui::popup::popup_below_widget(ui, list_id, &resp, close_list, |ui| lanes_list(ui, shown, offer)).flatten();
+                if let Some((lanes, source)) = egui::popup::popup_below_widget(ui, list_id, &resp, close_list, |ui| lanes_with_source(ui, shown, offer)).flatten() {
+                    out.lanes = Some(lanes);
+                    out.source = Some(source);
+                }
                 if let Some(new) = out.lanes {
                     // The graph keeps its height and the lanes share it; only when it is lower
                     // than the new smallest height it grows to that.
@@ -610,11 +621,15 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
                     }
                 }
                 let folded = fold(ui, rects[1]);
-                out.close = button(ui, &painter, rects[2], id.with("close"), "Close this graph. 3D in the GRAPH list opens it again.", close_icon);
+                if let Some(source) = button(ui, &painter, rects[2], id.with("close"), "Close this graph. 3D in the GRAPH list opens it again.", close_icon) {
+                    out.close = true;
+                    out.source = Some(source);
+                }
                 folded
             }
         };
-        if folded {
+        if let Some(source) = folded {
+            out.source = Some(source);
             b.collapsed = !b.collapsed;
         }
     }
@@ -626,6 +641,7 @@ pub fn show(ui: &mut Ui, area: Rect, view_tag: Rect, slot: usize, kind: Kind, b:
             if resp.dragged() {
                 ui.ctx().set_cursor_icon(cursor);
                 resize(kind, b, area, edges, resp.drag_delta());
+                out.source = Some(ActionSource::user(By::Mouse, Some(Via::Graph)));
             }
         }
         if hot {

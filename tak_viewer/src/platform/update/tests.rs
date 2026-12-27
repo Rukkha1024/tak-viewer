@@ -1,5 +1,33 @@
 use super::*;
 
+impl Updater {
+    pub(crate) fn offer_for_test(dir: &Path) -> Self {
+        let plan = SourcePlan {
+            source: dir.to_owned(),
+            available: Available { old_head: String::new(), upstream: String::new(),
+                version: crate::platform::version::VERSION.into() },
+            target: RestartTarget::Windows(dir.join("absent.exe")),
+        };
+        Self { state: State::Ready(Plan::Source(plan)), open: true, ..Default::default() }
+    }
+
+    // Enter the real dialog before or just after Restart without starting an installer.
+    pub(crate) fn installed_for_test(dir: &Path, requested: bool) -> Self {
+        let path = dir.join("update.log");
+        Self {
+            state: State::Installed(Installed {
+                version: crate::platform::version::VERSION.into(),
+                target: RestartTarget::Windows(dir.join("absent.exe")),
+                log_file: std::sync::Arc::new(File::create_new(&path).unwrap()),
+                log: Some(path),
+            }),
+            open: !requested,
+            restart_requested: requested,
+            ..Default::default()
+        }
+    }
+}
+
 const MANIFEST: &str = "[workspace.package]\nversion = \"0.76.0\"";
 
 #[test]
@@ -31,6 +59,7 @@ struct GitFixture {
     no_network: bool,
     counts: Option<&'static str>,
     fetches: usize,
+    pulled: bool,
 }
 
 impl GitFixture {
@@ -54,7 +83,8 @@ impl GitFixture {
             ["rev-parse", "HEAD", "@{u}"] if self.counts.is_none() => "one\none",
             ["rev-parse", "HEAD", "@{u}"] => "one\ntwo",
             ["rev-list", "--left-right", "--count", "one...two"] => self.counts.unwrap(),
-            ["show", "two:Cargo.toml"] => MANIFEST,
+            ["show", "one:Cargo.toml" | "two:Cargo.toml"] if self.pulled => "[workspace.package]\nversion = \"999.0.0\"",
+            ["show", "one:Cargo.toml" | "two:Cargo.toml"] => MANIFEST,
             _ => panic!("unexpected Git command {args:?}"),
         };
         Ok(Some(result.to_owned()))
@@ -64,21 +94,29 @@ impl GitFixture {
 #[test]
 fn check_reports_latest_and_fast_forward_after_fetch() {
     let mut latest = GitFixture::default();
-    assert_eq!(check_git(|args| latest.run(args)), Ok(None));
+    let mut newest = String::new();
+    assert_eq!(check_git(|args| latest.run(args), &mut newest), Ok(None));
+    assert_eq!(newest, "0.76.0");
     assert_eq!(latest.fetches, 1);
+    latest.pulled = true;
+    assert_eq!(check_git(|args| latest.run(args), &mut String::new()).unwrap().unwrap().version, "999.0.0");
     let mut newer = GitFixture {
         counts: Some("0\t3"),
         ..Default::default()
     };
+    newer.pulled = true;
     assert_eq!(
-        check_git(|args| newer.run(args)),
+        check_git(|args| newer.run(args), &mut String::new()),
         Ok(Some(Available {
             old_head: "one".into(),
             upstream: "two".into(),
-            version: "0.76.0".into(),
+            version: "999.0.0".into(),
         }))
     );
     assert_eq!(newer.fetches, 1);
+    newer.pulled = false;
+    assert_eq!(check_git(|args| newer.run(args), &mut newest), Ok(None));
+    assert_eq!(newest, "0.76.0");
 }
 
 #[test]
@@ -106,7 +144,7 @@ fn local_changes_missing_upstream_and_missing_git_stop_before_fetch() {
             GIT_MISSING,
         ),
     ] {
-        assert_eq!(check_git(|args| fixture.run(args)), Err(expected));
+        assert_eq!(check_git(|args| fixture.run(args), &mut String::new()), Err(expected));
         assert_eq!(fixture.fetches, 0);
     }
 }
@@ -136,7 +174,7 @@ fn ahead_diverged_and_fetch_failure_are_distinct() {
             FETCH_FAILED,
         ),
     ] {
-        assert_eq!(check_git(|args| fixture.run(args)), Err(expected));
+        assert_eq!(check_git(|args| fixture.run(args), &mut String::new()), Err(expected));
         assert_eq!(fixture.fetches, 1);
     }
 }
@@ -348,9 +386,85 @@ fn windows_build_runs_the_quoted_batch_with_nopause() {
     let temp = tak_core::test_support::TempDir::new("update_batch");
     let source = temp.join("한글 소스 & checkout");
     fs::create_dir(&source).unwrap();
-    fs::write(source.join(WINDOWS_BATCH), b"@echo off\r\nif /I not \"%~1\"==\"/nopause\" exit /b 7\r\necho batch received nopause\r\n").unwrap();
+    fs::write(source.join(WINDOWS_BATCH), b"@echo off\r\nif not defined TAK_VIEWER_BUILD_UPDATED exit /b 8\r\nif /I not \"%~1\"==\"/nopause\" exit /b 7\r\necho batch received nopause\r\n").unwrap();
     let exe = temp.join("tak_viewer/target/release/tak_viewer.exe");
     let output = windows_build(&source, &exe).output().unwrap();
     assert!(output.status.success(), "{:?}", output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("batch received nopause"));
+}
+
+#[test]
+fn thirteen_approved_windows_match_every_drawn_word() {
+    use egui::{pos2, vec2, RawInput, Rect, Shape};
+    // Transcribed from update_window_texts.png. Only the running version varies.
+    let offer = format!("v99.0.0 is ready. You have v{}. Update now?", crate::platform::version::VERSION);
+    let retry = &["Update log", "updates/update-1.log", "Retry", "Check Again"][..];
+    let cases: [(&str, &str, &[&str]); 13] = [
+        ("ready", &offer, &["Update", "Not now"]),
+        ("download", "Downloading…", &[]),
+        ("restart", "v99.0.0 is installed. Restart now?", &["Restart", "Later"]),
+        ("offline", "The download did not finish. Check the internet and try again.", &[]),
+        ("missing", "The new version is not ready yet. Try again later.", &[]),
+        ("damaged", "The downloaded file is damaged. Your viewer was not changed.", retry),
+        ("swap", "The new viewer could not be put in place. Your viewer was not changed. See the update log.", retry),
+        ("readonly", "This folder cannot be changed. Move the viewer to another folder.", retry),
+        ("renamed", "Name this file tak_viewer.exe and try again.", &[]),
+        ("recovery", "The update failed. Check the viewer and see the update log.", retry),
+        ("busy", "Another viewer is updating. Try again later.", retry),
+        ("current", "The viewer version could not be checked. See the update log.", retry),
+        ("log", "The update log could not be saved.", &["Retry", "Check Again"]),
+    ];
+    for (name, body, controls) in cases {
+        let ctx = egui::Context::default();
+        let mut updater = Updater::default();
+        let preview = Preview::parse(name).unwrap();
+        let mut draw = || ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 600.))),
+            ..Default::default()
+        }, |ctx| {
+            assert!(updater.show(ctx, false, true, Some(preview)).is_none());
+        });
+        let _ = draw(); // egui measures the window on its first pass.
+        let output = draw();
+        let mut words = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut expected = vec!["Updates", body];
+        expected.extend_from_slice(controls);
+        words.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(words, expected, "{name}");
+        assert!(updater.worker.is_none());
+    }
+}
+
+#[test]
+fn release_logs_belong_to_exe_and_locks_refuse_hard_links() {
+    let root = tak_core::test_support::TempDir::new("updates_local");
+    let exe = root.join("tak_viewer.exe");
+    fs::write(&exe, b"viewer").unwrap();
+    let log_dir = root.join("updates");
+    let (path, file) = new_log(&log_dir).unwrap();
+    assert_eq!(path.parent(), Some(log_dir.as_path()));
+    drop(file);
+    let external = root.join("other");
+    fs::write(&external, b"keep").unwrap();
+    fs::hard_link(&external, root.join("install.lock")).unwrap();
+    assert!(install_lock(&exe).is_err());
+    assert_eq!(fs::read(&external).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_log_folder_and_dangling_lock_never_write_outside() {
+    use std::os::unix::fs::symlink;
+    let root = tak_core::test_support::TempDir::new("updates_link");
+    let other = tak_core::test_support::TempDir::new("outside");
+    let dir = root.join("updates");
+    symlink(other.as_ref(), &dir).unwrap();
+    assert!(new_log(&dir).is_err());
+    symlink(other.join("missing"), root.join("install.lock")).unwrap();
+    assert!(install_lock(&root.join("tak_viewer.exe")).is_err());
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
 }

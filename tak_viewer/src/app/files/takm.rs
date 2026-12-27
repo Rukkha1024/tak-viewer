@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use tak_core::edit::DocumentId;
-use tak_core::take_paths::file_name;
+use tak_core::take_paths::{file_name, file_size_mb as mb};
 use tak_core::takm;
 
 /// How long the result line stays in the status bar (s).
@@ -32,6 +32,7 @@ pub(in crate::app) enum End {
 
 /// A conversion running in the background.
 pub(in crate::app) struct Job {
+    request: crate::model::action_source::Request,
     pub(in crate::app) tak: PathBuf,
     had_source: bool,
     phase: Phase,
@@ -104,10 +105,6 @@ fn convert(tak: &Path) -> Outcome {
     }
 }
 
-fn mb(n: u64) -> String {
-    format!("{:.1} MB", n as f64 / 1e6)
-}
-
 impl TakViewerApp {
     /// Why `tak` cannot be saved as `.takm` now (plain Korean), Ok when it can. Disk is not
     /// looked at here (the thread does).
@@ -135,32 +132,43 @@ impl TakViewerApp {
     /// Save `tak` as `.takm` (COMMENTS pane button, `파일` menu, Explorer menu): starts the
     /// background conversion, or says why not in the status bar.
     pub(in crate::app) fn save_takm(&mut self, ctx: &egui::Context, tak: PathBuf) {
-        self.log_action("convert_request", "Save as .takm", || serde_json::json!({"file": action_queue::path_text(&tak)}));
+        let request = self.action_request("convert_request", "Save as .takm", || serde_json::json!({"file": action_queue::path_text(&tak)}));
+        if !self.begin_takm(ctx, tak, &request) {
+            self.action_log.result(&request, "convert_result", "Conversion refused", ||
+                serde_json::json!({"outcome":self.takm_note.as_ref().map(|note| &note.0)}));
+        }
+    }
+
+    fn begin_takm(&mut self, ctx: &egui::Context, tak: PathBuf, ticket: &crate::model::action_source::Request) -> bool {
         if self.progress_job.is_some() {
             self.takm_note = Some(("진행 상태를 저장 중이에요. 저장이 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
-            return;
+            return false;
         }
         let now = ctx.input(|i| i.time);
         let tak = match self.takm_allowed(Some(&tak)) {
             Ok(t) => t,
             Err(why) => {
                 self.takm_note = Some((why, now));
-                return;
+                return false;
             }
         };
         if remote_ui::is_remote_key(&tak) {
-            if let Some(slot)=self.views.iter().position(|view|view.path()==Some(tak.as_path())) {self.save_remote(ctx,slot,false);}
-            return;
+            if let Some(slot)=self.views.iter().position(|view|view.path()==Some(tak.as_path())) {
+                self.with_result(ticket, |app| app.save_remote(ctx,slot,false));
+                return self.remote_saving(slot);
+            }
+            return false;
         }
         let identities = self.takm_known_identities();
         if let Err(reason) = self.takm_source_ready(&tak, &identities) {
             self.takm_note = Some((reason, now));
-            return;
+            return false;
         }
         let locations = self.takm_locations(&tak, &identities);
         self.takm_note = None;
-        self.takm_job = Some(Job { tak, had_source: !locations.is_empty(), phase: Phase::Prepare, identities, resolving: None, waiting: None });
+        self.takm_job = Some(Job { request: ticket.clone(), tak, had_source: !locations.is_empty(), phase: Phase::Prepare, identities, resolving: None, waiting: None });
         self.poll_takm(ctx);
+        true
     }
 
     /// Status bar words while a conversion runs.
@@ -177,7 +185,19 @@ impl TakViewerApp {
     /// Complete conversion and the staged marker read before touching any live view. `None` = it
     /// goes on, or nothing is converted.
     pub(in crate::app) fn poll_takm(&mut self, ctx: &egui::Context) -> Option<End> {
-        let mut job = self.takm_job.take()?;
+        let Some(job) = self.takm_job.take() else { return None };
+        let request = job.request.clone();
+        self.with_result(&request, |app| {
+            let end = app.advance_conversion(ctx, job);
+            if app.takm_job.is_none() {
+                app.log_action("convert_result", "Finished TAKM conversion", ||
+                    serde_json::json!({"outcome":app.takm_note.as_ref().map(|note| &note.0)}));
+            }
+            end
+        })
+    }
+
+    fn advance_conversion(&mut self, ctx: &egui::Context, mut job: Job) -> Option<End> {
         let now = ctx.input(|input| input.time);
         // A staged read only polls its own receiver. Hidden tabs and the filesystem are
         // untouched on every waiting frame; full preflight runs on arrivals/topology changes.
@@ -245,7 +265,7 @@ impl TakViewerApp {
             return self.takm_refused(reason, now);
         }
         if matches!(job.phase, Phase::Prepare) {
-            if !locations.is_empty() && !self.allow_takm_batch(&locations, &takm::path_for(&job.tak, None), &job.identities, false) { return Some(End::Refused(String::new())); }
+            if !locations.is_empty() && !self.allow_takm_batch(&locations, &takm::path_for(&job.tak, None), &job.identities) { return Some(End::Refused(String::new())); }
             job.had_source |= !locations.is_empty();
             let source = job.tak.clone();
             #[cfg(test)] let gate = self.takm_gate.take();
@@ -259,7 +279,7 @@ impl TakViewerApp {
         let Phase::Read { out, line, exists, view } = &mut job.phase else { unreachable!() };
         let end = Some(if *exists { End::Exists } else { End::Made });
         if locations.is_empty() { self.takm_note = Some((line.clone(), now)); return end; }
-        if !self.allow_takm_batch(&locations, out, &job.identities, false) { return Some(End::Refused(String::new())); }
+        if !self.allow_takm_batch(&locations, out, &job.identities) { return Some(End::Refused(String::new())); }
         if self.save_destination_reserved(out) {
             return self.takm_refused("이 파일을 저장 중이에요. 끝난 뒤 다시 바꿔 주세요.".into(), now);
         }
@@ -395,7 +415,7 @@ impl TakViewerApp {
             if view.marker_dirty() || view.comments.pending > 0 || view.comments.failed.is_some()
                 || view.edit_refresh.is_some() || self.takm_ui_busy(location)
                 || view.document_id().is_some_and(|id| self.overlay_marker_ui.get(&id).is_some_and(marker_edit::MarkerUi::has_pending_work)) {
-                return Err("편집이나 저장이 아직 끝나지 않았어요. Ctrl+S로 편집을 저장한 뒤 .takm으로 바꿔 주세요.".into());
+                return Err(concat!("편집이나 저장이 아직 끝나지 않았어요. ", command_key!(), "+S로 편집을 저장한 뒤 .takm으로 바꿔 주세요.").into());
             }
             if view.loading.is_some() || view.remote_loading.is_some() || view.waiting_shared_path().is_some() || view.data.is_none() {
                 return Err("TAK를 읽는 중이에요. 다 읽은 뒤 .takm으로 바꿔 주세요.".into());
@@ -404,9 +424,8 @@ impl TakViewerApp {
         Ok(())
     }
 
-    /// Staging counts displayed and pending sources together; a history swap can use its
-    /// final set because retained Views swap atomically without starting another reader.
-    fn allow_takm_batch(&mut self, locations: &[Location], out: &Path, identities: &Identities, replacing: bool) -> bool {
+    /// Conversion and history both switch all affected primaries together, keeping overlays.
+    fn allow_takm_batch(&mut self, locations: &[Location], out: &Path, identities: &Identities) -> bool {
         if locations.iter().any(|&location| self.takm_view(location).is_some_and(|view| {
             view.overlay_owners().filter_map(View::shared_target).any(|path| same_path(&path, out, identities))
                 || view.overlay_loads.iter().flatten().any(|load| same_path(&load.path, out, identities))
@@ -418,12 +437,7 @@ impl TakViewerApp {
         let mut files = HashSet::new();
         for location in self.takm_live_locations() {
             let Some(view) = self.takm_view(location) else { continue };
-            if !replacing || !removed.contains(&location) {
-                if let Some(path) = view.path() { files.insert(path_identity(path, identities)); }
-                if let Some(path) = view.shared_target() { files.insert(path_identity(&path, identities)); }
-            }
-            for path in view.overlay_paths() { files.insert(path_identity(path, identities)); }
-            for path in view.overlay_owners().filter_map(View::shared_target) { files.insert(path_identity(&path, identities)); }
+            Self::count_view_files(view, &mut files, removed.contains(&location), |path| path_identity(path, identities));
         }
         files.insert(path_identity(out, identities));
         if files.len() <= MAX_OPEN_FILES { return true; }
@@ -443,7 +457,8 @@ impl TakViewerApp {
             return true;
         }
         if self.takm_job.is_some() || self.save_destination_reserved(out) { return true; }
-        self.takm_job = Some(Job { tak: tak.to_path_buf(), had_source: true, phase: Phase::Read { out: out.to_path_buf(), line: format!("Opened {}.", file_name(out)), exists: true, view: None }, identities, resolving: None, waiting: None });
+        let request = self.action_request("convert_request", "Switch to TAKM", || serde_json::json!({"file":action_queue::path_text(tak)}));
+        self.takm_job = Some(Job { request, tak: tak.to_path_buf(), had_source: true, phase: Phase::Read { out: out.to_path_buf(), line: format!("Opened {}.", file_name(out)), exists: true, view: None }, identities, resolving: None, waiting: None });
         self.poll_takm(ctx);
         true
     }
@@ -475,6 +490,7 @@ impl TakViewerApp {
             incoming.fresh = false;
             // Never drawn, or nothing in it to fit: the camera is not one of this file yet.
             incoming.fit_pending = old.fit_pending;
+            incoming.fit_source = old.fit_source.clone();
             incoming.preview_fit = old.preview_fit;
             incoming.overlays = std::mem::take(&mut old.overlays);
             incoming.overlay_loads = std::mem::take(&mut old.overlay_loads);
@@ -511,7 +527,7 @@ impl TakViewerApp {
 
     /// Undo removes all affected primaries together. A surviving overlay or unaffected
     /// primary keeps the document alive; otherwise ask once for the last dirty document.
-    pub(in crate::app) fn guard_takm_batch(&mut self, batch: &SharedBatch, redo: bool) -> bool {
+    pub(in crate::app) fn guard_takm_batch(&mut self, batch: &SharedBatch, redo: bool, skipped: usize) -> bool {
         if self.dirty_prompt.is_some() { return true; }
         let Ok(batch) = batch.lock() else { return true };
         let removed: HashSet<_> = batch.occurrences.iter().map(|entry| entry.location).collect();
@@ -537,7 +553,7 @@ impl TakViewerApp {
                     self.switch_layout_tab_internal(tab);
                 }
                 self.observe(false);
-                return self.guard_primary_dirty(entry.location.slot, marker_edit::PendingTransition::Undo { redo });
+                return self.guard_primary_dirty(entry.location.slot, marker_edit::PendingTransition::Undo { redo, skipped });
             }
         }
         let mut identities = batch.identities.clone();
@@ -545,7 +561,7 @@ impl TakViewerApp {
         let targets: Vec<_> = batch.occurrences.iter().filter_map(|entry| entry.other.shared_target()).collect();
         // Include each destination, since a save may have renamed one retained side.
         for target in &targets {
-            if !self.allow_takm_batch(&removed.iter().copied().collect::<Vec<_>>(), target, &identities, true) { return true; }
+            if !self.allow_takm_batch(&removed.iter().copied().collect::<Vec<_>>(), target, &identities) { return true; }
         }
         false
     }

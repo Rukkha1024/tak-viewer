@@ -71,6 +71,35 @@ fn save_deleted_marker(view: &mut View, path: &Path) -> (views::EditSession, Edi
 }
 
 #[test]
+fn review_d7c_hand_retry_keeps_displayed_stamp_until_success() {
+    let dir = comment_dir("hand_retry_stamp");
+    let a = dir.join("a.takm");
+    let b = dir.join("b.takm");
+    make_takm(&a);
+    std::fs::write(&b, b"").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = opened(&ctx, &a);
+    let original = app.views[0].source_stamp.clone().unwrap();
+    app.open(&ctx, b.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.views[0].loading.is_some() {
+        assert!(Instant::now() < deadline);
+        app.poll_loads(&ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(app.error.take().is_some());
+    assert_eq!(app.views[0].path(), Some(a.as_path()));
+    let kept = Arc::ptr_eq(&original, app.views[0].source_stamp.as_ref().unwrap());
+    std::fs::copy(&a, &b).unwrap();
+    app.open(&ctx, b.clone());
+    assert!(app.views[0].loading.is_some(), "manual retry must read again");
+    wait(&ctx, &mut app, |app| !app.views[0].busy());
+    assert_eq!(app.views[0].path(), Some(b.as_path()));
+    assert_eq!(app.views[0].bound_identity(&b), Some(b.canonicalize().unwrap()));
+    assert!(kept, "failed replacement changed the displayed source stamp");
+}
+
+#[test]
 fn fresh_open_reads_external_marker_and_comment_changes_then_reconciles_closed_aliases() {
     let _dir_guard = comment_dir("fresh_external_changes");
     let dir = _dir_guard.to_path_buf();

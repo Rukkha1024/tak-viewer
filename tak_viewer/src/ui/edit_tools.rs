@@ -1,6 +1,8 @@
 //! Independent Edit Tools pane. The caller owns state, dispatch, and undo.
 
 use super::theme;
+use super::action_queue::{widget_source, text_source};
+use crate::model::action_source::{ActionSource, Via};
 use eframe::egui::{self, RichText, Ui};
 use tak_core::edit::fill::{FillMethod, DEFAULT_MAX_GAP_FRAMES};
 use tak_core::edit::smooth::DEFAULT_UI_CUTOFF_HZ;
@@ -166,7 +168,7 @@ fn smooth_buttons(state: &EditToolsState) -> [ToolButton<'_>; 3] {
     [
         ("Smooth Selection", Some("X"), SmoothScope::SelectedRange),
         ("Smooth Track", None, SmoothScope::SelectedTracksAllFrames),
-        ("Smooth All Tracks", Some("Ctrl+Alt+X"), SmoothScope::AllTracksAllFrames),
+        ("Smooth All Tracks", Some(concat!(command_key!(), "+Alt+X")), SmoothScope::AllTracksAllFrames),
     ].map(|(name, shortcut, scope)| ToolButton {
         name, shortcut, reason: state.smooth_reason(scope),
         action: EditToolsAction::Smooth(scope),
@@ -177,7 +179,7 @@ fn tool_buttons(
     ui: &mut Ui,
     buttons: [ToolButton<'_>; 3],
     size: egui::Vec2,
-    action: &mut Option<EditToolsAction>,
+    action: &mut Option<(EditToolsAction, ActionSource)>,
 ) {
     for button in buttons {
         let response = ui.add_enabled(
@@ -185,7 +187,7 @@ fn tool_buttons(
             egui::Button::new(RichText::new(button.name).size(11.0)).min_size(size),
         );
         if response.clicked() {
-            *action = Some(button.action);
+            *action = Some((button.action, widget_source(&response, Via::Button)));
         }
         if let Some(why) = button.reason {
             response.on_disabled_hover_ui(|ui| {
@@ -200,7 +202,7 @@ fn tool_buttons(
     }
 }
 
-fn tool_row(ui: &mut Ui, buttons: [ToolButton<'_>; 3], action: &mut Option<EditToolsAction>) {
+fn tool_row(ui: &mut Ui, buttons: [ToolButton<'_>; 3], action: &mut Option<(EditToolsAction, ActionSource)>) {
     let width = ui.available_width();
     if width < 330.0 {
         tool_buttons(ui, buttons, egui::vec2(width, 32.0), action);
@@ -212,7 +214,7 @@ fn tool_row(ui: &mut Ui, buttons: [ToolButton<'_>; 3], action: &mut Option<EditT
 
 pub(crate) const MODEL_UNAVAILABLE: &str = "Model Based · 마커 모델로 위치를 계산하는 기능이 없어요.";
 
-fn interpolation_picker(ui: &mut Ui, state: &EditToolsState, width: f32, action: &mut Option<EditToolsAction>) {
+fn interpolation_picker(ui: &mut Ui, state: &EditToolsState, width: f32, action: &mut Option<(EditToolsAction, ActionSource)>) {
     egui::ComboBox::from_id_salt("fill_interpolation")
         .selected_text(match state.interpolation {
             FillMethod::Constant => "Constant",
@@ -229,22 +231,26 @@ fn interpolation_picker(ui: &mut Ui, state: &EditToolsState, width: f32, action:
                 (FillMethod::Cubic, "Cubic"),
                 (FillMethod::PatternBased, "Pattern Based"),
             ] {
-                if ui.selectable_label(state.interpolation == method, name).clicked() {
-                    *action = Some(EditToolsAction::SetInterpolation(method));
+                let response = ui.selectable_label(state.interpolation == method, name);
+                if response.clicked() {
+                    *action = Some((EditToolsAction::SetInterpolation(method), widget_source(&response, Via::Menu)));
                 }
             }
             ui.add_enabled(false, egui::SelectableLabel::new(false, "Model Based"))
-                .on_disabled_hover_text(format!("Ctrl+Shift+C · {MODEL_UNAVAILABLE}"));
+                .on_disabled_hover_text(format!("{key}+Shift+C · {MODEL_UNAVAILABLE}", key = command_key!()));
         });
 }
 
-fn value_field(ui: &mut Ui, value: &str, width: f32) -> Option<String> {
+fn value_field(ui: &mut Ui, gap: bool, value: &str, width: f32) -> Option<(String, ActionSource)> {
     let mut value = value.to_owned();
-    ui.add(egui::TextEdit::singleline(&mut value)
+    let response = ui.add(egui::TextEdit::singleline(&mut value)
         .font(egui::FontId::proportional(12.0))
         .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
-        .desired_width(width))
-        .changed().then_some(value)
+        .desired_width(width));
+    if response.has_focus() {
+        crate::model::action_source::PanelDraw::visible(ui.ctx(), ("number", gap));
+    }
+    response.changed().then(|| (value, text_source(&response)))
 }
 
 fn target_text(state: &EditToolsState) -> String {
@@ -312,15 +318,15 @@ fn target_label(ui: &mut Ui, state: &EditToolsState, compact: bool) {
 }
 
 /// Keep a short layout for the wide dock above the graph.
-fn show_compact(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> {
+fn show_compact(ui: &mut Ui, state: &EditToolsState) -> Option<(EditToolsAction, ActionSource)> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Fill Gaps").strong());
         ui.label("Interpolation");
         interpolation_picker(ui, state, 112.0, &mut action);
         ui.label("Max. Gap Size");
-        if let Some(value) = value_field(ui, &state.max_gap, 42.0) {
-            action = Some(EditToolsAction::SetMaxGap(value));
+        if let Some((value, source)) = value_field(ui, true, &state.max_gap, 42.0) {
+            action = Some((EditToolsAction::SetMaxGap(value), source));
         }
         ui.label("Fill Target").on_hover_text(FILL_TARGET_HELP);
         ui.scope(|ui| {
@@ -332,8 +338,8 @@ fn show_compact(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> 
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Smooth").strong());
         ui.label("Max. Freq (Hz)");
-        if let Some(value) = value_field(ui, &state.max_frequency, 48.0) {
-            action = Some(EditToolsAction::SetMaxFrequency(value));
+        if let Some((value, source)) = value_field(ui, false, &state.max_frequency, 48.0) {
+            action = Some((EditToolsAction::SetMaxFrequency(value), source));
         }
         tool_buttons(ui, smooth_buttons(state), egui::Vec2::ZERO, &mut action);
     });
@@ -356,7 +362,7 @@ fn group_title(ui: &mut Ui, title: &str) -> f32 {
     (width * 0.43).clamp(70.0, 144.0)
 }
 
-fn show_standard(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> {
+fn show_standard(ui: &mut Ui, state: &EditToolsState) -> Option<(EditToolsAction, ActionSource)> {
     let mut action = None;
     ui.spacing_mut().item_spacing.x = 8.0;
     ui.spacing_mut().interact_size.y = 24.0;
@@ -368,8 +374,8 @@ fn show_standard(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction>
         let label_width = group_title(ui, "Settings");
         ui.horizontal(|ui| {
             settings_label(ui, label_width, "Max. Gap Size");
-            if let Some(value) = value_field(ui, &state.max_gap, ui.available_width()) {
-                action = Some(EditToolsAction::SetMaxGap(value));
+            if let Some((value, source)) = value_field(ui, true, &state.max_gap, ui.available_width()) {
+                action = Some((EditToolsAction::SetMaxGap(value), source));
             }
         });
         ui.horizontal(|ui| {
@@ -392,8 +398,8 @@ fn show_standard(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction>
         let label_width = group_title(ui, "Filter Cutoff Frequency");
         ui.horizontal(|ui| {
             settings_label(ui, label_width, "Max. Freq (Hz)");
-            if let Some(value) = value_field(ui, &state.max_frequency, ui.available_width()) {
-                action = Some(EditToolsAction::SetMaxFrequency(value));
+            if let Some((value, source)) = value_field(ui, false, &state.max_frequency, ui.available_width()) {
+                action = Some((EditToolsAction::SetMaxFrequency(value), source));
             }
         });
     });
@@ -401,7 +407,7 @@ fn show_standard(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction>
 }
 
 /// Draw the pane and return at most one user action. Execution happens in the caller.
-pub fn show(ui: &mut Ui, state: &EditToolsState) -> Option<EditToolsAction> {
+pub(crate) fn show(ui: &mut Ui, state: &EditToolsState) -> Option<(EditToolsAction, ActionSource)> {
     if ui.available_width() >= 740.0 {
         return show_compact(ui, state);
     }
@@ -445,7 +451,7 @@ mod tests {
         let mut action = None;
         let output = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                action = show(ui, state);
+                action = show(ui, state).map(|(action, _)| action);
             });
         });
         (output, action)

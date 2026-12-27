@@ -1,8 +1,11 @@
 //! Explorer menu words, applicability, and shared painting. Callers own the row actions.
 
+use super::{ActionSource, Via, widget_source};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Response, Sense, Ui};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::storage::ssh::RemoteLocation;
+use crate::storage::workspace::{self, Workspace};
 use crate::ui::explorer::{ACTIVE_SEL_BG, FG, FG_DIM, SIDEBAR_BG};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +41,7 @@ impl Menu {
         self.0.push(Item::Action(word.into(), key, action));
     }
 
-    fn paint(self, ui: &mut Ui, preview: bool) -> Option<Command> {
+    fn paint(self, ui: &mut Ui, preview: bool) -> Option<(ActionSource, Command)> {
         let width = self.1;
         ui.set_width(width);
         let spacing = ui.spacing_mut();
@@ -94,7 +97,7 @@ impl Menu {
                         response.clone().on_hover_text(word);
                     }
                     if response.clicked() {
-                        action = Some(command);
+                        action = Some((widget_source(&response, Via::ContextMenu), command));
                         ui.close_menu();
                     }
                 }
@@ -257,6 +260,53 @@ pub fn may_write(path: &Path) -> bool {
     !path.components().any(|part| part.as_os_str().eq_ignore_ascii_case("input"))
 }
 
+/// Match the server helper's write_paths even when the viewer runs on a different OS.
+fn remote_may_write(path: &str, windows: bool) -> bool {
+    !path.split(|c| c == '/' || (windows && c == '\\')).any(|part| {
+        let part = if windows { part.trim_end_matches([' ', '.']) } else { part };
+        part.eq_ignore_ascii_case("input")
+    })
+}
+
+/// Menu counts and dispatch use the same candidates in display order. Checking
+/// resolved paths and existing siblings stays on the conversion worker.
+#[derive(Default)]
+pub struct Conversions {
+    pub local: Vec<PathBuf>,
+    pub remote: Vec<RemoteLocation>,
+}
+
+impl Conversions {
+    pub fn len(&self) -> usize { self.local.len() + self.remote.len() }
+
+    pub fn workspace(ws: &Workspace, paths: &[PathBuf]) -> Self {
+        Self::ready(paths.iter().filter_map(|path| {
+            if !workspace::is_remote_root_key(path) { return Some((path.as_path(), None, false)); }
+            let (root, location) = workspace::remote_address(path)?;
+            ws.remote_connected(&location.host).then_some((path.as_path(), Some(location), root.platform == "windows"))
+        }))
+    }
+
+    pub fn editors<'a>(entries: impl Iterator<Item = &'a super::open_editors::Entry>) -> Self {
+        Self::ready(entries.filter(|e| e.connected && !e.loading).map(|e| (e.path.as_path(), e.remote.clone(), e.remote_windows)))
+    }
+
+    fn ready<'a>(rows: impl Iterator<Item = (&'a Path, Option<RemoteLocation>, bool)>) -> Self {
+        let mut batch = Self::default();
+        let mut local = std::collections::HashSet::new();
+        let mut remote = std::collections::HashSet::new();
+        for (path, location, windows) in rows {
+            if let Some(loc) = location {
+                if !take(Path::new(&loc.path)) || !remote_may_write(&loc.path, windows) { continue; }
+                if remote.insert(loc.clone()) { batch.remote.push(loc); }
+            } else if take(path) && may_write(path) && local.insert(path) {
+                batch.local.push(path.to_owned());
+            }
+        }
+        batch
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Section { Workspace, Editors, Ssh }
 
@@ -289,7 +339,7 @@ pub fn matches_preview(section: Section, name: &str) -> bool {
     preview(section).and_then(|names| names.last()).is_some_and(|row| row.eq_ignore_ascii_case(name))
 }
 
-pub fn popup(ui: &Ui, row: &Response, section: Section, preview: bool, contents: impl Fn() -> Menu) -> Option<Command> {
+pub fn popup(ui: &Ui, row: &Response, section: Section, preview: bool, contents: impl Fn() -> Menu) -> Option<(ActionSource, Command)> {
     let mut action = None;
     let mut painted = false;
     row.context_menu(|ui| {
@@ -346,6 +396,26 @@ mod tests {
             Item::Progress => "Set Progress".into(),
             Item::Separator => "—".into(),
         }).collect()
+    }
+
+    #[test]
+    fn v2a_03_workspace_menu_counts_only_ready_takes() {
+        use super::super::{file_menu, ExplorerState, MenuOptions, Rows, Workspace};
+        use crate::storage::workspace::RemoteRoot;
+        use std::path::PathBuf;
+        let root = RemoteRoot { alias: "offline".into(), path: "/data".into(), platform: "linux".into() }.key();
+        let mut files: Vec<PathBuf> = (1..=3).map(|i| format!("local{i}.tak").into()).collect();
+        files.extend([root.join("4.tak"), root.join("5.tak"), "input/keep.tak".into(), "done.takm".into(), "skip.c3d".into()]);
+        let mut state = ExplorerState::default();
+        state.selection.all(&files);
+        state.rows = Some(std::sync::Arc::new(Rows {
+            key: Default::default(), rows: vec![], indices: Default::default(),
+            positions: files.iter().cloned().enumerate().map(|(n, p)| (p, n)).collect(), files,
+        }));
+        let options = MenuOptions { overlay: false, beside: false, open_files: &[], scoped: None };
+        let ws = Workspace::new(egui::Context::default());
+        let menu = file_menu(&state, &ws, Path::new("local1.tak"), &options);
+        assert!(labels(menu).iter().any(|s| s == "Save 3 TAK as .takm"));
     }
 
     #[test]

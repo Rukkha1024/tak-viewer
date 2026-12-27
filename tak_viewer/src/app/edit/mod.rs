@@ -3,7 +3,10 @@ mod actions;
 pub(crate) mod bench;
 mod dirty;
 pub(crate) mod label_shot;
+mod live;
 mod markersets;
+mod record;
+use record::Dispatch;
 mod panes;
 mod pattern;
 mod run;
@@ -52,7 +55,9 @@ pub(super) struct MarkerUi {
     pub(super) labeling: LabelingState,
     pub(super) tools: EditToolsState,
     job: Option<MarkerJob>,
+    edit_ticket: Option<history::action_log::Request>,
     save: Option<SaveJob>,
+    pub(super) save_ticket: Option<crate::platform::control::Ticket>,
     save_started: Option<Instant>,
     detached_job_selection: bool,
 }
@@ -85,12 +90,15 @@ impl MarkerUi {
         self.save.is_some()
     }
     pub(super) fn bind_file(&mut self, file_id: usize) { self.file_id = file_id; }
-    fn discard_work(&mut self) {
+    fn discard_work(&mut self, log: &history::action_log::ActionLog) {
+        self.fail_edit(log, "discarded");
         drop_later(self.job.take());
         if let Some(SaveJob::Running { cancelled, .. }) = &self.save {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
+        if let Some(job) = &self.save { job.log_discard(log); }
         drop_later(self.save.take());
+        self.save_ticket = None;
         self.save_started = None;
     }
 
@@ -101,7 +109,9 @@ impl MarkerUi {
         let moved_job = self.job.is_some();
         target.file_id = target_file_id;
         target.job = self.job.take();
+        target.edit_ticket = self.edit_ticket.take();
         target.save = self.save.take();
+        target.save_ticket = self.save_ticket.take();
         target.save_started = self.save_started.take();
         target.detached_job_selection = moved_job || self.detached_job_selection;
         self.detached_job_selection = false;

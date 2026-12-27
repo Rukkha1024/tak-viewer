@@ -8,6 +8,7 @@ pub mod lanes;
 pub(crate) mod tracks;
 
 pub use self::curves::{end_frame, start_frame, Drawn, Pair};
+pub(super) use self::decorations::frame_step;
 #[cfg(test)]
 pub use self::curves::Drew;
 #[cfg(test)]
@@ -256,6 +257,16 @@ fn decimals((lo, hi): (f64, f64)) -> usize {
 fn value_text(value: f64, decimals: usize, unit: &str) -> String {
     let gap = if matches!(unit, "" | "°") { "" } else { " " };
     format!("{value:.decimals$}{gap}{unit}")
+}
+
+fn sample_text(drawn: &Drawn, value: f64, digits: usize, unit: &str, hover: bool) -> String {
+    if drawn.signal.is_none() && !drawn.names.is_empty() && (hover || digits == 2) {
+        // Undo the lane's f64 scale for display only. Capture starts with f32 metres.
+        let mm = tak_core::view_data::capture_mm((value / 1000.0) as f32);
+        value_text(mm, 2, unit)
+    } else {
+        value_text(value, digits, unit)
+    }
 }
 
 /// The recorded sample at `frame`, not a thinned point. None in a gap.
@@ -667,7 +678,7 @@ fn show_one(
     if pane { follow(ui.ctx(), id, (first, last), frame); }
     paint(ui, &place, &input, drawn, &Picture {
         flow: None,
-        extent: id, take: (first, last), frame, lanes, gaps, turns: &[], look, spans,
+        extent: id, take: (first, last), frame, lanes, gaps: &[gaps], turns: &[], look, spans,
         range: range.map(|range| *range), zoom: value_zoom.as_deref(), value_outside: false,
     });
     input.goto
@@ -679,6 +690,24 @@ pub(crate) struct Input {
     pub goto: Option<i64>,
     pub resp: egui::Response,
     value_drag_lane: Option<usize>,
+}
+
+// egui counts clicks across widgets. Each plot and the time strip own their own pair,
+// even when they share an extent. A click elsewhere breaks the pair.
+fn reset_click(ui: &Ui, cell: Id, resp: &egui::Response, can_seek: bool, nav: Rect) -> bool {
+    if !ui.input(|i| i.pointer.any_click()) { return false; }
+    let key = cell.with(("time_click", ui.ctx().viewport_id()));
+    let previous = ui.data_mut(|d| d.remove_temp::<(f64, Pos2, bool)>(key));
+    if !can_seek || !resp.clicked_by(egui::PointerButton::Primary) { return false; }
+    let Some(pos) = resp.interact_pointer_pos() else { return false };
+    let now = ui.input(|i| i.time);
+    // Floating graphs use one response for both the plot and its strip.
+    let strip = nav.is_positive() && nav.contains(pos);
+    let paired = previous.is_some_and(|(time, at, was_strip)| strip == was_strip && ui.ctx().options(|o| {
+        now - time < o.input_options.max_double_click_delay && at.distance(pos) <= o.input_options.max_click_dist
+    }));
+    if !paired { ui.data_mut(|d| d.insert_temp(key, (now, pos, strip))); }
+    paired
 }
 
 /// Mouse on one graph: updates the extent, the yellow range and the value zoom, paints nothing.
@@ -755,9 +784,10 @@ pub(crate) fn input(
         } else { plot };
         select_drag(ui, &resp, cell, input_plot, RangeDragAxis::Any, |x| f_of(x, &vr).round().clamp(first as f64, last as f64) as i64, first, last, range)
     });
-    if navigation.is_none() && !selecting && resp.double_clicked() {
+    let can_seek = navigation.is_none() && !selecting;
+    if reset_click(ui, cell, &resp, can_seek, nav) {
         vr = full;
-    } else if navigation.is_none() && !selecting && (resp.clicked_by(egui::PointerButton::Primary) || (!range_press && resp.dragged_by(egui::PointerButton::Primary))) {
+    } else if can_seek && (resp.clicked_by(egui::PointerButton::Primary) || (!range_press && resp.dragged_by(egui::PointerButton::Primary))) {
         if let Some(p) = resp.interact_pointer_pos() {
             goto = Some(scrub(f_of(p.x, &vr), vr, (first, last), hold.is_some()));
         }
@@ -781,7 +811,8 @@ pub(crate) struct Picture<'a> {
     pub take: (i64, i64),
     pub frame: i64,
     pub lanes: &'a [Lane],
-    pub gaps: &'a [(i64, i64)],
+    /// Each sorted list paints into the same opaque band. Keep the work bounded by plot width.
+    pub gaps: &'a [&'a [(i64, i64)]],
     /// First and last frame of the turns of a walk (COM cell): a gray band behind the curves.
     pub turns: &'a [(i64, i64)],
     pub look: &'a Look,
@@ -1181,9 +1212,12 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, drawn: &mut Drawn
     }
     let gap_y = if range.is_none() { (nav.top() + 2.0)..=(nav.bottom() - 2.0) }
         else { (plot.bottom() - GAP_BAR_H).max(plot.top())..=plot.bottom() };
-    nav_gap_spans(gaps, vr, plot, |left, right| {
-        painter.rect_filled(Rect::from_x_y_ranges(left..=right, gap_y.clone()), 0.0, theme::NAV_GAP);
-    });
+    for &list in gaps {
+        if list.is_empty() { continue; }
+        nav_gap_spans(list, vr, plot, |left, right| {
+            painter.rect_filled(Rect::from_x_y_ranges(left..=right, gap_y.clone()), 0.0, theme::NAV_GAP);
+        });
+    }
     if nav.is_positive() {
         paint_nav_ticks(&painter, place, &drawn.decorations, vr, range.flatten());
     }
@@ -1223,7 +1257,7 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, drawn: &mut Drawn
             let value = (0..lanes.len()).find(|&li| lane_rect(li).contains(p)).and_then(|li| {
                 let (_, curve) = curves_in(drawn, li, shown).into_iter().find(|(x, _)| *x == c)?;
                 let [frame, value] = hover_sample(curve, p, &maps[li]?)?;
-                Some(format!("  {} · {frame:.0}", value_text(value, decimals(ranges[li]), lanes[li].unit)))
+                Some(format!("  {} · {frame:.0}", sample_text(drawn, value, decimals(ranges[li]), lanes[li].unit, true)))
             }).unwrap_or_default();
             let galley = painter.layout_no_wrap(format!("{name}{value}"), FontId::proportional(HOVER_FONT), theme::HUD_TEXT);
             let at = hover_text_at(p, galley.size(), plot);
@@ -1298,7 +1332,7 @@ impl Strip {
 fn values_at(drawn: &Drawn, lanes: &[Lane], li: usize, frame: i64, digits: usize, unit: &str, own_shown: bool) -> Vec<(String, Color32)> {
     let lane = |curve: usize| if curve == 0 { lanes.get(li) } else { drawn.more.get(curve - 1)?.get(li) };
     let value = |curve: usize, unit: &str| Some(match sample_at(&lane(curve)?.runs, frame) {
-        Some(value) => value_text(value, digits, unit),
+        Some(value) => sample_text(drawn, value, digits, unit, false),
         None => "—".to_owned(),
     });
     let per_marker = if drawn.axes_in_one_lane { 3 } else { 1 };

@@ -2,6 +2,155 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn d9_each_legacy_packet_matches_v0_123_0() {
+    // v0.123.0 platform/control/request.rs in declaration order. Its reader denies unknown fields.
+    for (input, kind) in [
+        (json!({}), "read"), (json!({"lookup":true}), "read"),
+        (json!({"frame":12}), "view"), (json!({"select":"A,B"}), "view"),
+        (json!({"select":""}), "view"), (json!({"range":[1,9]}), "view"),
+        (json!({"clear_range":true}), "view"), (json!({"tab":2}), "view"),
+        (json!({"tab_id":3}), "view"), (json!({"view":1}), "view"),
+        (json!({"if_tab":2,"if_target":3,"if_file":5,"if_window":"test"}), "read"),
+        (json!({"tab_id":3,"view":2,"frame":4,"range":[1,9],"select":"A"}), "view"),
+    ] {
+        let mut row: Request = serde_json::from_str(&input.to_string()).unwrap();
+        row.id = Some("x".into());
+        row.deadline_ms = Some(1234);
+        row.prepare();
+        row.validate().unwrap();
+        let mut bytes = Vec::new();
+        write_packet(&mut bytes, &vec![row], INPUT).unwrap();
+        let expected = format!(
+            r#"[{{"id":"x","kind":"{kind}","deadline_ms":1234,"lookup":{},"tab_id":{},"if_target":{},"if_file":{},"frame":{},"select":{},"range":{},"clear_range":{},"tab":{},"view":{},"if_tab":{},"if_window":{}}}]"#,
+            input["lookup"].as_bool().unwrap_or(false), input["tab_id"], input["if_target"],
+            input["if_file"], input["frame"], input["select"], input["range"],
+            input["clear_range"].as_bool().unwrap_or(false), input["tab"], input["view"],
+            input["if_tab"], input["if_window"]);
+        assert_eq!(&bytes[4..], expected.as_bytes(), "{input}");
+        assert_eq!(&bytes[..4], &(expected.len() as u32).to_le_bytes());
+    }
+}
+
+#[test]
+fn file_requests_require_only_and_preserve_recent_job_results() {
+    let (tx, incoming) = mpsc::channel();
+    let inbox = Inbox { incoming, session: Session::new("test".into()) };
+    let run = |mut request: Request, only, ticket: &mut Option<Ticket>| {
+        request.prepare();
+        dispatch(&tx, || {
+            inbox.incoming.recv().unwrap().apply(&inbox.session, only, |id, _, _| {
+                assert!(only);
+                inbox.session().start_job(id, |new| {
+                    assert!(ticket.replace(new).is_none());
+                    Ok(())
+                })
+            });
+        }, vec![request], TIMEOUT).unwrap().remove(0)
+    };
+    let mut ticket = None;
+    for action in [json!({"set":"names=off"}), json!({"edit":[]}), json!({"undo":true}), json!({"redo":true}),
+        json!({"save":true}), json!({"save_as":"new.takm"}), json!({"open":"a.takm"}),
+        json!({"next":true}), json!({"previous":true}), json!({"close":true,"discard":true}),
+        json!({"exit":true,"discard":true})] {
+        let request = serde_json::from_str(&action.to_string()).unwrap();
+        assert!(run(request, false, &mut ticket).unwrap_err().contains("--only"));
+    }
+    let request = Request { id: Some("save".into()), save: true, ..Default::default() };
+    let lookup = Request { id: request.id.clone(), lookup: true, ..Default::default() };
+    assert_eq!(run(request.clone(), true, &mut ticket).unwrap()["pending"], true);
+    assert_eq!(run(lookup.clone(), true, &mut ticket).unwrap()["pending"], true);
+    for i in 0..256 { inbox.session.remember(&format!("other-{i}"), &Ok(json!({}))); }
+    assert_eq!(run(request.clone(), true, &mut ticket).unwrap()["pending"], true);
+    ticket.take().unwrap().finish(Ok(json!({"saved":true})));
+    let done = run(lookup, true, &mut ticket).unwrap();
+    assert_eq!(done["pending"], false);
+    assert_eq!(done["saved"], true);
+    assert_eq!(run(request, true, &mut ticket).unwrap(), done);
+    assert!(ticket.is_none());
+}
+
+#[test]
+fn d7_failed_target_skips_every_following_row() {
+    let session = Session::new("window".into());
+    let (reply, rx) = mpsc::channel();
+    let mut requests = vec![
+        Request { tab: Some(999), ..Default::default() },
+        Request { close: true, discard: Some("token".into()), ..Default::default() },
+        Request::default(),
+    ];
+    for r in &mut requests { r.prepare(); }
+    let mut calls = 0;
+    Batch { reply, requests, expires: Instant::now() + TIMEOUT }.apply(&session, true, |_, _, _| {
+        calls += 1;
+        Err("bad tab".into())
+    });
+    let rows = rx.recv().unwrap().unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], Err("bad tab".into()));
+    for row in &rows[1..] { assert!(row.as_ref().unwrap_err().contains("앞선 요청")); }
+}
+
+#[test]
+fn d7_pending_survives_history_and_wire_trimming() {
+    let session = Session::new("window".into());
+    let pending = json!({"job":"save","pending":true});
+    session.remember("save", &Ok(pending.clone()));
+    let big = json!({"text":"x".repeat(OUTPUT)});
+    session.remember("pressure", &Ok(big.clone()));
+    let history = session.history.borrow();
+    let mut wire = Vec::new();
+    write_reply(&mut wire, Ok(vec![Ok(pending), Ok(big)])).unwrap();
+    let rows = read_packet::<Reply>(&mut wire.as_slice(), OUTPUT).unwrap().unwrap();
+    for row in [&history[0].1, &rows[0]] {
+        let state = row.as_ref().unwrap();
+        assert_eq!(state["job"], "save");
+        assert_eq!(state["pending"], true);
+    }
+}
+
+#[test]
+fn d7b_rejects_mixed_replay_in_both_orders_and_duplicate_fresh_ids() {
+    for ids in [["pick","fresh"], ["fresh","pick"], ["fresh","fresh"]] {
+        let session = Session::new("window".into());
+        session.remember("pick", &Ok(json!({"view":2})));
+        let (reply, rx) = mpsc::channel();
+        let requests = ids.map(|id| {
+            let mut r = Request { id:Some(id.into()), close:true, ..Default::default() };
+            r.prepare();
+            r
+        }).to_vec();
+        Batch { reply, requests, expires:Instant::now()+TIMEOUT }
+            .apply(&session,true,|_,_,_| panic!("fresh action executed"));
+        let rows = rx.recv().unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(Result::is_err));
+    }
+}
+
+#[test]
+fn d7b_cached_file_guard_is_checked_without_replaying_the_action() {
+    let session = Session::new("window".into());
+    session.remember("pick", &Ok(json!({"view":2})));
+    for lookup in [false, true] {
+        let mut request = Request {
+            id: Some("pick".into()), lookup, if_file: Some(77),
+            view: (!lookup).then_some(2), ..Default::default()
+        };
+        request.prepare();
+        let (reply, rx) = mpsc::channel();
+        Batch { reply, requests: vec![request], expires: Instant::now() + TIMEOUT }
+            .apply(&session, true, |_, kind, r| {
+                assert_eq!(kind, Kind::Read);
+                assert!(r.lookup);
+                assert_eq!(r.if_file, Some(77));
+                Err("file changed".into())
+            });
+        assert_eq!(rx.recv().unwrap().unwrap(), vec![Err("file changed".into())]);
+    }
+}
+
+#[test]
 fn missing_window_and_closed_window() {
     assert!(send(u32::MAX, vec![Request::default()]).is_err());
     let (tx, rx) = mpsc::channel();
@@ -41,6 +190,7 @@ fn ordinary_window_refuses_changes_and_reused_pid_rejects_old_window() {
     for request in &mut requests {
         request.prepare();
     }
+    let stale = requests.pop().unwrap();
     let rows = dispatch(
         &tx,
         || {
@@ -56,7 +206,10 @@ fn ordinary_window_refuses_changes_and_reused_pid_rejects_old_window() {
     .unwrap();
     assert_eq!(rows[0], Ok(json!({"window":"new","only":false})));
     assert!(rows[1].as_ref().unwrap_err().contains("--only"));
-    assert!(rows[2].as_ref().unwrap_err().contains("다른 창"));
+    let rows = dispatch(&tx, || {
+        rx.recv().unwrap().apply(&Session::new("new".into()), false, |_, _, _| panic!("stale window"));
+    }, vec![stale], TIMEOUT).unwrap();
+    assert!(rows[0].as_ref().unwrap_err().contains("다른 창"));
 }
 
 #[test]
@@ -163,13 +316,16 @@ fn retry_and_lookup_after_lost_reply_never_repeat_a_change() {
     Batch {
         reply,
         expires: Instant::now() + TIMEOUT,
-        requests: vec![request, lookup, unknown],
+        requests: vec![request, lookup],
     }
     .apply(&session, true, |_, _, _| panic!("duplicate or lookup was applied"));
     let rows = rx.recv().unwrap().unwrap();
     assert_eq!(rows[0].as_ref().unwrap()["frame"], 6);
     assert_eq!(rows[1], rows[0]);
-    assert!(rows[2].is_err());
+    let (reply, rx) = mpsc::channel();
+    Batch { reply, expires: Instant::now() + TIMEOUT, requests: vec![unknown] }
+        .apply(&session, true, |_, _, _| panic!("unknown lookup executed"));
+    assert!(rx.recv().unwrap().unwrap()[0].is_err());
 }
 
 #[test]

@@ -324,6 +324,7 @@ fn hotkey_search_records_exact_keys_sorts_and_clears_only_selected_comment_keys(
     let ctx = egui::Context::default();
     let dir = comment_dir("hotkey-table");
     let mut app = comment_app(&ctx, &dir, false);
+    app.start_test_action_log(&ctx, dir.join("hotkey_log"));
     app.settings.comment_hotkeys.insert("Range OK".into(), "Alt+K".into());
     app.settings.comment_hotkeys.insert("Range bad".into(), "Alt+Shift+K".into());
     app.hotkey_window.open();
@@ -372,6 +373,22 @@ fn hotkey_search_records_exact_keys_sorts_and_clears_only_selected_comment_keys(
         assert_eq!(app.settings.comment_hotkeys[name], "");
     }
     assert!(ids(&app).is_empty());
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows: Vec<_> = std::fs::read_to_string(path).unwrap().lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()).collect();
+    for (kind, by, via) in [
+        ("hotkey_search", "keyboard", "text_field"),
+        ("hotkey_search", "mouse", "button"),
+        ("hotkey_sort", "mouse", "button"),
+        ("hotkey_record", "mouse", "button"),
+        ("hotkey_settings", "keyboard", "list"),
+    ] {
+        assert!(rows.iter().any(|r| r["kind"] == kind && r["source"]["by"] == by
+            && r["source"]["via"] == via && r["source"]["shortcut"].is_null()), "{kind} {by} {via}");
+    }
+    for row in rows.iter().filter(|r| r["kind"] == "hotkey_search") {
+        assert!(!row.to_string().contains("Range bad"), "search text leaked");
+    }
 }
 
 #[test]

@@ -1,4 +1,9 @@
-//! Explicit, background updates from the checkout used to build this viewer.
+//! Explicit background updates from a release or the build checkout.
+
+mod channel;
+mod messages;
+#[cfg(any(windows, test))]
+mod public;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -9,6 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
+use tak_core::file_stamp::link_count;
+pub(crate) mod cli;
 
 pub(crate) const MENU_ITEM: &str = "Check for Updates…";
 const WINDOWS_BATCH: &str = "빌드.cmd";
@@ -275,18 +282,36 @@ struct Available {
     version: String,
 }
 
-fn check_git(mut run: impl FnMut(&[&str]) -> GitResult) -> Result<Option<Available>, &'static str> {
+fn fetched_heads(mut run: impl FnMut(&[&str]) -> GitResult) -> Result<(String, String), &'static str> {
     clean_upstream(&mut run)?;
     git_text(
         &mut run,
         &["fetch", "--no-recurse-submodules"],
         FETCH_FAILED,
     )?;
-    let (head, upstream) = heads(&mut run)?;
-    if head == upstream {
+    heads(&mut run)
+}
+
+fn check_git(mut run: impl FnMut(&[&str]) -> GitResult, newest: &mut String) -> Result<Option<Available>, &'static str> {
+    let (head, upstream) = fetched_heads(&mut run)?;
+    if head != upstream {
+        check_ancestry(&mut run, &head, &upstream)?;
+    }
+    let version = upstream_version(&mut run, &upstream)?;
+    newest.clone_from(&version);
+    let candidate = channel::numbers(&version)?;
+    let running = channel::numbers(crate::platform::version::VERSION)?;
+    if candidate < running || (head == upstream && candidate == running) {
         return Ok(None);
     }
+    Ok(Some(Available { old_head: head, upstream, version }))
+}
 
+fn check_ancestry(
+    mut run: impl FnMut(&[&str]) -> GitResult,
+    head: &str,
+    upstream: &str,
+) -> Result<(), &'static str> {
     let range = format!("{head}...{upstream}");
     let counts = git_text(
         &mut run,
@@ -303,26 +328,37 @@ fn check_git(mut run: impl FnMut(&[&str]) -> GitResult) -> Result<Option<Availab
         (0, 1..) => {}
     }
 
-    let manifest = git_text(
-        &mut run,
-        &["show", &format!("{upstream}:Cargo.toml")],
-        BAD_VERSION,
-    )?;
-    let version = workspace_version(&manifest).ok_or(BAD_VERSION)?;
-    Ok(Some(Available {
-        old_head: head,
-        upstream,
-        version,
-    }))
+    Ok(())
 }
 
-struct Plan {
+fn upstream_version(run: &mut impl FnMut(&[&str]) -> GitResult, upstream: &str) -> Result<String, &'static str> {
+    let manifest = git_text(run, &["show", &format!("{upstream}:Cargo.toml")], BAD_VERSION)?;
+    workspace_version(&manifest).ok_or(BAD_VERSION)
+}
+
+struct SourcePlan {
     source: PathBuf,
     available: Available,
     target: RestartTarget,
 }
 
-fn check() -> Result<Option<Plan>, &'static str> {
+enum Plan {
+    Source(SourcePlan),
+    #[cfg(any(windows, test))]
+    Release(public::Release),
+}
+
+impl Plan {
+    fn version(&self) -> &str {
+        match self {
+            Self::Source(plan) => &plan.available.version,
+            #[cfg(any(windows, test))]
+            Self::Release(plan) => &plan.version,
+        }
+    }
+}
+
+fn check_source() -> Result<(&'static Path, RestartTarget), &'static str> {
     if !cfg!(any(windows, target_os = "macos")) {
         return Err(UNSUPPORTED);
     }
@@ -336,20 +372,30 @@ fn check() -> Result<Option<Plan>, &'static str> {
         return Err(if cfg!(target_os = "macos") { MAC_RELEASE_INSTALL } else { NOT_A_CHECKOUT });
     }
     let target = RestartTarget::current(source)?;
-    let Some(available) = check_git(|args| run_git(source, args))? else {
+    Ok((source, target))
+}
+
+fn check(newest: &mut String) -> Result<Option<Plan>, &'static str> {
+    #[cfg(windows)]
+    if channel::PUBLIC_RELEASES {
+        return public::check(newest);
+    }
+    let (source, target) = check_source()?;
+    let Some(available) = check_git(|args| run_git(source, args), newest)? else {
         return Ok(None);
     };
-    Ok(Some(Plan {
+    Ok(Some(Plan::Source(SourcePlan {
         source: source.to_owned(),
         available,
         target,
-    }))
+    })))
 }
 
 struct Installed {
     version: String,
     target: RestartTarget,
     log: Option<PathBuf>,
+    log_file: std::sync::Arc<File>,
 }
 
 struct Failure {
@@ -377,7 +423,47 @@ fn wait_for_saved_session(stamp: &str) -> Result<(), &'static str> {
     Err(SESSION_FAILED)
 }
 
-fn update_log() -> io::Result<(PathBuf, File)> {
+fn plain(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.is_symlink()
+    }
+}
+
+fn plain_folder(dir: &Path) -> io::Result<()> {
+    if !dir.is_absolute() || dir.components().any(|part| part == std::path::Component::ParentDir) {
+        return Err(io::Error::other("invalid update directory"));
+    }
+    for part in dir.ancestors() {
+        // The macOS system aliases point into /private. Do not exempt user links.
+        #[cfg(target_os = "macos")]
+        if matches!(part.to_str(), Some("/var" | "/tmp"))
+            && part.canonicalize()? == Path::new("/private").join(part.file_name().unwrap())
+        {
+            continue;
+        }
+        let meta = part.symlink_metadata()?;
+        if !meta.is_dir() || !plain(&meta) {
+            return Err(io::Error::other("linked update directory"));
+        }
+    }
+    Ok(())
+}
+
+fn update_log(plan: &Plan) -> io::Result<(PathBuf, File)> {
+    #[cfg(any(windows, test))]
+    if let Plan::Release(release) = plan {
+        public::validate_target(&release.exe).map_err(io::Error::other)?;
+        return new_log(&release.exe.with_file_name("updates"));
+    }
+    #[cfg(not(any(windows, test)))]
+    let _ = plan;
     let data = crate::platform::instances::data_dir_override().map_err(io::Error::other)?;
     let dir = crate::platform::instances::storage_dir(data.as_deref())
         .ok_or_else(|| io::Error::other("no app data directory"))?
@@ -385,7 +471,17 @@ fn update_log() -> io::Result<(PathBuf, File)> {
     if tak_core::takm::in_input(&dir) {
         return Err(io::Error::other("protected input directory"));
     }
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.parent().expect("storage directory"))?;
+    new_log(&dir)
+}
+
+fn new_log(dir: &Path) -> io::Result<(PathBuf, File)> {
+    plain_folder(dir.parent().ok_or_else(|| io::Error::other("missing parent"))?)?;
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    plain_folder(dir)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -399,15 +495,24 @@ fn update_log() -> io::Result<(PathBuf, File)> {
 }
 
 fn install_lock(log: &Path) -> io::Result<File> {
+    plain_folder(log.parent().ok_or_else(|| io::Error::other("missing parent"))?)?;
     let path = log.with_file_name("install.lock");
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() || !plain(&meta) => return Err(io::Error::other("linked lock")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
+        options.share_mode(0).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
+    if !plain(&file.metadata()?) || link_count(&file)? != 1 {
+        return Err(io::Error::other("linked lock"));
+    }
     #[cfg(not(windows))]
     file.try_lock()?;
     Ok(file)
@@ -445,16 +550,18 @@ fn windows_build(source: &Path, exe: &Path) -> Command {
         .current_dir(local)
         .args(["/d", "/v:off", "/s", "/c"])
         .env("TAK_VIEWER_UPDATE_BATCH", source.join(WINDOWS_BATCH))
-        .env_remove("TAK_VIEWER_BUILD_UPDATED")
+        .env("TAK_VIEWER_BUILD_UPDATED", "1")
         .raw_arg(r#"""%TAK_VIEWER_UPDATE_BATCH%" /nopause""#);
     command
 }
 
 fn build(
-    plan: &Plan,
+    plan: &SourcePlan,
     mut step: impl FnMut(&'static str),
     log: &mut File,
+    times: &mut Timings,
 ) -> Result<(String, RestartTarget), &'static str> {
+    let start = Instant::now();
     let mut git = |args: &[&str]| run_git(&plan.source, args);
     clean_upstream(&mut git)?;
     let (head, upstream) = heads(&mut git)?;
@@ -462,18 +569,28 @@ fn build(
     {
         return Err(CHANGED);
     }
+    step(match plan.target {
+        RestartTarget::Windows(_) => "Pulling and building…",
+        RestartTarget::Mac(_) => "Pulling source…",
+    });
+    if head != upstream && !logged(
+        &mut git_command(&plan.source, &["merge", "--ff-only", &plan.available.upstream]),
+        log,
+    ).unwrap_or(false) {
+        return Err(PULL_FAILED);
+    }
+    clean_upstream(&mut git)?;
+    if heads(&mut git)?.0 != plan.available.upstream {
+        return Err(CHANGED);
+    }
+    times.push(("source", start.elapsed()));
+    let start = Instant::now();
     let success = match &plan.target {
         #[cfg(windows)]
         RestartTarget::Windows(exe) => {
-            step("Pulling and building…");
             logged(&mut windows_build(&plan.source, exe), log)
         }
         RestartTarget::Mac(bundle) => {
-            step("Pulling source…");
-            if !logged(&mut git_command(&plan.source, &["pull", "--ff-only"]), log).unwrap_or(false)
-            {
-                return Err(PULL_FAILED);
-            }
             step("Building the app…");
             let mut command = source_command("/bin/bash", &plan.source);
             command
@@ -484,10 +601,12 @@ fn build(
         #[cfg(not(windows))]
         RestartTarget::Windows(_) => return Err(UNSUPPORTED),
     };
+    times.push(("build", start.elapsed()));
     if !success.unwrap_or(false) {
         return Err(BUILD_FAILED);
     }
-    // The pull may have replaced the build script, so read its folder again.
+    let start = Instant::now();
+    // The merge may have replaced the build script, so read its folder again.
     let target = RestartTarget::current(&plan.source)?;
     let binary = target.binary();
     let _ = writeln!(log, "Checking: {}", binary.display());
@@ -504,37 +623,33 @@ fn build(
         return Err(VERIFY_FAILED);
     }
     let _ = writeln!(log, "Installed version: {version}");
+    times.push(("installed-version", start.elapsed()));
     Ok((version.to_owned(), target))
 }
 
-fn install(plan: &Plan, step: impl FnMut(&'static str)) -> Result<Installed, Failure> {
-    let (path, mut log) = update_log().map_err(|_| Failure {
-        reason: LOG_FAILED,
+type Timings = Vec<(&'static str, Duration)>;
+
+fn install(
+    plan: &Plan,
+    step: impl FnMut(&'static str),
+    times: &mut Timings,
+    open_log: impl FnOnce() -> io::Result<(PathBuf, File)>,
+) -> Result<Installed, Failure> {
+    let (path, mut log) = open_log().map_err(|_| Failure {
+        reason: match plan {
+            #[cfg(any(windows, test))]
+            Plan::Release(_) => messages::LOG,
+            _ => LOG_FAILED,
+        },
         log: None,
     })?;
-    let result = match install_lock(&path) {
-        Ok(_lock) => {
-            let _ = writeln!(
-                log,
-                "Source: {}\nApproved: v{} ({})",
-                plan.source.display(),
-                plan.available.version,
-                plan.available.upstream
-            );
-            build(plan, step, &mut log)
-        }
-        Err(error) => {
-            let _ = writeln!(log, "Install lock: {error}");
-            let busy = error.kind() == io::ErrorKind::WouldBlock
-                || cfg!(windows) && error.raw_os_error() == Some(32);
-            Err(if busy { BUSY } else { LOG_FAILED })
-        }
-    };
+    let result = install_logged(plan, step, &path, &mut log, times);
     match result {
         Ok((version, target)) => Ok(Installed {
             version,
             target,
             log: Some(path),
+            log_file: std::sync::Arc::new(log),
         }),
         Err(reason) => {
             let _ = writeln!(log, "{reason}");
@@ -542,6 +657,49 @@ fn install(plan: &Plan, step: impl FnMut(&'static str)) -> Result<Installed, Fai
                 reason,
                 log: Some(path),
             })
+        }
+    }
+}
+
+fn install_logged(
+    plan: &Plan,
+    step: impl FnMut(&'static str),
+    path: &Path,
+    log: &mut File,
+    times: &mut Timings,
+) -> Result<(String, RestartTarget), &'static str> {
+    let lock_path = match plan {
+        Plan::Source(_) => path,
+        #[cfg(any(windows, test))]
+        Plan::Release(release) => {
+            public::validate_target(&release.exe)?;
+            &release.exe
+        }
+    };
+    match install_lock(lock_path) {
+        Ok(_lock) => match plan {
+            #[cfg(any(windows, test))]
+            Plan::Release(release) => public::install(release, step, log, times),
+            Plan::Source(plan) => {
+                let _ = writeln!(
+                    log,
+                    "Source: {}\nApproved: v{} ({})",
+                    plan.source.display(),
+                    plan.available.version,
+                    plan.available.upstream
+                );
+                build(plan, step, log, times)
+            }
+        },
+        Err(error) => {
+            let _ = writeln!(log, "Install lock: {error}");
+            let busy = error.kind() == io::ErrorKind::WouldBlock
+                || cfg!(windows) && error.raw_os_error() == Some(32);
+            #[cfg(any(windows, test))]
+            if matches!(plan, Plan::Release(_)) {
+                return Err(if busy { messages::LOCKED } else { messages::LOCATION });
+            }
+            Err(if busy { BUSY } else { LOG_FAILED })
         }
     }
 }
@@ -567,6 +725,8 @@ enum State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Preview {
+    Download,
+    Error(&'static str),
     Menu,
     Ready,
     Progress,
@@ -576,6 +736,17 @@ pub(crate) enum Preview {
 impl Preview {
     pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
+            "download" => Ok(Self::Download),
+            "offline" => Ok(Self::Error(messages::NETWORK)),
+            "missing" => Ok(Self::Error(messages::INVALID_RELEASE)),
+            "damaged" => Ok(Self::Error(messages::PACKAGE)),
+            "swap" => Ok(Self::Error(messages::REPLACE)),
+            "readonly" => Ok(Self::Error(messages::LOCATION)),
+            "renamed" => Ok(Self::Error(messages::NAME)),
+            "recovery" => Ok(Self::Error(messages::RECOVERY)),
+            "busy" => Ok(Self::Error(messages::LOCKED)),
+            "log" => Ok(Self::Error(messages::LOG)),
+            "current" => Ok(Self::Error(messages::CURRENT)),
             "menu" => Ok(Self::Menu),
             "ready" => Ok(Self::Ready),
             "progress" => Ok(Self::Progress),
@@ -626,7 +797,7 @@ impl Updater {
     }
 
     pub(crate) fn open(&mut self, ctx: &egui::Context) {
-        self.open_with(ctx, check);
+        self.open_with(ctx, || check(&mut String::new()));
     }
 
     fn open_with(
@@ -655,9 +826,13 @@ impl Updater {
                 return;
             }
         };
-        self.state = State::Building("Preparing update…");
+        self.state = State::Building(match &plan {
+            #[cfg(any(windows, test))]
+            Plan::Release(_) => messages::STEP,
+            _ => "Preparing update…",
+        });
         self.worker(ctx, move |send| {
-            let result = install(&plan, |step| send(Event::Step(step)));
+            let result = install(&plan, |step| send(Event::Step(step)), &mut Vec::new(), || update_log(&plan));
             send(Event::Built(plan, result));
         });
     }
@@ -691,16 +866,15 @@ impl Updater {
             return;
         };
         let target = installation.target.clone();
-        let log = installation.log.clone();
+        let log = installation.log_file.clone();
         self.worker(ctx, move |send| {
             let result = saved_session
                 .as_deref()
                 .map_or(Ok(()), wait_for_saved_session)
                 .and_then(|()| target.launch());
-            if let (Err(reason), Some(log)) = (result, log) {
-                if let Ok(mut file) = OpenOptions::new().append(true).open(log) {
-                    let _ = writeln!(file, "{reason}");
-                }
+            if let Err(reason) = result {
+                // Keep the original handle. Its path may have become a link since installation.
+                let _ = writeln!(&*log, "{reason}");
             }
             send(Event::Restarted(result));
         });
@@ -715,7 +889,7 @@ impl Updater {
     }
 
     pub(crate) fn updating(&self, preview: Option<Preview>) -> bool {
-        matches!(self.state, State::Building(_)) || preview == Some(Preview::Progress)
+        matches!(self.state, State::Building(_)) || matches!(preview, Some(Preview::Progress | Preview::Download))
     }
 
     /// Returns true only after the worker has launched the replacement.
@@ -775,17 +949,17 @@ impl Updater {
         false
     }
 
-    /// Returns true when Restart was pressed. The caller owns the dirty prompt.
+    /// Return the Restart click so the caller can carry its source into the dirty prompt.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         others_open: bool,
         can_restart: bool,
         preview: Option<Preview>,
-    ) -> bool {
+    ) -> Option<egui::Response> {
         let preview = preview.filter(|p| *p != Preview::Menu);
         if !self.open && preview.is_none() {
-            return false;
+            return None;
         }
         let mut open = true;
         let mut action = None;
@@ -806,6 +980,12 @@ impl Updater {
                 match preview {
                     Preview::Ready => ready(ui, "99.0.0", &mut action),
                     Preview::Progress => progress(ui, "Pulling and building…"),
+                    Preview::Download => progress(ui, messages::STEP),
+                    Preview::Error(reason) => {
+                        let retry = !matches!(reason, messages::INVALID_RELEASE | messages::NAME | messages::NETWORK);
+                        let log = (retry && reason != messages::LOG).then_some(Path::new("updates/update-1.log"));
+                        failed(ui, reason, log, retry, &mut action);
+                    }
                     Preview::Restart => installed(ui, "99.0.0", false, true, &mut action),
                     Preview::Menu => {}
                 }
@@ -819,7 +999,7 @@ impl Updater {
                             crate::platform::version::VERSION
                         ));
                     }
-                    State::Ready(plan) => ready(ui, &plan.available.version, &mut action),
+                    State::Ready(plan) => ready(ui, plan.version(), &mut action),
                     State::Building(step) => progress(ui, step),
                     State::Installed(installation) => {
                         installed(
@@ -834,25 +1014,16 @@ impl Updater {
                         }
                     }
                     State::Failed(error, retry) => {
-                        failure(ui, error.reason, error.log.as_deref());
-                        if retry.is_some() {
-                            ui.horizontal(|ui| {
-                                if ui.button("Retry").clicked() {
-                                    crate::app::history::action_log::ui_action(ui.ctx(), "update", "Retry", || serde_json::Value::Null);
-                                    action = Some(Action::Build);
-                                }
-                                if ui.button("Check Again").clicked() {
-                                    crate::app::history::action_log::ui_action(ui.ctx(), "update", "Check Again", || serde_json::Value::Null);
-                                    action = Some(Action::Check);
-                                }
-                            });
-                        }
+                        failed(ui, error.reason, error.log.as_deref(), retry.is_some(), &mut action);
                     }
                 }
             }
         });
         if preview.is_some() {
-            return false;
+            return None;
+        }
+        if !open {
+            crate::app::history::action_log::ui_action(ctx, None, "update", "Closed Updates", || serde_json::Value::Null);
         }
         self.open = open;
         match action {
@@ -866,15 +1037,15 @@ impl Updater {
                 self.open = false;
             }
             Some(Action::Later) => self.open = false,
-            Some(Action::Restart) => {
+            Some(Action::Restart(response)) => {
                 self.open = false;
                 self.restart_error = None;
                 self.restart_requested = true;
-                return true;
+                return Some(response);
             }
             None => {}
         }
-        false
+        None
     }
 }
 
@@ -882,7 +1053,7 @@ enum Action {
     Check,
     Build,
     Decline,
-    Restart,
+    Restart(egui::Response),
     Later,
 }
 
@@ -899,12 +1070,14 @@ fn ready(ui: &mut egui::Ui, version: &str, action: &mut Option<Action>) {
         crate::platform::version::VERSION
     ));
     ui.horizontal(|ui| {
-        if ui.button("Update").clicked() {
-            crate::app::history::action_log::ui_action(ui.ctx(), "update", "Update", || serde_json::json!({"version": version}));
+        let response = ui.button("Update");
+        if response.clicked() {
+            crate::app::history::action_log::ui_action(ui.ctx(), Some(&response), "update", "Update", || serde_json::json!({"version": version}));
             *action = Some(Action::Build);
         }
-        if ui.button("Not now").clicked() {
-            crate::app::history::action_log::ui_action(ui.ctx(), "update", "Not now", || serde_json::Value::Null);
+        let response = ui.button("Not now");
+        if response.clicked() {
+            crate::app::history::action_log::ui_action(ui.ctx(), Some(&response), "update", "Not now", || serde_json::Value::Null);
             *action = Some(Action::Decline);
         }
     });
@@ -922,18 +1095,32 @@ fn installed(
         ui.label("Other open viewer windows will keep running their old version.");
     }
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(can_restart, egui::Button::new("Restart"))
-            .clicked()
-        {
-            crate::app::history::action_log::ui_action(ui.ctx(), "update", "Restart", || serde_json::json!({"version": version}));
-            *action = Some(Action::Restart);
+        let response = ui.add_enabled(can_restart, egui::Button::new("Restart"));
+        if response.clicked() {
+            crate::app::history::action_log::ui_action(ui.ctx(), Some(&response), "update", "Restart", || serde_json::json!({"version": version}));
+            *action = Some(Action::Restart(response));
         }
-        if ui.button("Later").clicked() {
-            crate::app::history::action_log::ui_action(ui.ctx(), "update", "Later", || serde_json::Value::Null);
+        let response = ui.button("Later");
+        if response.clicked() {
+            crate::app::history::action_log::ui_action(ui.ctx(), Some(&response), "update", "Later", || serde_json::Value::Null);
             *action = Some(Action::Later);
         }
     });
+}
+
+fn failed(ui: &mut egui::Ui, reason: &str, log: Option<&Path>, retry: bool, action: &mut Option<Action>) {
+    failure(ui, reason, log);
+    if retry {
+        ui.horizontal(|ui| {
+            for (label, next) in [("Retry", Action::Build), ("Check Again", Action::Check)] {
+                let response = ui.button(label);
+                if response.clicked() {
+                    crate::app::history::action_log::ui_action(ui.ctx(), Some(&response), "update", label, || serde_json::Value::Null);
+                    *action = Some(next);
+                }
+            }
+        });
+    }
 }
 
 fn failure(ui: &mut egui::Ui, reason: &str, log: Option<&Path>) {
@@ -950,6 +1137,8 @@ fn failure(ui: &mut egui::Ui, reason: &str, log: Option<&Path>) {
 
 #[derive(Default)]
 pub(crate) struct HelpAction {
+    pub source: Option<egui::Response>,
+    pub open: bool,
     pub controls: bool,
     pub check: bool,
     pub about: bool,
@@ -963,15 +1152,21 @@ pub(crate) fn help_menu(
     let mut action = HelpAction::default();
     let show_menu = preview == Some(Preview::Menu);
     let menu = ui.menu_button("Help", |ui| {
-        if ui.button("Controls").clicked() {
+        action.open = true;
+        let controls = ui.button("Controls");
+        if controls.clicked() {
+            action.source = Some(controls);
             ui.close_menu();
             action.controls = true;
         }
-        if (interactive || show_menu) && ui.button(MENU_ITEM).clicked() && interactive {
+        if let Some(check) = (interactive || show_menu).then(|| ui.button(MENU_ITEM)).filter(|r| r.clicked() && interactive) {
+            action.source = Some(check);
             ui.close_menu();
             action.check = true;
         }
-        if ui.button("About TAK Viewer…").clicked() {
+        let about = ui.button("About TAK Viewer…");
+        if about.clicked() {
+            action.source = Some(about);
             ui.close_menu();
             action.about = true;
         }

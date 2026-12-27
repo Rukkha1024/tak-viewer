@@ -450,6 +450,19 @@ pub struct EditPatch {
     pub result: EditResult,
 }
 impl EditPatch {
+    /// Fold validated consecutive row edits. Keep the final state including declaration changes.
+    pub(super) fn start_at(&mut self, start: &DocumentSnapshot, selected: EditSelection, touched: BTreeSet<Uid>) {
+        debug_assert_eq!(self.id, start.id);
+        self.before = start.state.clone();
+        self.selection_before = selected;
+        self.changes = touched.into_iter().filter_map(|uid| {
+            let before = self.before.tracks.get(&uid).cloned();
+            let after = self.after.tracks.get(&uid).cloned();
+            (before != after).then_some(TrackChange { uid, before, after })
+        }).collect::<Vec<_>>().into();
+        self.result.tracks = self.changes.len();
+    }
+
     pub fn prepare(snapshot: &DocumentSnapshot, changes: Vec<TrackChange>, selection_before: EditSelection, selection_after: EditSelection, affected: AffectedFrames, result: EditResult) -> Result<Self, EditError> {
         let input = snapshot.input().ok_or(EditError::NotLoaded)?;
         if affected.first > affected.last || affected.first < input.first_frame || affected.last > input.last_frame { return Err(EditError::InvalidRange); }

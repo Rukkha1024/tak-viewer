@@ -17,6 +17,10 @@ tak_viewer --list-windows --wait <pid> [--timeout 초]
 tak_viewer --send PID [--state] [--id ID | --lookup ID]
 tak_viewer --send PID [--id ID] [--tab id:ID] [--if-target ID] [--if-file ID] [--frame N]
 tak_viewer --send PID [--if-window TOKEN] [--if-tab ID] [--tab N] [--view N] [--frame N] [--select A,B] [--range FIRST LAST | --clear-range]
+tak_viewer --send PID [--open FILE | --next | --previous | --close | --exit] [--discard TOKEN]
+tak_viewer --send PID [--edit EDITS.json | --save | --save-as FILE] [--dry-run]
+tak_viewer --send PID [--undo | --redo]
+tak_viewer --send PID [--list-settings | --set NAME=VALUE] [--discard TOKEN]
 tak_viewer --send PID --from actions.json";
 
 pub const NO_DESKTOP: &str =
@@ -53,16 +57,13 @@ impl StartupView {
 /// Use the same multi-selection order for window launches and screenshots.
 pub fn select_markers(view: &mut View, names: Option<&str>) {
     let Some(names) = names else { return };
-    let mut extend = false;
-    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        if let Some(index) = view
-            .data
-            .as_ref()
-            .and_then(|d| d.markers.iter().position(|m| m.name == name))
-        {
-            view.select(index, extend);
-            extend = true;
-        }
+    let picks = view.named_picks(names);
+    if picks.is_empty() && view.pick_warning {
+        view.clear_selection();
+        view.labels.linked_pick = Default::default();
+    }
+    for (n, index) in picks.into_iter().enumerate() {
+        view.select(index, n != 0);
     }
 }
 

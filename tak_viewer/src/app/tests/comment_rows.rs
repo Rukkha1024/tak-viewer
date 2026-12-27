@@ -89,7 +89,7 @@ fn the_comments_tab_lists_sorts_goes_to_and_deletes_like_the_band() {
     tap(&ctx, &mut app, row);
     assert_eq!(picked(&app), Some(2));
     tap(&ctx, &mut app, del);
-    assert_eq!((ids(&app), note(&app).as_str(), picked(&app)), (vec![1], "Comment 2 deleted · Ctrl+Z", None));
+    assert_eq!((ids(&app), note(&app).as_str(), picked(&app)), (vec![1], concat!("Comment 2 deleted · ", command_key!(), "+Z"), None));
     assert_eq!(app.history.kinds(), vec!["Comment+Selection"]);
     undo_key(&ctx, &mut app);
     assert_eq!((ids(&app), picked(&app)), (vec![1, 2], Some(2)));

@@ -22,6 +22,13 @@ impl RemoteEditStreams {
     }
 }
 
+pub struct RemoteEditTarget {
+    pub source: RemoteSource,
+    pub destination: String,
+    pub existing: bool,
+    pub imported: Option<(Vec<u8>, u64)>,
+}
+
 /// A write that the server checked. One it did not check is an error.
 #[derive(Clone, Debug)]
 pub struct RemoteWriteOutcome {
@@ -73,6 +80,23 @@ impl RemoteSession {
         }
         Ok(outcome)
     }
+    /// The helper owns directory traversal, sibling naming and legacy CSV filtering.
+    pub fn edit_target(&mut self, path: &str, listing: bool, adding: bool, cancel: &CancelToken) -> Result<RemoteEditTarget> {
+        let (header, mut blocks) = self.transport.request(json!({"op":"edit_target", "path":path,
+            "listing":listing, "import_comments":adding, "max_bytes":self.config.maximum_payload_bytes}), cancel)?;
+        let field = |key: &str| header[key].as_str().filter(|s| !s.is_empty())
+            .map(str::to_owned).ok_or_else(|| format!("Invalid remote {key}"));
+        let source = RemoteSource { host:self.host.clone(), path:field("path")?, identity:source_identity(&header)? };
+        let destination = field("destination")?;
+        let existing = header["existing"].as_bool().ok_or("Missing sibling status")?;
+        let imported = if adding && !existing && destination != source.path {
+            let floor = header["next_comment_id"].as_u64().filter(|n| *n > 0).ok_or("Invalid Comment ID floor")?;
+            Some((blocks.pop().ok_or("Missing imported Comments")?, floor))
+        } else { None };
+        if !blocks.is_empty() { return Err("Unexpected server preview data".into()); }
+        Ok(RemoteEditTarget { source, destination, existing, imported })
+    }
+
     pub fn stat(&mut self, path: &str, cancel: &CancelToken) -> Result<RemoteSource> {
         let (header, blocks) = self.transport.request(json!({"op":"stat", "path":path,"max_bytes":self.config.maximum_payload_bytes}), cancel)?;
         if !blocks.is_empty() { return Err("Invalid remote stat response".into()); }
@@ -91,9 +115,7 @@ impl RemoteSession {
         self.finish_write("takm_convert", source, cancel)
     }
     pub fn append(&mut self, source: &RemoteSource, events: &[comments::Event], cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
-        let events = events.iter().map(comments::encode).collect::<String>().into_bytes();
-        self.upload_patch(source, &[&[], &[], &events], cancel)?;
-        self.finish_write("takm_append", source, cancel)
+        self.send_patch(source, None, events, false, cancel)?
     }
     pub fn save_patch(&mut self, source: &RemoteSource, snapshot: &edit::DocumentSnapshot, streams: &RemoteEditStreams,
         events: &[comments::Event], cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
@@ -101,9 +123,21 @@ impl RemoteSession {
         self.save_patch_parts(source, &nodes, &channels, events, cancel)
     }
     pub fn save_patch_parts(&mut self, source: &RemoteSource, nodes: &[u8], channels: &[u8], events: &[comments::Event], cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
+        self.send_patch(source, Some((nodes, channels)), events, false, cancel)?
+    }
+    /// Outer error: upload stopped before publication was requested. Inner result:
+    /// the final reply may be lost after replacement. None selects journal append.
+    pub fn submit_patch(&mut self, source: &RemoteSource, streams: Option<(&[u8], &[u8])>,
+        events: &[comments::Event], cancel: &CancelToken) -> Result<Result<RemoteWriteOutcome>> {
+        self.send_patch(source, streams, events, true, cancel)
+    }
+    fn send_patch(&mut self, source: &RemoteSource, streams: Option<(&[u8], &[u8])>,
+        events: &[comments::Event], command: bool, cancel: &CancelToken) -> Result<Result<RemoteWriteOutcome>> {
+        let (nodes, channels) = streams.unwrap_or_default();
         let events = events.iter().map(comments::encode).collect::<String>().into_bytes();
         self.upload_patch(source, &[nodes, channels, &events], cancel)?;
-        self.finish_write("takm_save_patch", source, cancel)
+        let op = if streams.is_some() { "takm_save_patch" } else { "takm_append" };
+        Ok(self.publish(op, source, command, cancel))
     }
     fn upload_patch(&mut self, source: &RemoteSource, parts: &[&[u8]; 3], cancel: &CancelToken) -> Result<()> {
         self.check_write_host(source)?;
@@ -130,9 +164,14 @@ impl RemoteSession {
         Ok(())
     }
     fn finish_write(&mut self, operation: &str, source: &RemoteSource, cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
+        self.publish(operation, source, false, cancel)
+    }
+    fn publish(&mut self, operation: &str, source: &RemoteSource, command: bool, cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
         self.check_write_host(source)?;
-        self.request_write(json!({"op":operation,"path":source.path,"expected_identity":source.identity,
-            "max_bytes":self.config.maximum_payload_bytes, "takm_layout":if self.archive_writes { 2 } else { 1 }}), cancel)
+        let mut request = json!({"op":operation,"path":source.path,"expected_identity":source.identity,
+            "max_bytes":self.config.maximum_payload_bytes, "takm_layout":if self.archive_writes { 2 } else { 1 }});
+        if command { request["verify_published"] = json!(true); }
+        self.request_write(request, cancel)
     }
     fn request_write(&mut self, request: Value, cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
         let (header, blocks) = self.transport.request(request, cancel)?;

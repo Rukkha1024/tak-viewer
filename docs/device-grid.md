@@ -15,7 +15,7 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 - `Fill grid`: all cells become the first 16 channels in order, smallest square (8→3×3, 16→4×4).
 - Plate ▶ shows Mx/My/Mz rows. `Lanes` on a hovered plate cell name picks any of Fx…Mz for that cell only. Floating plate graph keeps its own lines. `3D` in the plate row toggles it.
 - Hover text: channel number on channel names, max |Fz| on plate names.
-- Across files the marker name decides, also for layouts saved in the same run. UID only within the same open file, for unlabeled markers and doubled names. Cell of something the file lacks says `Not in this file`, of a name on several markers `Several markers have this name`; both stay.
+- Remember the point and parent for a fixed marker in the same recording. Use a file key without storing its address. Check C3D contents before restoring a column. Across files use a unique group and name or a unique name. Never guess between equal candidates. Keep missing cells and explain ambiguous matches in Korean.
 - No undo steps; a saved layout brings an arrangement back. Unchanged cells keep curves and value zoom when they move. File replacement decides the arrangement again.
 - Small cell: enlarge icon and filter badge have room before the name is cut. Badge without room → funnel mark, `Lanes` without room → arrow, values without room → `···` with the values on hover, `Merge` menu in a narrow `Tracks` cell.
 - Toolbar stays one line; items without room move into `···` from the right.

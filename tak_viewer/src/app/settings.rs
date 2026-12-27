@@ -1,9 +1,108 @@
 //! Settings file: saved shape, defaults, old versions and what a save collects.
 use super::*;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 
 /// Settings-file key that changes on every save, so every save writes the file (eframe writes
 /// only changed files). With several windows the last one to close then always wins.
 pub(super) const SAVED_KEY: &str = "tak_viewer_saved";
+
+/// Keep a successful decode so startup only parses the viewer settings once.
+pub(crate) enum SettingsFile {
+    Loaded(Box<Settings>),
+    Copied(PathBuf),
+}
+
+/// None for first use or a window which makes no settings writes.
+pub(crate) type SettingsCheck = Result<Option<SettingsFile>, PathBuf>;
+
+fn check_settings(path: &Path) -> io::Result<Option<SettingsFile>> {
+    // eframe truncates the existing file, including any other names for it.
+    if tak_core::takm::in_input(path) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() => return Err(io::ErrorKind::InvalidInput.into()),
+        Ok(_) => {}
+    }
+    let mut source = File::open(path)?;
+    if tak_core::file_stamp::link_count(&source)? != 1 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    if let Ok(settings) = crate::pictures::shot_output::decode_settings(&bytes) {
+        return Ok(Some(SettingsFile::Loaded(settings)));
+    }
+    let copy = copy_settings(path, &bytes, &capture::local_stamp())?;
+    Ok(Some(SettingsFile::Copied(copy)))
+}
+
+pub(super) fn copy_settings(path: &Path, bytes: &[u8], stamp: &str) -> io::Result<PathBuf> {
+    let mut copy = path.with_file_name(format!("app_{stamp}.ron"));
+    let mut next = 2;
+    loop {
+        match File::create_new(&copy) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&copy);
+                    return Err(e);
+                }
+                return Ok(copy);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                copy = path.with_file_name(format!("app_{stamp}_{next}.ron"));
+                next += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl TakViewerApp {
+    /// Before run_native: eframe fixes its window writer before creating the app.
+    /// Even on exit it writes geometry independently, then calls App::save and flush.
+    pub(crate) fn prepare_settings_copy(options: &mut eframe::NativeOptions) -> SettingsCheck {
+        if !options.persist_window { return Ok(None); }
+        let path = options.persistence_path.clone()
+            .or_else(|| crate::platform::instances::storage_dir(None).map(|dir| dir.join("app.ron")));
+        // No drawing loop or egui context yet. Pin eframe to the path this worker checked.
+        let checked = path.clone().and_then(|source| {
+            std::thread::Builder::new().name("settings".into())
+                .spawn(move || check_settings(&source)).ok()?.join().ok()?.ok()
+        });
+        if let Some(result) = checked {
+            options.persistence_path = path;
+            return Ok(result);
+        }
+        // None selects personal settings. An empty path can neither open nor create a file.
+        options.persistence_path = Some(PathBuf::new());
+        options.persist_window = false;
+        Err(path.unwrap_or_default())
+    }
+
+    pub(crate) fn apply_settings_copy(&mut self, result: SettingsCheck) {
+        let message = match result {
+            Ok(Some(SettingsFile::Copied(path))) => {
+                self.window.settings_blocked = false;
+                format!("설정 파일을 읽지 못해 기본값으로 시작했어요. 이전 파일을 여기에 복사했어요.\n{}", path.display())
+            }
+            Err(path) => {
+                self.window.settings_blocked = true;
+                if path.as_os_str().is_empty() { return; } // No settings directory, as before.
+                format!("설정 파일을 확인하거나 복사할 수 없어요. 이 창에서는 설정을 저장하지 않아요.\n{}", path.display())
+            }
+            _ => return,
+        };
+        self.notice = Some(match self.notice.take() {
+            Some(previous) => format!("{message}\n\n{previous}"),
+            None => message,
+        });
+    }
+}
 
 /// The persistent, small part of a layout tab. Remote file paths are never saved.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -290,10 +389,7 @@ impl TakViewerApp {
         self.settings.ssh_python = self.remote.manager.python_settings.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         self.settings.ssh_platforms = self.remote.manager.platform_overrides.iter().map(|(k,v)| (k.clone(),v.clone())).collect();
         self.settings.active_view = self.active as u8;
-        let active = self.active;
-        for k in open.into_iter().filter(|&k| k != active).chain([active]) {
-            self.remember(k);
-        }
+        self.remember_open_views(open);
         self.sync_layout_settings();
     }
 }

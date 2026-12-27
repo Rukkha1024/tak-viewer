@@ -324,6 +324,14 @@ pub fn sample_tak_for_label_assignments() -> Vec<u8> {
     sample_label_tracks(&[("A", 1, Some(6)), ("B", 2, Some(4))], None)
 }
 
+/// Both markers named. A is editable but its property list is not an ordinary template.
+pub fn unusual_label_target() -> Vec<u8> {
+    let mut bytes = sample_tak_for_label_assignments();
+    let at = bytes.windows(8).position(|s| s == b"t\0r\0u\0e\0").unwrap();
+    bytes[at..at + 8].copy_from_slice(b"T\0R\0U\0E\0");
+    bytes
+}
+
 /// Six labels plus an Unlabeled point for stepping and collision tests.
 pub fn sample_tak_for_label_walk() -> Vec<u8> {
     sample_label_tracks(

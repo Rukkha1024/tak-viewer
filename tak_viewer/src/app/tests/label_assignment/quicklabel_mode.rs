@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn v2c_13_click_keeps_displaced_point_when_target_shape_differs() {
+    let ctx = egui::Context::default();
+    let (_dir, mut app) = fixture_from(&ctx, tak_core::sample_tak::unusual_label_target());
+    let b = marker_on_screen(&app, 1);
+    click_at(&ctx, &mut app, b);
+    wait(&ctx, &mut app, |a| !a.marker_job_running(0) && a.views[0].edit_refresh.is_none());
+    names_picture(&ctx, &mut app, "13");
+    let edited = snapshot(&app);
+    let free = edited.tracks().find(|track| track.label.is_none());
+    assert_eq!(free.map(|t| t.samples.len()), Some(3), "{:?}", app.takm_note);
+}
+
 
 pub(super) fn press(ctx: &egui::Context, app: &mut TakViewerApp, key: Key) {
     run_frame(ctx, app, &[(Modifiers::NONE, key)]);

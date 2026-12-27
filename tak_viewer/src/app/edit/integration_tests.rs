@@ -1156,7 +1156,7 @@ fn dirty_shared_overlay_completed_edit_worker_can_undo_and_redo_without_a_primar
     app.close_view(0);
     assert!(app.dirty_prompt.is_none());
     app.observe(true);
-    tx.send(Ok(EditDone { patch: Some(patch), view: Some(rebuilt), message: "completed after close".into(), detail: String::new(), prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })).unwrap_or_else(|_| panic!("edit worker was lost"));
+    tx.send(Ok(EditDone { patch: Some(patch), view: Some(rebuilt), message: "completed after close".into(), detail: String::new(), live: None, prepared: None, reuse_pattern: None, #[cfg(windows)] source_guard: None })).unwrap_or_else(|_| panic!("edit worker was lost"));
     app.poll_overlay_marker_work(&ctx);
     let session = app.views[1].overlay_owner().unwrap().edit_document.as_ref().unwrap().clone();
     assert_eq!(session.lock().unwrap().revision(), after.revision());
@@ -1178,7 +1178,7 @@ fn dirty_shared_overlay_discard_from_primary_alias_cancels_the_overlay_save_work
     let shared = app.views[0].shared_file().unwrap();
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (_tx, rx) = mpsc::channel();
-    app.marker_ui[0].save = Some(SaveJob::Running { document, close_after: false, rx, reserved: None, cancelled: cancelled.clone() });
+    app.marker_ui[0].save = Some(SaveJob::Running { request: test_save_request(), document, close_after: false, rx, reserved: None, cancelled: cancelled.clone() });
     app.close_view(0);
     assert!(app.overlay_marker_ui.contains_key(&document));
     app.views[0].show_shared_file(shared, 71, 1.0, 0.0);
@@ -1200,6 +1200,7 @@ fn dirty_shared_overlay_worker_handoff_and_failed_save_keep_the_last_reference()
     let document = app.views[0].document_id().unwrap();
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document, close_after: false, rx, reserved: Some("reserved_overlay.takm".into()),
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -1305,6 +1306,7 @@ fn shared_hidden_save_progresses_through_exit_prompt_and_returns_to_visible_tab(
     let shared = app.views[0].shared_file().unwrap();
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document, close_after: false, rx, reserved: None,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -1372,7 +1374,7 @@ fn shared_save_waits_for_sibling_analog_in_active_hidden_primary_and_overlay_own
             app.refresh_marker_ui(slot);
             assert!(!app.views[slot].analog_work_pending(), "the save view owns no analog worker");
             assert!(!app.views[slot].data.as_ref().unwrap().analog_pending, "only deferred EMG is running");
-            app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { destination: None, choice: None, close_after: false }));
+            app.marker_ui[slot].save = Some(SaveJob::Waiting(SaveIntent { request: test_save_request(), destination: None, choice: None, close_after: false }));
             app.comments.writer_start = None;
             app.comments.writer_start_error = Some("passed analog barrier".into());
             app.poll_marker_saves(&ctx);
@@ -1480,6 +1482,7 @@ fn shared_documents_block_parallel_workers_but_allow_their_own_save_path() {
     app.marker_ui[0].job = None;
     let (_save_tx, save_rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document: id, close_after: false, rx: save_rx, reserved: None,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -1990,7 +1993,7 @@ fn drops_share_marker_sets_and_extras_and_count_only_moved_rows() {
     move_order_row(&mut app, &ctx, "labels:Custom", 1, 0);
     app.refresh_marker_ui(1);
     assert_eq!(scope_names(&app, 1, "labels:Custom"), ["LG-B", "LG-A"]);
-    let other = app.marker_ui[0].labeling.groups.iter().find(|g| g.title.starts_with("Other Parent")).unwrap();
+    let other = app.marker_ui[0].labeling.groups.iter().find(|g| g.title.starts_with("Other Group")).unwrap();
     assert!(other.order_scope.is_none());
 
     // Selecting the asset resets its set and the shared extras. The LabelGroup is hidden.
@@ -2227,6 +2230,7 @@ fn editor_batch_earlier_save_completion_cannot_resolve_the_next_prompt() {
     assert!(snapshot.is_loaded());
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document: snapshot.document_id(), close_after: true, rx, reserved: None,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -2269,6 +2273,7 @@ fn editor_batch_save_failure_keeps_every_selected_view_open() {
     let id = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().id();
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document: id, close_after: true, rx, reserved: None,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -2291,6 +2296,7 @@ fn last_close_waits_for_save_completion_and_failure_keeps_the_view_open() {
     let id = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().id();
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document: id, close_after: true, rx, reserved: None,
         cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -2348,6 +2354,7 @@ fn save_reservation_checks_current_views_and_blocks_later_opens() {
     let target = std::env::temp_dir().join(format!("phase4b_view_{}.takm", std::process::id()));
     let (tx, rx) = mpsc::channel();
     app.marker_ui[0].save = Some(SaveJob::Running {
+        request: test_save_request(),
         document,
         close_after: false,
         rx,
@@ -2464,7 +2471,7 @@ fn delete_key_respects_comment_context_modifiers_and_hold() {
     assert!(focused_comments.marker_ui[0].job.is_none());
 
     let mut held = app(&ctx);
-    held.hold = Some(Hold { slot: 0, file_id: 10, start: 0, markers: vec![], wraps: 0 });
+    held.hold = Some(Hold { source: crate::model::action_source::ActionSource::shortcut("M"), slot: 0, file_id: 10, start: 0, markers: vec![], wraps: 0 });
     press(&ctx, &mut held, Modifiers::NONE);
     assert!(held.marker_ui[0].job.is_none());
     let mut modified = app(&ctx);
@@ -2649,10 +2656,15 @@ fn delete_focus_ctrl_a_then_delete_in_one_frame_queues_the_expanded_named_select
     let expected = std::collections::BTreeSet::from([[1; 16], [2; 16]]);
     assert_eq!(app.views[0].edit_selection_state().selected, expected);
     match &app.marker_ui[0].job {
-        Some(MarkerJob::Prepare { command: MarkerCommand::Delete(request), .. }) => {
+        Some(MarkerJob::Prepare { command, .. }) => {
+            let MarkerCommand::Delete(request) = &**command else { panic!("expected Delete") };
             assert_eq!(request.selection.selected, expected,
                 "Delete must capture the Ctrl+A selection from this same App frame");
         }
         _ => panic!("Delete was not queued: {:?}", app.takm_note),
     }
+}
+
+fn test_save_request() -> history::action_log::Request {
+    history::action_log::Request::detached(crate::model::action_source::ActionSource::program())
 }

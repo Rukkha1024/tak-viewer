@@ -1,5 +1,7 @@
 //! Markersets shows file declarations, including names without a sample.
 use super::*;
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::{text_source, widget_source};
 use eframe::egui::{vec2, Color32, Key, RichText, Sense};
 
 #[derive(Default)]
@@ -36,7 +38,7 @@ impl State {
         color: Color32,
         n: usize,
         writable: bool,
-    ) -> Option<DefinitionEdit> {
+    ) -> Option<(DefinitionEdit, ActionSource)> {
         let i = key.slot as usize;
         let width = ui.available_width();
         if writable {
@@ -53,7 +55,7 @@ impl State {
                     let commit = ui.input(|i| i.key_pressed(Key::Enter)) && text.as_str() != name;
                     let value = std::mem::take(text);
                     self.rename = None;
-                    return commit.then_some(DefinitionEdit::Rename(value));
+                    return commit.then(|| (DefinitionEdit::Rename(value), text_source(&response)));
                 }
                 return None;
             }
@@ -115,7 +117,8 @@ impl State {
                         .frame(false)
                         .min_size(vec2(140.0, 29.0))
                         .wrap_mode(egui::TextWrapMode::Extend);
-                    if ui.add_enabled(enabled, button).clicked() {
+                    let response = ui.add_enabled(enabled, button);
+                    if response.clicked() {
                         ui.memory_mut(|m| m.close_popup());
                         use DefinitionEdit::*;
                         action = match index {
@@ -128,7 +131,7 @@ impl State {
                                 None
                             }
                             _ => Some(Delete),
-                        };
+                        }.map(|action| (action, widget_source(&response, Via::ContextMenu)));
                     }
                 }
             },
@@ -233,7 +236,7 @@ impl TakViewerApp {
         ui.vertical_centered(|ui| {
             ui.label(format!("{count} items"));
         });
-        if let Some((key, action)) = pending {
+        if let Some((key, (action, source))) = pending {
             state.selected = match &action {
                 DefinitionEdit::MoveTo(to) => Some(LabelKey {
                     parent,
@@ -242,7 +245,7 @@ impl TakViewerApp {
                 DefinitionEdit::Delete => None,
                 DefinitionEdit::Rename(_) => Some(key),
             };
-            self.change_definition(ui.ctx(), slot, key, action);
+            self.with_source(source, |app| app.change_definition(ui.ctx(), slot, key, action));
         }
     }
 }

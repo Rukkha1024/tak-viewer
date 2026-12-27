@@ -1,5 +1,9 @@
 //! Window-local JSON Lines writer. Destination checks, serialization and disk writes run here.
 
+use crate::model::action_source::ActionSource;
+#[cfg(test)]
+use crate::model::action_source::unknown_source;
+pub(in crate::app) use crate::model::action_source::Request;
 use crate::pictures::capture;
 use eframe::egui;
 use serde_json::{json, Value};
@@ -9,7 +13,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,20 +27,42 @@ const DOWNLOADS_MISSING: &str = "다운로드 폴더를 찾을 수 없어요.";
 
 #[derive(Default)]
 struct WriteState {
+    recording: Arc<()>,
+    stop: OnceLock<(Stamp, ActionSource)>,
+    final_state: OnceLock<(Stamp, Box<dyn Fn() -> Value + Send + Sync>)>,
     ready: AtomicBool,
     dropped: AtomicUsize,
     timed_out: AtomicBool,
 }
 
-struct Line {
+#[derive(Clone, Copy)]
+struct Stamp {
+    seq: u64,
     time: SystemTime,
     elapsed_ms: u128,
+}
+
+/// Absolute numeric fields, with static names. No heap storage per path value.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct PathSample {
+    pub gesture: u64,
+    pub view: usize,
+    pub what: &'static str,
+    pub fields: &'static [&'static str],
+    pub values: [f64; 16],
+    pub changed: u16,
+}
+
+struct Line {
+    stamp: Stamp,
+    source: ActionSource,
     kind: &'static str,
     text: String,
     details: Details,
 }
 
 enum Details {
+    Path(PathSample),
     Ready(Value),
     Deferred(Box<dyn FnOnce() -> Value + Send>),
 }
@@ -46,6 +73,9 @@ pub(in crate::app) enum ResultMessage {
 }
 
 pub(in crate::app) struct Writer {
+    seq: Cell<u64>,
+    needs_full: Cell<bool>,
+    retry_at: Cell<Option<Instant>>,
     start: Instant,
     send: Option<SyncSender<Line>>,
     result: Receiver<ResultMessage>,
@@ -57,25 +87,31 @@ impl Writer {
     pub(in crate::app) fn test_completed(message: ResultMessage) -> Self {
         let (reply, result) = mpsc::channel();
         reply.send(message).ok().unwrap();
-        Self { start: Instant::now(), send: None, result, state: Arc::default() }
+        Self { seq: Cell::new(1), needs_full: Cell::new(false), retry_at: Cell::new(None), start: Instant::now(), send: None, result, state: Arc::default() }
     }
 
     #[cfg(test)]
     pub(in crate::app) fn test_start(base: PathBuf) -> Self {
-        Self::test_start_with_snapshot(base, json!({}))
+        Self::test_start_with_snapshot(base, || json!({}))
     }
 
     #[cfg(test)]
-    pub(in crate::app) fn test_start_with_snapshot(base: PathBuf, snapshot: Value) -> Self {
-        Self::spawn(&egui::Context::default(), snapshot, || Ok(base)).unwrap()
+    pub(in crate::app) fn test_start_with_snapshot(base: PathBuf, snapshot: impl FnOnce() -> Value + Send + 'static) -> Self {
+        Self::test_start_from(base, ActionSource::program(), snapshot)
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_start_from(base: PathBuf, source: ActionSource, snapshot: impl FnOnce() -> Value + Send + 'static) -> Self {
+        Self::spawn_with(&egui::Context::default(), source, snapshot, || Ok(base)).unwrap()
     }
 
     pub(in crate::app) fn start(
         ctx: &egui::Context,
+        source: ActionSource,
         first: Option<PathBuf>,
-        snapshot: Value,
+        snapshot: impl FnOnce() -> Value + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::spawn(ctx, snapshot, move || {
+        Self::spawn_with(ctx, source, snapshot, move || {
             let downloads = downloads_root(std::env::consts::OS, known_downloads(), |name| {
                 std::env::var_os(name)
             });
@@ -83,29 +119,41 @@ impl Writer {
         })
     }
 
-    fn spawn(
-        ctx: &egui::Context,
-        snapshot: Value,
+    #[cfg(test)]
+    fn spawn(ctx: &egui::Context, snapshot: Value,
         output: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
     ) -> std::io::Result<Self> {
-        let start = Instant::now();
+        Self::spawn_with(ctx, ActionSource::program(), move || snapshot, output)
+    }
+
+    fn spawn_with(
+        ctx: &egui::Context,
+        source: ActionSource,
+        snapshot: impl FnOnce() -> Value + Send + 'static,
+        output: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) -> std::io::Result<Self> {
         let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (reply, result) = mpsc::channel();
         let state = Arc::new(WriteState::default());
         let worker_state = Arc::clone(&state);
         // Queue start before the worker can see any later action.
+        let start = Instant::now();
         let _ = send.try_send(Line {
-            time: SystemTime::now(),
-            elapsed_ms: 0,
+            stamp: Stamp { seq: 1, time: SystemTime::now(), elapsed_ms: 0 },
+            source,
             kind: "start",
             text: "Started recording".into(),
-            details: Details::Ready(snapshot),
+            details: Details::Deferred(Box::new(move || {
+                let mut value = state_object(snapshot());
+                value["format"] = json!(2);
+                value
+            })),
         });
         let ctx = ctx.clone();
         thread::Builder::new()
             .name("tak-action-log".into())
             .spawn(move || {
-                let msg = match output().and_then(|base| write_log(&base, receive, start, &worker_state, &ctx)) {
+                let msg = match output().and_then(|base| write_log(&base, receive, &worker_state, &ctx)) {
                     Ok(path) => ResultMessage::Saved(path),
                     Err(reason) => ResultMessage::Failed(reason),
                 };
@@ -113,6 +161,9 @@ impl Writer {
                 ctx.request_repaint();
             })?;
         Ok(Self {
+            seq: Cell::new(1),
+            needs_full: Cell::new(false),
+            retry_at: Cell::new(None),
             start,
             send: Some(send),
             result,
@@ -124,32 +175,95 @@ impl Writer {
         self.state.ready.load(Ordering::Acquire).then(|| self.start.elapsed())
     }
 
-    pub(in crate::app) fn emit(&self, kind: &'static str, text: impl Into<String>, details: Value) {
-        self.send_line(kind, text, Details::Ready(details));
+    pub(in crate::app) fn emit(&self, source: ActionSource, kind: &'static str, text: impl Into<String>, details: Value) -> Option<u64> {
+        self.send_line(source, kind, text.into(), Details::Ready(details))
     }
 
     pub(in crate::app) fn emit_deferred(
-        &self, kind: &'static str, text: impl Into<String>, details: impl FnOnce() -> Value + Send + 'static,
-    ) {
-        self.send_line(kind, text, Details::Deferred(Box::new(details)));
+        &self, source: ActionSource, kind: &'static str, text: impl Into<String>, details: impl FnOnce() -> Value + Send + 'static,
+    ) -> Option<u64> {
+        self.send_line(source, kind, text.into(), Details::Deferred(Box::new(details)))
     }
 
-    fn send_line(&self, kind: &'static str, text: impl Into<String>, details: Details) {
-        if let Some(send) = &self.send {
-            if let Err(TrySendError::Full(_)) = send.try_send(Line {
-                time: SystemTime::now(),
-                elapsed_ms: self.start.elapsed().as_millis(),
-                kind,
-                text: text.into(),
-                details,
-            }) {
+    pub(in crate::app) fn request(&self, source: ActionSource, kind: &'static str, text: &'static str, details: Value) -> Option<Request> {
+        self.request_deferred(source, kind, text, move || details)
+    }
+
+    pub(in crate::app) fn request_deferred(&self, source: ActionSource, kind: &'static str, text: &'static str,
+        details: impl FnOnce() -> Value + Send + 'static) -> Option<Request> {
+        let seq = self.emit_deferred(source, kind, text, details);
+        Some(Request::recorded(source, &self.state.recording, seq))
+    }
+
+    pub(in crate::app) fn result_source(&self, request: &Request) -> ActionSource {
+        request.in_recording(&self.state.recording)
+    }
+
+    pub(in crate::app) fn sample(&self, source: ActionSource, sample: PathSample) {
+        debug_assert!(sample.fields.len() <= sample.values.len());
+        self.send_line(source, "path", String::new(), Details::Path(sample));
+    }
+
+    pub(in crate::app) fn needs_full(&self) -> bool {
+        self.needs_full.get()
+    }
+
+    pub(in crate::app) fn retry_delay(&self) -> Option<Duration> {
+        self.retry_at.get()?.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+    }
+
+    /// Independent of the bounded channel. The writer serializes this after draining the queue.
+    pub(in crate::app) fn final_state(&self, build: impl Fn() -> Value + Send + Sync + 'static) {
+        if self.needs_full() && self.send.is_some() {
+            self.state.final_state.set((self.stamp(), Box::new(build))).ok();
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn sequence(&self) -> u64 { self.seq.get() }
+
+    pub(in crate::app) fn state_line(&self, source: ActionSource, full: bool, build: impl FnOnce() -> Value + Send + 'static) {
+        if full && self.retry_delay().is_some() { return; }
+        let sent = self.emit_deferred(source, "state", "Screen state", move || {
+            let mut fields = state_object(build());
+            fields["full"] = json!(full);
+            fields
+        });
+        if full {
+            self.retry_at.set(sent.is_none().then(|| Instant::now() + Duration::from_millis(250)));
+            if sent.is_some() { self.needs_full.set(false); }
+        }
+    }
+
+    fn stamp(&self) -> Stamp {
+        let seq = self.seq.get() + 1;
+        self.seq.set(seq);
+        Stamp { seq, time: SystemTime::now(), elapsed_ms: self.start.elapsed().as_millis() }
+    }
+
+    fn send_line(&self, source: ActionSource, kind: &'static str, text: String, details: Details) -> Option<u64> {
+        let send = self.send.as_ref()?;
+        let stamp = self.stamp();
+        match send.try_send(Line { stamp, source, kind, text, details }) {
+            Ok(()) => Some(stamp.seq),
+            Err(TrySendError::Full(_)) => {
                 self.state.dropped.fetch_add(1, Ordering::Relaxed);
+                self.needs_full.set(true);
+                None
             }
+            Err(TrySendError::Disconnected(_)) => None,
         }
     }
 
     pub(in crate::app) fn stop(&mut self) {
-        self.send = None;
+        self.stop_from(ActionSource::program());
+    }
+
+    pub(in crate::app) fn stop_from(&mut self, source: ActionSource) {
+        if self.send.is_some() {
+            self.state.stop.set((self.stamp(), source)).ok();
+            self.send = None;
+        }
     }
 
     pub(in crate::app) fn result(&self) -> Option<ResultMessage> {
@@ -252,8 +366,12 @@ fn checked_destination(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn state_object(value: Value) -> Value {
+    if value.is_object() { value } else { json!({"state": value}) }
+}
+
 fn write_log(
-    base: &Path, receive: Receiver<Line>, start: Instant, state: &WriteState, ctx: &egui::Context,
+    base: &Path, receive: Receiver<Line>, state: &WriteState, ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
     checked_destination(base)?;
     let dir = capture::new_dir_with(base, |_, e| io_reason(&e).to_owned(),
@@ -273,28 +391,46 @@ fn write_log(
     ctx.request_repaint();
     let mut out = BufWriter::new(file);
     let mut count = 0;
+    let mut paths = Paths::default();
     let mut next_flush = Instant::now() + FLUSH;
     let (_, offset) = capture::local_clock();
     let offset = offset.unwrap_or(0);
     loop {
         match receive.recv_timeout(next_flush.saturating_duration_since(Instant::now())) {
             Ok(line) => {
-                write_line(&mut out, line, offset).map_err(io_error)?;
-                count += 1;
+                if matches!(line.details, Details::Path(_)) {
+                    count += paths.push(&mut out, line, offset).map_err(io_error)?;
+                } else {
+                    count += paths.flush(&mut out, offset).map_err(io_error)?;
+                    write_line(&mut out, line, offset).map_err(io_error)?;
+                    count += 1;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if Instant::now() >= next_flush {
+            count += paths.flush(&mut out, offset).map_err(io_error)?;
             out.flush().map_err(io_error)?;
             next_flush = Instant::now() + FLUSH;
         }
     }
+    count += paths.flush(&mut out, offset).map_err(io_error)?;
+    if let Some((stamp, build)) = state.final_state.get() {
+        let mut fields = state_object(build());
+        fields["full"] = json!(true);
+        write_line(&mut out, Line {
+            stamp: *stamp, source: ActionSource::program(), kind: "state",
+            text: "Screen state".into(), details: Details::Ready(fields),
+        }, offset).map_err(io_error)?;
+        count += 1;
+    }
+    let &(stamp, source) = state.stop.get().ok_or(INCOMPLETE)?;
     write_line(
         &mut out,
         Line {
-            time: SystemTime::now(),
-            elapsed_ms: start.elapsed().as_millis(),
+            stamp,
+            source,
             kind: "stop",
             text: "Stopped recording".into(),
             details: Details::Ready(json!({
@@ -313,30 +449,144 @@ fn write_log(
     Ok(path)
 }
 
+// Insertion order is first-sample order. A gap ends the entire batch, even
+// when the first sample after it belongs to a different view.
+#[derive(Default)]
+struct Paths {
+    groups: Vec<Vec<Line>>,
+    last: u64,
+}
+
+impl Paths {
+    fn push(&mut self, out: &mut impl Write, line: Line, offset: i32) -> io::Result<usize> {
+        let mut written = 0;
+        if self.last + 1 != line.stamp.seq {
+            written += self.flush(out, offset)?;
+        }
+        self.last = line.stamp.seq;
+        let existing = self.groups.iter().position(|group| same_path(&group[0], &line));
+        if existing.is_none() && self.groups.iter().any(|group| path_key(&group[0]) == path_key(&line)) {
+            // Same gesture, new actor or field list. Keep only one open group per key.
+            written += self.flush(out, offset)?;
+        }
+        let index = existing.unwrap_or_else(|| {
+            self.groups.push(Vec::with_capacity(15));
+            self.groups.len() - 1
+        });
+        self.groups[index].push(line);
+        if self.groups[index].len() == 15 {
+            written += self.flush(out, offset)?;
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self, out: &mut impl Write, offset: i32) -> io::Result<usize> {
+        let count = self.groups.len();
+        for mut group in self.groups.drain(..) {
+            write_group(out, &mut group, offset)?;
+        }
+        Ok(count)
+    }
+}
+
+fn path_key(line: &Line) -> (u64, usize, &'static str) {
+    let Details::Path(path) = line.details else { unreachable!() };
+    (path.gesture, path.view, path.what)
+}
+
+fn same_path(last: &Line, next: &Line) -> bool {
+    match (&last.details, &next.details) {
+        (Details::Path(a), Details::Path(b)) => a.fields == b.fields
+            && last.source == next.source && path_key(last) == path_key(next),
+        _ => false,
+    }
+}
+
+fn write_group(out: &mut impl Write, group: &mut Vec<Line>, offset: i32) -> io::Result<()> {
+    let first = &group[0];
+    let Details::Path(path) = first.details else { unreachable!() };
+    let mut mask = 0;
+    for line in group.iter() {
+        let Details::Path(sample) = line.details else { unreachable!() };
+        mask |= sample.changed;
+    }
+    let columns: Vec<_> = (0..path.fields.len()).filter(|i| mask & (1u16 << i) != 0).collect();
+    let mut fields = vec!["seq", "ms"];
+    fields.extend(columns.iter().map(|&i| path.fields[i]));
+    let mut samples = Vec::with_capacity(group.len());
+    for line in group.iter() {
+        let Details::Path(sample) = line.details else { unreachable!() };
+        let mut row = vec![json!(line.stamp.seq), json!(line.stamp.elapsed_ms)];
+        for &i in &columns {
+            let value = sample.values[i];
+            let number = if value.fract() == 0. && value.abs() < (1u64 << 53) as f64 {
+                json!(value as i64)
+            } else if sample.what == "camera" {
+                // Value normally widens f32 to f64 before formatting.
+                json!((value as f32).to_string().parse::<f64>().unwrap_or(value))
+            } else {
+                json!(value)
+            };
+            row.push(number);
+        }
+        samples.push(row);
+    }
+    write_line(out, Line {
+        stamp: first.stamp, source: first.source.clone(), kind: "path", text: path.what.into(),
+        details: Details::Ready(json!({"gesture":path.gesture, "view":path.view, "what":path.what, "fields":fields, "samples":samples})),
+    }, offset)?;
+    group.clear();
+    Ok(())
+}
+
 fn write_line(out: &mut impl Write, line: Line, offset: i32) -> std::io::Result<()> {
-    let seconds = line
+    let seconds = line.stamp
         .time
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
     let local = tak_core::comments::civil_from_unix(seconds + i64::from(offset) * 60);
     let details = match line.details {
+        Details::Path(_) => unreachable!("path samples must be grouped"),
         Details::Ready(value) => value,
         Details::Deferred(build) => build(),
     };
     serde_json::to_writer(
         &mut *out,
         &json!({
-            "local_time": tak_core::comments::iso_time(local, offset), "elapsed_ms": line.elapsed_ms,
-            "kind": line.kind, "text": line.text, "details": details, "window": std::process::id(),
+            "local_time": tak_core::comments::iso_time(local, offset), "elapsed_ms": line.stamp.elapsed_ms,
+            "seq": line.stamp.seq, "source": line.source,
+            "kind": line.kind, "text": format!("{} {}", line.text, line.source.tag()),
+            "details": details, "window": std::process::id(),
         }),
     )?;
     out.write_all(b"\n")
 }
 
 #[cfg(test)]
+mod path_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_accepted_full_state_clears_drop() {
+        let mut writer = Writer::test_completed(ResultMessage::Failed(String::new()));
+        let (send, receive) = mpsc::sync_channel(1);
+        writer.send = Some(send);
+        writer.emit(unknown_source(), "event", "Event", Value::Null);
+        writer.state_line(ActionSource::program(), true, || json!({}));
+        assert!(writer.needs_full());
+        assert_eq!(receive.recv().unwrap().stamp.seq, 2);
+        writer.state_line(ActionSource::program(), false, || json!({}));
+        assert!(writer.needs_full());
+        assert_eq!(receive.recv().unwrap().stamp.seq, 4);
+        writer.retry_at.set(Some(Instant::now()));
+        writer.state_line(ActionSource::program(), true, || json!({}));
+        assert!(!writer.needs_full());
+        assert_eq!(receive.recv().unwrap().stamp.seq, 5);
+    }
 
     #[test]
     fn bounded_queue_reports_dropped_lines() {
@@ -348,8 +598,11 @@ mod tests {
             Ok(base)
         }).unwrap();
         for _ in 0..QUEUE_CAPACITY + 4 {
-            writer.emit("event", "Test event", Value::Null);
+            writer.emit(unknown_source(), "event", "Test event", Value::Null);
         }
+        assert!(writer.needs_full());
+        writer.stop();
+        let stopped = writer.state.stop.get().unwrap().0.elapsed_ms;
         release.send(()).unwrap();
         let ResultMessage::Saved(path) = writer.finish(Instant::now() + CLOSE_WAIT) else {
             panic!("writer did not drain");
@@ -357,7 +610,12 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         let stop: Value = serde_json::from_str(contents.lines().last().unwrap()).unwrap();
         assert_eq!(contents.lines().count(), QUEUE_CAPACITY + 1);
+        for (index, line) in contents.lines().take(QUEUE_CAPACITY).enumerate() {
+            assert_eq!(serde_json::from_str::<Value>(line).unwrap()["seq"], index + 1);
+        }
         assert_eq!(stop["details"]["dropped"], 5);
+        assert_eq!(stop["seq"], QUEUE_CAPACITY + 6);
+        assert_eq!(stop["elapsed_ms"], json!(stopped));
         assert!(!path.with_file_name("incomplete").exists());
     }
 
@@ -369,7 +627,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut writer = Writer::test_start(base.clone());
         let caller = thread::current().id();
-        writer.emit_deferred("stall", "Test stall", move || {
+        writer.emit_deferred(unknown_source(), "stall", "Test stall", move || {
             assert_ne!(thread::current().id(), caller);
             started.send(()).unwrap();
             blocked.recv().unwrap();
@@ -416,6 +674,7 @@ mod tests {
     #[test]
     fn output_keeps_safe_names() {
         assert_eq!(output_name(Some(Path::new("run.TAKM.tak")), "stamp"), "stamp_run.TAKM_log");
+        assert_eq!(output_name(Some(Path::new("run.C3D.tak")), "stamp"), "stamp_run.C3D_log");
         assert_eq!(output_name(Some(Path::new("run?.tak")), "stamp"), "stamp_run_");
     }
 
@@ -497,7 +756,7 @@ mod tests {
         };
         let mut first = start();
         let mut second = start();
-        first.emit("test", "A 한글 line", json!({"notice": "a\nb"}));
+        first.emit(unknown_source(), "test", "A 한글 line", json!({"notice": "a\nb"}));
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let count = std::fs::read_dir(temp.as_ref())
@@ -547,6 +806,8 @@ mod tests {
         for name in [
             "some.TAK",
             "some.takm",
+            "some.C3D",
+            "old.c3d/actions",
             "old.TAK/actions",
             "input/some/actions",
         ] {

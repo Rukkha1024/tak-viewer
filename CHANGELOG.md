@@ -1,5 +1,70 @@
 # 변경 사항
 
+## v0.129.0 — 2026-12-27
+
+- In this version: Record my actions shows who did what, and how · Faster Windows updates and steady tabs · Keep the right files and markers selected and make graph readings consistent
+- Turn on `View → Record my actions` to record camera moves, playback, file and marker selections, and edits. The log says whether you used a mouse, a key or a shortcut. It also marks actions by the viewer and by commands. When the source is unclear, it says unknown.
+- Recording does not change your edits or `Ctrl+Z`. It is off until you turn it on. Turn it off to see where the file was saved.
+- `tak_viewer --read-actions FILE` lists the actions in order. Add `--counts` to see how often you used a shortcut or the mouse for each action, or `--at MS` to see the state of the screen at one moment.
+- The file can include paths, visible server names, saved search terms and text from confirmed edits. It omits pointer positions, raw typing and login fields.
+- On public Windows x64, choose Help → Check for Updates… and confirm Update to download the new viewer. Keep the name `tak_viewer.exe` in a writable folder.
+- Upgrading from an older public source build still needs its checkout and build tools once. Or unzip `tak_viewer-windows-x64.zip` in a new folder and start the viewer there.
+- The viewer checks the download size, SHA-256 and version before replacement. A failed download leaves the running program in place.
+- Restart asks about unsaved work, including edits in another tab. Cancel keeps the edit. A rejected Comment commit cancels the restart request.
+- When you turn a paused 3D view with the right mouse button, the tabs stay bright and floating windows keep their order.
+- With 30 files open, you can move to the next file if the current one closes everywhere.
+- In either file list, removing another row keeps your last pick as the start of a Shift-click.
+- Save as .takm skips disconnected servers and tries only eligible files.
+- File sizes in lists, searches and save messages use the same MB as Windows Explorer.
+- Marker Info shows <1% or >99% missing when rounding would hide a partial recording.
+- Labeling, Marker Info and graphs use Other Group for rigid bodies.
+- Floating graphs use the same decimal places as the graph pane.
+- The playback bar spaces frame numbers by the same rule as the graph.
+- Mac help and hints show Cmd where it works. Close a view with Ctrl+W.
+- Marker Info, the 3D marker menu and the value under the pointer on a marker graph round coordinates like the exported numbers.
+- A red band marks missing records on any visible device line. Zero counts as a record.
+- Reopening a file remembers which same-name marker you picked. An uncertain pick stays empty with a notice.
+- Moving a label keeps displaced points unnamed when another marker supplies a safe record template.
+- Two-way device filters work from three consecutive values.
+- Unreadable settings get a dated copy and a notice. If copying fails, the window leaves the file alone.
+- Double-click close to the same spot in one graph or time strip to reset zoom.
+- Undo and Redo show skipped steps for Comment types and file conversions.
+- Reopening keeps your camera and the picks and ranges you set during a preview.
+- Explorer reports a stopped folder read and lets you retry.
+- The viewer explains server conversion failures in Korean.
+
+## v0.128.0 — 2026-12-27
+
+- Nothing on the screen changes. This version is for agents that work with the viewer through commands.
+- `--body-numbers` writes for every frame how far each muscle is stretched, left and right in percent, and where the body model stands. `--overlay-numbers` writes the distance between markers of the same name in two files.
+- A frame without markers gives an empty value, never 0.
+- `--comment-types` changes the list of Comment types, only while no viewer window is open. `--check-update` tells whether there is a new version. Installing stays in the Help menu.
+- C3D export by command offers the name forms and frame ranges of the window.
+
+## v0.127.0 — 2026-12-27
+
+- An agent can now use the view of a window it opened itself: play, stop, play backwards, change the speed, jump to the next gap, turn, zoom and fit the picture, follow a marker.
+- It can also show and hide things (names, trails, grid, force plates, body model, panels), set up graphs, lay files over each other, and make, move and close tabs.
+- `--list-settings` shows all names. A name that cannot work now says why.
+- Your own settings stay as they are. A window you opened yourself refuses these changes.
+
+## v0.126.0 — 2026-12-27
+
+- An agent can now work in a window it opened itself: open and close files, go to the next or previous one, edit markers, undo, redo and save.
+- A window you opened yourself still refuses every change.
+- Nothing unsaved is thrown away by accident. To close a file with unsaved edits, the command must name exactly what is lost. If you edit something in the meantime, it is refused.
+- Undo by command takes back only edits made by command, never yours.
+- Save As by command never writes over a file that is already there.
+- For you too: with one file open in two views, saving in one view could leave out a Comment that the other view had not been able to write. The save now stops and tells which view has the Comment.
+
+## v0.125.0 — 2026-12-27
+
+- Nothing on the screen changes. This version is for agents that work with files on a server through commands.
+- Edit the markers of a server file with the same list as `--edit`, add, change or delete its Comments, and turn a server TAK into a TAKM.
+- Without `--ssh-save` a command only shows what it would do. Nothing is written.
+- After a save the file on the server is read again and compared. If the connection breaks and the result is not known, the answer says so and tells how to look.
+- A TAK on the server is never changed. A file that only has the name of a TAKM, but is a TAK inside, is refused.
+
 ## v0.124.1 — 2026-12-27
 
 - On Windows, saving a file could let you rename, move or trash it in the viewer’s Explorer while it was still open. Explorer now blocks all three actions after Save.

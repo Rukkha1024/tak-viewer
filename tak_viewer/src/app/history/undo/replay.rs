@@ -70,6 +70,7 @@ impl TakViewerApp {
                 let same = snap.documents[k].as_ref().is_some_and(|s| s.lock().ok().is_some_and(|d| d.id() == id));
                 if same && snap.files[k].as_deref() == Some(old) {
                     snap.files[k] = Some(new.to_path_buf());
+                    if let Some(spot) = &mut snap.spots[k] { spot.path = new.to_string_lossy().into_owned(); }
                 }
             }
         }
@@ -497,7 +498,8 @@ impl TakViewerApp {
         if let Some((original, redo)) = replay {
             self.history.finish_replay(redo, |action| matches!(action, [Part::CommentTypes(old)] if *old == original));
             let word = if redo { "Redo" } else { "Undo" };
-            self.history.note = Some((format!("{word} · Comment types"), now));
+            let more = self.history.skipped_words();
+            self.history.note = Some((format!("{word} · Comment types{more}"), now));
         } else if change.before != change.after {
             self.push_history(vec![Part::CommentTypes(change)]);
             self.history.note = Some(("Saved Comment types".into(), now));
@@ -508,6 +510,11 @@ impl TakViewerApp {
     /// undone one again. What was changed just before is recorded first. An action on a file
     /// being read waits; one that cannot be done any more is dropped and the next one is taken.
     pub(in crate::app) fn undo_redo(&mut self, ctx: &egui::Context, redo: bool) {
+        self.resume_undo_redo(ctx, redo, 0);
+    }
+
+    /// A conversion prompt continues the same key press, including the steps it already skipped.
+    pub(in crate::app) fn resume_undo_redo(&mut self, ctx: &egui::Context, redo: bool, skipped: usize) {
         if self.comment_types_saving() {
             self.history.note = Some(("Comment 종류 저장이 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
             return;
@@ -532,12 +539,12 @@ impl TakViewerApp {
         self.history.merge_open = false;
         let mut asked = HashSet::new();
         if let Some(name) = self.raise_reachable(redo, &mut asked) {
-            self.history.note = Some((format!("{name} 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요."), ctx.input(|i| i.time)));
+            self.history.note = Some((format!("{name} 파일이 닫혀 있어요. {key}+Shift+T로 다시 연 뒤 해 주세요.", key = command_key!()), ctx.input(|i| i.time)));
             return;
         }
         let now = ctx.input(|i| i.time);
         let word = if redo { "Redo" } else { "Undo" };
-        self.history.skipped = 0;
+        self.history.skipped = skipped;
         loop {
             let closed = self.raise_reachable(redo, &mut asked);
             if closed.is_some() || self.history.stack(redo).is_empty() {
@@ -558,7 +565,7 @@ impl TakViewerApp {
             if let Some(batch) = top.iter().find_map(|part| match part.inner() {
                 Part::TakmSwitch { batch } => Some(batch.clone()), _ => None,
             }) {
-                if self.guard_takm_batch(&batch, redo) { return; }
+                if self.guard_takm_batch(&batch, redo, self.history.skipped) { return; }
             }
             let top = self.history.stack(redo).last().expect("conversion guard keeps history");
             // A worker may finish after its final primary closes. Its latest shared
@@ -599,7 +606,8 @@ impl TakViewerApp {
                         self.stop_history_playback();
                         self.history.stacks(redo).1.push(parts);
                         self.observe(false);
-                        self.history.note = Some((format!("{word} · {words}"), now));
+                        let more = self.history.skipped_words();
+                        self.history.note = Some((format!("{word} · {words}{more}"), now));
                         return;
                     }
                     let mut words: Vec<String> = parts.iter().map(|p| self.apply_part(ctx, p, redo, now)).collect();
@@ -678,6 +686,10 @@ impl TakViewerApp {
     }
 
     fn stop_history_playback(&mut self) {
+        let source = self.action_source();
+        for (slot, view) in self.views.iter().enumerate() {
+            if view.pb.playing { self.action_log.playback_edit(slot, source); }
+        }
         for (_, view) in view_walk::live_mut(&mut self.views, &mut self.layout_tabs) { view.pb.playing = false; }
     }
 
@@ -864,22 +876,18 @@ impl TakViewerApp {
                         view.pb.restore_controls(snap.playback_controls[k], ctx.input(|i| i.time));
                         view.picked = snap.picked[k];
                         view.comment_selection = snap.comments[k].clone();
-                        view.labels.list_selection = snap.list_anchors[k].clone();
-                        view.labels.linked_pick = snap.linked_picks[k];
-                        if let Some(selection) = snap.edit_selections[k].as_ref().filter(|_| view.data.is_some()) {
-                            let find = |uid: &[u8; 16]| view.marker_of(uid);
-                            let visible = Selection {
-                                selected: selection.selected.iter().filter_map(find).collect(),
-                                order: selection.order.iter().filter_map(find).collect(),
-                                primary: selection.primary.as_ref().and_then(find),
-                                comment: snap.picked[k],
-                                comments: snap.comments[k].clone(),
-                                list_anchors: snap.list_anchors[k].clone(),
-                                armed_label: selection.armed_label,
-                                linked_pick: snap.linked_picks[k],
-                            };
-                            view.set_selection(visible);
-                            view.edit_selection = Some(selection.clone());
+                        // A hidden reader may have loaded different contents at this path.
+                        // Only replay editor UIDs on the document that issued them.
+                        if snap.documents[k].as_ref().zip(view.edit_document.as_ref())
+                            .is_some_and(|(old, live)| Arc::ptr_eq(old, live)) {
+                            view.labels.list_selection = snap.list_anchors[k].clone();
+                            view.labels.linked_pick = snap.linked_picks[k];
+                            view.restore_link = false;
+                            if let Some(selection) = &snap.edit_selections[k] {
+                                view.apply_uid_selection(selection);
+                                view.edit_selection = Some(selection.clone());
+                                view.pick_warning = false;
+                            }
                         }
                         view.restore.discard();
                     } else if pending_view(&self.views[k]) {

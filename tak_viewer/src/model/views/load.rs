@@ -69,6 +69,8 @@ pub struct CommentState {
     pub label: Option<String>,
     /// Writes sent and not confirmed yet.
     pub pending: usize,
+    /// Local writes submitted by this view. Unlike pending, never copied into SharedComments.
+    pub pending_here: usize,
     pub pending_since: Option<Instant>,
     /// A write failed (message); stays while this file is open.
     pub failed: Option<String>,
@@ -84,9 +86,16 @@ pub struct CommentState {
 }
 
 impl CommentState {
+    pub fn queued_here(&mut self, count: usize) {
+        self.pending_since.get_or_insert_with(Instant::now);
+        self.pending += count;
+        self.pending_here += count;
+    }
+
     /// This many writes ended, well or not.
     pub fn settle(&mut self, count: usize) {
         self.pending = self.pending.saturating_sub(count);
+        self.pending_here = self.pending_here.saturating_sub(count);
         if self.pending == 0 { self.pending_since = None; }
     }
 
@@ -229,7 +238,7 @@ impl View {
         let ctx2 = ctx.clone();
         let p = path.clone();
         let stamp: SourceStamp = Arc::new(Mutex::new(None));
-        self.source_stamp = Some(stamp.clone());
+        self.pending_source_stamp = Some(stamp.clone());
         self.load_cancel.store(true, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
         self.load_cancel = cancel.clone();
@@ -340,6 +349,7 @@ impl View {
         self.stop_local_stages();
         self.waiting_shared = None;
         self.pending_identity = None;
+        self.pending_source_stamp = None;
         self.set_fresh_open_candidate(None);
         self.pending_first_paint = None;
         self.load_cancel.store(true, Ordering::SeqCst);
@@ -367,6 +377,8 @@ impl View {
         };
         let (path, rx) = self.loading.take()?;
         if msg.is_err() {
+            self.pending_source_stamp = None;
+            self.pending_identity = None;
             self.pending_first_paint = None;
             self.set_fresh_open_candidate(None);
             self.restore.discard();
@@ -450,6 +462,8 @@ impl View {
         } else {
             self.pending_first_paint.take().filter(|_| data.analog_pending)
         };
+        // First visible data admits the new stamp, including staged and overlay opens.
+        if let Some(stamp) = self.pending_source_stamp.take() { self.source_stamp = Some(stamp); }
         self.shown_identity = Self::stamp_identity(self.source_stamp.as_ref()).or(self.pending_identity.take());
         self.pending_identity = None;
         let mut restore = std::mem::take(&mut self.restore);
@@ -554,17 +568,27 @@ impl View {
         drop_later(Some(std::mem::take(&mut self.plate_lanes)));
         self.labels.reset(&data);
         if let Some(anchors) = restore.list_anchors { self.labels.list_selection = anchors; }
-        if let Some(pick) = restore.linked_pick { self.labels.linked_pick = pick; }
+        self.pick_warning = false;
+        self.restore_link = false;
         let still = data.is_first_pose().then(|| data.preview_initial_frame()).flatten();
         let old = self.data.replace(data);
         self.preview_fit = None;
+        self.fit_source = None;
         match restore.spot {
             Some(spot) => self.apply_spot(&spot, now),
             None => self.fit_pending = true,
         }
         if let Some(selection) = self.edit_selection.clone() {
             self.apply_uid_selection(&selection);
+            self.pick_warning = false;
             if self.edit_refresh.is_none() { self.edit_selection = None; }
+        }
+        if self.pick_warning { self.labels.list_selection = Default::default(); }
+        if let Some(pick) = restore.linked_pick.filter(|pick| !self.pick_warning && pick.track.is_none_or(|uid| {
+            self.primary.and_then(|i| self.data.as_ref()?.markers.get(i)).is_some_and(|m| m.uid == uid)
+        })) {
+            self.labels.linked_pick = pick;
+            self.restore_link = false;
         }
         if let Some(range) = restore.range {
             self.range = range.map(|(a, b)| ordered_range(a, b, self.pb.first, self.pb.last));

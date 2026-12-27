@@ -170,6 +170,9 @@ impl TakViewerApp {
                 .is_some_and(|views| views[slot].waiting_shared_path() == Some(&path))
             {
                 self.promote_shared_waiter(ctx, &path);
+                // --only starts without saved roots. Let PageUp/PageDown and live
+                // navigation share the same background Explorer listing.
+                if let Some(parent) = path.parent() { self.workspace.request(parent); }
             }
         }
     }
@@ -251,6 +254,12 @@ impl TakViewerApp {
                     }
                 }
                 tab.options.apply(view, now);
+                if self.action_log.on() {
+                    self.action_log.emit(crate::model::action_source::ActionSource::program(), "startup_view",
+                        "Applied startup view", serde_json::json!({
+                            "layout_tab":tab.id,"view":slot+1,"file_id":view.file_id,"frame":view.pb.frame,"range":view.range,
+                        }));
+                }
                 file.entry.state = Some(LoadState::Ready);
                 file.entry.markers_ms = view.markers_ms;
             }

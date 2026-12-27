@@ -195,12 +195,22 @@ Wait defaults to 120 s. Use `--envelope` with the list form. Result shapes and e
 
 ```text
 tak_viewer.exe --send 1234 --state
+tak_viewer.exe --send 1234 --list-settings
+tak_viewer.exe --send 1234 --set speed=2
+tak_viewer.exe --send 1234 --set working-range=590,610
+tak_viewer.exe --send 1234 --set preset=front
+tak_viewer.exe --send 1234 --set panel=comments,on
+tak_viewer.exe --send 1234 --set tab=close --discard TOKEN
 tak_viewer.exe --send 1234 --frame 600 --select LASI,LKNE --range 590 610
 tak_viewer.exe --send 1234 --if-window TOKEN --if-tab 7 --tab 2 --view 1 --clear-range
 tak_viewer.exe --send 1234 --from actions.json
 ```
 
 Replace 1234 with the PID from `--list-windows`. Omit options or use `--state` to read the window. Only windows opened with `--only` accept changes. Tab and view numbers start at 1. Pass the current tab ID with `--if-tab` to reject a request if the active tab changed. Use exact marker names, or `--select ""` to clear. Both ends of the yellow range count.
+
+List names and accepted values with `--list-settings`. The sender lists its own controls locally. Send one setting per row on the active view. Example batch `[{"set":"names=on"},{"set":"orbit=30,-10"},{"set":"playing=on"}]`. Use pixel deltas for orbit and pan, scroll points for zoom. Read state again after redraw for fit and animation. Use `tab_discard_token` for a dirty tab and the matching `overlay_tokens` entry for overlay removal. Pass no token for clean targets. Reopen the last closed view or tab with `tab=reopen`. Use `view=new` before opening another file. Switches stay in the isolated window.
+
+Use `--set close=others`, `close=all` or `close=saved` for Open Editors. Review unsaved work first. Pass the current `close_tokens` entry for others or all when dirty. Saved skips unsaved work. Set `history=on` or `history=off` for fixed-length trails. Use `--lookup ID` after `--set static=FILE.takm` and wait for model readiness. Show the graph before scaling a drawn lane. Pick a plate before choosing lines. Enlarge requires two populated cells.
 
 Use the returned `state.window` as `--if-window TOKEN` to reject a reused PID. For several requests, give `--from` a UTF-8 JSON list. Send up to 128 requests within 1 MiB. Each object gets one result in order. An empty object reads state.
 
@@ -210,9 +220,33 @@ Use the returned `state.window` as `--if-window TOKEN` to reject a reused PID. F
 
 Use `--tab id:7` for a stable tab ID (`tab_id` in JSON), or guard the destination with `--if-target 7 --if-file 3` (`if_target`, `if_file`). Read `state.busy` for the reason changes are blocked. During playback, frame follows the timeline click and range rules.
 
+After Save As, run `tak_viewer.exe --send 1234 --state` again. Every view sharing the new destination gets a fresh `file_id`. Check the file name before using that ID with `--if-file`. Before discarding, inspect each view's `unsaved` list. For each file, `held_elsewhere` tells whether another view keeps it if this view closes. Exit closes every view.
+
 Sender allows four seconds from preparation. Each window keeps its latest 256 request IDs in memory. Older states may be omitted to stay within the 16 MiB state budget. A fresh window has no prior results. Pass `--if-window` on retries. Never rerun an expired or missing ID assuming it failed.
 
-Give each operation a fresh `--id move-1` or use the generated ID. After a lost reply run `tak_viewer.exe --send 1234 --lookup move-1`. A recent ID returns the saved result without running again. Lookup never runs a missing request. JSON accepts `{"id":"move-1","kind":"view","frame":600}` and `{"id":"move-1","lookup":true}`. Kinds default to `read` or `view`. Duplicate keys fail. Oversized replies keep row outcomes and mark omitted state.
+Give each operation a fresh `--id move-1` or use the generated ID. After a lost reply run `tak_viewer.exe --send 1234 --lookup move-1`. A recent ID returns the saved result without running again. Lookup never runs a missing request. JSON accepts `{"id":"move-1","kind":"view","frame":600}` and `{"id":"move-1","lookup":true}`. Kind follows payload. Duplicate keys fail. Oversized replies keep row outcomes and mark omitted state.
+
+Use the active view in an `--only` window. Wait for `--state` to show the expected file ready and busy cleared. Use `--next` or `--previous` for adjacent takes in folder order. Replace, close view or exit only after checking `dirty` and `comments_unsaved`.
+
+Read `discard_token` on the active view or in `tabs[].views[]`. Use it only after reviewing the unsaved work. Example with the file guard on the destructive row itself, `tak_viewer.exe --send 1234 --close --if-file 3 --discard TOKEN`. For `--exit` use the separate `exit_discard_token` covering every tab. Skip discard on clean views. A missing or stale token refuses the change. Check state again before deciding.
+
+```text
+tak_viewer.exe --send 1234 --open take.takm
+tak_viewer.exe --send 1234 --id edit-1 --edit edits.json
+tak_viewer.exe --send 1234 --lookup edit-1
+tak_viewer.exe --send 1234 --undo
+tak_viewer.exe --send 1234 --redo
+tak_viewer.exe --send 1234 --id save-1 --save-as result.takm
+tak_viewer.exe --send 1234 --lookup save-1
+tak_viewer.exe --send 1234 --close
+tak_viewer.exe --send 1234 --exit
+```
+
+For open, next, previous, edit and save, repeat lookup while `state.pending` is true. Check completion before the next change. One edit list uses the same rows as standalone `--edit` and makes one undo step shared with keys. Undo and redo require a command marker action on the current document. Use keys for manual edits. For an open Motive C3D, `--edit` changes the window document. `--save` follows Ctrl+S for C3D and TAKM. Give `--save-as` a fresh local path outside input without a final link (.c3d for C3D, .takm otherwise). Add `--dry-run` to preview edits or check a save path. JSON takes one action per object, e.g. `{"edit":[{"op":"delete","tracks":["A"],"range":[1,2]}]}`, `{"save_as":"result.takm"}` or `{"close":true,"if_file":3,"discard":"TOKEN"}`. Use underscores for multiword options. Exit goes last.
+
+Retry a whole cached list or send fresh IDs. Mixing a cached selection with a fresh close, e.g. `[{"id":"pick","view":2},{"id":"new","close":true}]`, refuses both rows if only `pick` is cached. Each new ID must be unique. File and tab guards apply to state and lookup too. Resolve pending or failed Comments in the view that owns them before saving from another view.
+
+After the first row error, each later row reports that it did not run. An accepted job may still fail later. Send dependent changes only after checking its result and waiting for the window to be ready. Save preview checks destination and conflicts without writing. Disk errors can still occur during a write.
 
 ### Screenshot options
 
@@ -251,7 +285,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --shot-c3d-sample STATE | The same window with made-up folders and the workers that read them. A take is needed and not shown in it. States: `one`, `several`, `more`, `not-writable`, `not-readable`, `empty`, `hard`, `search`, `new-folder`, `start-list` |
 | --shot-marker-order [PREFIX:]NAME[,NAME…] | Headless screenshot with a temporary name order. Default opens Reorder on. Prefix names with menu: for its open menu, off: for Reorder off, or settings: for Settings. Supply a take. |
 | --settings-file COPY.ron | Headless screenshot only. Read preferences from an eframe app.ron copy. Use the start panels and divider. Leave the copy unchanged. Omit for fresh settings |
-| --shot-update menu\|ready\|progress\|restart | Headless screenshot only. Render the Help menu or an example update state. Preview never checks for updates or starts a build. A take is optional |
+| --shot-update STATE | Headless screenshot only. Use menu, ready, progress, restart, download, offline, missing, damaged, swap, readonly, renamed, recovery, busy, log or current. Preview never checks for updates or starts a build. A take is optional |
 | --shot-help | Use with `--headless --screenshot out.png`, without a take. Open `Controls`. Default 1600×960 px at 100%. Optional `--shot-help-size 1920x1080@1.5` sets pixel size and scale. Add `--shot-help-bottom` to capture the last rows |
 | --comments | Bring COMMENTS forward |
 | --pick-comment ID | Jump/select; explicit --frame wins. ID from `--list-comments`, not the number on screen. Same for the next two rows |
@@ -329,6 +363,24 @@ tak_viewer.exe --dump-fast file.takm out.json
 - `--verify-takm` defaults to a same-stem sibling `.tak` if present. With one input, `--source FILE` selects an explicit source and a bare final path selects the JSON output. With one or more inputs, use `--source-dir DIR` to resolve each recorded source basename and `--json FILE` for a named output. Choose one source override. Use `--envelope` for a versioned array wrapper.
 - `--to-takm --verify` checks each conversion against its actual source. Result fields and verdicts → [CLI outputs](../docs/cli-outputs.md#takm-verification).
 
+### Settings, updates and frame files
+
+Both C3D exports accept `--names unique`, `asset:marker`, `asset_marker`, `marker` and the three quoted window labels. For example, `--names "<Asset Name>:<Marker Name>" --frames working:take --working-range 10-90` exports frame 10 through the last frame. Each endpoint accepts a number, `take` or `working`. Supply the working range explicitly.
+
+```text
+tak_viewer --comment-types --from types.json [--dry-run | --save]
+tak_viewer --check-update [--json]
+tak_viewer --install-update --dry-run [--json]
+tak_viewer --body-numbers FILE [--static STATIC] [--skeleton NAME] --out body.jsonl [--dry-run]
+tak_viewer --overlay-numbers FILE --overlay OTHER --out distances.jsonl [--dry-run]
+```
+
+Edit a JSON array like `[{"name":"Review","meaning":"Check this range"}]`. Add, rename, reorder or omit rows. Preview prints the destination. Only `--save` replaces comment_types.json. Close windows sharing those settings before saving.
+
+Both commands check for updates without installing. Public Windows checks the latest published release. Private Windows and Mac check the build checkout. Use Help in the window to install. The command cannot rule out a running copy during replacement.
+
+Use a fresh output file. For body numbers, both filenames must start with the same `date_person_` prefix, for example `000001_tsta_walk.takm` and `000001_tsta_static.takm`. Use 6 or 8 date digits and 2 to 4 letters for the person. Stretch groups and muscles may share a name. Match by id. Overlay numbers require distinct files and follow dashed graph markers, pairing first frames and skipping unlabeled tracks. See [output fields](../docs/cli-outputs.md).
+
 ### Read frame numbers and find takes
 
 ```text
@@ -369,6 +421,24 @@ In the window, Ctrl+S updates the open C3D. Save As switches to the chosen file.
 ```text
 tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
 ```
+
+### Read an action log
+
+Turn on View → Record my actions in the window. Turn it off to see the log path. The log marks live commands separately from shortcuts and clicks. Reading the window state or repeating a request ID adds no action.
+
+```text
+tak_viewer.exe --read-actions actions.jsonl [--all] [--json]
+tak_viewer.exe --read-actions actions.jsonl --counts [--json]
+tak_viewer.exe --read-actions actions.jsonl --at 1250 [--json]
+```
+
+Read one [action log](../docs/cli-outputs.md#action-log) without opening a window or writing files. Rows show elapsed minutes, seconds and tenths, who ran the action, how and what happened. JSON keeps the original fields. Format 1 gives unknown sources even when keys were down. A cut last line gives a warning.
+
+Read playback start and stop separately. The first row shows who started playback. The last shows what stopped it when known. Use `--all --json` to see the original events, including recording boundaries, gesture starts, paths, state and notices.
+
+Use `--counts` to count requests by shortcut, mouse, other keyboard input, agent or unknown source. Changed shows how many marker edits changed data. Read automatic actions below the table. In JSON, see `changed` and `program` for each action.
+
+Use `--at MS` for the screen at an elapsed millisecond in format 2. Include all changes through that time, in file order. A missing sequence number leaves the state unknown between the last intact time and the next full snapshot. Without a stop line, the reader warns and shows unknown after the last recorded time. Format 1 lacks the screen history.
 
 ### Summarize takes
 
@@ -529,6 +599,19 @@ tak_viewer.exe --bench-value-zoom FRAMES file.tak [--graph-layout channels|combi
 | `--device-pane-size 389x302` | Set small test pane size |
 
 Stages = `demean`, `rect`, `rms:50`, `lp:6:4`, `hp:20:4`, `bp:20:450:4`, `bs:59:61:4`. Comma sequence, suffix `:c` for causal. Use device hooks with screenshot or bench. For demand loading in a benchmark, use `--bench-emg`.
+
+### Edit one server file
+
+```text
+tak_viewer --edit --ssh-open lab --ssh-path /work/walk.takm --from edits.json
+tak_viewer --add-comments --ssh-open lab --ssh-path /work/walk.tak --from rows.json --ssh-save
+tak_viewer --list-comments --ssh-open lab --ssh-path /work/walk.takm
+tak_viewer --to-takm --ssh-open lab --ssh-path /work/walk.tak --ssh-save
+```
+
+Use local JSON row arrays. Replace `--add-comments` with `--edit-comments` or `--delete-comments` for ID changes. Use `--by` to filter a list. Set `--ssh-platform windows` for Windows. Optional `--ssh-python COMMAND` selects Python.
+
+Preview by default. Check the returned server paths. Existing conversion targets stop the command. Add `--ssh-save` to create a sibling TAKM or update the named TAKM. Conversions and marker saves need temporary space. Comments append in place. TAK additions skip duplicates in imported Comments. If `saved` is null, reopen the destination and check each change before retrying. See [receipts](../docs/cli-outputs.md#server-edits).
 
 ### SSH options
 

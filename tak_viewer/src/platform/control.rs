@@ -1,5 +1,7 @@
 //! One connection carries exactly one batch. No on-disk queue, reconnect or replay.
 mod request;
+mod jobs;
+pub use jobs::Ticket;
 pub use request::{Kind, Request};
 #[cfg(test)]
 mod tests;
@@ -57,8 +59,14 @@ fn write_bytes(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     stream.write_all(bytes).map_err(io_error)
 }
 
-fn omitted() -> Value {
-    serde_json::json!({"state_omitted":true})
+fn omitted(state: &Value) -> Value {
+    let mut summary = serde_json::json!({"state_omitted":true});
+    if state.get("job").is_some() {
+        for key in ["job", "pending", "window", "only"] {
+            if let Some(value) = state.get(key) { summary[key] = value.clone(); }
+        }
+    }
+    summary
 }
 
 fn write_reply(stream: &mut impl Write, mut reply: Reply) -> Result<(), String> {
@@ -68,7 +76,7 @@ fn write_reply(stream: &mut impl Write, mut reply: Reply) -> Result<(), String> 
     }
     if let Ok(rows) = &mut reply {
         for state in rows.iter_mut().flatten() {
-            *state = omitted();
+            *state = omitted(state);
         }
     }
     write_packet(stream, &reply, OUTPUT)
@@ -186,6 +194,12 @@ impl Inbox {
 
 fn serve(stream: &mut (impl Read + Write), tx: &mpsc::Sender<Batch>, wake: impl FnOnce()) {
     let reply = read_packet::<Vec<Request>>(stream, INPUT).and_then(|requests| {
+        if requests.iter().any(|r| r.list_settings) {
+            return Err("설정 목록은 창에 보내지 않고 명령에서 바로 읽어요.".into());
+        }
+        if requests.iter().rev().skip(1).any(|request| request.exit) {
+            return Err("창 닫기는 마지막에만 쓸 수 있어요.".into());
+        }
         if requests.iter().any(|r| r.id.is_none() || r.deadline_ms.is_none()) {
             return Err("창 요청 번호와 만료 시각이 필요해요.".into());
         }
@@ -201,6 +215,7 @@ type Row = Result<Value, String>;
 #[derive(Clone)]
 pub struct Session {
     window: String,
+    jobs: Rc<RefCell<jobs::Jobs>>,
     history: Rc<RefCell<VecDeque<(String, Row, usize)>>>,
 }
 
@@ -218,6 +233,7 @@ impl Session {
     fn new(window: String) -> Self {
         Self {
             window,
+            jobs: Rc::default(),
             history: Rc::default(),
         }
     }
@@ -235,7 +251,7 @@ impl Session {
             }
             if *cost > 0 {
                 total -= *cost;
-                *result = Ok(omitted());
+                if let Ok(state) = result { *state = omitted(state); }
                 *cost = 0;
             }
         }
@@ -256,17 +272,40 @@ fn short_error(mut error: String) -> String {
 
 impl Batch {
     pub fn apply(self, session: &Session, only: bool, mut apply: impl FnMut(&str, Kind, &Request) -> Row) {
-        let results = self
-            .requests
-            .into_iter()
-            .map(|request| {
+        session.collect_jobs();
+        // Classify before dispatch. A fresh prefix must not run before a cached suffix.
+        let mut fresh = std::collections::HashSet::new();
+        let mut cached = false;
+        let mut duplicate = false;
+        for id in self.requests.iter().filter_map(|r| r.id.as_deref()) {
+            if session.history.borrow().iter().any(|(key, _, _)| key == id)
+                || session.jobs.borrow().contains_key(id) {
+                cached = true;
+            } else if !fresh.insert(id) {
+                duplicate = true;
+            }
+        }
+        if duplicate || (cached && !fresh.is_empty()) {
+            let error = "이전 요청과 새 요청을 섞거나 새 요청 번호를 반복할 수 없어요.";
+            let _ = self.reply.send(Ok(vec![Err(error.into()); self.requests.len()]));
+            return;
+        }
+        let expires = self.expires;
+        let mut run = |request: Request| -> Row {
                 request.validate().map_err(short_error)?;
                 let id = request.id.as_deref().ok_or("창 요청 번호가 없어요.")?;
                 if request.if_window.as_ref().is_some_and(|id| id != &session.window) {
                     return Err("같은 번호의 다른 창이 열렸어요.".into());
                 }
+                if cached && (request.if_file.is_some() || request.if_tab.is_some() || request.if_target.is_some()) {
+                    let guard = Request { lookup: true, ..request.clone() };
+                    apply(id, Kind::Read, &guard)?;
+                }
                 if let Some((_, row, _)) = session.history.borrow().iter().find(|(key, _, _)| key == id) {
                     return row.clone();
+                }
+                if session.jobs.borrow().contains_key(id) {
+                    return Ok(serde_json::json!({"job":id,"pending":true,"window":session.window,"only":only}));
                 }
                 if request.lookup {
                     return Err("이 창에 남아 있는 요청 결과가 없어요.".into());
@@ -277,7 +316,7 @@ impl Batch {
                             "일반 창은 상태만 확인할 수 있어요. 변경하려면 --only로 연 창을 골라 주세요.".into(),
                         );
                     }
-                    if Instant::now() >= self.expires {
+                    if Instant::now() >= expires {
                         return Err(LATE.into());
                     }
                     request.check_deadline()?;
@@ -289,8 +328,18 @@ impl Batch {
                 .map_err(short_error);
                 session.remember(id, &row);
                 row
-            })
-            .collect();
+        };
+        let mut results = Vec::with_capacity(self.requests.len());
+        let mut failed = false;
+        for request in self.requests {
+            if failed {
+                results.push(Err("앞선 요청이 실패해 실행하지 않았어요.".into()));
+            } else {
+                let row = run(request);
+                failed = row.is_err();
+                results.push(row);
+            }
+        }
         let _ = self.reply.send(Ok(results));
     }
 }

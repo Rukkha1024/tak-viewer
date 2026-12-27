@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use super::takm::End;
 
-#[derive(Default)]
 pub(in crate::app) struct Batch {
+    request: crate::model::action_source::Request,
     pending: VecDeque<PathBuf>,
     /// The file being converted now.
     current: Option<PathBuf>,
@@ -23,8 +23,16 @@ pub(in crate::app) struct Batch {
     listing: Option<Receiver<Vec<PathBuf>>>,
 }
 
+impl Batch {
+    fn new(request: crate::model::action_source::Request) -> Self {
+        Self { request, pending: VecDeque::new(), current: None, total: 0, saved: 0,
+            skipped: 0, failed: vec![], listing: None }
+    }
+}
+
 /// A server TAK being saved as `.takm` on its server (not open in a view).
 pub(in crate::app) struct RemoteConvert {
+    request: crate::model::action_source::Request,
     location: crate::storage::ssh::RemoteLocation,
     rx: Receiver<Result<tak_core::remote::RemoteWriteOutcome, String>>,
 }
@@ -38,7 +46,7 @@ impl TakViewerApp {
             self.takm_note = Some(("다른 파일을 .takm으로 만드는 중이에요. 끝난 뒤 다시 해 주세요.".into(), now));
             return;
         }
-        let mut batch = Batch::default();
+        let mut batch = Batch::new(self.action_request("convert_batch", "Convert selected files", || serde_json::json!({"files":paths.len()})));
         let mut seen = std::collections::HashSet::new();
         for p in paths {
             if !seen.insert(p.clone()) { continue; }
@@ -55,13 +63,14 @@ impl TakViewerApp {
             self.takm_note = Some(("다른 파일을 .takm으로 만드는 중이에요. 끝난 뒤 다시 해 주세요.".into(), ctx.input(|i| i.time)));
             return;
         }
+        let request = self.action_request("convert_batch", "Convert folder", || serde_json::json!({"folder":action_queue::path_text(&dir)}));
         let rx = work_queue::spawn(ctx, move || {
             let mut found: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
                 .map(|e| e.path()).filter(|p| tak_core::tak::is_take_path(p) && p.is_file()).collect();
             found.sort();
             found
         });
-        self.takm_batch = Some(Batch { listing: Some(rx), ..Batch::default() });
+        self.takm_batch = Some(Batch { listing: Some(rx), ..Batch::new(request) });
     }
 
     /// `Save as .takm` on a server TAK: an open one uses the open file's server save; an unopened
@@ -88,7 +97,8 @@ impl TakViewerApp {
         match self.remote.manager.convert(location.clone()) {
             Ok(rx) => {
                 self.takm_note = Some((format!("Saving {} as .takm on the server…", crate::storage::file_ops::name_of(Path::new(&location.path))), now));
-                self.remote_convert = Some(RemoteConvert { location, rx });
+                let request = self.action_request("convert_request", "Convert remote take", || serde_json::Value::Null);
+                self.remote_convert = Some(RemoteConvert { request, location, rx });
             }
             Err(why) => self.ssh_failure_note(&location.host, "Convert to TAKM", &why, why.clone(), now),
         }
@@ -101,6 +111,8 @@ impl TakViewerApp {
             Err(TryRecvError::Empty) => { self.remote_convert = Some(job); return; }
             Err(TryRecvError::Disconnected) => Err("SSH 연결이 끝났어요. 다시 연결해 주세요.".into()),
         };
+        self.action_log.result(&job.request, "convert_result", "Finished remote conversion", ||
+            serde_json::json!({"saved":result.as_ref().is_ok_and(|r| !r.existing)}));
         let name = crate::storage::file_ops::name_of(&tak_core::takm::path_for(Path::new(&job.location.path), None));
         let line = match result {
             Ok(outcome) if outcome.existing => format!("Already on the server: {name}"),
@@ -158,7 +170,7 @@ impl TakViewerApp {
         while let Some(next) = batch.pending.pop_front() {
             batch.current = Some(next.clone());
             self.takm_note = None;
-            self.save_takm(ctx, next);
+            self.with_result(&batch.request, |app| app.save_takm(ctx, next));
             if self.takm_job.is_none() {
                 // Refused at once: count it with its reason and go on.
                 let why = self.takm_note.as_ref().map_or_else(String::new, |(line, _)| line.clone());
@@ -175,6 +187,8 @@ impl TakViewerApp {
             line += &format!(" · 못 만든 파일 {}개: {}", batch.failed.len(), batch.failed[0]);
         }
         if batch.total + batch.skipped == 0 { line = "TAK 파일이 없어요.".into(); }
+        self.action_log.result(&batch.request, "convert_batch_result", "Finished batch conversion", ||
+            serde_json::json!({"saved":batch.saved,"skipped":batch.skipped,"failed":batch.failed.len()}));
         self.takm_note = Some((line, now));
     }
 }

@@ -481,7 +481,25 @@ def path_arg(request, allow_top=False):
         raise Failure("invalid_request", "Invalid path")
     if not path:
         return "" if os.name == "nt" else "/"
-    return os.path.abspath(os.path.expanduser(path))
+    path = os.path.expanduser(path)
+    # abspath collapses link/.. before the OS follows the link. Resolve each
+    # preceding directory first, including Windows junctions. Keep leaf links
+    # visible to the existing writer refusal.
+    if os.altsep:
+        path = path.replace(os.altsep, os.sep)
+    if ".." in path.split(os.sep):
+        drive, rest = os.path.splitdrive(path)
+        current = drive + os.sep if rest.startswith(os.sep) else os.path.abspath(drive or ".")
+        for part in rest.split(os.sep):
+            if part == "..":
+                # Preserve lexical cancellation for ordinary and missing names.
+                if os.path.islink(current) or (os.name == "nt" and os.path.isdir(current)):
+                    current = os.path.realpath(current)
+                current = os.path.dirname(current)
+            elif part not in ("", "."):
+                current = os.path.join(current, part)
+        return current
+    return os.path.abspath(path)
 
 
 def windows_drives():
@@ -777,6 +795,8 @@ class Server:
                 if error.code == "source_changed":
                     raise Failure("progress_changed", str(error)) from error
                 raise
+        if op == "edit_target":
+            return edit_target(self, request)
         if op in ("stat", "comment_ids", "takm_convert", "takm_append", "takm_save_patch", "patch_begin", "patch_chunk"):
             return write_dispatch(self, request)
         if op not in ("list", "open", "analog"):
@@ -1162,6 +1182,32 @@ def stream_chunks(stream):
         yield stream.read(offset, min(COPY_CHUNK, stream.length - offset))
 
 
+def check_write_format(source, destination):
+    # Only a real TAKM can be a write target. A TAK must get a new sibling.
+    if (source.format == "takm") != (source.path == destination):
+        raise Failure("invalid_file", "File contents do not match the TAK or TAKM extension")
+
+
+def check_marker_target(path, expected):
+    # Windows must release readers before replace. Check the name again after
+    # release, as close to replace as possible. No OS compare-and-swap here.
+    try:
+        if os.path.islink(path):
+            raise Failure("source_changed", "Source became a link before marker publication")
+        # Match identity()'s named stat fields on Windows as well as POSIX.
+        info = os.stat(path)
+    except OSError as error:
+        raise Failure("source_changed", "Source disappeared before publication") from error
+    if (not stat.S_ISREG(info.st_mode)
+            or [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns] != expected[5:]):
+        raise Failure("source_changed", "Source changed before marker publication")
+
+
+def marker_fingerprint(file):
+    size = os.fstat(file.fileno()).st_size
+    return size, hash_range(Reader(file, size), 0, size)
+
+
 def source_seal(source):
     if source.archive is not None:
         source.archive.verify_fixed()
@@ -1171,18 +1217,42 @@ def source_seal(source):
             raise Failure("invalid_file", "TAKM seal does not match")
 
 
+def destination_for(path):
+    return path if path.lower().endswith(".takm") else os.path.splitext(path)[0] + ".takm"
+
+
 def write_paths(request, path):
     if not path.lower().endswith((".tak", ".takm")) or os.path.islink(path):
         raise Failure("invalid_request", "Write source must be a regular TAK/TAKM, not a symbolic link")
     folder = os.path.realpath(os.path.dirname(path))
-    destination = path if path.lower().endswith(".takm") else os.path.splitext(path)[0] + ".takm"
+    for parent in (os.path.dirname(path), folder):
+        if any((part.rstrip(" .") if os.name == "nt" else part).casefold() == "input"
+               for part in parent.split(os.sep)):
+            raise Failure("invalid_request", "Cannot write under input/")
+    if os.name == "nt" and ":" in os.path.splitdrive(path)[1]:
+        raise Failure("invalid_request", "Cannot write to a Windows alternate stream")
+    destination = destination_for(path)
     explicit = request.get("destination", destination)
     if not isinstance(explicit, str) or "\0" in explicit or os.path.normcase(os.path.abspath(explicit)) != os.path.normcase(destination):
         raise Failure("invalid_request", "Destination must be the requested file or its TAKM sibling")
     if os.path.normcase(os.path.realpath(os.path.dirname(destination))) != os.path.normcase(folder) or os.path.islink(destination):
         raise Failure("invalid_request", "Destination is outside source folder or is a symbolic link")
     if path.lower().endswith(".takm") and os.stat(path).st_nlink != 1:
-        raise Failure("invalid_request", "TAKM with hard-link aliases cannot be written")
+        # Old converters used link + unlink. A matching .part name alone cannot
+        # prove ownership. Never remove someone else's alias.
+        message = "TAKM with hard-link aliases cannot be written"
+        prefix = "." + os.path.basename(path) + "."
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if (entry.name.startswith(prefix) and entry.name.endswith(".part")
+                            and not entry.is_symlink() and os.path.samefile(entry.path, path)):
+                        message += (f". Check for {prefix}*.part left by an interrupted conversion. "
+                                    "Remove a temporary link only after confirming its origin and file identity.")
+                        break
+        except OSError:
+            pass  # Directory listing is optional. Refuse the linked target either way.
+        raise Failure("invalid_request", message)
     return destination
 
 
@@ -1232,14 +1302,51 @@ def complete_csv(raw):
     return bytes(output), count
 
 
+def imported_comments(path):
+    sidecar = os.path.splitext(path)[0] + ".comments.csv"
+    if os.path.isfile(sidecar):
+        with open(sidecar, "rb") as file:
+            return complete_csv(file.read(INDEX_LIMIT + 1))
+    return COMMENT_HEADER, 0
+
+
+def edit_target(server, request):
+    """Resolve once on the server. Keep the returned names through publication."""
+    maximum = integer(request, "max_bytes", 1, 2 << 30)
+    path = path_arg(request)
+    listing = request.get("listing") is True
+    if not listing:
+        write_paths(request, path)
+    path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    destination = destination_for(path)
+    server.planned_import = None
+    source = Source(path, 2, progress_only=True)
+    try:
+        check_write_format(source, destination)
+        existing = not listing and path != destination and os.path.lexists(destination)
+        blocks, floor = [], 0
+        if request.get("import_comments") is True and source.format == "tak" and not existing:
+            tail, _ = imported_comments(path)
+            budget([len(tail)], maximum)
+            blocks = [tail]
+            floor = comment_floor(tail)
+            server.planned_import = (path, source.identity, hashlib.sha256(tail).digest())
+        source.check()
+        return dict(ok=True, lengths=list(map(len, blocks)), identity=source.identity, path=path,
+                    destination=destination, existing=existing, next_comment_id=floor), blocks
+    finally:
+        source.file.close()
+
+
 def next_comment_id(source, tail):
     # A remote TAK permits staged Comments before conversion. Reserve IDs beyond the
     # legacy CSV rows that conversion will import, without displaying those rows yet.
     if source.format == "tak":
-        sidecar = os.path.splitext(source.path)[0] + ".comments.csv"
-        if os.path.isfile(sidecar):
-            with open(sidecar, "rb") as file:
-                tail, _ = complete_csv(file.read(INDEX_LIMIT + 1))
+        tail, _ = imported_comments(source.path)
+    return comment_floor(tail)
+
+
+def comment_floor(tail):
     highest = 0
     if tail:
         try:
@@ -1372,11 +1479,10 @@ def write_container(source, file, nodes, channels, events, maximum=None):
     else:
         table = dict(format="takm", layout=1, made_by="tak_viewer SSH", made_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                      source=dict(name=os.path.basename(source.path), size=source.reader.size, sha256=hash_range(source.reader, 0, source.reader.size).hex()), dropped=[])
-        tail = COMMENT_HEADER
-        sidecar = os.path.splitext(source.path)[0] + ".comments.csv"
-        if os.path.isfile(sidecar):
-            with open(sidecar, "rb") as previous:
-                tail, imported = complete_csv(previous.read(INDEX_LIMIT + 1))
+        tail, imported = imported_comments(source.path)
+        planned = getattr(source, "expected_import", None)
+        if planned and planned != (source.path, source.identity, hashlib.sha256(tail).digest()):
+            raise Failure("source_changed", "Comment import changed since preview")
     tail = safe_append_tail(tail, events)
     # Nodes and packed marker channels are the only client payloads. Large untouched
     # analog records are represented by descriptors and streamed directly from source.
@@ -1443,6 +1549,26 @@ def write_container(source, file, nodes, channels, events, maximum=None):
     return fixed, imported, [dict(name=row["name"], index=row["index"], size=row["size"], sha256=value.hex()) for row, value in zip(rows, hashes)]
 
 
+def publish_conversion(staged, destination):
+    """Publish once without overwriting a racing sibling or leaving a second link."""
+    if os.name == "nt":
+        os.rename(staged, destination)  # Windows rename fails when the target exists.
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(staged), os.fsencode(destination)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        # AT_FDCWD, RENAME_NOREPLACE
+        result = libc.renameat2(-100, old, -100, new, 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+    else:
+        raise Failure("invalid_request", "Server lacks atomic rename without replacement")
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), destination)
+
+
 def open_write_lock(path):
     """Persistent empty lock inode; OS releases ownership if SSH/helper is killed."""
     if os.path.islink(path):
@@ -1464,6 +1590,25 @@ def open_write_lock(path):
     except BaseException:
         os.close(descriptor)
         raise
+
+
+def append_v1(source, expected, events):
+    path = source.path
+    source_seal(source)
+    tail = source.reader.read(source.tail, source.reader.size - source.tail)
+    combined = safe_append_tail(tail, events)
+    source.check(expected)
+    with open(path, "r+b") as file:
+        if identity(file, path) != expected:
+            raise Failure("source_changed", "Source changed before Comment append")
+        file.seek(0, os.SEEK_END)
+        file.write(combined[len(tail):])
+        file.flush()
+        os.fsync(file.fileno())
+        file.seek(source.tail)
+        if file.read() != combined:
+            raise Failure("verification_failed", "Appended Comment tail differs")
+    return source.tail - 32
 
 
 def write_dispatch(server, request):
@@ -1554,73 +1699,89 @@ def write_dispatch(server, request):
         source = Source(path, 2, progress_only=op == "takm_progress" or (nodes is None and requested_layout == 2))
         try:
             source.check(expected)
-            if op == "takm_append" and source.archive is not None:
-                fixed, imported, hashes = append_v2(source, expected, events, maximum), 0, []
-            elif op == "takm_append":
-                source_seal(source)
-                tail = source.reader.read(source.tail, source.reader.size - source.tail)
-                combined = safe_append_tail(tail, events)
-                source.check(expected)
-                with open(path, "r+b") as file:
-                    if identity(file, path) != expected:
-                        raise Failure("source_changed", "Source changed before Comment append")
-                    file.seek(0, os.SEEK_END)
-                    file.write(combined[len(tail):])
-                    file.flush()
-                    os.fsync(file.fileno())
-                    file.seek(source.tail)
-                    if file.read() != combined:
-                        raise Failure("verification_failed", "Appended Comment tail differs")
-                fixed, imported, hashes = source.tail - 32, 0, []
-            else:
-                fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(destination) + ".", suffix=".part", dir=os.path.dirname(destination))
-                with os.fdopen(fd, "w+b") as output:
-                    if op == "takm_progress":
-                        mode = stat.S_IMODE(os.fstat(source.file.fileno()).st_mode)
-                        if not mode & 0o222:
-                            raise Failure("io_error", "Progress target is read-only")
-                        if source.archive is not None:
-                            fixed, _ = rewrite_v2(source, output, maximum, progress=(request["before"], request["after"]))
-                        else:
-                            fixed = write_progress(source, output, request["before"], request["after"])
-                        os.chmod(temporary, mode)
-                        imported, hashes = 0, []
-                    elif source.archive is not None:
-                        fixed, hashes = rewrite_v2(source, output, maximum, nodes, channels, events)
-                        imported = 0
-                    elif source.format == "tak" and requested_layout == 2:
-                        with io.BytesIO() as logical:
-                            _, imported, hashes = write_container(source, logical, nodes, channels, events, maximum)
-                            fixed = write_v2(logical.getvalue(), output, maximum)
-                    else:
-                        fixed, imported, hashes = write_container(source, output, nodes, channels, events)
-                source.check(expected)
-                source.file.close()
-                server.close()  # Windows replacement needs the cached reader released too.
-                if destination == path:
-                    os.replace(temporary, destination)
-                    temporary = None
+            check_write_format(source, destination)
+            source.expected_import = getattr(server, "planned_import", None)
+            verify_marker = nodes is not None and request.get("verify_published") is True
+            if destination == path and verify_marker:
+                mode = stat.S_IMODE(os.fstat(source.file.fileno()).st_mode) & 0o777
+                if not mode & 0o222 or not os.access(path, os.W_OK):
+                    raise Failure("invalid_request", "TAKM target is read-only")
+            if op == "takm_append":
+                # Existing readers and writers must keep seeing the same file.
+                if source.archive is not None:
+                    fixed = append_v2(source, expected, events, maximum)
                 else:
-                    # A hard-link publication is atomic and fails if a sibling appeared.
-                    os.link(temporary, destination)
-                    os.unlink(temporary)
-                    temporary = None
-                if os.name != "nt":
-                    directory = os.open(os.path.dirname(destination), os.O_RDONLY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                    fixed = append_v1(source, expected, events)
+                source.file.close()
+                server.close()
+                with open(destination, "rb") as file:
+                    version = identity(file, destination)
+                return dict(ok=True, lengths=[], path=destination, identity=version, source_bytes=expected[2],
+                            output_bytes=version[2], fixed_len=fixed, existing=False, verified=True,
+                            imported_comments=0, streams=[]), []
+            fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(destination) + ".", suffix=".part", dir=os.path.dirname(destination))
+            with os.fdopen(fd, "w+b") as output:
+                if op == "takm_progress":
+                    mode = stat.S_IMODE(os.fstat(source.file.fileno()).st_mode)
+                    if not mode & 0o222:
+                        raise Failure("io_error", "Progress target is read-only")
+                    if source.archive is not None:
+                        fixed, _ = rewrite_v2(source, output, maximum, progress=(request["before"], request["after"]))
+                    else:
+                        fixed = write_progress(source, output, request["before"], request["after"])
+                    os.chmod(temporary, mode)
+                    imported, hashes = 0, []
+                elif source.archive is not None:
+                    fixed, hashes = rewrite_v2(source, output, maximum, nodes, channels, events)
+                    imported = 0
+                elif source.format == "tak" and requested_layout == 2:
+                    with io.BytesIO() as logical:
+                        _, imported, hashes = write_container(source, logical, nodes, channels, events, maximum)
+                        fixed = write_v2(logical.getvalue(), output, maximum)
+                else:
+                    fixed, imported, hashes = write_container(source, output, nodes, channels, events)
+                # The writer has checked the patch and the retained streams.
+                # Remember these exact bytes before releasing our output handle.
+                fingerprint = marker_fingerprint(output) if verify_marker else None
+            source.check(expected)
+            source.file.close()
+            server.close()  # Windows replacement needs the cached reader released too.
+            if fingerprint is not None:
+                check_marker_target(path, expected)
+            if destination == path:
+                os.replace(temporary, destination)
+                temporary = None
+            else:
+                publish_conversion(temporary, destination)
+                temporary = None
+            if os.name != "nt":
+                directory = os.open(os.path.dirname(destination), os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         finally:
             source.file.close()
         server.close()
-        with open(destination, "rb") as file:
-            version = identity(file, destination)
+        try:
+            with open(destination, "rb") as file:
+                version = identity(file, destination)
+                if fingerprint is not None:
+                    if marker_fingerprint(file) != fingerprint or identity(file, destination) != version:
+                        raise Failure("save_unknown", "Published marker output differs")
+        except (Failure, OSError, ValueError) as error:
+            if fingerprint is None:
+                raise
+            raise Failure("save_unknown", "Destination changed or unreadable after publication") from error
         return dict(ok=True, lengths=[], path=destination, identity=version, source_bytes=expected[2], output_bytes=version[2], fixed_len=fixed, existing=False, verified=True, imported_comments=imported, streams=hashes), []
     finally:
-        if temporary is not None:
-            os.unlink(temporary)
-        os.close(lock_fd)
+        try:
+            if temporary is not None:
+                os.unlink(temporary)
+        except FileNotFoundError:
+            pass  # Replacement completed before the failure reached this process.
+        finally:
+            os.close(lock_fd)
 
 def main():
     server = Server()

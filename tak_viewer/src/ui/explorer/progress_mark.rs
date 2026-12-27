@@ -1,5 +1,6 @@
 //! Progress mark of a file row in EXPLORER, OPEN EDITORS and SSH, and its menu. Values, stamps and the
 //! reading of files are in `storage/take_progress.rs`.
+use super::{ActionSource, Via, widget_source};
 use crate::storage::take_progress::{Pick, Stamp, State, Target, WORDS};
 use eframe::egui;
 use std::borrow::Cow;
@@ -53,7 +54,7 @@ pub fn row_mark(
     state: Option<State>,
     stamp: Option<Stamp>,
     connected: bool,
-) -> Option<Pick> {
+) -> Option<(ActionSource, Pick)> {
     let rect = mark_slot(row, left);
     if !ui.is_rect_visible(rect) {
         return None;
@@ -149,7 +150,7 @@ pub fn row_mark(
                     ));
                 }
                 if enabled && response.clicked() && current != Some(i) {
-                    chosen = Some(State(Some(i as i64)));
+                    chosen = Some((widget_source(&response, Via::Menu), State(Some(i as i64))));
                 }
                 if takm && !enabled {
                     response.on_hover_text(if connected {
@@ -167,12 +168,12 @@ pub fn row_mark(
     )
     .flatten();
     ui.style_mut().visuals.window_fill = original_fill;
-    chosen.zip(state).map(|(after, before)| Pick {
+    chosen.zip(state).map(|((source, after), before)| (source, Pick {
         target,
         before,
         after,
         stamp,
-    })
+    }))
 }
 
 #[cfg(test)]

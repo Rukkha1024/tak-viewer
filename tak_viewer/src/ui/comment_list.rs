@@ -321,6 +321,7 @@ pub enum ListAction {
 
 #[derive(Default)]
 pub struct ListOut {
+    pub source: Option<crate::model::action_source::ActionSource>,
     /// The view slot whose list was drawn.
     pub slot: usize,
     pub action: Option<ListAction>,
@@ -535,8 +536,8 @@ fn draw_check(p: &egui::Painter, c: egui::Pos2, s: f32, color: Color32) {
 
 /// Draw the type list of comment `c` (now `current`) at `place`, on top of everything. A click
 /// on an item puts it in `choice` and returns true (saved at once by the app). No hover text.
-fn type_list(ctx: &egui::Context, types: &TypeList, place: Rect, current: &str, choice: &mut String, items: &mut Vec<(String, Rect)>) -> bool {
-    let mut picked = false;
+fn type_list(ctx: &egui::Context, types: &TypeList, place: Rect, current: &str, choice: &mut String, items: &mut Vec<(String, Rect)>) -> Option<crate::model::action_source::ActionSource> {
+    let mut picked = None;
     egui::Area::new(egui::Id::new("comment_type_list"))
         .order(egui::Order::Foreground)
         .fixed_pos(place.min)
@@ -569,7 +570,7 @@ fn type_list(ctx: &egui::Context, types: &TypeList, place: Rect, current: &str, 
                 ui.painter().text(pos2(item.left() + CHECK_ROOM, item.center().y), Align2::LEFT_CENTER, item_name(value), FontId::proportional(FONT), color);
                 if resp.clicked() {
                     *choice = value.to_owned();
-                    picked = true;
+                    picked = Some(super::action_queue::widget_source(&resp, crate::model::action_source::Via::List));
                 }
                 items.push((value.to_owned(), item));
             }
@@ -656,10 +657,12 @@ pub fn top_line(edit: Option<(usize, Field)>, picked: Option<usize>, write: &Res
 /// Draw the list. `edit` is the cell being edited (if it is one of this file's comments, its
 /// boxes are drawn here and take the typing).
 pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edit>) -> ListOut {
+    use super::action_queue::widget_source;
+    use crate::model::action_source::Via;
     let mut out = ListOut { drawn: true, ..ListOut::default() };
     // The pane: the type list stays inside it.
     let room = ui.max_rect().intersect(ui.clip_rect());
-    ui.label(RichText::new(format!("{} selected · Shift/Ctrl click · Ctrl+A · Delete", input.selection.len())).size(11.0).color(theme::TEXT_DIM));
+    ui.label(RichText::new(format!(concat!("{} selected · Shift/", command_key!(), " click · ", command_key!(), "+A · Delete"), input.selection.len())).size(11.0).color(theme::TEXT_DIM));
     let list = input.list.list();
     if list.is_empty() {
         ui.add_space(8.0);
@@ -688,6 +691,7 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
             let selected = picked.is_some_and(|c| c.comment_type == kind);
             let button = ui.add_enabled(enabled, super::playback::type_button(kind, selected));
             if let Some(c) = picked.filter(|_| button.clicked()) {
+                out.source = Some(widget_source(&button, Via::Button));
                 out.action = Some(ListAction::SetType(c.id, index));
             }
         }
@@ -704,6 +708,7 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
         let color = if on { theme::ACCENT } else if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
         cell_text(ui, r, &name, color);
         if resp.clicked() {
+            out.source = Some(widget_source(&resp, Via::List));
             out.action = Some(ListAction::Sort(key));
         }
     }
@@ -734,7 +739,7 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
     }
     // The Type box whose list is open, if its row is drawn (comment id, box).
     let mut type_anchor = None;
-    area.show_viewport(ui, |scroll_ui, viewport| {
+    let list = area.show_viewport(ui, |scroll_ui, viewport| {
         let width = scroll_ui.available_width();
         heights.set_geometry(width, pixels_per_point);
         let last_top = (heights.offset(rows.len()) - viewport.height()).max(0.0);
@@ -885,10 +890,13 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
             let tb = if clipped_type && !open { tb.on_hover_text(&c.comment_type) } else { tb };
             let modifiers = ui.input(|i| i.modifiers);
             if (modifiers.ctrl || modifiers.command || modifiers.shift) && (resp.clicked() || dr.clicked() || tb.clicked()) {
+                out.source = Some(widget_source(if dr.clicked() { &dr } else if tb.clicked() { &tb } else { &resp }, Via::List));
                 out.action = Some(ListAction::MultiSelect { id: c.id, ctrl: modifiers.ctrl || modifiers.command, shift: modifiers.shift });
             } else if dr.clicked() && writable {
+                out.source = Some(widget_source(&dr, Via::Button));
                 out.action = Some(ListAction::Delete(c.id));
             } else if tb.clicked() {
+                out.source = Some(widget_source(&tb, Via::List));
                 out.action = Some(ListAction::TypeBox(c.id, tb.double_clicked()));
             } else if resp.double_clicked() {
                 // (Its first click was a single click: the comment is selected already.) On `#`
@@ -896,16 +904,20 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
                 // edits that cell (only where they can); elsewhere nothing more.
                 let x = resp.interact_pointer_pos().map(|p| p.x);
                 if x.is_some_and(|x| col.id.x_range().contains(x)) {
+                    out.source = Some(widget_source(&resp, Via::List));
                     out.action = Some(ListAction::Goto(c.id));
                 } else if let (Some(f), true) = (x.and_then(|x| col.field_at(x)), writable) {
+                    out.source = Some(widget_source(&resp, Via::List));
                     out.action = Some(ListAction::Edit(c.id, f));
                 }
             } else if resp.clicked() {
+                out.source = Some(widget_source(&resp, Via::List));
                 out.action = Some(ListAction::Select(c.id));
             }
         }
         scroll_ui.set_min_height(heights.offset(rows.len()));
     });
+    crate::model::action_source::Scroll::Comments.record(ui.ctx(), list.state.offset.y);
     // The type list of the open Type box, on top of the rows (never clipped by their scroll
     // area), inside the pane. Its row not drawn (scrolled away): the list closes.
     if let Some(e) = edit.filter(|e| e.field == Field::Type) {
@@ -919,7 +931,8 @@ pub fn show(ui: &mut Ui, input: ListIn, order: &mut Order, edit: &mut Option<Edi
                     Rect::from_min_max(pos2(room.left(), screen.top()), pos2(room.right(), screen.bottom()))
                 };
                 let place = list_place(anchor, size, menu_room);
-                if type_list(ui.ctx(), input.types, place, &c.comment_type, &mut e.choice, &mut out.items) {
+                if let Some(source) = type_list(ui.ctx(), input.types, place, &c.comment_type, &mut e.choice, &mut out.items) {
+                    out.source = Some(source);
                     out.action = Some(ListAction::SaveEdit);
                 }
                 e.list = place;

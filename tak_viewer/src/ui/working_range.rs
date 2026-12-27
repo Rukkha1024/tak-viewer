@@ -4,6 +4,8 @@ use eframe::egui::{
 use tak_core::playback::Playback;
 
 use super::theme;
+use super::action_queue::{view_source, text_source, widget_source};
+use crate::model::action_source::Via;
 
 pub const STRIP_H: f32 = 9.0;
 pub const FIELDS_H: f32 = 22.0;
@@ -72,6 +74,7 @@ pub fn strip(
     x_of: impl Fn(i64) -> f32,
     frame_at: impl Fn(f32) -> i64,
     enabled: bool,
+    slot: usize,
 ) {
     let (start, end) = pb.working_range();
     let (x_start, x_end) = (x_of(start), x_of(end));
@@ -124,6 +127,7 @@ pub fn strip(
                 resp.interact_pointer_pos(),
                 ui.data(|data| data.get_temp::<Grab>(resp.id)),
             ) {
+                view_source(ui.ctx(), slot, "working_range", None, widget_source(&resp, Via::Timeline));
                 pb.set_working_range(frame_at(pos.x - grab.offset), grab.other, now);
             }
         }
@@ -146,18 +150,16 @@ pub fn strip(
     }
 }
 
-pub fn fields(ui: &mut Ui, id: Id, pb: &mut Playback, now: f64) -> Option<&'static str> {
+pub fn fields(ui: &mut Ui, id: Id, pb: &mut Playback, now: f64, slot: usize) -> Option<&'static str> {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Working Range").color(theme::TIMELINE_GREEN));
         ui.label("Start");
-        let start = field(ui, id.with("start"), Endpoint::Start, pb, now);
+        let start = field(ui, id.with("start"), Endpoint::Start, pb, now, slot);
         ui.label("End");
-        let end = field(ui, id.with("end"), Endpoint::End, pb, now);
-        if ui
-            .button("Reset")
-            .on_hover_text("Use full take (Shift+[ / Shift+])")
-            .clicked()
-        {
+        let end = field(ui, id.with("end"), Endpoint::End, pb, now, slot);
+        let reset = ui.button("Reset").on_hover_text("Use full take (Shift+[ / Shift+])");
+        if reset.clicked() {
+            view_source(ui.ctx(), slot, "working_range", None, widget_source(&reset, Via::Button));
             pb.set_working_range(pb.first, pb.last, now);
             return None;
         }
@@ -172,6 +174,7 @@ fn field(
     which: Endpoint,
     pb: &mut Playback,
     now: f64,
+    slot: usize,
 ) -> Option<&'static str> {
     let (value, _) = which.split(pb.working_range());
     let font = egui::TextStyle::Button.resolve(ui.style());
@@ -204,12 +207,16 @@ fn field(
         if cancelled {
             resp.surrender_focus();
         } else if resp.lost_focus() {
+            view_source(ui.ctx(), slot, "working_range", None, text_source(&resp));
             status = commit(which, &draft, pb, now);
         } else {
             ui.data_mut(|d| d.insert_temp(id, (pass, draft)));
         }
     } else {
         if let Some(draft) = previous.filter(|_| !cancelled) {
+            if let Some(field) = ui.ctx().read_response(id) {
+                view_source(ui.ctx(), slot, "working_range", None, text_source(&field));
+            }
             status = commit(which, &draft, pb, now);
         }
         let (value, _) = which.split(pb.working_range());

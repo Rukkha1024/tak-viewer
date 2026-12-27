@@ -99,8 +99,18 @@ fn marker_click(modifiers: egui::Modifiers) -> MarkerClick {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Drawn {
+    pub camera: Camera,
+    pub center: Vec3,
+    pub rect: Rect,
+    pub scale: f32,
+    pub frame: i64,
+}
+
 #[derive(Default)]
 pub struct SceneOutput {
+    pub(crate) drawn: Option<Drawn>,
     /// Drag owner and start of this view in the layer's paint list.
     pub orbit: Option<(egui::Id, usize)>,
     /// Left click without drag: Some(marker) or None (empty space).
@@ -403,6 +413,7 @@ fn asset_pill(painter: &egui::Painter, center: Pos2, text: &str) {
 /// What is drawn of a view's own file and of the files laid over it.
 #[derive(Clone, Copy)]
 pub struct Layers<'a> {
+    pub recording: bool,
     pub playing: bool,
     pub export: bool,
     /// The view's own file: its markers (and sticks, trail, names, asset tags) are drawn.
@@ -414,7 +425,7 @@ pub struct Layers<'a> {
 
 impl Default for Layers<'_> {
     fn default() -> Self {
-        Layers { own: true, overlays: [None; 2], anatomy: None, playing: false, export: false }
+        Layers { own: true, overlays: [None; 2], anatomy: None, playing: false, export: false, recording: false }
     }
 }
 
@@ -541,6 +552,9 @@ pub(crate) fn show_response(
     let mut display_camera = *cam;
     display_camera.pivot = follow_target.unwrap_or(cam.pivot);
     let view = display_camera.view(rect);
+    if layers.recording {
+        out.drawn = Some(Drawn { camera: *cam, center: display_camera.pivot, rect, scale: view.focal_px, frame });
+    }
     if opts.grid {
         grid(&painter, &view, data.and_then(|d| d.bounds));
     }

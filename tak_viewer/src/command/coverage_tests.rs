@@ -168,7 +168,12 @@ impl Inventory {
                     self.declare(file, t, format!("Layout.{}", label.to_string().trim_matches('"')));
                 }
             }
-            if matches!(prev(1), "key_pressed" | "key_down" | "key_released" | "consume_key" | "count_and_consume_key" | "loose_key") {
+            // Direct event handlers also dispatch on Key::X in guarded match arms.
+            // Ignore synthetic events used to drive captures.
+            let event_arm = !pattern && group.delimiter() == Delimiter::Brace
+                && prev(4) == "Event" && prev(3) == ":" && prev(2) == ":" && prev(1) == "Key"
+                && (next(1) == "if" || (next(1) == "=" && next(2) == ">"));
+            if event_arm || matches!(prev(1), "key_pressed" | "key_down" | "key_released" | "consume_key" | "count_and_consume_key" | "loose_key") {
                 let args: Vec<_> = inner.clone().into_iter().map(|x| x.to_string()).collect();
                 for key in args.windows(4).filter(|w| w[..3] == ["Key", ":", ":"]) {
                     let owner = match function {
@@ -187,7 +192,7 @@ impl Inventory {
                 }
             }
             let submenu = prev(1) == "menu_button";
-            let button = prev(1) == "button" || prev(1) == "checkbox"
+            let button = matches!(prev(1), "button" | "checkbox" | "option")
                 || (prev(1) == "new" && prev(4) == "Button");
             if submenu || (menu && button) {
                 let args = if submenu {

@@ -307,10 +307,14 @@ fn prepare_static(
     if cancelled() {
         return Err("취소했어요.".into());
     }
+    let (Some(session), Some(static_session)) =
+        (static_find::session_key(&take.path), static_find::session_key(&path))
+    else {
+        return Err(static_find::StaticUnavailable::UnnamedTake.to_string());
+    };
     let still = tak::read_take(&path).map_err(|_| "정적 촬영 파일을 읽을 수 없어요.")?;
     static_find::validate_capture_days(take, &still).map_err(|e| e.to_string())?;
-    let session = static_find::session_key(&take.path);
-    if session.is_none() || static_find::session_key(&path) != session {
+    if static_session != session {
         return Err("같은 사람의 같은 날 정적 촬영을 골라 주세요.".into());
     }
     let body_mass = mass(&still);
@@ -443,6 +447,17 @@ fn prepare_frames(
 mod tests {
     use super::*;
     use crate::biomech::model;
+    #[test]
+    fn missing_session_prefix_explains_both_filenames() {
+        let (_, mut walk) = model::tests::anatomy_lower_fixture();
+        walk.path = "walk.takm".into();
+        let automatic = prepare(&walk, None, None, None, || false).err().unwrap();
+        assert!(automatic.contains("날짜_사람_"));
+        walk.path = "000001_tsta_walk.takm".into();
+        let chosen = prepare_chosen(&walk, Path::new("static.takm"), None, None, || false);
+        assert!(chosen.err().unwrap().contains("000001_tsta_"));
+    }
+
     #[test]
     fn inner_leg_markers_do_not_change_any_static_or_motion_matrix() {
         let (still, walk) = model::tests::anatomy_lower_fixture();

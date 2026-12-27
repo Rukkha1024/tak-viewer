@@ -11,6 +11,7 @@ fn local_stages_keep_state_until_exact_and_gate_initial_analog() {
         path: path.into(), frame: 3, pivot: [0.0; 3], yaw: 0.0, pitch: 0.0,
         distance: 4.0, fov_y: 0.7, camera_mode: (Preset::Perspective, false),
         selected: vec!["A".into()], primary: Some("A".into()), plate: None,
+        identities: vec![],
     });
     let markers = view.held.clone().unwrap();
     let (stage, stages) = channel();
@@ -296,6 +297,35 @@ fn retained_closed_view_adopts_fresh_document_preserving_view_state_and_overlay(
 }
 
 #[test]
+fn v2_join_12_retained_parent_change_keeps_only_identifiable_picks() {
+    let mut retained = reader(&["Heel", "Heel", "Toe"], false);
+    retained.select(2, false);
+    retained.select(1, true);
+    retained.link_labeling_to_scene(true);
+    let mut fresh = reader(&["Heel", "Heel", "Toe"], false);
+    Arc::make_mut(fresh.data.as_mut().unwrap()).markers[1].parent = Some([77; 16]);
+    assert!(retained.adopt_shared_preserving_state(fresh.shared_file().unwrap(), 1.));
+    assert_eq!(retained.ordered_selection(), [2]);
+    assert_eq!(retained.primary, Some(2));
+    assert!(retained.pick_warning);
+    assert_eq!(retained.labels.linked_pick.track, None);
+    assert_eq!(retained.edit_selection_state().order, [[3; 16]]);
+}
+
+#[test]
+fn v2_join_12_shared_waiter_rejects_a_reused_uid_after_parent_change() {
+    let mut fresh = reader(&["Heel", "Heel"], false);
+    Arc::make_mut(fresh.data.as_mut().unwrap()).markers[1].parent = Some([77; 16]);
+    let mut waiting = View::default();
+    waiting.wait_for_shared("new.tak".into(), sample_restore("new.tak", "Heel"));
+    waiting.show_shared_file(fresh.shared_file().unwrap(), 4, 1., 0.);
+    assert!(waiting.pick_warning && waiting.selected.is_empty() && waiting.primary.is_none());
+    assert_eq!(waiting.labels.linked_pick.track, None);
+    assert!(waiting.edit_selection_state().selected.is_empty());
+    assert_eq!(waiting.pb.frame, 4);
+}
+
+#[test]
 fn retained_overlay_owner_can_adopt_but_independent_dirty_documents_cannot_be_erased() {
     let mut host = overlay_host();
     host.overlays[0] = Some(Overlay::from_data("selection.tak".into(), sample_data("selection.tak", &["A"])));
@@ -525,7 +555,7 @@ fn a_waiting_view_gets_all_of_its_restore_back_however_the_wait_ends_well() {
         }
     }
 
-    // The reader closed: this view reads the file itself. The document is a new one, so names find the markers.
+    // The reader closed. The saved identities still find the markers in a fresh document.
     let mut view = drawn_view();
     view.wait_for_shared("new.tak".into(), sample_restore("new.tak", "B"));
     let (path, restore) = view.take_shared_wait().unwrap();
@@ -579,14 +609,20 @@ fn nothing_kept_for_a_file_that_did_not_come_reaches_another_one() {
 
 #[test]
 fn a_waiting_view_finds_renumbered_markers_by_name_and_forgets_a_deleted_comment() {
-    // `B` has the second number in the kept state and the first one in the file as it is now.
+    // Only an old name-only spot can follow B onto a different point.
     let mut owner = reader(&["B"], true);
     owner.comments.list = Default::default();
-    let mut view = View::default();
-    view.wait_for_shared("new.tak".into(), sample_restore("new.tak", "B"));
-    view.show_shared_file(owner.shared_file().unwrap(), 4, 1.0, 0.0);
-    assert_eq!(view.primary, Some(0));
-    assert_eq!((view.picked, view.comment_selection.len()), (None, 0));
+    for legacy in [true, false] {
+        let mut restore = sample_restore("new.tak", "B");
+        if legacy { restore.spot.as_mut().unwrap().identities.clear(); }
+        let mut view = View::default();
+        view.wait_for_shared("new.tak".into(), restore);
+        view.show_shared_file(owner.shared_file().unwrap(), 4, 1.0, 0.0);
+        assert_eq!(view.primary, legacy.then_some(0));
+        assert_eq!(view.pick_warning, !legacy);
+        assert_eq!(view.labels.linked_pick.track, None);
+        assert_eq!((view.picked, view.comment_selection.len()), (None, 0));
+    }
 }
 
 #[test]
@@ -759,6 +795,39 @@ fn box_selection_orders_new_markers_deterministically_and_its_primary_last() {
 }
 
 #[test]
+fn v2c_12_same_name_order_parent_and_old_text() {
+    let mut data = sample_data("walk.takm", &["Heel", "Heel", "Toe"]);
+    let mut first = [7; 16];
+    first[15] = 5;
+    data.markers[0].uid = first;
+    data.markers[1].uid = [7; 16];
+    data.markers[0].parent = Some(first);
+    data.markers[1].parent = Some([7; 16]);
+    let mut view = View::default();
+    view.show(data, channel().1, 1, 1., 0.);
+    view.select(1, false);
+    view.select(2, true);
+    view.select(0, true);
+    let saved: Spot = ron::from_str(&ron::to_string(&view.spot().unwrap()).unwrap()).unwrap();
+    Arc::make_mut(view.data.as_mut().unwrap()).markers.swap(0, 1);
+    view.apply_spot(&saved, 0.);
+    assert_eq!(view.ordered_selection(), [0, 2, 1]);
+    assert_eq!(view.primary, Some(1));
+    assert!(!view.pick_warning);
+    view.select(0, false);
+    let saved = view.spot().unwrap();
+    Arc::make_mut(view.data.as_mut().unwrap()).markers[0].parent = Some(first);
+    view.apply_spot(&saved, 0.);
+    assert!(view.selected.is_empty() && view.pick_warning);
+    let old: Spot = ron::from_str(r#"(path:"walk.takm",frame:5,pivot:(0.,0.,0.),yaw:0.,pitch:0.,
+        distance:2.,fov_y:0.7,selected:["Heel"],primary:Some("Heel"))"#).unwrap();
+    view.apply_spot(&old, 0.);
+    assert_eq!(view.pb.frame, 5);
+    assert!(view.pick_warning && view.primary.is_none() && view.selected.is_empty());
+    assert_eq!(view.labels.linked_pick, Default::default());
+}
+
+#[test]
 fn spots_keep_selection_chronology_and_old_settings_restore_primary_last() {
     let mut view = selection_view();
     view.select(2, false);
@@ -773,7 +842,7 @@ fn spots_keep_selection_chronology_and_old_settings_restore_primary_last() {
     restored.select(1, true);
     assert_eq!(restored.primary, Some(0));
 
-    let old = Spot { selected: vec!["A".into(), "B".into(), "C".into()], primary: Some("B".into()), ..saved };
+    let old = Spot { selected: vec!["A".into(), "B".into(), "C".into()], primary: Some("B".into()), identities: vec![], ..saved };
     restored.apply_spot(&old, 0.0);
     assert_eq!(restored.ordered_selection(), vec![0, 2, 1]);
     restored.select(1, true);
@@ -1155,6 +1224,7 @@ fn spot(path: &str, frame: i64) -> Spot {
         fov_y: 0.8,
         camera_mode: Default::default(),
         selected: vec!["LKNE".into(), "RKNE".into()],
+        identities: vec![],
         primary: Some("RKNE".into()),
         plate: None,
     }
@@ -1210,6 +1280,19 @@ fn spot_survives_settings_text() {
     let s = spot(r"C:\data\a.tak", 120);
     let back: Spot = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
     assert_eq!(back, s);
+}
+
+#[test]
+fn a_remembered_camera_cancels_the_fit_of_an_undrawn_file() {
+    let mut view = selection_view();
+    assert!(view.fit_pending);
+    let mut owner = reader(&["A", "B"], false);
+    let saved = spot("new.tak", 6);
+    view.wait_for_shared("new.tak".into(), Some(saved.clone()));
+    view.show_shared_file(owner.shared_file().unwrap(), 4, 1.0, 0.0);
+    assert_eq!(view.cam.distance, saved.distance);
+    assert!(!view.fit_pending, "the next draw must keep the restored camera");
+    assert_eq!(view.spot().unwrap().distance, saved.distance);
 }
 
 #[test]

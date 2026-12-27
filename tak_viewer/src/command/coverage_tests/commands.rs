@@ -72,7 +72,12 @@ impl<'a> Help<'a> {
                 "--range" if primary == Some("--send") => 2,
                 "--tab" if primary == Some("--send") => 1,
                 "--send" => 1,
-                "--state" | "--clear-range" => 0,
+                "--read-actions" => 1,
+                "--counts" | "--all" if primary == Some("--read-actions") => 0,
+                "--undo" | "--redo" | "--save" | "--next" | "--previous" | "--close" | "--exit"
+                    if primary == Some("--send") => 0,
+                "--open" | "--edit" | "--save-as" | "--discard" if primary == Some("--send") => 1,
+                "--state" | "--clear-range" | "--save" => 0,
                 "--bench-value-zoom" | "--bench-pan" | "--bench-time-zoom" | "--bench-paging"
                 | "--bench" | "--bench-edit" | "--screenshot" | "--export-c3d"
                 | "--anatomy-probe" | "--ssh-list" | "--ssh-open" | "--ssh-workspace"
@@ -84,6 +89,7 @@ impl<'a> Help<'a> {
                 | "--com" | "--com-auto-dir" | "--internal" | "--anatomy" | "--anatomy-xray"
                 | "--anatomy-stretch" | "--anatomy-panel" | "--anatomy-about" | "--comments"
                 | "--regions" | "--bench-record-actions" | "--shot-help" | "--shot-comment-types"
+                | "--shot-help-bottom" | "--ssh-workspace-expand"
                 | "--display-com" | "--ssh-save" | "--dry-run" => 0,
                 _ if !viewer || self.commands.contains(flag) => 0,
                 _ => 1,
@@ -98,7 +104,8 @@ impl<'a> Help<'a> {
             }
         }
         if viewer && !file && !args.iter().any(|s| matches!(*s,
-            "--help" | "--version" | "--list-comment-types" | "--list-windows" | "--shot-help"
+            "--help" | "--version" | "--read-actions" | "--list-comment-types" | "--list-windows" | "--shot-help"
+            | "--comment-types" | "--check-update" | "--install-update"
             | "--shot-comment-types" | "--anatomy-window" | "--ssh-list" | "--ssh-workspace"
             | "--ssh-open" | "--ssh-test-progress" | "--convert-folder" | "--list-takes" | "--send")) && args != ["tak_viewer", "FOLDER"] {
             errors.push(format!("{id}: missing FILE"));

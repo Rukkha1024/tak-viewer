@@ -1,6 +1,7 @@
 //! Read-only sample run using the normal frame, capture and edit paths in a software-rendered window.
 
 use crate::app::*;
+use crate::model::action_source::ActionSource;
 use crate::{headless, soft_render};
 use egui::{
     Event, FullOutput, PointerButton, Pos2, Rect, Shape, Vec2, ViewportCommand, ViewportId,
@@ -78,6 +79,7 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
         .find(|key| Some(*key) != named(source))
         .ok_or("No different target label")?;
     let uid = source.uid;
+    demo.app.remember_view_source(slot, "selection", ActionSource::program());
     demo.app.view_mut().select(source_index, false);
     demo.frame(vec![], None)?;
     let revision = |app: &TakViewerApp| {
@@ -156,6 +158,7 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
         }], None)?;
     }
     demo.frame(vec![key_event(Key::ArrowRight, Modifiers::NONE, false)], None)?;
+    demo.app.remember_app_source("folders", ActionSource::program());
     demo.app.workspace.add_root(out.clone());
     demo.app.explorer.set_folds(&mut demo.app.workspace, Default::default(), false);
     let ui = demo.frame(vec![], None)?;

@@ -8,6 +8,112 @@ fn next() -> Value {
     json!({"markers":["RKNE"],"start":3,"end":7,"type":"Range OK","text":"정상"})
 }
 
+#[test]
+fn remote_rows_use_local_guards_and_replay_full_events_without_local_take_paths() {
+    let (_dir, path) = fixture("remote_comment_rows");
+    let take = read_take_fast(&path, false).unwrap().take;
+    let run = |flag: &str, tail: &str, rows: Value, save: bool| {
+        let args = if flag == "--list-comments" {
+            vec![flag.to_owned(), "--by".into(), "agent".into()]
+        } else {
+            vec![flag.to_owned(), "--from".into(), "rows.json".into()]
+        };
+        let source = remote::Snapshot {
+            path: "X:\\server\\sample.takm", take: &take, tail: tail.as_bytes(),
+            label: "sample.takm|500".into(), next_id: 18,
+        };
+        remote::plan(&args, source, save, &TypeList::default(), |from| {
+            assert_eq!(from, "rows.json");
+            Ok(serde_json::to_vec(&rows).unwrap())
+        }, || TIME.into())
+    };
+    let rows = json!([previous(),previous()]);
+    let (preview, events) = run("--add-comments", "", rows.clone(), false).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["added"][0]["id"], Value::Null);
+    assert_eq!(preview["skipped_existing"][0]["row"], 2);
+    let (receipt, events) = run("--add-comments", "", rows.clone(), true).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(receipt["added"][0]["id"], 18);
+    let mut tail = comments::encode(&events[0]);
+    let edit = json!([{"id":18,"expected":previous(),"replacement":next()}]);
+    assert!(run("--edit-comments", &tail, edit.clone(), false).unwrap().1.is_empty());
+    let (_, events) = run("--edit-comments", &tail, edit.clone(), true).unwrap();
+    tail.push_str(&comments::encode(&events[0]));
+    assert!(run("--edit-comments", &tail, edit, true).is_err());
+    let (list, _) = run("--list-comments", &tail, Value::Null, false).unwrap();
+    let comment = &list["comments"][0];
+    assert_eq!(comment["by"], "agent");
+    assert_eq!(comment["time"], TIME);
+    assert_eq!(comment["type_meaning"], "this frame range is normal");
+    for key in ["markers", "start", "end", "text", "type"] {
+        assert_eq!(comment[key], next()[key]);
+    }
+    let delete = json!([{"id":18,"expected":next()}]);
+    assert!(run("--delete-comments", &format!("{tail}cut"), delete.clone(), true).is_err());
+    let (deleted, events) = run("--delete-comments", &tail, delete, true).unwrap();
+    assert_eq!(deleted["live_total"], 0);
+    tail.push_str(&comments::encode(&events[0]));
+    assert_eq!(run("--add-comments", &tail, rows, true).unwrap().1[0].id, 19);
+}
+
+#[test]
+fn remote_tak_add_checks_live_import_before_assigning_ids() {
+    let (_dir, path) = fixture("remote_tak_import");
+    let take = read_take_fast(&path, false).unwrap().take;
+    // The helper sends the exact completed CSV records it will import at conversion.
+    // Only ID 4 remains live. ID 9 still reserves its number after deletion.
+    let imported = comments::header_line() + concat!(
+        "t,add,4,RKNE,3,7,Range OK,old,1,,walk.tak,,\r\n",
+        "t,edit,4,RKNE;LKNE,0,299,Range bad,check,1,,walk.tak,,\r\n",
+        "t,add,9,RKNE,3,7,Range OK,정상,1,,walk.tak,,\r\n",
+        "t,delete,9,RKNE,3,7,Range OK,정상,1,,walk.tak,,\r\n",
+    );
+    let run = |rows: Value, save: bool, allow: bool| {
+        let mut args = ["--add-comments", "--from", "rows.json"].map(str::to_owned).to_vec();
+        if allow { args.push("--allow-duplicates".into()); }
+        let source = remote::Snapshot {
+            path: "/server/walk.tak", take: &take, tail: imported.as_bytes(),
+            label: "walk.tak|500".into(), next_id: 10,
+        };
+        remote::plan(&args, source, save, &TypeList::default(),
+            |_| Ok(serde_json::to_vec(&rows).unwrap()), || TIME.into()).unwrap()
+    };
+    for save in [false, true] {
+        let (result, events) = run(json!([previous()]), save, false);
+        assert!(events.is_empty());
+        assert_eq!(result["added"], json!([]));
+        assert_eq!(result["live_total"], 1);
+        assert_eq!(result["skipped_existing"][0]["id"], 4);
+        assert_eq!(result["skipped_existing"][0]["number"], 1);
+        assert_eq!(result["dry_run"], !save);
+    }
+    let (mixed, events) = run(json!([previous(), next()]), true, false);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, 10);
+    assert_eq!(mixed["added"][0]["number"], 2);
+    assert_eq!(mixed["live_total"], 2);
+    let combined = comments::parse(&(imported.clone() + &comments::encode(&events[0]))).comments();
+    assert_eq!(combined.len(), 2);
+    assert_eq!(combined.get(10).unwrap().text, "정상");
+    let (allowed, events) = run(json!([previous()]), true, true);
+    assert_eq!(events.len(), 1);
+    assert_eq!(allowed["skipped_existing"], json!([]));
+}
+
+#[test]
+fn remote_comments_reject_batch_and_local_targets_before_connecting() {
+    for words in [
+        "--list-comments extra.takm", "--list-comments --json local.json",
+        "--list-comments --dir local", "--edit-comments --from rows.json --allow-duplicates",
+        "--add-comments local.takm --from rows.json", "--delete-comments --from rows.json --envelope",
+    ] {
+        let args: Vec<_> = words.split_whitespace().map(str::to_owned).collect();
+        assert!(remote::validate(&args).is_err(), "{words}");
+    }
+}
+
 fn change_rows(dir: &Path, rows: Value, kind: Kind, dry_run: bool) -> (Value, bool) {
     let (items, failed) = change::run(
         read_input(&serde_json::to_vec(&rows).unwrap(), "파일별 객체").unwrap(),

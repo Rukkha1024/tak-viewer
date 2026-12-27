@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::comments;
 use crate::file_stamp;
+use crate::take_paths::file_size_mb as mb;
 use crate::tak::container::{sha256_hex, Container};
 use crate::tak::fast_read::read_exact_at;
 use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakError};
@@ -585,7 +586,8 @@ pub fn place_new(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     // Rust fs accepts long local/UNC paths, while raw Win32 calls require the extended
     // path prefix. Resolve the missing destination through its existing parent too.
     let from_path = std::fs::canonicalize(tmp)?;
-    let to_path = canonical_target(dest)?;
+    let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let to_path = canonical_target(parent)?.join(dest.file_name().ok_or(io::ErrorKind::InvalidInput)?);
     let from: Vec<u16> = from_path.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = to_path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both paths end with 0 and live through the call.
@@ -714,10 +716,6 @@ pub fn parse_args(args: &[String]) -> std::result::Result<(Vec<PathBuf>, Option<
         return Err("TAK 파일이 없어요".into());
     }
     Ok((files, out_dir, verify))
-}
-
-fn mb(n: u64) -> String {
-    format!("{:.1} MB", n as f64 / 1e6)
 }
 
 /// One plain line about a finished conversion.

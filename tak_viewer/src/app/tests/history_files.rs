@@ -59,7 +59,7 @@ fn a_step_of_a_file_waits_until_the_file_is_open_and_read_again() {
     // No view shows a.takm: Ctrl+Z says so and drops nothing.
     undo_key(&ctx, &mut app);
     assert_eq!((app.views[0].path(), steps(&app, 0)), (Some(b.as_path()), (1, 0)));
-    assert_eq!(note(&app), "a.takm 파일이 닫혀 있어요. Ctrl+Shift+T로 다시 연 뒤 해 주세요.");
+    assert_eq!(note(&app), concat!("a.takm 파일이 닫혀 있어요. ", command_key!(), "+Shift+T로 다시 연 뒤 해 주세요."));
     // Open again: while it is read, Ctrl+Z waits and drops nothing.
     app.open(&ctx, a.clone());
     undo_key(&ctx, &mut app);

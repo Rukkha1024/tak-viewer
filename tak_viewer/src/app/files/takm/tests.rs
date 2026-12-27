@@ -3,6 +3,20 @@ use std::sync::mpsc::channel;
 use tak_core::view_data::ViewData;
 use tak_core::edit::delete::{delete_samples, DeleteRequest};
 
+#[test]
+fn v2a_04_conversion_and_command_use_explorer_megabytes() {
+    let size = 104_857_600;
+    assert_eq!(mb(size), "100.0 MB");
+    assert_eq!(mb(1_000_000), "1.0 MB");
+    let result = takm::Converted {
+        out: "walk.takm".into(), tak_size: size, takm_size: size / 4,
+        dropped: vec![("Camera".into(), 3 * size / 4)], secs: 0.0,
+        csv_beside: None, imported: 0, import_skipped: 0,
+    };
+    let line = takm::report_line(Path::new("walk.tak"), &result);
+    assert!(line.contains("100.0 MB → 25.0 MB (25 %) · 뺀 카메라 기록 75.0 MB"), "{line}");
+}
+
 fn shown(app: &mut TakViewerApp, slot: usize, path: &Path) {
     if !app.open_views().contains(&slot) { dock::add_view(&mut app.dock, slot as u8, dock::NOMINAL_AREA); }
     let (_, rx) = channel();
@@ -224,13 +238,19 @@ fn undo_last_dirty_destination_prompts_once_cancel_keeps_batch_and_discard_allow
     app.cancel_dirty_transition(&ctx);
     assert!(app.dirty_prompt.is_none());
     assert_eq!(app.views[0].path(), Some(output));
+    // Two lost tab names precede the conversion. Discard continues this Undo.
+    for id in [1001, 1002] {
+        app.history.undo.push(vec![undo::Part::TabRename { id, before: "A".into(), after: "B".into() }]);
+    }
     app.undo_redo(&ctx, false);
     assert!(app.dirty_prompt.is_some());
     app.discard_pending_transition(&ctx);
     assert!(app.dirty_prompt.is_none());
     assert_eq!(app.views[0].path(), Some(source));
+    assert_eq!(app.history.note.as_ref().unwrap().0, "Undo · Open dirty_last.tak · 2 skipped");
     app.undo_redo(&ctx, true);
     assert_eq!(app.views[0].path(), Some(output));
+    assert_eq!(app.history.note.as_ref().unwrap().0, "Redo · Open dirty_last.takm");
     assert!(!app.views[0].marker_dirty(), "discarded changes never return");
 }
 
@@ -258,7 +278,7 @@ fn actual_file_dirty_source_is_refused_before_creating_any_raw_sibling() {
     assert_eq!(app.views[0].document_id(), document);
     assert!(app.views[0].marker_dirty());
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
-    assert!(app.takm_note.as_ref().unwrap().0.contains("Ctrl+S"));
+    assert!(app.takm_note.as_ref().unwrap().0.contains(if cfg!(target_os = "macos") { "Cmd+S" } else { "Ctrl+S" }));
 }
 
 #[test]
@@ -547,7 +567,7 @@ fn destination_already_loading_in_a_hidden_tab_is_joined_after_its_one_reader_ar
 }
 
 #[test]
-fn strict_cap_refuses_new_takm_while_thirty_sources_are_still_displayed() {
+fn v2a_01_takm_switch_replaces_the_only_source_at_the_cap() {
     let ctx = egui::Context::default();
     let _dir_guard = fixture("strict_cap");
     let dir = _dir_guard.to_path_buf();
@@ -565,11 +585,12 @@ fn strict_cap_refuses_new_takm_while_thirty_sources_are_still_displayed() {
     let count = app.history.actions.len();
     app.save_takm(&ctx, source.clone());
     finish(&ctx, &mut app);
-    assert!(app.takm_job.is_none(), "source 31 is refused before any worker writes");
-    assert!(!dir.join("source.takm").exists());
-    assert!(app.notice.take().is_some_and(|s| s.contains("30개까지")));
-    assert_eq!(app.history.actions.len(), count);
-    assert_eq!(app.views[0].path(), Some(source.as_path()));
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    let out = dir.join("source.takm");
+    assert!(out.is_file());
+    assert_eq!(app.history.actions.len(), count + 1);
+    assert_eq!(app.views[0].path(), Some(out.as_path()));
+    assert_eq!(app.open_file_identities(None).len(), MAX_OPEN_FILES);
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
 }
 
@@ -622,7 +643,7 @@ fn canonical_source_alias_is_checked_for_dirty_edits_before_conversion_worker_wr
     finish(&ctx, &mut app);
     assert!(!alias.with_extension("takm").exists());
     assert!(app.views[0].marker_dirty());
-    assert!(app.takm_note.as_ref().unwrap().0.contains("Ctrl+S"));
+    assert!(app.takm_note.as_ref().unwrap().0.contains(if cfg!(target_os = "macos") { "Cmd+S" } else { "Ctrl+S" }));
 }
 
 #[cfg(unix)]

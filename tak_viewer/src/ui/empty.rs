@@ -4,7 +4,7 @@ use super::{dock::Pane, theme};
 use eframe::egui::{self, FontId, RichText, Ui};
 
 pub const EDITOR_HINT: &str = "Open a file from the Explorer (or drop a .tak, .takm or .c3d here)";
-pub const REOPEN_HINT: &str = "Ctrl+Shift+T   Reopen the last closed view or tab";
+pub const REOPEN_HINT: &str = concat!(command_key!(), "+Shift+T   Reopen the last closed view or tab");
 
 /// Keep a neutral editor canvas when the last file is closed, without a 3D scene or deck.
 /// `rect` covers the empty dock leaf's otherwise-unused internal tab row too.

@@ -1,4 +1,4 @@
-//! Session-only WORKSPACE selection, clipboard, and inline disk name draft.
+//! Shared file list selection, WORKSPACE clipboard, and inline disk name draft.
 
 use super::*;
 use crate::storage::file_ops::{self, Op};
@@ -6,52 +6,114 @@ use crate::ui::input::raw_press;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub selected: BTreeSet<PathBuf>,
-    anchor: Option<PathBuf>,
-    range_basis: Option<BTreeSet<PathBuf>>,
+pub type Selection = FileSelection<PathBuf>;
+
+/// Both lists draw and dispatch from the set. Only pick order can tell which
+/// row should take over when Ctrl removes the current Shift anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSelection<T> {
+    pub selected: BTreeSet<T>,
+    anchor: Option<T>,
+    pick_order: Vec<T>,
+    range_basis: Option<Vec<T>>,
+}
+
+impl<T> Default for FileSelection<T> {
+    fn default() -> Self {
+        Self { selected: BTreeSet::new(), anchor: None, pick_order: Vec::new(), range_basis: None }
+    }
+}
+
+impl<T: Clone + Ord + Send + 'static> FileSelection<T> {
+    fn replace(&mut self, next: Self) {
+        let old = std::mem::replace(self, next);
+        if old.selected.len() > 512 { crate::platform::work_queue::drop_later(Some(old)); }
+    }
+
+    pub(super) fn pick(&mut self, rows: &[T], id: T, ctrl: bool, shift: bool) {
+        if shift {
+            let Some(end) = rows.iter().position(|row| row == &id) else { return };
+            let start = self.anchor.as_ref().and_then(|anchor| rows.iter().position(|row| row == anchor));
+            // Each Ctrl+Shift gesture rebuilds from the original picks, so the range can shrink.
+            let mut next = Self { anchor: Some(rows[start.unwrap_or(end)].clone()), ..Self::default() };
+            if ctrl {
+                let basis = self.range_basis.take().filter(|_| start.is_some())
+                    .unwrap_or_else(|| std::mem::take(&mut self.pick_order));
+                next.selected.extend(basis.iter().cloned());
+                next.pick_order = basis.clone();
+                next.range_basis = Some(basis);
+            }
+            let start = start.unwrap_or(end);
+            for row in &rows[start.min(end)..=start.max(end)] {
+                if next.selected.insert(row.clone()) { next.pick_order.push(row.clone()); }
+            }
+            next.pick_order.retain(|row| row != &id);
+            next.pick_order.push(id);
+            self.replace(next);
+        } else if ctrl {
+            self.range_basis = None;
+            if self.selected.remove(&id) {
+                self.pick_order.retain(|row| row != &id);
+                if self.anchor.as_ref() == Some(&id) {
+                    self.anchor = self.pick_order.iter().rev().find(|row| rows.contains(row)).cloned();
+                }
+            } else {
+                self.selected.insert(id.clone());
+                self.pick_order.push(id.clone());
+                self.anchor = Some(id);
+            }
+        } else {
+            self.replace(Self {
+                selected: BTreeSet::from([id.clone()]), anchor: Some(id.clone()),
+                pick_order: vec![id], range_basis: None,
+            });
+        }
+    }
+
+    pub fn all(&mut self, rows: &[T]) {
+        let anchor = self.anchor.as_ref().filter(|id| rows.contains(id)).or_else(|| rows.first()).cloned();
+        self.replace(Self { selected: rows.iter().cloned().collect(), anchor, pick_order: rows.to_vec(), range_basis: None });
+    }
+
+    pub fn retain(&mut self, rows: &[T]) {
+        let count = self.selected.len();
+        self.selected.retain(|id| rows.contains(id));
+        if count == self.selected.len() { return; }
+        self.pick_order.retain(|id| self.selected.contains(id));
+        if self.anchor.as_ref().is_some_and(|id| !self.selected.contains(id)) {
+            self.anchor = None;
+            self.range_basis = None;
+        } else if let Some(basis) = &mut self.range_basis {
+            basis.retain(|id| self.selected.contains(id));
+        }
+    }
+
+    pub(super) fn remap(&mut self, update: impl Fn(&mut T)) {
+        self.selected = std::mem::take(&mut self.selected).into_iter().map(|mut id| { update(&mut id); id }).collect();
+        for id in self.anchor.iter_mut().chain(&mut self.pick_order).chain(self.range_basis.iter_mut().flatten()) {
+            update(id);
+        }
+    }
 }
 
 impl Selection {
-    pub fn click(&mut self, order: &[PathBuf], path: PathBuf, ctrl: bool, shift: bool) {
-        if shift {
-            if let Some((start, end)) = self.anchor.as_ref().and_then(|anchor| {
-                Some((order.iter().position(|p| p == anchor)?, order.iter().position(|p| p == &path)?))
-            }) {
-                let basis = if ctrl {
-                    self.range_basis.get_or_insert_with(|| self.selected.clone()).clone()
-                } else {
-                    self.range_basis = None;
-                    BTreeSet::new()
-                };
-                self.selected = basis;
-                self.selected.extend(order[start.min(end)..=start.max(end)].iter().cloned());
-                return;
-            }
-        }
-        self.range_basis = None;
-        if ctrl {
-            if !self.selected.remove(&path) { self.selected.insert(path.clone()); }
-            self.anchor = if self.selected.contains(&path) { Some(path) } else { self.selected.first().cloned() };
-        } else {
-            self.anchor = Some(path.clone());
-            let old = std::mem::replace(&mut self.selected, BTreeSet::from([path]));
-            if old.len() > 512 { crate::platform::work_queue::drop_later(Some(old)); }
-        }
-    }
-
-    pub fn all(&mut self, rows: &[PathBuf]) {
-        self.selected = rows.iter().cloned().collect();
-        if !self.anchor.as_ref().is_some_and(|p| self.selected.contains(p)) { self.anchor = rows.first().cloned(); }
-        self.range_basis = None;
+    pub fn click(&mut self, rows: &[PathBuf], path: PathBuf, ctrl: bool, shift: bool) {
+        self.pick(rows, path, ctrl, shift);
     }
 
     pub fn moved(&mut self, from: &Path, to: &Path) {
-        if self.selected.remove(from) { self.selected.insert(to.to_path_buf()); }
-        if self.anchor.as_deref() == Some(from) { self.anchor = Some(to.to_path_buf()); }
-        if let Some(basis) = &mut self.range_basis {
-            if basis.remove(from) { basis.insert(to.to_path_buf()); }
+        if self.selected.contains(from) {
+            self.remap(|path| if path.as_path() == from { *path = to.to_path_buf(); });
+        }
+    }
+
+    pub fn moved_files(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+        if let [(from, to)] = pairs { return self.moved(from, to); }
+        // A batch cut can move every picked file. Walk the pick history just once.
+        let moved: HashMap<_, _> = pairs.iter().filter(|(from, _)| self.selected.contains(from))
+            .map(|(from, to)| (from.as_path(), to)).collect();
+        if !moved.is_empty() {
+            self.remap(|path| if let Some(to) = moved.get(path.as_path()) { path.clone_from(to); });
         }
     }
 }
@@ -133,7 +195,7 @@ impl ExplorerState {
         self.disk_edit.as_ref().map(|edit| RowEdit { kind: edit.kind, anchor: edit.anchor.clone(), error: edit.error.clone() })
     }
 
-    pub(super) fn paint_disk_edit(&mut self, ui: &mut Ui, rect: Rect, left: f32, path: &Path, kind: EditKind) -> Option<WsAction> {
+    pub(super) fn paint_disk_edit(&mut self, ui: &mut Ui, rect: Rect, left: f32, path: &Path, kind: EditKind) -> Option<(ActionSource, WsAction)> {
         let edit = self.disk_edit.as_mut().filter(|edit| edit.anchor == path && edit.kind == kind)?;
         if let Some(rx) = &edit.initial {
             match rx.try_recv() {
@@ -179,10 +241,10 @@ impl ExplorerState {
         };
         edit.pending = true;
         self.invalidate_rows();
-        Some(WsAction::CommitName(match kind {
+        Some((text_source(&response), WsAction::CommitName(match kind {
             EditKind::Rename => Op::Rename { from: path.to_path_buf(), name },
             EditKind::NewFolder => Op::NewFolder { parent: path.to_path_buf(), name },
-        }))
+        })))
     }
 
     pub(super) fn editing_disk_name(&self, path: &Path, kind: EditKind) -> bool {
