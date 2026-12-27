@@ -2,7 +2,7 @@
 use super::*;
 use tak_core::takm::{self, actions};
 
-fn wait(run: &mut Run, what: &str, done: impl Fn(&TakViewerApp) -> bool) -> bool {
+pub(super) fn wait(run: &mut Run, what: &str, done: impl Fn(&TakViewerApp) -> bool) -> bool {
     let start = Instant::now();
     while !done(&run.app) {
         if start.elapsed().as_secs() > 20 { println!("gave up: {what}"); return false; }
@@ -24,18 +24,66 @@ fn fs_shuffled() {
     ]);
 }
 
+#[test]
+fn active_recordings_without_opening_watch() {
+    let root = TempDir::new("recording_catalog");
+    let dir = root.join("w");
+    takes(&dir);
+    let path = dir.join("a.takm");
+    for ext in ["tak", "c3d", "takm"] {
+        assert_eq!(recording_file(path.with_extension(ext)).as_ref(), Some(&path));
+    }
+    let mut run = begin(&dir, "a.takm");
+    assert!(wait(&mut run, "empty", |a| a.active_recordings() == Some(&[])));
+    let mut other = actions::Recording::open(&path).unwrap();
+    other.append(0, 321, b"{}\n").unwrap();
+    assert!(wait(&mut run, "other window", |a| a.active_recordings().is_some_and(|rows|
+        rows.len() == 1 && !rows[0].complete)));
+    let state = run.app.live_view(&Default::default(), 0., &run.ctx).unwrap();
+    let actual = &state["recordings"];
+    println!("recordings={actual}");
+    assert_eq!(*actual, serde_json::json!({"count":1, "items":[{
+        "number":1,"id":other.id(),"start_ms":u64::from_str_radix(&other.id()[..16],16).unwrap(),
+        "elapsed_ms":321,"complete":false
+    }]}));
+    other.finish(1, 640, b"{}\n").unwrap();
+    assert!(wait(&mut run, "finished", |a| a.active_recordings().is_some_and(|rows|
+        rows[0].complete && rows[0].elapsed_ms == 640)));
+    assert!(start(&mut run));
+    stop(&mut run);
+    assert!(wait(&mut run, "local stop", |a| a.active_recordings().is_some_and(|rows|
+        rows.len() == 2 && rows[0].complete && rows[0].number == 2 && rows[1].number == 1)));
+    assert!(!run.app.action_log.recordings.list.open);
+    run.app.new_layout_tab();
+    assert!(run.app.active_recordings().is_none());
+}
+
+#[test]
+fn active_recordings_many() {
+    let root = TempDir::new("recording_many");
+    let dir = root.join("w");
+    takes(&dir);
+    let path = dir.join("b.takm");
+    for i in 0..100 {
+        actions::Recording::open(&path).unwrap().finish(0, i, b"{}\n").unwrap();
+    }
+    let now = Instant::now();
+    let list = catalog::read(&path).unwrap();
+    let elapsed = now.elapsed();
+    assert_eq!(list.len(), 100);
+    assert_eq!((list[0].number, list[99].number), (100, 1));
+    println!("100 recordings, {} bytes, read {elapsed:?}", path.metadata().unwrap().len());
+}
+
 fn check_watch(run: &mut Run, path: &Path) {
-    let output = run.ctx.run(egui::RawInput::default(), |ctx| run.app.status_bar(ctx));
-    assert!(super::last::texts(&output).iter().any(|word| word == "Watch"));
-    let log = &mut run.app.action_log;
-    let saved = log.saved_log.as_ref().unwrap();
-    assert!(std::fs::canonicalize(saved).unwrap() == std::fs::canonicalize(path).unwrap());
-    let id = log.saved_id.clone().unwrap();
-    Recording::load_choice(saved, None, Some(&format!("id={id}"))).unwrap();
-    let file = run.app.views[0].path().map(Path::to_owned);
-    log.recordings.open(&run.ctx, ActionSource::program(), file);
-    let rows = log.recordings.pending.take().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(rows.iter().any(|(p,_,key)|key.as_ref()==Some(&id) && log.recordings.matches(saved,p)));
+    let newest = actions::list(path).unwrap().remove(0).id;
+    assert!(wait(run, "newest", |a| a.newest_recording().is_some_and(|n| n.id.as_ref() == Some(&newest))));
+    super::bar_tests::click_text(run, "Watch");
+    let (saved, id) = run.app.action_log.recordings.played.pop().unwrap();
+    assert!(std::fs::canonicalize(&saved).unwrap() == std::fs::canonicalize(path).unwrap());
+    let id = id.unwrap();
+    assert_eq!(id, newest);
+    Recording::load_choice(&saved, None, Some(&format!("id={id}"))).unwrap();
 }
 
 fn notes(app: &TakViewerApp) -> String {

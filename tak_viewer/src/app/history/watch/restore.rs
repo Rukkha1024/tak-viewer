@@ -91,6 +91,7 @@ pub(super) fn missing(state: &serde_json::Value) -> Vec<&'static str> {
         out.push("the other takes");
     }
     if views.clone().any(|v| v["omitted_cells"] == true) { out.push("graph cells of other takes"); }
+    if read::<super::bar::Shown>(&panels["recordings"]).is_some_and(|s| s.has_other_names()) { out.push("other file names"); }
     if state["tabs"].as_array().is_some_and(|t| t.len() > 1) { out.push("inactive tab editors"); }
     out
 }
@@ -252,6 +253,8 @@ pub(super) fn apply(ctx: &egui::Context, app: &mut TakViewerApp, state: &Value, 
     }
     let panels = &state["panels"];
     panels_from(app, panels);
+    // Recordings made before this was kept show neither item, as the bar looked then.
+    app.action_log.recordings.replay = Some(read(&panels["recordings"]).unwrap_or_default());
     if let Some(offsets) = read(&panels["scroll"]) {
         crate::model::action_source::Scroll::replay(ctx, offsets);
     }

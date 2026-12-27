@@ -99,7 +99,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn show_c3d_export(&mut self, ctx: &egui::Context, area: egui::Rect) {
         let Some(mut window) = self.c3d_window.take() else { return };
-        // The tab row of the layouts lies in front of every window: title and × stay below it.
+        // Keep the export title and × below the layout row, even in a short viewer.
         let area = egui::Rect::from_min_max(egui::pos2(area.left(), area.top() + layout_tabs::TAB_STRIP_HEIGHT), area.max);
         if self.auto.is_some() { crate::pictures::c3d_sample::keep_focus(ctx); }
         // The green handles can move while the window is open.

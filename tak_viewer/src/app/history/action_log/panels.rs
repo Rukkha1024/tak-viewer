@@ -40,6 +40,7 @@ pub(super) struct Panels {
     comment_types: tak_core::comment_types::TypeList,
     explorer: Explorer,
     windows: Windows,
+    recordings: crate::app::history::watch::bar::Shown,
 }
 
 #[derive(Clone, PartialEq)]
@@ -262,5 +263,6 @@ pub(super) fn capture(app: &TakViewerApp, ctx: &egui::Context) -> Panels {
             popup: other_popup_open(ctx, egui::Id::NULL),
             capturing: app.capture.is_some(),
         },
+        recordings: app.shown_recordings(ctx.input(|i| i.time)),
     }
 }

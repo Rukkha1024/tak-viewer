@@ -26,7 +26,7 @@ fn contains(layout: &EditorLayout, slot: u8) -> bool {
     }
 }
 
-pub(super) fn ready(view: &View) -> bool {
+pub(in crate::app) fn ready(view: &View) -> bool {
     view.loading.is_none()
         && view.remote_loading.is_none()
         && view.waiting_shared_path().is_none()
@@ -115,6 +115,9 @@ impl TakViewerApp {
         json!({
             "tab": tab, "tab_id": active, "view": slot, "tabs": summaries,
             "file_id": loaded.then_some(v.live_file_id()), "busy": self.live_busy(ctx),
+            "recording_list": {"open": self.action_log.recordings.list.open,
+                "old_logs_open": self.action_log.recordings.list.open && self.action_log.recordings.list.old_open},
+            "recordings": self.active_recordings().map(|items| json!({"count": items.len(), "items": items})),
             "dirty": dirty, "comments_unsaved": self.comments_unsaved(self.active),
             "discard_token": token, "unsaved": unsaved,
             "exit_discard_token": self.exit_discard_token(),

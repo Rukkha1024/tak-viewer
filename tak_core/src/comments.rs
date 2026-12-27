@@ -529,7 +529,8 @@ pub(crate) fn scan_records<'a>(text: &'a str, mut action: impl FnMut(&'a str) ->
     let (mut quoted, mut started) = (false, false);
     for line in text.split_inclusive('\n') {
         // Quoted Comments can contain text that looks like a recording.
-        if !started && line.starts_with("@AR1,") && line.ends_with('\n')
+        // One damaged character in the mark is for the caller to judge.
+        if !started && line.chars().zip("@AR1,".chars()).filter(|(a, b)| a == b).count() >= 4 && line.ends_with('\n')
             && action(line.trim_end_matches(['\r', '\n'])) {
             continue;
         }

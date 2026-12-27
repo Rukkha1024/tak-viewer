@@ -120,6 +120,10 @@ Dry run reports edits with saved and verified false. A late source conflict retu
 
 ## Action log
 
+- Layout tabs stay below floating windows, including Settings. A click in the overlap goes to the window.
+
+- `--send PID --state` returns `state.recordings` for the active local take. Null while loading, unavailable or unreadable. Otherwise `count` and newest-first `items` with `number` (oldest = 1, [never changes](takm.md#recording-numbers)), `id`, Unix `start_ms`, `elapsed_ms` and `complete` (false for a cut recording). A missing sibling TAKM gives zero. TAK and C3D use the same sibling as Watch, zero when it was made from another file (name, size and SHA-256, on a worker, only when it has recordings). Excludes logs from other files and standalone logs. Check file size and modification time on a worker every second. Refresh after recording finishes.
+
 - Anatomy replay reads the recorded channel assignments, short names and display switches from [action rows](takm.md#anatomy-in-action-rows). Only the separate player uses them.
 
 - Count one request per input. Pair menu choices with their matching requests, including old recordings where the source and sequence identify the pair. Keep refused Undo and Redo requests.
@@ -135,7 +139,7 @@ Dry run reports edits with saved and verified false. A late source conflict retu
 - Recording and cut rows alone leave marker edits and Progress available. Use one computer at a time. Separate computers may not share the append lock.
 - Read picks from the action itself. Keep marker names and indices for this take, counts for other takes. Never infer a pick from a later screen. A legacy pick without names gets a generic caption. Watch lists missing takes and omitted graph cells in the editor notice.
 
-Embedded [action rows](takm.md#action-rows) and recording edits count together, separately from malformed Comments. Both commands take a TAKM and optional `--recording N` (1 = newest, default). A missing end row marks a cut recording. Old JSON Lines files remain readable.
+Embedded [action rows](takm.md#action-rows) and recording edits count together, separately from malformed Comments. Both commands take a TAKM and optional `--recording N`. The oldest is 1 and every recording keeps its number. Omit the option for the newest. Through v0.136.0 the newest was 1, so scripts that asked for 1 now get the oldest and must omit the option. An unknown number lists the numbers in the file. A missing end row marks a cut recording. Old JSON Lines files remain readable.
 Compare `start.details.marker_digest` with current sorted marker content. On mismatch show current markers with a warning and skip edit reconstruction. Legacy logs keep size and time checks.
 
 - Watch draws the recorded window above separate captions. Only the editor receives input. Keep the full anatomy projection during zoom. No video output.
@@ -189,7 +193,8 @@ Compare `start.details.marker_digest` with current sorted marker content. On mis
 - Old playback pairs without a stopper show an unknown reason. Ending the recording while playback continues closes the logged pair only. The normal JSON event list keeps the original filter. Use `--all --json` to include starts.
 
 - Start with `View → Record my actions`. Append to the active writable local TAKM every five seconds and at stop. For TAK or C3D, convert first or verify the sibling against the source name, size and SHA-256. Recording alone adds no undo step or dirty mark.
-- Stop to see `Actions saved` and `Watch`. Choose recordings in this file first, newest first, then old Downloads logs. A crash can lose the last buffered part.
+- Stop to see `녹화를 이 파일에 저장했어요.` and a white `Watch` for 12 seconds. A crash can lose the last buffered part.
+- `state.recording_list` gives `open` and `old_logs_open` of the list above the status bar. `state.recordings` also counts a recording still running, the status bar does not. Its clicks are `recordings` rows with the mouse as source: `Open recordings`, `Close recordings`, `Watch newest recording`, `Watch a recording` (`data.id`, null for an old log), `Old logs`, `Choose a log`. Names of other files stay out. The recorded screen keeps the bar in [`panels.recordings`](takm.md#recordings-bar-in-action-rows).
 - After each verified append, advance the open viewer's file stamp only if it still matches the file just before that append. Starting a marker edit after the five-second flush must work. Keep rejecting unrelated file changes.
 - Each line has `local_time` (ISO 8601), `elapsed_ms` (monotonic from start), `kind`, `text`, `window` (process ID), and `details`. `start` carries version, tabs and files, active view, frame, selection and camera. `stop` gives the number of complete lines including start and stop. `dropped` counts events skipped when the queue filled. Close waits at most ten seconds across recording writers. A surviving `incomplete` file or a missing stop line indicates an unfinished log. `text` names Comments by the shown number, `details` keep IDs.
 - Format 2 adds `start.details.format = 2`, `seq` and `source`. Queue time sets both clocks, including stop. Count from 1 per recording, one number per event or path sample. Missing numbers mark dropped values. A full state is due after a drop.

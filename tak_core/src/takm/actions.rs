@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::BTreeMap, io::Read};
 
 mod edits;
+mod remove;
 pub use edits::{EditBlock, OTHER_WINDOW, read_edits, read_edits_at, write_edits, write_edits_after};
 
 const PART: usize = 1 << 20;
@@ -35,6 +36,8 @@ fn action_store_reserves_comment_space() {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
+    /// Place in the file, the oldest is 1. Never changes and is never given again.
+    pub number: usize,
     pub id: String,
     pub start_ms: u64,
     pub elapsed_ms: u64,
@@ -78,19 +81,129 @@ fn visit<'a>(text: &'a str, mut accept: impl FnMut(Row<'a>)) {
     });
 }
 
+/// Newest first. Rows are only ever added behind the others, so the order of the first rows is
+/// the number. The start time is not: a clock can go back, and of two windows the later one can
+/// write first.
 pub fn list(path: &Path) -> Result<Vec<Info>> {
-    let mut entries = BTreeMap::new();
-    visit(&read_tail_text(path)?, |r| {
-        let (info, valid) = entries.entry(r.id.to_owned()).or_insert_with(|| (Info {
-            id: r.id.into(), start_ms: u64::from_str_radix(&r.id[..16], 16).unwrap(),
-            elapsed_ms: 0, parts: 0, complete: false,
-        }, true));
-        *valid &= !info.complete && r.part == info.parts && r.elapsed >= info.elapsed_ms;
-        info.parts += 1;
-        info.elapsed_ms = r.elapsed;
-        info.complete = *valid && r.end;
+    Ok(entries(&read_tail_text(path)?))
+}
+
+/// One recording while its rows are counted. The id can have a damaged character.
+struct Seen { id: Vec<char>, number: usize, info: Option<Info>, valid: bool }
+
+fn entries(text: &str) -> Vec<Info> {
+    let mut seen: Vec<Seen> = Vec::new();
+    let mut exact = BTreeMap::new();
+    let mut used = 0;
+    comments::scan_records(text, |line| {
+        if let Some(number) = remove::marked(line) { used = used.max(number); }
+        if edits::is_edit(line) { return true; }
+        let mut known = false;
+        for line in joined(line) {
+            let whole = row(line);
+            let Some(id) = whole.as_ref().map(|r| r.id.chars().collect()).or_else(|| damaged(line)) else { continue };
+            known = true;
+            let place = whole.as_ref().and_then(|r| exact.get(r.id).copied()).unwrap_or_else(|| {
+                // Only the first row takes a number. A later row, or a damaged one, belongs to the
+                // recording with the same id but for one character.
+                let first = whole.as_ref().is_some_and(|r| r.part == 0);
+                seen.iter().position(|s| (!first || s.info.is_none()) && near(&s.id, &id)).unwrap_or_else(|| {
+                    used += 1;
+                    seen.push(Seen { id, number: used, info: None, valid: true });
+                    seen.len() - 1
+                })
+            });
+            let entry = &mut seen[place];
+            let Some(r) = whole else { continue };
+            exact.insert(r.id, place);
+            let info = entry.info.get_or_insert_with(|| Info {
+                number: entry.number, id: r.id.into(), start_ms: u64::from_str_radix(&r.id[..16], 16).unwrap(),
+                elapsed_ms: 0, parts: 0, complete: false,
+            });
+            if info.id != r.id {
+                entry.valid = false;
+                info.complete = false;
+                continue;
+            }
+            entry.valid &= !info.complete && r.part == info.parts && r.elapsed >= info.elapsed_ms;
+            info.parts += 1;
+            info.elapsed_ms = r.elapsed;
+            info.complete = entry.valid && r.end;
+        }
+        known
     });
-    Ok(entries.into_values().rev().map(|(info, _)| info).collect())
+    let mut found: Vec<_> = seen.into_iter().filter_map(|s| s.info).collect();
+    found.sort_by_key(|info| std::cmp::Reverse(info.number));
+    found
+}
+
+const HEAD: &str = "@AR1,action,";
+
+/// The rows of a line. More than one when the line break between them is damaged.
+fn joined(line: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(line);
+    std::iter::from_fn(move || {
+        let line = rest.take()?;
+        let next = line.char_indices().nth(1).and_then(|(at, _)| Some(at + line[at..].find(HEAD)?));
+        rest = next.map(|at| &line[at..]);
+        Some(&line[..next.unwrap_or(line.len())])
+    })
+}
+
+/// Equal but for one character, also when one of them was cut.
+fn near(a: &[char], b: &[char]) -> bool {
+    a.iter().zip(b).filter(|(a, b)| a != b).nth(1).is_none()
+}
+
+/// The id of an action row that no longer reads, with at most one damaged character up to its end.
+/// A row cut while it was written never had a number.
+fn damaged(line: &str) -> Option<Vec<char>> {
+    const ID: std::ops::Range<usize> = 12..60;
+    let end: Vec<char> = line.chars().rev().take(comments::INCOMPLETE_SUFFIX.len()).collect();
+    let cut: Vec<char> = comments::INCOMPLETE_SUFFIX.chars().rev().collect();
+    if end.len() == cut.len() && near(&end, &cut) { return None; }
+    let head: Vec<char> = line.chars().take(ID.end + 1).collect();
+    // A line break in the id leaves less. The first 24 digits still tell recordings apart.
+    if head.len() < ID.start + 24 { return None; }
+    let bad = head.iter().zip(HEAD.chars().map(Some).chain(std::iter::repeat(None))).enumerate()
+        .filter(|&(at, (&c, want))| match want {
+            Some(want) => c != want,
+            None if at < ID.end => !c.is_ascii_hexdigit(),
+            None => c != ',',
+        }).count();
+    (bad + usize::from(head.len() <= ID.end) <= 1).then(|| head[ID.start..head.len().min(ID.end)].to_vec())
+}
+
+/// Any one byte of any row, in its head or at its line break. The other recordings keep their numbers.
+#[test]
+fn numbers_stay_after_any_damaged_byte() {
+    let id = |n: u32| format!("{:x}", Sha256::digest(n.to_le_bytes()))[..32].to_owned();
+    let id = |n: u32| format!("{:016x}{}", 1_798_382_546_513u64 + n as u64, id(n));
+    let line = |n: u32, part: u32, end: &str| format!("@AR1,action,{},{part},{},{end},zstd,3,{:064x},AAAA,,\r\n", id(n), part * 5000, 7);
+    let rows = [(1, line(1, 0, "part")), (1, line(1, 1, "part")), (2, line(2, 0, "end")), (1, line(1, 2, "end")),
+        (3, line(3, 0, "part")), (4, line(4, 0, "end")), (3, line(3, 1, "end")), (5, line(5, 0, "end"))];
+    let numbers = |text: &str| entries(text).into_iter().map(|i| (i.id, i.number)).collect::<BTreeMap<_, _>>();
+    let whole: String = rows.iter().map(|r| r.1.as_str()).collect();
+    let want = numbers(&whole);
+    assert_eq!(want, (1..=5).map(|n| (id(n), n as usize)).collect());
+    let mut missed = Vec::new();
+    let mut at = 0;
+    for (n, row) in &rows {
+        for byte in 0..row.len() {
+            for new in [b'x', b'0', b'7', b'e', b',', b'"', b'\n', b'\r', b' ', 0, 0xff] {
+                // A line break this early leaves nothing that tells whose row it was.
+                if new == b'\n' && byte < 36 { continue; }
+                let mut bytes = whole.clone().into_bytes();
+                bytes[at + byte] = new;
+                let got = numbers(&String::from_utf8_lossy(&bytes));
+                if want.iter().any(|(other, number)| got.get(other).map_or(*other != id(*n), |g| g != number)) {
+                    missed.push((*n, byte, new as char));
+                }
+            }
+        }
+        at += row.len();
+    }
+    assert!(missed.is_empty(), "{} {:?}", missed.len(), &missed[..missed.len().min(40)]);
 }
 
 fn validate(raw: &[u8]) -> Result<()> {

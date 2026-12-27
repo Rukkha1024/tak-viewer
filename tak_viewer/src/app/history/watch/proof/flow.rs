@@ -1,6 +1,7 @@
 //! Release review, part B. What a person sees after recording into the TAKM itself.
 use super::*;
 use crate::model::action_source::{By, Via};
+use super::final_store::wait;
 use crate::app::tests::action_paired::Rng;
 
 /// Every way in, and the words on the screen.
@@ -101,9 +102,9 @@ fn flow_words() {
     println!("FLOW start with nothing open: {:?}, on {}", run.app.action_log.note.as_ref().map(|n| &n.0), run.app.action_log.on());
     let look = |run: &mut Run, what: &str| {
         let c = run.ctx.clone();
-        let file = run.app.view().path().map(Path::to_owned);
-        run.app.action_log.recordings.open(&c, ActionSource::user(By::Mouse, Some(Via::Menu)), file);
-        for _ in 0..60 { std::thread::sleep(Duration::from_millis(5)); run.frame(vec![], mods(0), 1. / 60.); }
+        run.app.action_log.recordings.open(&c);
+        assert!(wait(run, what, |a| a.action_log.recordings.list.logs.is_some() && (a.view().path().is_none() || a.active_rows().is_some())));
+        run.frame(vec![], mods(0), 1. / 60.);
         let words = texts(&run.frame(vec![], mods(0), 1. / 60.));
         let shown: Vec<_> = words.iter().filter(|w| ["Watch a rec", "Choose", "recordings", "Recording ", "여기에 녹화", " · "].iter().any(|k| w.contains(k))).cloned().collect();
         println!("FLOW list, {what}: {shown:?}");
@@ -116,11 +117,14 @@ fn flow_words() {
     for _ in 0..2 {
         run.app.toggle_action_log(&c); steps(&mut run, 4);
         run.app.toggle_action_log(&c);
-        for _ in 0..200 { std::thread::sleep(Duration::from_millis(5)); run.frame(vec![], mods(0), 1. / 60.); if run.app.action_log.saved_log.is_some() { break; } }
+        assert!(wait(&mut run, "stop", |a| {
+            let list = &a.action_log.recordings;
+            list.saved.is_some() && list.settling.is_none() && a.newest_recording().is_some()
+        }));
         let words = texts(&run.frame(vec![], mods(0), 1. / 60.));
         println!("FLOW after stop: note {:?}, Watch button {}", run.app.action_log.note.as_ref().map(|n| &n.0), words.iter().any(|w| w == "Watch"));
         assert!(words.iter().any(|w|w == "Watch"));
-        run.app.action_log.saved_log = None;
+        run.app.action_log.recordings.saved = None;
     }
     let two = look(&mut run, "a.takm with two recordings");
     drop(run);
@@ -129,7 +133,7 @@ fn flow_words() {
     let mut run = begin(&dir, "walk.tak");
     let c = run.ctx.clone();
     run.app.toggle_action_log(&c);
-    for _ in 0..600 { std::thread::sleep(Duration::from_millis(5)); run.frame(vec![], mods(0), 1. / 60.); if run.app.action_log.on() { break; } }
+    assert!(wait(&mut run, "convert", |a| a.action_log.on()));
     println!("FLOW start on a .tak: on {}, open file {:?}, notes {:?} {:?}", run.app.action_log.on(), run.app.view().path().and_then(Path::file_name), run.app.action_log.note, run.app.takm_note);
     steps(&mut run, 3); finish(&mut run); drop(run);
     let mut run = begin(&dir, "walk.tak");

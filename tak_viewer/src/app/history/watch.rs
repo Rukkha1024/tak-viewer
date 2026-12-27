@@ -1,6 +1,5 @@
 //! Separate process. Only the editor receives input. No eframe storage or instance registration.
 use crate::app::*;
-use crate::model::action_source::ActionSource;
 use std::sync::mpsc::{channel, Receiver};
 use timeline::Film as Timeline;
 mod timeline;
@@ -9,10 +8,15 @@ mod picture;
 mod actions;
 mod strip;
 mod saves;
+pub(in crate::app) mod catalog;
+pub(in crate::app) mod bar;
 use crate::{ui::replay,model::action_studio::Studio};
 #[cfg(test)]
 mod proof;
+#[cfg(test)]
+use crate::model::action_source::ActionSource;
 
+#[cfg_attr(test, allow(dead_code))]
 pub(in crate::app) fn launch(path: &Path, id: Option<String>) {
     let path = path.to_owned();
     std::thread::spawn(move || {
@@ -26,22 +30,48 @@ pub(in crate::app) fn launch(path: &Path, id: Option<String>) {
     });
 }
 
-#[derive(Default)]
-pub(in crate::app) struct Recordings {
-    pub(in crate::app) resolved: Option<PathBuf>,
-    pub(in crate::app) previous: Option<PathBuf>,
-    source: Option<ActionSource>,
-    pending: Option<Receiver<Vec<(PathBuf, String, Option<String>)>>>,
-    rows: Vec<(PathBuf, String, Option<String>)>,
-    visible: bool,
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub(in crate::app) struct RecordingInfo {
+    pub number: usize,
+    pub id: String,
+    pub start_ms: u64,
+    /// Local time as digits, 202601020304. 0 when unknown.
+    #[serde(skip)]
+    pub start: u64,
+    pub elapsed_ms: u64,
+    pub complete: bool,
 }
 
-fn start_time(ms: u64) -> String {
-    if ms == 0 || ms >= 253402300800000 { return String::new(); }
-    let ([y,m,d,h,min,_],offset) = crate::pictures::capture::local_clock_at((ms / 1000) as i64);
-    if offset.is_none() { return String::new(); }
-    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02} · ")
+#[derive(Default)]
+pub(in crate::app) struct Recordings {
+    pub(in crate::app) catalog: catalog::Catalog,
+    /// Set in the replay window: what the recorded screen showed. Nothing is read there.
+    pub(in crate::app) replay: Option<bar::Shown>,
+    pub(in crate::app) resolved: Option<PathBuf>,
+    pub(in crate::app) previous: Option<bar::Previous>,
+    pub(in crate::app) saved: Option<bar::Saved>,
+    /// Saved, but its whole row is not read yet. The count, `Watch` and the note come together then.
+    pub(in crate::app) settling: Option<String>,
+    /// Save As name that ended a recording, until its writer is done.
+    pub(in crate::app) moved_to: Option<PathBuf>,
+    pub(in crate::app) list: bar::List,
+    #[cfg(test)]
+    played: Vec<(PathBuf, Option<String>)>,
 }
+
+fn start_stamp(ms: u64) -> u64 {
+    if ms == 0 || ms >= 253402300800000 { return 0; }
+    let ([y,m,d,h,min,_],offset) = crate::pictures::capture::local_clock_at((ms / 1000) as i64);
+    if offset.is_none() { return 0; }
+    (((y * 100 + m) * 100 + d) * 100 + h) as u64 * 100 + min as u64
+}
+
+fn stamp_text(t: u64) -> String {
+    if t == 0 { return String::new(); }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t / 100_000_000, t / 1_000_000 % 100, t / 10_000 % 100, t / 100 % 100, t % 100)
+}
+
+fn start_time(ms: u64) -> String { stamp_text(start_stamp(ms)) }
 
 fn recording_file(path: PathBuf) -> Option<PathBuf> {
     if remote_ui::is_remote_key(&path) { return None; }
@@ -50,76 +80,9 @@ fn recording_file(path: PathBuf) -> Option<PathBuf> {
         .then(|| tak_core::takm::path_for(&path, None))
 }
 
-fn clock(ms: u64) -> String { format!("{:02}:{:02}.{:01}", ms / 60000, ms / 1000 % 60, ms / 100 % 10) }
-
 impl Recordings {
     pub(in crate::app) fn matches(&self, owner: &Path, path: &Path) -> bool {
         action_log_writer::same_take(owner, self.resolved.as_deref(), path)
-    }
-
-    pub(in crate::app) fn open(&mut self, ctx: &egui::Context, source: ActionSource, file: Option<PathBuf>) {
-        let previous = self.previous.clone().filter(|p| !file.as_ref().is_some_and(|f| self.matches(p, f)));
-        self.rows.clear();
-        self.source = Some(source);
-        self.visible = true;
-        let (tx, rx) = channel();
-        self.pending = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let mut paths: Vec<_> = action_log_writer::recordings_dir().and_then(|p| p.read_dir().ok())
-                .into_iter().flatten().flatten().map(|e| e.path()).collect();
-            paths.sort_unstable_by(|a,b| b.cmp(a));
-            let mut rows = Vec::new();
-            for file in file.and_then(recording_file).into_iter().chain(previous.iter().cloned()) {
-                let suffix = if previous.as_ref() == Some(&file) {
-                    format!(" · {}", file.file_name().unwrap_or_default().to_string_lossy())
-                } else { String::new() };
-                if let Ok(list) = tak_core::takm::actions::list(&file) {
-                    for (i, r) in list.into_iter().enumerate() {
-                        let cut = if r.complete { "" } else { " · 끝이 잘렸어요" };
-                        rows.push((file.clone(), format!("Recording {} · {}{}{cut}{suffix}", i + 1, start_time(r.start_ms), clock(r.elapsed_ms)), Some(r.id)));
-                    }
-                }
-            }
-            rows.extend(paths.into_iter().filter_map(|dir| {
-                let cut = if dir.join("incomplete").exists() { " · 끝이 잘렸어요" } else { "" };
-                let path = dir.join("actions.jsonl");
-                let duration = timeline::length(&path)?;
-                let name = format!("{}   ·   {}", dir.file_name()?.to_string_lossy(), clock(duration));
-                Some((path, name + cut, None))
-            }));
-            let _ = tx.send(rows);
-            ctx.request_repaint();
-        });
-    }
-
-    pub(in crate::app) fn show(&mut self, ctx: &egui::Context) {
-        if !self.visible { return; }
-        if let Some(rows) = self.pending.as_ref().and_then(|r| r.try_recv().ok()) {
-            if let Some(source) = self.source.take() {
-                crate::ui::action_queue::ui_action_from(ctx, source, "menu", "Watch a recording", ||
-                    serde_json::json!({"menu":"View", "recordings":rows.len()}));
-            }
-            self.rows = rows;
-            self.pending = None;
-        }
-        let mut picked = None;
-        let mut selected = None;
-        egui::Window::new("Watch a recording").default_width(420.).open(&mut self.visible).show(ctx, |ui| {
-            if ui.button("Choose a log…").clicked() {
-                picked = rfd::FileDialog::new().add_filter("Recording", &["jsonl"]).pick_file();
-            }
-            if self.pending.is_some() { ui.spinner(); }
-            else if !self.rows.iter().any(|r| r.2.is_some()) {
-                ui.label("여기에 녹화가 없어요. 녹화한 .takm 파일을 열고\nView → Watch a recording…을 다시 눌러 주세요.");
-            }
-            egui::ScrollArea::vertical().max_height(420.).show(ui, |ui| {
-                for (path, name, id) in &self.rows {
-                    if ui.button(name).clicked() { picked = Some(path.clone()); selected = id.clone(); }
-                }
-            });
-        });
-        if let Some(path) = picked { launch(&path, selected); self.visible = false; }
     }
 }
 
@@ -340,6 +303,7 @@ impl Player {
         app.window.settings_read_only = true;
         app.no_persist = true;
         app.anatomy.replay = true;
+        app.action_log.recordings.replay = Some(Default::default());
         let writer = recording.id.as_ref().filter(|_| recording.writable)
             .map(|id| saves::Writer::new(recording.path.clone(),id.clone(),recording.revision));
         Self { path:recording.path, studio:recording.studio, storage:recording.storage,writable:recording.writable,
@@ -475,6 +439,7 @@ impl Player {
             "separate panels" => "분리한 창",
             "open window or menu" => "열린 창이나 메뉴",
             "folder contents" => "폴더 내용",
+            "other file names" => "다른 파일의 이름",
             "inactive tab editors" => "다른 탭",
             "the other takes" => "다른 촬영 파일",
             "graph cells of other takes" => "다른 촬영 파일의 그래프",

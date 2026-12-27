@@ -47,8 +47,6 @@ pub(in crate::app) struct ActionLog {
     pub(in crate::app) converting: Option<PathBuf>,
     pub(in crate::app) owner: Option<PathBuf>,
     switched_file: bool,
-    pub(in crate::app) saved_id: Option<String>,
-    pub(in crate::app) saved_log: Option<PathBuf>,
     pub(in crate::app) recordings: super::watch::Recordings,
     pub(in crate::app) keys: Vec<String>,
     sequence: u64,
@@ -425,6 +423,11 @@ impl ActionLog {
         self.closing.iter().flat_map(|w| [w.owner(), w.resolved()]).flatten()
     }
 
+    /// Recordings not finished yet. Their rows in the file look cut off.
+    pub(in crate::app) fn running_ids(&self) -> Vec<String> {
+        self.writer.iter().chain(&self.closing).filter_map(Writer::id).collect()
+    }
+
     pub(in crate::app) fn trouble(&self) -> Option<String> {
         self.writer.iter().chain(&self.closing).find_map(Writer::trouble)
     }
@@ -677,9 +680,9 @@ impl TakViewerApp {
                 self.action_log.screen = Some(screen);
                 self.action_log.pointer = Default::default();
                 self.action_log.queue_ctx = Some(ctx.clone());
-                self.action_log.saved_log = None;
+                self.action_log.recordings.saved = None;
+                self.action_log.recordings.settling = None;
                 self.action_log.recordings.previous = None;
-                self.action_log.saved_id = None;
                 self.action_log.writer = Some(writer);
                 self.action_log.note = None;
                 start_ui_queue(ctx);

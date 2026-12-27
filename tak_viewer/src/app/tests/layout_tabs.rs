@@ -10,7 +10,7 @@ fn command_screenshot_skips_only_the_layout_strip_fade() {
         let ctx = egui::Context::default();
         let auto = command.then(|| crate::pictures::shot::parse(&["--screenshot".into(), "tabs.png".into()]).0.unwrap());
         let mut app = TakViewerApp::build(&ctx, None, vec![], auto, None);
-        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("whole_layout_strip"));
+        let layer = frame::layout_strip_layer();
         let mut draw = |time| {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 960.));
             let raw = egui::RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() };

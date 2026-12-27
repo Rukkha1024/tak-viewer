@@ -312,7 +312,7 @@ const ACTIONS: &[&str] = &[
     "playback_pause", "playback_start", "playback_stop", "playback_wrap", "pointer",
     "progress", "progress_batch", "progress_batch_complete", "progress_complete", "progress_failed",
     "progress_read", "progress_read_result", "progress_request", "range", "range_end",
-    "range_start", "redo", "reopen", "save", "save_complete",
+    "range_start", "recordings", "redo", "reopen", "save", "save_complete",
     "save_failed", "scene_marker_menu", "screen", "scrub", "scrub_end",
     "scrub_start", "search", "selection", "speed", "ssh",
     "ssh_host_fold", "ssh_menu", "ssh_open", "ssh_read", "ssh_read_result",
@@ -514,6 +514,8 @@ fn filter(value: &mut Value, key: &str, owner: &str) {
             return;
         }
         "scene" => return typed::<crate::ui::scene::SceneOptions>(value),
+        // Numbers and switches only, no name.
+        "recordings" if value.is_object() => return typed::<crate::app::history::watch::bar::Shown>(value),
         "emg_map" => return typed::<Vec<Vec<crate::model::activity::RecordedDevice>>>(value),
         "hidden" => return typed::<dock::Hidden>(value),
         "places" => return typed::<dock::Places>(value),

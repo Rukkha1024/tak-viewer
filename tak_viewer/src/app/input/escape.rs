@@ -26,6 +26,18 @@ impl AppWindow {
     }
 }
 
+#[test]
+fn layout_strip_below_app_windows() {
+    use self::AppWindow::*;
+    let strip = crate::app::frame::layout_strip_layer().order;
+    for window in [Settings, Hotkey, Help, C3dExport, Updates, Path, Captures, Warnings,
+                   AnatomyAbout, Error, Notice] {
+        assert!(strip < window.layer().order, "{:?}", window.layer());
+    }
+    // Unsaved changes and Watch use egui::Window's default order.
+    assert!(strip < egui::Order::Middle);
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Escape {
     /// Taken from the app's key rules, given back to egui while the window is drawn.
@@ -122,7 +134,11 @@ impl TakViewerApp {
         let asking = self.dirty_prompt.is_some() || self.overlay_prompt().is_some();
         // A capture, a held M and a key being recorded keep their own Esc.
         if self.capture.is_some() || self.hold.is_some() || (!asking && self.hotkey_window.records_keys()) { return; }
-        if popup_open(ctx) {
+        if self.action_log.recordings.list.open {
+            take(ctx);
+            self.action_log.recordings.list.open = false;
+            self.log_action("escape", "Closed window with Esc", || serde_json::json!({"window": "Recordings"}));
+        } else if popup_open(ctx) {
             self.escape.kept = take(ctx);
             self.escape.popup = true;
         } else if let Some(window) = self.top_window(ctx, egui::Order::Tooltip) {

@@ -5,14 +5,18 @@ impl ActionLog {
     pub(in crate::app) fn saved_as(&mut self, old: Option<&Path>, destination: &Path) {
         if self.records(old) && self.writer.as_ref().and_then(Writer::resolved).is_some() && !self.records(Some(destination)) {
             self.switched_file = true;
+            self.recordings.moved_to = Some(destination.to_owned());
             self.stop();
+        } else if let Some(p) = self.recordings.previous.as_mut().filter(|p| p.now.is_some() && p.now.as_deref() == old) {
+            p.now = Some(destination.to_owned());
         }
     }
 
-    pub(super) fn poll(&mut self, now: f64) {
+    pub(super) fn poll(&mut self, at: f64) {
         let mut saved = None;
         let mut failed = None;
         let mut limit = None;
+        let mut id = None;
         let mut receive = |outcome| match outcome {
             ResultMessage::Saved(path) => saved = Some(path),
             ResultMessage::Failed(why) => failed = Some(why),
@@ -21,18 +25,17 @@ impl ActionLog {
             let writer = self.writer.take().unwrap();
             limit = writer.limit_notice();
             if limit.is_some() {
-                self.saved_id = writer.id();
+                id = writer.id();
                 self.recordings.resolved = writer.resolved().cloned();
             }
             self.stop();
             receive(outcome);
         }
-        let saved_id = &mut self.saved_id;
         self.closing.retain(|writer| {
             if let Some(outcome) = writer.result() {
                 if matches!(outcome, ResultMessage::Saved(_)) {
                     limit = writer.limit_notice();
-                    *saved_id = writer.id();
+                    id = writer.id();
                     self.recordings.resolved = writer.resolved().cloned();
                 }
                 receive(outcome);
@@ -41,15 +44,21 @@ impl ActionLog {
                 true
             }
         });
-        if saved.is_some() || failed.is_some() { self.saved_log = saved.clone(); }
+        if saved.is_some() || failed.is_some() {
+            self.recordings.saved = saved.clone().map(|path| history::watch::bar::Saved { path, id: id.clone(), at });
+            self.recordings.settling = saved.as_ref().and(id.clone());
+            self.recordings.catalog.refresh();
+        }
         if let Some(note) = failed.map(|why| format!("행동 기록을 저장할 수 없어요. {why}"))
             .or_else(|| limit.map(str::to_owned))
             .or_else(|| saved.map(|path| if self.switched_file {
                 format!("녹화를 멈췄어요. 녹화는 {}에 있어요.", path.file_name().unwrap_or_default().to_string_lossy())
-            } else { "Actions saved".into() })) {
-            self.recordings.previous = self.saved_log.clone().filter(|_| self.switched_file);
+            } else { history::watch::bar::SAVED_HERE.into() })) {
+            let now = self.recordings.moved_to.take();
+            self.recordings.previous = self.recordings.saved.as_ref().filter(|_| self.switched_file)
+                .map(|s| history::watch::bar::Previous { path: s.path.clone(), id, now });
             self.switched_file = false;
-            self.note = Some((note, now));
+            self.note = Some((note, at));
         }
     }
 }

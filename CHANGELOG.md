@@ -1,5 +1,16 @@
 # 변경 사항
 
+## v0.137.0 — 2026-12-28
+
+- The bottom bar shows how many recordings the open file has. Click `Watch` to play the newest one. Point at it to see its number, start time and length. Files on a server show neither.
+- Click `Recordings` to see all recordings of this file in a list above the bar, with date and length. Click one to play it. Old logs in Downloads are folded at the bottom. `View → Watch a recording…` opens the same list.
+- The first recording is now number 1 and every recording keeps its number. In commands `--recording 1` used to mean the newest. Leave `--recording` out to get the newest.
+- After you stop recording, `Watch` turns white for 12 seconds and a note says where the recording is. If Save As ended the recording, `Watch` still plays it from the old file and the list shows that file too.
+- A replay shows the bar and the list as they were while you recorded. Recordings from older versions show neither.
+- Settings, Hotkey and other floating windows now lie above the layout tabs. Their titles and close buttons stay free.
+- In a narrow window the bottom bar drops the file name and small details first. Its texts no longer run into the version.
+- `--send PID --state` lists the recordings of the active file with number, start, length and whether the end is missing.
+
 ## v0.136.0 — 2026-12-27
 
 - Turn on Joint Bars in Anatomy to see how fast each hip, knee and ankle turns. A full bar means 800 degrees per second. A dashed line points to the farther leg.

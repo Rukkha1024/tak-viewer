@@ -5,7 +5,8 @@ use crate::ui::action_queue::widget_source;
 use egui_dock::DockArea;
 
 pub(super) fn layout_strip_layer() -> egui::LayerId {
-    egui::LayerId::new(egui::Order::Foreground, egui::Id::new("whole_layout_strip"))
+    // Dock chrome belongs below every floating window, even when a tab gets focus.
+    egui::LayerId::new(egui::Order::Background, egui::Id::new("whole_layout_strip"))
 }
 
 /// Draws each pane inside its dock tab (the layout itself is in `ui/dock.rs`).
@@ -802,6 +803,7 @@ impl TakViewerApp {
             self.remote.manager.finish_progress_frame(minimized || opening);
         }
         self.finish_launch_frame(ctx);
+        self.poll_recordings(ctx);
         self.publish_window(ctx);
         if !self.painted_markers.is_empty() { ctx.request_repaint(); }
         if let Some(drag) = self.orbit.as_mut() {

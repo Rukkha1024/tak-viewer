@@ -6,8 +6,8 @@ use super::comment::SAVED_NOTE_S;
 
 /// Height of the status bar at the bottom of the window.
 const STATUS_H: f32 = 22.0;
-/// Kept free for the version text at its right end.
-const VERSION_ROOM: f32 = 130.0;
+/// Most that a note keeps free by taking the place of the file name and numbers.
+const NOTE_ROOM: f32 = 240.0;
 
 /// The note after a delete, undo or redo stays this long in the status bar (seconds).
 pub(super) const CHANGE_NOTE_S: f64 = 4.0;
@@ -57,7 +57,6 @@ impl TakViewerApp {
     }
 
     pub(super) fn menu_bar(&mut self, ctx: &egui::Context) {
-        self.action_log.recordings.show(ctx);
         let frame = egui::Frame::side_top_panel(&ctx.style()).fill(theme::MENU_BG);
         egui::TopBottomPanel::top("menu").frame(frame).show(ctx, |ui| {
             if self.dirty_prompt.is_some() { ui.disable(); }
@@ -212,8 +211,8 @@ impl TakViewerApp {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     let watch = ui.button("Watch a recording…");
                     if watch.clicked() {
-                        let file = self.view().path().map(Path::to_owned);
-                        self.action_log.recordings.open(ctx, widget_source(&watch, Via::Menu), file);
+                        self.log_action_from(widget_source(&watch, Via::Menu), "menu", "Watch a recording", || serde_json::json!({"menu": "View"}));
+                        self.action_log.recordings.open(ctx);
                         ui.close_menu();
                     }
                     let mut recording = self.action_log.elapsed().is_some();
@@ -355,39 +354,59 @@ impl TakViewerApp {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 let text = |s: String| RichText::new(s).size(12.0).color(theme::STATUS_TEXT);
-                if let Some(path) = &self.action_log.saved_log {
-                    let list = &self.action_log.recordings;
-                    let open = list.previous.is_some() || self.live_views().any(|v| v.target().is_some_and(|p| list.matches(path, p)));
-                    if !open || ui.button("Watch").clicked() {
-                        if open { history::watch::launch(path, self.action_log.saved_id.clone()); }
-                        self.action_log.saved_log = None;
-                        self.action_log.saved_id = None;
-                    }
-                }
-                if let Some((note, since)) = &self.action_log.note {
-                    const NOTE_S: f64 = 12.0;
-                    if now - since < NOTE_S {
-                        ui.label(text(note.clone()).strong()).on_hover_text(note);
-                        ctx.request_repaint_after(Duration::from_secs_f64(NOTE_S - (now - since) + 0.05));
-                    }
-                }
-                if self.updater.updating(self.update_preview()) {
+                // In a narrow window the file name and numbers go first, then warnings and Comments,
+                // last the recordings. Nothing is cut or drawn over the version.
+                let end = ui.max_rect().right();
+                let version = format!("TAK Viewer v{}", crate::platform::version::VERSION);
+                let wide = |ui: &egui::Ui, s: &str| ui.painter().layout_no_wrap(s.to_owned(), egui::FontId::proportional(12.0), theme::STATUS_TEXT).size().x + 16.0;
+                let warnings = self.views[self.active].data.as_ref().filter(|d| !d.take.warnings.is_empty())
+                    .map(|d| format!("⚠ Warnings {}", d.take.warnings.len()));
+                let comments = self.comment_status(self.active, now);
+                let room = |ui: &egui::Ui, s: &Option<String>| s.as_ref().map_or(0.0, |s| wide(ui, s));
+                let comment_text = comments.as_ref().map(|(s, _, warn)| if *warn { format!("⚠ {s}") } else { s.clone() });
+                let recording_note = self.recording_note();
+                let notes = [
+                    recording_note.as_ref().filter(|n| now - n.1 < history::watch::bar::SAVED_S),
+                    self.takm_note.as_ref().filter(|n| now - n.1 < takm_save::NOTE_S),
+                    self.ssh_note.as_ref().filter(|n| now - n.1 < 8.0),
+                ];
+                let note_room = notes.iter().flatten().map(|n| wide(ui, &n.0).min(NOTE_ROOM)).fold(0.0, f32::max);
+                let shown = self.shown_recordings(now);
+                let recordings = self.recording_room(ui, &shown);
+                let after_warnings = recordings + note_room + room(ui, &comment_text);
+                let keep = after_warnings + room(ui, &warnings);
+                let version_room = if ui.cursor().left() + keep + wide(ui, &version) <= end { wide(ui, &version) } else { 0.0 };
+                let right = end - version_room;
+                let fits = |ui: &egui::Ui, s: &str, keep: f32| ui.cursor().left() + wide(ui, s) + keep <= right;
+                // A note takes the space that is left. egui shows a cut one in full on hover.
+                let note_label = |ui: &mut egui::Ui, s: &str, strong: bool| {
+                    let room = right - ui.cursor().left();
+                    if room < 40.0 { return None; }
+                    let line = if strong { text(s.to_owned()).strong() } else { text(s.to_owned()) };
+                    Some(ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(egui::Label::new(line).truncate())
+                    }).inner)
+                };
+                if self.updater.updating(self.update_preview()) && fits(ui, "Updating…", keep) {
                     ui.label(text("Updating…".into()).strong());
                 }
                 if !self.ssh_status(ui) {
                 match &self.views[self.active].data {
                     Some(d) => {
                         let open = self.open_views();
-                        ui.label(text(self.view_label(self.active, &open).unwrap_or_else(|| d.file_name())).strong());
+                        let name = self.view_label(self.active, &open).unwrap_or_else(|| d.file_name());
+                        if fits(ui, &name, keep) { ui.label(text(name).strong()); }
                         if let Some(state) = self.view().take_progress() {
-                            ui.label(text(state.label().into_owned()));
+                            if fits(ui, &state.label(), keep) { ui.label(text(state.label().into_owned())); }
                         }
-                        ui.label(text(format!("{} Hz", tak_core::summary::rate_text(d.take.frame_rate))));
-                        if (d.unit_scale - 1.0).abs() > f32::EPSILON {
+                        let rate = format!("{} Hz", tak_core::summary::rate_text(d.take.frame_rate));
+                        if fits(ui, &rate, keep) { ui.label(text(rate)); }
+                        if (d.unit_scale - 1.0).abs() > f32::EPSILON && fits(ui, "Scale: mm to m", keep) {
                             ui.label(text("Scale: mm to m".to_owned()));
                         }
-                        if !d.take.warnings.is_empty() {
-                            let warn = egui::Label::new(text(format!("⚠ Warnings {}", d.take.warnings.len())).strong()).sense(egui::Sense::click());
+                        if let Some(s) = warnings.filter(|s| fits(ui, s, after_warnings)) {
+                            let warn = egui::Label::new(text(s).strong()).sense(egui::Sense::click());
                             let item = ui.add(warn).on_hover_text("Show read warnings").on_hover_cursor(egui::CursorIcon::PointingHand);
                             if item.clicked() {
                                 self.log_action_from(widget_source(&item, Via::Button), "warnings", "Show read warnings", || serde_json::Value::Null);
@@ -395,8 +414,8 @@ impl TakViewerApp {
                             }
                         }
                         // Comments of this file, and how saving them went.
-                        if let Some((s, tip, warn)) = self.comment_status(self.active, now) {
-                            let label = if warn { text(format!("⚠ {s}")).strong() } else { text(s) };
+                        if let Some(((_, tip, warn), s)) = comments.zip(comment_text).filter(|((_, _, warn), s)| fits(ui, s, recordings + if *warn { 0.0 } else { note_room })) {
+                            let label = if warn { text(s).strong() } else { text(s) };
                             let item = ui.add(egui::Label::new(label).sense(egui::Sense::click())).on_hover_text(format!("{tip}\nClick to show Comments.")).on_hover_cursor(egui::CursorIcon::PointingHand);
                             if item.clicked() {
                                 self.log_action_from(widget_source(&item, Via::Button), "comments", "Show Comments", || serde_json::Value::Null);
@@ -410,60 +429,65 @@ impl TakViewerApp {
                         }
                     }
                     None => {
-                        ui.label(text("Open a take to see its details.".to_owned()));
+                        let hint = "Open a take to see its details.";
+                        if fits(ui, hint, keep) { ui.label(text(hint.to_owned())); }
                     }
                 }
                 }
+                self.recording_buttons(ui, &shown, right, now);
+                if let Some((note, since)) = &recording_note {
+                    let left = history::watch::bar::SAVED_S - (now - since);
+                    if left > 0.0 {
+                        note_label(ui, note, true);
+                        ctx.request_repaint_after(Duration::from_secs_f64(left + 0.05));
+                    }
+                }
                 if let Some((note, t)) = &self.history.note {
                     if now - t < CHANGE_NOTE_S {
-                        ui.label(text(note.clone()));
+                        note_label(ui, note, false);
                         ctx.request_repaint_after(Duration::from_secs_f64(CHANGE_NOTE_S - (now - t) + 0.05));
                     }
                 }
                 if let Some(status) = self.view().preview_status() {
-                    ui.label(text(status.to_owned()).strong());
+                    note_label(ui, status, true);
                 }
                 if let Some((note, t)) = &self.ssh_note {
                     if now - t < 8.0 && self.view().remote_warning.as_ref() != Some(note) {
-                        ui.label(text(note.clone()).strong());
+                        note_label(ui, note, true);
                         ctx.request_repaint_after(Duration::from_secs_f64(8.0 - (now - t) + 0.05));
                     }
                 }
                 // "`.takm`으로 저장" running, then its result; or why a TAK takes no Comment.
                 if let Some(w) = self.takm_working().or_else(|| self.c3d_working()) {
-                    ui.label(text(w).strong());
+                    note_label(ui, &w, true);
                 } else if let Some((note, t)) = &self.takm_note {
                     if now - t < takm_save::NOTE_S {
-                        // Ends before the version text. egui shows a cut line in full on hover.
-                        let room = (ui.available_width() - VERSION_ROOM).max(80.0);
-                        let line = ui.scope(|ui| {
-                            ui.set_max_width(room);
-                            ui.add(egui::Label::new(text(note.clone()).strong()).truncate())
-                        }).inner;
-                        if let Some((_, detail)) = self.note_detail.as_ref().filter(|(of, _)| of == note) {
+                        let line = note_label(ui, note, true);
+                        if let Some((line, (_, detail))) = line.zip(self.note_detail.as_ref().filter(|(of, _)| of == note)) {
                             line.on_hover_text(detail);
                         }
                         ctx.request_repaint_after(Duration::from_secs_f64(takm_save::NOTE_S - (now - t) + 0.05));
                     }
                 }
                 if let Some(status) = self.pattern_status() {
-                    ui.label(text(status.to_owned()));
+                    note_label(ui, status, false);
                 }
                 // Why a file could not be laid over a view, for a few seconds.
                 if let Some((note, t)) = &self.overlay_note {
                     if now - t < overlay::NOTE_S {
-                        ui.label(text(note.clone()).strong());
+                        note_label(ui, note, true);
                         ctx.request_repaint_after(Duration::from_secs_f64(overlay::NOTE_S - (now - t) + 0.05));
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(text(format!("TAK Viewer v{}", crate::platform::version::VERSION)));
-                });
+                if version_room > 0.0 && ui.cursor().left() - 16.0 <= right {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text(version)));
+                }
             });
         });
         if let Some(regions) = &mut self.shot_regions {
             regions.record("footer", footer.response.rect);
         }
+        self.recording_list(ctx, footer.response.rect);
         let requested = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("ssh_open_comments"))).unwrap_or(false);
         if let Some(source) = open_comments.or_else(|| requested.then(|| self.action_source())) {
             self.remember_app_source("layout", source);

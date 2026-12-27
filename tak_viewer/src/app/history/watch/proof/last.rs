@@ -149,24 +149,20 @@ fn last_list_and_button() {
     for ext in ["tak","C3D","takm"] {
         assert_eq!(recording_file(file.with_extension(ext)), Some(file.clone()));
     }
-    let mut list = Recordings::default();
-    list.open(&ctx, crate::model::action_source::unknown_source(), Some(file.with_extension("c3d")));
-    list.rows = list.pending.take().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
-    let row = &list.rows[0];
-    assert_eq!(row.0,file);
-    assert_eq!(row.2.as_deref(),Some(tak_core::takm::actions::list(&file).unwrap()[0].id.as_str()));
-    assert!(row.1.contains(" · 20"), "{}",row.1);
-    run.app.action_log.saved_log = Some(file);
-    run.app.action_log.note = Some(("Actions saved".into(), 0.));
+    assert!(super::final_store::wait(&mut run, "row", |a| a.active_recordings().is_some_and(|r| r.len() == 1)));
+    let row = &run.app.active_recordings().unwrap()[0];
+    assert_eq!(row.id, tak_core::takm::actions::list(&file).unwrap()[0].id);
+    assert!(start_time(row.start_ms).starts_with("20"), "{}", start_time(row.start_ms));
+    const NOTE: &str = "녹화를 이 파일에 저장했어요.";
+    run.app.action_log.recordings.saved = Some(bar::Saved { path: file, id: None, at: 0. });
+    run.app.action_log.note = Some((NOTE.into(), 0.));
     let out = ctx.run(egui::RawInput { time:Some(60.), ..Default::default() }, |c| run.app.status_bar(c));
     assert!(texts(&out).iter().any(|t| t == "Watch"));
-    assert!(!texts(&out).iter().any(|t| t == "Actions saved"));
+    assert!(!texts(&out).iter().any(|t| t == NOTE));
     run.app.toggle_action_log(&ctx);
-    assert!(run.app.action_log.saved_log.is_none());
-    let saved = finish(&mut run);
-    run.app.action_log.saved_log = Some(saved);
+    assert!(run.app.action_log.recordings.saved.is_none());
+    finish(&mut run);
     run.app.close_view(0);
     let out = ctx.run(egui::RawInput::default(), |c| run.app.status_bar(c));
-    assert!(!texts(&out).iter().any(|t| t == "Watch"));
-    assert!(run.app.action_log.saved_log.is_none());
+    assert!(!texts(&out).iter().any(|t| t == "Watch" || t.starts_with("Recordings")));
 }

@@ -1,4 +1,4 @@
-//! One-based, newest first. A stable id pins a chooser or status-bar selection.
+//! The oldest recording is 1 and keeps that number. Without a choice take the newest. A stable id pins a chooser or status-bar selection.
 use std::{io::Read, path::Path};
 use tak_core::takm::{actions, is_takm_path};
 
@@ -12,11 +12,19 @@ pub(crate) fn open(path: &Path, choice: Option<&str>) -> Result<(Box<dyn Read>, 
         return Ok((Box::new(std::fs::File::open(path).map_err(|e| e.to_string())?), None));
     }
     let list = actions::list(path).map_err(|e| e.to_string())?;
-    let choice = choice.unwrap_or("1");
-    let info = if let Some(id) = choice.strip_prefix("id=") {
-        list.iter().find(|i| i.id == id)
-    } else {
-        choice.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| list.get(n))
-    }.ok_or("선택한 녹화가 없어요.")?;
+    let info = match choice {
+        None => list.first(),
+        Some(choice) => match choice.strip_prefix("id=") {
+            Some(id) => list.iter().find(|i| i.id == id),
+            None => list.iter().find(|i| choice.parse() == Ok(i.number)),
+        },
+    }.ok_or_else(|| missing(&list))?;
     Ok((Box::new(actions::reader(path, &info.id).map_err(|e| e.to_string())?), Some(info.id.clone())))
+}
+
+/// The numbers that can be asked for, after a script used one that is not there.
+fn missing(list: &[actions::Info]) -> String {
+    if list.is_empty() { return "이 파일에는 녹화가 없어요.".into(); }
+    let numbers: Vec<_> = list.iter().rev().map(|i| i.number.to_string()).collect();
+    format!("선택한 녹화가 없어요. 이 파일에 있는 녹화 번호는 {}이에요.", numbers.join(", "))
 }

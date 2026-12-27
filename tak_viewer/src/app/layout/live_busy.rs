@@ -60,7 +60,6 @@ impl TakViewerApp {
             // are part of the workspace. egui_dock 0.14 names each floating surface by index.
             || ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| match layer.order {
                 egui::Order::Background => false,
-                egui::Order::Foreground => *layer != crate::app::frame::layout_strip_layer(),
                 egui::Order::Middle => !self.dock.iter_surfaces().enumerate().any(|(i, surface)| {
                     matches!(surface, egui_dock::Surface::Window(..))
                         && layer.id == egui::Id::new(format!("window {:?}", egui_dock::SurfaceIndex(i)))

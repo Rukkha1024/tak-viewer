@@ -357,6 +357,7 @@ fn last_close_dirty_dialog_cancel_and_discard_work_for_all_three_entry_points() 
         assert_eq!(app.history.actions.len(), before);
         let out = frame_with(&ctx, &mut app, vec![]);
         let cancel = text_rects(&out, "Cancel")[0].center();
+        assert_window_above_strip(&ctx, "Unsaved changes");
         click_at(&ctx, &mut app, cancel);
         assert!(app.dirty_prompt.is_none());
         assert_eq!(app.open_views(), vec![0]);

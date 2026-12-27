@@ -794,7 +794,6 @@ fn action_jobs_keep_their_request() {
         ("app/overlay/dirty.rs", vec![("OverlayDirty", "source")]),
         ("app/layout/agent/navigation.rs", vec![("LiveOpen", "origin")]),
         ("app/history/action_log.rs", vec![("ActionLog", "save_previews")]),
-        ("app/history/watch.rs", vec![("Recordings", "source")]),
         ("app/ssh.rs", vec![("RemoteRead", "request"), ("RemoteWriteJob", "request")]),
         ("model/views.rs", vec![("View", "fit_source"), ("View", "open_request")]),
         ("model/views/overlay.rs", vec![("OverlayLoad", "request")]),
@@ -813,7 +812,9 @@ fn action_jobs_keep_their_request() {
         ("app/files/progress.rs", "Work"), // Job.request
         ("app/files/takm.rs", "Phase"), // Job.request
         ("app/history/action_log_writer.rs", "Writer"),
+        ("app/history/watch/bar.rs", "OldLogs"), // Reads rows for the open list. The click is logged at once.
         ("app/history/watch.rs", "Window"), // Standalone player reads the log before drawing.
+        ("app/history/watch/catalog.rs", "Worker"), // Passive file cache, no user action.
         ("app/history/watch/strip.rs", "Strip"), // Idle replay thumbnails only.
         ("app/history/watch/saves.rs", "Writer"), // Standalone replay snapshots. Never a viewer command.
         ("app/layout/agent/navigation.rs", "Source"), // LiveOpen.origin

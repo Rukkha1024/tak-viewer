@@ -187,6 +187,7 @@ fn the_title_stays_below_the_tab_row_in_a_low_viewer() {
     let out = last.unwrap();
     let strip = ctx.memory(|m| m.area_rect(egui::Id::new("whole_layout_strip"))).expect("the tab row");
     let window = ctx.memory(|m| m.area_rect(egui::Id::new("c3d export"))).expect("the window");
+    assert_window_above_strip(&ctx, "c3d export");
     assert!(window.top() >= strip.top() + layout_tabs::TAB_STRIP_HEIGHT && window.bottom() <= 480.0, "{window:?} {strip:?}");
     assert!(text_rects(&out, "Export")[0].bottom() < window.bottom());
 }

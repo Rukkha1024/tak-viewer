@@ -77,6 +77,7 @@ type Rows = &'static [(&'static str, &'static str)];
 
 const SECTIONS: &[(&str, Rows)] = &[
     ("Action Log", &[
+        ("Watch / Recordings", "Play the newest recording / see the list above the bar."),
         ("View → Record my actions", "Save actions inside the active TAKM. TAK and C3D convert first."),
     ]),
     ("3D View", &[

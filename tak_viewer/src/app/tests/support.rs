@@ -162,6 +162,13 @@ pub(super) fn place_of(app: &TakViewerApp, pane: Pane) -> egui::Rect {
     app.dock.main_surface()[node].rect().expect("a place")
 }
 
+pub(super) fn assert_window_above_strip(ctx: &egui::Context, key: &str) {
+    let strip = frame::layout_strip_layer();
+    let window = egui::LayerId::new(egui::Order::Middle, egui::Id::new(key));
+    assert!(ctx.memory(|m| m.layer_ids().filter(|l| *l == strip || *l == window)
+        .eq([strip, window])), "{key}");
+}
+
 /// One frame with these input events; returns what was painted.
 pub(super) fn frame_with(ctx: &egui::Context, app: &mut TakViewerApp, events: Vec<egui::Event>) -> egui::FullOutput {
     let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 960.0));

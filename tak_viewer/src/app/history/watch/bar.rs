@@ -1,0 +1,518 @@
+//! `Recordings N` and `Watch` in the status bar, and the list above them.
+use super::*;
+use crate::model::action_source::{ActionSource, Via};
+use crate::ui::action_queue::widget_source;
+use crate::ui::explorer::{chevron, ACTIVE_SEL_BG, BUTTON_BG};
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
+
+/// White `Watch` and its note after a stop (seconds).
+pub(in crate::app) const SAVED_S: f64 = 12.;
+pub(in crate::app) const SAVED_HERE: &str = "녹화를 이 파일에 저장했어요.";
+/// Old Downloads logs start folded.
+const OLD_LOGS_OPEN: bool = false;
+
+/// White at 20 %. `from_white_alpha` is brighter.
+const OPEN: Color32 = Color32::from_rgba_premultiplied(51, 51, 51, 51);
+const WIDTH: f32 = 420.;
+const ROW: f32 = 24.;
+const HEAD: f32 = 22.;
+const LINE: f32 = 9.;
+const EMPTY: f32 = 50.;
+/// Border and padding on each side of the list.
+const EDGE: f32 = 7.;
+/// The menu and the layout tabs stay free.
+const TOP_FREE: f32 = 80.;
+
+/// A recording that just reached its file.
+pub(in crate::app) struct Saved { pub path: PathBuf, pub id: Option<String>, pub at: f64 }
+
+/// The recorded file after the window moved on. `now` is the Save As name.
+pub(in crate::app) struct Previous { pub path: PathBuf, pub id: Option<String>, pub now: Option<PathBuf> }
+
+#[derive(Default)]
+pub(in crate::app) struct List {
+    pub(in crate::app) open: bool,
+    pub(in crate::app) old_open: bool,
+    /// Opened in this frame. Its click is not a click outside.
+    fresh: bool,
+    pending: Option<OldLogs>,
+    pub(super) previous: Vec<Row>,
+    pub(super) logs: Option<Vec<Row>>,
+    button: Option<Rect>,
+    left: f32,
+    scroll: f32,
+    #[cfg(test)]
+    pub(super) rect: Option<Rect>,
+    /// Read in place of Downloads.
+    #[cfg(test)]
+    pub(super) root: Option<PathBuf>,
+}
+
+/// Files read for the list. Only the click that opened it is an action.
+struct OldLogs(Receiver<(Vec<Row>, Vec<Row>)>);
+
+/// What a row plays, with its name when the list cannot make it from the number.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Row { pub path: PathBuf, pub id: Option<String>, pub name: String, pub line: Line }
+
+/// The numbers of a row: recording (0 for an old log), local start as digits, milliseconds, cut off.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(in crate::app) struct Line(usize, u64, u64, bool);
+
+impl Line {
+    fn of(r: &RecordingInfo) -> Self { Self(r.number, r.start, r.elapsed_ms, !r.complete) }
+    fn name(&self) -> String { format!("Recording {}", self.0) }
+}
+
+/// What the status bar and the list show. Kept with each recorded screen and drawn from it in the
+/// replay. Numbers only: names of other files stay out of a recording.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(in crate::app) struct Shown {
+    count: Option<usize>,
+    /// `Watch` is there. True while it is white.
+    watch: Option<bool>,
+    list: Option<ShownList>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ShownList {
+    file: ShownFile,
+    /// Row that `Watch` plays.
+    newest: Option<usize>,
+    previous: Vec<Line>,
+    old: Option<usize>,
+    old_open: bool,
+    /// Old logs, only while they are unfolded.
+    logs: Vec<Line>,
+    scroll: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum ShownFile { None, Reading, Failed(catalog::Trouble), Rows(Vec<Line>) }
+
+impl Shown {
+    /// Names of other files that the replay leaves blank.
+    pub(super) fn has_other_names(&self) -> bool {
+        self.list.as_ref().is_some_and(|l| !l.previous.is_empty() || !l.logs.is_empty())
+    }
+}
+
+/// Rounded up, so a short recording never reads 00:00.
+pub(super) fn length(ms: u64) -> String {
+    let s = ms.div_ceil(1000);
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// `20260102-030405_walk_01` → name and start. Other names stay as they are.
+pub(super) fn log_name(dir: &str) -> (String, u64) {
+    let digits = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let parts = dir.split_once('_').and_then(|(stamp, name)| Some((stamp.split_once('-')?, name)));
+    match parts {
+        Some(((d, t), name)) if digits(d, 8) && digits(t, 6) && !name.is_empty() =>
+            (name.into(), format!("{d}{}", &t[..4]).parse().unwrap_or(0)),
+        _ => (dir.into(), 0),
+    }
+}
+
+pub(super) fn old_logs(root: Option<PathBuf>) -> Vec<Row> {
+    let mut dirs: Vec<_> = root.and_then(|p| p.read_dir().ok()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    dirs.sort_unstable_by(|a, b| b.cmp(a));
+    dirs.into_iter().filter_map(|dir| {
+        let path = dir.join("actions.jsonl");
+        let ms = timeline::length(&path)?;
+        let (name, start) = log_name(&dir.file_name()?.to_string_lossy());
+        Some(Row { line: Line(0, start, ms, dir.join("incomplete").exists()), path, id: None, name })
+    }).collect()
+}
+
+/// Play triangle, 8 × 10.
+fn play_mark(p: &egui::Painter, left: egui::Pos2, color: Color32) {
+    p.add(egui::Shape::convex_polygon(vec![left + vec2(0., -5.), left + vec2(8., 0.), left + vec2(0., 5.)], color, Stroke::NONE));
+}
+
+fn width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter().layout_no_wrap(text.into(), FontId::proportional(12.), Color32::WHITE).size().x
+}
+
+impl Recordings {
+    pub(in crate::app) fn open(&mut self, ctx: &egui::Context) {
+        let list = &mut self.list;
+        list.open = true;
+        list.fresh = true;
+        list.old_open = OLD_LOGS_OPEN;
+        list.scroll = 0.;
+        drop_later(Some((std::mem::take(&mut list.previous), list.logs.take())));
+        let previous = self.previous.as_ref().map(|p| p.path.clone());
+        #[cfg(test)]
+        let root = list.root.clone();
+        #[cfg(not(test))]
+        let root: Option<PathBuf> = None;
+        let (tx, rx) = channel();
+        list.pending = Some(OldLogs(rx));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let rows = previous.and_then(|path| Some(catalog::read(&path).ok()?.iter()
+                .map(|r| Row { path: path.clone(), id: Some(r.id.clone()), name: String::new(), line: Line::of(r) }).collect()));
+            let _ = tx.send((rows.unwrap_or_default(), old_logs(root.or_else(action_log_writer::recordings_dir))));
+            ctx.request_repaint();
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Hash)]
+enum Part { File, Previous, Logs }
+
+enum Item { Head(String), Row(Part, usize, Line, bool), Empty([&'static str; 2]), Line, Fold(String), Choose }
+
+impl Item {
+    fn height(&self) -> f32 {
+        match self {
+            Item::Head(_) | Item::Fold(_) => HEAD,
+            Item::Row(..) | Item::Choose => ROW,
+            Item::Empty(_) => EMPTY,
+            Item::Line => LINE,
+        }
+    }
+}
+
+enum Pick { Play(Part, usize, ActionSource), Fold(ActionSource), Choose(ActionSource) }
+
+/// What a click on `Watch` plays.
+pub(super) struct Newest { pub path: PathBuf, pub id: Option<String>, pub tip: String }
+
+impl ShownList {
+    fn items(&self, previous: &str) -> Vec<Item> {
+        let mut items = Vec::new();
+        match &self.file {
+            ShownFile::None => if self.previous.is_empty() {
+                items.extend([Item::Empty(["여기에 녹화가 없어요.", "녹화한 .takm 파일을 열어 주세요."]), Item::Line]);
+            },
+            ShownFile::Reading => items.extend([Item::Head("THIS FILE".into()), Item::Empty(["녹화를 읽고 있어요.", ""]), Item::Line]),
+            ShownFile::Failed(why) => items.extend([Item::Head("THIS FILE".into()), Item::Empty(["녹화를 읽을 수 없어요.", why.text()]), Item::Line]),
+            ShownFile::Rows(rows) => {
+                items.push(Item::Head(format!("THIS FILE ({})", rows.len())));
+                if rows.is_empty() { items.push(Item::Empty(["이 파일에는 녹화가 없어요.", "View → Record my actions를 누르면 녹화를 시작해요."])); }
+                items.extend(rows.iter().enumerate().map(|(n, line)| Item::Row(Part::File, n, *line, !self.old_open && self.newest == Some(n))));
+                items.push(Item::Line);
+            }
+        }
+        if !self.previous.is_empty() {
+            let name = if previous.is_empty() { String::new() } else { format!(" · {previous}") };
+            items.push(Item::Head(format!("PREVIOUS FILE ({}){name}", self.previous.len())));
+            items.extend(self.previous.iter().enumerate().map(|(n, line)| Item::Row(Part::Previous, n, *line, false)));
+            items.push(Item::Line);
+        }
+        items.push(Item::Fold(self.old.map_or("OLD LOGS IN DOWNLOADS".into(), |n| format!("OLD LOGS IN DOWNLOADS ({n})"))));
+        if self.old_open {
+            items.extend(self.logs.iter().enumerate().map(|(n, line)| Item::Row(Part::Logs, n, *line, false)));
+            items.push(Item::Choose);
+        }
+        items
+    }
+}
+
+impl TakViewerApp {
+    /// TAKM of the open local file.
+    fn recordings_path(&self) -> Option<PathBuf> {
+        let view = self.view();
+        if view.remote.is_some() || !layout::live_view::ready(view) { return None; }
+        recording_file(view.path()?.to_owned())
+    }
+
+    /// Newest first. Leaves out the one still being recorded.
+    fn finished_recordings(&self) -> Option<Vec<&RecordingInfo>> {
+        let running = self.action_log.running_ids();
+        let settling = self.action_log.recordings.settling.as_ref();
+        Some(self.active_recordings()?.iter().filter(|r| !running.contains(&r.id) && settling != Some(&r.id)).collect())
+    }
+
+    /// The newest finished recording. A cut one only when the file has no other, since another window
+    /// can still be recording it. After Save As ended a recording, the one in the old file until the
+    /// new file has a later one: until then it only has copies.
+    pub(super) fn newest_recording(&self) -> Option<Newest> {
+        let old = self.action_log.recordings.previous.as_ref().filter(|p| p.now.is_some() && p.now.as_deref() == self.view().path());
+        let rows = self.finished_recordings()?;
+        // An id begins with the start time.
+        let later = |r: &RecordingInfo| old.and_then(|p| p.id.as_ref()).is_none_or(|id| r.id > *id);
+        let whole = rows.iter().find(|r| r.complete && later(r));
+        if let Some(r) = whole.or(rows.first().filter(|_| old.is_none())) {
+            let cut = if r.complete { "" } else { CUT };
+            let tip = [format!("Recording {}", r.number), stamp_text(r.start), length(r.elapsed_ms), cut.into()];
+            return Some(Newest { path: self.recordings_path()?, id: Some(r.id.clone()), tip: dots(tip) });
+        }
+        let old = old?;
+        let start = old.id.as_ref().and_then(|id| u64::from_str_radix(id.get(..16)?, 16).ok()).map_or(String::new(), start_time);
+        let name = old.path.file_name()?.to_string_lossy().into_owned();
+        Some(Newest { path: old.path.clone(), id: old.id.clone(), tip: dots([name, start]) })
+    }
+
+    /// What is on the screen now, or was on the recorded one.
+    pub(in crate::app) fn shown_recordings(&self, now: f64) -> Shown {
+        let recordings = &self.action_log.recordings;
+        if let Some(shown) = &recordings.replay { return shown.clone(); }
+        let rows = self.finished_recordings();
+        let newest = self.newest_recording();
+        let watch = newest.as_ref().map(|n| self.saved_left(n, now) > 0.);
+        let live = &recordings.list;
+        let list = live.open.then(|| {
+            let path = self.recordings_path();
+            let next = newest.as_ref().filter(|n| Some(&n.path) == path.as_ref()).and_then(|n| n.id.as_ref());
+            let lines = |rows: &[Row]| rows.iter().map(|r| r.line).collect::<Vec<_>>();
+            let other = recordings.previous.as_ref().is_some_and(|p| !path.as_ref().is_some_and(|now| recordings.matches(&p.path, now)));
+            ShownList {
+                newest: rows.as_ref().and_then(|rows| rows.iter().position(|r| Some(&r.id) == next)),
+                file: match (&rows, self.active_rows()) {
+                    _ if path.is_none() => ShownFile::None,
+                    (Some(rows), _) => ShownFile::Rows(rows.iter().map(|r| Line::of(r)).collect()),
+                    (None, Some(Err(why))) => ShownFile::Failed(why),
+                    (None, _) => ShownFile::Reading,
+                },
+                previous: if other { lines(&live.previous) } else { Vec::new() },
+                old: live.logs.as_ref().map(Vec::len),
+                old_open: live.old_open,
+                logs: if live.old_open { live.logs.as_deref().map(lines).unwrap_or_default() } else { Vec::new() },
+                scroll: live.scroll,
+            }
+        });
+        Shown { count: rows.map(|r| r.len()), watch, list }
+    }
+
+    /// Seconds that `Watch` stays white: it plays what this window just saved.
+    fn saved_left(&self, newest: &Newest, now: f64) -> f64 {
+        let recordings = &self.action_log.recordings;
+        recordings.saved.as_ref().filter(|s| s.id.is_some() && s.id == newest.id && recordings.matches(&s.path, &newest.path))
+            .map_or(0., |s| s.at + SAVED_S - now)
+    }
+
+    /// The note after a stop. "This file" only while the recorded file is shown.
+    pub(in crate::app) fn recording_note(&self) -> Option<(String, f64)> {
+        let (note, at) = self.action_log.note.clone()?;
+        let list = &self.action_log.recordings;
+        if list.settling.is_some() { return None; }
+        let saved = list.saved.as_ref().filter(|_| note == SAVED_HERE);
+        let name = saved.filter(|s| !self.recordings_path().is_some_and(|p| list.matches(&s.path, &p)))
+            .and_then(|s| s.path.file_name());
+        Some((name.map_or(note, |n| format!("녹화를 {}에 저장했어요.", n.to_string_lossy())), at))
+    }
+
+    /// Width of both items, for the bar to keep free.
+    pub(in crate::app) fn recording_room(&self, ui: &egui::Ui, shown: &Shown) -> f32 {
+        let Some(count) = shown.count else { return 0. };
+        let count = width(ui, &format!("Recordings {count}")) + 37.;
+        count + if shown.watch.is_some() { width(ui, "Watch") + 30. } else { 0. }
+    }
+
+    pub(in crate::app) fn recording_buttons(&mut self, ui: &mut egui::Ui, shown: &Shown, right: f32, now: f64) {
+        self.action_log.recordings.list.left = ui.cursor().left() - 6.;
+        self.action_log.recordings.list.button = None;
+        let Some(count) = shown.count else { return };
+        let text = format!("Recordings {count}");
+        let w = 6. + width(ui, &text) + 7. + 8. + 6.;
+        if ui.cursor().left() - 6. + w > right { return; }
+        // The padding of the item lies in the space after the one before.
+        ui.add_space(-6.);
+        // Fixed ids: an item that comes or goes before these must not lose a click half done.
+        let (_, r) = ui.allocate_space(vec2(w, ui.max_rect().height()));
+        let item = ui.interact(r, egui::Id::new("recordings_button"), Sense::click());
+        let p = ui.painter();
+        if shown.list.is_some() { p.rect_filled(r, 0., OPEN); }
+        p.text(pos2(r.left() + 6., r.center().y), Align2::LEFT_CENTER, &text, FontId::proportional(12.), theme::STATUS_TEXT);
+        theme::triangle(p, pos2(r.right() - 10., r.center().y), theme::Arrow::Up, theme::STATUS_TEXT);
+        let item = item.on_hover_cursor(egui::CursorIcon::PointingHand);
+        self.action_log.recordings.list.button = Some(r);
+        self.action_log.recordings.list.left = r.left();
+        let live = self.action_log.recordings.replay.is_none();
+        if item.clicked() && live {
+            let open = !self.action_log.recordings.list.open;
+            self.log_action_from(widget_source(&item, Via::Button), "recordings",
+                if open { "Open recordings" } else { "Close recordings" }, || serde_json::json!({"count": count}));
+            if open { self.action_log.recordings.open(ui.ctx()); } else { self.action_log.recordings.list.open = false; }
+        }
+        let Some(white) = shown.watch else { return };
+        let w = 7. + 8. + 4. + width(ui, "Watch") + 7.;
+        if r.right() + 4. + w > right { return; }
+        ui.add_space(4. - ui.spacing().item_spacing.x);
+        let (_, r) = ui.allocate_space(vec2(w, 18.));
+        let item = ui.interact(r, egui::Id::new("watch_button"), Sense::click());
+        let (fill, color) = if white { (Color32::WHITE, BUTTON_BG) } else { (BUTTON_BG, theme::STATUS_TEXT) };
+        let p = ui.painter();
+        p.rect_filled(r, 2., fill);
+        play_mark(p, pos2(r.left() + 7., r.center().y), color);
+        p.text(pos2(r.left() + 19., r.center().y), Align2::LEFT_CENTER, "Watch", FontId::proportional(12.), color);
+        ui.add_space(10. - ui.spacing().item_spacing.x);
+        let Some(newest) = self.newest_recording().filter(|_| live) else { return };
+        let left = self.saved_left(&newest, now);
+        if left > 0. { ui.ctx().request_repaint_after(Duration::from_secs_f64(left + 0.05)); }
+        let item = item.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(newest.tip);
+        if item.clicked() {
+            self.log_action_from(widget_source(&item, Via::Button), "recordings", "Watch newest recording", || serde_json::json!({"id": newest.id}));
+            self.play_recording(newest.path, newest.id);
+        }
+    }
+
+    fn play_recording(&mut self, path: PathBuf, id: Option<String>) {
+        self.action_log.recordings.list.open = false;
+        #[cfg(test)]
+        self.action_log.recordings.played.push((path, id));
+        #[cfg(not(test))]
+        launch(&path, id);
+    }
+
+    /// Above the bar, its left edge on `Recordings N`.
+    pub(in crate::app) fn recording_list(&mut self, ctx: &egui::Context, bar: Rect) {
+        let replay = self.action_log.recordings.replay.is_some();
+        let blocked = self.dirty_prompt.is_some() || self.overlay_prompt().is_some() || self.capture.is_some();
+        let list = &mut self.action_log.recordings.list;
+        #[cfg(test)]
+        { list.rect = None; }
+        if blocked { list.open = false; }
+        if !list.open && !replay { return; }
+        if let Some((previous, logs)) = list.pending.as_ref().and_then(|r| r.0.try_recv().ok()) {
+            list.previous = previous;
+            list.logs = Some(logs);
+            list.pending = None;
+        }
+        let (fresh, button, left) = (std::mem::take(&mut list.fresh), list.button, list.left);
+        let Some(shown) = self.shown_recordings(ctx.input(|i| i.time)).list else { return };
+        let old_open = shown.old_open;
+        let recordings = &self.action_log.recordings;
+        let previous = recordings.previous.as_ref().and_then(|p| p.path.file_name()).unwrap_or_default().to_string_lossy();
+        let items = shown.items(&previous);
+        let name = |part: Part, n: usize, line: &Line| match part {
+            Part::Logs => recordings.list.logs.as_ref().and_then(|l| l.get(n)).map_or(String::new(), |r| r.name.clone()),
+            _ => line.name(),
+        };
+        let screen = ctx.screen_rect();
+        let full = items.iter().map(Item::height).sum::<f32>() + 2. * EDGE;
+        let bottom = bar.top() - 4.;
+        let most = bottom - (screen.top() + TOP_FREE).min(bottom - 3. * ROW).max(screen.top());
+        let size = vec2(WIDTH.min(screen.width() - 8.), full.min(most));
+        let left = left.min(screen.right() - 4. - size.x).max(screen.left() + 4.);
+        let rect = Rect::from_min_size(pos2(left, bottom - size.y), size);
+        let mut pick = None;
+        let mut scroll = 0.;
+        egui::Area::new(egui::Id::new("recording_list")).order(egui::Order::Foreground).fixed_pos(rect.min)
+            .constrain(false).fade_in(false).show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            let p = ui.painter();
+            p.add(ui.style().visuals.popup_shadow.as_shape(rect, 6.));
+            p.rect(rect, 6., theme::PANEL_BG, Stroke::NONE);
+            p.rect_stroke(rect.shrink(0.5), 6., Stroke::new(1.0_f32, theme::TAB_LINE));
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(EDGE)));
+            inside.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            // A bar that shows there is more, also away from the pointer.
+            if full > size.y { inside.spacing_mut().scroll = egui::style::ScrollStyle::thin(); }
+            let mut area = egui::ScrollArea::vertical().id_salt(("recording_rows", old_open)).auto_shrink(false);
+            if replay { area = area.vertical_scroll_offset(shown.scroll); }
+            let out = area.show(&mut inside, |ui| { pick = draw(ui, items, old_open, name); });
+            scroll = out.state.offset.y;
+        });
+        #[cfg(test)]
+        { self.action_log.recordings.list.rect = Some(rect); }
+        if replay { return; }
+        self.action_log.recordings.list.scroll = scroll;
+        let outside = !fresh && ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())
+            .is_some_and(|at| !rect.contains(at) && !button.is_some_and(|b| b.contains(at)));
+        if outside { self.action_log.recordings.list.open = false; }
+        match pick {
+            None => {}
+            Some(Pick::Fold(source)) => {
+                let open = !old_open;
+                self.action_log.recordings.list.old_open = open;
+                self.log_action_from(source, "recordings", "Old logs", || serde_json::json!({"open": open}));
+            }
+            Some(Pick::Play(part, n, source)) => {
+                let list = &self.action_log.recordings.list;
+                let row = |rows: &[Row]| rows.get(n).map(|r| (r.path.clone(), r.id.clone()));
+                let found = match part {
+                    Part::File => self.recordings_path().zip(self.finished_recordings().and_then(|r| Some(Some(r.get(n)?.id.clone())))),
+                    Part::Previous => row(&list.previous),
+                    Part::Logs => list.logs.as_deref().and_then(row),
+                };
+                let Some((path, id)) = found else { return };
+                // Names of other files stay out of the log.
+                self.log_action_from(source, "recordings", "Watch a recording", || serde_json::json!({"id": id}));
+                self.play_recording(path, id);
+            }
+            Some(Pick::Choose(source)) => {
+                self.log_action_from(source, "recordings", "Choose a log", || serde_json::Value::Null);
+                self.action_log.recordings.list.open = false;
+                #[cfg(test)]
+                let path = ctx.data_mut(|d| d.remove_temp::<PathBuf>(egui::Id::new("test_choose_log")));
+                #[cfg(not(test))]
+                let path = rfd::FileDialog::new().add_filter("Recording", &["jsonl"]).pick_file();
+                if let Some(path) = path { self.play_recording(path, None); }
+            }
+        }
+    }
+}
+
+const CUT: &str = "끝이 잘렸어요";
+
+fn dots<const N: usize>(parts: [String; N]) -> String {
+    parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+fn draw(ui: &mut egui::Ui, items: Vec<Item>, old_open: bool, name: impl Fn(Part, usize, &Line) -> String) -> Option<Pick> {
+    let mut pick = None;
+    let w = ui.available_width();
+    // One highlighted row: the one under the pointer, else what `Watch` plays.
+    let pointer = ui.ctx().pointer_latest_pos().filter(|at| ui.clip_rect().contains(*at));
+    let mut y = ui.cursor().top();
+    let over_row = pointer.is_some_and(|at| items.iter().any(|item| {
+        let top = y;
+        y += item.height();
+        matches!(item, Item::Row(..) | Item::Choose) && (top..y).contains(&at.y)
+    }));
+    // Text is laid out only for what is in sight.
+    for item in items {
+        let (_, r) = ui.allocate_space(vec2(w, item.height()));
+        if !ui.is_rect_visible(r) { continue; }
+        let response = match &item {
+            Item::Row(part, n, line, _) => ui.interact(r, egui::Id::new(("recording_row", part, line.0, if line.0 == 0 { *n } else { 0 })), Sense::click()),
+            Item::Fold(_) => ui.interact(r, egui::Id::new("recordings_old_logs"), Sense::click()),
+            Item::Choose => ui.interact(r, egui::Id::new("recordings_choose"), Sense::click()),
+            _ => ui.interact(r, egui::Id::new("recordings_text"), Sense::hover()),
+        };
+        let p = ui.painter();
+        let y = r.center().y;
+        let text = |x: f32, y: f32, s: &str, size: f32, color: Color32, room: f32| {
+            let job = egui::text::LayoutJob::simple_singleline(s.into(), FontId::proportional(size), color);
+            let galley = p.layout_job(theme::one_line(job, room));
+            let end = x + galley.size().x;
+            p.galley(pos2(x, y - galley.size().y / 2.), galley, color);
+            end
+        };
+        match item {
+            Item::Head(s) => { text(r.left() + 8., y, &s, 12., theme::TEXT_DIM, w - 16.); }
+            Item::Line => { p.hline(r.x_range(), y.floor() + 0.5, Stroke::new(1.0_f32, theme::TAB_LINE)); }
+            Item::Empty(lines) => for (n, line) in lines.into_iter().enumerate() {
+                text(r.left() + 8., r.top() + 14. + 20. * n as f32, line, 13., theme::TEXT, w - 16.);
+            },
+            Item::Fold(s) => {
+                chevron(p, pos2(r.left() + 13., y), old_open, theme::TEXT);
+                text(r.left() + 24., y, &s, 12., theme::TEXT_DIM, w - 32.);
+                if response.clicked() { pick = Some(Pick::Fold(widget_source(&response, Via::Button))); }
+            }
+            Item::Choose => {
+                if response.hovered() { p.rect_filled(r, 2., ACTIVE_SEL_BG); }
+                text(r.left() + 26., y, "Choose a log…", 13., if response.hovered() { Color32::WHITE } else { theme::TEXT }, w - 34.);
+                if response.clicked() { pick = Some(Pick::Choose(widget_source(&response, Via::Button))); }
+            }
+            Item::Row(part, n, line, newest) => {
+                let on = response.hovered() || newest && !over_row;
+                let color = |c| if on { Color32::WHITE } else { c };
+                if on { p.rect_filled(r, 2., ACTIVE_SEL_BG); }
+                play_mark(p, pos2(r.left() + 10., y), color(theme::TEXT_DIM));
+                let start = r.right() - 170.;
+                let cut = if line.3 { width(ui, CUT) + 11. } else { 0. };
+                let end = text(r.left() + 26., y, &name(part, n, &line), 13., color(theme::TEXT), start - 10. - cut - r.left() - 26.);
+                if line.3 { text(end + 11., y, CUT, 12., theme::WARN, cut); }
+                text(start, y, &stamp_text(line.1), 12., color(theme::TEXT_DIM), 115.);
+                p.text(pos2(r.right() - 10., y), Align2::RIGHT_CENTER, length(line.2), FontId::proportional(12.), color(theme::TEXT));
+                if response.clicked() { pick = Some(Pick::Play(part, n, widget_source(&response, Via::List))); }
+            }
+        }
+    }
+    pick
+}

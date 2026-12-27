@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 /// Native volume and file number. Two copies may have the same size and modification time.
 #[cfg(unix)]
-pub(crate) fn number(file: &std::fs::File) -> io::Result<(u64, u64)> {
+pub fn number(file: &std::fs::File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))

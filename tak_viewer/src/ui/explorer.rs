@@ -37,13 +37,13 @@ pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
 pub(super) const FG: Color32 = Color32::from_rgb(0xcc, 0xcc, 0xcc);
 pub(super) const FG_DIM: Color32 = Color32::from_rgb(0x8b, 0x8b, 0x8b);
 pub(super) const HOVER_BG: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x2e);
-pub(super) const ACTIVE_SEL_BG: Color32 = Color32::from_rgb(0x04, 0x39, 0x5e);
+pub(crate) const ACTIVE_SEL_BG: Color32 = Color32::from_rgb(0x04, 0x39, 0x5e);
 /// Files open in another 3D view (VS Code inactive selection).
 pub(super) const OTHER_SEL_BG: Color32 = Color32::from_rgb(0x37, 0x37, 0x3d);
 pub(super) const FOCUS_OUTLINE: Color32 = Color32::from_rgb(0x00, 0x7f, 0xd4);
 const INDENT_GUIDE: Color32 = Color32::from_rgb(0x58, 0x58, 0x58);
 pub(super) const ICON_FG: Color32 = Color32::from_rgb(0xc5, 0xc5, 0xc5);
-pub(super) const BUTTON_BG: Color32 = Color32::from_rgb(0x0e, 0x63, 0x9c);
+pub(crate) const BUTTON_BG: Color32 = Color32::from_rgb(0x0e, 0x63, 0x9c);
 const INPUT_BG: Color32 = Color32::from_rgb(0x3c, 0x3c, 0x3c);
 pub(super) const TAK_ICON: Color32 = Color32::from_rgb(0x4f, 0xc1, 0xe9);
 
@@ -462,7 +462,7 @@ fn file_menu(st: &ExplorerState, ws: &Workspace, path: &Path, options: &MenuOpti
         st.clipboard.is_some() && writable, options.overlay, options.beside)
 }
 
-pub(super) fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
+pub(crate) fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
     let pts = if open {
         vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)]
     } else {
