@@ -652,7 +652,7 @@ impl TakViewerApp {
         if self.hold.is_some() && !typing && loose_key(ctx, Key::Escape).is_some() {
             self.hold = None;
         }
-        for (stroke, pressed, repeat) in hold_keys(ctx, typing) {
+        for (stroke, pressed, repeat) in hold_keys(ctx, typing || key_focus::control_has_keys(ctx)) {
             match (pressed, repeat) {
                 (true, false) if self.hold.is_none() && !lost && self.capture.is_none() => {
                     if !self.edit_key_refused(ctx, "Comment") { self.with_source(stroke.source(), |app| app.start_hold(ctx)); }

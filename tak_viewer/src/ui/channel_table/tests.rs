@@ -560,8 +560,10 @@ impl Bench {
         for letter in text.chars() { self.frame(vec![Event::Text(letter.into())]); }
     }
 
+    /// A text on screen. `L` and `R` stand only in the head line: 0 is the letter, from 1 on the box of that side in a row.
     fn at(&mut self, text: &str, nth: usize) -> egui::Pos2 {
         let out = self.frame(vec![]);
+        if let (Some(side), 1..) = (SIDES.iter().position(|s| *s == text), nth) { return side_cell(&self.ctx, nth - 1, side).center(); }
         rects(&out, text)[nth].center()
     }
 
@@ -603,7 +605,7 @@ impl Bench {
         self.bindings.get(&signature("Box"), person).iter().map(|a| (a.channel, a.structure_id.clone())).collect()
     }
 
-    /// Rows whose L and R are orange: the side is missing, nothing is saved.
+    /// Rows with orange boxes: the side is missing, nothing is saved.
     fn open_rows(&mut self) -> usize {
         let out = self.frame(vec![]);
         let head = rects(&out, "Channel")[0].bottom();
@@ -821,8 +823,7 @@ fn the_mouse_opens_the_whole_list_and_a_used_muscle_cannot_be_taken_twice() {
     b.click(line);
     assert_eq!(b.ids(None), [(0, "soleus_r".to_owned()), (1, "vastus_lateralis_r".to_owned())]);
     // The other leg: its row's L, then every row below follows it.
-    let out = b.frame(vec![]);
-    let l = rects(&out, "L")[3].center();
+    let l = b.at("L", 3);
     b.click(l);
     b.put_focus(2);
     b.write("sol");
@@ -832,10 +833,10 @@ fn the_mouse_opens_the_whole_list_and_a_used_muscle_cannot_be_taken_twice() {
     assert_eq!(b.ids(None)[2..], [(2, "soleus_l".to_owned()), (3, "vastus_lateralis_l".to_owned())]);
     // Both sides are used: one side for all is not possible, and neither is the other side of a row.
     let before = b.bindings.clone();
-    let out = b.frame(vec![]);
-    let r = rects(&out, "R");
-    b.click(r[0].center());
-    b.click(r[3].center());
+    for nth in [0, 3] {
+        let r = b.at("R", nth);
+        b.click(r);
+    }
     assert_eq!(b.bindings, before);
 }
 
@@ -1059,6 +1060,240 @@ fn the_table_fits_its_window_and_cuts_no_name() {
     }
 }
 
+/// Color of the fill and the line of each box in a row, and of its tick.
+type Seen = (Color32, Color32, Option<Color32>);
+
+impl Bench {
+    fn boxes(&mut self, ch: usize) -> [Seen; 2] {
+        let out = self.frame(vec![]);
+        [0, 1].map(|side| {
+            let cell = side_cell(&self.ctx, ch, side);
+            let inside = |s: &&egui::epaint::ClippedShape| cell.contains_rect(s.shape.visual_bounding_rect());
+            let shapes: Vec<_> = out.shapes.iter().filter(inside).map(|s| &s.shape).collect();
+            let frame: Vec<_> = shapes.iter().filter_map(|s| match s { egui::Shape::Rect(r) => Some((r.fill, r.stroke.color, r.rect)), _ => None }).collect();
+            let &[(fill, line, rect)] = &frame[..] else { panic!("row {ch}, side {side}: {frame:?}") };
+            // 14 points with its line, on whole pixels, in the middle of the cell.
+            let scale = self.ctx.pixels_per_point();
+            let rect = rect.expand(0.5);
+            assert!((rect.width() - 14.0).abs() < 0.01 && (rect.height() - 14.0).abs() < 0.01, "{rect:?}");
+            assert!([rect.left(), rect.top()].iter().all(|x| (x * scale - (x * scale).round()).abs() < 0.01), "{rect:?} at {scale}");
+            assert!((rect.center() - cell.center()).length() <= 1.0, "{rect:?} in {cell:?}");
+            let tick = shapes.iter().find_map(|s| match s {
+                egui::Shape::Path(p) => match p.stroke.color { egui::epaint::ColorMode::Solid(color) => Some(color), _ => None },
+                _ => None,
+            });
+            (fill, line, tick)
+        })
+    }
+}
+
+const DARK: Color32 = Color32::from_gray(0x1e);
+const EMPTY: Seen = (DARK, Color32::from_gray(0x8a), None);
+const OFF: Seen = (DARK, Color32::from_gray(0x4a), None);
+const ORANGE: Seen = (DARK, theme::WARN, None);
+/// The blue of the Anatomy panel, #2E8FFF.
+const FULL: Seen = (Color32::from_rgb(0x2e, 0x8f, 0xff), Color32::from_rgb(0xa9, 0xd4, 0xff), Some(Color32::WHITE));
+
+#[test]
+fn the_boxes_of_a_row_show_its_state_at_every_scale() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut b = Bench::new();
+        b.ctx.set_pixels_per_point(scale);
+        b.frame(vec![]);
+        b.arrive();
+        assert_eq!(b.boxes(0), [EMPTY; 2], "{scale}: no muscle");
+        for (ch, name) in ["sol", "tib ant"].into_iter().enumerate() {
+            b.put_focus(ch);
+            b.write(name);
+            b.key(Key::Enter);
+        }
+        assert_eq!([b.boxes(0), b.boxes(1), b.boxes(2)], [[ORANGE; 2], [ORANGE; 2], [EMPTY; 2]], "{scale}: no side");
+        assert!(b.bindings.0.is_empty());
+        let left = b.at("L", 1);
+        b.click(left);
+        assert_eq!([b.boxes(0), b.boxes(1)], [[FULL, EMPTY], [ORANGE; 2]], "{scale}");
+        // The same muscle again: its left side is used.
+        let right = b.at("R", 2);
+        b.click(right);
+        b.put_focus(2);
+        b.write("sol");
+        b.key(Key::Enter);
+        assert_eq!([b.boxes(0), b.boxes(1), b.boxes(2)], [[FULL, OFF], [EMPTY, FULL], [OFF, FULL]], "{scale}: used sides");
+        // Nobody known: everything of the table is grey, and what is checked still shows.
+        b.open(2, None);
+        let grey = (OFF.0, OFF.1, Some(OFF.1));
+        assert_eq!([b.boxes(0), b.boxes(1), b.boxes(3)], [[grey, OFF], [OFF, grey], [OFF; 2]], "{scale}: no person code");
+    }
+}
+
+/// One side per row: the other box takes the check over. A press on the checked box changes nothing.
+#[test]
+fn a_press_moves_the_check_and_never_takes_it_away() {
+    for (person, owner) in [(None, "Everyone"), (Some("BB"), "This person")] {
+        let mut b = Bench::new();
+        b.bindings.save(signature("Box"), None, v1_assignment("r")).unwrap();
+        b.open(2, Some("BB"));
+        b.press(owner);
+        for (text, id, seen) in [("L", "soleus_l", [FULL, EMPTY]), ("R", "soleus_r", [EMPTY, FULL]), ("L", "soleus_l", [FULL, EMPTY])] {
+            // The whole cell counts, not only the box.
+            let at = b.at(text, 1);
+            b.click(at + vec2(11.0, 8.0));
+            assert_eq!((b.ids(person), b.boxes(0)), (one(id), seen), "{owner}");
+            let before = b.bindings.clone();
+            b.click(at);
+            assert_eq!((b.bindings.clone(), b.boxes(0)), (before, seen), "{owner}: again");
+        }
+        assert_eq!(b.ids(None), one(if person.is_some() { "soleus_r" } else { "soleus_l" }));
+        // A used side takes no press.
+        let right = b.at("R", 2);
+        b.click(right);
+        b.put_focus(1);
+        b.write("sol");
+        b.key(Key::Enter);
+        let before = b.bindings.clone();
+        for nth in [1, 2] {
+            let at = b.at(if nth == 1 { "R" } else { "L" }, nth);
+            b.click(at);
+        }
+        assert_eq!(b.bindings, before, "{owner}: both sides are in use");
+        assert_eq!([b.boxes(0), b.boxes(1)], [[FULL, OFF], [OFF, FULL]], "{owner}");
+    }
+}
+
+/// All events of one frame come at once. A control takes only the keys pressed while it had the keyboard.
+#[test]
+fn a_box_takes_only_the_keys_pressed_on_it() {
+    let space = || vec![press(Key::Space), Event::Text(" ".into())];
+    let tab = || vec![press(Key::Tab)];
+    let left = || one("tibialis_anterior_l");
+    let right = || one("tibialis_anterior_r");
+    // From the field with a begun name, and from the left box of a row without a side. Then the box with the keyboard.
+    for (what, on_box, keys, saved, focus) in [
+        ("Space belongs to the field", false, [space(), tab()].concat(), vec![], 0),
+        ("two of them", false, [space(), space(), tab()].concat(), vec![], 0),
+        ("Tab, then Space", false, [tab(), space()].concat(), left(), 0),
+        ("two Tabs move once, the last Space has no owner", false, [tab(), tab(), space()].concat(), vec![], 0),
+        ("Space on the left box, then away", true, [space(), tab()].concat(), left(), 1),
+        ("away, then Space", true, [tab(), space()].concat(), right(), 1),
+    ] {
+        let mut b = Bench::new();
+        b.arrive();
+        b.write("tib");
+        if on_box { b.key(Key::Tab); }
+        b.frame(keys);
+        b.frame(vec![]);
+        assert_eq!((b.ids(None), b.open_rows()), (saved.clone(), usize::from(saved.is_empty())), "{what}");
+        assert_eq!(b.ctx.memory(|m| m.focused()), Some(side_id(drawn(&b.ctx), 0, focus)), "{what}");
+    }
+    // Enter with the Tab still belongs to the field and goes to the next one.
+    let mut b = Bench::new();
+    b.arrive();
+    b.write("tib");
+    b.frame([tab(), vec![press(Key::Enter)]].concat());
+    b.frame(vec![]);
+    assert_eq!((b.ids(None), b.open_rows(), b.focus()), (vec![], 1, Some(1)));
+    // Reset follows the last box: the Space on that box must not empty the table.
+    let mut b = Bench::new();
+    b.bindings.save(signature("Box"), None, v1_assignment("r")).unwrap();
+    b.open(1, Some("AA"));
+    b.press("Everyone");
+    let last = side_id(drawn(&b.ctx), 15, 1);
+    b.ctx.memory_mut(|m| m.request_focus(last));
+    b.frame(vec![]);
+    b.frame([space(), tab()].concat());
+    b.frame(vec![]);
+    assert_eq!(b.ids(None), one("soleus_r"));
+    assert!(b.ctx.memory(|m| m.focused()).is_some_and(|id| id != last));
+    b.key(Key::Space);
+    assert!(b.bindings.0.is_empty(), "pressed on Reset itself");
+}
+
+/// A row still without a side, while another row has taken one of the two: that box is a weaker orange and takes no
+/// press, by mouse or Space, and the row stays as it is.
+#[test]
+fn a_missing_side_that_is_used_elsewhere_takes_no_press() {
+    let mut b = Bench::new();
+    b.arrive();
+    b.write("sol");
+    b.key(Key::Enter);
+    let left = b.at("L", 3);
+    b.click(left);
+    b.put_focus(2);
+    b.write("sol");
+    b.key(Key::Enter);
+    let taken = vec![(2, "soleus_l".to_owned())];
+    assert_eq!(b.ids(None), taken);
+    let [used, free] = b.boxes(0);
+    assert_eq!((free, used.2), (ORANGE, None));
+    assert!(used.1 != theme::WARN && used.1.r() > used.1.b(), "a weaker orange: {:?}", used.1);
+    let left = b.at("L", 1);
+    b.click(left);
+    let id = side_id(drawn(&b.ctx), 0, 0);
+    b.ctx.memory_mut(|m| m.request_focus(id));
+    b.key(Key::Space);
+    assert_eq!((b.ids(None), b.open_rows()), (taken, 1));
+    assert!(b.says("Soleus") && rects(&b.frame(vec![]), "Soleus").len() == 2, "the row keeps its muscle");
+    let right = b.at("R", 1);
+    b.click(right);
+    assert_eq!(b.ids(None), [(0, "soleus_r".to_owned()), (2, "soleus_l".to_owned())]);
+}
+
+/// Tab goes from the muscle to the boxes, Space checks one, Shift+Tab goes back. Enter never sets a side.
+#[test]
+fn the_boxes_work_from_the_keyboard() {
+    let mut b = Bench::new();
+    b.arrive();
+    let focused = |b: &Bench, ch: usize, side: usize| b.ctx.memory(|m| m.focused()) == Some(side_id(drawn(&b.ctx), ch, side));
+    let shift_tab = |b: &mut Bench| for pressed in [true, false] {
+        b.frame(vec![Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT }]);
+    };
+    b.write("sol");
+    b.key(Key::Tab);
+    assert!(focused(&b, 0, 0) && b.open_rows() == 1);
+    let out = b.frame(vec![]);
+    let cell = side_cell(&b.ctx, 0, 0);
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == Color32::WHITE && r.rect.center().distance(cell.center()) < 1.0)),
+        "the box with the keyboard has a white line");
+    b.key(Key::Enter);
+    assert!(b.bindings.0.is_empty() && b.open_rows() == 1 && focused(&b, 0, 0));
+    b.key(Key::Space);
+    assert_eq!(b.ids(None), one("soleus_l"));
+    b.key(Key::Tab);
+    b.key(Key::Enter);
+    assert!(focused(&b, 0, 1) && b.ids(None) == one("soleus_l"));
+    b.key(Key::Space);
+    assert_eq!(b.ids(None), one("soleus_r"));
+    shift_tab(&mut b);
+    assert!(focused(&b, 0, 0));
+    b.key(Key::Space);
+    assert_eq!(b.ids(None), one("soleus_l"));
+    // Also from a name that finds nothing or is not finished, and from an untouched field.
+    for typed in ["xyz", "ti", ""] {
+        b.put_focus(1);
+        b.write(typed);
+        b.key(Key::Tab);
+        assert!(focused(&b, 1, 0), "{typed}");
+        assert_eq!(b.ids(None), one("soleus_l"));
+    }
+    // A used side is passed over, and a side that is set comes first.
+    b.key(Key::Tab);
+    b.key(Key::Space);
+    for (ch, typed) in [(1, "soleus"), (2, "tib ant")] {
+        b.put_focus(ch);
+        b.write(typed);
+        b.key(Key::Tab);
+        assert!(focused(&b, ch, 1), "{typed}");
+        b.key(Key::Space);
+    }
+    assert_eq!(b.ids(None), [(0, "soleus_l".to_owned()), (1, "soleus_r".to_owned()), (2, "tibialis_anterior_r".to_owned())]);
+    b.put_focus(3);
+    b.write("gas");
+    shift_tab(&mut b);
+    b.frame(vec![]);
+    assert_eq!(b.ctx.memory(|m| m.focused()), Some(name_field(&b.ctx, 3)));
+    assert_eq!(b.ids(None).len(), 3, "the way back takes nothing");
+}
+
 /// BB has the left soleus in channel 0. Later everyone's table got it in channel 1, which BB does not see.
 fn with_a_hidden_row() -> Bench {
     let mut b = Bench::new();
@@ -1152,6 +1387,13 @@ fn no_state_of_the_table_explains_itself() {
             for _ in 0..60 { b.frame(vec![]); }
             assert_eq!(texts(&b.frame(vec![])).len(), shown.len(), "{what}: hover over {text}");
         }
+        for (ch, side) in [(0, 0), (0, 1), (2, 0), (2, 1)] {
+            let at = side_cell(&b.ctx, ch, side).center();
+            b.frame(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
+            for _ in 0..60 { b.frame(vec![Event::PointerMoved(at)]); }
+            assert_eq!(texts(&b.frame(vec![])).len(), shown.len(), "{what}: hover over box {side} of row {ch}");
+        }
+        assert_eq!(shown.iter().filter(|(text, _)| SIDES.contains(&text.as_str())).count(), 2, "{what}: letters only in the head");
         b.frame(vec![Event::PointerGone]);
     };
     let mut b = Bench::named();

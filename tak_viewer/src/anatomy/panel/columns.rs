@@ -1,5 +1,5 @@
-//! Where the boxes, numbers and names of a row stand, and how a box looks.
-use super::checks::{Check, BLUE};
+//! Where the boxes, numbers and names of a row stand, and how a box looks, here and in the `Channels` table.
+use super::{checks::{Check, BLUE}, emg::WRONG};
 use eframe::egui::{self, pos2, vec2, Color32, Rect, Stroke};
 
 /// Below this width of a row the boxes move together and only a measured side has room for its number.
@@ -103,11 +103,26 @@ pub fn blue() -> Color32 {
 
 const PART: Color32 = Color32::from_rgb(0x5a, 0xa9, 0xff);
 
-/// `dim`: the muscle is hidden.
-pub fn paint_box(painter: &egui::Painter, rect: Rect, check: Check, dim: bool) {
+/// What the frame of a box says beside its check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Usual,
+    /// The muscle is hidden, or the side cannot be taken.
+    Off,
+    /// The muscle has no side yet.
+    Missing,
+}
+
+/// A box in the middle of its cell, on whole pixels.
+pub fn box_in(painter: &egui::Painter, cell: Rect) -> Rect {
+    Rect::from_min_size(painter.round_pos_to_pixels(cell.center() - vec2(BOX, BOX) / 2.), vec2(BOX, BOX))
+}
+
+pub fn paint_box(painter: &egui::Painter, rect: Rect, check: Check, look: Look) {
     let dark = Color32::from_gray(0x1e);
     let (fill, line) = match check {
-        _ if dim => (dark, Color32::from_gray(0x4a)),
+        _ if look == Look::Off => (dark, Color32::from_gray(0x4a)),
+        _ if look == Look::Missing => (dark, WRONG),
         Check::All => (blue(), Color32::from_rgb(0xa9, 0xd4, 0xff)),
         Check::Part => (dark, PART),
         Check::None => (dark, Color32::from_gray(0x8a)),
@@ -116,7 +131,7 @@ pub fn paint_box(painter: &egui::Painter, rect: Rect, check: Check, dim: bool) {
     let at = |x, y| rect.min + vec2(x, y);
     match check {
         Check::All => {
-            let tick = Stroke::new(2., if dim { line } else { Color32::WHITE });
+            let tick = Stroke::new(2., if look == Look::Usual { Color32::WHITE } else { line });
             painter.add(egui::Shape::line(vec![at(3., 7.5), at(6., 10.5), at(11., 3.5)], tick));
         }
         Check::Part => { painter.line_segment([at(3., 7.), at(11., 7.)], Stroke::new(2., line)); }

@@ -1,6 +1,7 @@
 use crate::app::*;
 use super::support::*;
 use super::hidden_work::hidden_work_write_emg;
+use crate::ui::channel_table::side_cell;
 #[cfg(all(test, feature = "private-tests"))]
 mod private_tests;
 
@@ -601,10 +602,8 @@ fn presses_for_one_person_undo_and_redo_exactly() {
         match press {
             "head" => side_for_all(&ctx, &mut app, "R"),
             "letter" => {
-                let out = frame_with(&ctx, &mut app, vec![]);
-                let soleus = text_rects(&out, "Soleus")[0].center().y;
-                let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - soleus).abs() < 4.0).unwrap();
-                click_at(&ctx, &mut app, r.center());
+                frame_with(&ctx, &mut app, vec![]);
+                click_at(&ctx, &mut app, side_cell(&ctx, 0, 1).center());
             }
             "muscle" => typed(&mut app, "gluteus max"),
             "clear" => typed(&mut app, ""),
@@ -629,6 +628,97 @@ fn presses_for_one_person_undo_and_redo_exactly() {
         app.undo_redo(&ctx, false);
         frame_with(&ctx, &mut app, vec![]);
     }
+}
+
+/// The table in Settings with a file on screen, the keyboard in the first muscle, nothing playing.
+fn table_with_file(ctx: &egui::Context) -> TakViewerApp {
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = views_with_plates(ctx, 1);
+    app.views[0].data = Some(emg_box_file("000001_tsta_balance.tak", 16));
+    app.views[0].pb.pause();
+    app.views[0].pb.set_frame(4, 0.0);
+    app.show_settings = true;
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::anatomy::panel::OPEN_CHANNELS), 3_u8));
+    for _ in 0..8 { frame_with(ctx, &mut app, vec![]); }
+    app.observe(false);
+    app
+}
+
+/// As from a keyboard: the letter of a key comes with it.
+fn typed_key(ctx: &egui::Context, app: &mut TakViewerApp, key: Key) {
+    let letter = match key { Key::Space => Some(" ".to_owned()), _ => Some(key.name().to_lowercase()).filter(|n| n.len() == 1) };
+    let down = std::iter::once(key_event(key, true, Modifiers::NONE)).chain(letter.map(egui::Event::Text)).collect();
+    for events in [down, vec![key_event(key, false, Modifiers::NONE)]] { frame_with(ctx, app, events); }
+}
+
+/// Space checks the box and plays nothing, arrows move the keyboard and not the picture, letters do nothing at all.
+#[test]
+fn the_viewers_own_keys_stay_out_while_a_box_has_the_keyboard() {
+    let ctx = egui::Context::default();
+    let mut app = table_with_file(&ctx);
+    let device = app.anatomy.emg.devices[0].1.clone();
+    let rows = |app: &TakViewerApp| app.settings.emg_bindings.get(&device, None).into_iter().map(|a| (a.channel, a.structure_id)).collect::<Vec<_>>();
+    let left = vec![(0, "tibialis_anterior_l".to_owned())];
+    let on_box = |ctx: &egui::Context| (0..2).find(|side| ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
+        .is_some_and(|r| r.rect == side_cell(ctx, 0, *side)));
+    frame_with(&ctx, &mut app, vec![egui::Event::Text("tib".into())]);
+    typed_key(&ctx, &mut app, Key::Tab);
+    assert_eq!((on_box(&ctx), rows(&app)), (Some(0), vec![]));
+    let undo = app.history.undo.len();
+    typed_key(&ctx, &mut app, Key::Space);
+    assert_eq!((rows(&app), app.views[0].pb.playing, app.views[0].pb.frame), (left.clone(), false, 4));
+    app.observe(false);
+    assert_eq!(app.history.undo.len(), undo + 1);
+
+    let look = |app: &TakViewerApp| {
+        let v = &app.views[0];
+        format!("{:?}", (v.pb.playing, v.pb.frame, v.range, &v.selected, app.settings.scene.names, app.hold.is_some(), app.comment_edit.is_some(),
+            v.data.as_ref().map(|d| std::sync::Arc::as_ptr(d)), rows(app), app.history.undo.len(), v.cam.yaw, v.cam.follow))
+    };
+    let before = look(&app);
+    typed_key(&ctx, &mut app, Key::ArrowRight);
+    assert_eq!((on_box(&ctx), look(&app)), (Some(1), before.clone()));
+    typed_key(&ctx, &mut app, Key::ArrowLeft);
+    assert_eq!((on_box(&ctx), look(&app)), (Some(0), before.clone()));
+    for key in [Key::Home, Key::End, Key::Enter, Key::A, Key::B, Key::C, Key::D, Key::F, Key::G, Key::L, Key::M, Key::Q, Key::S, Key::T, Key::V, Key::X,
+        Key::Z, Key::Delete] {
+        typed_key(&ctx, &mut app, key);
+        assert_eq!((on_box(&ctx), look(&app)), (Some(0), before.clone()), "{key:?}");
+    }
+    // Ctrl+Z still undoes what Space did.
+    run_frame(&ctx, &mut app, &[(ctrl(), Key::Z)]);
+    assert!(rows(&app).is_empty());
+    // A press elsewhere takes the keyboard from the box, and Space plays again.
+    let title = text_rects(&frame_with(&ctx, &mut app, vec![]), "Settings")[0].center();
+    click_at(&ctx, &mut app, title);
+    assert_eq!(on_box(&ctx), None);
+    typed_key(&ctx, &mut app, Key::Space);
+    assert!(app.views[0].pb.playing);
+}
+
+/// The same line holds for every control of Settings. Buttons of the panes leave plain keys to the player, as before.
+#[test]
+fn only_controls_in_settings_keep_plain_keys() {
+    let ctx = egui::Context::default();
+    let mut app = table_with_file(&ctx);
+    let mut seen = std::collections::HashSet::new();
+    // Down from the last row, then up from the first one to the top of Settings and on into the panes.
+    for (from, step, count) in [(15, Modifiers::NONE, 12), (0, Modifiers::SHIFT, 90)] {
+        focus_muscle(&ctx, from);
+        for _ in 0..count {
+            for pressed in [true, false] { frame_with(&ctx, &mut app, vec![key_event(Key::Tab, pressed, step)]); }
+            let Some(id) = ctx.memory(|m| m.focused()) else { continue };
+            if crate::ui::key_focus::text_input_focused(&ctx) || ctx.memory(|m| m.any_popup_open()) { continue; }
+            // End goes the same way as Space. It presses no button and does not move the keyboard.
+            let own = ctx.read_response(id).unwrap().layer_id.id == egui::Id::new("설정");
+            app.views[0].pb.set_frame(4, 0.0);
+            frame_with(&ctx, &mut app, vec![key_event(Key::End, true, Modifiers::NONE)]);
+            assert_eq!(app.views[0].pb.frame, if own { 4 } else { 9 }, "in Settings {own}: {:?}", ctx.read_response(id).map(|r| r.rect));
+            seen.insert((own, id));
+        }
+    }
+    let count = |own| seen.iter().filter(|s| s.0 == own).count();
+    assert!(count(true) >= 10 && count(false) >= 5, "{} in Settings, {} in the panes", count(true), count(false));
 }
 
 /// The panel's link leads into the table, and the panel counts what the table holds.
@@ -698,11 +788,9 @@ fn channel_table_pictures() {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
         if ch != 7 { continue; }
         // Six rows have their side, two not yet.
-        for name in ["Tibialis anterior", "Extensor hallucis longus", "Gastrocnemius, medial head", "Soleus", "Fibularis longus", "Rectus femoris"] {
-            let out = frame_with(&ctx, &mut app, vec![]);
-            let row = text_rects(&out, name)[0].center().y;
-            let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - row).abs() < 4.0).unwrap().center();
-            click_at(&ctx, &mut app, r);
+        for ch in 0..6 {
+            frame_with(&ctx, &mut app, vec![]);
+            click_at(&ctx, &mut app, side_cell(&ctx, ch, 1).center());
         }
         frame_with(&ctx, &mut app, vec![egui::Event::PointerGone]);
         save_window_picture(&ctx, &mut app, &dir.join("3_half.png"));
@@ -723,10 +811,8 @@ fn channel_table_pictures() {
     frame_with(&ctx, &mut app, vec![]);
     save_window_picture(&ctx, &mut app, &dir.join("6_next_person.png"));
     // One electrode was on the other leg.
-    let out = frame_with(&ctx, &mut app, vec![]);
-    let row = text_rects(&out, "Soleus")[0];
-    let l = text_rects(&out, "L").into_iter().find(|r| (r.center().y - row.center().y).abs() < 4.0).unwrap().center();
-    click_at(&ctx, &mut app, l);
+    frame_with(&ctx, &mut app, vec![]);
+    click_at(&ctx, &mut app, side_cell(&ctx, 3, 0).center());
     save_window_picture(&ctx, &mut app, &dir.join("7_one_row.png"));
     let everyone = text_rects(&frame_with(&ctx, &mut app, vec![]), "Everyone")[0].center();
     click_at(&ctx, &mut app, everyone);

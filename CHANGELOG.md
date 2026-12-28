@@ -1,5 +1,12 @@
 # 변경 사항
 
+## v0.140.0 — 2026-12-28
+
+- Channels table: a blue check box for left and one for right in every row, as in the Anatomy panel. The letters L and R stand only in the head line and still set all rows. Both boxes are orange while the side is missing.
+- Channels table, keyboard: Tab from a muscle goes to the boxes of its row, the checked one first, and Space checks a box. Before, Tab lost the keyboard while the list was open. Enter does not check a box.
+- Settings: while a box or button there has the keyboard, Space presses it and no longer starts playback, the arrows no longer change the frame, and single letters do nothing. Undo with Ctrl+Z still works. A click elsewhere gives the keys back.
+- Channels table: a Space typed into a field just before Tab no longer reaches the next control.
+
 ## v0.139.0 — 2026-12-28
 
 - Choose several muscles at once in the Anatomy panel. Every row has a box for left and one for right. Bones in the middle have one box. Click a name for both sides.

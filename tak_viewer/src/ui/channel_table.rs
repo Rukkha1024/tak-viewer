@@ -1,6 +1,6 @@
 //! Settings → Channels: what each recorded channel is. The short name is for GRAPH, the muscle and its side
 //! are for EMG Colors on the body. Nothing is worked out from a short name or a name in the file.
-//! Names, numbers and controls only: the lit button above the rows says whose table it is, orange L and R that a side
+//! Names, numbers and controls only: the lit button above the rows says whose table it is, orange boxes that a side
 //! is missing and nothing saved, a blue number a row of one person, an orange one a muscle on two devices.
 //! The rows on screen are everyone's or those of the person in the file, and a change goes only there: every button,
 //! field and begun text belongs to one `Key`, so nothing begun for one file, person or table arrives at another.
@@ -8,6 +8,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
+use crate::anatomy::panel::{box_in, paint_box, Check, Look};
 use crate::model::action_source::{ActionSource, By, Via};
 use crate::model::activity::{targets::{self, Muscle}, Assignment, Bindings, DeviceSignature};
 use crate::model::graph_cells::ChannelNames;
@@ -296,8 +297,9 @@ fn table_id() -> Id { Id::new("channel_table") }
 /// `key` is `TableKey::id`.
 fn name_id(key: Id, ch: usize) -> Id { key.with(("name", ch)) }
 fn muscle_id(key: Id, ch: usize) -> Id { key.with(("muscle", ch)) }
+fn side_id(key: Id, ch: usize, side: usize) -> Id { key.with(("side", ch, side)) }
 
-/// Fields of the table as it was drawn last.
+/// Fields and boxes of the table as it was drawn last.
 #[cfg(test)]
 fn drawn(ctx: &egui::Context) -> Id { ctx.data(|d| d.get_temp::<Editor>(editor_id())).unwrap().at.unwrap().0.id() }
 /// The lit button above the rows.
@@ -310,6 +312,10 @@ pub(crate) fn owner_shown(ctx: &egui::Context) -> Option<&'static str> {
 pub(crate) fn name_field(ctx: &egui::Context, ch: usize) -> Id { name_id(drawn(ctx), ch) }
 #[cfg(test)]
 pub(crate) fn muscle_field(ctx: &egui::Context, ch: usize) -> Id { muscle_id(drawn(ctx), ch) }
+#[cfg(test)]
+pub(crate) fn side_cell(ctx: &egui::Context, ch: usize, side: usize) -> Rect {
+    ctx.read_response(side_id(drawn(ctx), ch, side)).unwrap_or_else(|| panic!("no box {side} in row {ch}")).rect
+}
 
 /// Enter ends a field and starts the next one in the same frame. Take it out with everything typed after it,
 /// or the next field would read the keys of this one again and a fast typist would lose letters.
@@ -331,26 +337,58 @@ fn hand_over(ui: &Ui, next: Id, text: &str, later: Vec<Event>) {
     ui.memory_mut(|m| m.request_focus(next));
 }
 
-fn side_button(ui: &mut Ui, id: Id, rect: Rect, side: usize, on: bool, wanted: bool, enabled: bool) -> egui::Response {
-    let (fill, color) = if on { (theme::SIDE_COLORS[side], Color32::BLACK) }
-        else { (Color32::from_gray(54), if enabled { theme::TEXT } else { theme::TEXT_DIM }) };
-    let mut button = egui::Button::new(RichText::new(SIDES[side]).color(color)).fill(fill);
-    if wanted { button = button.stroke(Stroke::new(1.0_f32, theme::WARN)); }
-    // A child of its own rectangle leaves the place of the next line alone.
-    let mut cell = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect)
-        .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)));
-    if !enabled { cell.disable(); }
-    let response = cell.add(button);
-    if response.has_focus() {
-        ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5_f32, Color32::WHITE));
-    }
+/// L or R in the head line, for all rows. Lit when all rows have this side.
+fn side_button(ui: &mut Ui, id: Id, rect: Rect, side: usize, on: bool, enabled: bool) -> egui::Response {
+    let response = lit_button(ui, id, rect, SIDES[side], on, enabled);
+    if response.has_focus() { focus_line(ui, rect); }
     response
 }
 
-/// `Everyone` or `This person`, side by side, the lit one is the table on screen.
-fn owner_button(ui: &mut Ui, id: Id, rect: Rect, text: &str, on: bool, enabled: bool) -> egui::Response {
+/// The box of one side in a row, as in the Anatomy panel. A press anywhere in its cell counts, and Space. Enter belongs
+/// to the fields: after a name and Tab it would save a side that nobody chose.
+fn side_box(ui: &mut Ui, id: Id, cell: Rect, side: usize, on: bool, missing: bool, enabled: bool) -> Option<ActionSource> {
+    let mut place = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(cell));
+    if !enabled { place.disable(); }
+    let response = place.interact(cell, id, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, on, SIDES[side]));
+    let square = box_in(ui.painter(), cell);
+    let check = if on { Check::All } else { Check::None };
+    // Both boxes are orange while the side is missing. One that is used elsewhere is a weaker orange.
+    if missing { paint_box(place.painter(), square, check, Look::Missing); }
+    else { paint_box(ui.painter(), square, check, if enabled { Look::Usual } else { Look::Off }); }
+    if response.has_focus() { focus_line(ui, square.expand(1.0)); }
+    press(ui, &response, |key| key == Key::Space)
+}
+
+/// A button takes Enter too.
+fn button_press(ui: &Ui, button: &egui::Response) -> Option<ActionSource> { press(ui, button, |key| matches!(key, Key::Space | Key::Enter)) }
+
+/// A click, or a key pressed while this control had the keyboard. All keys of one frame come at once and count in their
+/// order: a Space typed into a field before Tab is not for the control after it. egui would press that one too.
+fn press(ui: &Ui, control: &egui::Response, takes: impl Fn(Key) -> bool) -> Option<ActionSource> {
+    if control.clicked_by(egui::PointerButton::Primary) { return Some(widget_source(control, Via::Button)); }
+    if !control.enabled() { return None; }
+    let moves = |key: Key| matches!(key, Key::Tab | Key::Escape);
+    let keys: Vec<Key> = ui.input(|i| i.events.iter().filter_map(|e| match e {
+        Event::Key { key, pressed: true, modifiers, .. } if moves(*key) || modifiers.is_none() => Some(*key),
+        _ => None,
+    }).collect());
+    let at = keys.iter().position(|key| moves(*key));
+    let (before, after) = keys.split_at(at.unwrap_or(keys.len()));
+    let gained = control.gained_focus();
+    let mine = if at.is_some() && gained { after[1..].split(|key| moves(*key)).next().unwrap_or_default() }
+        else if control.has_focus() || control.lost_focus() { before }
+        else { &[] };
+    mine.iter().any(|key| takes(*key)).then(|| ActionSource::user(By::Keyboard, Some(Via::Button)).widget(control.rect))
+}
+
+fn focus_line(ui: &Ui, rect: Rect) { ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5_f32, Color32::WHITE)); }
+
+/// `Everyone` and `This person`, the lit one is the table on screen, and the letters of the head line.
+fn lit_button(ui: &mut Ui, id: Id, rect: Rect, text: &str, on: bool, enabled: bool) -> egui::Response {
     let fill = if on { theme::STATUS_BG } else { Color32::from_gray(54) };
-    let color = if on { Color32::WHITE } else if enabled { theme::TEXT } else { theme::TEXT_DIM };
+    // An unusable one fades by itself.
+    let color = if on { Color32::WHITE } else { theme::TEXT };
     let mut cell = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect)
         .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)));
     if !enabled { cell.disable(); }
@@ -386,7 +424,7 @@ fn suggestions(ui: &Ui, id: Id, field: &egui::Response, hits: &[Hit], typing: &m
         egui::ScrollArea::vertical().max_height(20.0 * LIST_ROWS as f32).show(ui, |ui| {
             for (n, hit) in hits.iter().enumerate() {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0),
-                    // Tab goes to the L button of the row, not into the list.
+                    // Tab goes to the boxes of the row, not into the list.
                     egui::Sense { click: true, drag: false, focusable: false });
                 let free = !hit.taken;
                 if free && response.hovered() && pointing { typing.marked = Some(n); }
@@ -499,6 +537,13 @@ fn muscle_cell(ui: &mut Ui, rect: Rect, f: &Fields<'_>, ch: usize, sheet: &mut S
                 else { text_source(&field) });
         }
     }
+    // The list lies between the field and the boxes and would keep the keyboard, then vanish with it.
+    // The checked box comes first, so that Space changes nothing by itself.
+    if left && tab {
+        let row = &sheet.rows[ch];
+        let used = row.muscle.as_deref().is_some_and(|m| sheet.taken(ch, m, Some(0)));
+        ui.memory_mut(|m| m.request_focus(side_id(f.key, ch, row.side.unwrap_or(usize::from(used)))));
+    }
     // Enter on a name that found nothing stays in the field.
     let done = choice.is_some() || (later.is_some() && !mine.changed);
     if done || left {
@@ -585,14 +630,14 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
     if pass > editor.pass + 1 || editor.at.as_ref().is_none_or(|(k, _)| *k != key) { editor.leave(ui.ctx()); }
     editor.pass = pass;
 
-    if let Some(signature) = &signature {
+    if signature.is_some() {
         let person_at = Rect::from_min_max(egui::pos2(top[4].right() - 86.0, top[0].top()), top[4].max);
         let everyone_at = person_at.translate(vec2(-78.0, 0.0)).with_max_x(person_at.left() - 2.0);
         let mut pressed = None;
         for (owner, rect, text) in [(Owner::Everyone, everyone_at, "Everyone"), (Owner::Person, person_at, "This person")] {
             let id = key.id().with(("owner", owner));
-            let button = owner_button(ui, id, rect, text, key.owner == Some(owner), owner == Owner::Everyone || who.is_some());
-            if button.clicked() { pressed = Some(owner); }
+            let button = lit_button(ui, id, rect, text, key.owner == Some(owner), owner == Owner::Everyone || who.is_some());
+            if button_press(ui, &button).is_some() { pressed = Some(owner); }
         }
         if let Some(owner) = pressed {
             editor.visit.chosen = pressed;
@@ -634,9 +679,9 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
         let shown = if any { sheet.common_side() } else { all };
         for side in 0..2 {
             let fits = sheet.fits_side(side);
-            let button = side_button(ui, base.with(("all", side)), head[3 + side], side, shown == Some(side), false, fits && here.is_some());
-            if let Some(here) = here.as_ref().filter(|_| button.clicked()) {
-                source = Some(widget_source(&button, Via::Button));
+            let button = side_button(ui, base.with(("all", side)), head[3 + side], side, shown == Some(side), fits && here.is_some());
+            if let Some((here, by)) = here.as_ref().zip(button_press(ui, &button)) {
+                source = Some(by);
                 sheet.set_all(side);
                 if !any { editor.all.insert(here.clone(), side); }
             }
@@ -693,10 +738,9 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
             // Its own side stays bright, also for a muscle on two devices. A press on it changes nothing.
             let used = row.side != Some(side) && row.muscle.as_deref().is_some_and(|m| sheet.taken(ch, m, Some(side)));
             let wanted = row.muscle.is_some() && row.side.is_none();
-            let id = base.with(("side", ch, side));
-            let button = side_button(ui, id, cells[3 + side], side, row.side == Some(side), wanted, !used && here.is_some());
-            if button.clicked() {
-                source = Some(widget_source(&button, Via::Button));
+            let id = side_id(base, ch, side);
+            if let Some(by) = side_box(ui, id, cells[3 + side], side, row.side == Some(side), wanted, !used && here.is_some()) {
+                source = Some(by);
                 sheet.rows[ch].side = Some(side);
             }
         }
@@ -730,8 +774,8 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
         if let Some((signature, who)) = signature.as_ref().zip(reader) {
             let own = bindings.own(signature, who).is_some();
             let back = ui.add_enabled(own, egui::Button::new("Reset"));
-            if back.clicked() {
-                source = Some(widget_source(&back, Via::Button));
+            if let Some(by) = button_press(ui, &back) {
+                source = Some(by);
                 bindings.follow(signature, who);
                 if let Some(place) = &here {
                     editor.all.remove(place);
@@ -741,8 +785,8 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
             }
         } else if signature.is_none() || here.is_some() {
             let reset = ui.button("Reset");
-            if reset.clicked() {
-                source = Some(widget_source(&reset, Via::Button));
+            if let Some(by) = button_press(ui, &reset) {
+                source = Some(by);
                 saved |= names.contains_key(&device) || !before.is_empty();
                 if let Some(names) = names.get_mut(&device) { names.retain(|ch, _| *ch >= count); }
                 names.retain(|_, names| !names.is_empty());

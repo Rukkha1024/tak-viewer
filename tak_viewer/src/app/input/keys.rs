@@ -113,7 +113,8 @@ impl TakViewerApp {
             }
             return;
         }
-        if self.view().data.is_none() {
+        // Undo and Ctrl+W above still work with the keyboard on a box in Settings.
+        if self.view().data.is_none() || key_focus::control_has_keys(ctx) {
             return;
         }
         self.marker_keys(ctx);
@@ -128,7 +129,7 @@ impl TakViewerApp {
             self.remember_app_source("options", stroke.source());
         }
         let slot = self.active;
-        // Consume keys before widgets so a focused button/slider never steals Space or arrows.
+        // Consume keys before widgets so a focused button/slider of a pane never steals Space or arrows.
         let pressed = |key: Key| exact_key(ctx, key, false, false, false);
         if let Some(stroke) = pressed(Key::Space) {
             self.views[slot].pb.toggle(now);

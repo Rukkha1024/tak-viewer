@@ -91,8 +91,20 @@ pub(crate) fn text_input_focused(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
+fn own_keys_id() -> egui::Id { egui::Id::new("window_with_own_keys") }
+
+/// While a control of this window has the keyboard, plain keys are for it alone: Space presses it, arrows go to the
+/// next one, letters do nothing. Buttons in the panes do not ask for this, there Space plays.
+pub(crate) fn own_keys(ui: &egui::Ui) { ui.ctx().data_mut(|data| data.insert_temp(own_keys_id(), ui.layer_id())); }
+
+/// Whether a control of such a window has the keyboard. Asked before drawing too, so it goes by the last frame.
+pub(crate) fn control_has_keys(ctx: &egui::Context) -> bool {
+    let Some(layer) = ctx.data(|data| data.get_temp::<egui::LayerId>(own_keys_id())) else { return false };
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|control| control.layer_id == layer)
+}
+
 fn input_priority(ctx: &egui::Context) -> bool {
-    text_input_focused(ctx) || crate::ui::explorer::menu::is_open(ctx) || ctx.memory(|m| m.any_popup_open()) || ctx.input(|i| {
+    text_input_focused(ctx) || control_has_keys(ctx) || crate::ui::explorer::menu::is_open(ctx) || ctx.memory(|m| m.any_popup_open()) || ctx.input(|i| {
         !i.focused || i.key_down(Key::M) || i.events.iter().any(|event| matches!(event,
             egui::Event::Key { key: Key::M, pressed: true, modifiers, .. } if modifiers.is_none()))
     })

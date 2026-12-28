@@ -7,6 +7,7 @@ mod tests;
 
 pub use checks::{Boxes, Check, Chosen, BLUE};
 use columns::Columns;
+pub(crate) use columns::{box_in, paint_box, Look};
 pub use emg::{Channels, OPEN_CHANNELS};
 use super::{Frame, Mode, Paint, Renderer};
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -552,7 +553,7 @@ impl Panel {
                 }
                 let mut check = |ui: &mut Ui, side: usize, square: egui::Rect, press: egui::Rect, check: Check| {
                     let response = ui.interact(press, ui.id().with(("side", index, side)), egui::Sense::click());
-                    columns::paint_box(ui.painter(), square, check, dim);
+                    paint_box(ui.painter(), square, check, if dim { Look::Off } else { Look::Usual });
                     if response.clicked() {
                         let chosen = self.chosen.toggle(&catalog.parts(index, Some(side)));
                         event(PanelEvent::Select { row: index, side: Some(side), chosen }, &response);

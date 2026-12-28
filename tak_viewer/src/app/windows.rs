@@ -231,6 +231,7 @@ impl TakViewerApp {
                 .min_height(height)
                 .show(ctx, |ui| egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
                 if self.dirty_prompt.is_some() { ui.disable(); }
+                crate::ui::key_focus::own_keys(ui);
                 ui.horizontal_wrapped(|ui| {
                     let button = ui.button("Hotkey…");
                     if button.clicked() { hotkey_opened = Some(widget_source(&button, Via::Button)); }
