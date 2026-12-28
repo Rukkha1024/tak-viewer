@@ -490,12 +490,20 @@ impl View {
 
     /// Current canonical local target, including a save/rename not yet consumed by a hidden
     /// view. Loading and remote addresses retain the same precedence as `target()`.
-    pub fn shared_target(&self) -> Option<PathBuf> {
+    fn target_owner(&self) -> Option<&SharedFile> {
         if self.loading.is_some() || self.remote_loading.is_some() || self.remote.is_some()
-            || self.waiting_shared.is_some() {
-            return self.target().map(Path::to_path_buf);
-        }
-        self.shared_file.as_ref().and_then(|shared| shared.0.lock().ok()
+            || self.waiting_shared.is_some() { return None; }
+        self.shared_file.as_ref()
+    }
+
+    pub fn try_shared_target(&self) -> Result<Option<PathBuf>, String> {
+        let Some(shared) = self.target_owner() else { return Ok(self.target().map(Path::to_path_buf)) };
+        let state = shared.0.try_lock().map_err(|_| "파일을 사용 중이에요.")?;
+        Ok(Some(state.data.take.path.clone()))
+    }
+
+    pub fn shared_target(&self) -> Option<PathBuf> {
+        self.target_owner().and_then(|shared| shared.0.lock().ok()
             .map(|state| state.data.take.path.clone()))
             .or_else(|| self.target().map(Path::to_path_buf))
     }

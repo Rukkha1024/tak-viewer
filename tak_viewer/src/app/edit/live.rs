@@ -103,7 +103,11 @@ fn live_rows_share_one_history_item_with_keyboard_replay() {
     let streams = CreationStreams::from_streams(vec![], vec![]);
     let rows = br#"[{"op":"delete","tracks":["A"],"range":[1,2]},
                     {"op":"delete","tracks":["B"],"range":[3,4]}]"#;
+    let uid = tak_core::tak::uid_hex(&doc.snapshot().track_order()[0]);
+    let exact = String::from_utf8_lossy(rows).replace("\"A\"", &format!("\"uid:{uid}\""));
+    let (_, by_uid) = batch::prepare_rows(&doc, exact.as_bytes(), &streams, 1., Default::default()).unwrap();
     let (patch, receipts) = batch::prepare_rows(&doc, rows, &streams, 1., Default::default()).unwrap();
+    assert_eq!(by_uid, receipts);
     assert_eq!(receipts.len(), 2);
     assert_eq!(doc.revision(), original);
     drop(doc);

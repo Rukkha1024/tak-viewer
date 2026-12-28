@@ -632,16 +632,21 @@ pub fn sample_tak_with_devices() -> Vec<u8> {
 
 /// The device fixture with the unnamed track sampled in a caller-selected range.
 pub fn sample_tak_with_unlabeled_frames(frames: std::ops::Range<u32>) -> Vec<u8> {
-    sample_with_device_layout(false, frames)
+    sample_with_device_layout(false, frames, false)
+}
+
+/// Device records with a six-channel plate and a separate analog box for C3D tests.
+pub fn sample_tak_with_export_plate() -> Vec<u8> {
+    sample_with_device_layout(false, 50..60, true)
 }
 
 /// Same samples with the counted marker suffix required for creating trajectories.
 #[cfg(test)]
 pub(crate) fn sample_tak_with_verified_marker_suffix() -> Vec<u8> {
-    sample_with_device_layout(true, 50..60)
+    sample_with_device_layout(true, 50..60, false)
 }
 
-fn sample_with_device_layout(verified_marker_suffix: bool, frames: std::ops::Range<u32>) -> Vec<u8> {
+fn sample_with_device_layout(verified_marker_suffix: bool, frames: std::ops::Range<u32>, export_plate: bool) -> Vec<u8> {
     let text = |out: &mut Vec<u8>, value: &str| {
         out.extend((value.encode_utf16().count() as u16).to_le_bytes());
         out.extend(utf16(value));
@@ -719,6 +724,7 @@ fn sample_with_device_layout(verified_marker_suffix: bool, frames: std::ops::Ran
     }
     nodes.extend(b"ENDS");
     // Plate discovery uses the four-space JSON prefix from the recorded format.
+    let start = nodes.len();
     nodes.extend(utf16("{\n    \"properties\": [\n"));
     nodes.extend(utf16(
         r#"{"name":"NodeName","value":"Synthetic plate"},
@@ -728,9 +734,23 @@ fn sample_with_device_layout(verified_marker_suffix: bool, frames: std::ops::Ran
 {"name":"DeviceNode_Corner 2","value":"1,0,3"},
 {"name":"DeviceNode_Corner 3","value":"0,0,3"}]}"#,
     ));
+    if export_plate {
+        let properties = nodes.split_off(start);
+        nodes.extend(b"\x0a\x00ForcePlate");
+        nodes.extend(((properties.len() / 2) as u16).to_le_bytes());
+        nodes.extend(properties);
+        nodes.extend(MARKER_PREFIX);
+        nodes.extend([9; 16]);
+    }
     nodes.append(&mut marker_nodes);
     let mut recs: Vec<Vec<u8>> = (0..6).map(|n| analog(n, 300)).collect();
     recs.extend([analog(0, 300), analog(1, 300)]);
+    if export_plate {
+        for record in &mut recs[6..] {
+            let owner = 2 + b"FloatChannel".len() + 1 + 2 + 2 * "AnalogChannel0".len();
+            record[owner..owner + 16].fill(10);
+        }
+    }
     recs.extend([
         translation(1, 0..300),
         translation(2, (0..300).filter(|f| !(100..140).contains(f))),

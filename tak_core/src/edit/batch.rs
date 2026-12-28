@@ -123,7 +123,7 @@ fn runs(frames: impl IntoIterator<Item = u32>) -> Vec<[u32; 2]> {
 /// Apply an array to a private copy. File policy and publication belong to the caller.
 pub fn apply_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::CreationStreams,
                   unit_scale: f32) -> Result<Vec<Value>, String> {
-    stage_rows(doc, bytes, streams, unit_scale, |_| {})
+    stage_rows(doc, bytes, streams, unit_scale, false, |_| {})
 }
 
 /// One history item for the window. Retain the two endpoints, never every intermediate state.
@@ -132,7 +132,7 @@ pub fn prepare_rows(doc: &EditDocument, bytes: &[u8], streams: &label::CreationS
     let mut staged = doc.clone();
     let mut last: Option<EditPatch> = None;
     let mut touched = BTreeSet::new();
-    let receipts = stage_rows(&mut staged, bytes, streams, unit_scale, |p| {
+    let receipts = stage_rows(&mut staged, bytes, streams, unit_scale, true, |p| {
         touched.extend(p.changes.iter().map(|c| c.uid));
         let mut next = p.clone();
         if let Some(previous) = last.take() {
@@ -150,13 +150,31 @@ pub fn prepare_rows(doc: &EditDocument, bytes: &[u8], streams: &label::CreationS
     Ok((last, receipts))
 }
 
+fn live_reference(reference: &mut Value) {
+    if let Some(text) = reference.as_str() {
+        if let Some(uid) = text.strip_prefix("uid:") {
+            *reference = json!({"uid":uid});
+        } else if let Some(name) = text.strip_prefix("name:") {
+            *reference = Value::String(name.into());
+        }
+    }
+}
+
 fn stage_rows(doc: &mut EditDocument, bytes: &[u8], streams: &label::CreationStreams,
-              unit_scale: f32, mut applied: impl FnMut(&EditPatch)) -> Result<Vec<Value>, String> {
+              unit_scale: f32, live: bool, mut applied: impl FnMut(&EditPatch)) -> Result<Vec<Value>, String> {
     let rows::Rows(rows) = serde_json::from_slice(bytes).map_err(|e| format!("편집 목록을 읽을 수 없어요. {e}"))?;
     if rows.is_empty() { return Err("편집 목록이 비었어요.".into()); }
     let mut staged = doc.clone();
     let mut receipts = Vec::with_capacity(rows.len());
-    for (index, row) in rows.into_iter().enumerate() {
+    for (index, mut row) in rows.into_iter().enumerate() {
+        if live {
+            for reference in row.get_mut("tracks").and_then(Value::as_array_mut).into_iter().flatten() {
+                live_reference(reference);
+            }
+            for key in ["source", "target"] {
+                if let Some(reference) = row.get_mut(key) { live_reference(reference); }
+            }
+        }
         let number = index + 1;
         let s = staged.snapshot();
         let mut report = Report::default();

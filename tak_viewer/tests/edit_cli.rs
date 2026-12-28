@@ -4,6 +4,32 @@ use std::{fs, path::Path, process::Command};
 use tak_core::edit::{DocumentSnapshot, EditDocument, PreparedInput};
 use tak_core::test_support::TempDir;
 
+#[test]
+fn g1_headless_previews_saves_and_refuses_replacement() {
+    let dir = TempDir::new("export_command");
+    tak_core::takm::write(&mut fs::File::create(dir.join("walk.takm")).unwrap(),
+        &tak_core::sample_tak::sample_tak_with_devices(), "walk.tak", "").unwrap();
+    let call = |dry| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tak_viewer"));
+        command.current_dir(dir.as_path()).args(["--headless", "--export-c3d", "walk.c3d"]);
+        if dry { command.arg("--dry-run"); }
+        let out = command.arg("walk.takm").output().unwrap();
+        println!("{:?} {:?} {}{}", command.get_args(), out.status.code(),
+            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let path = dir.join("walk.c3d");
+    let plan = call(true);
+    assert!(plan.status.success() && plan.stdout.starts_with(b"planned: ") && !path.exists());
+    let saved = call(false);
+    assert!(saved.status.success() && saved.stdout.starts_with(b"saved: "));
+    let bytes = fs::read(&path).unwrap();
+    for dry in [true, false] {
+        assert_eq!(call(dry).status.code(), Some(1));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
 fn run(dir: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_tak_viewer"))
         .current_dir(dir).args(args).output().unwrap();

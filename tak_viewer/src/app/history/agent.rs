@@ -8,6 +8,7 @@ fn command(r: &Request) -> &'static str {
     if r.undo { "undo" }
     else if r.redo { "redo" }
     else if r.edit.is_some() { "edit" }
+    else if r.export_c3d.is_some() || r.export_c3d_batch.is_some() { "export_c3d" }
     else if r.save_as.is_some() { "save_as" }
     else if r.save { "save" }
     else if r.open.is_some() { "open" }

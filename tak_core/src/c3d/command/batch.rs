@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 pub const BATCH_USAGE: &str = "Usage: tak_viewer --headless --export-c3d-batch DIR [OPTIONS] [--dry-run] FILE...
+  Reads saved files. Use --send PID --export-c3d-batch for unsaved edits.
   Use an existing folder. Number taken names. See --export-c3d --help for format options.";
 
 pub fn run_batch(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
@@ -20,17 +21,24 @@ pub fn run_batch(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
 }
 
 fn export(args: &[String], resolve: fn(&str) -> PathBuf) -> Result<(Envelope<Vec<Value>>, i32), CommandError> {
-    let command = parse_inputs(args, true)?;
-    let dir = resolve(command.output);
-    if !dir.is_dir() {
-        return Err(CommandError::Argument(format!("저장할 폴더를 찾을 수 없어요. ({})", dir.display())));
-    }
-    let real = dir.canonicalize().map_err(|e| CommandError::Failure(format!("{}: {e}", dir.display())))?;
-    if [&dir, &real].iter().any(|path| tak::repo_root(path).is_some_and(|root| tak::in_repo_input(path, &root))) {
-        return Err(CommandError::Argument("input/ 폴더에는 저장하지 않아요. 다른 폴더를 골라 주세요.".into()));
-    }
-    // Keep both name selection and writes on the checked folder if an alias moves.
-    let dir = real;
+    export_with(args, true, false, resolve, |path| {
+        (false, Source::read(path).map(|source| (source, false)).map_err(|e| e.to_string()))
+    })
+}
+
+/// Share validation, ranges, naming and publication with window jobs.
+pub fn export_with(
+    args: &[String], batch: bool, dry: bool, resolve: fn(&str) -> PathBuf,
+    mut load: impl FnMut(&std::path::Path) -> (bool, Result<(Source, bool), String>),
+) -> Result<(Envelope<Vec<Value>>, i32), CommandError> {
+    let command = parse_inputs(args, batch)?;
+    let dry_run = command.dry_run || dry;
+    let destination = resolve(command.output);
+    let dir = if batch {
+        crate::c3d::ExportFolder::new(&destination).map_err(|e| CommandError::Argument(e.to_string()))?.0
+    } else {
+        Source::destination(&destination, Taken::Refuse).map_err(|e| CommandError::Failure(e.to_string()))?
+    };
     let mut files = Vec::new();
     let mut wanted = Vec::new();
     for arg in command.files {
@@ -44,27 +52,32 @@ fn export(args: &[String], resolve: fn(&str) -> PathBuf) -> Result<(Envelope<Vec
 
     let mut items = Vec::new();
     let mut code = 0;
-    for (source, name) in files.into_iter().zip(free_names(&dir, &wanted)) {
-        let output = dir.join(name);
-        let result = Source::read(&source).and_then(|take| {
-            let options = command.bounds.resolve(&command.options, take.take())?;
-            if command.dry_run {
+    let outputs = if batch {
+        free_names(&dir, &wanted).into_iter().map(|name| dir.join(name)).collect()
+    } else { vec![dir] };
+    for (source, output) in files.into_iter().zip(outputs) {
+        let (open, loaded) = load(&source);
+        let origin = if open { "open_document" } else { "disk" };
+        let result = loaded.and_then(|(take, dirty)| {
+            let options = command.bounds.resolve(&command.options, take.take()).map_err(|e| e.to_string())?;
+            if dry_run {
                 take.write(&options, &mut io::sink()).map(|report| (output.clone(), report))
             } else {
-                take.save(&options, &output, Taken::Number)
-            }
+                take.save_checked(&options, &output, if batch { Taken::Number } else { Taken::Refuse })
+            }.map(|(path, report)| (path, report, dirty)).map_err(|e| e.to_string())
         });
         items.push(match result {
-            Ok((path, report)) => json!({
+            Ok((path, report, dirty)) => json!({
+                "origin": origin, "unsaved_edits": dirty,
                 "source": source.to_string_lossy(), "output": path.to_string_lossy(),
-                "status": if command.dry_run { "planned" } else { "saved" },
+                "status": if dry_run { "planned" } else { "saved" },
                 "frames": report.frames, "markers": report.markers,
                 "plates": report.plates, "analog_channels": report.analog_channels,
             }),
             Err(error) => {
                 code = 1;
                 json!({"source": source.to_string_lossy(), "output": output.to_string_lossy(),
-                    "status": "failed", "error": error.to_string()})
+                    "origin": origin, "status": "failed", "error": error.to_string()})
             }
         });
     }
@@ -78,6 +91,53 @@ mod tests {
     use std::fs;
 
     fn resolve(name: &str) -> PathBuf { name.into() }
+
+    #[test]
+    fn g1_disk_full_removes_partial_file() {
+        let dir = TempDir::new("disk_error");
+        let error = crate::c3d::place::write_new(&dir.join("test.c3d"), true, |file| {
+            file.write_all(b"partial")?;
+            Err(io::ErrorKind::StorageFull.into())
+        }).unwrap_err();
+        assert!(crate::c3d::write_error(error).to_string().contains("공간"));
+        assert_eq!(fs::read_dir(dir.as_path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn g1_export_refuses_input_alias_in_preview_and_write() {
+        let dir = TempDir::new("export_input");
+        fs::write(dir.join(".tak-viewer-root"), b"tak-viewer\n").unwrap();
+        fs::create_dir(dir.join("input")).unwrap();
+        std::os::unix::fs::symlink(dir.join("input"), dir.join("alias")).unwrap();
+        let file = dir.join("walk.takm");
+        takm::write(&mut fs::File::create(&file).unwrap(), &crate::sample_tak::sample_tak_with_devices(),
+            "walk.tak", "").unwrap();
+        let out = dir.join("alias/walk.c3d");
+        let values = args(&[out.to_str().unwrap(), file.to_str().unwrap()]);
+        for dry in [true, false] {
+            let result = export_with(&values, false, dry, resolve,
+                |p| (false, Source::read(p).map(|s| (s, false)).map_err(|e| e.to_string())));
+            assert!(result.is_err() || result.unwrap().1 != 0);
+            assert!(!out.exists());
+        }
+        assert!(crate::take_paths::check_output(&dir.join("alias/test.json")).is_err());
+        let source = Source::read(&file).unwrap();
+        assert!(source.save(&Default::default(), &out, Taken::Number).is_err());
+        assert!(!out.exists());
+        let alias = dir.join("alias");
+        fs::remove_file(&alias).unwrap();
+        fs::create_dir(dir.join("safe")).unwrap();
+        std::os::unix::fs::symlink(dir.join("safe"), &alias).unwrap();
+        let (_, code) = export_with(&values, false, false, resolve, |_| {
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(dir.join("input"), &alias).unwrap();
+            (false, Ok((source.clone(), false)))
+        }).unwrap();
+        assert_eq!(code, 0);
+        assert!(dir.join("safe/walk.c3d").exists());
+        assert!(!out.exists());
+    }
 
     #[cfg(unix)]
     #[test]

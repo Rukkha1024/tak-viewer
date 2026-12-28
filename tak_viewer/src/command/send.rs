@@ -61,6 +61,14 @@ fn batch(text: &str) -> Result<Vec<Request>, String> {
 }
 
 fn resolve_live_paths(request: &mut Request) -> Result<(), String> {
+    let batch = request.export_c3d_batch.is_some();
+    if let Some(args) = request.export_c3d.as_mut().or(request.export_c3d_batch.as_mut()) {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        for i in tak_core::c3d::command::path_indices(args, batch)? {
+            let path = cwd.join(workspace::literal_path(&args[i]));
+            args[i] = path.into_os_string().into_string().map_err(|_| "경로를 읽을 수 없어요.")?;
+        }
+    }
     if let Some(path) = request.set.as_deref().and_then(|s| s.strip_prefix("static=")) {
         let local = workspace::literal_path(path);
         if !local.is_file() {
@@ -117,6 +125,17 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
         let mut value = || next_value(&mut args, flag, ValuePolicy::NonEmpty);
         match flag {
             "--state" if !state => state = true,
+            "--export-c3d" | "--export-c3d-batch" => {
+                let mut options = Vec::new();
+                for arg in args.by_ref() {
+                    if arg == "--dry-run" {
+                        if request.dry_run { return Err("--dry-run은 한 번만 써 주세요.".into()); }
+                        request.dry_run = true;
+                    } else { options.push(arg.to_owned()); }
+                }
+                if flag == "--export-c3d" { request.export_c3d = Some(options); }
+                else { request.export_c3d_batch = Some(options); }
+            }
             "--open" if request.open.is_none() => request.open = Some(value()?.into()),
             "--next" if !request.next => request.next = true,
             "--previous" if !request.previous => request.previous = true,
@@ -238,6 +257,17 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn live_export_resolves_only_paths_and_rejects_mixed_actions() {
+        let (_, rows) = parse(&args("5 --id test --export-c3d-batch out --frames 1:2 a.takm --units cm b.takm --dry-run")).unwrap();
+        let options = rows[0].export_c3d_batch.as_ref().unwrap();
+        for i in [0, 3, 6] { assert!(std::path::Path::new(&options[i]).is_absolute()); }
+        assert_eq!((&options[2][..], &options[5][..]), ("1:2", "cm"));
+        assert!(rows[0].dry_run);
+        assert!(parse(&args("5 --save --export-c3d out.c3d a.takm")).is_err());
+        assert!(parse(&args("5 --export-c3d out.c3d --unknown a.takm")).is_err());
     }
 
     #[test]

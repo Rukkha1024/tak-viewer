@@ -56,7 +56,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("panel", "NAME,on|off"),
     ("graph", "channels|combined|tracks|plates|emg"),
     ("shape", "ROWS,COLS"),
-    ("cell", "N,MARKER|N,close"),
+    ("cell", "N,MARKER|N,uid:HEX|N,name:TEXT|N,close"),
     ("enlarge", "N|off"),
     ("list", "on|off"),
     ("time", "FIRST,LAST|range|all"),

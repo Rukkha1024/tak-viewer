@@ -200,6 +200,19 @@ Wait defaults to 120 s. Use `--envelope` with the list form. Result shapes and e
 
 ### Control an open window
 
+Select one duplicate with `--send 1234 --select uid:HEX`. Replace HEX with a 32-digit marker UID from the ambiguity error or `selected_uids`. Use the same selector in `--set cell=1,uid:HEX` and edit rows such as `{"op":"delete","tracks":["uid:HEX"],"range":[2,2]}`. Bare numbers stay names. Use `name:uid:123` for the literal name `uid:123`.
+
+Export an open document with unsaved marker edits. Put guards and request ID before the export flag. Use the same paths and options as headless export. Headless reads saved files only. Closed inputs use disk in both modes. Poll until `pending` clears and check each item's `unsaved_edits`. Use a fresh single output. Batch numbers collisions. Add `--dry-run` to encode without writing.
+
+```text
+tak_viewer.exe --send 1234 --id one --export-c3d out.c3d --units mm walk.takm
+tak_viewer.exe --send 1234 --lookup one
+tak_viewer.exe --send 1234 --id many --export-c3d-batch out walk.takm run.takm
+tak_viewer.exe --send 1234 --lookup many
+```
+
+If a local TAKM changed or vanished after editing, keep the window open and use `--send 1234 --save-as NEW.takm` while recovery records remain available.
+
 ```text
 tak_viewer.exe --send 1234 --state
 tak_viewer.exe --send 1234 --list-settings
@@ -479,9 +492,11 @@ Set `TAKE` to a take with exact marker name C7, `FRAME` to a frame in that take,
 ### Export to C3D
 
 ```text
-tak_viewer.exe --headless --export-c3d OUT.c3d [--frames START:END] [--unlabeled|--no-unlabeled] [--rename-unlabeled] [--names unique|marker|asset:marker|asset_marker] [--units m|cm|mm] [--axis visual3d|motionbuilder|AXES] [--scale N] [--zero-based|--one-based] FILE
+tak_viewer.exe --headless --export-c3d OUT.c3d [--dry-run] [--frames START:END] [--unlabeled|--no-unlabeled] [--rename-unlabeled] [--names unique|marker|asset:marker|asset_marker] [--units m|cm|mm] [--axis visual3d|motionbuilder|AXES] [--scale N] [--zero-based|--one-based] FILE
 tak_viewer.exe --headless --export-c3d gait.c3d file.takm
 ```
+
+Use `--dry-run` to preview without writing. Both modes check the resolved folder. Live `--lookup` items identify `open_document` or `disk` in `origin`. Reopen changed files before exporting edits.
 
 Follows the layout of Motive 2.2.0. No option = our standard: every marker, Visual3D axes, meters. Options, examples, format and what was compared
 

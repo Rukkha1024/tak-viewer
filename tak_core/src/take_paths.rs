@@ -54,6 +54,9 @@ fn check_destination(path: &Path, c3d_writer: bool) -> Result<PathBuf, Refused> 
             let resolved = crate::takm::canonical_target(&target).map_err(Refused::Io)?;
             return if take_name(&resolved, cfg!(windows), c3d_writer) {
                 Err(Refused::Take)
+            } else if [path, &resolved].iter().any(|p| crate::tak::repo_root(p)
+                .is_some_and(|root| crate::tak::in_repo_input(p, &root))) {
+                Err(Refused::Io(io::Error::new(io::ErrorKind::PermissionDenied, "input/ 폴더에는 저장하지 않아요.")))
             } else {
                 Ok(resolved)
             };

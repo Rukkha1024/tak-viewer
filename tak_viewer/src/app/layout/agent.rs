@@ -74,6 +74,8 @@ impl TakViewerApp {
         session.start_job(id, |ticket| {
             if kind == Kind::Open {
                 self.start_live_open(request, ticket, ctx)
+            } else if kind == Kind::Export {
+                self.live_c3d(request, ticket)
             } else if let Some(rows) = &request.edit {
                 self.live_edit(ctx, rows.get().as_bytes().to_vec(), ticket, request.dry_run)
             } else {

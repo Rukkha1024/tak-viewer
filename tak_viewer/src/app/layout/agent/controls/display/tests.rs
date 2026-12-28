@@ -18,6 +18,8 @@ fn d9_ambiguous_cell_requires_unique_marker() {
     let before = app.views[0].graph.layout.clone();
     assert!(app.display_control("cell", "1,Heel").unwrap_err().contains("Heel"));
     assert_eq!(before, app.views[0].graph.layout);
+    let uid = tak_core::tak::uid_hex(&app.views[0].data.as_ref().unwrap().markers[1].uid);
+    app.display_control("cell", &format!("1,uid:{uid}")).unwrap();
     app.display_control("cell", "1,Toe").unwrap();
 }
 

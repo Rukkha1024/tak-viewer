@@ -10,7 +10,7 @@ use crate::ui::c3d_export::{self, Chosen, Event};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use tak_core::c3d::{Options, Report, Source, Taken};
+use tak_core::c3d::{ExportFolder, Options, Report, Source};
 use tak_core::edit::DocumentSnapshot;
 
 /// The open window and the files it is for.
@@ -22,10 +22,8 @@ pub(in crate::app) struct Job { request: Request, files: Vec<String>, rx: Receiv
 
 struct Work {
     source: PathBuf,
-    opened: Option<Arc<std::sync::Mutex<tak_core::c3d::Opened>>>,
-    edited: Option<DocumentSnapshot>,
+    input: Option<Capture>,
     output: PathBuf,
-    taken: Taken,
 }
 
 /// What came of the files so far: the new files, and the failed ones with the reason.
@@ -80,15 +78,57 @@ impl TakViewerApp {
 
     pub(in crate::app) fn close_c3d_export(&mut self) { drop_later(self.c3d_window.take()); }
 
-    /// The open view of `file`, the active one first.
-    fn c3d_view(&self, file: &Path) -> Option<&View> {
+    /// Open views, active first, including hidden layouts and overlays.
+    fn c3d_views(&self) -> impl Iterator<Item = &View> {
         std::iter::once(self.active).chain(self.open_views()).map(|slot| &self.views[slot])
             .chain(view_walk::hidden(&self.layout_tabs).flat_map(|(_, layout)| &layout.views))
             .flat_map(|view| std::iter::once(view).chain(view.overlay_owners()))
-            .find(|view| view.remote.is_none() && view.path() == Some(file)
+    }
+
+    fn c3d_view(&self, file: &Path) -> Option<&View> {
+        self.c3d_views().find(|view| view.remote.is_none() && view.path() == Some(file)
                 && view.shared_target().as_deref() == Some(file)
                 && view.edit_document.as_ref().is_none_or(|doc| doc.lock().is_ok_and(|doc|
                     doc.save_path().unwrap_or(doc.source_path()) == file)))
+    }
+
+    pub(in crate::app) fn live_c3d(
+        &self, request: &crate::platform::control::Request, ticket: crate::platform::control::Ticket,
+    ) -> Result<(), String> {
+        use tak_core::c3d::command;
+        use tak_core::cli_args::CommandError;
+        let batch = request.export_c3d_batch.is_some();
+        let args = request.export_c3d.as_ref().or(request.export_c3d_batch.as_ref()).unwrap().clone();
+        let dry = request.dry_run;
+        command::path_indices(&args, batch)?;
+        // Capture once, before the worker resolves aliases or reads any files.
+        let mut captures = Vec::new();
+        for view in self.c3d_views().filter(|v| v.remote.is_none()) {
+            let Some(file) = view.path() else { continue };
+            let input = (|| {
+                if view.try_shared_target()?.as_deref() != Some(file) { return Ok(None); }
+                let doc = view.edit_document.as_ref().map(|d| d.try_lock())
+                    .transpose().map_err(|_| "마커 편집 문서를 사용 중이에요.")?;
+                if doc.as_ref().is_some_and(|d| d.save_path().unwrap_or(d.source_path()) != file) {
+                    return Ok(None);
+                }
+                Ok::<_, String>(Some(capture(view, doc.as_deref())))
+            })();
+            if let Some(result) = input.transpose() { captures.push((file.to_owned(), result)); }
+        }
+        std::thread::Builder::new().name("live-c3d".into()).spawn(move || {
+            let result = command::export_with(&args, batch, dry, |s| s.into(), |file| {
+                let found = captures.iter().find(|(path, _)| Self::same_local_path(path, file));
+                let input = found.map(|(_, result)| result.as_ref()).transpose().map_err(String::clone);
+                (found.is_some(), input.and_then(|input| read_source(file, input).map(|take| (take, input.is_some_and(|c| c.dirty)))))
+            }).map_err(|e| match e { CommandError::Argument(s) | CommandError::Failure(s) => s })
+              .and_then(|(report, code)| {
+                  if !batch && code != 0 { return Err(report.items[0]["error"].as_str().unwrap_or_default().into()); }
+                  Ok(serde_json::json!({"items": report.items, "complete":code == 0}))
+              });
+            ticket.finish(result);
+        }).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn c3d_take(&self, file: &Path) -> Option<OpenTake> {
@@ -140,11 +180,10 @@ impl TakViewerApp {
         push_recent(&mut self.settings.c3d_folders, chosen.folder.to_string_lossy().into_owned());
         let work: Vec<Work> = window.files.iter().zip(&chosen.names).map(|(source, name)| {
             let view = self.c3d_view(source);
-            let opened = view.and_then(|v| v.data.as_ref()?.c3d.clone());
-            let edited = view.and_then(|view| view.edit_document.as_ref())
-                .and_then(|session| session.lock().ok().map(|document| document.snapshot())).filter(DocumentSnapshot::is_loaded);
+            let doc = view.and_then(|v| v.edit_document.as_ref()).and_then(|d| d.lock().ok());
+            let input = view.map(|v| capture(v, doc.as_deref()));
             // A name that was taken meanwhile gets the next number. No file is ever replaced (user).
-            Work { source: source.clone(), opened, edited, output: chosen.folder.join(name), taken: Taken::Number }
+            Work { source: source.clone(), input, output: chosen.folder.join(name) }
         }).collect();
         drop_later(Some(window));
         let request = self.action_request("export_c3d", "Export to C3D", || serde_json::json!({
@@ -186,8 +225,11 @@ fn start(ctx: &egui::Context, work: Vec<Work>, options: Options, request: Reques
     let wake = ctx.clone();
     std::thread::Builder::new().name("c3d-export".into()).spawn(move || {
         let mut done = Done::default();
+        let folder = work.first().and_then(|item| item.output.parent()).ok_or_else(|| "저장할 폴더를 골라 주세요.".to_owned())
+            .and_then(|p| ExportFolder::new(p).map_err(|e| e.to_string()));
         for item in &work {
-            match write(item, &options) {
+            let result = folder.as_ref().map_err(String::clone).and_then(|dir| write(item, &options, dir));
+            match result {
                 Ok(saved) => done.saved.push(saved),
                 Err(why) => done.failed.push((name_of(&item.source), why)),
             }
@@ -198,17 +240,53 @@ fn start(ctx: &egui::Context, work: Vec<Work>, options: Options, request: Reques
     Job { request, files, rx, line, waiting: VecDeque::new(), done: Done::default() }
 }
 
-fn write(work: &Work, options: &Options) -> Result<(PathBuf, Report), String> {
-    let mut source = match &work.opened {
+struct Capture {
+    stamp: Option<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    opened: Option<Arc<std::sync::Mutex<tak_core::c3d::Opened>>>,
+    edited: Option<DocumentSnapshot>,
+    dirty: bool,
+}
+
+fn capture(view: &View, doc: Option<&tak_core::edit::EditDocument>) -> Capture {
+    Capture {
+        stamp: view.source_stamp.as_ref().and_then(|s| s.try_lock().ok()?.clone()),
+        opened: view.data.as_ref().and_then(|data| data.c3d.clone()),
+        edited: doc.map(|d| d.snapshot()).filter(DocumentSnapshot::is_loaded),
+        dirty: doc.is_some_and(|d| d.is_dirty()),
+    }
+}
+
+fn read_source(file: &Path, input: Option<&Capture>) -> Result<Source, String> {
+    let mut source = match input.and_then(|c| c.opened.as_ref()) {
         Some(opened) => opened.lock().map_err(|_| "열린 C3D를 읽지 못했어요.".to_owned())?.export_source(),
-        None => Source::read(&work.source).map_err(|e| read_error(&e.to_string()))?,
+        None => {
+            let check = || {
+                if let Some(c) = input {
+                    if !c.stamp.as_ref().is_some_and(|(path, size, time)| time.is_some()
+                        && file.canonicalize().ok().as_ref() == Some(path)
+                        && tak_core::file_stamp::at(file).ok() == Some((*size, *time))) {
+                        return Err("열어 둔 파일이 바뀌었거나 확인할 수 없어요. 다시 열어 주세요.".to_owned());
+                    }
+                }
+                Ok(())
+            };
+            check()?;
+            let read = Source::read(file);
+            check()?;
+            read.map_err(|e| read_error(&e.to_string()))?
+        }
     };
-    if let Some(edited) = &work.edited { source.apply(edited); }
+    if let Some(edited) = input.and_then(|c| c.edited.as_ref()) { source.apply(edited); }
+    Ok(source)
+}
+
+fn write(work: &Work, options: &Options, folder: &ExportFolder) -> Result<(PathBuf, Report), String> {
+    let source = read_source(&work.source, work.input.as_ref())?;
     let mut options = options.clone();
     // The file may have become shorter after it was opened.
     let take = source.take();
     options.frames = options.frames.map(|(first, last)| (first.max(take.start_frame), last.min(take.end_frame))).filter(|(first, last)| first <= last);
-    source.save(&options, &work.output, work.taken).map_err(|e| e.to_string())
+    folder.save_numbered(&source, &options, &work.output).map_err(|e| e.to_string())
 }
 
 /// The reader speaks English to developers. Its Korean lines are for the person.
@@ -219,6 +297,40 @@ fn read_error(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn g1_window_source_version() {
+        use tak_core::edit::{EditDocument, PreparedInput};
+        let dir = tak_core::test_support::TempDir::new("window_version");
+        let source = dir.join("walk.takm");
+        let make = |bytes: Vec<u8>| tak_core::takm::write(&mut std::fs::File::create(&source).unwrap(),
+            &bytes, "walk.tak", "").unwrap();
+        make(tak_core::sample_tak::sample_tak_for_label_walk());
+        let mut doc = EditDocument::unloaded(source.clone());
+        doc.install_prepared(doc.revision(), PreparedInput::read_from_path(&source).unwrap().0).unwrap();
+        let output = dir.join("out.c3d");
+        let folder = ExportFolder::new(&dir).unwrap();
+        let work = Work { source: source.clone(), output: output.clone(),
+            input: Some(Capture { stamp: Some((source.canonicalize().unwrap(), std::fs::metadata(&source).unwrap().len(),
+                std::fs::metadata(&source).unwrap().modified().ok())), opened: None, edited: Some(doc.snapshot()), dirty: false }) };
+        let options = Options::default();
+        write(&work, &options, &folder).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        // Unchanged file, default options, previous window writer.
+        let mut reference = Source::read(&source).unwrap();
+        reference.apply(&doc.snapshot());
+        let mut expected = Vec::new();
+        reference.write(&options, &mut expected).unwrap();
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.len(), 4528);
+        assert_eq!(bytes.iter().fold(0u64, |v,b| v.wrapping_mul(31).wrapping_add(*b as u64)), 0x339fdf38b29d67a2);
+        std::fs::remove_file(&output).unwrap();
+        make(tak_core::sample_tak::sample_tak_with_devices());
+        let result = write(&work, &options, &folder);
+        assert!(result.err().unwrap().contains("바뀌"));
+        assert!(!output.exists());
+        let disk = Work { input: None, ..work };
+        assert_eq!(write(&disk, &options, &folder).unwrap().1.frames, 300);
+    }
 
     #[test]
     fn reexport_uses_the_open_c3d_and_unsaved_edits() {
@@ -228,7 +340,7 @@ mod tests {
         let source = dir.join("walk.c3d");
         let output = dir.join("other.c3d");
         std::fs::write(&seed, tak_core::sample_tak::sample_tak_for_label_walk()).unwrap();
-        Source::read(&seed).unwrap().save(&Options::default(), &source, Taken::Refuse).unwrap();
+        Source::read(&seed).unwrap().save(&Options::default(), &source, tak_core::c3d::Taken::Refuse).unwrap();
         let opened = tak_core::c3d::open(&source).unwrap();
         let mut doc = EditDocument::unloaded(source.clone());
         doc.install_prepared(doc.revision(), opened.prepare().unwrap().0).unwrap();
@@ -238,10 +350,11 @@ mod tests {
         doc.apply(&patch, true).unwrap();
         std::fs::write(&source, b"external").unwrap();
         let work = Work {
-            source: source.clone(), opened: Some(Arc::new(std::sync::Mutex::new(opened))),
-            edited: Some(doc.snapshot()), output: output.clone(), taken: Taken::Number,
+            source: source.clone(), output: output.clone(),
+            input: Some(Capture { opened: Some(Arc::new(std::sync::Mutex::new(opened))),
+                stamp: None, edited: Some(doc.snapshot()), dirty: true }),
         };
-        write(&work, &Options::default()).unwrap();
+        write(&work, &Options::default(), &ExportFolder::new(&dir).unwrap()).unwrap();
         assert_eq!(tak_core::c3d::read(&output).unwrap().trajectories[0].name, "Changed");
         assert_eq!(std::fs::read(source).unwrap(), b"external");
     }

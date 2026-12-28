@@ -7,7 +7,12 @@ use serde_json::{json, Value};
 use tak_core::view_data::ViewData;
 
 pub(in crate::app) fn unique_marker(data: &ViewData, name: &str) -> Result<usize, String> {
-    let mut matches = data.markers.iter().enumerate().filter(|(_, m)| m.name == name);
+    let uid = name.strip_prefix("uid:");
+    let literal = name.strip_prefix("name:").unwrap_or(name);
+    let mut matches = data.markers.iter().enumerate().filter(|(_, m)| match uid {
+        Some(hex) => tak_core::tak::uid_hex(&m.uid).eq_ignore_ascii_case(hex),
+        None => m.name == literal,
+    });
     let (index, first) = matches.next().ok_or_else(|| format!("마커 '{name}'을 찾을 수 없어요."))?;
     if let Some((_, second)) = matches.next() {
         let choices = [first, second].into_iter().chain(matches.map(|(_, m)| m))
@@ -133,6 +138,10 @@ impl TakViewerApp {
             "display": self.control_display(ctx),
             "tab_discard_token": self.tab_discard_token(),
             "selected": if loaded { v.selected_names() } else { Vec::new() },
+            "selected_uids": if loaded {
+                v.selected.iter().filter_map(|&i| v.data.as_ref()?.markers.get(i))
+                    .map(|m| tak_core::tak::uid_hex(&m.uid)).collect::<Vec<_>>()
+            } else { Vec::new() },
             "range": loaded.then_some(v.range).flatten()
         })
     }
@@ -412,6 +421,25 @@ mod tests {
         assert_eq!(state["tab_id"], target);
         assert_eq!(state["file_id"], 3);
         assert_eq!(state["frame"], 6);
+    }
+
+    #[test]
+    fn live_uid_selects_one_duplicate_and_preserves_numeric_names() {
+        let ctx = egui::Context::default();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        let (_, rx) = std::sync::mpsc::channel();
+        app.dock = dock::default_layout_for(&[0]);
+        let data = views::sample_data("exact.takm", &["Heel", "Heel", "123", "uid:123"]);
+        let uid = tak_core::tak::uid_hex(&data.markers[1].uid);
+        assert_eq!(unique_marker(&data, "123"), Ok(2));
+        assert_eq!(unique_marker(&data, "name:uid:123"), Ok(3));
+        assert!(unique_marker(&data, "Heel").unwrap_err().contains(&uid));
+        assert!(unique_marker(&data, "uid:123").is_err());
+        app.views[0].show(data, rx, 1, 1.0, 0.0);
+        let request = Request { select: Some(format!("uid:{uid}")), ..Default::default() };
+        let state = app.live_view(&request, 1., &ctx).unwrap();
+        assert_eq!(state["selected"], json!(["Heel"]));
+        assert_eq!(state["selected_uids"], json!([uid]));
     }
 
     #[test]

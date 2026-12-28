@@ -11,6 +11,7 @@ pub enum Kind {
     View,
     Edit,
     Save,
+    Export,
     Open,
     Close,
 }
@@ -52,6 +53,10 @@ pub struct Request {
     pub open: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_as: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_c3d: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_c3d_batch: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub save: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -96,6 +101,8 @@ impl Request {
     pub fn kind(&self) -> Kind {
         if self.edit.is_some() || self.undo || self.redo {
             Kind::Edit
+        } else if self.export_c3d.is_some() || self.export_c3d_batch.is_some() {
+            Kind::Export
         } else if self.save || self.save_as.is_some() {
             Kind::Save
         } else if self.open.is_some() || self.next || self.previous {
@@ -150,6 +157,7 @@ impl Request {
     pub fn validate(&self) -> Result<(), String> {
         let actions = [self.changes_view(), self.edit.is_some(), self.undo, self.redo,
             self.open.is_some(), self.next, self.previous, self.close, self.exit,
+            self.export_c3d.is_some(), self.export_c3d_batch.is_some(),
             self.save, self.save_as.is_some(), self.set.is_some(), self.list_settings];
         if actions.into_iter().filter(|v| *v).count() > 1 {
             return Err("파일이나 편집 명령은 한 번에 하나씩 보내 주세요.".into());
@@ -159,8 +167,8 @@ impl Request {
                 | "close=others" | "close=saved" | "close=all")) {
             return Err("--discard는 파일을 바꾸거나 닫을 때만 쓸 수 있어요.".into());
         }
-        if self.dry_run && self.edit.is_none() && self.kind() != Kind::Save {
-            return Err("--dry-run은 편집이나 저장에만 쓸 수 있어요.".into());
+        if self.dry_run && self.edit.is_none() && !matches!(self.kind(), Kind::Save | Kind::Export) {
+            return Err("--dry-run은 편집, 저장, 내보내기에만 쓸 수 있어요.".into());
         }
         if self.open.as_ref().is_some_and(|p| p.as_os_str().is_empty())
             || self.save_as.as_ref().is_some_and(|p| p.trim().is_empty()) {

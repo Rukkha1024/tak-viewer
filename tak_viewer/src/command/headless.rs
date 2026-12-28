@@ -780,8 +780,13 @@ mod output_tests {
                 let path = root.join(name);
                 for existing in [false, true] {
                     if existing { fs::write(&path, b"old").unwrap(); }
-                    assert_eq!(export(route, &source, &path), 0, "{route} {name} {existing}");
-                    verify(route, &path, &source);
+                    if path == inside {
+                        assert_ne!(export(route, &source, &path), 0, "{route} {name} {existing}");
+                        assert_eq!(fs::read(&path).ok(), existing.then(|| b"old".to_vec()));
+                    } else {
+                        assert_eq!(export(route, &source, &path), 0, "{route} {name} {existing}");
+                        verify(route, &path, &source);
+                    }
                     assert_eq!(fs::read(&source).unwrap(), before);
                     no_parts(&root);
                 }
@@ -792,9 +797,10 @@ mod output_tests {
                 let target = root.join(name);
                 if target.exists() { fs::write(&target, b"old").unwrap(); }
                 std::os::unix::fs::symlink(Path::new("..").join(name), &alias).unwrap();
-                assert_eq!(export(route, &source, &alias), 0, "{route} {name}");
+                let before_target = fs::read(&target).ok();
+                assert_ne!(export(route, &source, &alias), 0, "{route} {name}");
                 assert!(alias.is_symlink());
-                verify(route, &target, &source);
+                assert_eq!(fs::read(&target).ok(), before_target);
                 assert_eq!(fs::read(&source).unwrap(), before);
                 no_parts(&root);
             }

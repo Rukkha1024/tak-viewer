@@ -1,6 +1,191 @@
 use super::*;
 use crate::model::action_source::{ActionSource, By, Via};
 
+fn export_request(file: &Path, output: &Path) -> crate::platform::control::Request {
+    crate::platform::control::Request { export_c3d: Some(vec![output.display().to_string(),
+        file.display().to_string()]), ..Default::default() }
+}
+
+#[test]
+fn g1_devices_and_edits_match_save_then_export() {
+    use tak_core::c3d::{Source, Taken};
+    for devices in [true, false] {
+        let ctx = egui::Context::default();
+        let dir = TempDir::new("export_parity");
+        let file = dir.join("source.takm");
+        let output = dir.join("live.c3d");
+        let saved = dir.join("saved.takm");
+        let bytes = if devices { tak_core::sample_tak::sample_tak_with_export_plate() }
+            else { tak_core::sample_tak::sample_tak_for_definitions() };
+        tak_core::takm::write(&mut std::fs::File::create(&file).unwrap(), &bytes, "walk.tak", "").unwrap();
+        let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+        app.window.settings_read_only = true;
+        app.open_in(&ctx, 0, file.clone());
+        wait_for(&ctx, &mut app, |a| a.views[0].data.as_ref().is_some_and(|v| !v.is_preview() && !v.analog_pending)
+            && !a.views[0].analog_work_pending());
+        let rows = if devices { r#"[
+            {"op":"delete","tracks":["LKNE"],"range":[30,30]},
+            {"op":"fill","tracks":["LKNE"],"method":"constant","range":[30,30]},
+            {"op":"smooth","tracks":["LKNE"],"range":[25,35]}
+        ]"# } else { r#"[
+            {"op":"merge","direction":"down","tracks":["B","A"],"range":[4,4]},
+            {"op":"rename","target":"A","name":"Knee"}
+        ]"# };
+        let (ticket, reply) = Ticket::test_pair();
+        app.live_edit(&ctx, rows.as_bytes().to_vec(), ticket, false).unwrap();
+        wait_for(&ctx, &mut app, settled);
+        let edits = reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert!(edits["rows"].as_array().unwrap().iter().all(|r| r["changed"] == true), "{edits}");
+        let (ticket, reply) = Ticket::test_pair();
+        app.live_c3d(&export_request(&file, &output), ticket).unwrap();
+        app.save_markers_to(&ctx, 0, Some(|_: &TakViewerApp, _: usize| Some(saved.clone())), false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0) && settled(a));
+        let result = reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(result["items"][0]["unsaved_edits"], true);
+        let reference = dir.join("saved.c3d");
+        let (_, report) = Source::read(&saved).unwrap().save(&Default::default(), &reference, Taken::Refuse).unwrap();
+        if devices { assert_eq!((report.frames, report.plates, report.analog_channels), (300, 1, 8)); }
+        let a = std::fs::read(&output).unwrap();
+        let b = std::fs::read(&reference).unwrap();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.iter().zip(b).position(|(x,y)| *x != y), None, "devices={devices}");
+    }
+}
+
+#[test]
+fn g1_snapshot_survives_undo_tab_and_overlay() {
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("export_tabs");
+    let mut app = prepared(&ctx, &dir);
+    let file = dir.join("source.takm");
+    let output = dir.join("before.c3d");
+    let (ticket, reply) = Ticket::test_pair();
+    app.live_c3d(&export_request(&file, &output), ticket).unwrap();
+    app.undo_redo(&ctx, false);
+    assert!(!app.views[0].marker_dirty());
+    let shared = app.views[0].shared_file().unwrap();
+    app.new_layout_tab();
+    app.dock = dock::default_layout_for(&[0]);
+    app.views[0].show_shared_file(shared, 99, 1., 0.);
+    super::super::super::integration_tests::add_overlay_host(&ctx, &mut app);
+    assert_eq!(reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()["items"][0]["unsaved_edits"], true);
+    let after = dir.join("after.c3d");
+    let (ticket, reply) = Ticket::test_pair();
+    app.live_c3d(&export_request(&file, &after), ticket).unwrap();
+    let result = reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(result["items"][0]["origin"], "open_document");
+    assert_eq!(result["items"][0]["unsaved_edits"], false);
+    let count = |p: &Path| tak_core::c3d::read(p).unwrap().trajectories[0].frames.len();
+    assert_eq!(count(&output) + 1, count(&after));
+}
+
+#[test]
+fn g1_same_name_has_one_winner() {
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("export_race");
+    let app = prepared(&ctx, &dir);
+    let output = dir.join("one.c3d");
+    let request = export_request(&dir.join("source.takm"), &output);
+    let jobs = [0, 1].map(|_| {
+        let (ticket, reply) = Ticket::test_pair();
+        app.live_c3d(&request, ticket).unwrap();
+        reply
+    });
+    assert_eq!(jobs.into_iter().filter(|rx| rx.recv_timeout(Duration::from_secs(10)).unwrap().is_ok()).count(), 1);
+    tak_core::c3d::read(&output).unwrap();
+    assert!(!dir.join("one (1).c3d").exists());
+}
+
+#[test]
+fn g1_export_rejects_replacement_and_continues() {
+    use crate::platform::control::Request;
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("export_replacement");
+    let app = prepared(&ctx, &dir);
+    let file = dir.join("source.takm");
+    let other = dir.join("other.takm");
+    std::fs::copy(&file, &other).unwrap();
+    tak_core::takm::write(&mut std::fs::File::create(&file).unwrap(),
+        &tak_core::sample_tak::sample_tak_with_devices(), "other.tak", "").unwrap();
+    let (ticket, reply) = Ticket::test_pair();
+    app.live_c3d(&Request { export_c3d_batch: Some(vec![dir.display().to_string(),
+        file.display().to_string(), other.display().to_string()]), ..Default::default() }, ticket).unwrap();
+    let result = reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(result["complete"], false, "{result}");
+    assert!(result["items"][0]["error"].as_str().unwrap().contains("바뀌"));
+    assert!(!dir.join("source.c3d").exists());
+    assert!(dir.join("other.c3d").exists());
+}
+
+#[test]
+fn g1_export_preview_guidance() {
+    let request = crate::platform::control::Request { dry_run: true, ..Default::default() };
+    assert!(request.validate().unwrap_err().contains("내보내기"));
+}
+
+#[test]
+fn live_save_as_rescues_changed_and_missing_source() {
+    use crate::platform::control::{Inbox, Request};
+    for missing in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = TempDir::new("live_rescue");
+        let mut app = prepared(&ctx, &dir);
+        app.window.control = Some(Inbox::isolated_for_static_test());
+        wait_for(&ctx, &mut app, |a| a.live_busy(&ctx).is_none());
+        let source = dir.join("source.takm");
+        let copy = dir.join("rescued.takm");
+        if missing { std::fs::remove_file(&source).unwrap(); }
+        else { std::fs::write(&source, b"external").unwrap(); }
+        let mut request = Request { save_as: Some(copy.to_str().unwrap().into()), ..Default::default() };
+        request.prepare();
+        let id = request.id.as_deref().unwrap();
+        assert_eq!(app.agent_request(id, request.kind(), &request, 0., &ctx).unwrap()["pending"], true);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+        app.window.control.as_ref().unwrap().static_test_result(id).unwrap().unwrap();
+        assert!(!tak_core::tak::read_take(&copy).unwrap().trajectories[0].frames.contains(&2));
+        if missing { assert!(!source.exists()); }
+        else { assert_eq!(std::fs::read(source).unwrap(), b"external"); }
+    }
+}
+
+#[test]
+fn live_export_keeps_edits_in_single_and_mixed_batch_without_overwrite() {
+    use crate::platform::control::Request;
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("live_export");
+    let app = prepared(&ctx, &dir);
+    let source = dir.join("source.takm");
+    let other = dir.join("other.takm");
+    let output = dir.join("out.c3d");
+    std::fs::copy(&source, &other).unwrap();
+    let run = |request| {
+        let (ticket, reply) = Ticket::test_pair();
+        app.live_c3d(&request, ticket).unwrap();
+        reply.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    let one = Request { export_c3d: Some(vec![output.display().to_string(), "--one-based".into(),
+        source.display().to_string()]), ..Default::default() };
+    let preview = Request { dry_run: true, ..one.clone() };
+    assert_eq!(run(preview.clone()).unwrap()["items"][0]["status"], "planned");
+    assert!(!output.exists());
+    assert_eq!(run(one.clone()).unwrap()["items"][0]["unsaved_edits"], true);
+    assert!(run(preview).is_err());
+    let bytes = std::fs::read(&output).unwrap();
+    assert!(run(one).is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    let batch = Request { export_c3d_batch: Some(vec![dir.display().to_string(),
+        source.display().to_string(), other.display().to_string()]), ..Default::default() };
+    let result = run(batch).unwrap();
+    assert_eq!(result["items"][0]["unsaved_edits"], true);
+    assert_eq!(result["items"][1]["unsaved_edits"], false);
+    assert_eq!(result["items"][0]["origin"], "open_document");
+    assert_eq!(result["items"][1]["origin"], "disk");
+    let count = |path: &Path| tak_core::c3d::read(path).unwrap().trajectories[0].frames.len();
+    assert_eq!(count(&output), count(&dir.join("source.c3d")));
+    assert_eq!(count(&output) + 1, count(&dir.join("other.c3d")));
+    assert!(app.views[0].marker_dirty());
+}
+
 // The requests in these cases all precede the first worker reply.
 pub(super) fn assert_save_actions(app: &mut TakViewerApp, expected: &[(&str, ActionSource, &str)]) {
     let path = app.finish_action_log().unwrap().unwrap();

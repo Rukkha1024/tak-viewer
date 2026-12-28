@@ -20,6 +20,9 @@ tak_viewer --send PID [--if-window TOKEN] [--if-tab ID] [--tab N] [--view N] [--
 tak_viewer --send PID [--open FILE | --next | --previous | --close | --exit] [--discard TOKEN]
 tak_viewer --send PID [--edit EDITS.json | --save | --save-as FILE] [--dry-run]
 tak_viewer --send PID [--undo | --redo]
+tak_viewer --send PID [--id ID] --export-c3d OUT.c3d [OPTIONS] FILE
+tak_viewer --send PID [--id ID] --export-c3d-batch DIR [OPTIONS] FILE...
+  Includes open edits. Use --lookup ID. Select by uid:HEX or name:TEXT.
 tak_viewer --send PID [--list-settings | --set NAME=VALUE] [--discard TOKEN]
 tak_viewer --send PID --from actions.json";
 

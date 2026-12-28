@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.142.0 — 2026-12-28
+
+- Versions v0.111.0 through v0.140.0 could mix two takes in one C3D file if the open file was replaced. Markers could come from the first take and force data from the second. If this happened, export again from the right file. The viewer now skips a file when it detects a change.
+- Use a marker's ID to pick it when two markers have the same name. An agent can export one or more takes with unsaved marker edits. Each result tells you where the data came from and whether it used those edits.
+- Preview a single C3D export before saving. The viewer blocks output to the project's input folder, even through a link.
+
 ## v0.140.0 — 2026-12-28
 
 - Channels table: a blue check box for left and one for right in every row, as in the Anatomy panel. The letters L and R stand only in the head line and still set all rows. Both boxes are orange while the side is missing.

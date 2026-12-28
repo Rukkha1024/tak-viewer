@@ -167,6 +167,35 @@ pub struct Source {
     subjects: Vec<(String, String)>,
 }
 
+/// One resolved directory per export job. Only leaf names may vary between files.
+pub struct ExportFolder(PathBuf);
+
+impl ExportFolder {
+    pub fn new(dir: &Path) -> Result<Self> {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let real = dir.canonicalize().map_err(write_error)?;
+        if !real.is_dir() { return err("저장할 폴더를 찾을 수 없어요."); }
+        if [dir, &real].iter().any(|p| tak::repo_root(p).is_some_and(|root| tak::in_repo_input(p, &root))) {
+            return err("input/ 폴더에는 저장하지 않아요. 다른 폴더를 골라 주세요.");
+        }
+        Ok(Self(real))
+    }
+
+    fn destination(&self, requested: &Path, taken: Taken) -> Result<PathBuf> {
+        let name = requested.file_name().ok_or_else(|| TakError("파일 이름을 적어 주세요.".into()))?;
+        let path = self.0.join(name);
+        if name.to_string_lossy().contains(':') { return err("파일 이름을 확인해 주세요."); }
+        if !command::is_c3d(&path) || crate::take_paths::protected_c3d_destination(&path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
+        if taken == Taken::Refuse && path.is_symlink() { return err("새 C3D 파일을 골라 주세요."); }
+        if taken == Taken::Refuse && path.try_exists().map_err(write_error)? { return Err(write_error(std::io::ErrorKind::AlreadyExists.into())); }
+        Ok(path)
+    }
+
+    pub fn save_numbered(&self, source: &Source, options: &Options, requested: &Path) -> Result<(PathBuf, Report)> {
+        source.save_checked(options, &self.destination(requested, Taken::Number)?, Taken::Number)
+    }
+}
+
 impl Source {
     /// Read a local TAK, TAKM or Motive C3D.
     pub fn read(path: &Path) -> Result<Source> {
@@ -201,8 +230,16 @@ impl Source {
     /// Write a `.c3d` and return its name. Never a take, never inside the repository's `input/`.
     /// A failed export leaves the old file as it was.
     pub fn save(&self, options: &Options, path: &Path, taken: Taken) -> Result<(PathBuf, Report)> {
-        if !command::is_c3d(path) || crate::take_paths::protected_c3d_destination(path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
-        if tak::repo_root(path).is_some_and(|root| tak::in_repo_input(path, &root)) { return err("input/ 폴더에는 저장하지 않아요. 다른 폴더를 골라 주세요."); }
+        let checked = Self::destination(path, taken)?;
+        let (saved, report) = self.save_checked(options, &checked, taken)?;
+        Ok((path.with_file_name(saved.file_name().unwrap()), report))
+    }
+
+    fn destination(path: &Path, taken: Taken) -> Result<PathBuf> {
+        ExportFolder::new(path.parent().unwrap_or(Path::new(".")))?.destination(path, taken)
+    }
+
+    fn save_checked(&self, options: &Options, path: &Path, taken: Taken) -> Result<(PathBuf, Report)> {
         // Checked again at the end. Here it only saves the work.
         if taken == Taken::Refuse && path.exists() { return Err(write_error(std::io::ErrorKind::AlreadyExists.into())); }
         let mut report = None;
