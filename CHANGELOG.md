@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.148.0 — 2026-12-28
+
+- See which markers the gap summary leaves out and how to list every gap. Find device names, shortcuts you can change and free marker names.
+- Keep saving pictures when a name is missing or a frame is out of range. See which names were missing and which frames were used for each file. If the graphs take too long, see when to try again with a new request ID.
+
 ## v0.147.0 — 2026-12-28
 
 - 화면과 사용 방법은 그대로입니다. 출시 전에 빠진 시험과 작업 결과가 늦게 도착할 때 생기는 오류를 더 찾아냅니다.

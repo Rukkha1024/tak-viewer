@@ -56,7 +56,7 @@ impl Bounds {
         let mut result = options.clone();
         let (first,last) = (take.start_frame, take.end_frame);
         if let Some((a,b)) = self.working {
-            if a > b || a < first || b > last { return Err(TakError(format!("작업 구간을 확인해 주세요. ({a}-{b})"))); }
+            if a > b || a < first || b > last { return Err(TakError(format!("작업 구간을 확인해 주세요. ({a}-{b}) 허용 범위는 {first}~{last}예요."))); }
         }
         if let Some([a,b]) = self.edges {
             let (x,y) = self.working.unwrap_or((first,last));
@@ -64,6 +64,11 @@ impl Bounds {
                 Edge::Take => whole, Edge::Working => work, Edge::Number(n) => n,
             };
             result.frames = Some((pick(a,first,x),pick(b,last,y)));
+            if let Some((start,end)) = result.frames {
+                if start < first || end > last || start > end {
+                    return Err(TakError(format!("프레임 범위가 파일을 벗어났어요. ({start}:{end}) 허용 범위는 {first}~{last}예요.")));
+                }
+            }
         }
         Ok(result)
     }

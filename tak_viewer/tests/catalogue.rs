@@ -4,6 +4,100 @@ use serde_json::Value;
 
 const VIEWER: &str = env!("CARGO_BIN_EXE_tak_viewer");
 
+fn pictures(args: &str, code: i32) -> (tak_core::test_support::TempDir, String) {
+    let dir = tak_core::test_support::TempDir::new("picture_compat");
+    for (name, bytes) in [("a", tak_core::sample_tak::sample_tak()),
+                          ("b", tak_core::sample_tak::sample_tak_for_definitions()),
+                          ("c", tak_core::sample_tak::sample_tak())] {
+        tak_core::takm::write(&mut std::fs::File::create(dir.join(format!("{name}.takm"))).unwrap(),
+            &bytes, "synthetic.tak", "test").unwrap();
+    }
+    let output = Command::new(VIEWER).current_dir(&*dir).env("TAK_VIEWER_DATA_DIR", &*dir)
+        .args(args.split_whitespace()).output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr).into_owned();
+    println!("{args} -> {:?} {err}", output.status.code());
+    assert_eq!(output.status.code(), Some(code), "{args} {err}");
+    (dir, err)
+}
+
+fn record(path: std::path::PathBuf) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn compat_elders_flags() {
+    for names in ["LKNE,LASI", "LASI"] {
+        let (dir, err) = pictures(&format!("--capture a.takm --headless --frames 10,20 --views persp,side --select {names} --out caps"), 0);
+        assert_eq!(dir.join("caps").read_dir().unwrap().count(), 6);
+        assert!(dir.join("caps/sheet.png").is_file());
+        let doc = record(dir.join("caps/captures.json"));
+        assert_eq!(doc["notes"][0], "No marker named LASI");
+        assert_eq!(doc["adjustments"]["missing_names"], serde_json::json!(["LASI"]));
+        assert_eq!(doc["adjustments"]["list_names"], "--dump FILE OUT.json");
+        assert!(err.contains("LASI") && err.contains("--dump") && err.contains("a.takm"));
+    }
+}
+
+#[test]
+fn compat_skill_shots() {
+    for (file, args) in [
+        ("full.png", "--frame 600 --select LASI a.takm"),
+        ("compare.png", "--frame 600 --select LASI a.takm b.takm c.takm"),
+        ("full.png", "--size 1400x860 --frame 600 --comments --crop-panel COMMENTS --scale 3 --regions a.takm"),
+        ("a.png", "--frame 10 --select LASI a.takm"),
+        ("a.png", "--frame 600 a.takm"),
+        ("a.png", "--range 10-600 --working-range 1-600 a.takm"),
+    ] {
+        let (dir, err) = pictures(&format!("--headless --screenshot {file} {args}"), 0);
+        assert!(dir.join(file).is_file() && err.contains("a.takm"), "{err}");
+        if args.contains("600") { assert!(err.contains("299") && err.contains("600"), "{err}"); }
+        if args.contains("LASI") { assert!(err.contains("--dump") && err.contains("LASI")); }
+        if args.contains("c.takm") { assert!(err.contains("b.takm") && err.contains("c.takm")); }
+    }
+}
+
+#[test]
+fn compat_space_edge() {
+    for frames in ["600", "10,600"] {
+        let (dir, err) = pictures(&format!("--capture a.takm --headless --frames {frames} --views persp --fit frame --size 1200x1000 --no-names --no-sheet --out caps"), 0);
+        let doc = record(dir.join("caps/captures.json"));
+        assert_eq!(doc["shots"].as_array().unwrap().len(), frames.split(',').count());
+        assert_eq!(doc["adjustments"]["frames"][0]["used"], 299);
+        assert!(err.contains("600") && err.contains("299"));
+    }
+}
+
+#[test]
+fn compat_two_take_check() {
+    let (dir, err) = pictures("--check a.takm b.takm --frames 600 --views persp --select LKNE --out check", 1);
+    let doc = record(dir.join("check/check.json"));
+    for (i, file) in doc["files"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(file["pictures"]["complete_shots"], 1);
+        let cap = record(dir.join("check").join(file["pictures"]["folder"].as_str().unwrap()).join("captures.json"));
+        assert_eq!(file["adjustments"], cap["adjustments"]);
+        assert_eq!(file["adjustments"]["frames"][0]["requested"], 600);
+        assert_eq!(file["adjustments"]["frames"][0]["used"], 12);
+        assert_eq!(file["adjustments"]["allowed"], serde_json::json!([0,12]));
+        assert_eq!(file["adjustments"]["missing_names"].as_array().unwrap().len(), i);
+    }
+    assert!(err.contains("b.takm") && err.contains("LKNE") && err.contains("600"));
+}
+
+#[test]
+fn compat_numbers_only() {
+    let (dir, err) = pictures("--check a.takm --frames 600 --no-pictures --out check", 0);
+    assert_eq!(record(dir.join("check/check.json"))["files"][0]["adjustments"]["frames"][0]["used"], 299);
+    assert!(err.contains("299"));
+}
+
+#[test]
+fn compat_summary_text() {
+    let list = discover();
+    let summary = list["commands"].as_array().unwrap().iter().find(|c| c["name"]=="--summary").unwrap();
+    assert_eq!(summary["gap_scope"], "Default lists cover template and extra markers. Unlabeled tracks are omitted unless requested by name.");
+    assert!(summary["gap_exclusions"].as_str().unwrap().contains("excluded_by_kind"));
+}
+
 fn discover() -> Value {
     let start = Instant::now();
     let out = Command::new(VIEWER).args(["--commands","all"]).env_remove("DISPLAY").output().unwrap();
@@ -211,6 +305,9 @@ fn trial_guidance() {
         &tak_core::sample_tak::sample_tak(), "synthetic.tak", "test").unwrap();
     let summary = trial(&dir,"--summary FILE.takm --json",true);
     for group in ["template","extra","other"] { assert_eq!(summary[0]["gaps"][group],serde_json::json!([])); }
+    assert_eq!(summary[0]["gaps"]["all_gaps"], entry("--summary")["all_gaps"]);
+    assert_eq!(summary[0]["gaps"]["excluded_by_kind"].as_object().unwrap().values()
+        .map(|n| n.as_u64().unwrap()).sum::<u64>(), 3);
     let command = entry("--summary")["all_gaps"]["command"].as_str().unwrap().replace("FILE","FILE.takm");
     let run = Command::new(VIEWER).current_dir(&*dir).env("TAK_VIEWER_DATA_DIR", &*dir)
         .args(command.split_whitespace()).output().unwrap();
@@ -237,6 +334,10 @@ fn trial_refusals() {
     std::fs::write(dir.join("wrong.json"), r#"[{"op":"delete","tracks":["Wrong"],"range":[4,6]}]"#).unwrap();
     for (args, hint) in [
         ("--summary missing.takm --json","경로"),
+        ("--numbers a.takm --markers BAD","--dump"),
+        ("--summary a.takm --markers BAD","--dump"),
+        ("--summary a.takm --xyz BAD","--dump"),
+        ("--numbers a.takm --frames 999:999","0~299"),
         ("--edit a.takm --from bad.json --out a.takm","다른 이름"),
         ("--edit a.takm --from wrong.json --out new.takm","--dump"),
         ("--edit a.takm --from bad.json --out new.takm","--commands edit"),
@@ -280,6 +381,13 @@ fn trial_printed_requests() {
                 let got = trial(&dir,"--edit-recording example.takm --recording 1",true);
                 assert_eq!(got["output_ms"],1300.0);
                 assert_eq!(got["state"]["clips"],preview["state"]["clips"]);
+            } else if matches!(kind, "channel" | "emg") {
+                let answer = trial(&dir, command, true);
+                assert_eq!(answer["saved"], true);
+                assert_eq!(answer["device_checked"], false);
+                assert_eq!(answer["device_source"], "--summary FILE --json");
+                assert_eq!(answer["title_source"], "--dump-device-signal FILE DEVICE CHANNEL raw OUT.json");
+                assert_eq!(answer["title_field"], "device");
             } else if kind == "layout" {
                 assert_eq!(trial(&dir,command,true)["saved"],true);
                 fs::write(dir.join(file),serde_json::json!({"key":request["key"]}).to_string()).unwrap();
@@ -303,5 +411,5 @@ fn trial_printed_requests() {
             }
         }
     }
-    assert_eq!(tested, ["assign","delete","fill","layout","merge","recording","rename","smooth"].into());
+    assert_eq!(tested, ["assign","channel","delete","emg","fill","layout","merge","recording","rename","smooth"].into());
 }

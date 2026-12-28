@@ -48,6 +48,7 @@ struct Input {
 }
 
 struct Options {
+    common: Option<FrameRange>,
     inputs: Vec<Input>,
     out: PathBuf,
     frames: Frames,
@@ -169,6 +170,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         })
         .collect();
     Ok(Options {
+        common: None,
         inputs,
         out,
         frames,
@@ -293,6 +295,7 @@ struct Report {
 
 #[derive(Serialize)]
 struct FileReport {
+    adjustments: Option<capture::Adjustments>,
     path: PathBuf,
     role: String,
     summary: Option<TakeSummary>,
@@ -435,20 +438,27 @@ fn capture_pictures(
 ) -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("뷰어 경로를 확인하지 못했어요. ({e})"))?;
-    let frames = frames
+    let frame_arg = frames
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
     let selected = options.select.join(",");
     let mut command = Command::new(exe);
+    if let Some(r) = options.common {
+        let spec = match &options.frames {
+            Frames::Explicit(spec) => spec,
+            Frames::Auto(_) => &FrameSpec::List(frames.to_vec()),
+        };
+        command.env(capture::CHECK_REQUEST, serde_json::to_string(&(r.first, r.last, spec)).unwrap());
+    }
     command
         .arg("--capture")
         .arg(&input.path)
         .args([
             "--headless",
             "--frames",
-            &frames,
+            &frame_arg,
             "--select",
             &selected,
             "--out",
@@ -473,7 +483,7 @@ fn capture_pictures(
 }
 
 fn execute(
-    options: Options,
+    mut options: Options,
     render: impl Fn(&Input, &[i64], &Options, &Path) -> Result<(), String>,
 ) -> Result<(PathBuf, Report), Error> {
     let out = validate_output(&options.out)?;
@@ -506,6 +516,7 @@ fn execute(
             last: a.last.min(b.last),
         })
         .filter(|r| r.first <= r.last);
+    options.common = range;
     let mut auto = match (&options.frames, range) {
         (Frames::Auto(n), Some(range)) => Some(AutoFrames::new(
             range,
@@ -585,7 +596,7 @@ fn execute(
     }
     if frames.is_empty() && matches!(options.frames, Frames::Explicit(_)) && range.is_some() {
         return Err(Error::Argument(
-            "지정한 프레임이 파일들의 공통 범위에 없어요.".into(),
+            format!("지정한 프레임이 파일들의 공통 범위에 없어요. {} 안에서 골라 주세요.", range.unwrap()),
         ));
     }
     let frame_ids: Vec<_> = frames.iter().map(|pick| pick.frame).collect();
@@ -595,6 +606,7 @@ fn execute(
         .zip(loaded.drain(..).zip(comparison_errors))
         .map(|(input, (loaded, errors))| {
             let mut report = FileReport {
+                adjustments: None,
                 path: input.path.clone(),
                 role: input.role.clone(),
                 summary: None,
@@ -605,6 +617,18 @@ fn execute(
             };
             match loaded {
                 Ok((take, summary)) => {
+                    if let Some(r) = range {
+                        let spec = match &options.frames {
+                            Frames::Explicit(spec) => Some(spec),
+                            Frames::Auto(_) => None,
+                        };
+                        let mut changes = capture::Adjustments::new(spec, r.first, r.last);
+                        changes.missing_names = options.select.iter()
+                            .filter(|name| !take.trajectories.iter().any(|t| t.name == **name))
+                            .cloned().collect();
+                        changes.report(&input.path);
+                        report.adjustments = Some(changes);
+                    }
                     report.frames = comparison::frame_coverage(&take, &frame_ids);
                     report.summary = Some(summary);
                 }

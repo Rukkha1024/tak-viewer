@@ -1210,7 +1210,7 @@ fn motion_bounds(spec: &str, first: i64, count: usize) -> Result<(i64, i64), Str
     let a: i64 = a.parse().map_err(|_| "Invalid first frame")?;
     let b: i64 = b.parse().map_err(|_| "Invalid last frame")?;
     if a < first || b < a || b.checked_sub(first).is_none_or(|i| i as usize >= count) {
-        return Err("Motion interval outside the recording".into());
+        return Err(format!("Motion interval {spec} outside the recording. Use {first} to {}.", first + count as i64 - 1));
     }
     Ok((a, b))
 }
@@ -1245,7 +1245,7 @@ fn exchange_points(take: &mut tak_core::tak::Take, number: i64, pairs: &str) -> 
         let locate = |name| {
             let mut responses = take.trajectories.iter().enumerate()
                 .filter(|(_, t)| t.kind == MarkerKind::Template && t.name == name);
-            let (index, track) = responses.next().ok_or_else(|| format!("No marker {name}"))?;
+            let (index, track) = responses.next().ok_or_else(|| format!("No marker {name}. See trajectories[].name in --dump FILE OUT.json"))?;
             if responses.next().is_some() { return Err(format!("Ambiguous marker {name}")); }
             Ok((index, track.frames.binary_search(&number).ok()))
         };

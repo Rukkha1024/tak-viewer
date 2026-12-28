@@ -50,7 +50,7 @@ fn label_key(s: &DocumentSnapshot, report: &mut Report, target: &TrackRef) -> Re
             }
             k
         } else {
-            declaration.ok_or_else(|| format!("마커를 찾을 수 없어요. {name}"))?
+            declaration.ok_or_else(|| format!("마커를 찾을 수 없어요. {name} (--dump FILE OUT.json)"))?
         }
     } else {
         let uid = report.resolve(s, target)?;
@@ -78,9 +78,28 @@ fn definition(
     let key = label_key(s, report, &target)?;
     // The editor remaps the armed definition even when it has no trajectory.
     let selection = EditSelection { armed_label: Some(key), ..Default::default() };
+    let requested = match &action { DefinitionEdit::Rename(name) => Some(name.clone()), _ => None };
     let patch = match s.edit_definition(key, action, selection) {
         Ok(patch) => Some(patch),
         Err(EditError::NoChange) => None,
+        Err(EditError::DuplicateLabel) if requested.is_some() => {
+            let name = requested.unwrap();
+            let used: std::collections::HashSet<_> = s.labels().map(|l| l.name.as_str())
+                .chain(s.tracks().map(|t| t.name.as_str())).collect();
+            let candidate = |base: &str| (2u64..).map(|i| format!("{base}_{i}"))
+                .find(|n| !used.contains(n.as_str())).unwrap();
+            // Probe the actual encoded definition and node, including JSON escaping.
+            let fits = |n: &str| s.edit_definition(key, DefinitionEdit::Rename(n.into()),
+                EditSelection { armed_label: Some(key), ..Default::default() }).is_ok();
+            let mut free = candidate(&name);
+            if !fits(&free) {
+                free = candidate("M");
+                if !fits(&free) {
+                    return Err(format!("이미 쓰는 마커 이름이에요. ({name})"));
+                }
+            }
+            return Err(format!("이미 쓰는 마커 이름이에요. ({name}) 예를 들어 {free}을 쓸 수 있어요."));
+        }
         Err(e) => return Err(e.to_string()),
     };
     let set = s.definition_groups().map_err(|e| e.to_string())?.into_iter()
@@ -370,6 +389,27 @@ mod tests {
         let s = doc.snapshot();
         let track = s.tracks().find(|t| t.name == "Empty").unwrap();
         assert_eq!(track.samples.iter().map(|p| p.frame()).collect::<Vec<_>>(), [1,3]);
+    }
+
+    #[test]
+    fn compat_long_rename_retry() {
+        let (doc, streams) = fixture();
+        let long = "Q".repeat(65_450);
+        let s = run(&doc.snapshot(), &streams, json!({"op":"rename","target":"B","name":long})).after_snapshot();
+        let row = |name: &str| json!({"op":"rename","target":"A","name":name});
+        let error = prepare(&s, row(&long), &mut Report::default(), &streams, 1.0).err().unwrap();
+        let free = error.split_once("예를 들어 ").unwrap().1.strip_suffix("을 쓸 수 있어요.").unwrap();
+        run(&s, &streams, row(free));
+    }
+
+    #[test]
+    fn rename_suggests_an_unused_name() {
+        let (doc, streams) = fixture();
+        let s = doc.snapshot();
+        let row = |name: &str| json!({"op":"rename","target":"A","name":name});
+        let error = prepare(&s, row("B"), &mut Report::default(), &streams, 1.0).err().unwrap();
+        assert!(error.contains("이미") && error.contains("B_2"), "{error}");
+        run(&s, &streams, row("B_2"));
     }
 
     #[test]

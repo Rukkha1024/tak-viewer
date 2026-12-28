@@ -1192,7 +1192,7 @@ pub(crate) fn shortcuts(types: &TypeList, bindings: &Bindings, query: &str) -> s
     let words = lower.split_whitespace().collect::<Vec<_>>();
     let rows = shortcut_rows(egui::Id::new("keys"), types, bindings);
     json!(rows.iter().filter(|row| row.matches(&words)).map(|r| json!({
-        "command": r.command, "key": r.name, "scope": r.scope, "source": r.source,
+        "command": r.command, "key": r.name, "editable": r.name.is_some(), "scope": r.scope, "source": r.source,
         "value": r.name.and_then(|n| bindings.get(n).cloned()).or_else(|| r.stroke.map(|s| s.to_string()))
     })).collect::<Vec<_>>())
 }

@@ -46,7 +46,7 @@ impl Report {
         let uid = match reference {
             TrackRef::Name(name) => {
                 let mut matches = s.tracks().filter(|t| &t.name == name);
-                let track = matches.next().ok_or_else(|| format!("마커를 찾을 수 없어요. {name}"))?;
+                let track = matches.next().ok_or_else(|| format!("마커를 찾을 수 없어요. {name} (--dump FILE OUT.json)"))?;
                 if matches.next().is_some() {
                     return Err(format!("같은 이름이 여러 개예요. 고유번호로 지정해 주세요. {name}"));
                 }
@@ -60,7 +60,7 @@ impl Report {
                 for (i, byte) in id.iter_mut().enumerate() {
                     *byte = u8::from_str_radix(&uid[2*i..2*i+2], 16).expect("validated hex");
                 }
-                if s.track(&id).is_none() { return Err(format!("마커를 찾을 수 없어요. {uid}")); }
+                if s.track(&id).is_none() { return Err(format!("마커를 찾을 수 없어요. {uid} (--dump FILE OUT.json)")); }
                 id
             }
         };

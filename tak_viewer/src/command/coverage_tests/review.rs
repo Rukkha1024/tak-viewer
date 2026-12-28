@@ -87,6 +87,7 @@ fn copied_commands_have_expected_destinations() {
             "--edit" => &["NEW.takm"],
             "--export-c3d"|"--save-c3d" => &["OUT.c3d"],
             "--screenshot" => &["shot.png"],
+            "--send" if words.contains(&"--picture") => &["OUT.png"],
             "--ssh-open"|"--ssh-workspace" => &["OUT.png"],
             _ => &[],
         };

@@ -196,7 +196,7 @@ fn validate_row(
             match v.as_str() {
                 Some(name) if !name.is_empty() && !name.contains(['\r', '\n']) => {
                     if !allow_unknown && !names.contains(name) {
-                        reasons.push(format!("파일의 라벨 마커 목록에 {name:?}이 없어요."));
+                        reasons.push(format!("파일의 라벨 마커 목록에 {name:?}이 없어요. --dump FILE OUT.json에서 trajectories[].name을 확인해 주세요."));
                     }
                     markers.push(name.to_owned());
                 }

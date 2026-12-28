@@ -159,6 +159,14 @@ fn generated_calls() {
         let cmd = entry["name"].as_str().unwrap();
         let example = entry["example"].as_str().unwrap();
         check(example,true);
+        for pointer in ["/all_gaps/command", "/picture_retry/command", "/groups/channel/source"] {
+            if let Some(command) = entry.pointer(pointer).and_then(Value::as_str) {
+                check(&format!("tak_viewer {command}"), true);
+            }
+        }
+        if let Some(rows) = entry["request_examples"].as_array() {
+            for row in rows { check(&format!("tak_viewer {}", row["command"].as_str().unwrap()), true); }
+        }
         for opt in entry["options"].as_array().unwrap() {
             let flag = opt["name"].as_str().unwrap();
             let values = samples(flag,opt);

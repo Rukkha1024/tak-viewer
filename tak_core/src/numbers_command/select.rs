@@ -40,7 +40,7 @@ pub(super) fn indices(
             matched.then_some(i)
         }));
         if result.len() == start {
-            return Err(Argument(format!("마커가 없어요. ({name})")));
+            return Err(Argument(format!("마커가 없어요. ({name}) --dump FILE OUT.json에서 trajectories[].name을 확인해 주세요.")));
         }
         if result.len() > start + 1 && (count.is_some() || uid.is_some()) {
             return Err(Argument(format!("마커가 여러 개예요. 하나만 지정해 주세요. ({name})")));

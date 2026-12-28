@@ -114,7 +114,8 @@ fn delete_and_take_back() {
     assert!(d.has("Recording 2 deleted") && d.has("Undo") && d.has("Recordings 3") && d.has("THIS FILE (3)"));
     assert!(wait(&mut run, "delete", settled));
     let d = show(&mut run);
-    assert!(d.has("Recording 2 deleted · Ctrl+Z"), "{}", notes(&run.app));
+    let expected = if cfg!(target_os = "macos") { "Recording 2 deleted · Cmd+Z" } else { "Recording 2 deleted · Ctrl+Z" };
+    assert!(d.has(expected), "{}", notes(&run.app));
     assert!(run.app.action_log.recordings.played.is_empty(), "× never plays");
     assert_eq!(numbers(&path), [4, 3, 1]);
     assert!(!holds(&path, &ids[1]));

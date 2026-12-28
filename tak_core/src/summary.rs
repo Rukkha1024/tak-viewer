@@ -141,7 +141,7 @@ impl Coordinates {
             }
             if trajectories.len() == before {
                 return Err(SummaryError::Argument(format!(
-                    "파일에 {name:?} 마커가 없어요."
+                    "파일에 {name:?} 마커가 없어요. --dump FILE OUT.json에서 trajectories[].name을 확인해 주세요."
                 )));
             }
         }
@@ -223,6 +223,25 @@ pub struct GapLists {
     pub other: Vec<MarkerGaps>,
     pub template_more: usize,
     pub extra_more: usize,
+    pub excluded_by_kind: std::collections::BTreeMap<&'static str, usize>,
+    pub all_gaps: GapSource,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GapSource {
+    pub command: &'static str,
+    pub field: &'static str,
+}
+
+pub const ALL_GAPS: GapSource = GapSource {
+    command: "--dump FILE OUT.json",
+    field: "trajectories[].gaps",
+};
+
+impl GapLists {
+    fn exclude(&mut self, kind: MarkerKind) {
+        *self.excluded_by_kind.entry(kind.as_str()).or_default() += 1;
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -366,7 +385,7 @@ fn summarize(take: &Take, options: &SummaryOptions) -> Result<TakeSummary, Summa
             .find(|name| names.contains(name.as_str()))
         {
             return Err(SummaryError::Argument(format!(
-                "파일에 {name:?} 마커가 없어요."
+                "파일에 {name:?} 마커가 없어요. --dump FILE OUT.json에서 trajectories[].name을 확인해 주세요."
             )));
         }
     }
@@ -477,6 +496,8 @@ fn marker_gaps(
         other: Vec::new(),
         template_more: 0,
         extra_more: 0,
+        excluded_by_kind: Default::default(),
+        all_gaps: ALL_GAPS,
     };
     let mut events = Vec::new();
     for trajectory in &take.trajectories {
@@ -490,6 +511,7 @@ fn marker_gaps(
         } else {
             names.contains(trajectory.name.as_str())
         };
+        if !selected { lists.exclude(trajectory.kind); }
         if !template && !selected {
             continue;
         }
@@ -780,6 +802,7 @@ mod tests {
         assert_eq!(report.gaps.extra[0].missing_frames, 4);
         assert_eq!(report.gaps.extra_more, 1);
         assert!(report.gaps.other.is_empty());
+        assert_eq!(report.gaps.excluded_by_kind, [("unlabeled", 1), ("unknown", 1)].into());
     }
 
     #[test]
@@ -796,6 +819,7 @@ mod tests {
         };
         let report = summarize(&take, &options).unwrap();
         assert_eq!(report.coverage.missing_cells, 3);
+        assert_eq!(report.gaps.excluded_by_kind, [("template", 1), ("other_parent", 1), ("unlabeled", 1)].into());
         let window = report.window_coverage.unwrap();
         assert_eq!(window.frames, options.frames.unwrap());
         assert_eq!(window.marker_total, 2);
@@ -830,7 +854,7 @@ mod tests {
         ));
         assert!(matches!(
             summarize(&take, &SummaryOptions { markers: vec!["무명".into()], ..Default::default() }),
-            Err(SummaryError::Argument(message)) if message == "파일에 \"무명\" 마커가 없어요."
+            Err(SummaryError::Argument(message)) if message == "파일에 \"무명\" 마커가 없어요. --dump FILE OUT.json에서 trajectories[].name을 확인해 주세요."
         ));
     }
 

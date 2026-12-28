@@ -411,7 +411,7 @@ fn marker_indices(
                 })
         });
         let Some((i, _)) = matches.next() else {
-            return Err(format!("마커를 찾을 수 없어요. {label}"));
+            return Err(format!("마커를 찾을 수 없어요. {label} (--dump FILE OUT.json)"));
         };
         if matches.next().is_some() || indices.contains(&i) {
             return Err(format!("마커가 겹쳐요. 고유 번호를 확인해 주세요. {label}"));
@@ -754,7 +754,7 @@ fn execute(options: Options) -> Result<Value, String> {
     );
     let range = options.range.unwrap_or(bounds);
     if range.0 < bounds.0 || range.1 > bounds.1 {
-        return Err("파일 안의 프레임 범위를 써 주세요.".into());
+        return Err(format!("파일 안의 프레임 범위를 써 주세요. {}~{}", bounds.0, bounds.1));
     }
     let plan = select(data, &options, range)?;
     let chosen: Vec<_> = plan

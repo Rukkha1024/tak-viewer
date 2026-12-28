@@ -136,7 +136,7 @@ pub enum Fit {
     Selected,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FrameSpec {
     List(Vec<i64>),
     /// start, end, step
@@ -657,6 +657,63 @@ pub fn write_png(path: &Path, [w, h]: [usize; 2], color: png::ColorType, pixels:
 /// Size and modification time, to show the TAK did not change.
 pub fn stat_key(p: &Path) -> Option<TimedStamp> { TimedStamp::at(p) }
 
+// Check sends resolved frames to every child. Carry the common bounds and
+// original request separately for reporting only, never for shot planning.
+pub const CHECK_REQUEST: &str = "TAK_VIEWER_CHECK_FRAME_REQUEST";
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Adjustments {
+    pub missing_names: Vec<String>,
+    list_names: &'static str,
+    allowed: [i64; 2],
+    frames: Vec<FrameChange>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct FrameChange {
+    requested: i64,
+    used: i64,
+}
+
+pub fn warn_frame(path: &Path, (first, last): (i64, i64), requested: i64, used: i64) {
+    if requested != used {
+        eprintln!("{} 프레임 {requested} → {used} (허용 범위 {first}~{last})", path.display());
+    }
+}
+
+impl Adjustments {
+    pub fn new(spec: Option<&FrameSpec>, first: i64, last: i64) -> Self {
+        let mut result = Self { allowed: [first, last], list_names: "--dump FILE OUT.json", ..Default::default() };
+        let Some(spec) = spec else { return result };
+        let mut push = |requested, used| {
+            if requested != used { result.frames.push(FrameChange { requested, used }); }
+        };
+        match spec {
+            FrameSpec::List(list) => {
+                for &f in list { push(f, f.clamp(first, last)); }
+            }
+            FrameSpec::Range(a, b, _) => {
+                let actual = spec.resolve(first, last);
+                if let (Some(&lo), Some(&hi)) = (actual.first(), actual.last()) {
+                    if *a < first { push(*a, lo); }
+                    if *b > last { push(*b, hi); }
+                }
+            }
+            FrameSpec::Even(_) => {}
+        }
+        result
+    }
+
+    pub fn report(&self, path: &Path) {
+        for name in &self.missing_names {
+            eprintln!("{} 마커를 찾을 수 없어요. {name} (--dump FILE OUT.json)", path.display());
+        }
+        for f in &self.frames {
+            warn_frame(path, self.allowed.into(), f.requested, f.used);
+        }
+    }
+}
+
 /// State of one capture run, driven frame by frame by the app.
 pub struct CaptureRun {
     pub(crate) request: crate::model::action_source::Request,
@@ -670,6 +727,7 @@ pub struct CaptureRun {
     pub cells: Vec<Image>,
     pub records: Vec<Value>,
     pub notes: Vec<String>,
+    pub adjustments: Adjustments,
     pub output_failed: bool,
     pub pending_image: Option<PendingImage>,
     pub tak_before: Option<TimedStamp>,
@@ -697,6 +755,7 @@ impl CaptureRun {
             cells: vec![],
             records: vec![],
             notes: vec![],
+            adjustments: Adjustments::default(),
             output_failed: false,
             pending_image: None,
             tak_before: None,
@@ -722,6 +781,14 @@ impl CaptureRun {
     /// Shots after the take is loaded: frames x views, capped at MAX_SHOTS.
     pub fn plan_shots(&mut self, first: i64, last: i64) {
         let frames = self.plan.frames.resolve(first, last);
+        let mut adjustments = std::env::var(CHECK_REQUEST).ok()
+            .and_then(|s| serde_json::from_str::<(i64, i64, FrameSpec)>(&s).ok())
+            .filter(|(_, _, spec)| !matches!(spec, FrameSpec::Even(n) if !(1..=MAX_FRAMES).contains(n)))
+            .filter(|(a,b,spec)| first <= *a && a <= b && *b <= last && spec.resolve(*a,*b) == frames)
+            .map(|(a,b,spec)| Adjustments::new(Some(&spec), a, b))
+            .unwrap_or_else(|| Adjustments::new(Some(&self.plan.frames), first, last.max(first)));
+        adjustments.missing_names = std::mem::take(&mut self.adjustments.missing_names);
+        self.adjustments = adjustments;
         self.shots = frames.iter().flat_map(|&f| self.plan.views.iter().map(move |&v| (f, v))).take(MAX_SHOTS).collect();
         if frames.len() * self.plan.views.len() > MAX_SHOTS {
             self.notes.push(format!("장면이 많아 앞의 {MAX_SHOTS}장만 찍었어요"));
@@ -781,6 +848,7 @@ impl CaptureRun {
             "select": self.plan.select,
             "sheet": sheet_name,
             "notes": self.notes,
+            "adjustments": self.adjustments,
             "shots": self.records,
         });
         let json_path = out.join("captures.json");

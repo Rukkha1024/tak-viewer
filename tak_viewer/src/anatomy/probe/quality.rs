@@ -15,7 +15,7 @@ pub(super) fn run(out: &Path, args: &[String]) -> Result<(), String> {
     let take = tak::read_take(Path::new(&args[1])).map_err(|e| e.to_string())?;
     let prepared = take::prepare(&take, Some(Path::new(&args[0])), None, None, || false)?;
     if index < prepared.first || index - prepared.first >= prepared.frames.len() as i64 {
-        return Err("Frame outside take".into());
+        return Err(format!("Frame {index} outside take. Use {} to {}.", prepared.first, prepared.first + prepared.frames.len() as i64 - 1));
     }
     let data = ViewData::build(take);
     let model = &prepared.calibration.subject.model;

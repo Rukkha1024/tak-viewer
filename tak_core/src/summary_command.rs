@@ -333,6 +333,9 @@ fn text(out: &mut impl Write, summary: &TakeSummary) -> io::Result<()> {
         coverage_text(out, "Picked frames", window)?;
     }
     let gaps = &summary.gaps;
+    writeln!(out, "  Tracks outside gap selection: {}", gaps.excluded_by_kind.values().sum::<usize>())?;
+    for (kind, count) in &gaps.excluded_by_kind { writeln!(out, "    {kind}: {count}")?; }
+    writeln!(out, "  All gaps: {} ({})", gaps.all_gaps.command, gaps.all_gaps.field)?;
     gap_text(out, "Marker set gaps", &gaps.template, gaps.template_more)?;
     gap_text(out, "Extra marker gaps", &gaps.extra, gaps.extra_more)?;
     if !gaps.other.is_empty() {

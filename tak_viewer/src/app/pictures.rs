@@ -209,6 +209,17 @@ impl TakViewerApp {
                     if let Some((a, b)) = auto.working_range {
                         v.pb.set_working_range(a, b, now);
                     }
+                    if let Some(data) = &v.data {
+                        let ends = |(a, b)| [a, b];
+                        let bounds = (v.pb.first, v.pb.last);
+                        for f in auto.range.into_iter().flat_map(ends)
+                            .chain(auto.working_range.into_iter().flat_map(ends)) {
+                            capture::warn_frame(&data.take.path, bounds, f, f.clamp(bounds.0, bounds.1));
+                        }
+                        if let Some(f) = auto.frame {
+                            capture::warn_frame(&data.take.path, bounds, f, v.pb.frame);
+                        }
+                    }
                     if auto.reverse_playing {
                         v.pb.set_reverse(true, now);
                         v.pb.play(now);
@@ -242,7 +253,7 @@ impl TakViewerApp {
                         v.lanes.hover_at = graphed.iter().position(|&m| d.markers[m].name == *want);
                         v.graph.hover = d.markers.iter().position(|m| m.name == *want);
                         if v.lanes.hover_at.is_none() && v.graph.hover.is_none() {
-                            eprintln!("--hover: '{want}' is not among the graphed markers");
+                            eprintln!("--hover: '{want}' is not among the graphed markers. See --dump FILE OUT.json");
                         }
                     }
                     // `--hide 1|2`: that file's markers hidden where a file is laid over.
@@ -575,7 +586,10 @@ impl TakViewerApp {
                         found.insert(i);
                         last = Some(i);
                     }
-                    None => run.notes.push(format!("No marker named {name}")),
+                    None => {
+                        run.notes.push(format!("No marker named {name}"));
+                        run.adjustments.missing_names.push(name.clone());
+                    }
                 }
             }
             let v = &mut self.views[slot];
@@ -605,8 +619,11 @@ impl TakViewerApp {
         run.restore_frame = Some(v.pb.frame);
         let (first, last) = (d.start_frame, d.end_frame);
         run.plan_shots(first, last);
+        if run.plan.exit_when_done {
+            run.adjustments.report(&d.take.path);
+        }
         if run.shots.is_empty() {
-            return Err("찍을 프레임이 없어요(--frames 범위 확인)".into());
+            return Err(format!("찍을 프레임이 없어요. --frames {first}:{last} 안에서 골라 주세요."));
         }
         Ok(())
     }
@@ -793,7 +810,7 @@ impl TakViewerApp {
             let expired = job.started.elapsed() >= Duration::from_secs(9);
             let waiting = self.picture_wait(ctx, &self.open_views(), true, false)
                 .or_else(|| (!layout::live_view::ready(self.view())).then_some("촬영 파일"))
-                .map(|item| format!("{item} 준비가 끝나지 않았어요."))
+                .map(|item| format!("{item} 준비가 끝나지 않았어요. 편집이 끝난 뒤 1초 기다리고 새 --id 값으로 다시 요청해 주세요."))
                 .or_else(|| self.live_busy(ctx));
             if let Some(reason) = waiting {
                 if expired || job.requested { return Err(reason); }
@@ -918,7 +935,8 @@ mod live_picture_tests {
         assert!(!app.live_picture.as_ref().unwrap().requested);
         app.live_picture.as_mut().unwrap().started -= Duration::from_secs(9);
         let _ = ctx.run(Default::default(), |ctx| app.drive_live_picture(ctx));
-        assert!(result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err().contains("그래프"));
+        let error = result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
+        for hint in ["그래프", "1초", "새 --id", "다시"] { assert!(error.contains(hint), "{error}"); }
     }
 
     #[cfg(windows)]

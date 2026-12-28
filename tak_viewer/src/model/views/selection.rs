@@ -155,8 +155,15 @@ impl View {
         names.split(',').map(str::trim).filter(|n| !n.is_empty()).filter_map(|n| {
             match by_name.get(n) {
                 Some(Some(i)) => Some(*i),
-                Some(None) => { self.pick_warning = true; None }
-                None => None,
+                Some(None) => {
+                    eprintln!("같은 마커 이름이 여러 개예요. {n} (--dump FILE OUT.json)");
+                    self.pick_warning = true;
+                    None
+                }
+                None => {
+                    eprintln!("{} 마커를 찾을 수 없어요. {n} (--dump FILE OUT.json)", d.take.path.display());
+                    None
+                }
             }
         }).collect()
     }

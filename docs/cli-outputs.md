@@ -326,6 +326,7 @@ A center sample follows its angle's validity. A pose sample is present while at 
 | `picture_options`, `pictures_requested`, `complete` | Capture `size` (width/height px), `fit`, nullable `trail` (frames), booleans `names`, `sheet`, `ui`. Run and completion flags |
 | `files[]` | `path`, `role`, nullable `summary`, `frames[]` (`frame`, `template_present`, `template_total`, `missing_template`), nullable `pictures`, `tak_unchanged`, `errors` |
 | Picture audit | `folder` relative to report, `expected_shots`, `complete_shots`, `notes`, nullable `tak_unchanged` |
+| `files[].adjustments` | Same as capture, including numbers-only checks. Null without shared bounds or readable file. Missing-name capture notes keep exit 1 even with all PNGs present. |
 | `comparisons[]` | Other `file_index` (zero-based), `role`, `slot_comparison`, optional `uid_error`, flattened UID fields when pairing succeeds |
 | UID comparison | `frame_range_equal`, `frame_rate_equal`, `reference_template`, `other_template`, `reference_only` and `other_only` counts by kind, plus `rename_count`, `role_change_count`, `shared_name_count`, `renames`, `role_changes`, `shared_names` |
 | UID rows | Rename rows have `uid_hex`, `reference_name`, `other_name`. Role changes add `reference` and `other` roles (`kind`, nullable `parent_uid_hex` and `slot`). Shared-name rows have `name`, `reference_uids`, `other_uids` |
@@ -346,6 +347,7 @@ Print `capture: N shots -> PATH` and a WSL spelling when available. Shot PNGs us
 | `tool`, `tak`, `tak_wsl`, `tak_unchanged` | Tool caption, input path, nullable WSL path, size/mtime match |
 | `frame_rate`, `start_frame`, `end_frame`, `units` | Hz, frame bounds, coordinate convention. Nonfinite rate → null |
 | `views`, `fit`, `select`, `sheet`, `notes` | View keys, fit mode, selected names, nullable sheet filename, render notes |
+| `adjustments` | `missing_names`, `list_names` command, inclusive `allowed` pair and `frames[]` with `requested` and `used`. Check uses common bounds. Clipping alone keeps exit 0. |
 | `shots[]` | `file` (PNG basename), `frame`, `time_s` from take start, `view`, `view_label`, `camera`, `markers`, `missing_template`, `selected` |
 | `camera`, `markers` | `pivot_mm`, `yaw_deg`, `pitch_deg`, `distance_m`, `fov_deg`. Counts `template_present`, `template_total`, `extra_present`, `unlabeled_present`, `unknown_present` |
 | `selected[]` | `name`, structural `kind`, `present`, nullable `xyz_mm` as in summary |

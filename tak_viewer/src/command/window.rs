@@ -49,6 +49,9 @@ impl StartupView {
             view.goto_comment(id, now);
         }
         if let Some(frame) = self.frame {
+            if !(view.pb.first..=view.pb.last).contains(&frame) {
+                eprintln!("--frame {frame}: {}~{} 안에서 골라 주세요.", view.pb.first, view.pb.last);
+            }
             view.pb.set_frame(frame, now);
         }
         select_markers(view, self.select.as_deref());

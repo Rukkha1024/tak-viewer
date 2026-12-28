@@ -344,12 +344,19 @@ fn request_details(name: &str, entry: &mut Value) {
     match name {
         "--summary" => {
             entry["gap_scope"] = json!("Default lists cover template and extra markers. Unlabeled tracks are omitted unless requested by name.");
-            entry["all_gaps"] = json!({"command":"--dump FILE OUT.json","field":"trajectories[].gaps"});
+            entry["gap_exclusions"] = json!("See gaps.excluded_by_kind before top limits. Unknown and unlabeled tracks are omitted unless requested by name.");
+            entry["all_gaps"] = json!(tak_core::summary::ALL_GAPS);
         }
         "--settings" => {
             super::settings::describe(entry);
+            entry["groups"]["hotkey"]["editable"] = json!("Only editable=true rows accept set and remove.");
+            let mut emg = entry["groups"]["emg"]["example"].clone();
+            emg["value"] = json!([{"channel":0,"structure_id":"soleus_r"}]);
+            let channel = entry["groups"]["channel"]["set"].clone();
             entry["request_examples"] = json!([{"task":"layout","command":"--settings set layout --from row.json",
-                "request":{"key":"pair","value":{"name":"pair","rows":1,"cols":2,"chosen":true,"cells":["Combined","Tracks"]}}}]);
+                "request":{"key":"pair","value":{"name":"pair","rows":1,"cols":2,"chosen":true,"cells":["Combined","Tracks"]}}},
+                {"task":"channel","command":"--settings set channel --from row.json","request":channel},
+                {"task":"emg","command":"--settings set emg --from row.json","request":emg}]);
             entry["groups"]["layout"]["save"] = json!("Copy result from get start with key graph. Match name to key. Saving pins the shape (chosen=true).");
         }
         "--edit-recording" => {
@@ -365,6 +372,8 @@ fn request_details(name: &str, entry: &mut Value) {
                 "reference":"Use a unique name or an object with uid (32 hex digits). Live --select also accepts uid:HEX.",
                 "unlabeled":"Display names do not create labels. Rename requires a marker set definition. An unlabeled track can be an assign source but cannot be its target. Use an existing label or empty declaration."});
             if name == "--send" {
+                entry["picture_retry"] = json!({"after":"Graph preparation failed. Wait for edits to finish, then wait one second. Use a new ID.",
+                    "command":"--send PID --id new-picture --picture OUT.png"});
                 entry["edit_rows"] = json!("--commands edit");
                 return;
             }

@@ -13,7 +13,7 @@ pub(in crate::app) fn unique_marker(data: &ViewData, name: &str) -> Result<usize
         Some(hex) => tak_core::tak::uid_hex(&m.uid).eq_ignore_ascii_case(hex),
         None => m.name == literal,
     });
-    let (index, first) = matches.next().ok_or_else(|| format!("마커 '{name}'을 찾을 수 없어요."))?;
+    let (index, first) = matches.next().ok_or_else(|| format!("마커 '{name}'을 찾을 수 없어요. --dump FILE OUT.json에서 trajectories[].name을 확인해 주세요."))?;
     if let Some((_, second)) = matches.next() {
         let choices = [first, second].into_iter().chain(matches.map(|(_, m)| m))
             .map(|m| tak_core::tak::uid_hex(&m.uid)).collect::<Vec<_>>().join(", ");

@@ -41,6 +41,9 @@ const GROUPS: [(&str, &str, &str, &str, &str); 8] = [
     ("server", "host alias", "{platform: linux or windows, python: interpreter path or empty string}", "get", r#"{"key":"demo"}"#),
 ];
 
+const DEVICE_TITLES: &str = "--dump-device-signal FILE DEVICE CHANNEL raw OUT.json";
+const DEVICE_NAMES: &str = "--summary FILE --json";
+
 pub(super) fn describe(entry: &mut Value) {
     entry["dry_run"] = json!(WRITE_OPS);
     entry["requests"] = json!({"list":"no file or hotkey search", "get":"key", "remove":"key", "set":"key and value"});
@@ -49,9 +52,9 @@ pub(super) fn describe(entry: &mut Value) {
         entry["groups"][group] = json!({"key":key,"value":value,"operation":op,"example":example});
     }
     let channel = &mut entry["groups"]["channel"];
-    channel["source"] = json!("--summary FILE --json");
+    channel["source"] = json!(DEVICE_NAMES);
     channel["selector"] = json!("[0].devices.analog[].channels");
-    channel["device_source"] = json!("--dump-device-signal FILE DEVICE CHANNEL raw OUT.json");
+    channel["device_source"] = json!(DEVICE_TITLES);
     channel["device_field"] = json!("device");
     channel["confirm"] = json!("--settings get channel --from row.json");
     channel["confirm_request"] = json!({"key":["Analog",0]});
@@ -180,6 +183,14 @@ pub(crate) fn execute(root: &Path, args: &[String]) -> Result<Value, CommandErro
     let mut response = json!({"producer":tak_core::cli_json::PRODUCER, "schema":1, "saved":save && !replay,
         "group":group, "op":op, "result":result});
     response.as_object_mut().unwrap().append(info.as_object_mut().unwrap());
+    if op == "set" && matches!(group.as_str(), "channel" | "emg") {
+        response["device_checked"] = json!(false);
+        response["device_source"] = json!(DEVICE_NAMES);
+        response["device_field"] = json!("[0].devices.analog[].name");
+        response["title_source"] = json!(DEVICE_TITLES);
+        response["title_field"] = json!("device");
+        response["notice"] = json!(format!("촬영 파일과 장치 이름을 대조하지 않았어요. {DEVICE_NAMES}으로 이름을 확인해 주세요. 표시 이름은 {DEVICE_TITLES}의 device에 있어요."));
+    }
     Ok(response)
 }
 
@@ -493,6 +504,9 @@ fn settings_use_window_conflicts_and_server_checks() {
     let root = tak_core::test_support::TempDir::new("settings_keys");
     let mut s = Settings::default();
     let keys = access(&mut s, &root, "list", "hotkey", &Request::default()).unwrap();
+    let rows = keys.as_array().unwrap();
+    assert!(rows.iter().any(|r| r["editable"] == false));
+    for row in rows { assert_eq!(row["editable"], !row["key"].is_null()); }
     let r = Request { key: keys[0]["key"].clone(), value: json!("Space"), search: None };
     assert!(!r.key.is_null());
     assert!(access(&mut s, &root, "set", "hotkey", &r).is_err());

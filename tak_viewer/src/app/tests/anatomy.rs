@@ -216,7 +216,17 @@ fn the_window_writes_no_reason_for_a_missing_or_half_body() {
     app.dock = egui_dock::DockState::new(vec![Pane::View(0)]);
     app.dock.main_surface_mut().split(egui_dock::NodeIndex::root(), egui_dock::Split::Left, 0.3, egui_dock::Node::leaf(Pane::Anatomy));
     for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    // This synthetic view has no Comment reader. Finish its empty read before
+    // comparing the whole window, even when the pose worker takes over 0.3 s.
+    app.views[0].comments.target = Some(Ok("a.takm".into()));
+    // The recording count arrives independently on a background queue.
+    close_wait_until(&ctx, &mut app, |a| a.shown_recordings(ctx.input(|i| i.time)).in_bar());
     let plain = texts(&frame_with(&ctx, &mut app, vec![]));
+    for label in ["Comments 0", "Recordings 0"] {
+        assert!(plain.iter().any(|s| s == label), "{plain:?}");
+    }
+    // Cross the late Comment threshold even on a fast test machine.
+    for _ in 0..20 { frame_with(&ctx, &mut app, vec![]); }
     app.settings.scene.anatomy = true;
     close_wait_until(&ctx, &mut app, |a| a.anatomy.driver.as_ref().is_some_and(|d| d.error.is_some()));
     for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }

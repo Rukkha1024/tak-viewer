@@ -68,7 +68,7 @@ fn export(take: &Take, o: &Options, mut out: impl Write) -> Result<i32, CommandE
     let (first, last) = o.frames.or_else(|| o.cursor.map(|f| (f, f))).unwrap_or(bounds);
     for f in [first, last].into_iter().chain(o.cursor) {
         if !(bounds.0..=bounds.1).contains(&f) {
-            return Err(Argument(format!("파일 범위를 벗어난 프레임이에요. ({f})")));
+            return Err(Argument(format!("파일 범위를 벗어난 프레임이에요. ({f}) {}~{} 안에서 골라 주세요.", bounds.0, bounds.1)));
         }
     }
     if first > last {
