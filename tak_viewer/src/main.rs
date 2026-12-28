@@ -598,7 +598,10 @@ fn run_window(
     } else {
         let dir = data.as_ref().and_then(|dir| instances::registry_dir(dir.as_deref()));
         instances::register(dir.as_deref(), only)
-            .unwrap_or_else(|e| cli_exit(1, &format!("설정 잠금이나 창 등록에 실패했어요. {e}")))
+            .unwrap_or_else(|e| {
+                let hint = if cfg!(windows) { " 설정 폴더(TAK_VIEWER_DATA_DIR)는 윈도우 드라이브에 두세요." } else { "" };
+                cli_exit(1, &format!("설정 잠금이나 창 등록에 실패했어요. {e}{hint}"))
+            })
     };
     let others_at_start = registration.as_ref().is_some_and(|r| r.others_alive());
     let min_size = auto.as_ref().and_then(|shot| shot.output.size)

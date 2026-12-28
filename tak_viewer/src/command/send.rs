@@ -1,5 +1,11 @@
 //! Send one action or an ordered JSON list to an open window.
 
+pub const PICTURE: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--picture", ..OUTPUT_PATH
+};
+pub const PICTURE_VIEW: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--picture-view", ..OUTPUT_PATH
+};
 pub const EXPORT: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
     flag: "--export-c3d", optional: false, replace: false,
 };
@@ -71,6 +77,10 @@ fn batch(text: &str) -> Result<Vec<Request>, String> {
 }
 
 fn resolve_live_paths(request: &mut Request) -> Result<(), String> {
+    if let Some(path) = request.picture.as_mut().or(request.picture_view.as_mut()) {
+        let local = workspace::literal_path(&path.to_string_lossy());
+        *path = std::env::current_dir().map_err(|e| e.to_string())?.join(local);
+    }
     let batch = request.export_c3d_batch.is_some();
     if let Some(args) = request.export_c3d.as_mut().or(request.export_c3d_batch.as_mut()) {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -163,6 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
                 request.restore_recording = Some(n.parse().map_err(|_| format!("녹화 번호를 확인해 주세요. {n}"))?);
             }
             "--save" if !request.save => request.save = true,
+            key if key == PICTURE.flag && request.picture.is_none() => request.picture = Some(value()?.into()),
+            key if key == PICTURE_VIEW.flag && request.picture_view.is_none() => request.picture_view = Some(value()?.into()),
             key if key == OUTPUT_PATH.flag && request.save_as.is_none() => request.save_as = Some(value()?.into()),
             "--dry-run" if !request.dry_run => request.dry_run = true,
             "--edit" if request.edit.is_none() => {
@@ -270,6 +282,17 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_picture_options() {
+        for flag in ["--picture", "--picture-view"] {
+            let (_, rows) = parse(&args(&format!("5 --id x {flag} fresh.png"))).unwrap();
+            assert!(!rows[0].is_state());
+            for bad in ["a.tak", "a.TAKM", "a.png --save", "a.png --picture-view b.png"] {
+                assert!(parse(&args(&format!("5 {flag} {bad}"))).is_err());
+            }
+        }
+    }
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()

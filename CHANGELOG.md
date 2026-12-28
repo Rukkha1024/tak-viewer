@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.146.0 — 2026-12-28
+
+- Save a picture of the agent window before you save your edits. Use `--picture` for the whole window or `--picture-view` for the current 3D view.
+- The viewer waits for graph lines and measurements. If you close the tab or switch files, it stops. Pick a new PNG name each time.
+- On Windows, you can save pictures to a Linux folder in WSL. Keep your viewer settings on a Windows drive.
+
 ## v0.145.0 — 2026-12-28
 
 - In v0.144.0, you could not save a copy of the starting graph layout with a command. Now you can give it a name and save it.

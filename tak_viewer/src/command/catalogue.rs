@@ -40,7 +40,8 @@ fn option(cmd: &str, name: &str) -> Value {
         "--activity-numbers" => Some(super::activity::OUTPUT_PATH),
         "--body-numbers" | "--overlay-numbers" => Some(super::frames::OUTPUT_PATH),
         "--edit" => Some(super::edit::OUTPUT_PATH),
-        "--send" => [super::send::OUTPUT_PATH, super::send::EXPORT, super::send::BATCH]
+        "--send" => [super::send::OUTPUT_PATH, super::send::EXPORT, super::send::BATCH,
+            super::send::PICTURE, super::send::PICTURE_VIEW]
             .into_iter().find(|p| p.flag == name),
         "--ssh-open" | "--ssh-workspace" => [crate::shot::OUTPUT_PATH, super::ssh_probe::DUMP,
             super::ssh_probe::TIMELINE, super::ssh_probe::SHOTS].into_iter().find(|p| p.flag == name),
@@ -58,6 +59,7 @@ fn option(cmd: &str, name: &str) -> Value {
     let choices;
     let bounds;
     let (kind, domain) = match name {
+        "--picture" | "--picture-view" => ("path","OUT.png"),
         "--json" if output.is_some() => ("path","OUT.json"),
         "--graph-layout" if graph => { choices=gesture::LAYOUTS.map(|p| p.0).join("|"); ("enum",choices.as_str()) },
         "--bench-size" if graph => { bounds=format!("WxH, each {:?}",gesture::DIMENSION); ("dimensions",bounds.as_str()) },

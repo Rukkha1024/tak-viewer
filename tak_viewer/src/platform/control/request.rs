@@ -54,6 +54,10 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_as: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture_view: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub export_c3d: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export_c3d_batch: Option<Vec<String>>,
@@ -105,7 +109,7 @@ impl Request {
     pub fn kind(&self) -> Kind {
         if self.edit.is_some() || self.undo || self.redo || self.record.is_some() || self.restore_recording.is_some() {
             Kind::Edit
-        } else if self.export_c3d.is_some() || self.export_c3d_batch.is_some() {
+        } else if self.picture_path().is_some() || self.export_c3d.is_some() || self.export_c3d_batch.is_some() {
             Kind::Export
         } else if self.save || self.save_as.is_some() {
             Kind::Save
@@ -158,11 +162,21 @@ impl Request {
             && self.view.is_none())
     }
 
+    pub fn picture_path(&self) -> Option<&std::path::Path> {
+        self.picture.as_deref().or(self.picture_view.as_deref())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(path) = self.picture_path() {
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+                return Err(format!("새 PNG 파일 이름을 적어 주세요. {}", path.display()));
+            }
+        }
         if self.restore_recording == Some(0) { return Err("녹화 번호는 1부터예요.".into()); }
         let actions = [self.changes_view(), self.edit.is_some(), self.undo, self.redo,
             self.record.is_some(), self.restore_recording.is_some(),
             self.open.is_some(), self.next, self.previous, self.close, self.exit,
+            self.picture.is_some(), self.picture_view.is_some(),
             self.export_c3d.is_some(), self.export_c3d_batch.is_some(),
             self.save, self.save_as.is_some(), self.set.is_some(), self.list_settings];
         if actions.into_iter().filter(|v| *v).count() > 1 {

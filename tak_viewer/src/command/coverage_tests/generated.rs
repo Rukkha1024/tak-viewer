@@ -47,6 +47,7 @@ fn samples(flag: &str, opt: &Value) -> Vec<String> {
             (_, "A,B") if flag=="--frames" => "1,2",
             (_, "ROLE=NAME[,ROLE=NAME...]") => "ROLE=NAME",
             (_, "NAME=SEGMENT") => "LKNE=left_thigh",
+            ("--picture"|"--picture-view", "OUT.png") => "fresh.png",
             ("--bench-screenshot", "path") => "out.png",
             ("--bench-overlay", "FILE") => "FILE2",
             (_, "NAME=VALUE (see controls)") => "speed=2",

@@ -223,7 +223,7 @@ impl TakViewerApp {
                 scene::show(ui, rect, row, tag_size, &covers, v.data.as_deref(), display_frame, &mut v.cam, scene_opts, &v.selected, v.primary, measurement, v.plate, hud.as_deref(), legacy_capture, follow_target, layers, com)
             })
             .inner;
-        if export && slot == self.active && out.body_drawn && ui.is_visible() && !ui.is_sizing_pass() {
+        if (export || self.live_picture.is_some()) && slot == self.active && out.body_drawn && ui.is_visible() && !ui.is_sizing_pass() {
             self.readback.painted = Some(ui.ctx().cumulative_pass_nr());
         }
         if self.action_log.on() { self.action_log.drawn[slot] = out.drawn; }

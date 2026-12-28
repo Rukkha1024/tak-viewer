@@ -101,6 +101,31 @@ impl TakViewerApp {
             && v.anatomy.as_ref().is_some_and(|a| a.frame.layer_visible.iter().any(|&on| on) && !a.status().exact)
     }
 
+    // Check after drawing. Graph lanes and device filters can start new work during layout.
+    fn picture_wait(&self, ctx: &egui::Context, open: &[usize], processing: bool, settings_only: bool) -> Option<&'static str> {
+        if self.graph_put_off { return Some("그래프"); }
+        for &k in open {
+            let v = &self.views[k];
+            if processing {
+                if v.analog_work_pending() || (v.emg_requested && v.data.as_ref().is_some_and(|d| d.emg_pending))
+                    || v.filters.lock().unwrap().devices.values().any(|device| device.pending()) {
+                    return Some("장치 신호");
+                }
+                if v.lanes.preparing() || v.graph.preparing() { return Some("그래프"); }
+            }
+            if v.busy() { return Some("촬영 파일과 장치 자료"); }
+        }
+        if self.view().data.is_none() && !settings_only { return Some("촬영 파일"); }
+        if processing && (self.waiting_for_anatomy_picture(ctx) || self.body_waiting()) {
+            return Some("인체 모형과 신체 측정값");
+        }
+        if self.workspace.is_loading() || self.explorer.progress.has_work()
+            || self.c3d_window.as_ref().is_some_and(|window| window.view.browser.is_waiting()) {
+            return Some("파일 목록");
+        }
+        None
+    }
+
     /// `--screenshot`: go to frame, select marker, wait a few frames, capture, save, close.
     pub(super) fn drive_auto_shot(&mut self, ctx: &egui::Context, now: f64) {
         let Some(auto) = self.auto.clone() else { return };
@@ -135,11 +160,6 @@ impl TakViewerApp {
         // complete (its lanes come one per frame).
         let open = self.open_views();
         let settings_only = auto.comment_types && open.iter().all(|&k| self.views[k].target().is_none());
-        let waiting = open.iter().any(|&k| self.views[k].busy()) || (self.view().data.is_none() && !settings_only) || self.graph_put_off;
-        let processing_wait=auto.stage>0 && open.iter().any(|&k|{
-            let v=&self.views[k]; v.analog_work_pending() || (v.emg_requested && v.data.as_ref().is_some_and(|d|d.emg_pending))
-                || v.lanes.preparing() || v.graph.preparing() || v.filters.lock().unwrap().devices.values().any(|device|device.pending())
-        });
         if self.body_painter_stopped(ctx) {
             eprintln!("그림 저장 작업이 멈췄어요.");
             self.finish_command(ctx, false);
@@ -150,11 +170,7 @@ impl TakViewerApp {
             self.finish_command(ctx, false);
             return;
         }
-        let anatomy_wait = auto.stage > 0 && self.waiting_for_anatomy_picture(ctx);
-        if waiting || processing_wait || anatomy_wait || (auto.stage > 0 && self.body_waiting())
-            || self.workspace.is_loading() || self.explorer.progress.has_work()
-            || self.c3d_window.as_ref().is_some_and(|window| window.view.browser.is_waiting())
-        {
+        if self.picture_wait(ctx, &open, auto.stage > 0, settings_only).is_some() {
             ctx.request_repaint();
             return;
         }
@@ -631,25 +647,22 @@ impl TakViewerApp {
         }
     }
 
+    fn scene_crop(&self, ctx: &egui::Context) -> [usize; 4] {
+        let ppp = ctx.pixels_per_point();
+        let r = self.view().scene_rect;
+        let px = |v: f32| (v * ppp).round().max(0.0) as usize;
+        [px(r.min.x), px(r.min.y), px(r.width()), px(r.height())]
+    }
+
     fn store_capture_shot(&mut self, ctx: &egui::Context, run: &mut CaptureRun, img: std::sync::Arc<egui::ColorImage>) {
-        let [w, h] = img.size;
-        let crop = (!run.plan.full_ui).then(|| {
-            // Keep the 3D view only.
-            let ppp = ctx.pixels_per_point();
-            let r = self.view().scene_rect;
-            let px = |v: f32| (v * ppp).round().max(0.0) as usize;
-            [px(r.min.x), px(r.min.y), px(r.width()), px(r.height())]
-        });
+        let crop = (!run.plan.full_ui).then(|| self.scene_crop(ctx));
         let (Some((frame, view)), Some(out)) = (run.shots.get(run.index).copied(), run.out_dir.clone()) else { return };
         let name = run.file_name(frame, view);
         let v = self.view();
         let record = v.data.as_ref().map(|d| capture::shot_record(d, frame, view, &name, &v.cam, &run.selected));
         let command = run.plan.exit_when_done;
         let save = move || {
-            let mut image = capture::Image { w, h, rgba: pixels::rgba_bytes(&img) };
-            if let Some([x, y, w, h]) = crop {
-                image = image.crop(x, y, w, h);
-            }
+            let image = capture_image(&img, crop);
             capture::save_image(&out.join(name), &image, command)?;
             Ok(image.shrink(capture::SHEET_CELL_W))
         };
@@ -685,4 +698,279 @@ impl TakViewerApp {
         }));
         self.capture_done = Some((run.out_dir.clone(), lines));
     }
+}
+
+fn capture_image(img: &egui::ColorImage, crop: Option<[usize; 4]>) -> capture::Image {
+    let [w, h] = img.size;
+    let image = capture::Image { w, h, rgba: pixels::rgba_bytes(img) };
+    match crop {
+        Some([x, y, w, h]) => image.crop(x, y, w, h),
+        None => image,
+    }
+}
+
+struct Painted {
+    pixels: std::sync::Arc<egui::ColorImage>,
+    crop: Option<[usize; 4]>,
+    frame: i64,
+    view: usize,
+    dirty: bool,
+}
+
+pub(super) struct LivePicture {
+    tab: Option<u64>,
+    slot: usize,
+    file: usize,
+    source: Option<PathBuf>,
+    send: std::sync::mpsc::Sender<Result<Painted, String>>,
+    request: crate::platform::control::Request,
+    started: Instant,
+    requested: bool,
+}
+
+const NO_PAINT: &str = "창이 새 화면을 그리지 못했어요. 최소화 상태와 화면 연결을 확인해 주세요.";
+
+impl TakViewerApp {
+    pub(super) fn start_live_picture(&mut self, ctx: &egui::Context, ticket: crate::platform::control::Ticket,
+        path: PathBuf, request: &crate::platform::control::Request) -> Result<(), String> {
+        let dry = request.dry_run;
+        let (send, receive) = std::sync::mpsc::channel::<Result<Painted, String>>();
+        work_queue::try_spawn("live-picture", ctx, move || {
+            ticket.finish((|| {
+                if dry {
+                    check_picture_name(&path)?;
+                    return Ok(serde_json::json!({"path":path,"dry_run":true}));
+                }
+                let painted = receive.recv_timeout(Duration::from_secs(10)).map_err(|e| match e {
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => "촬영 전에 창이 닫혔어요.",
+                    std::sync::mpsc::RecvTimeoutError::Timeout => NO_PAINT,
+                })??;
+                check_picture_name(&path)?;
+                publish_picture(&path, painted)
+            })());
+        }).map_err(|e| e.to_string())?;
+        if !dry {
+            self.live_picture = Some(LivePicture {
+                tab: self.layout_tabs.active_id(), slot: self.active, file: self.view().live_file_id(),
+                source: self.view().target().map(Path::to_owned),
+                send, request: request.clone(), started: Instant::now(), requested: false,
+            });
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn live_picture_minimized_result(ctx: &egui::Context) -> Result<serde_json::Value, String> {
+        let mut app = Self::build(ctx, None, vec![], None, None);
+        let (ticket, result) = crate::platform::control::Ticket::test_pair();
+        let request = crate::platform::control::Request { picture: Some("test.png".into()), ..Default::default() };
+        app.start_live_picture(ctx, ticket, "test.png".into(), &request)?;
+        let mut raw = egui::RawInput::default();
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+        let _ = ctx.run(raw, |ctx| app.drive_live_picture(ctx));
+        assert!(app.live_picture.is_none());
+        result.recv_timeout(Duration::from_secs(3)).unwrap()
+    }
+
+    pub(super) fn drive_live_picture(&mut self, ctx: &egui::Context) {
+        let Some(mut job) = self.live_picture.take() else { return };
+        let result = (|| {
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                return Err("창이 최소화되어 화면을 찍을 수 없어요.".into());
+            }
+            if self.exit_approved || ctx.input(|i| i.viewport().close_requested()) {
+                return Err("촬영 전에 창이 닫히고 있어요.".into());
+            }
+            if self.layout_tabs.active_id() != job.tab { return Err("촬영할 탭이 닫혔거나 바뀌었어요.".into()); }
+            if self.active != job.slot { return Err("촬영할 화면이 바뀌었어요.".into()); }
+            if self.view().live_file_id() != job.file || self.view().target() != job.source.as_deref() {
+                return Err("촬영할 파일이 닫혔거나 바뀌었어요.".into());
+            }
+            if self.capture.is_some() { return Err("다른 화면 저장이 시작됐어요.".into()); }
+            if self.body_painter_stopped(ctx) { return Err(SAVE_FAILED.into()); }
+            if let Some(reason) = self.activity_picture_error() { return Err(reason); }
+            let expired = job.started.elapsed() >= Duration::from_secs(9);
+            let waiting = self.picture_wait(ctx, &self.open_views(), true, false)
+                .or_else(|| (!layout::live_view::ready(self.view())).then_some("촬영 파일"))
+                .map(|item| format!("{item} 준비가 끝나지 않았어요."))
+                .or_else(|| self.live_busy(ctx));
+            if let Some(reason) = waiting {
+                if expired || job.requested { return Err(reason); }
+                return Ok(None);
+            }
+            if expired { return Err(NO_PAINT.into()); }
+            if !job.requested {
+                self.check_live_guards(&job.request)?;
+                self.readback = Readback::default();
+                self.request_picture(ctx);
+                job.requested = true;
+                return Ok(None);
+            }
+            let Some(pixels) = ctx.input(|i| pixels::first_screenshot(&i.raw.events)) else {
+                if self.picture_expired(ctx) { return Err(NO_PAINT.into()); }
+                return Ok(None);
+            };
+            if !self.accept_picture(ctx, pixels.size) {
+                return Err("화면이나 프레임이 바뀌었어요. 다시 찍어 주세요.".into());
+            }
+            let v = self.view();
+            let dirty = v.edit_document.as_ref().map(|doc| doc.try_lock().map(|d| d.is_dirty())
+                .map_err(|_| "마커를 편집하고 있어요.")).transpose()?.unwrap_or(false);
+            self.check_live_guards(&job.request)?;
+            Ok(Some(Painted { pixels, crop: job.request.picture_view.is_some().then(|| self.scene_crop(ctx)),
+                frame: v.pb.frame, view: self.active + 1, dirty }))
+        })();
+        match result {
+            Ok(None) => {
+                self.live_picture = Some(job);
+                ctx.request_repaint_after(Duration::from_millis(32));
+            }
+            Ok(Some(paint)) => { let _ = job.send.send(Ok(paint)); }
+            Err(reason) => {
+                if job.requested && self.capture.is_none() { self.readback = Readback::default(); }
+                let _ = job.send.send(Err(reason));
+            }
+        }
+    }
+}
+
+fn check_picture_name(path: &Path) -> Result<(), String> {
+    capture::check_output_path(path).map_err(|e| e.to_string())?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Err(format!("이미 있는 파일이에요. {}", path.display())),
+    }
+}
+
+fn publish_picture(path: &Path, paint: Painted) -> Result<serde_json::Value, String> {
+    use std::fs;
+    let img = capture_image(&paint.pixels, paint.crop);
+    if img.w == 0 || img.h == 0 || img.rgba.chunks_exact(4).all(|p| p[..3] == img.rgba[..3]) {
+        return Err(NO_PAINT.into());
+    }
+    let folder = path.parent().ok_or("저장 폴더가 없어요.")?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let stage = folder.join(format!(".picture-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(folder).and_then(|_| fs::create_dir(&stage)).map_err(|e| e.to_string())?;
+    let file = stage.join("shot.png");
+    let result = (|| {
+        capture::save_image(&file, &img, true)?;
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        check_picture_name(path)?;
+        // Publish a complete PNG without replacing a racing writer.
+        tak_core::takm::place_new(&file, path).map_err(|e| format!("{} 저장 실패: {e}", path.display()))?;
+        Ok(serde_json::json!({"path":path,"width":img.w,"height":img.h,"bytes":bytes,
+            "frame":paint.frame,"view":paint.view,"unsaved_edits":paint.dirty,
+            "scope":if paint.crop.is_some() { "view" } else { "window" }}))
+    })();
+    let _ = fs::remove_file(file);
+    let _ = fs::remove_dir(stage);
+    result
+}
+
+#[test]
+fn live_picture_minimized_refused() {
+    let error = TakViewerApp::live_picture_minimized_result(&egui::Context::default()).unwrap_err();
+    assert!(error.contains("최소화"), "{error}");
+}
+
+#[cfg(test)]
+mod live_picture_tests {
+    use super::*;
+
+    fn pending(ctx: &egui::Context) -> (TakViewerApp, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>) {
+        let mut app = TakViewerApp::build(ctx, None, vec![], None, None);
+        let (_, rx) = std::sync::mpsc::channel();
+        app.views[0].show(views::sample_data("sample.takm", &["A"]), rx, 7, 1.0, 0.0);
+        app.views[0].comments_rx = None;
+        app.views[0].analog_rx = None;
+        let (ticket, result) = crate::platform::control::Ticket::test_pair();
+        let request = crate::platform::control::Request { picture: Some("unused.png".into()), ..Default::default() };
+        app.start_live_picture(ctx, ticket, "unused.png".into(), &request).unwrap();
+        (app, result)
+    }
+
+    #[test]
+    fn live_picture_replaced_target() {
+        for what in ["탭", "파일", "화면", "창"] {
+            let ctx = egui::Context::default();
+            let (mut app, result) = pending(&ctx);
+            match what {
+                "탭" => { app.new_layout_tab(); }
+                "파일" => app.views[0].live_binding = Some((7, 8)),
+                "화면" => app.active = 1,
+                _ => app.exit_approved = true,
+            }
+            let _ = ctx.run(Default::default(), |ctx| app.drive_live_picture(ctx));
+            assert!(app.live_picture.is_none(), "{what}");
+            assert!(result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err().contains(what));
+        }
+    }
+
+    #[test]
+    fn live_picture_pending_graph_timeout() {
+        let ctx = egui::Context::default();
+        let (mut app, result) = pending(&ctx);
+        app.graph_put_off = true;
+        let _ = ctx.run(Default::default(), |ctx| app.drive_live_picture(ctx));
+        assert!(!app.live_picture.as_ref().unwrap().requested);
+        app.live_picture.as_mut().unwrap().started -= Duration::from_secs(9);
+        let _ = ctx.run(Default::default(), |ctx| app.drive_live_picture(ctx));
+        assert!(result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err().contains("그래프"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_picture_windows_uses_shared_publication() {
+        // A local NTFS test alone cannot catch a regression to hard links on WSL.
+        let writer = include_str!("pictures.rs").split_once("fn publish_picture(").unwrap().1;
+        assert!(writer.split_once("#[test]").unwrap().0.contains("tak_core::takm::place_new("));
+    }
+
+    #[test]
+    fn live_picture_frame_changed_during_readback() {
+        let ctx = egui::Context::default();
+        let (mut app, result) = pending(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 80.)));
+        let _ = ctx.run(raw.clone(), |ctx| app.drive_live_picture(ctx));
+        assert!(app.live_picture.as_ref().unwrap().requested);
+        app.views[0].pb.frame += 1;
+        raw.events.push(egui::Event::Screenshot {
+            viewport_id: egui::ViewportId::ROOT,
+            image: std::sync::Arc::new(egui::ColorImage::new([100, 80], egui::Color32::BLACK)),
+        });
+        let _ = ctx.run(raw, |ctx| app.drive_live_picture(ctx));
+        assert!(result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err().contains("프레임"));
+    }
+}
+
+#[test]
+fn live_picture_verified_crop_blank_and_existing() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("viewer-picture-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("shot.png");
+    let paint = |color| Painted {
+        pixels: std::sync::Arc::new(egui::ColorImage {
+            size: [3, 1], pixels: vec![egui::Color32::BLACK, egui::Color32::BLACK, color],
+        }),
+        crop: Some([1, 0, 2, 1]), frame: 23, view: 2, dirty: true,
+    };
+    assert!(publish_picture(&path, paint(egui::Color32::BLACK)).is_err());
+    assert!(!path.exists());
+    let row = publish_picture(&path, paint(egui::Color32::WHITE)).unwrap();
+    assert_eq!(row["width"], 2);
+    assert_eq!(row["height"], 1);
+    assert_eq!(row["unsaved_edits"], true);
+    assert_eq!(row["frame"], 23);
+    assert_eq!(row["view"], 2);
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(row["bytes"], bytes.len());
+    assert!(publish_picture(&path, paint(egui::Color32::RED)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

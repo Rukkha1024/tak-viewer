@@ -124,7 +124,7 @@ B73,"Search, pick, hide and open structures / focus a joint","tak_viewer --headl
 B74,"Muscle stretch in percent, left and right",tak_viewer --body-numbers FILE --static STATIC --out stretch.jsonl,full,"Percentages by side for each frame, commands only.",manual
 B75,Fitted body pose per frame,tak_viewer --body-numbers FILE --static STATIC --out pose.jsonl,full,Joint positions and transforms for every fitted frame.,manual
 B76,"Save Captures: frames x views, sheet, positions and camera as JSON",tak_viewer --headless --capture FILE --out DIR,full,"One file, preset views only. The menu also uses the free camera of the moment. See the free camera row.",Key.Save Captures|Menu.Save Captures
-B77,Picture of the whole window or one panel,tak_viewer --headless --screenshot OUT.png --size 1400x860 --comments --crop-panel COMMENTS --regions FILE,full,"Command only. A new headless copy, never the open window.",manual
+B77,Picture of the whole window or one panel,tak_viewer --headless --screenshot OUT.png --size 1400x860 --comments --crop-panel COMMENTS --regions FILE,full,Headless copy from disk. For live edits use --send PID --picture OUT.png or --picture-view OUT.png.,manual
 B78,One-call check: numbers and pictures,tak_viewer --check FILE --out DIR,full,Command only.,manual
 B79a,Watch a recording,tak_viewer --watch-actions FILE.takm,full,"Without --recording the newest, like Watch in the status bar. --recording N for a row of the list. --state gives recording_list.",Menu.Watch a recording…|Direct.close_input.W
 B79b,Remove recordings from a file,tak_viewer --remove-recording FILE.takm 1 --dry-run,full,"Like × in the recordings list. Leave out --dry-run to remove. No undo by command, Undo and Ctrl+Z in the window.",manual

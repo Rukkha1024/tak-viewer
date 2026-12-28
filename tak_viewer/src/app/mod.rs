@@ -232,6 +232,7 @@ pub struct TakViewerApp {
     graph_to_panel: bool,
     auto: Option<AutoShot>,
     readback: pictures::Readback,
+    live_picture: Option<pictures::LivePicture>,
     shot_regions: Option<crate::pictures::shot_output::Regions>,
     command_output: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     label_shot: label_shot::Progress,
@@ -548,6 +549,7 @@ impl TakViewerApp {
             graph_to_panel: false,
             auto,
             readback: Default::default(),
+            live_picture: None,
             shot_regions: None,
             command_output: None,
             label_shot: label_shot::Progress::default(),
@@ -798,6 +800,7 @@ impl eframe::App for TakViewerApp {
             ctx.request_repaint();
         }
         self.frame(ctx);
+        if self.live_picture.is_some() { self.drive_live_picture(ctx); }
         crate::anatomy::retire_gpu(ctx);
         if self.updater.restart_needs_launch() {
             let saved_session = if self.persist_egui_memory() {

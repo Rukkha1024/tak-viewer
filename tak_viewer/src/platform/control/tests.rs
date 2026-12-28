@@ -49,6 +49,7 @@ fn file_requests_require_only_and_preserve_recent_job_results() {
     };
     let mut ticket = None;
     for action in [json!({"set":"names=off"}), json!({"edit":[]}), json!({"undo":true}), json!({"redo":true}),
+        json!({"picture":"new.png"}), json!({"picture_view":"new.png"}),
         json!({"export_c3d":["new.c3d","a.takm"]}), json!({"export_c3d_batch":["dir","a.takm"]}),
         json!({"record":true}), json!({"record":false}), json!({"restore_recording":1}),
         json!({"save":true}), json!({"save_as":"new.takm"}), json!({"open":"a.takm"}),

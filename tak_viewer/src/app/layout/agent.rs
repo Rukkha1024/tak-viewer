@@ -24,6 +24,19 @@ impl TakViewerApp {
         if kind == Kind::Read {
             return self.live_view(request, now, ctx);
         }
+        // Block later changes here, not in live_busy: an earlier open still needs to finish.
+        if self.live_picture.is_some() { return Err("화면을 찍고 있어요.".into()); }
+        if let Some(path) = request.picture_path() {
+            request.validate()?;
+            self.check_live_guards(request)?;
+            request.check_deadline()?;
+            if self.exit_approved || self.capture.is_some() {
+                return Err("창을 닫거나 화면을 찍고 있어요.".into());
+            }
+            let session = self.window.control.as_ref().ok_or("창 명령을 받을 수 없어요.")?.session();
+            return session.start_job(id, |ticket| self.start_live_picture(ctx, ticket,
+                path.to_owned(), request));
+        }
         let setting = request.set.as_deref().and_then(controls::setting_name);
         self.run_agent_change(request, setting, |app| app.dispatch_agent(id, kind, request, now, ctx))
     }

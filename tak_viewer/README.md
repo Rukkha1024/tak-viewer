@@ -204,11 +204,17 @@ Wait defaults to 120 s. Use `--envelope` with the list form. Result shapes and e
 
 ### Control an open window
 
+Use `--picture` for the whole --only window or `--picture-view` for its active 3D pane. Use `--screenshot` on a saved file for other panel crops. Keep the current frame, camera and unsaved edits. Give a new PNG name outside input/. Repeat lookup until pending clears. Check frame, view and unsaved_edits. Leave the window able to paint. No focus change. On Windows put TAK_VIEWER_DATA_DIR on a Windows drive.
+
 Select one duplicate with `--send 1234 --select uid:HEX`. Replace HEX with a 32-digit marker UID from the ambiguity error or `selected_uids`. Use the same selector in `--set cell=1,uid:HEX` and edit rows such as `{"op":"delete","tracks":["uid:HEX"],"range":[2,2]}`. Bare numbers stay names. Use `name:uid:123` for the literal name `uid:123`.
 
 Export an open document with unsaved marker edits. Put guards and request ID before the export flag. Use the same paths and options as headless export. Headless reads saved files only. Closed inputs use disk in both modes. Poll until `pending` clears and check each item's `unsaved_edits`. Use a fresh single output. Batch numbers collisions. Add `--dry-run` to encode without writing.
 
 ```text
+tak_viewer.exe --send 1234 --id whole --picture window.png
+tak_viewer.exe --send 1234 --lookup whole
+tak_viewer.exe --send 1234 --id pane --picture-view scene.png
+tak_viewer.exe --send 1234 --lookup pane
 tak_viewer.exe --send 1234 --id one --export-c3d out.c3d --units mm walk.takm
 tak_viewer.exe --send 1234 --lookup one
 tak_viewer.exe --send 1234 --id many --export-c3d-batch out walk.takm run.takm

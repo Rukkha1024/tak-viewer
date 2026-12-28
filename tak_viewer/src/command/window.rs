@@ -20,6 +20,9 @@ tak_viewer --send PID [--if-window TOKEN] [--if-tab ID] [--tab N] [--view N] [--
 tak_viewer --send PID [--open FILE | --next | --previous | --close | --exit] [--discard TOKEN]
 tak_viewer --send PID [--edit EDITS.json | --save | --save-as FILE] [--dry-run]
 tak_viewer --send PID [--undo | --redo]
+tak_viewer --send PID [--id ID] [--picture OUT.png | --picture-view OUT.png] [--dry-run]
+  Only --only windows. New PNG of the whole window or active 3D view with unsaved edits. Poll --lookup ID.
+  For other panel crops use --screenshot on a saved file.
 tak_viewer --send PID [--id ID] --export-c3d OUT.c3d [OPTIONS] FILE
 tak_viewer --send PID [--id ID] --export-c3d-batch DIR [OPTIONS] FILE...
   Includes open edits. Use --lookup ID. Select by uid:HEX or name:TEXT.
