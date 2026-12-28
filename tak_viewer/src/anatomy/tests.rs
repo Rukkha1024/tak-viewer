@@ -23,17 +23,22 @@ fn anatomy_vertices_depend_on_matrices_and_rest_mesh() {
 }
 
 #[test]
-fn anatomy_panel_groups_search_sides_and_click_cycle() {
+fn a_click_on_the_body_chooses_one_muscle_and_ctrl_adds() {
     let model = tak_core::anatomy::Model::bundled().unwrap();
     let catalog = super::panel::Catalog::new(&model);
-    let left = model.structures.iter().position(|s| s.name == "Rectus femoris" && s.side == "left").unwrap();
-    let leaf = catalog.leaf(left).unwrap();
-    let group = catalog.parent(leaf).unwrap();
-    let first = catalog.cycle(None, left).unwrap();
-    assert_eq!(first.row, group);
-    let second = catalog.cycle(Some(first), left).unwrap();
-    assert_eq!(second.row, leaf);
-    assert_eq!(catalog.cycle(Some(second), left), None);
+    let mut panel = panel::Panel::default();
+    let mut click = |id: &str, add| { panel.click(&catalog, id, add); panel.chosen.clone() };
+    let one = |id| catalog.choice(id);
+    assert_eq!(click("rectus_femoris_l", false), one("rectus_femoris_l"));
+    assert_eq!(click("soleus_r", false), one("soleus_r"), "the new one alone");
+    assert_eq!(click("rectus_femoris_l", true), one("soleus_r,rectus_femoris_l"));
+    assert_eq!(click("sacrum", true), one("soleus_r,rectus_femoris_l,sacrum"));
+    assert_eq!(click("soleus_r", true), one("rectus_femoris_l,sacrum"));
+    assert_eq!(click("rectus_femoris_l", false), one("rectus_femoris_l"), "a plain click ends the rest");
+    assert!(click("rectus_femoris_l", false).is_empty(), "a second click clears");
+    assert!(click("no such part", false).is_empty());
+
+    let leaf = catalog.leaf(catalog.index("rectus_femoris_l").unwrap()).unwrap();
     assert!(catalog.matches(leaf, "RECTUS"));
     assert!(!catalog.matches(leaf, "no-match-123"));
     assert_eq!(catalog.rows[leaf].sides[0].len(), 1);
@@ -74,36 +79,17 @@ fn joint_selection_hides_soft_layers_and_tints_the_two_bones() {
     let focus = super::panel::JointFocus { reference: "pelvis".into(), moving: "thigh_l".into() };
     let mut display = panel::Display::default();
     display.hide_ids(&renderer.catalog, "hip_bone_l,femur_l");
-    let frame = panel::decorate(&renderer, &original, &display, None, Some(&focus));
+    let frame = panel::decorate(&renderer, &original, &display, &Default::default(), Some(&focus));
     assert_eq!(frame.layer_visible, [false, true, false, false]);
     let index = |id: &str| model.structures.iter().position(|s| s.id == id).unwrap();
     assert_eq!(frame.paint[index("hip_bone_l")].rgba, [1., 212./255., 132./255., 1.]);
     let femur = index("femur_l");
     assert!(frame.paint[femur].visible && frame.paint[index("hip_bone_l")].visible);
-    let restored = panel::decorate(&renderer, &original, &display, None, None);
+    let restored = panel::decorate(&renderer, &original, &display, &Default::default(), None);
     assert!(!restored.paint[femur].visible && !restored.paint[index("hip_bone_l")].visible);
     assert_eq!(frame.paint[femur].rgba, [216./255., 137./255., 50./255., 1.]);
     assert!(!frame.paint[index("lumbar_vertebrae")].selected, "pelvis focus must not tint the spine");
     assert_eq!(original.layer_visible, [true; 4]);
-}
-
-#[test]
-fn anatomy_columns_keep_their_right_edge_at_every_indent() {
-    for width in [228., 360.] {
-        let rect = egui::Rect::from_min_size(pos2(1200., 200.), vec2(width, 20.));
-        let columns = panel::side_columns(rect);
-        assert_eq!(columns[1].right(), rect.right());
-        assert_eq!(columns[0].right(), columns[1].left());
-        assert_eq!(columns[0].width(), 36.);
-        for depth in 0..3 {
-            let (eye, caret, name) = panel::name_columns(rect, depth);
-            assert_eq!(eye.left(), rect.left());
-            assert_eq!(eye.width(), 20.);
-            assert!(eye.right() <= caret.left() && caret.right() <= name.left());
-            assert!(name.width() > 0.);
-            assert_eq!(name.right(), columns[0].left());
-        }
-    }
 }
 
 #[test]
@@ -113,9 +99,9 @@ fn anatomy_selection_changes_only_requested_side_and_stretch_values_are_signed()
     let original = Frame::new(&model, Arc::new(Pose::rest(&model)));
     let index = model.structures.iter().position(|s| s.name == "Rectus femoris" && s.side == "left").unwrap();
     let row = renderer.catalog.leaf(index).unwrap();
-    let pick = super::panel::Pick { row, side: Some(0) };
-    let frame = super::panel::decorate(&renderer, &original, &Default::default(), Some(pick), None);
+    let frame = panel::decorate(&renderer, &original, &Default::default(), &renderer.catalog.choice("rectus_femoris_l"), None);
     assert!(frame.paint[index].selected);
+    assert_eq!(frame.paint[index].rgba, [0.18, 0.56, 1., 1.]);
     assert!(renderer.catalog.rows[row].sides[1].iter().all(|&i| !frame.paint[i].selected));
     let mut values = vec![None; model.structures.len()];
     values[index] = Some(-3.5);
@@ -199,7 +185,6 @@ pub(super) fn crossing() -> (Arc<Renderer>, Frame) {
         mode: Mode::Solid,
         layer_visible: [true; 4],
         lower_only: false,
-        row_values: Arc::from([]),
         direct_stretch: Arc::from([]),
     };
     (Renderer::new(model), frame)
@@ -483,26 +468,26 @@ fn eye_hides_front_pixels_and_pick_and_show_all_restores_exact_image() {
     let pixels = |frame: &Frame| renderer.image(frame, &view, pane, [160, 160]).pixels;
     let mut display = panel::Display::default();
     let reference = pixels(&original);
-    assert_eq!(reference, pixels(&panel::decorate(&renderer, &original, &display, None, None)));
+    assert_eq!(reference, pixels(&panel::decorate(&renderer, &original, &display, &Default::default(), None)));
     display.hide_ids(&renderer.catalog, "red");
-    let pick = renderer.catalog.structure_pick(0);
-    let hidden = panel::decorate(&renderer, &original, &display, pick, None);
+    let pick = renderer.catalog.choice("red");
+    let hidden = panel::decorate(&renderer, &original, &display, &pick, None);
     assert!(hidden.surface(&renderer.model, 0).is_none());
     assert_eq!(renderer.pick(&hidden, &view, pane, point), Some("blue"));
     let pixel = pixels(&hidden)[90 * 160 + 60];
     assert!(pixel.b() > pixel.r());
     assert_eq!(hidden.paint[1].rgba[3], renderer.model.shown_alone);
     display.layers[0] = false;
-    let off = panel::decorate(&renderer, &original, &display, pick, None);
+    let off = panel::decorate(&renderer, &original, &display, &pick, None);
     assert!(off.surface(&renderer.model, 1).is_none());
     display.layers[0] = true;
     display.xray = true;
-    let xray = panel::decorate(&renderer, &original, &display, pick, None);
+    let xray = panel::decorate(&renderer, &original, &display, &pick, None);
     assert!(!xray.paint[0].visible);
     assert_eq!(xray.paint[1].rgba[3], 1.);
     display.xray = false;
     display.show_all();
-    assert_eq!(reference, pixels(&panel::decorate(&renderer, &original, &display, None, None)));
+    assert_eq!(reference, pixels(&panel::decorate(&renderer, &original, &display, &Default::default(), None)));
 }
 
 #[test]
@@ -520,7 +505,7 @@ fn hidden_pick_cannot_tint_cover_and_uncovered_oblique_uses_reduced_shade() {
     assert_ne!(original.paint[cover].rgba, renderer.default_paint[cover].rgba);
     let mut display = panel::Display { stretch: true, ..Default::default() };
     display.hide_ids(&renderer.catalog, "erector_spinae_l,external_oblique_l");
-    let frame = panel::decorate(&renderer, &original, &display, renderer.catalog.structure_pick(deep), None);
+    let frame = panel::decorate(&renderer, &original, &display, &renderer.catalog.choice("erector_spinae_l"), None);
     assert!(!frame.paint[deep].selected);
     assert_eq!(frame.paint[cover].rgba[..3], renderer.default_paint[cover].rgba[..3]);
     assert_eq!(frame.paint[index("internal_oblique_l")].rgba[3], model.shown_alone);
@@ -590,7 +575,7 @@ fn neck_filler_goes_with_the_neck_muscles_before_it() {
     let visible = |ids: &str| {
         let mut display = panel::Display::default();
         display.hide_ids(&renderer.catalog, ids);
-        let frame = panel::decorate(&renderer, &original, &display, None, None);
+        let frame = panel::decorate(&renderer, &original, &display, &Default::default(), None);
         ["neck_filler_r", "neck_filler_l", "filler_r"].map(|id| {
             frame.paint[model.structures.iter().position(|s| s.id == id).unwrap()].visible
         })

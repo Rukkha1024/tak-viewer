@@ -250,13 +250,6 @@ impl TakViewerApp {
                 covers: covers.clone(), background: None, foreground: Vec::new(),
             });
         }
-        if scene_opts.anatomy && slot == self.active {
-            if let Some(reason)=self.anatomy.driver.as_ref().and_then(|driver|driver.error.as_deref()) {
-                ui.painter().text(rect.left_top()+egui::vec2(12.,40.),egui::Align2::LEFT_TOP,reason,egui::FontId::proportional(13.),theme::TEXT);
-            } else if v.anatomy.as_ref().is_some_and(|a| a.frame.lower_only) {
-                ui.painter().text(rect.left_top()+egui::vec2(12.,40.),egui::Align2::LEFT_TOP,"윗몸 마커가 없어 다리와 골반만 그립니다.",egui::FontId::proportional(13.),theme::TEXT_DIM);
-            }
-        }
         if (own_shown || overlay_shown) && !ui.is_sizing_pass() && ui.is_visible()
             && rect.intersect(ui.clip_rect()).is_positive()
             && !ui.input(|input| input.viewport().minimized.unwrap_or(false))
@@ -280,11 +273,11 @@ impl TakViewerApp {
         }
         use scene::MarkerClick::{Add, Inspect, Plain, Toggle};
         let v = &mut self.views[slot];
-        if let Some(id) = out.anatomy_pick {
+        if let Some((id, add)) = out.anatomy_pick {
             if let Some(anatomy) = &v.anatomy {
-                self.anatomy.panel.click(&anatomy.renderer.catalog, &id);
+                self.anatomy.panel.click(&anatomy.renderer.catalog, &id, add);
                 if self.action_log.on() {
-                    self.action_log.emit(mouse, "anatomy_pick", "Picked anatomy structure", serde_json::json!({"view":slot+1,"id":id}));
+                    self.action_log.emit(mouse, "anatomy_pick", "Picked anatomy structure", serde_json::json!({"view":slot+1,"id":id,"count":self.anatomy.panel.chosen.iter().count()}));
                 }
                 ui.ctx().request_repaint();
             }

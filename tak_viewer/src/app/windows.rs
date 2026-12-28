@@ -9,7 +9,7 @@ use crate::ui::channel_table;
 fn analog_caption(title: &str) -> String { title.replace("아날로그 장치", "Analog device") }
 
 impl TakViewerApp {
-    /// What the Anatomy panel says about the EMG channels. Taken from the file on screen each time it is drawn, so no
+    /// The EMG channels for the Anatomy panel. Taken from the file on screen each time it is drawn, so no
     /// order of opening files, panes and panels can leave it behind.
     pub(super) fn emg_channels(&mut self, ctx: &egui::Context) -> crate::anatomy::panel::Channels {
         let view = &self.views[self.active];
@@ -22,8 +22,7 @@ impl TakViewerApp {
             Some(map) => activity::sides(map.iter().flat_map(|d| &d.assignments).map(|a| &a.structure_id)),
             None => emg.used(&self.settings.emg_bindings),
         };
-        let opening = view.loading.is_some() || view.remote_loading.is_some() || view.waiting_shared_path().is_some();
-        crate::anatomy::panel::Channels { count: emg.channels(), used, pending: emg.pending || opening }
+        crate::anatomy::panel::Channels { count: emg.channels(), used }
     }
 
     /// Called once by `frame`, after the panes and before the picture regions are frozen.

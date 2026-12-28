@@ -4,6 +4,7 @@ use egui::{Pos2, Rect, Vec2};
 use std::time::Instant;
 mod storage_tests;
 mod bar_tests;
+mod anatomy_list;
 mod delete_tests;
 mod final_store;
 mod last;
@@ -722,6 +723,41 @@ fn z3_windows_and_bones() {
         let display = &run.app.settings.scene.anatomy_display;
         assert_eq!(display.stretch, !ids.is_empty());
         assert_eq!(*display.hidden, ids.into_iter().collect());
+    }
+    // Older versions had a button for it. The body is blue as it was then, the panel has nothing about it.
+    let texts = |run: &mut Run| {
+        let mut out = Default::default();
+        for _ in 0..4 { out = run.ctx.clone().run(Default::default(), |ctx| run.app.frame(ctx)); }
+        out.shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Text(t) => Some(t.galley.text().to_owned()), _ => None }).collect::<Vec<_>>()
+    };
+    run.app.show_pane(Pane::Anatomy);
+    for stretch in [true, false] {
+        restore::apply(&run.ctx, &mut run.app, &json!({"panels":{"anatomy_stretch":stretch}}), &mut previous, &Default::default(), 0);
+        assert_eq!(run.app.settings.scene.anatomy_display.stretch, stretch);
+        run.app.show_pane(Pane::Anatomy);
+        let texts = texts(&mut run);
+        assert!(texts.iter().any(|t| t == "X-ray") && texts.iter().all(|t| !t.contains("Stretch")), "{texts:?}");
+    }
+    // Several chosen muscles, and the one row and side of older recordings, once the body is there.
+    let model = std::sync::Arc::new(tak_core::anatomy::Model::bundled().unwrap());
+    let renderer = crate::anatomy::Renderer::new(model.clone());
+    let catalog = &renderer.catalog;
+    let index = |id: &str| catalog.index(id).unwrap();
+    let soleus = catalog.leaf(index("soleus_r")).unwrap();
+    for (panels, wanted) in [(json!({"anatomy_picks":[index("soleus_r"), index("sacrum")]}), "soleus_r,sacrum"),
+        (json!({"anatomy_pick":[soleus, 1]}), "soleus_r"), (json!({"anatomy_pick":[soleus, null]}), "soleus"),
+        (json!({"anatomy_pick":null}), ""), (json!({}), "")] {
+        restore::apply(&run.ctx, &mut run.app, &json!({"panels":panels}), &mut previous, &Default::default(), 0);
+        run.app.settings.scene.anatomy = true;
+        run.app.anatomy.panel.file_id = Some(run.app.views[run.app.active].file_id);
+        run.app.anatomy.panel.chosen = catalog.choice("vastus_lateralis");
+        let v = &mut run.app.views[run.app.active];
+        let mut scene = crate::anatomy::SceneFrame::sample(v.file_id, v.pb.frame);
+        (scene.original, scene.renderer) = (crate::anatomy::Frame::new(&model, scene.frame.pose.clone()), renderer.clone());
+        v.anatomy = Some(scene);
+        run.app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(v, vec![]));
+        let _ = run.ctx.clone().run(Default::default(), |ctx| run.app.update_anatomy(ctx));
+        assert_eq!(run.app.anatomy.panel.chosen, if wanted.is_empty() { Default::default() } else { catalog.choice(wanted) }, "{wanted}");
     }
     for key in ["about", "updates", "captures_saved", "notice", "error", "scene_marker_menu",
                 "explorer_menu", "capturing", "c3d"] {

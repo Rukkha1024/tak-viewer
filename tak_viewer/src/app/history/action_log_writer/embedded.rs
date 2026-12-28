@@ -516,6 +516,7 @@ fn filter(value: &mut Value, key: &str, owner: &str) {
         "scene" => return typed::<crate::ui::scene::SceneOptions>(value),
         // Numbers and switches only, no name.
         "recordings" if value.is_object() => return typed::<crate::app::history::watch::bar::Shown>(value),
+        "anatomy_list" => return typed::<crate::anatomy::panel::Listed>(value),
         "emg_map" => return typed::<Vec<Vec<crate::model::activity::RecordedDevice>>>(value),
         "hidden" => return typed::<dock::Hidden>(value),
         "places" => return typed::<dock::Places>(value),
@@ -609,7 +610,7 @@ fn safe_key(k: &str) -> bool {
     matches!(k,
         "open" | "option" | "picked" | "surface" | "node" | "position" | "labeling_increment" | "labeling_link" |
         "open_files" | "overlay" | "graph" | "graph_layouts" | "layout" | "filters" | "omitted_cells" |
-        "scene" | "emg_map" | "anatomy_stretch" | "anatomy_hidden" | "anatomy_pick" | "anatomy_joint" | "marker_order" |
+        "scene" | "emg_map" | "anatomy_stretch" | "anatomy_hidden" | "anatomy_pick" | "anatomy_picks" | "anatomy_list" | "anatomy_scroll" | "anatomy_joint" | "marker_order" |
         "marker_orders" | "hidden" | "places" | "enlarged" | "tag_pick" | "total" |
         "preview" | "analog_pending" | "size" | "modified" | "secs_since_epoch" | "nanos_since_epoch" |
         "overlay_targets" | "comment_sort" | "chosen_static" | "explorer" | "root_count" | "host_count" |

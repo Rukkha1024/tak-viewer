@@ -131,7 +131,7 @@ impl ActionLog {
                 source,
                 PathSample {
                     gesture,
-                    view: if matches!(fields[0], "surface" | "label_split" | "tabs" | "labeling") { 0 } else { slot + 1 },
+                    view: if matches!(fields[0], "surface" | "label_split" | "tabs" | "labeling" | "anatomy") { 0 } else { slot + 1 },
                     what,
                     fields,
                     values,
@@ -328,7 +328,11 @@ impl ActionLog {
                 [b.strip.2 as f64],
             );
         }
-        if old.scroll != new.scroll {
+        let ([from @ .., list_from], [to @ .., list_to]) = (old.scroll, new.scroll);
+        if list_from != list_to {
+            self.sample(0, None, "scroll", &["anatomy"], [list_from.into()], [list_to.into()]);
+        }
+        if from != to {
             self.sample(
                 0,
                 None,
@@ -342,8 +346,8 @@ impl ActionLog {
                     "editors",
                     "hosts",
                 ],
-                old.scroll.map(f64::from),
-                new.scroll.map(f64::from),
+                from.map(f64::from),
+                to.map(f64::from),
             );
         }
         if a.label_split != b.label_split {

@@ -1,14 +1,18 @@
 //! List rows derived once from the atlas and session-only inspection state.
+mod checks;
+mod columns;
 mod emg;
 #[cfg(test)]
 mod tests;
 
+pub use checks::{Boxes, Check, Chosen, BLUE};
+use columns::Columns;
 pub use emg::{Channels, OPEN_CHANNELS};
 use super::{Frame, Mode, Paint, Renderer};
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use crate::model::activity::Strength;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::model::{action_source::Scroll, activity::Strength};
 use tak_core::anatomy::{Layer, Model};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +23,7 @@ pub struct Display {
     pub gap_lines: bool,
     pub joint_bars: bool,
     pub emg_colors: bool,
+    /// Muscles colored by their length. Only a command sets it, the panel has no button.
     #[serde(skip)]
     pub stretch: bool,
     #[serde(skip)]
@@ -63,12 +68,6 @@ impl Display {
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pick {
-    pub row: usize,
-    pub side: Option<usize>,
 }
 
 #[derive(Default)]
@@ -152,19 +151,6 @@ impl Catalog {
     pub fn leaf(&self, index: usize) -> Option<usize> { self.leaves.get(index).copied().flatten() }
     pub fn parent(&self, row: usize) -> Option<usize> { self.rows[row].parent }
     pub fn index(&self, id: &str) -> Option<usize> { self.ids.get(id).copied() }
-    pub fn structure_pick(&self, index: usize) -> Option<Pick> {
-        Some(Pick { row: self.leaf(index)?, side: Some(self.sides[index]) })
-    }
-    pub fn cycle(&self, current: Option<Pick>, index: usize) -> Option<Pick> {
-        let leaf = self.leaf(index)?;
-        let group = self.parent(leaf)?;
-        let side = Some(self.sides[index]);
-        match current {
-            Some(p) if p.row == leaf && (p.side == side || p.side.is_none()) => None,
-            Some(p) if p.row == group && (p.side == side || p.side.is_none()) => Some(Pick { row: leaf, side }),
-            _ => Some(Pick { row: group, side }),
-        }
-    }
     pub fn matches(&self, row: usize, text: &str) -> bool {
         self.rows[row].name.to_lowercase().contains(&text.to_lowercase())
     }
@@ -251,12 +237,12 @@ impl JointFocus {
 
 #[cfg(test)]
 pub fn decorate(renderer: &Renderer, original: &Frame, display: &Display,
-    pick: Option<Pick>, joint: Option<&JointFocus>) -> Frame {
-    decorate_activity(renderer, original, display, pick, joint, &Default::default())
+    chosen: &Chosen, joint: Option<&JointFocus>) -> Frame {
+    decorate_activity(renderer, original, display, chosen, joint, &Default::default())
 }
 
 pub fn decorate_activity(renderer: &Renderer, original: &Frame, display: &Display,
-    pick: Option<Pick>, joint: Option<&JointFocus>, activity: &crate::model::activity::Activity) -> Frame {
+    chosen: &Chosen, joint: Option<&JointFocus>, activity: &crate::model::activity::Activity) -> Frame {
     let mut frame = original.clone();
     frame.mode = if display.xray { Mode::Xray } else { Mode::Solid };
     frame.layer_visible = display.layers;
@@ -294,18 +280,13 @@ pub fn decorate_activity(renderer: &Renderer, original: &Frame, display: &Displa
     if display.emg_colors && joint.is_none() {
         super::muscle::apply(renderer, &mut frame, activity);
     }
-    if let Some(pick) = pick {
-        if let Some(row) = renderer.catalog.rows.get(pick.row) {
-            let paints = std::sync::Arc::make_mut(&mut frame.paint);
-            let strength = if display.xray { renderer.model.shown_alone } else { 1. };
-            for (side, indices) in row.sides.iter().enumerate() {
-                if pick.side.is_none_or(|picked| picked == side) {
-                    for &i in indices {
-                        if !paints[i].visible { continue; }
-                        paints[i].selected = true;
-                        paints[i].rgba = [0.91, 0.19, 0.20, strength];
-                    }
-                }
+    if !chosen.is_empty() {
+        let strength = if display.xray { renderer.model.shown_alone } else { 1. };
+        let paints = std::sync::Arc::make_mut(&mut frame.paint);
+        for i in chosen.iter() {
+            if let Some(paint) = paints.get_mut(i).filter(|p| p.visible) {
+                paint.selected = true;
+                paint.rgba = [BLUE[0], BLUE[1], BLUE[2], strength];
             }
         }
     }
@@ -342,72 +323,52 @@ pub fn decorate_activity(renderer: &Renderer, original: &Frame, display: &Displa
     frame
 }
 
-pub(crate) struct Notes<'a> {
-    pub head_beyond_neck_m: f64,
-    pub low_pelvis: bool,
-    pub wrong_order: &'a [(&'static str, &'static str)],
-}
-
-impl Notes<'_> {
-    fn labels(&self) -> impl Iterator<Item = String> + '_ {
-        [
-            (self.head_beyond_neck_m > 0.030).then_some("머리 앞뒤 마커 이름을 확인하세요"),
-            self.low_pelvis.then_some("골반 마커가 낮게 붙은 것 같습니다"),
-        ].into_iter().flatten().map(str::to_owned).chain(self.wrong_order.iter().map(|(first, second)| {
-            format!("static의 마커 이름을 확인하세요 ({first}, {second})")
-        }))
-    }
-}
-
-#[test]
-fn anatomy_notes_follow_the_threshold_and_include_each_static_pair() {
-    let mut notes = Notes { head_beyond_neck_m: 0.030, low_pelvis: false, wrong_order: &[] };
-    assert_eq!(notes.labels().count(), 0);
-    notes.head_beyond_neck_m = 0.031;
-    notes.low_pelvis = true;
-    notes.wrong_order = &[("C7", "T10"), ("LASI", "LPSI")];
-    assert_eq!(notes.labels().collect::<Vec<_>>(), [
-        "머리 앞뒤 마커 이름을 확인하세요",
-        "골반 마커가 낮게 붙은 것 같습니다",
-        "static의 마커 이름을 확인하세요 (C7, T10)",
-        "static의 마커 이름을 확인하세요 (LASI, LPSI)",
-    ]);
-}
-
 pub enum PanelEvent {
     Display,
     Channels,
     Static,
     Search { active: bool },
     Expand { row: usize, expanded: bool },
-    Select(Pick),
+    /// A name: this row alone, `side` is `None`. A box: 0 left, 1 right, 2 middle, added or taken away.
+    Select { row: usize, side: Option<usize>, chosen: bool },
+}
+
+/// How the list stands, for a recording. Its scroll place is kept with those of the other panels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Listed {
+    search: String,
+    /// Rows with their children shown.
+    open: BTreeSet<usize>,
+}
+
+impl Default for Listed {
+    fn default() -> Self { Self { search: String::new(), open: BTreeSet::from([0]) } }
 }
 
 pub struct Panel {
-    pub pick: Option<Pick>,
+    pub chosen: Chosen,
     pub joint: Option<JointFocus>,
     pub file_id: Option<usize>,
     pub search: String,
-    expanded: HashSet<usize>,
+    expanded: BTreeSet<usize>,
     visible: Vec<(usize, usize)>,
     eye_key: Option<(usize, std::sync::Arc<HashSet<usize>>)>,
     eyes: Vec<Eye>,
     hidden_count: usize,
     list_key: Option<(usize, String, [bool; 4], bool)>,
-    /// EMG of the open file, for the line at the foot.
+    /// EMG of the open file, for the button of EMG Colors.
     pub channels: Channels,
     pub replay: bool,
-    /// Stretch switched EMG Colors off.
-    stretch_won: bool,
-    foot_height: f32,
+    /// For the number of a checked box. The app knows the fonts.
+    pub bold: egui::FontFamily,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Self { pick: None, joint: None, file_id: None, search: String::new(),
-            expanded: HashSet::from([0]), visible: Vec::new(), list_key: None,
+        Self { chosen: Chosen::default(), joint: None, file_id: None, search: String::new(),
+            expanded: Listed::default().open, visible: Vec::new(), list_key: None,
             eye_key: None, eyes: Vec::new(), hidden_count: 0,
-            channels: Channels::default(), replay: false, stretch_won: false, foot_height: 34. }
+            channels: Channels::default(), replay: false, bold: egui::FontFamily::Proportional }
     }
 }
 
@@ -433,9 +394,32 @@ impl Panel {
         }
         false
     }
-    pub fn reveal(&mut self, catalog: &Catalog, pick: Pick) {
-        self.pick = Some(pick);
-        let mut row = Some(pick.row);
+    /// Typed words that are no part of any name stay out of a recording. What stands there instead finds nothing too.
+    pub fn listed(&self) -> Listed {
+        let found = !self.visible.is_empty() && self.list_key.as_ref().is_some_and(|key| key.1 == self.search);
+        let search = if found || self.search.trim().is_empty() { self.search.clone() } else { "[hidden]".into() };
+        Listed { search, open: self.expanded.clone() }
+    }
+
+    /// The list of a recording. Older ones kept nothing of it: open the groups that hold a chosen part.
+    pub fn set_list(&mut self, catalog: &Catalog, listed: Option<Listed>) {
+        let Listed { search, open } = listed.unwrap_or_else(|| {
+            let mut old = Listed::default();
+            for leaf in self.chosen.iter().filter_map(|i| catalog.leaf(i)) {
+                old.open.extend(std::iter::successors(catalog.parent(leaf), |&row| catalog.parent(row)));
+            }
+            old
+        });
+        self.search = search;
+        if self.expanded != open {
+            self.expanded = open;
+            self.list_key = None;
+        }
+    }
+
+    /// Open the groups above a row.
+    pub fn reveal(&mut self, catalog: &Catalog, row: usize) {
+        let mut row = Some(row);
         while let Some(i) = row {
             self.expanded.insert(i);
             row = catalog.parent(i);
@@ -443,20 +427,34 @@ impl Panel {
         self.list_key = None;
     }
 
-    pub fn click(&mut self, catalog: &Catalog, id: &str) {
-        if let Some(index) = catalog.index(id) {
-            self.pick = catalog.cycle(self.pick, index);
-            if let Some(pick) = self.pick { self.reveal(catalog, pick); }
-        }
+    /// Muscles by atlas ID, for commands. `none` clears. `Err` names the unknown one.
+    pub fn choose_ids<'a>(&mut self, catalog: &Catalog, ids: &'a str) -> Result<(), &'a str> {
+        let parts = if ids == "none" { Vec::new() } else { catalog.named(ids)? };
+        for row in parts.iter().filter_map(|&i| catalog.leaf(i)) { self.reveal(catalog, row); }
+        self.chosen.only(parts);
+        Ok(())
     }
 
+    /// A click on the body: this muscle alone, or nothing when it was alone already. `add` changes only this muscle.
+    pub fn click(&mut self, catalog: &Catalog, id: &str, add: bool) {
+        let Some((row, parts)) = catalog.index(id).and_then(|index| catalog.muscle(index)) else { return };
+        let mut alone = Chosen::default();
+        alone.only(parts.iter().copied());
+        let shown = if add { self.chosen.toggle(&parts) } else if self.chosen == alone { self.chosen = Chosen::default(); false }
+            else { self.chosen = alone; true };
+        if shown { self.reveal(catalog, row); }
+    }
+
+    /// Names, numbers and controls only: no sentence, no reason and no hover text but the full name of a cut one.
     /// Return true when the person asks to choose a static file.
     pub fn show(&mut self, ui: &mut Ui, on: &mut bool, display: &mut Display,
-        scene: Option<&super::SceneFrame>, error: Option<&str>, notes: Option<Notes<'_>>,
-        has_file: bool, mut event: impl FnMut(PanelEvent, &egui::Response)) -> bool {
+        scene: Option<&super::SceneFrame>, error: Option<&str>, has_file: bool, mut event: impl FnMut(PanelEvent, &egui::Response)) -> bool {
         let ready = *on && scene.is_some() && error.is_none();
+        let state = self.state(*on, display, error, has_file);
+        // In the head line of the list, or beside the button where that is too short.
+        let head = emg::link_in_head(ui);
         ui.add_space(4.);
-        self.tools(ui, on, display, ready, &mut event);
+        self.tools(ui, on, display, ready, state, !head, &mut event);
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal(|ui| {
                 let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-40.).max(50.)));
@@ -470,43 +468,30 @@ impl Panel {
                 }
             });
         });
-        ui.separator();
-        let state = self.state(*on, display, scene, error, has_file);
+        ui.add(egui::Separator::default().spacing(3.));
         // A percent column only while some muscle has an electrode. The body stays plain without one.
         // The picture on screen can be some frames older than the scene. Its colors and these numbers agree.
         let shown = scene.filter(|_| ready && display.emg_colors).map(|s| (s, s.drawn(ui.ctx()).1));
         let measured = shown.as_ref().and_then(|(s, activity)| emg::Measured::new(&s.renderer.catalog, activity));
         let mut pick_static = false;
         if *on {
-            if let Some(error) = error {
-                ui.label(error);
-                ui.label("몸 크기를 static에 맞춥니다.");
-                if display.joint_bars { ui.label("관절 막대도 static이 있어야 나옵니다."); }
+            if error.is_some() {
                 let pick = ui.link(RichText::new("Pick Static…").color(emg::LINK));
                 if pick.clicked() { event(PanelEvent::Static, &pick); }
                 pick_static = pick.clicked();
             } else if let Some(scene) = scene {
-                self.list(ui, display, scene, notes, measured.as_ref(), &mut event);
-            } else if self.channels.pending { ui.label("촬영 파일을 읽고 있어요."); }
-            else if has_file { ui.label("자세를 계산하고 있어요."); }
-            else { ui.label("열린 촬영 파일이 없어요."); }
+                self.list(ui, display, scene, measured.as_ref(), head && state != emg::State::Unusable, &mut event);
+            }
         }
-        let reason = scene.filter(|_| ready && (display.joint_bars || display.emg_colors)).and_then(|s| s.activity.error.as_deref());
-        self.foot(ui, display, state, ready, measured.is_some(), reason, &mut event);
         pick_static
     }
 
-    fn list(&mut self, ui: &mut Ui, display: &mut Display, scene: &super::SceneFrame, notes: Option<Notes<'_>>,
-        measured: Option<&emg::Measured<'_>>, mut event: impl FnMut(PanelEvent, &egui::Response)) {
+    #[allow(clippy::too_many_arguments)]
+    fn list(&mut self, ui: &mut Ui, display: &mut Display, scene: &super::SceneFrame,
+        measured: Option<&emg::Measured<'_>>, link: bool, mut event: impl FnMut(PanelEvent, &egui::Response)) {
         let renderer = &scene.renderer;
         let catalog = &renderer.catalog;
         let lower = scene.frame.lower_only;
-        if lower { ui.label("윗몸 마커가 없어 다리와 골반만 그립니다."); }
-        else { ui.label(RichText::new("윗몸은 마커로 추정한 화면용 자세입니다").weak()); }
-        for text in notes.iter().flat_map(Notes::labels) {
-            ui.label(text);
-        }
-        if self.joint.is_some() { ui.label("관절을 골라 근육과 힘줄, 머리를 숨겼어요."); }
         let key = (std::sync::Arc::as_ptr(renderer) as usize, self.search.clone(), display.layers, lower);
         if self.list_key.as_ref() != Some(&key) {
             let mut rows = Vec::new();
@@ -517,53 +502,31 @@ impl Panel {
             self.list_key = Some(key);
         }
         // Reserve the scrollbar and use one fixed width for the header and every row.
-        let width = (ui.available_width()-12.).max(24.);
+        let width = row_width(ui);
         let (header, _) = ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
-        let only = measured.filter(|_| width < 240.).and_then(|m| match m.sides { [false, _] => Some(1), [_, false] => Some(0), _ => None });
-        // The letters alone need less room than numbers.
-        let letters = width < 240. && measured.is_none() && !display.stretch;
-        let columns = shown_sides(header, only, letters);
+        let strong = egui::FontId::new(12., self.bold.clone());
+        let hundred = measured.map_or(0., |_| emg::width(ui, "100", strong.clone()));
+        let columns = Columns::new(width, measured.map(|m| m.sides), hundred);
         self.refresh_eyes(catalog, display);
-        let mut label = header;
-        label.max.x = columns[0].left();
-        label.min.x = (label.left() + 26.).min(label.right());
-        if self.hidden_count > 0 {
-            let (name, count, link) = header_parts(label);
-            label = name;
-            if let Some(count) = count {
-                cell(ui, count, "hidden_count", &format!("{} hidden", self.hidden_count), Color32::GRAY, true, false);
-            }
-            let show = cell(ui, link, "show_all", "Show all", emg::LINK, true, false);
-            if show.clicked() {
-                event(PanelEvent::Display, &show);
-                display.show_all();
-                self.refresh_eyes(catalog, display);
-            }
-        }
-        cell(ui, label, "name_header", "Name", Color32::LIGHT_BLUE, false, false);
+        self.head(ui, display, catalog, columns.title(header), link, &mut event);
         for side in 0..2 {
-            if only.is_some_and(|only| only != side) { continue; }
-            let text = if display.stretch || measured.is_some() { ["L %", "R %"][side] } else { ["L", "R"][side] };
-            let head = cell(ui, columns[side], ("side_header", side), text, Color32::GRAY, true, false);
-            if measured.is_some() { head.on_hover_text("100 % = the highest EMG of the same muscle in this file"); }
+            let (rect, text) = columns.head(header, side);
+            cell(ui, rect, ("side_header", side), text, Color32::GRAY, false);
         }
-        if self.visible.is_empty() { ui.label("No matches"); }
-        let height = (ui.available_height() - self.foot_height).max(80.);
+        let height = ui.available_height().max(80.);
         ui.spacing_mut().item_spacing.y = 1.;
-        egui::ScrollArea::vertical().max_height(height).show_rows(ui, 20., self.visible.len(), |ui, range| {
+        let area = Scroll::Anatomy.restore(ui.ctx(), egui::ScrollArea::vertical().max_height(height));
+        let list = area.show_rows(ui, 20., self.visible.len(), |ui, range| {
             for n in range {
                 let (index, depth) = self.visible[n];
                 let r = &catalog.rows[index];
-                let mut selection = self.pick;
-                let chosen = selection.is_some_and(|p| p.row == index);
+                let boxes = catalog.boxes(&self.chosen, index);
                 let (row_rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
-                let fill = if chosen { Color32::from_rgb(30, 76, 106) }
+                let fill = if boxes.any_all() { Color32::from_rgb(30, 76, 106) }
                     else if n % 2 == 0 { Color32::from_rgb(40, 40, 40) }
                     else { Color32::from_rgb(36, 36, 36) };
                 ui.painter().rect_filled(row_rect, 0., fill);
-                let sides = shown_sides(row_rect, only, letters);
-                let (eye, caret, mut name) = name_columns(row_rect, depth);
-                name.max.x = sides[0].left();
+                let [eye, arrow, name] = columns.names(row_rect, depth);
                 let state = self.eyes[index];
                 let eye = eye_button(ui, eye, index, state);
                 if eye.clicked() {
@@ -572,110 +535,90 @@ impl Panel {
                 }
                 let dim = state == Eye::Hidden;
                 if !r.children.is_empty() {
-                    let expand = cell(ui, caret, ("expand", index),
+                    let expand = cell(ui, arrow, ("expand", index),
                         if self.expanded.contains(&index) || !self.search.is_empty() { "▼" } else { "›" },
-                        Color32::GRAY, true, false);
+                        Color32::GRAY, true);
                     if expand.clicked() {
                         if !self.expanded.remove(&index) { self.expanded.insert(index); }
                         event(PanelEvent::Expand { row:index, expanded:self.expanded.contains(&index) }, &expand);
                         self.list_key = None;
                     }
                 }
-                let both = Pick { row: index, side: None };
-                let color = if dim { Color32::GRAY } else { ui.visuals().text_color() };
-                let mut label = cell(ui, name, ("name", index), &r.name, color, false, false);
-                for side in 0..2 {
-                    if let Some(places) = measured.and_then(|m| m.places(r, side)) {
-                        label = label.on_hover_text(format!("{}\n{places}", ["Left", "Right"][side]));
-                    }
-                }
+                let color = if dim { Color32::from_gray(0x8a) } else { ui.visuals().text_color() };
+                let label = cell(ui, name, ("name", index), &r.name, color, false);
                 if label.clicked() {
-                    event(PanelEvent::Select(both), &label);
-                    selection = Some(both);
+                    event(PanelEvent::Select { row: index, side: None, chosen: true }, &label);
+                    self.chosen.only(catalog.parts(index, None));
                 }
-                for side in 0..2 {
-                    if only.is_some_and(|only| only != side) { continue; }
-                    let pick = Pick { row: index, side: Some(side) };
-                    let value = scene.frame.row_values.get(index).and_then(|v| v[side]);
-                    let (emg, text, about) = measured.map(|m| m.cell(r, side))
-                        .map_or((None, String::new(), String::new()), |(emg, text, about)| (Some(emg), text, about));
-                    let text = if emg.is_some() { text }
-                        else if display.stretch { value.map_or("—".into(), |x| format!("{x:+.1}")) }
-                        else if r.sides[side].is_empty() { "—".into() }
-                        else { ["L", "R"][side].into() };
-                    let selected = selection == Some(pick) || selection == Some(both);
-                    let color = if dim { Color32::from_gray(85) }
-                        else if selected { Color32::WHITE }
-                        else if matches!(emg, Some(Strength::Value(_))) { ui.visuals().text_color() }
-                        else if display.stretch {
-                            let amount = ((value.unwrap_or(4.5) - 4.5) / 15.5).clamp(0., 1.);
-                            let blend = super::driver::stretch_onset(amount);
-                            let neutral = ui.visuals().weak_text_color();
-                            let c = |a: u8, b: u8| (a as f32 * (1. - blend) + b as f32 * blend).round() as u8;
-                            Color32::from_rgb(c(neutral.r(), Color32::LIGHT_BLUE.r()),
-                                c(neutral.g(), Color32::LIGHT_BLUE.g()),
-                                c(neutral.b(), Color32::LIGHT_BLUE.b()))
-                        }
-                        else { ui.visuals().weak_text_color() };
-                    let response = cell(ui, sides[side], ("side", index, side), &text, color,
-                        true, !dim && selected && !r.sides[side].is_empty());
-                    let response = if about.is_empty() { response } else { response.on_hover_text(about) };
-                    if !r.sides[side].is_empty() && response.clicked() {
-                        event(PanelEvent::Select(pick), &response);
-                        selection = Some(pick);
+                let mut check = |ui: &mut Ui, side: usize, square: egui::Rect, press: egui::Rect, check: Check| {
+                    let response = ui.interact(press, ui.id().with(("side", index, side)), egui::Sense::click());
+                    columns::paint_box(ui.painter(), square, check, dim);
+                    if response.clicked() {
+                        let chosen = self.chosen.toggle(&catalog.parts(index, Some(side)));
+                        event(PanelEvent::Select { row: index, side: Some(side), chosen }, &response);
+                    }
+                };
+                match boxes {
+                    Boxes::Middle(state) => {
+                        let square = columns.middle_box(row_rect);
+                        check(ui, 2, square, square.expand(3.), state);
+                    }
+                    Boxes::Sides(sides) => for (side, state) in sides.into_iter().enumerate() {
+                        let Some(state) = state else { continue };
+                        let (emg, twice) = measured.map_or((Strength::NoElectrode, false), |m| m.cell(r, side));
+                        check(ui, side, columns.check_box(row_rect, side), columns.press(row_rect, side), state);
+                        let Some(room) = columns.number(row_rect, side) else { continue };
+                        let checked = state == Check::All && !dim;
+                        let color = if dim { Color32::from_gray(85) }
+                            else if twice { emg::WRONG }
+                            else if checked { Color32::WHITE }
+                            else if matches!(emg, Strength::Value(_)) { ui.visuals().text_color() }
+                            else { ui.visuals().weak_text_color() };
+                        let font = if checked { strong.clone() } else { egui::FontId::proportional(12.) };
+                        let words = ui.painter().layout_no_wrap(emg::percent(emg), font, color);
+                        ui.painter().galley(egui::pos2(room.left(), room.center().y - words.size().y / 2.), words, color);
                     }
                 }
-                if selection != self.pick { self.pick = selection; }
             }
         });
+        Scroll::Anatomy.record(ui.ctx(), list.state.offset.y);
     }
-}
 
-pub(super) fn side_columns(row: egui::Rect) -> [egui::Rect; 2] {
-    let width = (row.width()/4.).min(36.);
-    std::array::from_fn(|side| egui::Rect::from_min_max(
-        egui::pos2(row.right()-width*(2-side) as f32, row.top()),
-        egui::pos2(row.right()-width*(1-side) as f32, row.bottom())))
-}
-
-/// Both side columns, or in a narrow panel the only one with electrodes.
-fn shown_sides(row: egui::Rect, only: Option<usize>, letters: bool) -> [egui::Rect; 2] {
-    let mut sides = side_columns(row);
-    if letters {
-        let width = sides[1].width().min(20.);
-        for (rect, right) in sides.iter_mut().zip([row.right() - width, row.right()]) {
-            (rect.min.x, rect.max.x) = (right - width, right);
+    /// `Name`, what is hidden and the link to the channel table, from the right as far as there is room.
+    fn head(&mut self, ui: &mut Ui, display: &mut Display, catalog: &Catalog, mut room: egui::Rect, link: bool,
+        event: &mut impl FnMut(PanelEvent, &egui::Response)) {
+        let take = |room: &mut egui::Rect, width: f32, gap: f32| {
+            let mut part = *room;
+            part.max.x = (part.right() - gap).max(room.left());
+            part.min.x = (part.right() - width).max(room.left());
+            room.max.x = part.left();
+            part
+        };
+        if link {
+            let part = take(&mut room, emg::link_width(ui), columns::GAP + 4.);
+            emg::link(ui, part, event);
         }
+        if self.hidden_count > 0 {
+            let part = take(&mut room, emg::small_width(ui, "Show all"), if link { columns::GAP } else { 6. });
+            let show = cell(ui, part, "show_all", "Show all", emg::LINK, false);
+            let count = format!("{} hidden", self.hidden_count);
+            let width = emg::small_width(ui, &count);
+            if room.width() >= emg::small_width(ui, "Name") + width + 16. {
+                let part = take(&mut room, width, 6.);
+                cell(ui, part, "hidden_count", &count, Color32::GRAY, false);
+            }
+            if show.clicked() {
+                event(PanelEvent::Display, &show);
+                display.show_all();
+                self.refresh_eyes(catalog, display);
+            }
+        }
+        cell(ui, room, "name_header", "Name", Color32::LIGHT_BLUE, false);
     }
-    if let Some(only) = only {
-        let right = sides[1];
-        sides = [egui::Rect::from_min_max(right.min, right.left_bottom()); 2];
-        sides[only] = right;
-    }
-    sides
 }
 
-pub(super) fn name_columns(row: egui::Rect, depth: usize) -> (egui::Rect, egui::Rect, egui::Rect) {
-    let right = side_columns(row)[0].left();
-    let eye_right = (row.left() + 20.).min(right);
-    let left = (eye_right + depth as f32 * 12.).min(right);
-    let caret_right = (left + 18.).min(right);
-    let make = |a, b| egui::Rect::from_min_max(egui::pos2(a, row.top()), egui::pos2(b, row.bottom()));
-    (make(row.left(), eye_right), make(left, caret_right), make(caret_right, right))
-}
-
-fn header_parts(mut name: egui::Rect) -> (egui::Rect, Option<egui::Rect>, egui::Rect) {
-    let mut link = name;
-    link.min.x = (link.right() - 58.).max(link.left());
-    name.max.x = link.left();
-    let count = (name.width() >= 112.).then(|| {
-        let mut count = name;
-        count.min.x = count.right() - 70.;
-        name.max.x = count.left();
-        count
-    });
-    (name, count, link)
-}
+/// A strip for the scrollbar stays free beside every row.
+fn row_width(ui: &Ui) -> f32 { (ui.available_width()-12.).max(24.) }
 
 fn eye_button(ui: &mut Ui, rect: egui::Rect, index: usize, state: Eye) -> egui::Response {
     let response = ui.interact(rect, ui.id().with(("eye", index)), egui::Sense::click());
@@ -696,26 +639,26 @@ fn eye_button(ui: &mut Ui, rect: egui::Rect, index: usize, state: Eye) -> egui::
         Eye::Mixed => painter.line_segment([at(-2.4, 0.), at(2.4, 0.)], egui::Stroke::new(1.8, color)),
         Eye::Hidden => painter.line_segment([at(-5., 6.), at(5., -6.)], stroke),
     };
-    response.on_hover_text(if state == Eye::Shown { "Hide" } else { "Show" })
+    response
 }
 
-fn cell(ui: &mut Ui, rect: egui::Rect, key: impl std::hash::Hash, text: &str, color: Color32, centered: bool, selected: bool) -> egui::Response {
+fn cell(ui: &mut Ui, rect: egui::Rect, key: impl std::hash::Hash, text: &str, color: Color32, centered: bool) -> egui::Response {
     let response = ui.interact(rect, ui.id().with(key), egui::Sense::click());
     let painter = ui.painter().with_clip_rect(rect);
-    if selected {
-        painter.rect_filled(rect.shrink(1.), 2., Color32::from_rgb(195, 42, 42));
-    }
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), egui::FontId::proportional(12.), color);
     if !centered { job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width()); }
     let galley = ui.fonts(|f| f.layout_job(job));
+    let cut = galley.elided;
     let x = if centered { rect.center().x - galley.size().x / 2. } else { rect.left() };
     painter.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.), galley, color);
-    if text.is_empty() { response } else { response.on_hover_text(text) }
+    if cut { response.on_hover_text(text) } else { response }
 }
 
-fn toggle(ui: &mut Ui, value: &mut bool, text: &str, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
-    let color = if *value { Color32::from_rgb(0, 126, 193) } else { Color32::from_gray(55) };
-    let response = ui.add(egui::Button::new(text).fill(color));
+const ON: Color32 = Color32::from_rgb(0, 126, 193);
+const OFF: Color32 = Color32::from_gray(55);
+
+fn toggle(ui: &mut Ui, ready: bool, value: &mut bool, text: &str, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
+    let response = ui.add_enabled(ready, egui::Button::new(text).fill(if *value { ON } else { OFF }));
     if response.clicked() {
         event(PanelEvent::Display, &response);
         *value = !*value;

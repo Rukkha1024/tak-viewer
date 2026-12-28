@@ -285,7 +285,7 @@ impl Window {
 }
 
 pub(super) struct Screen {
-    pub(super) scroll: [f32; 7],
+    pub(super) scroll: [f32; crate::model::action_source::Scroll::COUNT],
     pub(super) window: Window,
     pub(super) views: Vec<Picture>,
     hidden_views: Vec<(u64, usize, Vec<Picture>)>,
@@ -343,7 +343,10 @@ impl Screen {
 
     pub(super) fn json(&self) -> Value {
         let mut value = json!(self.window);
-        value["panels"]["scroll"] = json!(self.scroll);
+        // Older viewers read exactly seven places.
+        let [rest @ .., anatomy] = &self.scroll;
+        value["panels"]["scroll"] = json!(rest);
+        value["panels"]["anatomy_scroll"] = json!(anatomy);
         value["views"] = json!(self.views.iter().map(Picture::json).collect::<Vec<_>>());
         value["hidden_views"] = json!(self
             .hidden_views
@@ -452,7 +455,7 @@ impl TakViewerApp {
                         state["views"] = views;
                     }
                     let panels = state["panels"].as_object_mut().unwrap();
-                    panels.retain(|k, v| k != "scroll" && previous["panels"].get(k) != Some(v));
+                    panels.retain(|k, v| !matches!(k.as_str(), "scroll" | "anatomy_scroll") && previous["panels"].get(k) != Some(v));
                     if panels.is_empty() {
                         state.as_object_mut().unwrap().remove("panels");
                     }

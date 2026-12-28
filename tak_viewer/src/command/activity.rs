@@ -122,3 +122,13 @@ fn activity_explicit_map_has_unique_muscle_ids_and_no_implicit_defaults() {
     let mut args = vec!["viewer".into(), "--headless".into(), "--emg-colors".into()];
     assert!(crate::anatomy::driver::take_args(&mut args).is_err());
 }
+
+/// Before any file opens, so there is no picture without the wanted parts.
+#[test]
+fn an_unknown_part_ends_the_command() {
+    for option in ["--anatomy-pick", "--anatomy-hide"] {
+        let mut args = ["viewer", "--headless", "--anatomy", option, "gluteus_maximus_r,no_such_part"].map(String::from).to_vec();
+        let error = crate::anatomy::driver::take_args(&mut args).unwrap_err();
+        assert!(error.ends_with(&format!("{option} no_such_part")), "{error}");
+    }
+}

@@ -142,7 +142,7 @@ fn review2_press_during_load() {
     assert!(a.views[0].loading.is_some());
     let out=frame_with(&ctx,&mut a,vec![]);
     assert_eq!(a.anatomy.emg.person.as_deref(),Some("TSTA"));
-    let all=text_rects(&out,"Side for all")[0];
+    let all=text_rects(&out,"Short name")[0];
     let p=text_rects(&out,"L").into_iter().find(|r|(r.center().y-all.center().y).abs()<4. && r.left()>all.left()).unwrap().center();
     let button=|pressed|egui::Event::PointerButton{pos:p,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
     frame_with(&ctx,&mut a,vec![egui::Event::PointerMoved(p)]);
@@ -167,9 +167,8 @@ fn review2_enable_after_first_paint() {
     a.show_pane(Pane::Anatomy);
     for _ in 0..8 { frame_with(&ctx, &mut a, vec![]); }
     let out = frame_with(&ctx, &mut a, vec![]);
-    println!("loaded={} shown={} no_emg={}", a.anatomy.emg.channels(), a.anatomy.panel.channels.count,
-        text_rects(&out, "이 파일에는 EMG가 없어요.").len());
     assert_eq!(a.anatomy.panel.channels.count, 16);
+    assert_eq!(text_rects(&out, "EMG Colors").len(), 1);
 }
 
 #[test]
@@ -234,8 +233,6 @@ fn review2_anonymous_undo_first_overwrites() {
     a.undo_redo(&ctx,true);
     settle(&mut a);
     assert_eq!(a.settings.emg_bindings.get(&sig,None),rows);
-    let out=frame_with(&ctx,&mut a,vec![]);
-    println!("anonymous active={} code={:?}, shows Everyone={}",a.active,a.anatomy.emg.person,text_rects(&out,"A change is for everyone, in every file from this device.").len());
     assert!(a.anatomy.emg.person.is_none());
     side_for_all(&ctx,&mut a,"L");
     assert_eq!(a.settings.emg_bindings.get(&sig,None),rows,"no explicit click on Everyone");
@@ -404,13 +401,13 @@ fn focus_muscle(ctx: &egui::Context, ch: usize) {
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
-/// The button right of "Side for all".
+/// The button in the head line that sets the side of every row.
 fn side_for_all(ctx: &egui::Context, app: &mut TakViewerApp, side: &str) {
     let out = frame_with(ctx, app, vec![]);
-    let all = text_rects(&out, "Side for all")[0];
+    let all = text_rects(&out, "Short name")[0];
     let at = text_rects(&out, side).into_iter().find(|r| (r.center().y - all.center().y).abs() < 4.0 && r.left() > all.left()).unwrap();
     click_at(ctx, app, at.center());
-    assert_eq!(text_rects(&frame_with(ctx, app, vec![]), "Side for all")[0], all, "a click moves no row under the mouse");
+    assert_eq!(text_rects(&frame_with(ctx, app, vec![]), "Short name")[0], all, "a click moves no row under the mouse");
 }
 
 /// The owner goes with the file on screen, also when it came and went while Settings was closed.
@@ -424,7 +421,8 @@ fn a_file_of_the_next_person_ends_the_first_table_while_settings_is_closed() {
         app.show_settings = open;
         for _ in 0..4 { frame_with(&ctx, app, vec![]); }
     };
-    let says = |app: &mut TakViewerApp, text: &str| !text_rects(&frame_with(&ctx, app, vec![]), text).is_empty();
+    // The lit button above the rows, by its place in the table's state.
+    let owner = |app: &mut TakViewerApp| { frame_with(&ctx, app, vec![]); crate::ui::channel_table::owner_shown(&ctx) };
     settings(&mut app, true);
     side_for_all(&ctx, &mut app, "R");
     let title = first.as_ref().unwrap().devices[0].title.clone();
@@ -439,7 +437,7 @@ fn a_file_of_the_next_person_ends_the_first_table_while_settings_is_closed() {
     let muscle = |app: &TakViewerApp, who| app.settings.emg_bindings.get(&device, who).first().map(|a| a.structure_id.clone());
     settings(&mut app, false);
     settings(&mut app, true);
-    assert!(says(&mut app, "A change is for everyone, in every file from this device."), "looking at the body in between is still the first time");
+    assert_eq!(owner(&mut app), Some("Everyone"), "looking at the body in between is still the first time");
     settings(&mut app, false);
     app.views[0].data = Some(second);
     frame_with(&ctx, &mut app, vec![]);
@@ -447,7 +445,7 @@ fn a_file_of_the_next_person_ends_the_first_table_while_settings_is_closed() {
     app.views[0].data = first;
     frame_with(&ctx, &mut app, vec![]);
     settings(&mut app, true);
-    assert!(says(&mut app, "A change is only for TSTA. Short names are for everyone."));
+    assert_eq!(owner(&mut app), Some("This person"));
     side_for_all(&ctx, &mut app, "L");
     assert_eq!((muscle(&app, Some("TSTA")).as_deref(), muscle(&app, Some("TSTB")).as_deref()), (Some("soleus_l"), Some("soleus_r")));
     assert_eq!((app.history.undo.len(), app.anatomy.panel.channels.used), (undo + 2, [1, 0]));
@@ -455,14 +453,13 @@ fn a_file_of_the_next_person_ends_the_first_table_while_settings_is_closed() {
     assert_eq!(muscle(&app, Some("TSTA")).as_deref(), Some("soleus_r"));
 }
 
-/// What the panel says about EMG in this picture must be true for the file on screen. Not a frame later, in this one.
+/// What the panel offers for EMG in this picture must be true for the file on screen. Not a frame later, in this one.
 fn check_emg_line(app: &TakViewerApp, out: &egui::FullOutput, when: &str) {
     if text_rects(out, "EMG Colors").is_empty() { return; }
     let view = &app.views[app.active];
     let has = view.data.as_ref().is_some_and(|d| (0..d.devices.len()).any(|i| crate::model::activity::DeviceSignature::of(d, i).is_some()));
     let done = view.data.as_ref().is_some_and(|d| !d.analog_pending && !d.is_preview() && !d.is_first_pose());
-    let says_none = !text_rects(out, "이 파일에는 EMG가 없어요.").is_empty();
-    assert_eq!(says_none, done && !has, "{when}: EMG in the file {has}, read {done}");
+    assert_eq!(app.anatomy.panel.channels.count > 0, has, "{when}: EMG in the file {has}, read {done}");
     if has && app.settings.scene.anatomy && view.anatomy.is_some() { assert!(!text_rects(out, "Channels…").is_empty(), "{when}: no link"); }
 }
 
@@ -571,21 +568,84 @@ const SAMPLE: [(&str, &str); 16] = [("TA", "tib"), ("EHL", "ext hal"), ("MG", "g
     ("VL", "vas"), ("ST", "semit"), ("RA", "rec"), ("EO", "ext ob"), ("IO", "int ob"), ("SCM", "ster"), ("GM", "glu"),
     ("ESC", "ere n"), ("EST", "ere up"), ("ESL", "ere")];
 
-/// The panel's link leads into the table, and the panel says what the table holds.
+/// Everyone's row that a person's own row hides stays away after every press, and Undo and Redo restore all of it.
+#[test]
+fn presses_for_one_person_undo_and_redo_exactly() {
+    use crate::model::activity::Assignment;
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut app = emg_box_app(&ctx);
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    let device = app.anatomy.emg.devices[0].1.as_ref().clone();
+    let who = app.anatomy.emg.person.clone();
+    let row = |channel, id: &str| Assignment { channel, structure_id: id.into() };
+    app.settings.emg_bindings.save(device.clone(), who.as_deref(), vec![row(0, "soleus_l")]).unwrap();
+    app.settings.emg_bindings.save(device.clone(), None, vec![row(1, "soleus_l")]).unwrap();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::anatomy::panel::OPEN_CHANNELS), 3_u8));
+    app.show_settings = true;
+    for _ in 0..6 { frame_with(&ctx, &mut app, vec![]); }
+    app.observe(false);
+    let start = app.settings.emg_bindings.clone();
+    let rows = |app: &TakViewerApp| app.settings.emg_bindings.get(&device, who.as_deref());
+    assert_eq!(rows(&app), [row(0, "soleus_l")]);
+    let typed = |app: &mut TakViewerApp, text: &str| {
+        focus_muscle(&ctx, 0);
+        frame_with(&ctx, app, vec![]);
+        if text.is_empty() { run_frame(&ctx, app, &[(Modifiers::NONE, Key::Delete)]); }
+        else { frame_with(&ctx, app, vec![egui::Event::Text(text.into())]); }
+        run_frame(&ctx, app, &[(Modifiers::NONE, Key::Enter)]);
+        run_frame(&ctx, app, &[(Modifiers::NONE, Key::Escape)]);
+    };
+    for (press, wanted) in [("head", vec![row(0, "soleus_r")]), ("letter", vec![row(0, "soleus_r")]),
+        ("muscle", vec![row(0, "gluteus_maximus_l")]), ("clear", vec![]), ("Reset", vec![row(1, "soleus_l")])] {
+        match press {
+            "head" => side_for_all(&ctx, &mut app, "R"),
+            "letter" => {
+                let out = frame_with(&ctx, &mut app, vec![]);
+                let soleus = text_rects(&out, "Soleus")[0].center().y;
+                let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - soleus).abs() < 4.0).unwrap();
+                click_at(&ctx, &mut app, r.center());
+            }
+            "muscle" => typed(&mut app, "gluteus max"),
+            "clear" => typed(&mut app, ""),
+            _ => {
+                // Not the one of the time bar.
+                let out = frame_with(&ctx, &mut app, vec![]);
+                let head = text_rects(&out, "Short name")[0];
+                let reset = text_rects(&out, "Reset").into_iter().find(|r| r.top() > head.bottom() && r.left() < head.left()).unwrap();
+                click_at(&ctx, &mut app, reset.center());
+            }
+        }
+        frame_with(&ctx, &mut app, vec![]);
+        app.observe(false);
+        let after = app.settings.emg_bindings.clone();
+        assert_eq!(rows(&app), wanted, "{press}");
+        app.undo_redo(&ctx, false);
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(app.settings.emg_bindings, start, "{press}: Undo");
+        app.undo_redo(&ctx, true);
+        frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(app.settings.emg_bindings, after, "{press}: Redo");
+        app.undo_redo(&ctx, false);
+        frame_with(&ctx, &mut app, vec![]);
+    }
+}
+
+/// The panel's link leads into the table, and the panel counts what the table holds.
 #[test]
 fn channels_link_opens_the_table_ready_to_type() {
     let ctx = egui::Context::default();
     ctx.style_mut(|s| s.animation_time = 0.0);
     let mut app = emg_box_app(&ctx);
     frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(app.anatomy.panel.channels, crate::anatomy::panel::Channels { count: 16, used: [0, 0], pending: false });
+    assert_eq!(app.anatomy.panel.channels, crate::anatomy::panel::Channels { count: 16, used: [0, 0] });
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(crate::anatomy::panel::OPEN_CHANNELS), 3_u8));
     app.show_settings = true;
     for _ in 0..6 { frame_with(&ctx, &mut app, vec![]); }
     let field = |ch| crate::ui::channel_table::muscle_field(&ctx, ch);
     assert_eq!(ctx.memory(|m| m.focused()), Some(field(0)));
     let out = frame_with(&ctx, &mut app, vec![]);
-    let all = text_rects(&out, "Side for all")[0];
+    let all = text_rects(&out, "Short name")[0];
     let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - all.center().y).abs() < 4.0).unwrap().center();
     click_at(&ctx, &mut app, r);
     focus_muscle(&ctx, 0);
@@ -597,7 +657,7 @@ fn channels_link_opens_the_table_ready_to_type() {
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
     }
     frame_with(&ctx, &mut app, vec![]);
-    assert_eq!(app.anatomy.panel.channels, crate::anatomy::panel::Channels { count: 16, used: [0, 16], pending: false });
+    assert_eq!(app.anatomy.panel.channels, crate::anatomy::panel::Channels { count: 16, used: [0, 16] });
     // Esc in a field ends the typing, the next one closes the window.
     focus_muscle(&ctx, 2);
     frame_with(&ctx, &mut app, vec![]);
@@ -628,14 +688,25 @@ fn channel_table_pictures() {
     save_window_picture(&ctx, &mut app, &dir.join("1_empty.png"));
     let field = |ch| crate::ui::channel_table::muscle_field(&ctx, ch);
     let title = app.views[0].data.as_ref().unwrap().devices[0].title.clone();
-    app.settings.channel_names.insert(title, SAMPLE.iter().enumerate().map(|(i, l)| (i, l.0.to_owned())).collect());
+    let names = |count| SAMPLE.iter().enumerate().take(count).map(|(i, l)| (i, l.0.to_owned())).collect();
+    app.settings.channel_names.insert(title.clone(), names(8));
     for (ch, (_, typed)) in SAMPLE.iter().enumerate() {
         focus_muscle(&ctx, ch);
         frame_with(&ctx, &mut app, vec![]);
         frame_with(&ctx, &mut app, vec![egui::Event::Text(typed.to_string())]);
         if ch == 4 || ch == 13 { save_window_picture(&ctx, &mut app, &dir.join(format!("2_typing_{ch}.png"))); }
         run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Enter)]);
-        if ch == 4 { save_window_picture(&ctx, &mut app, &dir.join("3_no_side.png")); }
+        if ch != 7 { continue; }
+        // Six rows have their side, two not yet.
+        for name in ["Tibialis anterior", "Extensor hallucis longus", "Gastrocnemius, medial head", "Soleus", "Fibularis longus", "Rectus femoris"] {
+            let out = frame_with(&ctx, &mut app, vec![]);
+            let row = text_rects(&out, name)[0].center().y;
+            let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - row).abs() < 4.0).unwrap().center();
+            click_at(&ctx, &mut app, r);
+        }
+        frame_with(&ctx, &mut app, vec![egui::Event::PointerGone]);
+        save_window_picture(&ctx, &mut app, &dir.join("3_half.png"));
+        app.settings.channel_names.insert(title.clone(), names(16));
     }
     focus_muscle(&ctx, 13);
     frame_with(&ctx, &mut app, vec![]);
@@ -643,7 +714,7 @@ fn channel_table_pictures() {
     save_window_picture(&ctx, &mut app, &dir.join("4_short_name.png"));
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
     let out = frame_with(&ctx, &mut app, vec![]);
-    let all = text_rects(&out, "Side for all")[0];
+    let all = text_rects(&out, "Short name")[0];
     let r = text_rects(&out, "R").into_iter().find(|r| (r.center().y - all.center().y).abs() < 4.0).unwrap().center();
     click_at(&ctx, &mut app, r);
     save_window_picture(&ctx, &mut app, &dir.join("5_done.png"));

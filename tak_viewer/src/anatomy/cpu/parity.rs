@@ -47,7 +47,10 @@ fn moving_atlas_preserves_pixel_depth_and_pick_at_every_width() {
         let mut view = Camera::default().view(rect);
         if mode == Mode::Xray {
             view.focal_px *= 3.;
-            Arc::make_mut(&mut frame.paint)[0].selected = true;
+            // As a chosen muscle.
+            let paint = &mut Arc::make_mut(&mut frame.paint)[0];
+            paint.selected = true;
+            paint.rgba[..3].copy_from_slice(&crate::anatomy::panel::BLUE);
         }
         // Own light and slanted lines take the same path in every painter.
         for (i, paint) in Arc::make_mut(&mut frame.paint).iter_mut().enumerate() {

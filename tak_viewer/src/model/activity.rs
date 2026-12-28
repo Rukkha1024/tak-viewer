@@ -169,6 +169,7 @@ impl Bindings {
 
     /// `rows` is the whole table as it was on screen. `None` replaces everyone's and leaves the rows of single
     /// people alone. With a person only the changed rows become theirs, and one that is as everyone's follows it again.
+    /// Their table is `rows` afterwards, no more and no less.
     pub fn save(&mut self, device: DeviceSignature, person: Option<&str>, rows: Vec<Assignment>) -> Result<(), String> {
         for (i, a) in rows.iter().enumerate() {
             targets::lookup(&a.structure_id)?;
@@ -191,6 +192,11 @@ impl Bindings {
                 if row == before.get(&channel) { continue; }
                 if row == binding.everyone.get(&channel) { own.remove(&channel); } else { own.insert(channel, row.cloned()); }
             }
+            // A muscle that left one of their rows would now come back where everyone has it. That row was empty on
+            // screen, so it stays empty for them.
+            let back = self.get(&self.0[at].device, person).into_iter().map(|a| a.channel).filter(|ch| !rows.contains_key(ch));
+            let back: Vec<_> = back.collect();
+            if let Some(own) = self.0[at].people.get_mut(who) { own.extend(back.into_iter().map(|ch| (ch, None))); }
         } else { binding.everyone = rows; }
         self.tidy();
         Ok(())
@@ -216,8 +222,6 @@ pub struct FileDevices {
     pub person: Option<String>,
     /// With the title that keys the short names.
     pub devices: Vec<(String, Arc<DeviceSignature>)>,
-    /// The devices of this file are still being read.
-    pub pending: bool,
     counted: Option<(Bindings, [usize; 2])>,
 }
 
@@ -233,9 +237,8 @@ impl FileDevices {
 
     /// True when it is another file or it has other devices now.
     pub fn read(&mut self, file: Option<(usize, &Arc<ViewData>)>) -> bool {
-        self.pending = file.is_some_and(|(_, data)| data.analog_pending || data.is_preview() || data.is_first_pose());
         if file.map_or(self.file.is_none(), |(id, data)| self.is(id, data)) { return false; }
-        *self = Self { pending: self.pending, ..Self::default() };
+        *self = Self::default();
         if let Some((id, data)) = file {
             self.file = Some((id, data.take.path.clone()));
             self.person = person(data);

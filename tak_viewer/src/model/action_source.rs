@@ -188,11 +188,13 @@ impl ActionSource {
 }
 
 /// Order in the panel scroll sample. Only the recording window installs a buffer.
-pub(crate) enum Scroll { Labeling, Named, Unlabeled, Comments, Explorer, Editors, Ssh }
+pub(crate) enum Scroll { Labeling, Named, Unlabeled, Comments, Explorer, Editors, Ssh, Anatomy }
+
+impl Scroll { pub(crate) const COUNT: usize = Self::Anatomy as usize + 1; }
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct PanelDraw {
-    pub offsets: [f32; 7],
+    pub offsets: [f32; Scroll::COUNT],
     menu: Option<(u64, &'static str)>,
 }
 
@@ -234,7 +236,7 @@ impl PanelDraw {
         Self::update(ctx, |d| d.menu = Some((pass, name)));
     }
 
-    pub(crate) fn read(ctx: &eframe::egui::Context) -> ([f32; 7], Option<&'static str>) {
+    pub(crate) fn read(ctx: &eframe::egui::Context) -> ([f32; Scroll::COUNT], Option<&'static str>) {
         let drawn = ctx.data(|d| d.get_temp::<Self>(Self::id())).unwrap_or_default();
         let menu = drawn.menu.filter(|&(pass, _)| pass == ctx.cumulative_pass_nr());
         (drawn.offsets, menu.map(|(_, name)| name))
@@ -242,12 +244,12 @@ impl PanelDraw {
 }
 
 impl Scroll {
-    pub(crate) fn replay(ctx: &eframe::egui::Context, offsets: [f32; 7]) {
+    pub(crate) fn replay(ctx: &eframe::egui::Context, offsets: [f32; Self::COUNT]) {
         ctx.data_mut(|d| d.insert_temp(eframe::egui::Id::new("watch.scroll"), offsets));
     }
 
     pub(crate) fn restore(self, ctx: &eframe::egui::Context, area: eframe::egui::ScrollArea) -> eframe::egui::ScrollArea {
-        match ctx.data(|d| d.get_temp::<[f32; 7]>(eframe::egui::Id::new("watch.scroll"))) {
+        match ctx.data(|d| d.get_temp::<[f32; Self::COUNT]>(eframe::egui::Id::new("watch.scroll"))) {
             Some(offsets) => area.vertical_scroll_offset(offsets[self as usize]),
             None => area,
         }

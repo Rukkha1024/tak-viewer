@@ -6,13 +6,32 @@ use graph::cells::Edit;
 #[cfg(test)]
 mod tests;
 impl TakViewerApp {
-    pub(super) fn hidden_structure_ids(&self) -> Vec<&str> {
+    /// How much of each list row the choice covers. Rows without any are left out.
+    pub(super) fn checked_rows(&self) -> Vec<serde_json::Value> {
         let view = self.view();
         let Some(scene) = view.anatomy.as_ref().filter(|a| a.file_id == view.file_id) else {
             return Vec::new();
         };
-        let mut ids: Vec<_> = self.settings.scene.anatomy_display.hidden.iter()
-            .filter_map(|&i| scene.renderer.model.structures.get(i))
+        let catalog = &scene.renderer.catalog;
+        catalog.checked_rows(&self.anatomy.panel.chosen).map(|(row, [left, right, middle])| {
+            serde_json::json!({"row":row, "name":catalog.rows[row].name, "left":left, "right":right, "middle":middle})
+        }).collect()
+    }
+
+    /// The row and side when the choice is exactly one of them. `None` as side means the whole row.
+    pub(super) fn single_pick(&self) -> Option<(usize, Option<usize>)> {
+        let view = self.view();
+        let scene = view.anatomy.as_ref().filter(|a| a.file_id == view.file_id)?;
+        scene.renderer.catalog.single(&self.anatomy.panel.chosen)
+    }
+
+    /// Atlas names of these structures. Empty without a body.
+    pub(super) fn structure_ids(&self, parts: impl Iterator<Item = usize>) -> Vec<&str> {
+        let view = self.view();
+        let Some(scene) = view.anatomy.as_ref().filter(|a| a.file_id == view.file_id) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<_> = parts.filter_map(|i| scene.renderer.model.structures.get(i))
             .map(|structure| structure.id.as_str()).collect();
         ids.sort_unstable();
         ids
@@ -130,12 +149,7 @@ impl TakViewerApp {
                             return Err(bad());
                         }
                     }
-                    "pick" => self.anatomy.panel.reveal(
-                        c,
-                        c.index(s)
-                            .and_then(|i| c.structure_pick(i))
-                            .ok_or_else(bad)?,
-                    ),
+                    "pick" => self.anatomy.panel.choose_ids(c, s).map_err(|_| bad())?,
                     _ if s == "none" => self.settings.scene.anatomy_display.show_all(),
                     _ => {
                         if s.split(',').any(|id| c.index(id).is_none()) {

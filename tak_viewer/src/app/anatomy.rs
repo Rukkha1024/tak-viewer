@@ -1,21 +1,22 @@
 use super::*;
 use crate::anatomy::{driver, panel};
 
+/// The Anatomy list in a recording, applied once the body is there.
+pub(super) struct Recorded {
+    pub(super) picks: Picks,
+    /// Older recordings have none.
+    pub(super) list: Option<panel::Listed>,
+}
+
+pub(super) enum Picks {
+    Parts(Vec<usize>),
+    /// Older recordings: one row of the list and one side or all of it.
+    Row(usize, Option<usize>),
+}
+
 impl TakViewerApp {
     pub(super) fn update_anatomy(&mut self, ctx: &egui::Context) {
-        if !self.settings.scene.anatomy {
-            if let Some(mut driver) = self.anatomy.driver.take() {
-                driver.cancel();
-                drop_later(Some(driver));
-                for view in &mut self.views {
-                    drop_later(view.anatomy.take());
-                    view.graph.joint_focus = None;
-                }
-                self.set_anatomy_joint_focus(None);
-            }
-            self.anatomy.panel.pick = None;
-            return;
-        }
+        if !self.settings.scene.anatomy { return self.take_body_away(); }
         let active = self.active;
         let file_id = self.views[active].file_id;
         if self.anatomy.panel.file_id != Some(file_id) {
@@ -74,22 +75,42 @@ impl TakViewerApp {
             self.settings.scene.anatomy_display.hide_ids(&scene.renderer.catalog, ids);
         }
         if let Some(id) = self.anatomy.cli_pick.take() {
-            let catalog = &scene.renderer.catalog;
-            if let Some(pick) = catalog.index(&id).and_then(|index| catalog.structure_pick(index)) {
-                self.anatomy.panel.reveal(&scene.renderer.catalog, pick);
-            }
+            // `take_args` refuses unknown names before any file opens.
+            let _ = self.anatomy.panel.choose_ids(&scene.renderer.catalog, &id);
         }
-        let mut key = (self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick,
+        if let Some(recorded) = self.anatomy.recorded.take() {
+            let catalog = &scene.renderer.catalog;
+            self.anatomy.panel.chosen.only(match recorded.picks {
+                Picks::Parts(parts) => parts,
+                Picks::Row(row, side) => catalog.parts(row, side),
+            });
+            self.anatomy.panel.set_list(catalog, recorded.list);
+        }
+        let mut key = (self.settings.scene.anatomy_display.clone(), self.anatomy.panel.chosen.clone(),
             self.anatomy.panel.joint.clone(), scene.activity.generation);
         // Bars and speeds lie over the body. A new key would take the body away until its next picture.
         (key.0.joint_bars, key.3.speeds) = Default::default();
         if scene.decoration.as_ref() != Some(&key) {
-            scene.frame = panel::decorate_activity(&scene.renderer, &scene.original, &key.0, key.1,
+            scene.frame = panel::decorate_activity(&scene.renderer, &scene.original, &key.0, &key.1,
                 key.2.as_ref(), &scene.activity);
-            scene.pick_name = key.1.and_then(|pick| scene.renderer.catalog.rows.get(pick.row)).map(|row| row.name.clone());
+            scene.pick_name = scene.renderer.catalog.chosen_name(&key.1);
             scene.decoration = Some(key);
             ctx.request_repaint();
         }
+    }
+
+    /// After Show in 3D went off.
+    pub(super) fn take_body_away(&mut self) {
+        if let Some(mut driver) = self.anatomy.driver.take() {
+            driver.cancel();
+            drop_later(Some(driver));
+            for view in &mut self.views {
+                drop_later(view.anatomy.take());
+                view.graph.joint_focus = None;
+            }
+            self.set_anatomy_joint_focus(None);
+        }
+        self.anatomy.panel.chosen = Default::default();
     }
 
     pub(super) fn anatomy_tab(&mut self, ui: &mut egui::Ui) {
@@ -101,13 +122,13 @@ impl TakViewerApp {
         let mut channels = false;
         self.anatomy.panel.channels = self.emg_channels(ui.ctx());
         self.anatomy.panel.replay = self.anatomy.replay;
+        self.anatomy.panel.bold = theme::title_family(ui.ctx());
         let v = &self.views[self.active];
         let scene = v.anatomy.as_ref().filter(|a| a.file_id == v.file_id);
         let error = self.anatomy.driver.as_ref().and_then(|d| d.error.as_deref());
-        let notes = self.anatomy.driver.as_ref().and_then(|d| d.notes_for(v));
-        let before = (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick);
+        let before = (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.chosen.clone());
         if self.anatomy.panel.show(ui, &mut self.settings.scene.anatomy, &mut self.settings.scene.anatomy_display,
-            scene, error, notes, v.data.is_some(), |event, response| {
+            scene, error, v.data.is_some(), |event, response| {
                 let ctx = &response.ctx;
                 match event {
                     PanelEvent::Channels => channels = true,
@@ -120,9 +141,9 @@ impl TakViewerApp {
                     PanelEvent::Expand { row, expanded } =>
                         ui_action_from(ctx, widget_source(response, Via::List), "anatomy_expand", "Changed anatomy list", ||
                             serde_json::json!({"row":row, "expanded":expanded})),
-                    PanelEvent::Select(pick) =>
+                    PanelEvent::Select { row, side, chosen } =>
                         ui_action_from(ctx, widget_source(response, Via::List), "anatomy_pick", "Picked anatomy part", ||
-                            serde_json::json!({"row":pick.row,"side":pick.side})),
+                            serde_json::json!({"row":row, "side":side, "enabled":chosen})),
                 }
             }) {
             let file = rfd::FileDialog::new().add_filter("Take", &["tak", "takm"]).pick_file();
@@ -133,7 +154,7 @@ impl TakViewerApp {
         }
         if channels { self.show_settings = true; }
         if let Some(source) = options { self.remember_app_source("options", source); }
-        if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.pick) {
+        if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.chosen.clone()) {
             ui.ctx().request_repaint();
         }
     }
@@ -155,7 +176,7 @@ impl TakViewerApp {
                 drop_later(Some(driver));
             }
             drop_later(self.views[slot].anatomy.take());
-            self.anatomy.panel.pick = None;
+            self.anatomy.panel.chosen = Default::default();
         }
     }
 

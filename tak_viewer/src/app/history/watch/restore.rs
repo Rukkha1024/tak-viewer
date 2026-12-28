@@ -255,8 +255,9 @@ pub(super) fn apply(ctx: &egui::Context, app: &mut TakViewerApp, state: &Value, 
     panels_from(app, panels);
     // Recordings made before this was kept show neither item, as the bar looked then.
     app.action_log.recordings.replay = Some(read(&panels["recordings"]).unwrap_or_default());
-    if let Some(offsets) = read(&panels["scroll"]) {
-        crate::model::action_source::Scroll::replay(ctx, offsets);
+    let list = read(&panels["anatomy_scroll"]).unwrap_or_default();
+    if let Some([a, b, c, d, e, f, g]) = read::<[f32; 7]>(&panels["scroll"]) {
+        crate::model::action_source::Scroll::replay(ctx, [a, b, c, d, e, f, g, list]);
     }
     use crate::ui::labeling::LabelingMode;
     use tak_core::edit::fill::FillMethod;
@@ -295,6 +296,10 @@ pub(super) fn apply(ctx: &egui::Context, app: &mut TakViewerApp, state: &Value, 
         }
     }
     display.stretch = panels["anatomy_stretch"] == true;
+    let picks = read(&panels["anatomy_picks"]).map(anatomy::Picks::Parts)
+        .or_else(|| read(&panels["anatomy_pick"]).map(|(row, side)| anatomy::Picks::Row(row, side)))
+        .unwrap_or(anatomy::Picks::Parts(Vec::new()));
+    app.anatomy.recorded = Some(anatomy::Recorded { picks, list: read(&panels["anatomy_list"]) });
     setting!(graph_float, graph_opacity, com_auto_dir);
     // The player owns a separate read-only app. Rebuild on seeks too, including empty and legacy states.
     s.channel_names = read(&panels["channel_names"]).unwrap_or_default();

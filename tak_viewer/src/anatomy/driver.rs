@@ -145,6 +145,15 @@ pub fn take_args(args: &mut Vec<String>) -> Result<(), String> {
     if !on && (config.static_path.is_some() || config.skeleton.is_some()) {
         return Err("Use --anatomy with the anatomy options".into());
     }
+    let names = [(&config.pick, "--anatomy-pick"), (&config.hide, "--anatomy-hide")];
+    if names.iter().any(|(ids, _)| ids.is_some()) {
+        let catalog = super::panel::Catalog::new(&tak_core::anatomy::Model::bundled()?);
+        for (ids, option) in names {
+            if let Some(id) = ids.as_ref().and_then(|ids| catalog.unknown(ids)) {
+                return Err(format!("몸에 이런 이름이 없어요. {option} {id}"));
+            }
+        }
+    }
     if on {
         let _ = CONFIG.set(config);
     }
@@ -282,7 +291,7 @@ impl ReadyFrame {
     fn bytes(&self) -> usize {
         let f = &self.frame;
         size_of::<Self>() + 6 * 1024 + f.pose.matrices.len() * size_of::<[[f32; 4]; 3]>() + f.pose.visible.len()
-            + size_of_val(&*f.paint) + size_of_val(&*f.row_values) + size_of_val(&*f.direct_stretch)
+            + size_of_val(&*f.paint) + size_of_val(&*f.direct_stretch)
     }
 }
 
@@ -456,13 +465,16 @@ fn solve_poses(job: &PoseJob, worker: usize) {
             if let Some((setup_ms, start)) = job.capture.filter(|_| worker == 0 && reported != Some(current)) {
                 if let Some(entry) = ready.get(current) {
                     // Copy the completed handles before formatting or printing on the worker.
-                    let model = ready.person.calibration.subject.model.clone();
+                    let subject = &ready.person.calibration.subject;
+                    let notes: Vec<_> = super::notes::Notes { head_beyond_neck_m: entry.head_beyond_neck_m,
+                        low_pelvis: subject.low_pelvis, wrong_order: &subject.wrong_order }.labels().collect();
+                    let (model, lower_only) = (subject.model.clone(), subject.lower_only);
                     let pose = entry.frame.pose.clone();
                     let ms = entry.elapsed;
                     drop(guard);
                     eprintln!(
                         "anatomy pose {}",
-                        serde_json::json!({"frame":current,"setup_ms":setup_ms,"ready_ms":ms_since(start),"compute_ms":ms,"joint_positions":model.joints.iter().map(|j|j.position).collect::<Vec<_>>(),"pose":pose})
+                        serde_json::json!({"frame":current,"setup_ms":setup_ms,"ready_ms":ms_since(start),"compute_ms":ms,"lower_only":lower_only,"notes":notes,"joint_positions":model.joints.iter().map(|j|j.position).collect::<Vec<_>>(),"pose":pose})
                     );
                     reported = Some(current);
                     continue;
@@ -679,14 +691,14 @@ impl Driver {
         self.failed == Some(key(view))
             || (self.published == Some((key(view), view.pb.frame)) && self.gaps.is_some())
     }
-    pub(crate) fn notes_for(&self, view: &View) -> Option<super::panel::Notes<'_>> {
+    pub(crate) fn notes_for(&self, view: &View) -> Option<super::notes::Notes<'_>> {
         let file = key(view);
         if self.published != Some((file, view.pb.frame)) {
             return None;
         }
         let subject = &self.saved.get(&file.0)?.calibration.subject;
         let pose = self.entry(view.pb.frame)?;
-        Some(super::panel::Notes {
+        Some(super::notes::Notes {
             head_beyond_neck_m: pose.head_beyond_neck_m,
             low_pelvis: subject.low_pelvis,
             wrong_order: &subject.wrong_order,
@@ -983,7 +995,6 @@ fn complete_profiled(
     finish_done();
     let mut frame = Frame::new(&subject.model, Arc::new(f.pose.clone()));
     frame.lower_only = subject.lower_only;
-    frame.row_values = catalog.values(&f.stretch_percent).into();
     frame.direct_stretch = f.stretch.clone().into();
     solid_stretch(&mut frame, &subject.model, catalog);
     (frame, f)
@@ -1098,7 +1109,7 @@ mod tests {
         let frame = Frame {
             pose: Arc::new(tak_core::anatomy::Pose { matrices: Vec::new(), visible: Vec::new() }),
             paint: Arc::from([]), mode: super::super::Mode::Solid, layer_visible: [true; 4], lower_only: false,
-            row_values: Arc::from([]), direct_stretch: Arc::from([]),
+            direct_stretch: Arc::from([]),
         };
         ReadyFrame { index, frame, elapsed: 0., gaps: Arc::default(), head_beyond_neck_m: 0. }
     }

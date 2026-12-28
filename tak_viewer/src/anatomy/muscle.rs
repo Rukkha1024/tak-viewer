@@ -211,12 +211,12 @@ mod tests {
     #[test]
     fn without_an_electrode_or_before_the_first_values_nothing_is_painted() {
         let (renderer, frame) = body();
-        let plain = panel::decorate(&renderer, &frame, &Default::default(), None, None);
+        let plain = panel::decorate(&renderer, &frame, &Default::default(), &Default::default(), None);
         // While the signal is being read, connected muscles have no value yet. That is not a gap.
         let mut reading = activity(&renderer, &[("soleus_r", Strength::Missing)]);
         reading.pending = true;
         for activity in [Activity::default(), activity(&renderer, &[]), reading] {
-            let shown = panel::decorate_activity(&renderer, &frame, &on(), None, None, &activity);
+            let shown = panel::decorate_activity(&renderer, &frame, &on(), &Default::default(), None, &activity);
             assert!(Arc::ptr_eq(&plain.paint, &shown.paint));
         }
     }
@@ -231,7 +231,7 @@ mod tests {
             ("vastus_lateralis_r", Strength::Value(3.)), ("rectus_femoris_r", Strength::Value(f32::NAN))]);
         for xray in [false, true] {
             let display = panel::Display { stretch: true, xray, ..on() };
-            let shown = panel::decorate_activity(&renderer, &frame, &display, None, None, &activity);
+            let shown = panel::decorate_activity(&renderer, &frame, &display, &Default::default(), None, &activity);
             let look = |id: &str| { let p = shown.paint[index(id)]; ([p.rgba[0], p.rgba[1], p.rgba[2]], p.rgba[3], p.signal) };
             let alone = if xray { renderer.model.shown_alone } else { 1. };
             assert_eq!(look("soleus_r"), (color(0.), alone, Signal::Value(0.)));
@@ -251,26 +251,27 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_never_takes_a_signal_from_below_and_a_pick_stays_red() {
+    fn a_cover_never_takes_a_signal_from_below_and_a_chosen_muscle_is_blue() {
         let (renderer, frame) = body();
         let index = |id: &str| renderer.catalog.index(id).unwrap();
         let model = &renderer.model;
         let deep: Vec<_> = model.patch_deep.iter().flatten().map(|&i| (&*model.structures[i].id, Strength::Value(1.))).collect();
         let activity = activity(&renderer, &deep);
-        let show = |display: &panel::Display, pick| panel::decorate_activity(&renderer, &frame, display, pick, None, &activity);
+        let show = |display: &panel::Display, ids: &str| panel::decorate_activity(&renderer, &frame, display,
+            &if ids.is_empty() { Default::default() } else { renderer.catalog.choice(ids) }, None, &activity);
         let same = |s: &Surface, rgb: [f32; 3], finish| s.color[..3] == rgb && s.finish == finish;
-        let shown = show(&on(), None);
+        let shown = show(&on(), "");
         for (id, finish) in [("trapezius_lower_r", -1.), ("latissimus_dorsi_r", -1.), ("vastus_lateralis_r", -1.),
             ("thoracolumbar_fascia_r", 0.), ("external_oblique_aponeurosis_r", 0.)] {
             assert!(surfaces(&renderer, &shown, id).iter().all(|s| same(s, UNMEASURED, finish)), "{id}");
         }
-        let red = [0.91, 0.19, 0.20];
+        let blue = panel::BLUE;
         for xray in [false, true] {
-            let picked = show(&panel::Display { xray, ..on() }, renderer.catalog.structure_pick(index("internal_oblique_r")));
-            assert!(surfaces(&renderer, &picked, "internal_oblique_r").iter().all(|s| same(s, red, 0.)));
+            let picked = show(&panel::Display { xray, ..on() }, "internal_oblique_r");
+            assert!(surfaces(&renderer, &picked, "internal_oblique_r").iter().all(|s| same(s, blue, 0.)));
             // The pick still shows through its cover, as without EMG Colors.
             let cover = surfaces(&renderer, &picked, "external_oblique_aponeurosis_r");
-            assert_eq!(cover.iter().any(|s| same(s, red, 0.)), !xray);
+            assert_eq!(cover.iter().any(|s| same(s, blue, 0.)), !xray);
         }
     }
 
@@ -289,7 +290,7 @@ mod tests {
             let activity = activity(&renderer, &[(id, Strength::Value(0.35))]);
             let mut display = on();
             display.hide_ids(&renderer.catalog, hide);
-            let shown = panel::decorate_activity(&renderer, &frame, &display, None, None, &activity);
+            let shown = panel::decorate_activity(&renderer, &frame, &display, &Default::default(), None, &activity);
             let camera = Camera { pivot: crate::anatomy::v3(0., 1., 0.), distance: 2.4, yaw, preset: Preset::Perspective, ..Camera::default() };
             let projection = Projection::new(&camera.view(rect), rect);
             let light = |shade: f32| {
@@ -358,7 +359,7 @@ mod tests {
         for (distance, missing) in [(2.6, false), (1.1, false), (1.1, true)] {
             let camera = Camera { pivot: crate::anatomy::v3(0., 0.8, 0.), distance, yaw: 0.4, preset: Preset::Perspective, ..Camera::default() };
             for xray in [false, true] {
-                let mut shown = panel::decorate_activity(&renderer, &frame, &panel::Display { xray, ..on() }, None, None, &activity);
+                let mut shown = panel::decorate_activity(&renderer, &frame, &panel::Display { xray, ..on() }, &Default::default(), None, &activity);
                 if missing {
                     let j = renderer.model.joints.iter().position(|j| j.name == "shin_l").unwrap();
                     Arc::make_mut(&mut shown.pose).visible[j] = false;
@@ -385,8 +386,8 @@ mod tests {
         display.hide_ids(&renderer.catalog, BACK);
         let places = [Strength::Value(0.1), Strength::Value(1.), Strength::Value(0.1)];
         let activity = Activity { places: [places; 2], ..Default::default() };
-        let shown = panel::decorate_activity(&renderer, &frame, &display, None, None, &activity);
-        let plain = panel::decorate(&renderer, &frame, &Default::default(), None, None);
+        let shown = panel::decorate_activity(&renderer, &frame, &display, &Default::default(), None, &activity);
+        let plain = panel::decorate(&renderer, &frame, &Default::default(), &Default::default(), None);
         assert!(shown.signals() && !plain.signals());
         let camera = Camera { pivot: crate::anatomy::v3(0., 1.2, 0.), distance: 0.9, yaw: 3.1, preset: Preset::Perspective, ..Camera::default() };
         let back = |s: &Surface| s.places.is_some().then_some("back");
@@ -422,7 +423,7 @@ mod tests {
             ("cervical gap", [Value(0.1), Value(0.8), Missing]), ("one place", [NoElectrode, NoElectrode, Value(0.5)])] {
             let activity = Activity { places: [places; 2], ..Default::default() };
             for (distance, xray) in [(2.4, false), (0.9, false), (0.9, true)] {
-                let shown = panel::decorate_activity(&renderer, &frame, &panel::Display { xray, ..display.clone() }, None, None, &activity);
+                let shown = panel::decorate_activity(&renderer, &frame, &panel::Display { xray, ..display.clone() }, &Default::default(), None, &activity);
                 assert_eq!(surfaces(&renderer, &shown, "erector_spinae_r").len(), 1);
                 let camera = Camera { pivot: crate::anatomy::v3(0., 1.2, 0.), distance, yaw: 3.1, preset: Preset::Perspective, ..Camera::default() };
                 compare(&renderer, &shown, camera, &format!("back, {title}, {distance} m, xray {xray}"), back);
@@ -430,12 +431,12 @@ mod tests {
         }
         // Without any place it is a muscle without an electrode. A pick covers all of it.
         let lone = Activity { strengths: activity(&renderer, &[("soleus_r", Value(0.5))]).strengths, ..Default::default() };
-        let shown = panel::decorate_activity(&renderer, &frame, &display, None, None, &lone);
+        let shown = panel::decorate_activity(&renderer, &frame, &display, &Default::default(), None, &lone);
         assert!(surfaces(&renderer, &shown, "erector_spinae_l").iter().all(|s| s.places.is_none() && s.finish == -1. && s.color[..3] == UNMEASURED));
-        let pick = renderer.catalog.structure_pick(renderer.catalog.index("erector_spinae_l").unwrap());
+        let pick = renderer.catalog.choice("erector_spinae_l");
         let activity = Activity { places: [[Value(1.); 3]; 2], ..Default::default() };
-        let shown = panel::decorate_activity(&renderer, &frame, &display, pick, None, &activity);
-        assert!(surfaces(&renderer, &shown, "erector_spinae_l").iter().all(|s| s.places.is_none() && s.finish == 0. && s.color[0] == 0.91));
+        let shown = panel::decorate_activity(&renderer, &frame, &display, &pick, None, &activity);
+        assert!(surfaces(&renderer, &shown, "erector_spinae_l").iter().all(|s| s.places.is_none() && s.finish == 0. && s.color[..3] == panel::BLUE));
     }
 
     #[test]

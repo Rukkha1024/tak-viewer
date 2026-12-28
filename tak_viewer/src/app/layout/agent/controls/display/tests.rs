@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::{egui, views};
+use serde_json::json;
 
 fn sample() -> TakViewerApp {
     let ctx = egui::Context::default();
@@ -58,14 +59,73 @@ fn d9_joint_needs_model() {
     assert!(app.views[0].graph.joint_focus.is_none());
 }
 
+fn with_body() -> TakViewerApp {
+    let mut app = sample();
+    app.settings.scene.anatomy = true;
+    let view = &mut app.views[0];
+    let mut scene = crate::anatomy::SceneFrame::sample(view.file_id, 0);
+    scene.renderer = crate::anatomy::Renderer::new(std::sync::Arc::new(tak_core::anatomy::Model::bundled().unwrap()));
+    view.anatomy = Some(scene);
+    app
+}
+
 #[test]
 fn d9_anatomy_state_distinguishes_sides_and_reports_ids() {
-    let mut app = sample();
+    let mut app = with_body();
     let ctx = egui::Context::default();
-    for side in [0,1] {
-        app.anatomy.panel.pick = Some(crate::anatomy::panel::Pick {row:4,side:Some(side)});
+    for (id, side) in [("soleus_l", json!(0)), ("soleus_r", json!(1)), ("sacrum", json!(2)), ("soleus", json!(null))] {
+        app.display_control("pick", id).unwrap();
         let state = app.control_display(&ctx);
-        assert_eq!(state["pick_side"], side);
-        assert_eq!(state["hidden_ids"], serde_json::json!([]));
+        assert_eq!(state["pick_side"], side, "{id}");
+        assert!(state["pick"].is_u64());
+        assert_eq!(state["hidden_ids"], json!([]));
     }
+}
+
+/// The answer comes before the next frame and says what that frame shows.
+#[test]
+fn the_first_answer_after_the_body_is_off_has_no_choice() {
+    let mut app = with_body();
+    app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(&app.views[0], vec![]));
+    let ctx = egui::Context::default();
+    let mut display = |setting: &str| {
+        let mut request = crate::platform::control::Request { set: Some(setting.into()), ..Default::default() };
+        request.prepare();
+        app.agent_request(request.id.as_deref().unwrap(), request.kind(), &request, 0., &ctx).unwrap()["display"].clone()
+    };
+    let on = display("pick=soleus_l,gluteus_maximus_r");
+    assert_eq!((&on["pick_ids"], &on["anatomy_ready"]), (&json!(["gluteus_maximus_r", "soleus_l"]), &json!(true)));
+    let off = display("anatomy=off");
+    assert_eq!((&off["pick_ids"], &off["checks"], &off["pick"], &off["anatomy_ready"]), (&json!([]), &json!([]), &json!(null), &json!(false)));
+}
+
+/// The state names every row that the choice touches, so a command sees what list and body show.
+#[test]
+fn anatomy_state_says_how_much_of_each_row_is_chosen() {
+    let ctx = egui::Context::default();
+    assert_eq!(sample().control_display(&ctx)["checks"], json!([]), "no body yet");
+    let mut app = with_body();
+    assert_eq!(app.control_display(&ctx)["checks"], json!([]), "nothing chosen");
+    app.display_control("pick", "rectus_femoris_r").unwrap();
+    let state = app.control_display(&ctx);
+    let rows: Vec<_> = state["checks"].as_array().unwrap().iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["left"].as_str().unwrap(), r["right"].as_str().unwrap(), r["middle"].as_str().unwrap())).collect();
+    assert_eq!(rows, [("Lower body", "none", "part", "none"), ("Quads", "none", "part", "none"), ("Rectus femoris", "none", "all", "none")]);
+    assert_eq!(state["checks"][2]["row"], state["pick"]);
+}
+
+#[test]
+fn pick_takes_one_muscle_or_a_list() {
+    let mut app = with_body();
+    let ctx = egui::Context::default();
+    let picked = |app: &TakViewerApp| { let state = app.control_display(&ctx); (state["pick_ids"].clone(), state["pick"].is_null()) };
+    app.display_control("pick", "rectus_femoris_r").unwrap();
+    assert_eq!(picked(&app), (json!(["rectus_femoris_r"]), false));
+    app.display_control("pick", "rectus_femoris_r,vastus_lateralis_l,tibialis_anterior").unwrap();
+    let several = json!(["rectus_femoris_r", "tibialis_anterior_l", "tibialis_anterior_r", "vastus_lateralis_l"]);
+    assert_eq!(picked(&app), (several.clone(), true), "no single row");
+    assert!(app.display_control("pick", "soleus_r,no_such_part").is_err());
+    assert_eq!(picked(&app).0, several, "a wrong list changes nothing");
+    app.display_control("pick", "none").unwrap();
+    assert_eq!(picked(&app).0, json!([]));
 }

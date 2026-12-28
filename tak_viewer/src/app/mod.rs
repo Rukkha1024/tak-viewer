@@ -137,6 +137,8 @@ struct AppAnatomy {
     driver: Option<crate::anatomy::driver::Driver>,
     panel: crate::anatomy::panel::Panel,
     cli_pick: Option<String>,
+    /// What was chosen in the picture of a recording, until the body is there.
+    recorded: Option<anatomy::Recorded>,
     cli_hide: Option<&'static str>,
     cli_expand: bool,
     show_about: bool,
@@ -495,6 +497,7 @@ impl TakViewerApp {
                 driver: None,
                 panel: Default::default(),
                 cli_pick: None,
+                recorded: None,
                 cli_hide: crate::anatomy::driver::hide(),
                 cli_expand: crate::anatomy::driver::expand().is_some(),
                 show_about: crate::anatomy::driver::about_open(),

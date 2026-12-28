@@ -70,7 +70,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("skeleton", "NAME"),
     ("layers", "4 bits (muscles,bones,connective,head)"),
     ("search", "TEXT"),
-    ("pick", "ID"),
+    ("pick", "IDS|none"),
     ("hide", "IDS|none"),
     ("expand", "NAME"),
     ("joint", "REFERENCE,MOVING|none"),
@@ -112,6 +112,7 @@ fn scalar(s: &str, min: f64, max: f64) -> Result<f64, String> {
 impl TakViewerApp {
     pub(in crate::app::layout) fn control_display(&self, ctx: &egui::Context) -> Value {
         let v = self.view();
+        let single = self.single_pick();
         json!({"scene":self.settings.scene,"shown":v.shown,"overlays":v.overlays.each_ref().map(Option::is_some),
  "plate":v.plate.map(|i|i+1),"lines":self.settings.plate_channels.get(self.active),
  "panels":PANELS.iter().filter(|p|dock::has(&self.dock,p.1)).map(|p|p.0).collect::<Vec<_>>(),
@@ -120,11 +121,14 @@ impl TakViewerApp {
  "time":graph::tracks::zoom_extent(ctx,v.file_id),"search":self.anatomy.panel.search,
  "zoomed":v.graph.zoomed(),"scales":v.graph.zoom_scales(),
  "joint":self.anatomy.panel.joint.as_ref().map(|j|(&j.reference,&j.moving)),
- "pick":self.anatomy.panel.pick.map(|p|p.row),
- "pick_side":self.anatomy.panel.pick.and_then(|p|p.side),"hidden_ids":self.hidden_structure_ids(),
+ "pick":single.map(|p|p.0),"pick_side":single.and_then(|p|p.1),
+ "pick_ids":self.structure_ids(self.anatomy.panel.chosen.iter()),"checks":self.checked_rows(),
+ "hidden_ids":self.structure_ids(self.settings.scene.anatomy_display.hidden.iter().copied()),
  "stretch":self.settings.scene.anatomy_display.stretch,
  "hidden_count":self.settings.scene.anatomy_display.hidden.len(),
- "anatomy_ready":v.anatomy.is_some(),"anatomy_error":self.anatomy.driver.as_ref().and_then(|d|d.error.as_deref()),
+ "anatomy_ready":v.anatomy.is_some(),"anatomy_lower_only":v.anatomy.as_ref().is_some_and(|a|a.frame.lower_only),
+ "anatomy_activity_error":v.anatomy.as_ref().and_then(|a|a.activity.error.as_deref()),
+ "anatomy_notes":self.anatomy.driver.as_ref().and_then(|d|d.notes_for(v)).map(|n|n.labels().collect::<Vec<_>>()).unwrap_or_default(),"anatomy_error":self.anatomy.driver.as_ref().and_then(|d|d.error.as_deref()),
  "static":v.data.as_ref().and_then(|d|self.angles.picked_static(&d.take.path)).as_deref(),
  "skeleton":v.chosen_skeleton()})
     }

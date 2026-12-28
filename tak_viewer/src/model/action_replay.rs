@@ -289,6 +289,8 @@ fn apply_sample(state: &mut Value, d: &Value, s: &Value) {
                 *slot = json!(s["tabs"].as_f64().map(|v| v as f32));
             }
         }
+        "scroll" if s.get("anatomy").is_some() =>
+            state["panels"]["anatomy_scroll"] = json!(s["anatomy"].as_f64().map(|v| v as f32)),
         "scroll" => update_array(
             &mut state["panels"]["scroll"],
             s,

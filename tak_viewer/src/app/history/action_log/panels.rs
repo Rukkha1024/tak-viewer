@@ -14,7 +14,9 @@ pub(super) struct Panels {
     anatomy_stretch: bool,
     #[serde(serialize_with = "hidden_ids")]
     anatomy_hidden: Arc<HashSet<usize>>,
-    anatomy_pick: Option<(usize, Option<usize>)>,
+    #[serde(serialize_with = "chosen_ids")]
+    anatomy_picks: crate::anatomy::panel::Chosen,
+    anatomy_list: crate::anatomy::panel::Listed,
     anatomy_joint: Option<(String, String)>,
     chosen_static: [Option<LogPath>; MAX_VIEWS],
     graph_float: bool,
@@ -70,6 +72,10 @@ fn hidden_ids<S: Serializer>(ids: &Arc<HashSet<usize>>, s: S) -> Result<S::Ok, S
     let mut ids: Vec<_> = ids.iter().copied().collect();
     ids.sort_unstable();
     ids.serialize(s)
+}
+
+fn chosen_ids<S: Serializer>(chosen: &crate::anatomy::panel::Chosen, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(chosen.iter())
 }
 
 #[derive(Clone, PartialEq)]
@@ -162,7 +168,8 @@ pub(super) fn capture(app: &TakViewerApp, ctx: &egui::Context) -> Panels {
         scene: s.scene.clone(),
         anatomy_stretch: s.scene.anatomy_display.stretch,
         anatomy_hidden: s.scene.anatomy_display.hidden.clone(),
-        anatomy_pick: app.anatomy.panel.pick.map(|p| (p.row, p.side)),
+        anatomy_picks: app.anatomy.panel.chosen.clone(),
+        anatomy_list: app.anatomy.panel.listed(),
         anatomy_joint: app.anatomy.panel.joint.as_ref().map(|j| (j.reference.clone(), j.moving.clone())),
         chosen_static: app.views.each_ref().map(|view| view.data.as_ref()
             .and_then(|data| app.angles.picked_static(&data.take.path)).map(|p| LogPath((*p).clone()))),

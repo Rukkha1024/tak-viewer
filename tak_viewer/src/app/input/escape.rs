@@ -165,7 +165,7 @@ impl TakViewerApp {
                 self.close_window(window);
             } else if self.view_picks.is_empty() && self.shrink_graph_cell(ctx) {
                 take(ctx);
-            } else if self.anatomy.panel.pick.take().is_some() {
+            } else if !std::mem::take(&mut self.anatomy.panel.chosen).is_empty() {
                 take(ctx);
                 self.log_action("escape", "Cleared anatomy pick", || serde_json::json!({"view": self.active + 1, "pick": null}));
             } else {

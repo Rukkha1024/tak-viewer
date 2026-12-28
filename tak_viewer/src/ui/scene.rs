@@ -130,7 +130,8 @@ pub struct SceneOutput {
     /// un-choose it. `clicked` is then `Some(None)`; the marker selection stays.
     pub plate: Option<usize>,
     /// Visible anatomy structure ID, after marker priority.
-    pub anatomy_pick: Option<String>,
+    /// The clicked structure, and whether it adds to the chosen ones (Ctrl).
+    pub anatomy_pick: Option<(String, bool)>,
 }
 
 fn com_ball(view: &View, center: Vec3) -> Option<(Pos2, f32, f32)> {
@@ -762,13 +763,13 @@ pub(crate) fn show_response(
     let mut click = |at: Pos2| {
         if gesture == MarkerClick::Ignore { return; }
         let marker = pick(&projected, at);
-        if marker.is_none() && gesture == MarkerClick::Plain {
+        if marker.is_none() && matches!(gesture, MarkerClick::Plain | MarkerClick::Toggle) {
             let hit = anatomy.and_then(|layer| layer.pick_live(&view, rect, at)).or_else(|| {
                 let layer = requested.filter(|a| a.frame_index == frame && !layers.playing)?;
                 layer.renderer.pick(&layer.frame, &view, rect, at)
             });
             if let Some(id) = hit {
-                out.anatomy_pick = Some(id.to_owned());
+                out.anatomy_pick = Some((id.to_owned(), gesture == MarkerClick::Toggle));
                 return;
             }
         }

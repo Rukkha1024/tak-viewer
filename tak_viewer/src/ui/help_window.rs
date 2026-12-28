@@ -127,6 +127,8 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Click a file's letter in EXPLORER", "Pick a saved state for a TAKM. The letter is on the left in OPEN EDITORS, WORKSPACE and SSH."),
     ]),
     ("Anatomy", &[
+        (concat!("Click a muscle / ", command_key!(), "+click"), "Pick this muscle, click it again to clear / add or remove it. Esc clears."),
+        ("Boxes in the list", "Add or remove the left or right side. A dash means only a part of the group. Click a name for both sides."),
         ("Joint Bars", "A full bar is 800 degrees/s. A dashed line points to the farther leg. A dash means no value."),
         ("EMG Colors", "Each muscle uses a 0.1 s average. 100% is its highest clean average in this file."),
         ("Channels...", "Set muscle and side for everyone using the device or just this person."),

@@ -419,6 +419,23 @@ fn activity_legacy_settings() {
 
 #[cfg(test)]
 #[test]
+fn settings_with_stretch_on_open_with_a_plain_body_and_lose_nothing_else() {
+    let mut old: Settings = ron::from_str(r#"(scene:(anatomy:true,names:true,anatomy_display:(layers:(true,false,true,false),
+        xray:true,gap_lines:false,joint_bars:true,emg_colors:false,stretch:true)),speed:0.5,recent:["/lab/keep.takm"])"#).unwrap();
+    old.migrate();
+    let display = crate::anatomy::panel::Display { layers: [true, false, true, false], xray: true, gap_lines: false,
+        joint_bars: true, ..Default::default() };
+    assert!(!display.stretch);
+    assert_eq!(old.scene.anatomy_display, display);
+    assert!(old.scene.anatomy && old.scene.names && old.speed == 0.5 && old.recent == ["/lab/keep.takm"]);
+    // A command that colored the body in a window leaves nothing for the next start.
+    old.scene.anatomy_display.stretch = true;
+    let next: Settings = ron::from_str(&ron::to_string(&old).unwrap()).unwrap();
+    assert_eq!(next.scene.anatomy_display, display);
+}
+
+#[cfg(test)]
+#[test]
 fn s7_old_settings_keep_ordinary_recent_paths() {
     let mut saved: Settings = ron::from_str(r#"(recent: ["/lab/.Trash-1/files/gone.c3d","/lab/keep.takm"],
         recent_workspaces: ["/lab/.Trash-1","/lab"], c3d_folders: ["/lab/.Trash/1/files","/lab"])"#).unwrap();

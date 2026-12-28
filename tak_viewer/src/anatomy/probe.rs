@@ -346,7 +346,7 @@ fn render_reference(out: &Path, source: &Path) -> Result<(), String> {
             for (structure, p) in model.structures.iter().zip(&mut paint) {
                 if structure.id == "rectus_femoris_r" {
                     p.selected = true;
-                    p.rgba = [0.84, 0.19, 0.15, 1.];
+                    p.rgba = [super::panel::BLUE[0], super::panel::BLUE[1], super::panel::BLUE[2], 1.];
                 }
             }
             xray.paint = paint.into();

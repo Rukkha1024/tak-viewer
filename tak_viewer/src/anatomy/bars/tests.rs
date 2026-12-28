@@ -320,6 +320,10 @@ fn bars_follow_the_older_picture_that_is_on_screen() {
 
 /// Every text of the 3D view with the mouse at `mouse`, and what that click did.
 fn scene_texts(scene: &SceneFrame, bars: bool, camera: crate::model::camera::Camera, mouse: Pos2) -> (Vec<String>, crate::ui::scene::SceneOutput) {
+    scene_click(scene, bars, camera, mouse, Default::default())
+}
+
+fn scene_click(scene: &SceneFrame, bars: bool, camera: crate::model::camera::Camera, mouse: Pos2, modifiers: egui::Modifiers) -> (Vec<String>, crate::ui::scene::SceneOutput) {
     use crate::ui::scene::{self, Layers, SceneOptions};
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 700.));
     let data = crate::model::views::sample_data("scene.tak", &["M", "N"]);
@@ -330,7 +334,7 @@ fn scene_texts(scene: &SceneFrame, bars: bool, camera: crate::model::camera::Cam
     let mut camera = camera;
     let (mut texts, mut last) = (Vec::new(), None);
     for events in [vec![egui::Event::PointerMoved(mouse)], vec![button(mouse, true)], vec![button(mouse, false)]] {
-        let out = ctx.run(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ctx| {
+        let out = ctx.run(egui::RawInput { screen_rect: Some(rect), events, modifiers, ..Default::default() }, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
                 last = Some(scene::show(ui, rect, Rect::NOTHING, vec2(0., 0.), &[], Some(&data), scene.frame_index, &mut camera,
                     &options, &Default::default(), None, None, None, None, false, None,
@@ -344,6 +348,25 @@ fn scene_texts(scene: &SceneFrame, bars: bool, camera: crate::model::camera::Cam
 
 fn button(pos: Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+/// A plain click takes the part alone, Ctrl adds or removes it, and Shift is not for the body. Beside the body
+/// Ctrl does what it did.
+#[test]
+fn ctrl_on_the_body_adds() {
+    let mut scene = SceneFrame::sample(1, 0);
+    scene.decoration = Some(Default::default());
+    let camera = crate::model::camera::Camera { pivot: crate::anatomy::v3(0., 0., 0.), distance: 3., yaw: 0., pitch: 0.,
+        preset: crate::model::camera::Preset::Front, ..Default::default() };
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 700.));
+    let on = rect.center() + vec2(-60., 60.);
+    let id = scene.renderer.pick(&scene.frame, &camera.view(rect), rect, on).unwrap().to_owned();
+    let at = |point, modifiers| { let out = scene_click(&scene, false, camera, point, modifiers).1; (out.anatomy_pick, out.clicked) };
+    use egui::Modifiers;
+    assert_eq!(at(on, Modifiers::NONE), (Some((id.clone(), false)), None));
+    for ctrl in [Modifiers::CTRL, Modifiers::COMMAND] { assert_eq!(at(on, ctrl), (Some((id.clone(), true)), None)); }
+    assert_eq!(at(on, Modifiers::SHIFT), (None, Some(None)));
+    assert_eq!(at(rect.left_top() + vec2(20., 20.), Modifiers::CTRL), (None, Some(None)));
 }
 
 #[test]

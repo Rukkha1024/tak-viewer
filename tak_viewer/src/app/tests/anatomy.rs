@@ -204,6 +204,40 @@ fn joint_bars_switch_without_a_new_picture_of_the_body() {
     }
 }
 
+/// The user asked for no lines about the body, neither in the panel nor over the 3D view.
+#[test]
+fn the_window_writes_no_reason_for_a_missing_or_half_body() {
+    let texts = |out: &egui::FullOutput| out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    app.dock = egui_dock::DockState::new(vec![Pane::View(0)]);
+    app.dock.main_surface_mut().split(egui_dock::NodeIndex::root(), egui_dock::Split::Left, 0.3, egui_dock::Node::leaf(Pane::Anatomy));
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    let plain = texts(&frame_with(&ctx, &mut app, vec![]));
+    app.settings.scene.anatomy = true;
+    close_wait_until(&ctx, &mut app, |a| a.anatomy.driver.as_ref().is_some_and(|d| d.error.is_some()));
+    for _ in 0..3 { frame_with(&ctx, &mut app, vec![]); }
+    // The scale of the marker graph can come after the first pictures.
+    let new = |now: Vec<String>| now.into_iter().filter(|t| !plain.contains(t) && !t.ends_with(" mm")).collect::<Vec<_>>();
+    assert_eq!(new(texts(&frame_with(&ctx, &mut app, vec![]))), ["Pick Static…"]);
+    // Only legs, without the pose worker.
+    let v = &mut app.views[0];
+    let mut scene = crate::anatomy::SceneFrame::sample(v.file_id, v.pb.frame);
+    scene.frame.lower_only = true;
+    v.anatomy = Some(scene);
+    app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(&app.views[0], vec![]));
+    let mut last = vec![];
+    for _ in 0..3 {
+        for s in &mut app.marker_ui { s.pattern_painted_file = None; }
+        last = texts(&frame_with(&ctx, &mut app, vec![]));
+    }
+    let hangul = |t: &String| t.chars().any(|c| ('가'..='힣').contains(&c));
+    assert!(last.iter().any(|t| t == "Name") && !last.iter().any(hangul), "{last:?}");
+}
+
 /// Its percentages belong to the picture that the 3D view paints in the same pass.
 #[test]
 fn the_anatomy_pane_is_filled_after_the_3d_view_wherever_it_stands() {
@@ -270,16 +304,17 @@ fn anatomy_real_edit_and_jump() {
     let out = frame_with(&ctx, &mut app, vec![]);
     let glutes = text_rects(&out, "Glutes")[0];
     click_at(&ctx, &mut app, glutes.center());
-    let both = app.anatomy.panel.pick.expect("name picked both sides");
-    assert_eq!(both.side, None);
+    let single = |app: &TakViewerApp| app.views[0].anatomy.as_ref().unwrap().renderer.catalog.single(&app.anatomy.panel.chosen);
+    let (row, side) = single(&app).expect("the name chooses");
+    assert_eq!(side, None, "both sides");
     let out = frame_with(&ctx, &mut app, vec![]);
-    let left = text_rects(&out, "L").into_iter()
-        .find(|rect| (rect.center().y - glutes.center().y).abs() < 4.).unwrap();
-    click_at(&ctx, &mut app, left.center());
-    assert_eq!(app.anatomy.panel.pick, Some(crate::anatomy::panel::Pick { row: both.row, side: Some(0) }));
+    // The box stands under the letter of the head line.
+    let letter = text_rects(&out, "R")[0];
+    click_at(&ctx, &mut app, egui::pos2(letter.left() + 4., glutes.center().y));
+    assert_eq!(single(&app), Some((row, Some(0))), "the right side taken away");
     run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
-    assert!(app.anatomy.panel.pick.is_none());
-    let (point, group, muscle, marker_point, marker_index) = {
+    assert!(app.anatomy.panel.chosen.is_empty());
+    let (point, muscle, marker_point, marker_index) = {
         let v = &app.views[0];
         let rect = v.scene_rect;
         let camera = v.cam.view(rect);
@@ -300,24 +335,22 @@ fn anatomy_real_edit_and_jump() {
             }
         }
         let (point, index) = hit.expect("a real visible anatomy surface away from markers");
-        let group = anatomy.renderer.catalog.cycle(None, index);
-        let muscle = anatomy.renderer.catalog.cycle(group, index);
+        let muscle: std::collections::BTreeSet<_> = anatomy.renderer.catalog.muscle(index).unwrap().1.into_iter().collect();
         let marker = projected.iter().find(|p| rect.contains(p.pos)).unwrap();
-        (point, group, muscle, marker.pos, scene::pick(&projected, marker.pos).unwrap())
+        (point, muscle, marker.pos, scene::pick(&projected, marker.pos).unwrap())
     };
     click_at(&ctx, &mut app, point);
-    assert_eq!(app.anatomy.panel.pick, group, "first real scene click picks a group");
+    assert_eq!(app.anatomy.panel.chosen.iter().collect::<std::collections::BTreeSet<_>>(), muscle, "a real scene click chooses one muscle");
     let scene = app.views[0].anatomy.as_ref().unwrap();
-    assert_eq!(scene.pick_name.as_deref(), Some(scene.renderer.catalog.rows[group.unwrap().row].name.as_str()));
+    assert_eq!(scene.pick_name.as_deref(), Some(scene.renderer.catalog.rows[single(&app).unwrap().0].name.as_str()));
+    assert!(muscle.iter().all(|&i| scene.frame.paint[i].rgba[..3] == crate::anatomy::panel::BLUE));
     click_at(&ctx, &mut app, point);
-    assert_eq!(app.anatomy.panel.pick, muscle, "second real scene click picks a structure");
-    click_at(&ctx, &mut app, point);
-    assert_eq!(app.anatomy.panel.pick, None, "third real scene click clears the pick");
+    assert!(app.anatomy.panel.chosen.is_empty(), "the second real scene click clears");
     click_at(&ctx, &mut app, marker_point);
     assert!(app.views[0].selected.contains(&marker_index), "marker priority");
-    assert_eq!(app.anatomy.panel.pick, None);
+    assert!(app.anatomy.panel.chosen.is_empty());
     app.views[0].clear_selection();
-    println!("anatomy real panel name/L, Esc, three scene clicks and marker priority passed");
+    println!("anatomy real panel name and box, Esc, two scene clicks and marker priority passed");
     app.show_pane(Pane::Graph);
     app.views[0].graph.layout = Some(crate::model::graph_cells::Layout::stacked(vec![
         crate::model::graph_cells::Cell::Joint { joint: crate::model::graph_cells::Joint::Hip, side: crate::model::graph_cells::Side::L },

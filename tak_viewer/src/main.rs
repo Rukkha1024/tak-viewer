@@ -474,7 +474,7 @@ fn usage() -> String {
         "Headless anatomy: --anatomy [--anatomy-static SAME_DAY_STATIC] [--anatomy-skeleton NAME_OR_UID]",
         "  --anatomy-panel --anatomy-layers muscles,bones,connective,head --anatomy-xray --anatomy-stretch",
         "  --anatomy-hide ID1,ID2 (omit _l or _r for both sides)",
-        "  --anatomy-pick STRUCTURE_ID --anatomy-search TEXT --anatomy-expand GROUP",
+        "  --anatomy-pick IDS --anatomy-search TEXT --anatomy-expand GROUP",
         "  --anatomy-joint REFERENCE,MOVING --anatomy-about --anatomy-view-menu",
         "Center of Mass for screenshot, capture or bench: --com\n  --com-auto-dir: GRAPH cell with auto dir on",
         "Saved progress benchmark: tak_viewer --bench-progress file.tak [file.takm …]",

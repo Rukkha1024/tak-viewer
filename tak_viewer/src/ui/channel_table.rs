@@ -1,5 +1,7 @@
 //! Settings → Channels: what each recorded channel is. The short name is for GRAPH, the muscle and its side
 //! are for EMG Colors on the body. Nothing is worked out from a short name or a name in the file.
+//! Names, numbers and controls only: the lit button above the rows says whose table it is, orange L and R that a side
+//! is missing and nothing saved, a blue number a row of one person, an orange one a muscle on two devices.
 //! The rows on screen are everyone's or those of the person in the file, and a change goes only there: every button,
 //! field and begun text belongs to one `Key`, so nothing begun for one file, person or table arrives at another.
 mod search;
@@ -102,13 +104,11 @@ struct Sheet {
 }
 
 impl Sheet {
-    /// Where this muscle and side already are, for channel `ch`.
-    fn taken(&self, ch: usize, muscle: &str, side: Option<usize>) -> Option<String> {
+    /// Whether another row or device already has this muscle and side.
+    fn taken(&self, ch: usize, muscle: &str, side: Option<usize>) -> bool {
         let wanted = Row { muscle: Some(muscle.to_owned()), side };
-        if let Some(at) = self.rows.iter().enumerate().position(|(i, row)| i != ch && *row == wanted) {
-            return Some(format!("on channel {at}"));
-        }
-        wanted.id().is_some_and(|id| self.elsewhere.contains(&id)).then(|| "on another device".into())
+        self.rows.iter().enumerate().any(|(i, row)| i != ch && *row == wanted)
+            || wanted.id().is_some_and(|id| self.elsewhere.contains(&id))
     }
 
     /// The side all muscles share.
@@ -133,8 +133,6 @@ impl Sheet {
     fn set_all(&mut self, side: usize) {
         for row in &mut self.rows { row.side = row.muscle.is_some().then_some(side); }
     }
-
-    fn sideless(&self) -> usize { self.rows.iter().filter(|r| r.muscle.is_some() && r.side.is_none()).count() }
 
     fn assignments(&self) -> Vec<Assignment> {
         self.rows.iter().enumerate().filter_map(|(channel, row)| Some(Assignment { channel, structure_id: row.id()? })).collect()
@@ -261,8 +259,10 @@ impl Editor {
             return;
         }
         ui.memory_mut(|m| m.request_focus(id));
-        let mut text = "Another table came on screen. Click a row to go on.";
-        ui.add(TextEdit::singleline(&mut text).id(id).frame(false).text_color(theme::WARN).desired_width(f32::INFINITY));
+        // Neither the field nor its cursor shows.
+        let mut unseen = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(ui.cursor().min, vec2(1.0, ROW_H))));
+        unseen.set_clip_rect(Rect::NOTHING);
+        unseen.add(TextEdit::singleline(&mut "").id(id).frame(false).desired_width(1.0));
         ui.memory_mut(|m| m.request_focus(id));
     }
 }
@@ -289,7 +289,7 @@ pub fn close_list(ctx: &egui::Context) {
 /// One line of the list under a muscle field. No muscle = the line that empties the row.
 struct Hit {
     muscle: Option<&'static Muscle>,
-    taken: Option<String>,
+    taken: bool,
 }
 
 fn table_id() -> Id { Id::new("channel_table") }
@@ -300,6 +300,12 @@ fn muscle_id(key: Id, ch: usize) -> Id { key.with(("muscle", ch)) }
 /// Fields of the table as it was drawn last.
 #[cfg(test)]
 fn drawn(ctx: &egui::Context) -> Id { ctx.data(|d| d.get_temp::<Editor>(editor_id())).unwrap().at.unwrap().0.id() }
+/// The lit button above the rows.
+#[cfg(test)]
+pub(crate) fn owner_shown(ctx: &egui::Context) -> Option<&'static str> {
+    let editor = ctx.data(|d| d.get_temp::<Editor>(editor_id())).unwrap();
+    editor.at.unwrap().0.owner.map(|o| if o == Owner::Everyone { "Everyone" } else { "This person" })
+}
 #[cfg(test)]
 pub(crate) fn name_field(ctx: &egui::Context, ch: usize) -> Id { name_id(drawn(ctx), ch) }
 #[cfg(test)]
@@ -351,28 +357,6 @@ fn owner_button(ui: &mut Ui, id: Id, rect: Rect, text: &str, on: bool, enabled: 
     cell.add(egui::Button::new(RichText::new(text).color(color)).fill(fill))
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String { format!("{n} {}", if n == 1 { one } else { many }) }
-
-/// Why some muscles have no color, and what to do.
-fn two_devices(here: &BTreeSet<String>, person: &BTreeSet<String>, who: Option<&str>, identical: bool) -> Option<String> {
-    let ids = if here.is_empty() { person } else { here };
-    let first = Row::of(ids.first()?);
-    if identical {
-        return Some("Identical devices share one table. Give them different names before recording again.".into());
-    }
-    let what = if ids.len() > 1 { format!("{} muscles are", ids.len()) }
-        else { format!("{} {} is", first.text(), first.side.map_or("", |s| SIDES[s])) };
-    let whose = who.filter(|_| here.is_empty()).map(|who| format!("For {who}, ")).unwrap_or_default();
-    Some(format!("{whose}{what} on two devices and has no color. Clear one of the two."))
-}
-
-/// "BB, CC", the rest counted.
-fn listed(people: &[&str]) -> String {
-    let more = people.len().saturating_sub(3);
-    let names = people[..people.len() - more].join(", ");
-    if more == 0 { names } else { format!("{names} and {more} more") }
-}
-
 /// The rectangles of one table line.
 fn line(ui: &mut Ui) -> [Rect; 5] {
     let width = WIDTHS.iter().sum::<f32>() + GAP * 3.0 + 4.0;
@@ -391,11 +375,8 @@ fn put_text(ui: &Ui, rect: Rect, text: &str, color: Color32) {
 
 /// The list under (or over) the field. Returns the clicked line.
 fn suggestions(ui: &Ui, id: Id, field: &egui::Response, hits: &[Hit], typing: &mut Typing, moved: bool) -> Option<usize> {
-    let hint = if hits.is_empty() { Some("Not found. Type a name like tibialis.") }
-        else if typing.changed && typing.marked.is_none() && hits.iter().any(|h| h.taken.is_none() && h.muscle.is_some()) {
-            Some("Press the Down key to choose.")
-        } else { None };
-    let height = 20.0 * (hits.len().min(LIST_ROWS) + usize::from(hint.is_some())) as f32 + 12.0;
+    // Nothing found: an empty box.
+    let height = 20.0 * hits.len().clamp(1, LIST_ROWS) as f32 + 12.0;
     let place = if field.rect.bottom() + height > ui.ctx().screen_rect().bottom() { egui::AboveOrBelow::Above }
         else { egui::AboveOrBelow::Below };
     let mut clicked = None;
@@ -407,29 +388,26 @@ fn suggestions(ui: &Ui, id: Id, field: &egui::Response, hits: &[Hit], typing: &m
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0),
                     // Tab goes to the L button of the row, not into the list.
                     egui::Sense { click: true, drag: false, focusable: false });
-                let free = hit.taken.is_none();
+                let free = !hit.taken;
                 if free && response.hovered() && pointing { typing.marked = Some(n); }
                 if typing.marked == Some(n) {
                     ui.painter().rect_filled(rect, 0.0, theme::PICKED_ROW);
                     if moved { ui.scroll_to_rect(rect, None); }
                 }
                 let inside = rect.shrink2(vec2(6.0, 0.0));
-                let right = hit.taken.as_deref().or(hit.muscle.map(|m| m.group)).unwrap_or_default();
+                let right = hit.muscle.map_or("", |m| m.group);
                 let font = FontId::proportional(12.0);
                 let end = ui.painter().text(inside.right_center(), Align2::RIGHT_CENTER, right, font, theme::TEXT_DIM);
                 let color = if free && hit.muscle.is_some() { theme::TEXT } else { theme::TEXT_DIM };
                 let mut name = inside;
                 name.max.x = end.left() - 6.0;
                 ui.painter().with_clip_rect(name).text(name.left_center(), Align2::LEFT_CENTER,
-                    hit.muscle.map_or("Clear this row", |m| m.name), FontId::proportional(13.0), color);
+                    hit.muscle.map_or("Clear", |m| m.name), FontId::proportional(13.0), color);
                 // On the press: egui takes the keyboard from the field right then, and the list goes with it.
                 if free && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) { clicked = Some(n); }
             }
         });
-        if let Some(hint) = hint {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), egui::Sense::hover());
-            put_text(ui, rect.shrink2(vec2(6.0, 0.0)), hint, theme::TEXT_DIM);
-        }
+        if hits.is_empty() { ui.allocate_space(vec2(ui.available_width(), 20.0)); }
     });
     clicked
 }
@@ -461,9 +439,7 @@ fn muscle_cell(ui: &mut Ui, rect: Rect, f: &Fields<'_>, ch: usize, sheet: &mut S
             tab = i.key_pressed(Key::Tab);
         });
     }
-    let hint = if focused { "Type a muscle name" } else { "No muscle" };
-    let field = ui.put(rect, TextEdit::singleline(&mut mine.text).id(id).char_limit(64)
-        .hint_text(RichText::new(hint).color(theme::TEXT_DIM)));
+    let field = ui.put(rect, TextEdit::singleline(&mut mine.text).id(id).char_limit(64));
     if field.gained_focus() {
         field.scroll_to_me(None);
         if !focused { select_all(ui.ctx(), id, &shown); }
@@ -480,13 +456,13 @@ fn muscle_cell(ui: &mut Ui, rect: Rect, f: &Fields<'_>, ch: usize, sheet: &mut S
     if mine.open {
         hits.extend(search::find(if mine.changed { &mine.text } else { "" }).into_iter()
             .map(|m| Hit { muscle: Some(m), taken: sheet.taken(ch, m.id, side) }));
-        if sheet.rows[ch].muscle.is_some() && !hits.is_empty() { hits.push(Hit { muscle: None, taken: None }); }
+        if sheet.rows[ch].muscle.is_some() && !hits.is_empty() { hits.push(Hit { muscle: None, taken: false }); }
         if field.changed() {
             let short = f.names.get(&ch).map_or("", String::as_str);
-            mine.marked = hits.iter().position(|h| h.taken.is_none() && h.muscle.is_some())
+            mine.marked = hits.iter().position(|h| !h.taken && h.muscle.is_some())
                 .filter(|_| search::clear_enough(&mine.text, short));
         }
-        let free = |n: &usize| hits[*n].taken.is_none();
+        let free = |n: &usize| !hits[*n].taken;
         if down { mine.marked = (mine.marked.map_or(0, |n| n + 1)..hits.len()).find(free).or(mine.marked); }
         if up { mine.marked = (0..mine.marked.unwrap_or(0)).rev().find(free).or(mine.marked); }
         if !ui.memory(|m| m.is_popup_open(list)) { ui.memory_mut(|m| m.open_popup(list)); }
@@ -511,7 +487,7 @@ fn muscle_cell(ui: &mut Ui, rect: Rect, f: &Fields<'_>, ch: usize, sheet: &mut S
         else if let Some(n) = clicked.or(marked.filter(|_| later.is_some() || (left && tab))) { Some(hits[n].muscle) }
         else if emptied && (later.is_some() || left) { Some(None) }
         else if left && mine.changed {
-            hits.iter().find(|h| h.taken.is_none() && h.muscle.is_some_and(|m| m.name.eq_ignore_ascii_case(mine.text.trim())))
+            hits.iter().find(|h| !h.taken && h.muscle.is_some_and(|m| m.name.eq_ignore_ascii_case(mine.text.trim())))
                 .map(|h| h.muscle)
         } else { None };
     if let Some(muscle) = choice {
@@ -523,7 +499,7 @@ fn muscle_cell(ui: &mut Ui, rect: Rect, f: &Fields<'_>, ch: usize, sheet: &mut S
                 else { text_source(&field) });
         }
     }
-    // Enter on a name that found nothing stays, so that the list can say why.
+    // Enter on a name that found nothing stays in the field.
     let done = choice.is_some() || (later.is_some() && !mine.changed);
     if done || left {
         if ui.memory(|m| m.is_popup_open(list)) { close_list(ui.ctx()); }
@@ -570,7 +546,6 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
     let mut editor = ui.data_mut(|d| d.get_temp::<Editor>(editor_id()).unwrap_or_default());
     if devices.is_empty() {
         ui.data_mut(|d| d.remove::<u8>(asked));
-        ui.label("Open a file with analog devices");
         editor.leave(ui.ctx());
         editor.hold(ui);
         ui.data_mut(|d| d.insert_temp(editor_id(), editor));
@@ -583,8 +558,6 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
     // Fall back to the largest device. Loading an incomplete list must not replace a deliberate choice.
     let mut selected = known.filter(|&i| devices[i].signature.is_some() || !(other_file || arriving == Some(3))).unwrap_or_else(||
         (0..devices.len()).rev().max_by_key(|&i| (devices[i].signature.is_some(), devices[i].channels)).unwrap());
-    ui.label(RichText::new("The file has only channel numbers. Set the name, muscle and side of each one.").color(theme::TEXT_DIM));
-    ui.label(RichText::new("Do this once. The viewer remembers it for this device.").color(theme::TEXT_DIM));
     ui.add_space(4.0);
 
     let top = line(ui);
@@ -615,16 +588,10 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
     if let Some(signature) = &signature {
         let person_at = Rect::from_min_max(egui::pos2(top[4].right() - 86.0, top[0].top()), top[4].max);
         let everyone_at = person_at.translate(vec2(-78.0, 0.0)).with_max_x(person_at.left() - 2.0);
-        ui.painter().text(egui::pos2(everyone_at.left() - GAP, top[0].center().y), Align2::RIGHT_CENTER, "Table for",
-            FontId::proportional(13.0), theme::TEXT);
         let mut pressed = None;
         for (owner, rect, text) in [(Owner::Everyone, everyone_at, "Everyone"), (Owner::Person, person_at, "This person")] {
             let id = key.id().with(("owner", owner));
-            let button = owner_button(ui, id, rect, text, key.owner == Some(owner), owner == Owner::Everyone || who.is_some())
-                .on_hover_text(match (owner, who) {
-                    (Owner::Person, Some(who)) => format!("{who}, from the name of the file"),
-                    _ => "Every person measured with this device".into(),
-                }).on_disabled_hover_text("The name of the file has no person code");
+            let button = owner_button(ui, id, rect, text, key.owner == Some(owner), owner == Owner::Everyone || who.is_some());
             if button.clicked() { pressed = Some(owner); }
         }
         if let Some(owner) = pressed {
@@ -632,16 +599,6 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
             if key.owner != pressed { editor.leave(ui.ctx()); }
             key.owner = Some(owner);
         }
-        // What a change will reach, before it is made.
-        let people: Vec<&str> = bindings.people(signature).collect();
-        let text = match (key.owner, who) {
-            (Some(Owner::Person), Some(who)) => format!("A change is only for {who}. Short names are for everyone."),
-            (Some(_), _) if people.is_empty() => "A change is for everyone, in every file from this device.".to_owned(),
-            (Some(_), _) => format!("A change is for everyone. {} rows of their own: {}.",
-                plural(people.len(), "person keeps", "people keep"), listed(&people)),
-            (None, _) => "The name of this file has no person code. Press Everyone to change the table.".to_owned(),
-        };
-        ui.label(RichText::new(text).color(if key.owner.is_some() { theme::TEXT } else { theme::WARN }));
     }
 
     // Rows as saved, and over them what is still incomplete.
@@ -673,16 +630,11 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
         if signature.is_some() || rect.left() < head[2].left() { put_text(ui, rect, text, theme::TEXT_DIM); }
     }
     if signature.is_some() {
-        let missing = sheet.sideless() > 0;
-        ui.painter().text(egui::pos2(head[3].left() - GAP, head[3].center().y), Align2::RIGHT_CENTER, "Side for all",
-            FontId::proportional(13.0), theme::TEXT);
         let any = sheet.rows.iter().any(|r| r.muscle.is_some());
         let shown = if any { sheet.common_side() } else { all };
         for side in 0..2 {
             let fits = sheet.fits_side(side);
-            let button = side_button(ui, base.with(("all", side)), head[3 + side], side, shown == Some(side), missing, fits && here.is_some())
-                .on_hover_text(["All muscles are on the left side", "All muscles are on the right side"][side])
-                .on_disabled_hover_text(if here.is_some() { "The same muscle is on both sides. Set each row." } else { "Press Everyone first" });
+            let button = side_button(ui, base.with(("all", side)), head[3 + side], side, shown == Some(side), false, fits && here.is_some());
             if let Some(here) = here.as_ref().filter(|_| button.clicked()) {
                 source = Some(widget_source(&button, Via::Button));
                 sheet.set_all(side);
@@ -701,20 +653,9 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
         let cells = line(ui);
         let own = signature.as_ref().zip(reader).and_then(|(s, who)| bindings.own(s, who)).is_some_and(|own| own.contains_key(&ch));
         let double = sheet.rows[ch].id().is_some_and(|id| twice.contains(&id) || twice_here.contains(&id));
-        put_text(ui, cells[0].translate(vec2(4.0, 0.0)), &ch.to_string(), if double { theme::WARN } else if own { theme::ACCENT } else { theme::TEXT });
-        if let Some(signature) = &signature {
-            let number = ui.interact(cells[0], base.with(("channel", ch)), egui::Sense::hover());
-            if number.hovered() {
-                let mut about = format!("{} in the file", signature.channels[ch].name);
-                if let Some(who) = who.filter(|_| own) {
-                    let everyone = bindings.get(signature, None).into_iter().find(|a| a.channel == ch).map(|a| Row::of(&a.structure_id));
-                    let everyone = everyone.map_or("no muscle".into(), |r| format!("{}, {}", r.text(), r.side.map_or("", |s| SIDES[s])));
-                    about = format!("{about}\nOnly for {who}. Everyone's table: {everyone}");
-                }
-                if double { about.push_str("\nThis muscle is on another device too, so it has no color"); }
-                number.on_hover_text(about);
-            }
-        }
+        let locked = signature.is_some() && here.is_none();
+        put_text(ui, cells[0].translate(vec2(4.0, 0.0)), &ch.to_string(), if double { theme::WARN } else if own { theme::ACCENT }
+            else if locked { theme::TEXT_DIM } else { theme::TEXT });
         // The short name: Enter or leaving the field keeps it, Esc puts the old one back.
         let id = name_id(base, ch);
         let current = texts.get(&ch).cloned().unwrap_or_default();
@@ -745,23 +686,15 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
         if here.is_some() {
             muscle_cell(ui, cells[2], &fields, ch, &mut sheet, &mut editor.typing, &mut source, &mut editor.after_press);
         } else {
-            put_text(ui, cells[2].translate(vec2(4.0, 0.0)), if before.is_empty() { "No muscle" } else { sheet.rows[ch].text() }, theme::TEXT_DIM);
-        }
-        if double && ui.memory(|m| !m.has_focus(muscle_id(base, ch))) {
-            let font = FontId::proportional(12.0);
-            let words = ui.fonts(|f| f.layout_no_wrap("on two devices".into(), font, theme::WARN));
-            let name = ui.fonts(|f| f.layout_no_wrap(sheet.rows[ch].text().into(), FontId::proportional(13.0), theme::WARN)).size().x;
-            if name + words.size().x + 16.0 < cells[2].width() {
-                ui.painter().galley(cells[2].right_center() - vec2(words.size().x + 6.0, words.size().y / 2.0), words, theme::WARN);
-            }
+            put_text(ui, cells[2].translate(vec2(4.0, 0.0)), sheet.rows[ch].text(), theme::TEXT_DIM);
         }
         for side in 0..2 {
             let row = &sheet.rows[ch];
-            let used = row.muscle.as_deref().and_then(|m| sheet.taken(ch, m, Some(side)));
+            // Its own side stays bright, also for a muscle on two devices. A press on it changes nothing.
+            let used = row.side != Some(side) && row.muscle.as_deref().is_some_and(|m| sheet.taken(ch, m, Some(side)));
             let wanted = row.muscle.is_some() && row.side.is_none();
             let id = base.with(("side", ch, side));
-            let button = side_button(ui, id, cells[3 + side], side, row.side == Some(side), wanted, used.is_none() && here.is_some())
-                .on_disabled_hover_text(used.map_or("Press Everyone first".into(), |used| format!("This side is {used}")));
+            let button = side_button(ui, id, cells[3 + side], side, row.side == Some(side), wanted, !used && here.is_some());
             if button.clicked() {
                 source = Some(widget_source(&button, Via::Button));
                 sheet.rows[ch].side = Some(side);
@@ -779,46 +712,24 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
         if !rows.is_empty() { editor.all.remove(here); }
         if rows != before {
             let first = reader.is_none() && editor.is_first(bindings, signature, &whose);
-            match bindings.save(signature.as_ref().clone(), reader, rows) {
-                Ok(()) => {
-                    saved = true;
-                    if first {
-                        editor.first.entry(signature.clone()).or_insert_with(|| First { who: whose.clone(), saved: Vec::new() })
-                            .saved.push(bindings.get(signature, None));
-                    }
+            // Refused only for a muscle twice in one table, which no button allows. The rows stay as they were then.
+            if bindings.save(signature.as_ref().clone(), reader, rows).is_ok() {
+                saved = true;
+                if first {
+                    editor.first.entry(signature.clone()).or_insert_with(|| First { who: whose.clone(), saved: Vec::new() })
+                        .saved.push(bindings.get(signature, None));
                 }
-                Err(reason) => { ui.label(RichText::new(reason).color(theme::WARN)); }
             }
         }
         let half: BTreeMap<_, _> = sheet.rows.iter().enumerate().filter(|(_, r)| r.muscle.is_some() != r.side.is_some())
             .map(|(ch, r)| (ch, r.clone())).collect();
         if half.is_empty() { editor.half.remove(here); } else { editor.half.insert(here.clone(), half); }
-
-        let sideless = sheet.sideless();
-        let own = reader.and_then(|who| bindings.own(signature, who)).map_or(0, |own| own.len());
-        let (text, color) = if sideless > 0 {
-            (format!("{} a side. Press L or R.", plural(sideless, "channel needs", "channels need")), theme::WARN)
-        } else {
-            (match (reader, bindings.get(signature, reader).is_empty()) {
-                (Some(who), _) if own > 0 => format!("{} only for {who}, with a blue number. The others follow everyone's table.", plural(own, "row is", "rows are")),
-                (_, true) => "Type a muscle name, then press Enter.".to_owned(),
-                (Some(_), _) => "All rows follow everyone's table.".to_owned(),
-                (None, _) => "Saved for every file from this device.".to_owned(),
-            }, theme::TEXT_DIM)
-        };
-        ui.label(RichText::new(text).color(color));
-        let identical = all_devices.iter().enumerate().any(|(i, sig)| all_devices[..i].contains(sig)
-            && [reader, who].into_iter().any(|p| !bindings.get(sig, p).is_empty()));
-        if let Some(text) = two_devices(&twice_here, &twice, who, identical) { ui.label(RichText::new(text).color(theme::WARN)); }
-    } else if signature.is_none() {
-        ui.label(RichText::new("Open a file from this device to set its muscles.").color(theme::TEXT_DIM));
     }
     editor.hold(ui);
     ui.push_id(base, |ui| ui.horizontal(|ui| {
         if let Some((signature, who)) = signature.as_ref().zip(reader) {
             let own = bindings.own(signature, who).is_some();
-            let back = ui.add_enabled(own, egui::Button::new("Back to everyone's table"))
-                .on_hover_text(format!("Drop the rows that are only for {who}"));
+            let back = ui.add_enabled(own, egui::Button::new("Reset"));
             if back.clicked() {
                 source = Some(widget_source(&back, Via::Button));
                 bindings.follow(signature, who);
@@ -829,8 +740,7 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
                 saved = true;
             }
         } else if signature.is_none() || here.is_some() {
-            let reset = ui.button(if signature.is_some() { "Reset for everyone" } else { "Reset" })
-                .on_hover_text(if signature.is_some() { "Clear the short names and everyone's muscles of this device" } else { "Clear the short names of this device" });
+            let reset = ui.button("Reset");
             if reset.clicked() {
                 source = Some(widget_source(&reset, Via::Button));
                 saved |= names.contains_key(&device) || !before.is_empty();

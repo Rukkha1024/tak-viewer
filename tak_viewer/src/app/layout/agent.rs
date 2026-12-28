@@ -49,6 +49,8 @@ impl TakViewerApp {
                 return session.start_job(id, |ticket| self.start_live_static(request, path, ticket, ctx));
             }
             self.apply_control(setting, request, now, ctx)?;
+            // The answer comes before the next frame.
+            if !self.settings.scene.anatomy { self.take_body_away(); }
             ctx.request_repaint();
             return self.live_view(&Request::default(), now, ctx);
         }

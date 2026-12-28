@@ -43,19 +43,6 @@ fn eyes_cover_pairs_middle_groups_and_regions() {
 }
 
 #[test]
-fn narrow_header_keeps_show_all_without_count() {
-    for width in [240., 388.] {
-        let mut label = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width - 12., 20.));
-        label.max.x = side_columns(label)[0].left();
-        label.min.x += 26.;
-        let (name, count, link) = header_parts(label);
-        assert_eq!(count.is_some(), width > 240.);
-        assert!(name.right() <= link.left() && link.right() == label.right());
-        assert_eq!(link.width(), 58.);
-    }
-}
-
-#[test]
 fn anatomy_catalog_regions_and_core_search() {
     let model = Model::bundled().unwrap();
     let catalog = Catalog::new(&model);
@@ -121,8 +108,7 @@ fn anatomy_filler_has_no_catalog_row_or_pick() {
         }
         fillers += 1;
         assert!(catalog.index(&structure.id).is_none());
-        assert!(catalog.cycle(None, index).is_none());
-        assert!(catalog.structure_pick(index).is_none());
+        assert!(catalog.muscle(index).is_none());
         assert!(catalog.rows.iter().all(|row| row.sides.iter().all(|side| !side.contains(&index))));
     }
     assert_eq!(fillers, 4);
@@ -142,7 +128,7 @@ fn anatomy_xray_stretch_isolates_only_directly_stretched_structures() {
     let mut stretch = vec![0.; model.structures.len()];
     stretch[index] = 0.5;
     original.direct_stretch = stretch.into();
-    let frame = decorate(&renderer, &original, &Display { xray: true, stretch: true, ..Display::default() }, None, None);
+    let frame = decorate(&renderer, &original, &Display { xray: true, stretch: true, ..Display::default() }, &Chosen::default(), None);
     assert_ne!(&frame.paint[index].rgba[..3], &renderer.default_paint[index].rgba[..3]);
     assert_eq!(frame.paint[index].rgba[3], model.shown_alone);
     assert!(!frame.paint[index].selected);
@@ -200,7 +186,7 @@ mod foot {
             let scene = SceneFrame { file_id: 1, frame_index: 0, renderer: Renderer::new(model), original: frame.clone(), frame,
                 activity: Default::default(), legs: Default::default(), decoration: None, pick_name: None };
             let mut panel = Panel::default();
-            panel.channels = Channels { count: 16, used: [0, 16], pending: false };
+            panel.channels = Channels { count: 16, used: [0, 16] };
             Bench { ctx, panel, display: Display::default(), scene: Some(scene), error: None, width, asked: 0 }
         }
 
@@ -208,7 +194,7 @@ mod foot {
             let scene = self.scene.as_mut().unwrap();
             scene.activity = activity(&scene.renderer.model, rows);
             self.display.emg_colors = true;
-            self.panel.channels = Channels { count: 16, used: [0, 16], pending: false };
+            self.panel.channels = Channels { count: 16, used: [0, 16] };
         }
 
         pub(super) fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -218,7 +204,7 @@ mod foot {
             ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(6.).fill(Color32::from_rgb(37, 37, 38))).show(ctx, |ui| {
                     let mut on = true;
-                    self.panel.show(ui, &mut on, &mut self.display, self.scene.as_ref(), self.error, None, true,
+                    self.panel.show(ui, &mut on, &mut self.display, self.scene.as_ref(), self.error, true,
                         |event, _| if matches!(event, PanelEvent::Channels) { self.asked += 1; });
                 });
             })
@@ -271,7 +257,7 @@ mod foot {
                 scene.paint_live(&ctx.layer_painter(egui::LayerId::background()), &view, rect, scene.frame_index, 100., None, true, false);
                 drawn = scene.drawn(ctx).0;
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    b.panel.show(ui, &mut true, &mut b.display, b.scene.as_ref(), None, None, true, |_, _| {});
+                    b.panel.show(ui, &mut true, &mut b.display, b.scene.as_ref(), None, true, |_, _| {});
                 });
             });
             let numbers: std::collections::BTreeSet<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -302,17 +288,16 @@ mod foot {
         assert!(b.has("55") && !b.has("91"));
     }
 
+    const BUTTONS: [&str; 9] = ["Show in 3D", "Joint Bars", "EMG Colors", "Marker Gaps", "X-ray", "Muscles", "Bones", "Tendons and fasciae", "Head"];
+
     #[test]
     fn nothing_is_cut_at_any_width_or_scale() {
         for scale in [1., 1.25, 1.5, 2.] {
-            for width in [177., 200., 240., 300., 330., 360., 388., 520.] {
+            for width in [177., 200., 240., 264., 300., 330., 360., 388., 520.] {
                 let mut b = Bench::new(width);
                 b.ctx.set_pixels_per_point(scale);
                 b.display.joint_bars = true;
                 b.inside(&format!("{width} at {scale}, plain"));
-                b.display.stretch = true;
-                b.inside(&format!("{width} at {scale}, Stretch"));
-                b.display.stretch = false;
                 b.panel.channels.used = [0; 2];
                 b.inside(&format!("{width} at {scale}, no muscles"));
                 b.color(&SIXTEEN);
@@ -320,17 +305,14 @@ mod foot {
                 b.inside(&format!("{width} at {scale}, a search"));
                 b.panel.search.clear();
                 b.display.hidden = Arc::new(HashSet::from([3]));
+                b.scene.as_mut().unwrap().activity.error = Some("장치의 표본 수를 확인할 수 없어요.".into());
+                b.panel.chosen = b.scene.as_ref().unwrap().renderer.catalog.choice("rectus_femoris_r,soleus_l,sacrum");
                 b.inside(&format!("{width} at {scale}, EMG"));
-                for name in ["Show in 3D", "Joint Bars", "Marker Gaps", "X-ray", "Stretch", "Muscles", "Bones",
-                    "Tendons and fasciae", "Head", "EMG Colors", "Channels…", "16 channels · R"] {
-                    let texts = b.texts();
-                    assert!(texts.iter().any(|t| t.0 == name && t.1.is_positive()), "{width} at {scale}: {name}");
-                }
                 let texts = b.texts();
-                let at = |name: &str| texts.iter().find(|t| t.0 == name).unwrap().1;
-                let bars = [at("Joint Bars"), at("Marker Gaps")];
-                assert!(width < 360. || (bars[0].center().y == bars[1].center().y && bars[0].right() < bars[1].left()),
-                    "Joint Bars is beside Marker Gaps");
+                for name in BUTTONS.iter().chain(&["Name", "Show all", "Channels…"]) {
+                    assert!(texts.iter().any(|t| t.0 == *name && t.1.is_positive()), "{width} at {scale}: {name}");
+                }
+                assert_eq!(texts.iter().filter(|t| t.0 == "Channels…").count(), 1, "{width} at {scale}");
                 for (i, a) in texts.iter().enumerate() {
                     for b in &texts[..i] {
                         let shared = a.1.intersect(b.1);
@@ -341,60 +323,289 @@ mod foot {
         }
     }
 
+    /// The widest number, plain and in the bold letters of a checked box.
     #[test]
-    fn last3_replay_explains_disabled_and_missing_colors() {
-        let mut b = Bench::new(388.);
-        b.panel.replay = true;
-        b.display.emg_colors = false;
-        assert!(b.has("녹화 당시 근전도 색 표시가 꺼져 있었어요."));
-        b.display.emg_colors = true;
-        b.panel.channels.used = [0, 0];
-        assert!(b.has("이 녹화에는 사용할 수 있는 근전도 연결이 없어요."));
-        assert!(!b.has("Channels…"));
+    fn a_hundred_fits_at_every_scale() {
+        for width in [177., 239., 240., 388.] {
+            for scale in [1., 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5, 1.6, 1.7, 1.75, 1.8, 1.9, 2., 2.25, 2.5, 3.] {
+                let mut b = Bench::new(width);
+                b.ctx.set_pixels_per_point(scale);
+                b.frame(vec![]);
+                b.panel.bold = crate::ui::theme::title_family(&b.ctx);
+                for sides in [vec![("soleus_l", 1.), ("soleus_r", 1.)], vec![("soleus_l", 1.)], vec![("soleus_r", 1.)]] {
+                    b.color(&sides);
+                    b.panel.search = "soleus".into();
+                    for chosen in ["", "soleus"] {
+                        let catalog = &b.scene.as_ref().unwrap().renderer.catalog;
+                        b.panel.chosen = if chosen.is_empty() { Chosen::default() } else { catalog.choice(chosen) };
+                        let texts = b.texts();
+                        let seen = texts.iter().filter(|t| t.0 == "100" && t.1.is_positive()).count();
+                        assert_eq!((seen, texts.iter().any(|t| t.0 == "—")), (3 * sides.len(), false), "{width} at {scale}, {sides:?} {chosen}");
+                    }
+                    b.inside(&format!("{width} at {scale}, 100"));
+                }
+            }
+        }
     }
 
+    /// Two rows of buttons in a wide panel, no more than five in the narrow start width, and the link where it belongs.
     #[test]
-    fn five_states_and_the_last_color_wins() {
+    fn the_buttons_need_no_more_rows_than_drawn() {
+        let narrow = vec![vec!["Show in 3D", "Joint Bars"], vec!["EMG Colors", "Channels…"], vec!["Marker Gaps", "X-ray"], vec!["Muscles", "Bones", "Head"], vec!["Tendons and fasciae"]];
+        for (width, wanted) in [(388., vec![vec!["Show in 3D", "Joint Bars", "EMG Colors", "Marker Gaps"], vec!["X-ray", "Muscles", "Bones", "Tendons and fasciae", "Head"]]),
+            // The start layout leaves 176.
+            (177., narrow.clone()), (176., narrow.clone())] {
+            let mut b = Bench::new(width);
+            let texts = b.texts();
+            let at = |name: &str| texts.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("{width}: {name}")).1;
+            let above = at("Search").top();
+            let mut rows: Vec<(f32, Vec<(f32, &str)>)> = vec![];
+            for (name, rect) in texts.iter().filter(|t| t.1.bottom() < above) {
+                match rows.iter_mut().find(|r| (r.0 - rect.center().y).abs() < 6.) {
+                    Some(row) => row.1.push((rect.left(), name)),
+                    None => rows.push((rect.center().y, vec![(rect.left(), name)])),
+                }
+            }
+            let rows: Vec<Vec<_>> = rows.into_iter().map(|(_, mut row)| { row.sort_by(|a, b| a.0.total_cmp(&b.0)); row.into_iter().map(|r| r.1).collect() }).collect();
+            // The narrower letters of a Mac take the first button of the next row along.
+            if cfg!(target_os = "macos") { assert!(rows.len() <= wanted.len() && rows.concat() == wanted.concat(), "{width}: {rows:?}"); }
+            else { assert_eq!(rows, wanted, "{width}"); }
+            let head = at("Name").center().y;
+            assert_eq!((at("Channels…").center().y - head).abs() < 3., width == 388.);
+        }
+    }
+
+    /// What comes on screen while the pointer rests here. A cut name counts as its whole letters too.
+    fn hover(b: &mut Bench, at: Pos2) -> Vec<String> {
+        let plain = b.texts();
+        for dx in [4., 0.] { b.frame(vec![Event::PointerMoved(at + vec2(dx, 0.))]); }
+        for _ in 0..60 { b.frame(vec![]); }
+        let texts = b.texts();
+        b.frame(vec![Event::PointerGone]);
+        let mut more: Vec<_> = texts.into_iter().map(|t| t.0).collect();
+        for (text, _) in plain { if let Some(i) = more.iter().position(|t| *t == text) { more.remove(i); } }
+        more
+    }
+
+    /// Off without EMG, a press without muscles opens the table, else on and off.
+    #[test]
+    fn emg_colors_shows_its_state_by_itself() {
         let mut b = Bench::new(388.);
-        assert!(b.has("16 channels · R") && !b.has("L %"));
-        b.click("Joint Bars");
-        assert!(b.display.joint_bars && b.has("관절 속도 0 ~ 800 °/s, 가운데 400"));
+        assert!(!b.has("L %"));
         b.panel.channels = Channels::default();
         b.display.emg_colors = true;
-        assert!(b.has("이 파일에는 EMG가 없어요.") && !b.has("Channels…"));
+        assert!(!b.has("Channels…"));
         b.click("EMG Colors");
         assert!(b.display.emg_colors, "a file without EMG keeps the saved choice");
+
         b.display.emg_colors = false;
         b.panel.channels.count = 16;
-        assert!(b.has("채널의 근육을 먼저 정해 주세요."));
         b.click("EMG Colors");
         assert_eq!((b.display.emg_colors, b.asked), (true, 1), "the first switch opens the table");
         assert_eq!(b.ctx.data(|d| d.get_temp::<u8>(egui::Id::new(OPEN_CHANNELS))), Some(3));
         b.click("Channels…");
         assert_eq!(b.asked, 2);
-
-        b.color(&SIXTEEN);
-        assert!(b.has("EMG 0 ~ 100 % (근육마다 이 파일의 최댓값)") && b.has("R %"));
-        b.click("Stretch");
-        assert_eq!((b.display.stretch, b.display.emg_colors), (true, false));
-        assert!(b.has("Stretch를 켜서 꺼졌어요.") && b.has("관절 속도 0 ~ 800 °/s, 가운데 400"));
-        assert!(!b.has("EMG 0 ~ 100 % (근육마다 이 파일의 최댓값)"));
         b.click("EMG Colors");
-        assert_eq!((b.display.stretch, b.display.emg_colors), (false, true));
-        assert!(b.has("16 channels · R"));
-        b.scene.as_mut().unwrap().activity.pending = true;
-        b.scene.as_mut().unwrap().activity.strengths = Arc::from([Strength::Missing]);
-        assert!(b.has("EMG를 읽고 있어요."));
-        b.scene.as_mut().unwrap().activity.pending = false;
-        b.scene.as_mut().unwrap().activity.error = Some("장치의 표본 수를 확인할 수 없어요.".into());
-        assert!(b.has("장치의 표본 수를 확인할 수 없어요.") && b.has("16 channels · R"), "the reason does not hide what is in use");
+        assert_eq!((b.display.emg_colors, b.asked), (true, 3), "until a muscle is set, every press opens it");
+        let blue = |b: &mut Bench| {
+            let at = b.texts().into_iter().find(|t| t.0 == "EMG Colors").unwrap().1.center();
+            b.frame(vec![]).shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == ON && r.rect.contains(at)))
+        };
+        assert!(!blue(&mut b), "nothing is colored yet");
+        b.panel.channels.used = [0, 1];
+        assert!(blue(&mut b));
+        b.click("EMG Colors");
+        assert_eq!((b.display.emg_colors, b.asked), (false, 3));
 
-        b.scene = None;
-        b.error = Some("같은 날 static 파일이 없어요.");
-        for text in ["같은 날 static 파일이 없어요.", "관절 막대도 static이 있어야 나옵니다.", "Pick Static…", "몸을 그려야 칠할 수 있어요."] {
-            assert!(b.has(text), "{text}");
+        // A replay offers no table, and no colors where the recording had none.
+        b.panel.replay = true;
+        for (colors, used) in [(false, [0, 1]), (true, [0, 0])] {
+            b.display.emg_colors = colors;
+            b.panel.channels.used = used;
+            assert!(!b.has("Channels…"));
+            b.click("EMG Colors");
+            assert_eq!((b.display.emg_colors, b.asked), (colors, 3));
         }
-        assert!(!b.has("Channels…") && !b.has("관절 속도 0 ~ 800 °/s, 가운데 400"));
+    }
+
+    /// The user asked for no line in the panel, in no state. What it can show: controls, names of the list, numbers.
+    #[test]
+    fn no_state_writes_a_sentence() {
+        const OTHER: [&str; 15] = ["Name", "L", "R", "L %", "R %", "—", "Search", "×", "▼", "›", "Show all", "Channels…", "Pick Static…", "…", "3 hidden"];
+        let plain = |b: &mut Bench, what: &str| {
+            for (n, bars) in [false, true].into_iter().enumerate() {
+                for colors in [false, true] {
+                    (b.display.joint_bars, b.display.emg_colors) = (bars, colors);
+                    let names: Vec<_> = Catalog::new(&Model::bundled().unwrap()).rows.into_iter().map(|r| r.name).collect();
+                    for (text, rect) in b.texts() {
+                        let known = BUTTONS.contains(&text.as_str()) || OTHER.contains(&text.as_str()) || names.contains(&text)
+                            || text.parse::<u8>().is_ok() || text == b.panel.search;
+                        assert!(known, "{what} {n} {colors}: {text} at {rect:?}");
+                    }
+                }
+            }
+        };
+        for width in [177., 388.] {
+            let mut b = Bench::new(width);
+            b.color(&SIXTEEN);
+            plain(&mut b, "a body");
+            b.scene.as_mut().unwrap().activity.pending = true;
+            b.scene.as_mut().unwrap().activity.strengths = Arc::from([Strength::Missing]);
+            plain(&mut b, "reading EMG");
+            b.color(&SIXTEEN);
+            b.scene.as_mut().unwrap().activity.error = Some("장치의 표본 수를 확인할 수 없어요.".into());
+            b.scene.as_mut().unwrap().frame.lower_only = true;
+            b.panel.joint = Some(JointFocus { reference: "pelvis".into(), moving: "thigh_l".into() });
+            plain(&mut b, "trouble, legs, a joint");
+            b.panel.search = "nothing at all".into();
+            plain(&mut b, "nothing found");
+            assert!(!b.texts().iter().any(|t| t.0 == "Lower body"));
+            b.panel.search.clear();
+            b.panel.replay = true;
+            b.panel.channels = Channels { count: 16, ..Default::default() };
+            plain(&mut b, "a replay without assignment");
+            b.panel.replay = false;
+            for channels in [Channels { count: 16, used: [0, 16] }, Channels::default()] {
+                b.scene = None;
+                b.panel.channels = channels;
+                plain(&mut b, "no pose yet");
+                b.error = Some("같은 날 static 파일이 없어요.");
+                plain(&mut b, "no static");
+                assert_eq!(b.texts().last().unwrap().0, "Pick Static…");
+                b.error = None;
+            }
+        }
+    }
+
+    /// No control explains itself. Only a name that is cut shows whole.
+    #[test]
+    fn a_hover_text_is_only_the_whole_of_a_cut_name() {
+        for width in [177., 388.] {
+            let mut b = Bench::new(width);
+            b.color(&SIXTEEN);
+            b.scene.as_mut().unwrap().activity.error = Some("장치의 표본 수를 확인할 수 없어요.".into());
+            b.panel.search = "extensor".into();
+            let names: Vec<_> = Catalog::new(&Model::bundled().unwrap()).rows.into_iter().map(|r| r.name).collect();
+            let mut whole = 0;
+            for (text, rect) in b.texts() {
+                let shown = hover(&mut b, rect.center());
+                if shown.is_empty() { continue; }
+                assert!(names.contains(&text) && shown == [text.clone()], "{width}: {text} shows {shown:?}");
+                whole += 1;
+            }
+            // Boxes and eyes have no letters: every place of one row.
+            let row = b.texts().into_iter().rev().find(|t| names.contains(&t.0)).unwrap().1.center().y;
+            for x in (8..width as usize - 6).step_by(6) {
+                let shown = hover(&mut b, Pos2::new(x as f32, row));
+                assert!(shown.iter().all(|t| names.contains(t)), "{width}: {shown:?} at {x}");
+            }
+            assert!(whole > 0 || width > 200., "no name is cut at {width}");
+            b.scene = None;
+            b.error = Some("같은 날 static 파일이 없어요.");
+            for (_, rect) in b.texts() { assert_eq!(hover(&mut b, rect.center()), [""; 0], "{width}: no static"); }
+        }
+    }
+
+    /// Everything on: the list goes down to the end of the pane.
+    #[test]
+    fn nothing_stands_under_the_list() {
+        for width in [177., 388.] {
+            let mut b = Bench::new(width);
+            b.color(&SIXTEEN);
+            b.display.joint_bars = true;
+            for row in 0..b.scene.as_ref().unwrap().renderer.catalog.rows.len() { b.panel.expanded.insert(row); }
+            let texts = b.texts();
+            assert!(texts.iter().all(|t| !["°/s", "0 ~ ", "전극 없음", "지금 값 없음"].iter().any(|word| t.0.contains(word))), "{width}: {texts:?}");
+            let last = texts.iter().map(|t| t.1.bottom()).fold(0., f32::max);
+            assert!(last > 670., "{width}: the list ends at {last}");
+        }
+    }
+
+    /// A command can still color the muscles by length. The panel offers no button and shows no number for it.
+    #[test]
+    fn stretch_is_not_in_the_panel() {
+        let mut b = Bench::new(388.);
+        let plain = b.texts();
+        assert!(plain.iter().all(|t| !t.0.contains("Stretch") && !t.0.contains("static보다")));
+        b.display.stretch = true;
+        assert_eq!(b.texts(), plain);
+        b.click("EMG Colors");
+        assert_eq!((b.display.stretch, b.display.emg_colors), (false, true), "one color at a time");
+    }
+
+    impl Bench {
+        fn press(&mut self, at: Pos2) {
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![Event::PointerGone]] { self.frame(events); }
+        }
+
+        /// Left edge of every box by its look, in the row of this name.
+        fn row_boxes(&mut self, name: &str) -> Vec<(Rect, Color32)> {
+            let row = self.texts().into_iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("no {name}")).1.center().y;
+            self.frame(vec![]).shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.size() == vec2(13., 13.) && (r.rect.center().y - row).abs() < 3. => Some((r.rect, r.stroke.color)),
+                _ => None,
+            }).collect()
+        }
+
+        fn chosen(&self) -> Vec<String> {
+            let model = &self.scene.as_ref().unwrap().renderer.model;
+            self.panel.chosen.iter().map(|i| model.structures[i].id.clone()).collect()
+        }
+    }
+
+    /// Boxes add and take away. A name chooses its muscle alone, both sides.
+    #[test]
+    fn boxes_add_and_names_choose_alone() {
+        for (width, colored) in [(388., false), (388., true), (177., false), (177., true)] {
+            let mut b = Bench::new(width);
+            if colored { b.color(&SIXTEEN); }
+            let press = |b: &mut Bench, name: &str, side: usize| { let at = b.row_boxes(name)[side].0.center(); b.press(at); };
+            b.panel.search = "adductor magnus".into();
+            press(&mut b, "Adductors", 1);
+            let group = b.chosen();
+            assert!(group.len() > 3 && group.iter().all(|id| id.ends_with("_r")), "{group:?}");
+            press(&mut b, "Adductors", 1);
+            assert!(b.chosen().is_empty(), "{width}: the second press takes them away");
+            b.panel.search = "soleus".into();
+            press(&mut b, "Calves", 0);
+            let calves = b.chosen();
+            press(&mut b, "Soleus", 0);
+            assert_eq!(b.chosen().len(), calves.len() - 1);
+            let color = |b: &mut Bench, name: &str| b.row_boxes(name).into_iter().map(|b| b.1).collect::<Vec<_>>();
+            let (empty, part) = (Color32::from_gray(0x8a), Color32::from_rgb(0x5a, 0xa9, 0xff));
+            assert_eq!(color(&mut b, "Calves"), [part, empty]);
+            press(&mut b, "Soleus", 1);
+            assert_eq!(color(&mut b, "Soleus"), [empty, Color32::from_rgb(0xa9, 0xd4, 0xff)]);
+            assert_eq!(color(&mut b, "Calves"), [part, part]);
+            assert_eq!(b.chosen().len(), calves.len(), "two muscles at once");
+            b.click("Soleus");
+            assert_eq!(b.chosen().iter().collect::<HashSet<_>>(), [&"soleus_l".into(), &"soleus_r".into()].into());
+            b.panel.search = "sacrum".into();
+            assert_eq!(b.row_boxes("Sacrum").len(), 1);
+            press(&mut b, "Sacrum", 0);
+            assert_eq!(b.chosen().len(), 3);
+            assert_eq!(color(&mut b, "Pelvis"), [part, part]);
+            press(&mut b, "Sacrum", 0);
+            assert_eq!(b.chosen().len(), 2);
+        }
+    }
+
+    /// The letters stand once, in the head of the list. A muscle checked on a side makes its row blue.
+    #[test]
+    fn rows_have_no_letters_and_checked_rows_are_blue() {
+        for width in [177., 388.] {
+            let mut b = Bench::new(width);
+            let texts = b.texts();
+            for letter in ["L", "R"] { assert_eq!(texts.iter().filter(|t| t.0 == letter).count(), 1, "{width}: {letter}"); }
+            let catalog = &b.scene.as_ref().unwrap().renderer.catalog;
+            let leaf = catalog.leaf(catalog.index("rectus_femoris_r").unwrap()).unwrap();
+            b.panel.reveal(catalog, leaf);
+            b.panel.chosen = catalog.choice("rectus_femoris_r,vastus_lateralis_l,vastus_medialis");
+            for _ in 0..4 { b.frame(vec![]); }
+            let blue = b.frame(vec![]).shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Color32::from_rgb(30, 76, 106))).count();
+            assert_eq!(blue, 3, "{width}: the muscles, not their groups");
+        }
     }
 
     #[test]
@@ -407,7 +618,7 @@ mod foot {
         let cell = |id: &str, up: usize, side| {
             let mut row = catalog.leaf(catalog.index(id).unwrap()).unwrap();
             for _ in 0..up { row = catalog.parent(row).unwrap(); }
-            emg::percent(measured.strongest(&catalog.rows[row], side)).0
+            emg::percent(measured.strongest(&catalog.rows[row], side))
         };
         assert_eq!(cell("rectus_femoris_r", 0, 1), "60");
         assert_eq!(cell("rectus_femoris_r", 0, 0), "");
@@ -417,12 +628,10 @@ mod foot {
         assert_eq!(cell("tibialis_anterior_r", 0, 1), "100");
         assert_eq!(cell("tibialis_anterior_r", 2, 1), "100");
         assert_eq!(measured.sides, [true; 2]);
-        b.panel.channels.used = [1, 3];
-        assert!(b.has("4 channels · L R"));
-        // One measured side: a narrow panel gives the other column to the names.
+        // One measured side: a narrow panel gives the room of the other numbers to the names.
         let mut narrow = Bench::new(177.);
         narrow.color(&SIXTEEN);
-        assert!(narrow.has("R %") && !narrow.has("L %"));
+        assert!(narrow.has("R %") && narrow.has("L") && !narrow.has("L %"));
         let mut both = Bench::new(177.);
         both.color(&[("soleus_l", 0.2), ("soleus_r", 0.2)]);
         assert!(both.has("R %") && both.has("L %"));
@@ -443,15 +652,11 @@ mod foot {
             assert_eq!(measured.strongest(&catalog.rows[row], 1), Strength::Value(0.62), "{}", catalog.rows[row].name);
             assert_eq!(measured.strongest(&catalog.rows[row], 0), Strength::NoElectrode);
         }
-        assert_eq!(measured.places(&catalog.rows[row], 1).unwrap(),
-            "Erector spinae, lower back (L4): 62 %\nErector spinae, upper back (T10): —\nErector spinae, neck (C4): no electrode");
-        assert_eq!(measured.places(&catalog.rows[row], 0), None);
-        assert_eq!(measured.places(&catalog.rows[group], 1), None, "a group stays short");
         assert!(emg::Measured::new(catalog, &Activity::default()).is_none());
     }
 
     #[test]
-    fn a_muscle_on_two_devices_says_so_in_its_own_row() {
+    fn a_muscle_on_two_devices_has_an_orange_dash_in_its_own_row() {
         let mut b = Bench::new(388.);
         b.color(&[("soleus_r", f32::NAN), ("rectus_femoris_r", 0.4), ("erector_spinae_lumbar_r", f32::NAN), ("erector_spinae_thoracic_r", 0.3)]);
         let twice = ["soleus_r", "erector_spinae_lumbar_r"].map(str::to_owned);
@@ -460,25 +665,18 @@ mod foot {
         let catalog = &scene.renderer.catalog;
         let measured = emg::Measured::new(catalog, &scene.activity).unwrap();
         let leaf = |id: &str| catalog.leaf(catalog.index(id).unwrap()).unwrap();
-        let cell = |row: usize| { let (_, text, about) = measured.cell(&catalog.rows[row], 1); (text, about) };
-        let (text, about) = cell(leaf("soleus_r"));
-        assert_eq!((text.as_str(), about.contains("Channels…")), ("두 곳", true));
-        assert_eq!(cell(catalog.parent(leaf("soleus_r")).unwrap()).0, "—", "the group");
-        assert_eq!(cell(leaf("rectus_femoris_r")).0, "40");
-        let (text, about) = cell(leaf("erector_spinae_r"));
-        assert!(text == "30" && about.contains("(L4): 두 장치에") && about.contains("(T10): 30 %") && about.contains("(C4): no electrode"), "{about}");
+        let cell = |row: usize| { let (value, twice) = measured.cell(&catalog.rows[row], 1); (emg::percent(value), twice) };
+        assert_eq!(cell(leaf("soleus_r")), ("—".into(), true));
+        assert_eq!(cell(catalog.parent(leaf("soleus_r")).unwrap()), ("—".into(), false), "the group");
+        assert_eq!(cell(leaf("rectus_femoris_r")), ("40".into(), false));
+        assert_eq!(cell(leaf("erector_spinae_r")), ("30".into(), false), "another place has a value");
         b.panel.search = "Soleus".into();
-        assert!(b.has("두 곳"));
+        let dashes: Vec<_> = b.frame(vec![]).shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "—" => Some(t.galley.job.sections[0].format.color),
+            _ => None,
+        }).collect();
+        assert_eq!(dashes.iter().filter(|c| **c == emg::WRONG).count(), 1, "{dashes:?}");
         b.inside("two devices");
-    }
-
-    #[test]
-    fn a_file_still_loading_is_not_a_file_without_emg() {
-        let mut b = Bench::new(388.);
-        b.panel.channels = Channels { pending: true, ..Default::default() };
-        assert!(b.has("EMG를 읽고 있어요.") && !b.has("이 파일에는 EMG가 없어요.") && !b.has("Channels…"));
-        b.panel.channels.pending = false;
-        assert!(b.has("이 파일에는 EMG가 없어요."));
     }
 
     /// `cargo test … panel_time -- --ignored --nocapture`. Layout and tessellation of the whole panel, 600 frames each.
@@ -513,41 +711,48 @@ mod foot {
         let Some(dir) = std::env::args().find(|a| a.ends_with("panel_pictures") && a.contains('/')) else { return };
         std::fs::create_dir_all(&dir).unwrap();
         for (width, scale) in [(388., 1.), (388., 1.5), (177., 1.), (177., 1.5), (177., 2.)] {
-            let start = || { let mut b = Bench::new(width); b.display.joint_bars = true; b };
+            let start = || Bench::new(width);
+            // The groups of these are open, these are chosen.
+            let show = |b: &mut Bench, open: &str, ids: &str| {
+                let catalog = &b.scene.as_ref().unwrap().renderer.catalog;
+                for i in catalog.named(open).unwrap() { b.panel.reveal(catalog, catalog.leaf(i).unwrap()); }
+                b.panel.chosen = if ids.is_empty() { Chosen::default() } else { catalog.choice(ids) };
+            };
             let mut states: Vec<(&str, Bench)> = vec![];
-            let mut b = start(); b.color(&SIXTEEN);
-            for id in ["rectus_femoris_r", "erector_spinae_r"] {
-                let scene = b.scene.as_ref().unwrap();
-                let pick = scene.renderer.catalog.structure_pick(scene.renderer.catalog.index(id).unwrap()).unwrap();
-                b.panel.reveal(&scene.renderer.catalog, pick);
+            for (name, colored, open, ids) in [
+                ("emg_one_right", true, "vastus_lateralis", "vastus_lateralis_r"), ("nothing", false, "vastus_lateralis", ""),
+                ("one_right", false, "vastus_lateralis", "vastus_lateralis_r"), ("one_both", false, "vastus_lateralis", "vastus_lateralis"),
+                ("part_folded", false, "", "vastus_lateralis_r"), ("emg_no_electrode", true, "vastus_lateralis", "vastus_medialis_r"),
+                ("several", false, "vastus_lateralis,tibialis_anterior", "rectus_femoris_r,vastus_lateralis_l,tibialis_anterior_r"),
+                ("emg_several", true, "vastus_lateralis,tibialis_anterior", "rectus_femoris_r,vastus_lateralis_l,tibialis_anterior_r"),
+                ("middle", false, "sacrum,lumbar_vertebrae", "sacrum,lumbar_vertebrae")] {
+                let mut b = start();
+                if name == "middle" { b.panel.expanded.clear(); }
+                if colored { b.color(&SIXTEEN); }
+                if !open.is_empty() { show(&mut b, open, ids); } else { b.panel.chosen = b.scene.as_ref().unwrap().renderer.catalog.choice(ids); }
+                states.push((name, b));
             }
-            b.panel.pick = None;
-            states.push(("on", b));
-            let mut b = start(); b.color(&SIXTEEN);
-            b.scene.as_mut().unwrap().activity = { let mut rows = SIXTEEN; rows[0].1 = f32::NAN; rows[6].1 = f32::NAN; activity(&b.scene.as_ref().unwrap().renderer.model, &rows) };
-            let scene = b.scene.as_ref().unwrap();
-            let pick = scene.renderer.catalog.structure_pick(scene.renderer.catalog.index("vastus_lateralis_r").unwrap()).unwrap();
-            b.panel.reveal(&scene.renderer.catalog, pick); b.panel.pick = None;
-            states.push(("gap", b));
-            let mut b = start(); b.color(&SIXTEEN);
+            let mut b = start(); show(&mut b, "vastus_lateralis", ""); b.display.emg_colors = true; b.panel.channels.used = [0; 2]; states.push(("no_muscles", b));
+            let mut b = start(); show(&mut b, "vastus_lateralis", ""); b.panel.channels = Channels::default(); states.push(("no_emg", b));
+            let mut b = start(); show(&mut b, "vastus_lateralis", "");
+            b.display.hide_ids(&b.scene.as_ref().unwrap().renderer.catalog, "vastus_lateralis"); states.push(("hidden", b));
+            let mut b = start(); b.panel.search = "vastus".into(); states.push(("search", b));
+            let mut b = start(); b.color(&[("soleus_l", 0.2), ("soleus_r", 1.), ("vastus_lateralis_r", f32::NAN), ("rectus_femoris_l", 0.4)]);
+            show(&mut b, "vastus_lateralis", "soleus,rectus_femoris_l"); states.push(("emg_both_sides", b));
+            let mut b = start(); b.color(&SIXTEEN); show(&mut b, "vastus_lateralis", "");
             let mut activity = { let mut rows = SIXTEEN; rows[6].1 = f32::NAN; activity(&b.scene.as_ref().unwrap().renderer.model, &rows) };
             activity.twice = Arc::new(["vastus_lateralis_r".to_owned()].into());
             activity.error = Some("두 장치에 함께 연결돼 색을 못 정해요: Vastus lateralis R. Channels…에서 한쪽을 지워 주세요.".into());
-            let scene = b.scene.as_mut().unwrap();
-            scene.activity = activity;
-            let pick = scene.renderer.catalog.structure_pick(scene.renderer.catalog.index("vastus_lateralis_r").unwrap()).unwrap();
-            b.panel.reveal(&scene.renderer.catalog, pick); b.panel.pick = None;
+            b.scene.as_mut().unwrap().activity = activity;
             states.push(("two_devices", b));
-            let mut b = Bench::new(width); b.panel.channels.used = [0, 16]; states.push(("off", b));
-            let mut b = start(); b.panel.channels = Channels::default(); states.push(("no_emg", b));
-            let mut b = start(); b.panel.channels.used = [0; 2]; states.push(("no_muscles", b));
-            let mut b = start(); b.scene = None; b.error = Some("같은 날 static 파일이 없어요."); states.push(("no_static", b));
-            let mut b = start(); b.color(&SIXTEEN); b.click("Stretch"); states.push(("stretch", b));
+            let mut b = start(); b.scene = None; b.error = Some("같은 날 static 파일이 없어요."); b.display.joint_bars = true; states.push(("no_static", b));
+            let mut b = start(); show(&mut b, "vastus_lateralis", ""); b.scene.as_mut().unwrap().frame.lower_only = true; states.push(("legs_only", b));
             for (name, mut b) in states {
                 b.ctx.set_pixels_per_point(scale);
                 b.ctx.set_fonts(egui::FontDefinitions::default());
                 b.frame(vec![]);
                 crate::ui::theme::install_fonts(&b.ctx);
+                b.panel.bold = egui::FontFamily::Name("Pane Bold".into());
                 let mut textures = crate::pictures::soft_render::Textures::default();
                 let mut out = b.frame(vec![]);
                 for _ in 0..4 { textures.set(&out.textures_delta); out = b.frame(vec![]); }

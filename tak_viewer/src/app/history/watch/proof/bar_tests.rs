@@ -29,7 +29,10 @@ pub(super) fn draw(run: &mut Run, size: [f32; 2], events: Vec<Event>, dt: f64) -
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::from(size));
     let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, events, time: Some(run.t), ..Default::default() };
     eframe::App::raw_input_hook(&mut run.app, &run.ctx, &mut raw);
-    let output = run.ctx.run(raw, |ctx| run.app.frame(ctx));
+    drawn(run.ctx.run(raw, |ctx| run.app.frame(ctx)))
+}
+
+pub(super) fn drawn(output: egui::FullOutput) -> Drawn {
     fn walk(s: &Shape, clip: Rect, texts: &mut Texts, fills: &mut Vec<(Rect, Color32, usize)>, lines: &mut Vec<Rect>) {
         match s {
             Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts, fills, lines)),
@@ -91,7 +94,7 @@ pub(super) fn opened(root: &TempDir, made: &[(u64, bool)]) -> (Run, PathBuf, Vec
 
 fn list_state(run: &mut Run) -> Value { run.app.live_view(&Default::default(), 0., &run.ctx).unwrap()["recording_list"].clone() }
 pub(super) fn list_rect(run: &Run) -> Rect { run.app.action_log.recordings.list.rect.expect("list is open") }
-fn is_open(run: &Run) -> bool { run.app.action_log.recordings.list.open }
+pub(super) fn is_open(run: &Run) -> bool { run.app.action_log.recordings.list.open }
 fn name(run: &Run, index: usize) -> String { format!("Recording {}", run.app.active_recordings().unwrap()[index].number) }
 fn bar_top(run: &Run) -> f32 { let _ = run; SIZE[1] - 22. }
 

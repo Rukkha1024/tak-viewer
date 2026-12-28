@@ -1,6 +1,5 @@
-//! The upper buttons and the foot of the panel: EMG Colors with its channels, and a scale for each display that is on.
+//! The upper buttons, and the numbers of every muscle.
 use super::*;
-use crate::anatomy::muscle;
 use crate::model::activity::{targets, Activity, Strength};
 
 /// EMG channels of the open file and those with a muscle. The app fills it in, the panel sees no file.
@@ -9,52 +8,26 @@ pub struct Channels {
     pub count: usize,
     /// With a muscle, left and right. The long back muscle has up to three.
     pub used: [usize; 2],
-    /// The devices of the file are still being read.
-    pub pending: bool,
 }
 
 pub(super) const LINK: Color32 = Color32::from_rgb(60, 191, 255);
-/// Something the person still has to do.
-const NEEDED: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
+
+/// The dash of a muscle that two devices of this file name.
+pub(super) const WRONG: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
+
+pub(super) const CHANNELS: &str = "Channels…";
 
 /// Set by the link and taken by the table in Settings, a layer the panel may not call.
 pub const OPEN_CHANNELS: &str = "open_channel_table";
 
-/// Why the switch is off or empty, or what the colors use.
-#[derive(Clone, Debug, PartialEq)]
+/// What EMG Colors can do now.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum State {
-    NoFile,
-    ReplayOff,
-    ReplayUnmapped,
-    NoBody,
-    /// It is not known yet whether there is any.
-    Loading,
-    NoEmg,
+    /// No file, no body, no EMG, or a replay without colors or without an assignment.
+    Unusable,
+    /// EMG without any muscle: a press opens the table.
     NoMuscles,
-    TakenByStretch,
-    Reading,
-    Used([usize; 2]),
-}
-
-impl State {
-    pub(super) fn text(&self) -> String {
-        match self {
-            State::NoFile => String::new(),
-            State::ReplayOff => "녹화 당시 근전도 색 표시가 꺼져 있었어요.".into(),
-            State::ReplayUnmapped => "이 녹화에는 사용할 수 있는 근전도 연결이 없어요.".into(),
-            State::NoBody => "몸을 그려야 칠할 수 있어요.".into(),
-            State::NoEmg => "이 파일에는 EMG가 없어요.".into(),
-            State::NoMuscles => "채널의 근육을 먼저 정해 주세요.".into(),
-            State::TakenByStretch => "Stretch를 켜서 꺼졌어요.".into(),
-            State::Loading | State::Reading => "EMG를 읽고 있어요.".into(),
-            State::Used([left, right]) => {
-                let sides = match (left, right) { (_, 0) => "L", (0, _) => "R", _ => "L R" };
-                format!("{} channel{} · {sides}", left + right, if left + right == 1 { "" } else { "s" })
-            }
-        }
-    }
-
-    fn enabled(&self) -> bool { !matches!(self, State::NoFile | State::NoBody | State::Loading | State::NoEmg | State::ReplayOff | State::ReplayUnmapped) }
+    Ready,
 }
 
 /// The one body muscle with several electrode places.
@@ -69,8 +42,6 @@ pub(super) struct Measured<'a> {
     /// Muscles of the list that two devices name.
     twice: Vec<usize>,
 }
-
-const TWICE: &str = "두 장치에 함께 연결돼 있어요. Channels…에서 장치 구성을 확인하세요.";
 
 impl<'a> Measured<'a> {
     /// `None` without any electrode: the body stays plain then, and so does the list.
@@ -96,171 +67,118 @@ impl<'a> Measured<'a> {
             })
     }
 
-    /// Which places of the back muscle on this side two devices name.
-    fn places_twice(&self, side: usize) -> [bool; 3] {
-        let mut found = [false; 3];
-        if self.activity.twice.is_empty() { return found; }
-        for m in targets::ALL { if let Some(level) = m.place { found[level] = self.activity.twice.contains(&format!("{}_{}", m.id, ["l", "r"][side])); } }
-        found
+    /// Whether two devices name a place of the back muscle on this side.
+    fn places_twice(&self, side: usize) -> bool {
+        targets::ALL.iter().any(|m| m.place.is_some() && self.activity.twice.contains(&format!("{}_{}", m.id, ["l", "r"][side])))
     }
 
-    /// The number of a row and what it means.
-    pub(super) fn cell(&self, row: &Row, side: usize) -> (Strength, String, String) {
+    /// The value of a row on one side, and whether it has none because two devices name the muscle.
+    /// Only the muscle's own row says so. A group can hold others without a value.
+    pub(super) fn cell(&self, row: &Row, side: usize) -> (Strength, bool) {
         let strength = self.strongest(row, side);
-        let back = self.back[side].is_some_and(|i| row.sides[side].contains(&i)) && self.places_twice(side) != [false; 3];
-        let twice = back || row.sides[side].iter().any(|i| self.twice.contains(i));
-        let (text, about) = percent(strength);
-        if twice && strength == Strength::Missing {
-            // The muscle's own row says why. A group can hold others without a value.
-            let text = if row.children.is_empty() { "두 곳".to_owned() } else { text };
-            return (strength, text, self.places(row, side).unwrap_or_else(|| TWICE.to_owned()));
-        }
-        (strength, text, self.places(row, side).unwrap_or_else(|| about.to_owned()))
-    }
-
-    /// The places of the back muscle one by one, for its own row only.
-    pub(super) fn places(&self, row: &Row, side: usize) -> Option<String> {
-        let own = row.children.is_empty() && self.back[side].is_some_and(|i| row.sides[side].contains(&i));
-        if !own || self.activity.back(side) == [Strength::NoElectrode; 3] { return None; }
-        let twice = self.places_twice(side);
-        let lines = targets::ALL.iter().filter_map(|m| Some((m.name, m.place?))).map(|(name, level)| {
-            if twice[level] { return format!("{name}: {TWICE}"); }
-            format!("{name}: {}", match self.activity.back(side)[level] { Strength::NoElectrode => "no electrode".into(), Strength::Missing => "—".into(), s => format!("{} %", percent(s).0) })
-        });
-        Some(lines.collect::<Vec<_>>().join("\n"))
+        let twice = || self.back[side].is_some_and(|i| row.sides[side].contains(&i)) && self.places_twice(side)
+            || row.sides[side].iter().any(|i| self.twice.contains(i));
+        (strength, strength == Strength::Missing && row.children.is_empty() && twice())
     }
 }
 
 /// Percent of the muscle's own highest value in this file, `—` for a moment without a value, nothing without an electrode.
-pub(super) fn percent(strength: Strength) -> (String, &'static str) {
+pub(super) fn percent(strength: Strength) -> String {
     match strength {
-        Strength::Value(r) => (format!("{:.0}", r.clamp(0., 1.) * 100.), "% of the highest EMG of this muscle in this file"),
-        Strength::Missing => ("—".into(), "이 순간에는 EMG 값이 없어요."),
-        Strength::NoElectrode => (String::new(), "No electrode here"),
+        Strength::Value(r) => format!("{:.0}", r.clamp(0., 1.) * 100.),
+        Strength::Missing => "—".into(),
+        Strength::NoElectrode => String::new(),
     }
 }
 
-fn width(ui: &Ui, text: &str) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)).size().x
+pub(super) fn width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)).size().x.ceil()
 }
 
-fn check_width(ui: &Ui, text: &str) -> f32 {
-    ui.spacing().icon_width + ui.spacing().icon_spacing + width(ui, text)
+/// In the letters of the list.
+pub(super) fn small_width(ui: &Ui, text: &str) -> f32 { width(ui, text, egui::FontId::proportional(12.)) }
+
+const LAYERS: [&str; 4] = ["Muscles", "Bones", "Tendons and fasciae", "Head"];
+
+/// The gap between the buttons, a little less where a row of the drawn layout would just not fit.
+fn button_gap(ui: &Ui, narrow: bool) -> f32 {
+    let usual = ui.spacing().item_spacing.x;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let button = |text: &str| width(ui, text, font.clone()) + 2. * ui.spacing().button_padding.x;
+    let show = ui.spacing().icon_width + ui.spacing().icon_spacing + width(ui, "Show in 3D", font.clone());
+    let sum = |buttons: &[&str]| buttons.iter().map(|text| button(text)).sum::<f32>();
+    let rows = if narrow {
+        vec![(show + button("Joint Bars"), 1.), (button("EMG Colors") + link_width(ui), 1.), (sum(&["Marker Gaps", "X-ray"]), 1.),
+            (sum(&[LAYERS[0], LAYERS[1], LAYERS[3]]), 2.)]
+    } else {
+        vec![(show + sum(&["Joint Bars", "EMG Colors", "Marker Gaps"]), 3.), (button("X-ray") + sum(&LAYERS), 4.)]
+    };
+    // Less than two points is no gap any more: let the row wrap.
+    rows.into_iter().map(|(sum, gaps)| ((ui.available_width() - sum) / gaps - 0.1).min(usual)).filter(|gap| *gap >= 2.).fold(usual, f32::min)
+}
+
+/// Whether the head line has room for `Name`, `Show all` and the link before the boxes.
+pub(super) fn link_in_head(ui: &Ui) -> bool {
+    let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(row_width(ui), 20.));
+    let words: f32 = ["Name", "Show all"].iter().map(|text| small_width(ui, text) + columns::GAP).sum();
+    row.width() >= columns::NARROW && Columns::new(row.width(), None, 0.).title(row).width() >= words + link_width(ui) + columns::GAP
+}
+
+pub(super) fn link_width(ui: &Ui) -> f32 { width(ui, CHANNELS, egui::TextStyle::Body.resolve(ui.style())) }
+
+/// The link to the channel table.
+pub(super) fn link(ui: &mut Ui, rect: egui::Rect, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
+    let link = egui::Link::new(RichText::new(CHANNELS).color(LINK));
+    let response = ui.put(rect, link);
+    if response.clicked() { open_channels(&response, event); }
 }
 
 impl Panel {
-    /// Show in 3D and the display buttons. One line when it all fits, else the buttons wrap from the left edge.
-    pub(super) fn tools(&mut self, ui: &mut Ui, on: &mut bool, display: &mut Display, ready: bool,
+    /// Show in 3D and every button in one flow. `beside`: the link stands next to EMG Colors.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tools(&mut self, ui: &mut Ui, on: &mut bool, display: &mut Display, ready: bool, state: State, beside: bool,
         event: &mut impl FnMut(PanelEvent, &egui::Response)) {
-        let gap = ui.spacing().item_spacing.x;
-        let names = ["Joint Bars", "Marker Gaps", "X-ray", "Stretch"];
-        let buttons: f32 = names.iter().map(|n| width(ui, n) + 2. * ui.spacing().button_padding.x + gap).sum();
-        let room = ui.available_width() - check_width(ui, "Show in 3D") - buttons;
-        let one_line = room >= 0.;
-        ui.horizontal(|ui| {
+        let narrow = row_width(ui) < columns::NARROW;
+        let gap = button_gap(ui, narrow);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
             let check = ui.checkbox(on, "Show in 3D");
             if check.changed() { event(PanelEvent::Display, &check); }
-            if one_line {
-                ui.add_space(room.floor());
-                ui.add_enabled_ui(ready, |ui| self.display_buttons(ui, display, [0, 1, 2, 3], event));
+            toggle(ui, ready, &mut display.joint_bars, "Joint Bars", event);
+            emg_button(ui, ready, display, state, event);
+            if beside && ready && state != State::Unusable {
+                let size = egui::vec2(link_width(ui), ui.spacing().interact_size.y);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                link(ui, rect, event);
             }
-        });
-        ui.add_enabled_ui(ready, |ui| {
-            if !one_line { ui.horizontal_wrapped(|ui| self.display_buttons(ui, display, [0, 2, 1, 3], event)); }
-            ui.horizontal_wrapped(|ui| {
-                // Head before the long name leaves no hole when they wrap.
-                for i in if one_line { [0, 1, 2, 3] } else { [0, 1, 3, 2] } {
-                    toggle(ui, &mut display.layers[i], ["Muscles", "Bones", "Tendons and fasciae", "Head"][i], event);
-                }
-            });
+            toggle(ui, ready, &mut display.gap_lines, "Marker Gaps", event);
+            toggle(ui, ready, &mut display.xray, "X-ray", event);
+            // Head before the long name leaves no hole when they wrap.
+            for i in if narrow { [0, 1, 3, 2] } else { [0, 1, 2, 3] } {
+                toggle(ui, ready, &mut display.layers[i], LAYERS[i], event);
+            }
         });
     }
 
-    fn display_buttons(&mut self, ui: &mut Ui, display: &mut Display, order: [usize; 4],
-        event: &mut impl FnMut(PanelEvent, &egui::Response)) {
-        for i in order {
-            match i {
-                0 => toggle(ui, &mut display.joint_bars, "Joint Bars", event),
-                1 => toggle(ui, &mut display.gap_lines, "Marker Gaps", event),
-                2 => toggle(ui, &mut display.xray, "X-ray", event),
-                _ => {
-                    let before = display.stretch;
-                    toggle(ui, &mut display.stretch, "Stretch", event);
-                    // Both color the muscles. The last switch wins.
-                    if before != display.stretch {
-                        self.stretch_won = display.stretch && display.emg_colors;
-                        if display.stretch { display.emg_colors = false; }
-                    }
-                }
-            }
-        }
+    pub(super) fn state(&self, on: bool, display: &Display, error: Option<&str>, has_file: bool) -> State {
+        let unmapped = self.channels.used == [0; 2];
+        if !has_file || !on || error.is_some() || self.channels.count == 0 || self.replay && (!display.emg_colors || unmapped) { State::Unusable }
+        else if unmapped { State::NoMuscles } else { State::Ready }
     }
+}
 
-    pub(super) fn state(&self, on: bool, display: &Display, scene: Option<&crate::anatomy::SceneFrame>,
-        error: Option<&str>, has_file: bool) -> State {
-        if !has_file { return State::NoFile; }
-        if self.replay && !display.emg_colors { return State::ReplayOff; }
-        if self.replay && !self.channels.pending && self.channels.used == [0; 2] { return State::ReplayUnmapped; }
-        if self.channels.count == 0 { return if self.channels.pending { State::Loading } else { State::NoEmg }; }
-        if !on || error.is_some() { return State::NoBody; }
-        if self.channels.used == [0; 2] { return State::NoMuscles; }
-        if display.stretch && self.stretch_won { return State::TakenByStretch; }
-        if let Some(activity) = scene.map(|s| &s.activity).filter(|_| display.emg_colors) {
-            let shown = activity.strengths.iter().any(|s| matches!(s, Strength::Value(_)));
-            // `pending` can also mean the joint speeds.
-            if activity.pending && !shown { return State::Reading; }
-        }
-        State::Used(self.channels.used)
-    }
-
-    /// The scales of what is on, then EMG Colors. The list above leaves exactly the height this took last time.
-    /// `reason`: why some speeds or colors are missing.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn foot(&mut self, ui: &mut Ui, display: &mut Display, state: State, ready: bool, colored: bool, reason: Option<&str>,
-        event: &mut impl FnMut(PanelEvent, &egui::Response)) {
-        let top = ui.cursor().top();
-        if ready { scales(ui, display, colored); }
-        if let Some(reason) = reason { ui.label(reason); }
-        ui.separator();
-        let gap = ui.spacing().item_spacing.x;
-        let link = state.enabled();
-        let text = state.text();
-        let check_w = check_width(ui, "EMG Colors");
-        let link_w = if link { width(ui, "Channels…") + gap } else { 0. };
-        let room = ui.available_width() - check_w - link_w - 2. * gap;
-        let one_line = width(ui, &text) <= room;
-        let status = |ui: &mut Ui| {
-            let color = if state == State::NoMuscles { NEEDED } else { ui.visuals().weak_text_color() };
-            ui.label(RichText::new(&text).color(color));
-        };
-        ui.horizontal(|ui| {
-            let usable = ready && state.enabled();
-            // A file that cannot be colored shows an empty box and keeps the saved choice.
-            let mut value = display.emg_colors && usable;
-            let check = ui.add_enabled(usable, egui::Checkbox::new(&mut value, "EMG Colors"));
-            if check.changed() {
-                event(PanelEvent::Display, &check);
-                display.emg_colors = value;
-                self.stretch_won = false;
-                if value {
-                    display.stretch = false;
-                    if state == State::NoMuscles { open_channels(&check, event); }
-                }
-            }
-            if one_line { status(ui); }
-            if link {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let link = ui.link(RichText::new("Channels…").color(LINK)).on_hover_text("Set the muscle and side of each EMG channel");
-                    if link.clicked() { open_channels(&link, event); }
-                });
-            }
-        });
-        if !one_line { status(ui); }
-        let height = ui.cursor().top() - top;
-        if (height - self.foot_height).abs() > 0.5 {
-            self.foot_height = height;
-            ui.ctx().request_repaint();
+fn emg_button(ui: &mut Ui, ready: bool, display: &mut Display, state: State, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
+    let usable = ready && state != State::Unusable;
+    // A file that cannot be colored shows it off and keeps the saved choice. Without a table a press opens it.
+    let on = display.emg_colors && usable && state != State::NoMuscles;
+    let button = ui.add_enabled(usable, egui::Button::new("EMG Colors").fill(if on { ON } else { OFF }));
+    if button.clicked() {
+        event(PanelEvent::Display, &button);
+        display.emg_colors = !on;
+        if display.emg_colors {
+            // A command can have colored the muscles by length.
+            display.stretch = false;
+            if state == State::NoMuscles { open_channels(&button, event); }
         }
     }
 }
@@ -268,90 +186,4 @@ impl Panel {
 fn open_channels(response: &egui::Response, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
     response.ctx.data_mut(|d| d.insert_temp(egui::Id::new(OPEN_CHANNELS), 3_u8));
     event(PanelEvent::Channels, response);
-}
-
-/// One swatch and its words.
-fn key(ui: &mut Ui, swatch: f32, text: &str, paint: impl FnOnce(&egui::Painter, egui::Rect)) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(swatch, 9.), egui::Sense::hover());
-        paint(ui.painter(), rect);
-        ui.label(text);
-    });
-}
-
-fn color32([r, g, b]: [f32; 3]) -> Color32 {
-    Color32::from_rgb((r * 255.).round() as u8, (g * 255.).round() as u8, (b * 255.).round() as u8)
-}
-
-/// The slanted lines of a muscle without a color.
-fn lines(ui: &mut Ui, swatch: f32, gray: [f32; 3], text: &str) {
-    key(ui, swatch, text, |painter, rect| {
-        painter.rect_filled(rect, 0., color32(gray));
-        let line = egui::Stroke::new(1., color32(gray.map(|c| c * 0.68)));
-        let clip = painter.with_clip_rect(rect);
-        let mut x = rect.left() - rect.height();
-        while x < rect.right() {
-            clip.line_segment([egui::pos2(x, rect.bottom()), egui::pos2(x + rect.height(), rect.top())], line);
-            x += 4.;
-        }
-    });
-}
-
-const EMG_SCALE: &str = "EMG 0 ~ 100 % (근육마다 이 파일의 최댓값)";
-const SPEED_SCALE: &str = "관절 속도 0 ~ 800 °/s, 가운데 400";
-
-fn scales(ui: &mut Ui, display: &Display, colored: bool) {
-    // Korean letters are wider on Windows, so the words themselves decide what fits.
-    let needed = [(colored, EMG_SCALE), (display.joint_bars, SPEED_SCALE)].iter().filter(|(on, _)| *on).map(|(_, text)| {
-        egui::WidgetText::from(*text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x
-    }).fold(0., f32::max);
-    let wide = ui.available_width() >= 96. + ui.spacing().item_spacing.x + needed.ceil();
-    let bar = if wide { 96. } else { 50. };
-    if colored {
-        key(ui, bar, if wide { EMG_SCALE } else { "0 ~ 파일 최댓값" }, |painter, rect| {
-            let mut mesh = egui::Mesh::default();
-            let steps = 24;
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let x = egui::lerp(rect.x_range(), t);
-                mesh.colored_vertex(egui::pos2(x, rect.top()), color32(muscle::color(t)));
-                mesh.colored_vertex(egui::pos2(x, rect.bottom()), color32(muscle::color(t)));
-                if i > 0 {
-                    let n = 2 * i;
-                    mesh.add_triangle(n - 2, n - 1, n);
-                    mesh.add_triangle(n - 1, n, n + 1);
-                }
-            }
-            painter.add(mesh);
-        });
-        if wide {
-            ui.horizontal(|ui| {
-                lines(ui, 42., muscle::UNMEASURED, "전극 없음");
-                ui.add_space(6.);
-                lines(ui, 42., muscle::GAP, "지금 값 없음");
-            });
-        } else { lines(ui, bar, muscle::UNMEASURED, "전극 없음"); }
-    }
-    if display.stretch {
-        ui.label("같은 날 static보다 길어진 근육");
-        ui.label("근활성도가 아닙니다. 다리만 칠합니다.");
-        key(ui, bar, "+4.5 % ~ +20 %", |painter, rect| for i in 0..12 {
-            let fraction = i as f32 / 11.;
-            let rgb = [125.-81.*fraction, 180.-66.*fraction, 250.-56.*fraction];
-            painter.rect_filled(egui::Rect::from_min_max(
-                egui::pos2(rect.left()+rect.width()*i as f32/12., rect.top()),
-                egui::pos2(rect.left()+rect.width()*(i+1) as f32/12., rect.bottom())),
-                0., Color32::from_rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8));
-        });
-    }
-    if display.joint_bars {
-        key(ui, bar, if wide { SPEED_SCALE } else { "0 ~ 800 °/s" }, |painter, rect| {
-            // The empty bar beside a joint (`anatomy/bars.rs`), with its mark at half.
-            let gray = egui::Stroke::new(1., Color32::from_rgb(163, 162, 154));
-            painter.rect(rect.shrink(0.5), 1.5, Color32::from_rgb(20, 20, 20), gray);
-            for (from, to) in [(rect.top(), rect.top() + 2.5), (rect.bottom() - 2.5, rect.bottom())] {
-                painter.vline(rect.center().x, from..=to, gray);
-            }
-        });
-    }
 }

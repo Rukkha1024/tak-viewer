@@ -14,15 +14,15 @@ fn review2_same_name_personal_row_wins_across_devices() {
     b.press("Everyone");
     b.press("L");
     assert_eq!(b.ids(None),one("soleus_l"));
-    // Both rows stay, the muscle has no value, and both tables of this person say so.
+    // Both rows stay, the muscle has no value, and its number is orange in both tables of this person.
     assert_eq!(b.bindings.twice([&small,&big].into_iter(),Some("AA")).into_iter().collect::<Vec<_>>(),["soleus_l"]);
-    assert!(b.says("For AA, Soleus L is on two devices and has no color. Clear one of the two."));
+    assert_eq!(b.numbers(theme::WARN), [0]);
     b.press("This person");
-    assert!(b.says("Soleus L is on two devices and has no color.") && b.says("on two devices"));
+    assert_eq!(b.numbers(theme::WARN), [0]);
     b.put_focus(0);
     b.key(Key::Delete);
     b.key(Key::Enter);
-    assert!(!b.says("on two devices"));
+    assert!(b.numbers(theme::WARN).is_empty());
     assert_eq!(b.ids(None),one("soleus_l"));
 }
 
@@ -91,7 +91,7 @@ fn review2_undo_reset_while_anonymous() {
     b.arrive();
     b.press("Everyone");
     let before=b.bindings.clone();
-    b.press("Reset for everyone");
+    b.press("Reset");
     b.open(2,None);
     b.bindings=before;
     b.frame(vec![]);
@@ -113,7 +113,7 @@ fn a_press_ends_where_it_began() {
     ];
     // With what the table shows before: own rows, or everyone's by choice.
     for (everyone, text, nth) in [(false, "L", 0), (false, "R", 0), (false, "L", 1), (false, "R", 1), (false, "Everyone", 0),
-        (false, "Back to everyone's table", 0), (true, "L", 0), (true, "L", 1), (true, "This person", 0), (true, "Reset for everyone", 0)] {
+        (false, "Reset", 0), (true, "L", 0), (true, "L", 1), (true, "This person", 0), (true, "Reset", 0)] {
         for (what, change) in &changes {
             let mut b = Bench::named();
             let mut swapped = signature("Box");
@@ -192,11 +192,11 @@ fn a_begun_text_ends_with_its_file() {
         b.write("sol");
         assert_eq!((&b.bindings, &b.names), (&before.0, &before.1), "short name {short_name}");
         assert!(crate::ui::key_focus::text_input_focused(&b.ctx), "hotkeys stay off");
-        assert!(b.says("Another table came on screen. Click a row to go on.") && !b.says("tib ant"));
+        assert!(b.held() && !b.says("tib ant") && !b.says("gas") && !b.says("sol"));
         assert!(!b.ctx.memory(|m| m.any_popup_open()), "the list went with its field");
         let row = b.at("Soleus", 0);
         b.click(row);
-        assert!(!b.says("Another table came on screen."));
+        assert!(!b.held());
         b.write("tib ant");
         b.key(Key::Enter);
         assert_eq!((b.ids(Some("BB")), b.ids(Some("AA"))), (one("tibialis_anterior_r"), one("soleus_r")));
@@ -257,11 +257,11 @@ fn v1_reset_then_edit_personal() {
     b.bindings.save(signature("Box"), Some("BB"), v1_assignment("l")).unwrap();
     b.arrive();
     b.press("Everyone");
-    assert!(b.says("1 person keeps rows of their own: BB."));
-    b.press("Reset for everyone");
+    b.press("Reset");
     assert_eq!(b.ids(None), vec![]);
     b.person = Some("BB".into());
-    assert!(b.says("A change is only for BB."));
+    b.frame(vec![]);
+    assert_eq!(b.owner(), Some(Owner::Person));
     let right = b.at("R", 0);
     b.click(right);
     assert_eq!((b.ids(Some("BB")), b.ids(Some("CC"))), (vec![(0, "soleus_r".to_string())], vec![]));
@@ -308,10 +308,9 @@ fn v1_device_change_discards_half_row() {
     b.arrive();
     b.write("sol");
     b.key(Key::Enter);
-    assert!(b.says("1 channel needs a side"));
+    assert_eq!(b.open_rows(), 1);
     b.devices[0].channels.swap(0, 1);
-    let out = b.frame(vec![]);
-    assert!(!words(&out).iter().any(|t| t.contains("1 channel needs a side")), "draft appeared after channel order changed");
+    assert_eq!(b.open_rows(), 0, "draft appeared after channel order changed");
 }
 
 #[test]
@@ -382,7 +381,7 @@ fn last3_keyboard() {
     b.write("sol");
     b.key(Key::Tab);
     b.key(Key::Enter);
-    assert!(b.ids(None).is_empty() && b.says("1 channel needs a side"));
+    assert!(b.ids(None).is_empty() && b.open_rows() == 1);
     b.put_focus(1);
     b.write("tib ant");
     b.open(2, Some("BB"));
@@ -428,7 +427,7 @@ fn last3_restore_default() {
     b.press("L");
     let at = b.at("L", 2);
     b.click(at);
-    b.press("Back to everyone's table");
+    b.press("Reset");
     assert_eq!(b.ids(Some("BB")), one("soleus_r"));
     b.put_focus(1);
     b.write("tib ant");
@@ -443,8 +442,7 @@ fn last3_extra_identical() {
     b.devices = vec![sig.clone(), sig.clone()];
     b.bindings.save(sig.clone(), None, v1_assignment("r")).unwrap();
     b.arrive();
-    let warned = b.says("Clear one of the two");
-    assert!(!warned && b.says("share one table"));
+    assert_eq!(b.numbers(theme::WARN), [0], "one table for both, so the muscle is on two devices");
     b.press("Box device");
     assert!(rects(&b.frame(vec![]), "Box device").len() <= 2);
     b.key(Key::Escape);
@@ -457,7 +455,7 @@ fn last3_extra_identical() {
     b.write("sol");
     b.key(Key::Enter);
     b.press("R");
-    assert!(b.says("share one table"));
+    assert_eq!(b.numbers(theme::WARN), [0]);
 }
 
 #[test]
@@ -477,9 +475,9 @@ fn last3_extra_follow() {
             .unwrap();
         b.arrive();
         b.press(side);
-        b.press("Back to everyone's table");
+        b.press("Reset");
         assert_eq!(b.ids(Some("AA")), b.ids(None));
-        assert!(b.says("All rows follow everyone's table."));
+        assert!(b.numbers(theme::ACCENT).is_empty());
         for _ in 0..4 {
             let _ = b.ctx.run(Default::default(), |_| {});
         }
@@ -605,6 +603,36 @@ impl Bench {
         self.bindings.get(&signature("Box"), person).iter().map(|a| (a.channel, a.structure_id.clone())).collect()
     }
 
+    /// Rows whose L and R are orange: the side is missing, nothing is saved.
+    fn open_rows(&mut self) -> usize {
+        let out = self.frame(vec![]);
+        let head = rects(&out, "Channel")[0].bottom();
+        let rows: BTreeSet<i32> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.stroke.color == theme::WARN && r.rect.top() > head => Some(r.rect.center().y.round() as i32),
+            _ => None,
+        }).collect();
+        rows.len()
+    }
+
+    /// Channels whose number has this color.
+    fn numbers(&mut self, color: Color32) -> Vec<usize> {
+        self.frame(vec![]).shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.sections[0].format.color == color => t.galley.text().parse().ok(),
+            _ => None,
+        }).collect()
+    }
+
+    /// Muscles in the open list.
+    fn listed(&mut self) -> Vec<String> {
+        let out = self.frame(vec![]);
+        let list = self.ctx.data(|d| d.get_temp::<Option<Id>>(table_id().with("list"))).flatten().expect("an open list");
+        let area = self.ctx.memory(|m| m.area_rect(list)).expect("the list is on screen");
+        texts(&out).into_iter().filter(|(text, at)| area.contains(at.center()) && targets::ALL.iter().any(|m| m.name == text)).map(|t| t.0).collect()
+    }
+
+    /// The keyboard is in the field that no one sees.
+    fn held(&self) -> bool { self.ctx.memory(|m| m.has_focus(table_id().with("held"))) }
+
     fn says(&mut self, text: &str) -> bool {
         let out = self.frame(vec![]);
         words(&out).iter().any(|t| t.contains(text))
@@ -667,8 +695,7 @@ fn sixteen_channels_by_keyboard() {
     assert_eq!(b.ids(Some("BB")), wanted, "the first table is everyone's, row by row");
     assert_eq!(b.bindings.0.len(), 1);
     assert!(keys <= 90, "{keys} keys");
-    assert!(b.says("Saved for every file from this device."));
-    assert_eq!(b.focus(), None);
+    assert_eq!((b.open_rows(), b.focus()), (0, None));
 }
 
 #[test]
@@ -680,9 +707,9 @@ fn a_fast_typist_loses_no_letter() {
     b.write("l");
     b.key(Key::Enter);
     assert_eq!(b.focus(), Some(3));
-    // Without a side nothing is saved, and the table says so.
+    // Without a side nothing is saved, and the rows show it.
     assert!(b.ids(None).is_empty());
-    assert!(b.says("3 channels need a side. Press L or R."));
+    assert_eq!(b.open_rows(), 3);
     let left = b.at("L", 0);
     b.click(left);
     assert_eq!(b.ids(None).iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["tibialis_anterior_l", "gastrocnemius_medial_l", "soleus_l"]);
@@ -701,21 +728,20 @@ fn a_short_name_never_decides_a_muscle() {
             b.key(Key::Enter);
             assert_eq!(b.focus(), Some(ch), "{typed}: Enter stays, nothing was chosen");
             b.key(Key::Tab);
-            assert!(b.says("Type a muscle name, then press Enter."), "{typed}: no muscle");
-            assert!(b.bindings.0.is_empty(), "{typed}");
+            assert!(b.bindings.0.is_empty() && b.open_rows() == 0, "{typed}: no muscle");
         }
     }
     b.put_focus(13);
     b.write("esc");
-    assert!(b.says("Not found. Type a name like tibialis."));
+    assert!(b.listed().is_empty());
     b.key(Key::Escape);
     // The Down key is a choice of the person, also after the short name.
     b.put_focus(3);
     b.write("sol");
-    assert!(b.says("Press the Down key to choose."));
+    assert_eq!(b.listed(), ["Soleus"]);
     b.key(Key::ArrowDown);
     b.key(Key::Enter);
-    assert!(b.says("1 channel needs a side. Press L or R."));
+    assert_eq!(b.open_rows(), 1);
 }
 
 #[test]
@@ -732,7 +758,7 @@ fn half_typed_names_and_escape_change_nothing() {
     assert_eq!((b.focus(), &b.bindings), (None, &before));
     b.put_focus(0);
     b.write("esc");
-    assert!(b.says("Not found. Type a name like tibialis."), "also in a row with a muscle");
+    assert!(b.listed().is_empty(), "also in a row with a muscle");
     b.key(Key::Escape);
     b.put_focus(0);
     b.write("tib");
@@ -749,15 +775,17 @@ fn half_typed_names_and_escape_change_nothing() {
     b.write("sol");
     b.key(Key::Tab);
     assert_eq!(b.ids(None), [(0, "soleus_r".to_owned())]);
-    // Every line of the list lies inside it, also the words for nothing found.
+    // Every line of the list lies inside it. Nothing found: an empty box one line high.
     for typed in ["xyz", "s", "erector"] {
         b.put_focus(0);
         b.write(typed);
         let out = b.frame(vec![]);
         let list = muscle_field(&b.ctx, 0).with("list");
         let list = b.ctx.memory(|m| m.area_rect(list)).unwrap();
-        let inside: Vec<_> = texts(&out).into_iter().filter(|(_, r)| list.contains(r.left_center())).collect();
-        assert!(!inside.is_empty() && inside.iter().all(|(_, r)| r.right() <= list.right()), "{typed}: {inside:?}");
+        let inside: Vec<_> = texts(&out).into_iter().filter(|(t, r)| !t.is_empty() && list.contains(r.left_center())).collect();
+        assert!(inside.iter().all(|(_, r)| r.right() <= list.right()), "{typed}: {inside:?}");
+        assert_eq!(inside.is_empty(), typed == "xyz", "{typed}: {inside:?}");
+        assert!(list.height() >= 20.0, "{typed}: {list:?}");
         b.key(Key::Escape);
     }
     // An emptied field clears the row and the device's table with it.
@@ -778,11 +806,16 @@ fn the_mouse_opens_the_whole_list_and_a_used_muscle_cannot_be_taken_twice() {
     b.write("sol");
     b.key(Key::Enter);
     b.write("sol");
-    assert!(b.says("on channel 0"));
+    let out = b.frame(vec![]);
+    let used = out.shapes.iter().rev().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Soleus" => Some(t.galley.job.sections[0].format.color),
+        _ => None,
+    });
+    assert_eq!(used, Some(theme::TEXT_DIM), "grey in the list");
     b.key(Key::Enter);
     assert_eq!((b.focus(), b.ids(None).len()), (Some(1), 1));
     b.key(Key::Escape);
-    let field = b.at("No muscle", 0);
+    let field = b.ctx.read_response(muscle_field(&b.ctx, 1)).unwrap().rect.center();
     b.click(field);
     let line = b.at("Vastus lateralis", 0);
     b.click(line);
@@ -813,12 +846,11 @@ fn the_choice_at_the_top_says_whose_table_it_is() {
     let mut b = Bench::new();
     b.arrive();
     assert_eq!(b.owner(), Some(Owner::Everyone), "the first table is everyone's");
-    assert!(b.says("A change is for everyone, in every file from this device."));
     b.press("R");
     b.put_focus(0);
     b.write("sol");
     b.key(Key::Enter);
-    assert!(b.says("Saved for every file from this device."));
+    assert_eq!((b.ids(None), b.open_rows()), (one("soleus_r"), 0));
     // Still the first table, in another file of the same person and after Settings was closed for a while.
     b.open(2, Some("AA"));
     assert_eq!(b.owner(), Some(Owner::Everyone));
@@ -828,13 +860,13 @@ fn the_choice_at_the_top_says_whose_table_it_is() {
 
     b.open(3, Some("BB"));
     assert_eq!(b.owner(), Some(Owner::Person));
-    assert!(b.says("A change is only for BB. Short names are for everyone.") && b.says("All rows follow everyone's table."));
+    assert!(b.numbers(theme::ACCENT).is_empty());
     b.press("L");
     assert_eq!((b.ids(Some("AA")), b.ids(Some("BB")), b.ids(None)), (one("soleus_r"), one("soleus_l"), one("soleus_r")));
-    assert!(b.says("1 row is only for BB, with a blue number. The others follow everyone's table."));
+    assert_eq!(b.numbers(theme::ACCENT), [0], "the row of this person is blue");
     // The choice shows the other table, and a change goes to what is shown.
     b.press("Everyone");
-    assert!(b.says("A change is for everyone. 1 person keeps rows of their own: BB."));
+    assert!(b.numbers(theme::ACCENT).is_empty());
     b.put_focus(1);
     b.write("tib ant");
     b.key(Key::Enter);
@@ -852,7 +884,7 @@ fn the_choice_at_the_top_says_whose_table_it_is() {
     b.frame(vec![]);
     assert_eq!(b.owner(), Some(Owner::Person), "and Settings opened again");
     b.open(3, Some("BB"));
-    b.press("Back to everyone's table");
+    b.press("Reset");
     assert_eq!((b.ids(Some("BB")), b.bindings.people(&signature("Box")).count()), (b.ids(None), 0));
 }
 
@@ -881,7 +913,7 @@ fn a_cleared_row_is_only_that_persons() {
     b.key(Key::Delete);
     b.key(Key::Enter);
     assert_eq!((b.ids(Some("AA")), b.ids(None)), (vec![], one("soleus_r")));
-    assert!(b.says("1 row is only for AA"));
+    assert_eq!(b.numbers(theme::ACCENT), [0]);
     b.put_focus(0);
     b.write("sol");
     b.key(Key::Enter);
@@ -896,12 +928,14 @@ fn a_file_without_a_person_code_changes_nothing_by_itself() {
     b.bindings.save(signature("Box"), None, v1_assignment("r")).unwrap();
     b.open(1, None);
     assert_eq!(b.owner(), None);
-    assert!(b.says("Press Everyone to change the table.") && b.says("Soleus"));
+    assert!(b.says("Soleus") && !b.says("Reset"));
+    assert_eq!(b.numbers(theme::TEXT_DIM).len(), 16, "grey rows");
     let before = b.bindings.clone();
     for text in ["L", "This person", "Soleus"] { b.press(text); }
     b.frame(vec![Event::Text("tib".into()), press(Key::Enter)]);
     assert_eq!((b.owner(), &b.bindings), (None, &before));
     b.press("Everyone");
+    assert!(b.numbers(theme::TEXT_DIM).is_empty());
     b.press("L");
     assert_eq!(b.ids(None), one("soleus_l"));
     // Two such files may be two people, so the first table ends with the first of them.
@@ -924,16 +958,15 @@ fn unfinished_rows_stay_with_their_person_and_table() {
     b.arrive();
     b.write("sol");
     b.key(Key::Enter);
-    let open = "1 channel needs a side";
-    assert!(b.says(open));
+    assert_eq!(b.open_rows(), 1);
     b.press("This person");
-    assert!(!b.says(open), "it was begun for everyone");
+    assert_eq!(b.open_rows(), 0, "it was begun for everyone");
     b.open(2, Some("BB"));
-    assert!(!b.says(open));
+    assert_eq!(b.open_rows(), 0);
     b.press("R");
     assert!(b.bindings.0.is_empty());
     b.open(1, Some("AA"));
-    assert!(b.says(open));
+    assert_eq!(b.open_rows(), 1);
 }
 
 #[test]
@@ -992,7 +1025,8 @@ fn short_names_are_for_everyone_and_other_devices_keep_their_muscles() {
     assert_eq!(b.ctx.memory(|m| m.focused()), Some(name_field(&b.ctx, 1)), "Enter goes to the next name");
     b.put_focus(1);
     b.write("tib ant");
-    assert!(b.says("on another device"));
+    b.key(Key::Enter);
+    assert_eq!(b.bindings, before, "it is on the other device of this file");
 }
 
 #[test]
@@ -1007,11 +1041,11 @@ fn the_table_fits_its_window_and_cuts_no_name() {
     let total = WIDTHS.iter().sum::<f32>() + GAP * 3.0 + 4.0;
     assert!(total <= WIDTH, "{total}");
     let combo = rects(&out, "Box device")[0];
-    assert!(combo.right() + 20.0 < rects(&out, "Table for")[0].left());
+    assert!(combo.right() + 20.0 < rects(&out, "Everyone")[0].left());
     // Every line stays one line, and no words touch.
     let of = |id: &str| vec![Assignment { channel: 3, structure_id: id.into() }];
     for who in ["BB", "CC", "DD", "EE"] { b.bindings.save(signature("Box"), Some(who), of("soleus_l")).unwrap(); }
-    for (person, owner) in [(Some("BB"), "This person"), (Some("BB"), "Everyone"), (None, "Table for"), (None, "Everyone")] {
+    for (person, owner) in [(Some("BB"), "This person"), (Some("BB"), "Everyone"), (None, "Channels"), (None, "Everyone")] {
         b.open(1 + usize::from(person.is_none()), person);
         b.press(owner);
         let all = texts(&b.frame(vec![]));
@@ -1023,5 +1057,139 @@ fn the_table_fits_its_window_and_cuts_no_name() {
             }
         }
     }
-    assert!(b.says("A change is for everyone. 4 people keep rows of their own: BB, CC, DD and 1 more."));
+}
+
+/// BB has the left soleus in channel 0. Later everyone's table got it in channel 1, which BB does not see.
+fn with_a_hidden_row() -> Bench {
+    let mut b = Bench::new();
+    b.bindings.save(signature("Box"), Some("BB"), v1_assignment("l")).unwrap();
+    b.bindings.save(signature("Box"), None, vec![Assignment { channel: 1, structure_id: "soleus_l".into() },
+        Assignment { channel: 2, structure_id: "tibialis_anterior_r".into() }]).unwrap();
+    b.open(2, Some("BB"));
+    assert_eq!(b.owner(), Some(Owner::Person));
+    b.bb([Some("soleus_l"), None]);
+    b
+}
+
+impl Bench {
+    /// Channels 0 and 1 of BB, saved and on screen. Channel 2 and everyone's table are as before.
+    fn bb(&mut self, wanted: [Option<&str>; 2]) {
+        let rows: Vec<_> = [wanted[0], wanted[1], Some("tibialis_anterior_r")].into_iter().enumerate()
+            .filter_map(|(ch, id)| Some((ch, id?.to_owned()))).collect();
+        assert_eq!(self.ids(Some("BB")), rows);
+        assert_eq!(self.ids(None), [(1, "soleus_l".to_owned()), (2, "tibialis_anterior_r".to_owned())]);
+        let out = self.frame(vec![]);
+        for name in ["Soleus", "Gluteus maximus", "Tibialis anterior"] {
+            let id = targets::ALL.iter().find(|m| m.name == name).unwrap().id;
+            assert_eq!(rects(&out, name).len(), rows.iter().filter(|r| r.1.starts_with(id)).count(), "{name}");
+        }
+        assert_eq!(self.open_rows(), 0);
+    }
+}
+
+#[test]
+fn the_head_letter_brings_no_hidden_row_back() {
+    let mut b = with_a_hidden_row();
+    b.press("R");
+    b.bb([Some("soleus_r"), None]);
+    b.press("L");
+    assert_eq!(b.ids(Some("BB")), [(0, "soleus_l".to_owned()), (2, "tibialis_anterior_l".to_owned())]);
+}
+
+#[test]
+fn the_letter_of_a_row_brings_no_hidden_row_back() {
+    let mut b = with_a_hidden_row();
+    let right = b.at("R", 1);
+    b.click(right);
+    b.bb([Some("soleus_r"), None]);
+    let left = b.at("L", 1);
+    b.click(left);
+    b.bb([Some("soleus_l"), None]);
+}
+
+#[test]
+fn another_muscle_brings_no_hidden_row_back() {
+    let mut b = with_a_hidden_row();
+    b.put_focus(0);
+    b.write("gluteus max");
+    b.key(Key::Enter);
+    b.bb([Some("gluteus_maximus_l"), None]);
+}
+
+#[test]
+fn a_cleared_row_brings_no_hidden_row_back() {
+    let mut b = with_a_hidden_row();
+    b.put_focus(0);
+    b.key(Key::Delete);
+    b.key(Key::Enter);
+    b.bb([None, None]);
+}
+
+#[test]
+fn reset_of_a_person_brings_everyones_rows_back() {
+    let mut b = with_a_hidden_row();
+    b.press("R");
+    b.press("Reset");
+    b.bb([None, Some("soleus_l")]);
+    assert_eq!(b.bindings.people(&signature("Box")).count(), 0);
+}
+
+/// Names, numbers and controls only, and nothing more while the pointer rests on any of them.
+#[test]
+fn no_state_of_the_table_explains_itself() {
+    let check = |b: &mut Bench, what: &str, typed: &str| {
+        let known = |text: &str| ["Channels", "Everyone", "This person", "Channel", "Short name", "Muscle", "L", "R", "Reset", "Clear"].contains(&text)
+            || text.parse::<usize>().is_ok() || text.is_empty() || text == typed || text.starts_with("Box device") || SAMPLE.iter().any(|l| l.0 == text)
+            || targets::ALL.iter().any(|m| [m.name, m.group].contains(&text));
+        let shown = texts(&b.frame(vec![]));
+        for (text, at) in &shown { assert!(known(text), "{what}: {text} at {at:?}"); }
+        if !typed.is_empty() { return; }
+        // One of each kind is enough: every row has the same.
+        let mut seen = BTreeSet::new();
+        for (text, at) in shown.iter().filter(|(text, _)| seen.insert(if text.parse::<usize>().is_ok() { "0".to_owned() } else { text.clone() })) {
+            b.frame(vec![Event::PointerMoved(at.center() + vec2(1.0, 0.0))]);
+            b.frame(vec![Event::PointerMoved(at.center())]);
+            for _ in 0..60 { b.frame(vec![]); }
+            assert_eq!(texts(&b.frame(vec![])).len(), shown.len(), "{what}: hover over {text}");
+        }
+        b.frame(vec![Event::PointerGone]);
+    };
+    let mut b = Bench::named();
+    b.frame(vec![]);
+    check(&mut b, "empty", "");
+    b.put_focus(0);
+    for typed in ["sol", "xyz"] {
+        b.write(typed);
+        check(&mut b, "the list", typed);
+        b.key(Key::Escape);
+        b.put_focus(0);
+    }
+    b.write("sol");
+    b.key(Key::Enter);
+    b.write("tib ant");
+    b.key(Key::Enter);
+    b.click(egui::pos2(600.0, 690.0));
+    assert_eq!(b.open_rows(), 2);
+    check(&mut b, "no side yet", "");
+    b.press("R");
+    check(&mut b, "saved", "");
+    b.open(2, Some("BB"));
+    b.press("L");
+    assert_eq!(b.numbers(theme::ACCENT), [0, 1]);
+    check(&mut b, "rows of one person", "");
+    b.open(3, None);
+    check(&mut b, "no person code", "");
+    b.devices.push(signature("Box"));
+    b.open(1, Some("AA"));
+    assert_eq!(b.numbers(theme::WARN), [0, 1]);
+    check(&mut b, "two devices", "");
+    b.put_focus(4);
+    b.write("vas");
+    b.open(2, Some("BB"));
+    assert!(b.held());
+    check(&mut b, "a begun text of another file", "");
+    b.devices.clear();
+    b.names.clear();
+    b.frame(vec![]);
+    assert_eq!(texts(&b.frame(vec![])).into_iter().map(|t| t.0).filter(|t| !t.is_empty()).collect::<Vec<_>>(), ["Channels"]);
 }

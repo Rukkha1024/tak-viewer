@@ -53,6 +53,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Input | Action |
 |---|---|
 | Left click / Ctrl+click / Shift+click | Select / toggle / add marker. Plain blank click clears. |
+| Click / Ctrl+click a muscle | Choose it alone, again clears / add or remove it. Esc clears |
 | 3D Alt+click | Inspect one marker without QuickLabel or plate picking. |
 | 3D Ctrl+A | Select visible markers in the last-clicked 3D view at its current frame. |
 | `View → Distance / Angle` | Toggle the readout for two or three selected markers. Select the angle vertex second. |
@@ -155,7 +156,7 @@ Use `tak_viewer.exe --headless --screenshot OUT.png --frame N --anatomy --anatom
 
 `--anatomy-hide external_oblique,erector_spinae_l` hides both external obliques and the left erector spinae for capture. Separate atlas IDs with commas. Omit `_l` or `_r` for both sides.
 
-`--anatomy-panel` opens the Anatomy tab. `--anatomy-layers muscles,bones,connective,head` sets visible layers (use `none` for all off). `--anatomy-xray` and `--anatomy-stretch` set the two display modes. `--anatomy-pick STRUCTURE_ID` selects that side, `--anatomy-search TEXT` fills the search and `--anatomy-expand GROUP` opens a group. `--anatomy-joint REFERENCE,MOVING` tints bones by atlas joint name. `--anatomy-about` opens the credits and `--anatomy-view-menu` opens the View menu.
+`--anatomy-panel` opens the Anatomy tab. `--anatomy-layers muscles,bones,connective,head` sets visible layers (use `none` for all off). `--anatomy-xray` makes the body transparent. `--anatomy-stretch` colors leg muscles longer than in the static blue. The window has no button for it. `--anatomy-pick IDS` chooses muscles, several with commas. Omit `_l` or `_r` for both sides. An unknown name here or in `--anatomy-hide IDS` ends the command before any file opens. `--anatomy-search TEXT` fills the search and `--anatomy-expand GROUP` opens a group. `--anatomy-joint REFERENCE,MOVING` tints bones by atlas joint name. `--anatomy-about` opens the credits and `--anatomy-view-menu` opens the View menu.
 
 ### Show named files in a window
 

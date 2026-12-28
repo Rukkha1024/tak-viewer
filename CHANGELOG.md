@@ -1,5 +1,21 @@
 # 변경 사항
 
+## v0.139.0 — 2026-12-28
+
+- Choose several muscles at once in the Anatomy panel. Every row has a box for left and one for right. Bones in the middle have one box. Click a name for both sides.
+- Ctrl+click a muscle on the body to add it or take it away. A plain click chooses that muscle alone. A second click or Esc clears the choice.
+- Chosen muscles and checked boxes are blue, no longer red. A dash in a box means that a part of the group is chosen.
+- EMG Colors is a button beside Joint Bars, Channels… stands at the head of the list. Without a channel table a click on it opens the table.
+- The Anatomy panel, the body in the 3D view and the Channels table show names, numbers and controls only. All sentences, hints and explaining hover texts are gone. A name that is cut still shows whole when you point at it. Without a fitting static the panel is grey and offers Pick Static….
+- Channels table: orange L and R mean that the side is missing and the row is not saved yet. A blue number is a row of this person only. An orange number is a muscle on two devices, in the panel it has an orange dash. One Reset stands under the rows, for the table that is lit above them.
+- Channels table, This person: changing or clearing a muscle, or pressing L or R, no longer lets a row of everyone's table come back that this person's own row had hidden. It stays empty with a blue number. Reset brings everyone's rows back.
+- The Stretch button, its colors and the color legends are gone from the window. Commands still give muscle lengths, `--anatomy-stretch` still draws them.
+- Watch shows the Anatomy list as it was while you recorded: chosen muscles, search, open groups and scroll place. In older recordings it opens the groups that hold a chosen muscle.
+- The name beside the pointer is the one of the bone or muscle you chose. The sacrum alone no longer reads Pelvis.
+- In commands `--anatomy-pick` and `--set pick=` take several muscles, separated by commas. `pick=none` clears them. `--state` lists them in `pick_ids` and says in `checks` how much of each row is chosen.
+- A picture command with an unknown name in `--anatomy-pick` or `--anatomy-hide` ends with an error and writes no picture.
+- The checks of the marker names, no longer in the panel, come with the commands: `notes` and `lower_only` in the `anatomy pose` line, `anatomy_notes`, `anatomy_lower_only` and `anatomy_activity_error` in `--state`.
+
 ## v0.138.1 — 2026-12-28
 
 - You can delete a recording while several files are converted or while Progress is saved. The other work goes on, and the recording leaves the file as soon as it is free.

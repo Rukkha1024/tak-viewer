@@ -2,6 +2,7 @@
 mod cpu;
 pub(crate) mod bars;
 mod muscle;
+pub(crate) mod notes;
 pub(crate) mod driver;
 pub(crate) mod panel;
 mod gpu;
@@ -61,7 +62,6 @@ pub struct Frame {
     pub mode: Mode,
     pub layer_visible: [bool; 4],
     pub lower_only: bool,
-    pub row_values: Arc<[[Option<f32>; 2]]>,
     /// Stretch intensity before copying it to surface fascia.
     pub direct_stretch: Arc<[f32]>,
 }
@@ -94,7 +94,6 @@ impl Frame {
             mode: Mode::Solid,
             layer_visible: [true; 4],
             lower_only: false,
-            row_values: Arc::from([]),
             direct_stretch: Arc::from([]),
         }
     }
@@ -290,7 +289,7 @@ pub struct SceneFrame {
     pub pick_name: Option<String>,
 }
 
-pub(crate) type Decoration = Option<(panel::Display, Option<panel::Pick>, Option<panel::JointFocus>,
+pub(crate) type Decoration = Option<(panel::Display, panel::Chosen, Option<panel::JointFocus>,
     crate::model::activity::Generation)>;
 pub(crate) use cpu::{nearby, Status};
 #[cfg(windows)]

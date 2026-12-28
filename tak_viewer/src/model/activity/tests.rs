@@ -94,8 +94,41 @@ fn a_muscle_is_measured_once_also_when_everyones_table_moves_it() {
     saved.save(device.clone(), None, electrodes(&[(0, "soleus_r"), (1, "soleus_l")])).unwrap();
     assert_eq!(saved.get(&device, Some("BB")), electrodes(&[(0, "soleus_l")]), "their own row says where it is");
     saved.save(device.clone(), Some("BB"), electrodes(&[(0, "gluteus_maximus_l")])).unwrap();
-    assert_eq!(saved.get(&device, Some("BB")), electrodes(&[(0, "gluteus_maximus_l"), (1, "soleus_l")]));
-    assert_eq!(saved.own(&device, "BB").unwrap().len(), 1, "a row that was not touched is not theirs");
+    assert_eq!(saved.get(&device, Some("BB")), electrodes(&[(0, "gluteus_maximus_l")]), "nothing comes back unseen");
+    assert_eq!(saved.own(&device, "BB").unwrap(), &BTreeMap::from([(0, Some("gluteus_maximus_l".into())), (1, None)]));
+    assert_eq!(saved.get(&device, None), electrodes(&[(0, "soleus_r"), (1, "soleus_l")]));
+}
+
+/// The table after a change is the one that was on screen, whatever the rows of others hid before. Many random steps.
+#[test]
+fn a_saved_table_is_the_one_on_screen() {
+    let device = box_of(5);
+    let ids = ["soleus_l", "soleus_r", "tibialis_anterior_l", "tibialis_anterior_r", "gluteus_maximus_l"];
+    let mut state = 1_u64;
+    let mut random = |n: usize| { state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (state >> 33) as usize % n };
+    let mut saved = Bindings::default();
+    let people = [None, Some("BB"), Some("CC")];
+    let mut hidden = 0;
+    for step in 0..5_000 {
+        let who = people[random(3)];
+        let mut rows = saved.get(&device, who);
+        let channel = random(5);
+        rows.retain(|r| r.channel != channel);
+        let id = ids[random(5)];
+        if random(4) > 0 && !rows.iter().any(|r| r.structure_id == id) {
+            rows.push(Assignment { channel, structure_id: id.into() });
+            rows.sort_by_key(|r| r.channel);
+        }
+        let others: Vec<_> = people.iter().filter(|p| **p != who && who.is_some()).map(|p| (*p, saved.get(&device, *p))).collect();
+        saved.save(device.clone(), who, rows.clone()).unwrap();
+        assert_eq!(saved.get(&device, who), rows, "step {step}, {who:?}");
+        for (person, before) in others { assert_eq!(saved.get(&device, person), before, "step {step}, {person:?}"); }
+        saved = ron::from_str(&ron::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(saved.get(&device, who), rows);
+        hidden += usize::from(saved.0.iter().any(|b| b.people.values().any(|own| own.values().flatten().any(|id| b.everyone.iter()
+            .any(|(ch, other)| other == id && !own.contains_key(ch))))));
+    }
+    assert!(hidden > 200, "{hidden} steps had a hidden row");
 }
 
 /// An unreleased branch wrote another form. It is dropped, and never the other settings with it.
