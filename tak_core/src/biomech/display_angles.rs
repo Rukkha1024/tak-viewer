@@ -88,8 +88,8 @@ pub fn display_angles(
     calibration: &Calibration,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Result<DisplayAngles, Unavailable>> {
-    let result = track(take, selected, scale, calibration, cancelled, |model| {
-        Some((angles::compute_display(model, cancelled, |_, _, _, _| {})?, ()))
+    let result = track(take, selected, scale, calibration, false, cancelled, |model| {
+        Some((angles::compute_display(model, cancelled, None)?, ()))
     })?;
     Some(result.map(|(angles, ())| angles))
 }
@@ -103,11 +103,9 @@ pub fn display_angles_with_speeds(
     calibration: &Calibration,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Result<(DisplayAngles, TurnSpeeds), Unavailable>> {
-    track(take, selected, scale, calibration, cancelled, |model| {
+    track(take, selected, scale, calibration, true, cancelled, |model| {
         let mut speeds = Collector::new(model.clock, model.frame_count());
-        let angles = angles::compute_display(model, cancelled, |index, side, joint, rotation| {
-            speeds.push(index, side, joint, rotation);
-        })?;
+        let angles = angles::compute_display(model, cancelled, Some(&mut speeds))?;
         Some((angles, speeds.finish()))
     })
 }
@@ -117,6 +115,7 @@ fn track<T>(
     selected: Option<Uid>,
     scale: f32,
     calibration: &Calibration,
+    bars: bool,
     cancelled: &dyn Fn() -> bool,
     compute: impl FnOnce(&TrackedModel<'_>) -> Option<(angles::AngleOutput, T)>,
 ) -> Option<Result<(DisplayAngles, T), Unavailable>> {
@@ -125,7 +124,7 @@ fn track<T>(
         Err(reason) => return Some(Err(reason)),
     };
     let take = metres(take, scale);
-    let model = match WalkingMarkers::new(&take, &inputs).track_angles(&calibration.0, cancelled) {
+    let model = match WalkingMarkers::new(&take, &inputs).track_angles(&calibration.0, bars, cancelled) {
         Ok(model) => model,
         Err(_) if cancelled() => return None,
         Err(_) => return Some(Err(Unavailable::Markers)),

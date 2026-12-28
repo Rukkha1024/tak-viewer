@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.149.0 — 2026-12-28
+
+- See Neck and Trunk with both legs in Joint Bars. All eight bars fill at 800 degrees/s. A missing value hides the entire bar until it returns. Zero stays visible.
+- Read Trunk and Neck in the activity numbers. Replay uses the same switch as before.
+
 ## v0.148.0 — 2026-12-28
 
 - See which markers the gap summary leaves out and how to list every gap. Find device names, shortcuts you can change and free marker names.

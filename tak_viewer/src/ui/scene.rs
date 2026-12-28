@@ -609,10 +609,12 @@ pub(crate) fn show_response(
         }
     });
     out.body_drawn = anatomy.is_some();
+    let mut projected = if own { project_markers(&view, data, frame, opts, selected) } else { Vec::new() };
     if opts.anatomy_display.joint_bars {
         if let Some(scene) = anatomy.filter(|s| s.decoration.as_ref().is_some_and(|d| d.2.is_none())) {
             let _span = crate::platform::bench_timing::span("scene.joint_bars");
-            crate::anatomy::bars::paint(&painter, &view, rect, scene);
+            crate::anatomy::bars::paint(&painter, &view, rect, scene, response.id,
+                projected.iter().map(|m| (m.pos, m.radius)));
         }
     }
     let stick_opacity = if anatomy.is_some() { 0.35 } else { 1. };
@@ -649,7 +651,6 @@ pub(crate) fn show_response(
         }
     }
 
-    let mut projected = if own { project_markers(&view, data, frame, opts, selected) } else { Vec::new() };
     projected.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
     let mut ball = if let Some(ComFrame::Position { center, floor_y }) = com {
         let ball = com_ball(&view, center);

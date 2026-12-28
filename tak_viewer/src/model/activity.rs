@@ -8,7 +8,7 @@ pub(crate) mod targets;
 #[cfg(test)]
 mod tests;
 
-pub const JOINTS: [&str; 6] = ["LHip", "LKnee", "LAnkle", "RHip", "RKnee", "RAnkle"];
+pub const JOINTS: [&str; 8] = ["LHip", "LKnee", "LAnkle", "RHip", "RKnee", "RAnkle", "Trunk", "Neck"];
 
 pub type Speeds = tak_core::biomech::turn_speed::TurnSpeeds;
 
@@ -283,7 +283,9 @@ pub use tak_core::anatomy::back::Strength;
 #[derive(Clone, Debug)]
 pub struct Activity {
     pub generation: Generation,
-    pub speeds: [f32; 6],
+    pub speeds: [f32; 8],
+    /// Trunk then neck in file coordinates, metres.
+    pub anchors: [[f32; 3]; 2],
     pub strengths: Arc<[Strength]>,
     /// Left then right. Each side holds L4, T10, C4 in ascending order.
     pub places: [[Strength; 3]; 2],
@@ -295,7 +297,7 @@ pub struct Activity {
 
 impl Default for Activity {
     fn default() -> Self {
-        Self { generation: Generation::default(), speeds: [f32::NAN; 6], strengths: Arc::from([]),
+        Self { generation: Generation::default(), speeds: [f32::NAN; 8], anchors: [[f32::NAN; 3]; 2], strengths: Arc::from([]),
             places: Default::default(), pending: false, error: None, twice: Default::default() }
     }
 }

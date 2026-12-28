@@ -58,7 +58,11 @@ fn activity_numbers_from_synthetic_take_and_reread_protection() {
     let (record, still, map, output) = (synthetic("record"), synthetic("stance"),
         dir.join("map.json"), dir.join("values.jsonl"));
     let values: Vec<_> = (0..300).map(|i| (i as f32 * 2.7).sin()).collect();
-    write_with_emg(&record, 0, &values, sample_full_body_tak(300, |marker, _| Some(standing_marker(marker, 0.))));
+    write_with_emg(&record, 0, &values, sample_full_body_tak(300, |marker, frame| {
+        let gap = (frame == 150 && matches!(marker, "LFHD" | "LBHD"))
+            || ((200..=210).contains(&frame) && matches!(marker, "C7" | "CLAV"));
+        (!gap).then(|| standing_marker(marker, 0.))
+    }));
     write_with_emg(&still, 0, &[0.; 20], sample_full_body_static());
     std::fs::write(&map, r#"[{"device":0,"assignments":[{"channel":0,"structure_id":"soleus_r","short_name":"SOL"}]}]"#).unwrap();
     let owned = |p: &Path| p.to_string_lossy().into_owned();
@@ -71,7 +75,17 @@ fn activity_numbers_from_synthetic_take_and_reread_protection() {
     assert_eq!(rows[0]["frame"], 0);
     assert_eq!(rows[299]["frame"], 299);
     assert!(rows[0]["turnSpeed"]["LHip"].is_null());
-    assert_eq!(rows[100]["turnSpeed"].as_object().unwrap().len(), 6);
+    for id in ["Trunk", "Neck"] {
+        assert!(rows[0]["turnSpeed"][id].is_null());
+        assert!(rows[100]["turnSpeed"][id].as_f64().unwrap() < 0.001);
+        assert!(rows[205]["turnSpeed"][id].is_null());
+    }
+    for (frame, count) in [(100, 8), (150, 7), (156, 8), (205, 6), (216, 8)] {
+        let joints = rows[frame]["turnSpeed"].as_object().unwrap();
+        assert_eq!(joints.len(), 8);
+        assert_eq!(joints.values().filter(|v| v.is_number()).count(), count);
+    }
+    assert!(rows[150]["turnSpeed"]["Neck"].is_null());
     assert!(rows[100]["turnSpeed"]["RKnee"].as_f64().unwrap() < 0.001);
     assert!(rows[100]["emgOfMaxSmooth"]["soleus_r"].is_number());
     assert!(rows[100]["emgOfMaxSmooth"].get("soleus_l").is_none());
@@ -100,7 +114,7 @@ fn activity_numbers_from_synthetic_take_and_reread_protection() {
     let input = TakViewerApp::angle_input(&app.views[0], &app.marker_ui[0], true).unwrap();
     let model = tak_core::anatomy::Model::bundled().unwrap();
     let catalog = crate::anatomy::panel::Catalog::new(&model);
-    for frame in [100, 230, 0] {
+    for frame in [100, 150, 156, 205, 216, 230, 0] {
         let values = app.angles.speeds(0, &input, frame).unwrap().unwrap().1;
         let signal = app.anatomy.signals.snapshot(frame, &model, &catalog);
         let r = rows[frame as usize]["emgOfMaxSmooth"]["soleus_r"].as_f64().unwrap() as f32;

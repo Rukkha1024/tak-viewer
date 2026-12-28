@@ -4,6 +4,7 @@ use super::inputs::{SampleClock, Series, VariableResult};
 use super::model::geometry::V;
 use super::model::{Side, TrackedModel};
 use super::registry::{AngleJoint, ComputeKey, VariableSpec, VARIABLES};
+use super::turn_speed::Collector;
 
 mod geometry;
 pub(crate) use geometry::unavailable_geometry;
@@ -88,7 +89,7 @@ pub(crate) fn compute_with_geometry(
     model: &TrackedModel<'_>,
     selected: &[&VariableSpec],
 ) -> AngleOutput {
-    compute::<false>(model, selected, || false, |_, _, _, _| {})
+    compute::<false>(model, selected, || false, None)
         .expect("uninterruptible angle calculation")
 }
 
@@ -96,17 +97,17 @@ pub(crate) fn compute_with_geometry(
 pub(super) fn compute_display(
     model: &TrackedModel<'_>,
     cancelled: &dyn Fn() -> bool,
-    observe: impl FnMut(usize, Side, AngleJoint, Option<Rotation>),
+    speeds: Option<&mut Collector>,
 ) -> Option<AngleOutput> {
-    compute::<true>(model, &[], cancelled, observe)
+    compute::<true>(model, &[], cancelled, speeds)
 }
 
-/// The empty callback compiles away for curve-only and geometry callers.
+/// Collect relative rotations alongside the curves only for Joint Bars.
 fn compute<const DISPLAY: bool>(
     model: &TrackedModel<'_>,
     selected: &[&VariableSpec],
     cancelled: impl Fn() -> bool,
-    mut observe: impl FnMut(usize, Side, AngleJoint, Option<Rotation>),
+    mut speeds: Option<&mut Collector>,
 ) -> Option<AngleOutput> {
     let clock = model.clock;
     let count = model.frame_count();
@@ -139,20 +140,22 @@ fn compute<const DISPLAY: bool>(
             return None;
         }
         let mut valid = 0;
+        if let Some(collector) = speeds.as_deref_mut() {
+            collector.upper(model, index);
+        }
         for (output, side, joint) in &mut outputs {
             if let Ok(series) = &mut output.series {
                 let (moving, reference) = joint.segments(*side);
                 let poses = model
                     .angle_pose(reference, index)
                     .zip(model.angle_pose(moving, index));
-                let raw = if let Some((reference, moving)) = poses {
-                    let r = relative_rotation(reference.axes_lab.map(V), moving.axes_lab.map(V));
-                    observe(index, *side, *joint, Some(r));
-                    Some(degrees(r))
-                } else {
-                    observe(index, *side, *joint, None);
-                    None
-                };
+                let rotation = poses.map(|(reference, moving)| {
+                    relative_rotation(reference.axes_lab.map(V), moving.axes_lab.map(V))
+                });
+                if let Some(collector) = speeds.as_deref_mut() {
+                    collector.push(index, *side, *joint, rotation);
+                }
+                let raw = rotation.map(degrees);
                 if DISPLAY {
                     append_public(&mut series.public, *side, *joint, raw);
                 } else {

@@ -1,4 +1,4 @@
-//! Screen-parallel gauges beside the leg joints. A bar fills with how fast its joint turns.
+//! Screen-parallel gauges beside the legs, trunk and neck.
 //! Placement tests compare the bars with reference positions for a synthetic walk.
 use super::{egui, Model, Pose, Rect, SceneFrame, Vec3, View};
 use crate::model::activity::JOINTS;
@@ -27,9 +27,9 @@ const WORD: Color32 = Color32::from_rgb(0xcf, 0xcd, 0xc3);
 const BACK: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
 
 /// Points on screen.
-struct Size { long: f32, thick: f32, gap: f32, apart: f32, dot: f32, none: f32, word: f32, lift: f32, named: bool }
-const LARGE: Size = Size { long: 124., thick: 12., gap: 14., apart: 40., dot: 3.2, none: 14., word: 13., lift: 7., named: true };
-const SMALL: Size = Size { long: 50., thick: 7., gap: 7., apart: 14., dot: 2.2, none: 11., word: 11., lift: 4., named: false };
+struct Size { long: f32, thick: f32, gap: f32, apart: f32, dot: f32, word: f32, lift: f32, named: bool }
+const LARGE: Size = Size { long: 124., thick: 12., gap: 14., apart: 40., dot: 3.2, word: 13., lift: 7., named: true };
+const SMALL: Size = Size { long: 50., thick: 7., gap: 7., apart: 14., dot: 2.2, word: 11., lift: 4., named: false };
 
 impl Size {
     /// Several 3D views share the window: each gets the small bars without names.
@@ -377,15 +377,13 @@ fn filled(side: f32, speed: f32, size: &Size) -> (f32, f32) {
 
 /// The text over a bar. Small bars carry only a speed that does not fit them.
 fn word(joint: usize, speed: f32, size: &Size) -> String {
+    if !speed.is_finite() || (!size.named && speed <= FULL_SPEED) { return String::new(); }
     let over = if speed > FULL_SPEED { "+" } else { "" };
-    let value = if speed.is_finite() { format!("{over}{}°/s", (speed / 10.).round() * 10.) } else { String::new() };
+    let value = format!("{over}{}°/s", (speed / 10.).round() * 10.);
+    if !size.named { return value; }
+    if joint >= 6 { return format!("{} {value}", JOINTS[joint]); }
     let (side, name) = JOINTS[joint].split_at(1);
-    match (size.named, value.is_empty()) {
-        (true, true) => format!("{side} {name}"),
-        (true, false) => format!("{side} {name} {value}"),
-        _ if over.is_empty() => String::new(),
-        _ => value,
-    }
+    format!("{side} {name} {value}")
 }
 
 /// `at` is the middle of the base line. With `edge` the letters get a dark rim.
@@ -404,8 +402,84 @@ fn text(painter: &egui::Painter, shapes: &mut Vec<Shape>, at: Pos2, text: &str, 
     shapes.push(Shape::galley(corner, galley, color));
 }
 
+/// Keep both gauges in one column. Prefer the right, and keep that pane's last side
+/// until the column no longer fits. A few points of extra room prevent oscillation.
+fn upper(joints: [Option<Pos2>; 2], legs: &[Option<Place>; 6], rect: Rect, metre: f32, size: &Size,
+    markers: impl Iterator<Item = (Pos2, f32)> + Clone, previous: Option<f32>) -> [Option<Place>; 2] {
+    let Some(first) = joints.into_iter().flatten().next() else { return [None; 2] };
+    let Size { long, thick, gap, apart, .. } = *size;
+    let top = rect.top() + TOP + thick;
+    let bottom = rect.bottom() - thick - EDGE;
+    let row = |i: usize| joints[i].unwrap_or(first).y - [0.7, 1.7][i] * gap;
+    let column = |side: f32| {
+        // In outward coordinates the two pane edges have the same meaning on either side.
+        let outside = joints.iter().flatten().map(|p| side * p.x).fold(f32::NEG_INFINITY, f32::max);
+        let edge = if side > 0. { rect.right() } else { -rect.left() } - EDGE - long;
+        let clearance = (0.3 * metre).max(gap * 4.);
+        let mut start = (outside + clearance + gap).min(edge);
+        let room = edge - outside - 4. * gap;
+        // Each shift can meet another leg or marker. Refit both rows at the new
+        // column. Move only outward, at least one gap per pass, up to the edge.
+        loop {
+            let mut ys = [row(0).max(top + apart).min(bottom), row(1).max(top).min(bottom)];
+            let mut required = start;
+            for leg in legs.iter().flatten() {
+                let dx = (side * leg.at.x - start - long / 2.).abs();
+                let limit = leg.at.y - apart + smooth(long + 4., long + gap, dx) * rect.height();
+                ys[0] = ys[0].min(limit).max(top + apart);
+                if limit < top + apart && dx < long + 4. {
+                    required = required.max(side * leg.at.x + long / 2. + gap);
+                }
+            }
+            // Lift the leader over a marker when there is space. Near the
+            // anatomical endpoint the marker takes priority over the line.
+            for i in 0..2 {
+                if i == 1 { ys[1] = ys[1].min(ys[0] - apart); }
+                let Some(joint) = joints[i] else { continue };
+                let width = side * start - joint.x;
+                let floor = if i == 0 { top + apart } else { top };
+                let mut lifted = ys[i];
+                for (p, radius) in markers.clone() {
+                    let t = (p.x - joint.x) / width;
+                    if !(0.2..=1.).contains(&t) { continue; }
+                    let y = joint.y + (ys[i] - joint.y) * t;
+                    let pad = radius + 2.;
+                    if (p.y - y).abs() < pad {
+                        lifted = lifted.min(joint.y + (p.y - pad - joint.y) / t);
+                    }
+                }
+                ys[i] = lifted.max(ys[i] - 1.5 * gap).max(floor);
+            }
+            let label = if size.named { size.lift + size.word } else { 0. };
+            for (p, radius) in markers.clone() {
+                let x = side * p.x;
+                let pad = radius + 4.;
+                if x + pad <= start || x - pad >= start + long { continue; }
+                if ys.iter().any(|y| p.y >= y - thick / 2. - label - pad && p.y <= y + thick / 2. + pad) {
+                    required = required.max(x + pad);
+                }
+            }
+            if required <= start { return (room, start, ys); }
+            if required > edge { return (room.min(edge - required), start, ys); }
+            start = required.max(start + gap).min(edge);
+        }
+    };
+    let side = previous.unwrap_or(1.);
+    let (room, start, ys) = column(side);
+    let (side, start, ys) = if room < 0. {
+        let (other, x, y) = column(-side);
+        if other >= gap || (previous.is_none() && other > room) { (-side, x, y) } else { (side, start, ys) }
+    } else { (side, start, ys) };
+    std::array::from_fn(|i| {
+        let joint = joints[i]?;
+        let end = pos2(side * start, ys[i]);
+        Some(Place { joint, end, at: end + vec2(side * long / 2., 0.), side, hidden: 0., shown: 1. })
+    })
+}
+
 /// Belongs to the body that was really drawn. Shapes only, so a click goes to the scene.
-pub(crate) fn paint(painter: &egui::Painter, view: &View, rect: Rect, scene: &SceneFrame) {
+pub(crate) fn paint(painter: &egui::Painter, view: &View, rect: Rect, scene: &SceneFrame,
+    pane: egui::Id, markers: impl Iterator<Item = (Pos2, f32)> + Clone) {
     let (frame, activity) = scene.drawn(painter.ctx());
     if !scene.legs.settled(frame) {
         painter.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -415,18 +489,35 @@ pub(crate) fn paint(painter: &egui::Painter, view: &View, rect: Rect, scene: &Sc
     if !metre.is_finite() || metre <= 0. { return; }
     let size = Size::of(rect);
     // The picture on screen can be from before the speeds were there.
-    let late = scene.activity.pending || activity.generation.speeds != scene.activity.generation.speeds;
+    if activity.generation.speeds != scene.activity.generation.speeds { return; }
+    let mut legs = places(&support, view, metre, rect, size);
+    // A pending body picture must never keep a reading across a new gap.
+    let valid = |i: usize| activity.speeds[i].is_finite() && scene.activity.speeds[i].is_finite();
+    for (i, place) in legs.iter_mut().enumerate() {
+        if !valid(i) { *place = None; }
+    }
+    let joints = std::array::from_fn(|i| {
+        if !valid(6 + i) || !Vec3::from_arr(scene.activity.anchors[i]).is_finite() { return None; }
+        let (at, _) = view.project(Vec3::from_arr(activity.anchors[i]))?;
+        rect.contains(at).then_some(at)
+    });
+    let id = pane.with(("joint_bars_side", scene.file_id));
+    let previous = painter.ctx().data(|d| d.get_temp::<f32>(id));
+    let pair = upper(joints, &legs, rect, metre, size, markers, previous);
+    if let Some(place) = pair.iter().flatten().next() {
+        painter.ctx().data_mut(|d| d.insert_temp(id, place.side));
+    }
     let mut shapes = Vec::with_capacity(160);
-    for (i, place) in places(&support, view, metre, rect, size).into_iter().enumerate() {
+    for (i, place) in legs.into_iter().chain(pair).enumerate() {
         let Some(place) = place else { continue };
-        gauge(painter, &mut shapes, i, place, activity.speeds[i], activity.pending || late, size);
+        gauge(painter, &mut shapes, i, place, activity.speeds[i], size);
         let mut painter = painter.clone();
         painter.multiply_opacity(place.shown);
         painter.extend(shapes.drain(..));
     }
 }
 
-fn gauge(painter: &egui::Painter, shapes: &mut Vec<Shape>, joint: usize, place: Place, speed: f32, pending: bool, size: &Size) {
+fn gauge(painter: &egui::Painter, shapes: &mut Vec<Shape>, joint: usize, place: Place, speed: f32, size: &Size) {
     let line = [place.joint, place.end];
     shapes.push(Shape::line_segment(line, Stroke::new(3.4_f32, BACK.gamma_multiply(0.55))));
     let stroke = Stroke::new(1.2_f32, LINE);
@@ -440,16 +531,12 @@ fn gauge(painter: &egui::Painter, shapes: &mut Vec<Shape>, joint: usize, place: 
 
     let bar = Rect::from_center_size(place.at, vec2(size.long, size.thick));
     shapes.push(egui::epaint::RectShape::new(bar.expand(1.5), 1.5, BACK.gamma_multiply(0.85), Stroke::new(1_f32, EMPTY)).into());
-    if speed.is_finite() {
-        let (start, long) = filled(place.side, speed, size);
-        if long > 0. {
-            shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min + vec2(start, 0.), vec2(long, size.thick)), 0., Color32::WHITE));
-        }
-        for (from, to) in [(bar.top() - 1., bar.top() + 1.5), (bar.bottom() + 1., bar.bottom() - 1.5)] {
-            shapes.push(Shape::line_segment([pos2(place.at.x, from), pos2(place.at.x, to)], Stroke::new(1_f32, EMPTY)));
-        }
-    } else if !pending {
-        text(painter, shapes, place.at + vec2(0., 0.36 * size.none), "—", size.none, LINE, false);
+    let (start, long) = filled(place.side, speed, size);
+    if long > 0. {
+        shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min + vec2(start, 0.), vec2(long, size.thick)), 0., Color32::WHITE));
+    }
+    for (from, to) in [(bar.top() - 1., bar.top() + 1.5), (bar.bottom() + 1., bar.bottom() - 1.5)] {
+        shapes.push(Shape::line_segment([pos2(place.at.x, from), pos2(place.at.x, to)], Stroke::new(1_f32, EMPTY)));
     }
     let word = word(joint, speed, size);
     if !word.is_empty() { text(painter, shapes, pos2(place.at.x, bar.top() - size.lift), &word, size.word, WORD, true); }

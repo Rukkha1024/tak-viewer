@@ -124,6 +124,13 @@ fn angles_are_the_same_numbers_as_the_full_calculation_gives() {
     let markers = WalkingMarkers::new(&walk, &inputs);
     let calibration = markers.calibrate_static(&still(&dir), Default::default()).unwrap_or_else(|report| panic!("{:?}", report.reason));
     let model = markers.track(&calibration).unwrap();
+    let curves = markers.track_angles(&calibration, false, &|| false).unwrap();
+    let bars = markers.track_angles(&calibration, true, &|| false).unwrap();
+    use crate::biomech::model::SegmentId::{Head, Thorax};
+    for segment in [Head, Thorax] {
+        assert!(curves.pose(segment, 0).is_none());
+        assert!(bars.pose(segment, 0).is_some());
+    }
     let full = angles::compute_with_geometry(&model, &[]).angles;
     let found = display_angles(&walk, None, 1.0, &calibrate(&walk, None, 1.0, &still(&dir)).unwrap_or_else(|reason| panic!("{reason:?}")), &|| false).unwrap().unwrap_or_else(|reason| panic!("{reason:?}"));
     assert_eq!(full.len(), 6);

@@ -863,6 +863,8 @@ enum Fits {
     Everything,
     /// Pelvis and angle legs. Head, trunk, COM legs and extra points never enter an angle.
     Angles,
+    /// Same angle legs plus the original head and thorax fits, without extra points.
+    Bars,
 }
 
 fn track_bound<'a>(
@@ -871,19 +873,24 @@ fn track_bound<'a>(
     fits: Fits,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<TrackedModel<'a>, String> {
-    let fitted = |spec: &SegmentSpec| fits == Fits::Everything || spec.id == Pelvis;
+    let fitted = |spec: &SegmentSpec| {
+        fits == Fits::Everything || spec.id == Pelvis
+            || (fits == Fits::Bars && matches!(spec.id, Head | Thorax))
+    };
     let take = bindings.take;
     calibration.match_walking(bindings)?;
     let (clock, first, last, count) = point_clock(take)?;
     let mut cursors = Vec::new();
     let mut indices = HashMap::new();
-    let mut bind = |tracking: &[(TrackingPoint, V)]| -> Result<Vec<(MotionPoint, V)>, String> {
+    let mut bind = |tracking: &[(TrackingPoint, V)], optional: bool| -> Result<Vec<(MotionPoint, V)>, String> {
         let mut points = Vec::with_capacity(tracking.len());
         for &(role, local) in tracking {
             let point = match role {
                 Marker(role) => {
                     let track = match bindings.get(role) {
                         Binding::Track(track) => track,
+                        // Bars can still use the other three unambiguous upper markers.
+                        Binding::Ambiguous if optional => continue,
                         Binding::Ambiguous if calibration.inputs.markers.get(role).is_none() => {
                             return Err(bindings
                                 .reason(role, &calibration.inputs.markers)
@@ -911,7 +918,8 @@ fn track_bound<'a>(
         std::array::from_fn(|_| Vec::new());
     for spec in PROFILE.into_iter().filter(fitted) {
         if let Ok(calibrated) = calibration.segment(spec.id) {
-            motion_points[spec.id as usize] = bind(&calibrated.tracking)?;
+            let optional = fits == Fits::Bars && matches!(spec.id, Head | Thorax);
+            motion_points[spec.id as usize] = bind(&calibrated.tracking, optional)?;
         }
     }
     let mut angle_points = Vec::with_capacity(calibration.angle_legs.len());
@@ -920,9 +928,9 @@ fn track_bound<'a>(
             let mut laterals = [None; 2];
             for joint in Joint::ALL {
                 let lateral = Marker(joint.lateral_marker(side));
-                laterals[joint as usize] = bind(&[(lateral, V::default())])?.pop();
+                laterals[joint as usize] = bind(&[(lateral, V::default())], false)?.pop();
             }
-            angle_points.push((side, bind(&calibrated.foot)?, laterals));
+            angle_points.push((side, bind(&calibrated.foot, false)?, laterals));
         }
     }
     let typed_laterals = Side::ALL.map(|side| {
@@ -989,7 +997,7 @@ fn track_bound<'a>(
         typed_laterals,
     };
     angle_legs::follow(&mut tracked, cancelled)?;
-    if fits == Fits::Angles {
+    if fits != Fits::Everything {
         return Ok(tracked);
     }
     let (report, assigned) = extras::associate(&tracked, bindings);

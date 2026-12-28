@@ -53,9 +53,10 @@ impl TakViewerApp {
         if display.joint_bars {
             if let Some(input) = Self::angle_input(v, &self.marker_ui[active], true) {
                 match self.angles.speeds(active, &input, pose.frame_index) {
-                    Some(Ok((generation, values))) => {
+                    Some(Ok((generation, values, anchors))) => {
                         activity.generation.speeds = generation;
                         activity.speeds = values;
+                        activity.anchors = anchors;
                     }
                     Some(Err(reason)) => activity.error = Some(reason.into()),
                     None => activity.pending = true,

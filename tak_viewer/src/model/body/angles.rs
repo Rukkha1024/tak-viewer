@@ -25,6 +25,8 @@ use crate::{
     body_worker::{BodyWorker, SLOTS},
 };
 
+type SpeedFrame = (u64, [f32; 8], [[f32; 3]; 2]);
+
 const KEPT_STATICS: usize = 4;
 /// `--static`: the static of every take that has no pick of its own.
 static COMMAND: OnceLock<Arc<PathBuf>> = OnceLock::new();
@@ -209,11 +211,14 @@ impl Worker {
         self.work.ready(slot, &self.request(input))
     }
 
-    pub fn speeds(&self, slot: usize, input: &Input<'_>, frame: i64) -> Option<Result<(u64, [f32; 6]), &str>> {
+    pub fn speeds(&self, slot: usize, input: &Input<'_>, frame: i64) -> Option<Result<SpeedFrame, &str>> {
         let (key, answer) = self.work.accepted(slot)?;
         if key != &self.request(input) { return None; }
         match answer {
-            Ok(out) => Some(Ok((out.generation, out.speeds.as_ref()?.at(frame)))),
+            Ok(out) => {
+                let speeds = out.speeds.as_ref()?;
+                Some(Ok((out.generation, speeds.at(frame), speeds.anchors(frame))))
+            }
             Err(e) => Some(Err(e.text())),
         }
     }

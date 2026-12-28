@@ -38,8 +38,10 @@ fn last3_record_assignment_changes() {
     steps(&mut run, 5);
     let changed = run.app.recorded_seq();
     run.app.settings.scene.anatomy_display.emg_colors = false;
+    run.app.settings.scene.anatomy_display.joint_bars = false;
     steps(&mut run, 5);
     let off = run.app.recorded_seq();
+    run.app.settings.scene.anatomy_display.joint_bars = true;
     run.app.settings.scene.anatomy_display.emg_colors = true;
     run.app.settings.scene.anatomy_display.xray = true;
     steps(&mut run, 5);
@@ -68,7 +70,7 @@ fn last3_record_assignment_changes() {
         show.to(ms);
         assert!(show.p.app.no_persist && show.p.app.window.settings_read_only);
         let s = &show.p.app.settings;
-        assert!(s.scene.anatomy_display.joint_bars);
+        assert_eq!(s.scene.anatomy_display.joint_bars, seq != off);
         assert_eq!(s.scene.anatomy_display.emg_colors, target.is_some());
         if let Some((id, name)) = target {
             assert_eq!(s.emg_bindings.get(&signature, None), rows(id), "at {ms} ms");

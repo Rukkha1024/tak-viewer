@@ -54,6 +54,7 @@ fn compare(draft: &Draft, track: &Track, own_scale: bool) -> [f32; 4] {
             let middle = pos2(bar.at[0], bar.at[1]) + vec2(size.long, size.thick) / 2.;
             let speed = bar.speed.unwrap_or(f32::NAN);
             assert_eq!(bar.none, speed.is_nan());
+            if bar.none { assert!(word(i, speed, size).is_empty()); }
             let mut off = [place.joint.distance(pos2(x, y)), place.end.distance(pos2(ex, ey)), place.at.distance(middle), 0.];
             if speed.is_finite() {
                 let (start, long) = filled(place.side, speed, size);
@@ -276,7 +277,13 @@ fn texts_say_the_joint_and_a_round_speed() {
     assert_eq!(large(1, 694.9), "L Knee 690°/s");
     assert_eq!(large(5, 0.), "R Ankle 0°/s");
     assert_eq!(large(2, 812.), "L Ankle +810°/s");
-    assert_eq!(large(0, f32::NAN), "L Hip", "a missing speed is not zero");
+    assert_eq!(large(0, f32::NAN), "", "a missing speed is not zero");
+    assert_eq!(large(6, 0.), "Trunk 0°/s");
+    assert_eq!(large(7, 811.), "Neck +810°/s");
+    assert_eq!(word(6, 800., &SMALL), "");
+    assert_eq!(word(7, 811., &SMALL), "+810°/s");
+    assert_eq!(filled(1., 800., &LARGE), (0., LARGE.long));
+    assert_eq!(filled(-1., 900., &SMALL), (0., SMALL.long));
     assert_eq!([word(3, 31., &SMALL), word(3, 812., &SMALL), word(3, f32::NAN, &SMALL)], ["", "+810°/s", ""]);
     let size = |x, y| Size::of(Rect::from_min_size(pos2(9., 9.), vec2(x, y))).named;
     assert!(size(906., 799.) && size(1300., 500.));
@@ -284,18 +291,67 @@ fn texts_say_the_joint_and_a_round_speed() {
 }
 
 #[test]
+fn neck_and_trunk_keep_their_column_clear_of_hips_and_markers() {
+    for (size, width, height) in [(&LARGE, 900., 680.), (&SMALL, 360., 320.)] {
+        let rect = Rect::from_min_size(pos2(40., 24.), vec2(width, height));
+        let c = rect.center();
+        let joints = [Some(c), Some(c - vec2(5., size.apart))];
+        let nominal = upper(joints, &[None; 6], rect, 200., size, std::iter::empty(), None);
+        let hip = nominal[0].unwrap();
+        let mut legs = [None; 6];
+        legs[3] = Some(hip);
+        let marker = hip.end + vec2(8., -size.apart);
+        let pair = upper(joints, &legs, rect, 200., size, [(marker, 5.)].into_iter(), None);
+        let [trunk, neck] = pair.map(Option::unwrap);
+        assert_eq!(trunk.at.x, neck.at.x);
+        assert!(trunk.at.y <= hip.at.y - size.apart && neck.at.y <= trunk.at.y - size.apart);
+        assert!(trunk.end.x > marker.x + 5.);
+        // Another pane has only room to the left. Once chosen, keep that side
+        // through a turn and a zoom, even with room on the right again.
+        let right = [Some(pos2(rect.right() - 5., c.y)), None];
+        let single = upper(right, &legs, rect, 200., size, std::iter::empty(), None);
+        assert!(single[1].is_none());
+        let side = single[0].unwrap().side;
+        assert_eq!(side, -1.);
+        for i in 0..100 {
+            let angle = 2. * PI * i as f32 / 100.;
+            let rotated = joints.map(|p| p.map(|p| p + vec2(angle.sin() * 20., 0.)));
+            let pair = upper(rotated, &legs, rect, 200. + i as f32, size, std::iter::empty(), Some(side));
+            assert!(pair.into_iter().all(|p| p.unwrap().side == side));
+        }
+    }
+}
+
+#[test]
+fn clearing_one_marker_can_meet_a_second_marker_and_a_leg() {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(1100., 620.));
+    let joints = [Some(pos2(230., 280.)), Some(pos2(230., 140.))];
+    let base = upper(joints, &[None; 6], rect, 200., &LARGE, std::iter::empty(), None)[0].unwrap();
+    let markers = [90., 175.].map(|x| (base.end + vec2(x, 0.), 4.));
+    let middle = base.joint.lerp(base.end, 0.5);
+    let lifted = upper(joints, &[None; 6], rect, 200., &LARGE, [(middle, 4.)].into_iter(), None)[0].unwrap();
+    assert!(lifted.joint.lerp(lifted.end, 0.5).y <= middle.y - 6.);
+    let mut legs = [None; 6];
+    legs[0] = Some(Place { at: base.at + vec2(255., 0.), ..base });
+    let pair = upper(joints, &legs, rect, 200., &LARGE, markers.into_iter().rev(), None);
+    let trunk = pair[0].unwrap();
+    assert!(trunk.end.x > markers[1].0.x + 4.);
+    assert!(trunk.at.y <= base.at.y - LARGE.apart);
+}
+
+#[test]
 fn bars_follow_the_older_picture_that_is_on_screen() {
     use crate::anatomy::cpu::Front;
     let mut old = SceneFrame::sample(1, 0);
-    old.activity.speeds = [1.; 6];
+    old.activity.speeds = [1.; 8];
     let mut new = SceneFrame { renderer: old.renderer.clone(), frame_index: 1, frame: old.frame.clone(),
         original: old.frame.clone(), ..SceneFrame::sample(1, 1) };
-    new.activity.speeds = [2.; 6];
+    new.activity.speeds = [2.; 8];
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(64., 64.));
     let view = crate::model::camera::Camera::default().view(rect);
     let _ = egui::Context::default().run(Default::default(), |ctx| {
         let speeds = |scene: &SceneFrame| { let (frame, activity) = scene.drawn(ctx); (frame, activity.speeds) };
-        assert_eq!(speeds(&new), (1, [2.; 6]));
+        assert_eq!(speeds(&new), (1, [2.; 8]));
         let painter = ctx.layer_painter(egui::LayerId::background());
         let mut front = Front::new(old.renderer.model.clone());
         let start = std::time::Instant::now();
@@ -307,7 +363,7 @@ fn bars_follow_the_older_picture_that_is_on_screen() {
         let status = front.status;
         *old.renderer.front.lock().unwrap() = Some(front);
         // The worker may already have finished the new one.
-        let expected = if status.age_frames == 1 { (0, [1.; 6]) } else { (1, [2.; 6]) };
+        let expected = if status.age_frames == 1 { (0, [1.; 8]) } else { (1, [2.; 8]) };
         assert!(status.shown);
         assert_eq!(speeds(&new), expected);
     });
@@ -373,19 +429,23 @@ fn ctrl_on_the_body_adds() {
 fn bars_show_only_when_on_and_leave_the_click_to_the_scene() {
     let mut scene = SceneFrame::sample(1, 150);
     scene.legs = track(0, 100., (0..300).map(|i| Some(walker(i))));
-    scene.activity.speeds = [31., 0., f32::NAN, 812., 694.9, 5.];
+    scene.activity.speeds = [31., 0., f32::NAN, 812., 694.9, 5., 0., 49.];
     scene.decoration = Some(Default::default());
     let mut camera = crate::model::camera::Camera::default();
     camera.pivot = walker(150)[0];
     camera.distance = 3.;
+    let p = camera.pivot;
+    scene.activity.anchors = [[p.x, p.y + 0.25, p.z], [p.x, p.y + 0.45, p.z]];
     let support = scene.legs.support(150).unwrap();
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 700.));
     let on_bar = |camera: crate::model::camera::Camera| {
         let view = camera.view(rect);
         places(&support, &view, scale(&view, &support), rect, &LARGE)[3].unwrap().at
     };
-    let bar = |texts: &[String]| texts.iter().filter(|t| t.contains("Hip") || t.contains("Knee") || t.contains("Ankle")).cloned().collect::<std::collections::BTreeSet<_>>();
-    let all = ["L Ankle", "L Hip 30°/s", "L Knee 0°/s", "R Ankle 10°/s", "R Hip +810°/s", "R Knee 690°/s"].map(str::to_owned).into();
+    let bar = |texts: &[String]| texts.iter().filter(|t| t.contains("°/s") || t.contains("Ankle") || t.as_str() == "—")
+        .cloned().collect::<std::collections::BTreeSet<_>>();
+    let all = ["L Hip 30°/s", "L Knee 0°/s", "R Ankle 10°/s", "R Hip +810°/s", "R Knee 690°/s",
+        "Trunk 0°/s", "Neck 50°/s"].map(str::to_owned).into();
     for turn in [0., 200., 400.] {
         camera.orbit(turn, 0.);
         let at = on_bar(camera);
@@ -396,6 +456,13 @@ fn bars_show_only_when_on_and_leave_the_click_to_the_scene() {
         assert!(click_on.clicked.is_some() || click_on.anatomy_pick.is_some());
         assert_eq!((click_on.clicked, click_on.anatomy_pick), (click_off.clicked, click_off.anatomy_pick));
     }
+    scene.activity.speeds[2] = 0.;
+    for (trunk, neck, count) in [(0., 0., 8), (0., f32::NAN, 7), (f32::NAN, f32::NAN, 6), (0., 0., 8)] {
+        scene.activity.speeds[6..].copy_from_slice(&[trunk, neck]);
+        assert_eq!(bar(&scene_texts(&scene, true, camera, Pos2::ZERO).0).len(), count);
+    }
+    scene.activity.anchors[1] = [f32::NAN; 3];
+    assert_eq!(bar(&scene_texts(&scene, true, camera, Pos2::ZERO).0).len(), 7);
     // Two chosen bones stand alone, and a body without a static has no legs to follow.
     scene.decoration.as_mut().unwrap().2 = Some(crate::anatomy::panel::JointFocus { reference: "pelvis".into(), moving: "thigh_l".into() });
     assert!(bar(&scene_texts(&scene, true, camera, Pos2::ZERO).0).is_empty());

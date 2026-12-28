@@ -33,13 +33,15 @@ impl<'a> WalkingMarkers<'a> {
         track_bound(calibration, &self.bound, Fits::Everything, &|| false)
     }
 
-    /// Only the poses joint angles use. Its COM poses stay empty except the pelvis.
+    /// Joint angles reuse the pelvis. Only bars need head and thorax too.
     pub(crate) fn track_angles<'model>(
         &self,
         calibration: &'model ModelCalibration,
+        bars: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TrackedModel<'model>, String> {
-        track_bound(calibration, &self.bound, Fits::Angles, cancelled)
+        let fits = if bars { Fits::Bars } else { Fits::Angles };
+        track_bound(calibration, &self.bound, fits, cancelled)
     }
 
     pub(crate) fn profile_reason(&self) -> Option<&str> {

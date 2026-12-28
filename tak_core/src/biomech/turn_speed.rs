@@ -4,22 +4,30 @@ use std::collections::VecDeque;
 
 use super::angles::{relative_rotation, Rotation};
 use super::inputs::SampleClock;
-use super::model::{geometry::V, Side};
+use super::model::{geometry::V, lab_to_tak, SegmentId, Side, TrackedModel};
 use super::registry::AngleJoint;
 
-/// Degrees per second, left hip, knee, ankle then right hip, knee, ankle.
+/// Degrees per second, left hip, knee, ankle then right hip, knee, ankle, trunk and neck.
 /// Missing values are NaN. Index zero corresponds to `clock.first_frame`.
 #[derive(Debug)]
 pub struct TurnSpeeds {
     pub clock: SampleClock,
-    pub joints: [Vec<f32>; 6],
+    pub joints: [Vec<f32>; 8],
+    anchors: Vec<[[f32; 3]; 2]>,
 }
 
 impl TurnSpeeds {
-    pub fn at(&self, frame: i64) -> [f32; 6] {
-        let Some(index) = frame.checked_sub(self.clock.first_frame).and_then(|i| usize::try_from(i).ok()) else {
-            return [f32::NAN; 6];
-        };
+    fn index(&self, frame: i64) -> Option<usize> {
+        usize::try_from(frame.checked_sub(self.clock.first_frame)?).ok()
+    }
+
+    /// Lower chest and neck drawing points in file axes, metres.
+    pub fn anchors(&self, frame: i64) -> [[f32; 3]; 2] {
+        self.index(frame).and_then(|i| self.anchors.get(i)).copied().unwrap_or([[f32::NAN; 3]; 2])
+    }
+
+    pub fn at(&self, frame: i64) -> [f32; 8] {
+        let Some(index) = self.index(frame) else { return [f32::NAN; 8] };
         self.joints.each_ref().map(|lane| lane.get(index).copied().unwrap_or(f32::NAN))
     }
 }
@@ -29,7 +37,7 @@ type History = VecDeque<Option<Rotation>>;
 /// Keep only the 100 ms needed for the next centre, even on long recordings.
 pub(super) struct Collector {
     result: TurnSpeeds,
-    history: [History; 6],
+    history: [History; 8],
     radius: usize,
     endpoints: [(Sample, Sample); 3],
 }
@@ -51,7 +59,11 @@ impl Collector {
             }
         };
         Self {
-            result: TurnSpeeds { clock, joints: std::array::from_fn(|_| vec![f32::NAN; count]) },
+            result: TurnSpeeds {
+                clock,
+                joints: std::array::from_fn(|_| vec![f32::NAN; count]),
+                anchors: vec![[[f32::NAN; 3]; 2]; count],
+            },
             history: std::array::from_fn(|_| History::with_capacity(2 * radius + 1)),
             radius,
             endpoints: [-20., 0., 20.].map(|ms| (sample(ms - 30.), sample(ms + 30.))),
@@ -59,10 +71,35 @@ impl Collector {
     }
 
     pub fn push(&mut self, index: usize, side: Side, joint: AngleJoint, rotation: Option<Rotation>) {
+        self.collect(index, side as usize * 3 + joint as usize, rotation);
+    }
+
+    pub fn upper(&mut self, model: &TrackedModel<'_>, index: usize) {
+        use SegmentId::{Head, Pelvis, Thorax};
+        let thorax = model.pose(Thorax, index);
+        if let Some((pose, middle)) = thorax.zip(model.centroid_lab(Thorax, index)) {
+            // Equal end radii place the centre halfway down the thorax.
+            // Draw at the lower end and a quarter length above the collar.
+            let collar = V(pose.origin_lab);
+            let down = V(middle) - collar;
+            self.result.anchors[index] = [
+                lab_to_tak((collar + down * 2.).0),
+                lab_to_tak((collar - down * 0.5).0),
+            ];
+        }
+        let trunk = model.pose(Pelvis, index).zip(thorax);
+        let neck = thorax.zip(model.pose(Head, index));
+        for (lane, poses) in [(6, trunk), (7, neck)] {
+            self.collect(index, lane, poses.map(|(reference, moving)| {
+                relative_rotation(reference.axes_lab.map(V), moving.axes_lab.map(V))
+            }));
+        }
+    }
+
+    fn collect(&mut self, index: usize, lane: usize, rotation: Option<Rotation>) {
         if self.radius == 0 {
             return;
         }
-        let lane = side as usize * 3 + joint as usize;
         let history = &mut self.history[lane];
         history.push_back(rotation);
         if history.len() == 2 * self.radius + 1 {
@@ -94,6 +131,8 @@ impl Sample {
 }
 
 fn median_speed(history: &History, endpoints: &[(Sample, Sample); 3]) -> Option<f64> {
+    // A complete six-endpoint window can straddle a gap in the displayed pose.
+    history[history.len() / 2]?;
     let mut radians = [0.; 3];
     for (value, (start, end)) in radians.iter_mut().zip(endpoints) {
         let delta = change(start.read(history)?, end.read(history)?);
@@ -150,7 +189,7 @@ fn interpolate(start: Rotation, end: Rotation, fraction: f64) -> Option<Rotation
 mod tests {
     use super::*;
     use crate::biomech::display_angles::{calibrate, display_angles, display_angles_with_speeds, Unavailable};
-    use crate::sample_tak::{sample_full_body_tak, standing_marker};
+    use crate::sample_tak::{sample_full_body_static, sample_full_body_tak, standing_marker};
     use crate::test_support::TempDir;
 
     fn turn(degrees: f64) -> Rotation {
@@ -194,9 +233,9 @@ mod tests {
         assert_eq!(result.at(111)[4], 200.);
         for gap in 0..21 {
             let missing = |hz| run(hz, 21, |i| (gap != i).then(|| turn(0.))).at(111)[4].is_nan();
-            assert_eq!(missing(100.), [5, 7, 9, 11, 13, 15].contains(&gap));
+            assert_eq!(missing(100.), [5, 7, 9, 10, 11, 13, 15].contains(&gap));
             // At 125 Hz the offsets are ±1.25, ±3.75 and ±6.25 frames.
-            assert_eq!(missing(125.), [1, 2, 3, 4, 6, 7].contains(&gap.abs_diff(10)));
+            assert_eq!(missing(125.), [0, 1, 2, 3, 4, 6, 7].contains(&gap.abs_diff(10)));
         }
     }
 
@@ -221,6 +260,55 @@ mod tests {
         let middle = interpolate(start, end, 0.5).unwrap();
         for (a, b) in [(start, middle), (middle, end)] {
             assert!((angle(change(a, b)).0.to_degrees() - 90.).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn common_turn_cancels_and_only_the_head_can_exceed_full_scale() {
+        let dir = TempDir::new("bar_rotations");
+        let read = |name: &str, bytes| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            crate::tak::read_take(&path).unwrap()
+        };
+        let still = read("still", sample_full_body_static());
+        let measure = |common: bool, gaps: bool| {
+            let motion = sample_full_body_tak(60, |name, i| {
+                if gaps && (name == "LFHD" || (name == "RFHD" && i == 15)
+                    || (matches!(name, "T10" | "STRN") && (32..=35).contains(&i))) {
+                    return None;
+                }
+                let rate = if common { 2. } else if name.ends_with("HD") { 9. } else { 0. };
+                Some(standing_marker(name, rate * i as f32))
+            });
+            let take = read("motion", motion);
+            let calibration = calibrate(&take, None, 1., &still).unwrap();
+            display_angles_with_speeds(&take, None, 1., &calibration, &|| false).unwrap().unwrap().1
+        };
+        let common = measure(true, false);
+        let head = measure(false, false);
+        let gaps = measure(false, true);
+        for frame in 5..55 {
+            let together = common.at(frame);
+            assert!(together[6] < 0.001 && together[7] < 0.001);
+            let expected = head.at(frame);
+            assert_eq!(expected[6], 0.);
+            assert!((expected[7] - 900.).abs() < 0.001);
+            let actual = gaps.at(frame);
+            assert_eq!(&actual[..6], &expected[..6]);
+            let chest_gap = (27..=40).contains(&frame);
+            assert_eq!(actual[6].is_nan(), chest_gap);
+            let head_gap = [10, 12, 14, 15, 16, 18, 20].contains(&frame);
+            assert_eq!(actual[7].is_nan(), head_gap || chest_gap);
+            if actual[7].is_finite() {
+                assert!((actual[7] - 900.).abs() < 0.001);
+            }
+        }
+        let [trunk, neck] = head.anchors(15);
+        assert!((trunk[1] - 1.26).abs() < 0.001);
+        assert!((neck[1] - 1.4975).abs() < 0.001);
+        for frame in [-1, 0, 4, 55, 59, 60] {
+            assert!(head.at(frame).into_iter().all(f32::is_nan));
         }
     }
 
