@@ -215,6 +215,8 @@ pub(super) struct ShapeStream {
 impl LaneShapes {
     pub(super) fn stream(&mut self) {
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        #[cfg(test)]
+        samples_read::copies(2);
         for _ in 0..2 { let _ = tx.send(self.shapes.as_ref().clone()); }
         self.stream = Some(ShapeStream { tx, rx });
     }
@@ -240,12 +242,20 @@ impl LaneShapes {
             if let Ok(shapes) = stream.rx.try_recv() {
                 let source = self.shapes.clone();
                 let tx = stream.tx.clone();
-                crate::platform::work_queue::geometry(move || { let _ = tx.send(source.as_ref().clone()); });
+                crate::platform::work_queue::geometry(move || {
+                    #[cfg(test)]
+                    samples_read::copies(1);
+                    let _ = tx.send(source.as_ref().clone());
+                });
                 painter.extend(shapes.into_iter().enumerate().filter(|(at, _)| on_screen(*at)).map(|(_, shape)| transform(shape)));
                 return;
             }
         }
         // Complete identical geometry remains visible if a background copy is late.
+        #[cfg(test)]
+        if !self.shapes.is_empty() && (0..self.shapes.len()).all(on_screen) {
+            samples_read::copies(1);
+        }
         let _timing = crate::platform::bench_timing::enabled().then(|| crate::platform::bench_timing::span("graph.stream_fallback_copy"));
         painter.extend(self.shapes.iter().enumerate().filter(|(at, _)| on_screen(*at)).map(|(_, shape)| transform(shape.clone())));
     }
@@ -429,7 +439,11 @@ thread_local! {
 pub(crate) mod samples_read {
     thread_local! {
         static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
+
+    pub(super) fn copies(n: usize) { COPIES.with(|count| count.set(count.get() + n)); }
+    pub(crate) fn take_copies() -> usize { COPIES.with(|count| count.replace(0)) }
 
     pub(crate) fn add(samples: usize) {
         READ.with(|read| read.set(read.get() + samples));

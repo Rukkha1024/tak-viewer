@@ -1,5 +1,55 @@
 use super::{promotion_graph, selection::graph_selection_button, texts, Color32, Lane, ViewRange};
 
+#[test]
+fn four_graph_views_draw_without_sample_scans_or_whole_picture_copies() {
+    use super::super::{samples_read, show, Drawn, Look};
+    use eframe::egui;
+    let lanes = [Lane { letter: "X".into(), color: Color32::RED, unit: "mm",
+        runs: vec![(0..100_000).map(|i| [i as f64, (i as f64 / 50.).sin()]).collect()].into() }];
+    let mut views = std::array::from_fn::<_, 4, _>(|_| {
+        let mut drawn = Drawn::default();
+        drawn.force_worker_mesh = true;
+        drawn
+    });
+    let ctx = egui::Context::default();
+    let watchdog = crate::platform::work_queue::TestWatchdog::new();
+    let mut ready = [false; 4];
+    samples_read::take();
+    samples_read::take_copies();
+    // Each worker provides two owned pictures. Keep the second for the common redraw.
+    for frame in 1.. {
+        let redraw = ready.iter().all(|done| *done);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 1000.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            super::start_frame(frame);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (i, view) in views.iter_mut().enumerate() {
+                    let pos = egui::pos2(10., 10. + i as f32 * 240.);
+                    let rect = egui::Rect::from_min_size(pos, egui::vec2(770., 230.));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(i), |ui| {
+                        if ready[i] && !redraw { return; }
+                        show(ui, egui::Id::new(i), &lanes, 0, 99_999, 100 + i64::from(redraw),
+                            &[], 100., &Look::pane(), view, &[]);
+                        ready[i] = view.complete_pass == Some(ctx.cumulative_pass_nr());
+                    });
+                }
+            });
+            super::end_frame();
+        });
+        assert_eq!((samples_read::take(), samples_read::take_copies()), (0, 0));
+        if redraw { break; }
+        watchdog.pause(|| format!("waiting for pictures {ready:?}"));
+    }
+    assert!(ready.iter().all(|done| *done));
+    for view in views {
+        let picture = view.shapes[0].as_ref().unwrap();
+        assert!(picture.stream.is_some() && !picture.shapes.is_empty());
+    }
+}
+
 // GRAPH pane rules: frame kept in view, playhead value, curves never at a wrong time.
 // Driven through `show_select`, as the pane does.
 struct PaneGraph {

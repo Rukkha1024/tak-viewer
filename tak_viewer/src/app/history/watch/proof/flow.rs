@@ -91,6 +91,12 @@ fn flow_count_inputs() {
 }
 
 #[test]
+#[ignore = "synthetic late worker guard"]
+fn late_workers_flow() {
+    flow_words();
+}
+
+#[test]
 fn flow_words() {
     let root = TempDir::new("flow"); let dir = root.join("w"); takes(&dir);
     // nothing open
@@ -102,6 +108,7 @@ fn flow_words() {
     println!("FLOW start with nothing open: {:?}, on {}", run.app.action_log.note.as_ref().map(|n| &n.0), run.app.action_log.on());
     let look = |run: &mut Run, what: &str| {
         let c = run.ctx.clone();
+        run.app.action_log.recordings.list.root = Some(root.join("logs"));
         run.app.action_log.recordings.open(&c);
         assert!(wait(run, what, |a| a.action_log.recordings.list.logs.is_some() && (a.view().path().is_none() || a.active_rows().is_some())));
         run.frame(vec![], mods(0), 1. / 60.);

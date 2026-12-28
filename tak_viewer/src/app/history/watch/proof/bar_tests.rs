@@ -723,6 +723,58 @@ fn bar_tak_beside_a_takm() {
     }
 }
 
+#[test]
+#[ignore = "synthetic late worker guard"]
+fn late_workers_first_click() {
+    use crate::platform::work_queue::late;
+    let root = TempDir::new("late_workers");
+    let dir = root.join("w");
+    takes(&dir);
+    record(&dir.join("a.takm"), 1000, true);
+    let seed = late::seed();
+    {
+        let ctx = egui::Context::default();
+        let app = TakViewerApp::build(&ctx, None, vec![dir.join("a.takm")], None, None);
+        let mut run = Run { ctx, app, t: 10. };
+        run.app.action_log.recordings.list.root = Some(root.join("logs"));
+        let start = Instant::now();
+        let next = |run: &mut Run, events| {
+            assert!(start.elapsed().as_secs() < 20, "waiting for bar, seed={seed}");
+            std::thread::sleep(Duration::from_millis(1));
+            draw(run, SIZE, events, 1. / 60.)
+        };
+        let mut point = None;
+        loop {
+            let out = next(&mut run, vec![]);
+            if seed == 0 { break; }
+            if seed == 6 {
+                assert!(!out.has("Recordings 1"));
+                if out.has("Comments 0") { break; }
+            } else if out.has("Recordings 1") {
+                assert!(!out.has("Comments 0"));
+                let at = out.at("Recordings 1").center();
+                next(&mut run, vec![Event::PointerMoved(at)]);
+                point = Some(at);
+                break;
+            }
+        }
+        // Let the other reply through. Keep the original pointer position for the click.
+        late::release();
+        let (at, after) = loop {
+            let out = next(&mut run, vec![]);
+            if out.has("Recordings 1") && run.app.view().comments.target.is_some() {
+                let now = out.at("Recordings 1").center();
+                break (point.unwrap_or(now), now);
+            }
+        };
+        next(&mut run, vec![Event::PointerMoved(at), press(at, true)]);
+        next(&mut run, vec![press(at, false)]);
+        eprintln!("seed={seed} before={at:?} after={after:?} open={}", is_open(&run));
+        assert!(is_open(&run), "lost first click: seed={seed} {at:?} -> {after:?}");
+        assert_eq!(at, after, "button moved under pointer: seed={seed}");
+    }
+}
+
 /// The first click counts, from the first frame that shows the item, however press and release fall.
 #[test]
 fn bar_first_click_opens() {

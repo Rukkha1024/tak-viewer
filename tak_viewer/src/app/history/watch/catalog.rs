@@ -85,6 +85,8 @@ impl Worker {
     fn start(owner: &Path, file_id: usize, mut proof: Option<Proof>, mut seen: Vec<(usize, String)>, ctx: egui::Context) -> Self {
         let (wake, asked) = channel();
         let (tx, updates) = sync_channel(1);
+        #[cfg(test)]
+        let slow_catalog = crate::platform::work_queue::late::delay(2);
         let source = owner.to_owned();
         let stop = Arc::new(Stop::default());
         let stopped = stop.clone();
@@ -100,6 +102,8 @@ impl Worker {
                 stopped.set.load(Relaxed)
             };
             loop {
+                #[cfg(test)]
+                if slow_catalog { crate::platform::work_queue::late::pause(); }
                 let stamp = file_stamp::at(&path).map_err(|e| e.kind());
                 let mut pause = 1000;
                 if last != Some(stamp) {
@@ -192,6 +196,8 @@ impl Catalog {
                 Worker::start(path, view.file_id, known.and_then(|k| k.proof), seen, ctx.clone())
             });
         }
+        #[cfg(test)]
+        if crate::platform::work_queue::late::seed() == 6 { return; }
         let Some(w) = &mut self.worker else { return };
         let Some(new) = std::iter::from_fn(|| w.updates.try_recv().ok()).find(|new| new.turn == w.turn) else { return };
         // The status bar of this frame is drawn already.

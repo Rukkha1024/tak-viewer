@@ -243,6 +243,37 @@ fn run(seeds: std::ops::RangeInclusive<u64>, steps: usize) {
 }
 
 #[test]
+fn camera_source_after_fit_key_lasts_one_draw() {
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    app.set_graph_float(false);
+    let _log = record(&ctx, &mut app, "fit_source");
+    let at = empty_3d(&app);
+    click_at(&ctx, &mut app, at);
+    app.views[0].select(0, false);
+    frame_with(&ctx, &mut app, vec![]);
+    let before = app.view().cam;
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert!(before != app.view().cam);
+    let pressed = app.recorded_seq();
+    frame_with(&ctx, &mut app, vec![]);
+    let drawn = app.recorded_seq();
+    // No input for the next camera update.
+    app.view_mut().cam.yaw += 0.25;
+    frame_with(&ctx, &mut app, vec![]);
+    let rows = finish(&mut app, false);
+    let paths: Vec<_> = rows.iter().filter(|r| r["kind"] == "path"
+        && r["details"]["what"] == "camera" && r["seq"].as_u64().unwrap() > pressed).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths[0]["seq"].as_u64().unwrap() <= drawn && paths[1]["seq"].as_u64().unwrap() > drawn);
+    let key = &paths[0]["source"];
+    assert!(key["actor"] == "user" && key["by"] == "keyboard"
+        && key["via"] == "shortcut" && key["shortcut"] == "F", "{key}");
+    let auto = &paths[1]["source"];
+    assert!(auto["actor"] == "program" && auto["shortcut"].is_null(), "{auto}");
+}
+
+#[test]
 fn random_checker_rejects_each_wrong_source_field() {
     let row = serde_json::json!({"kind":"selection", "source":{
         "actor":"user", "by":"keyboard", "via":"shortcut", "shortcut":"Ctrl+A"

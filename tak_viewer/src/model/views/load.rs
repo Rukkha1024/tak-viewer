@@ -238,6 +238,8 @@ impl View {
         drop_later(self.analog_merge.take());
         let ctx2 = ctx.clone();
         let p = path.clone();
+        #[cfg(test)]
+        let slow_comments = crate::platform::work_queue::late::delay(3);
         let stamp: SourceStamp = Arc::new(Mutex::new(None));
         self.pending_source_stamp = Some(stamp.clone());
         self.load_cancel.store(true, Ordering::SeqCst);
@@ -309,6 +311,8 @@ impl View {
             // The markers are on their way to the screen; now the comment file (none = nothing
             // to read). It waits for nothing else, so `--screenshot` shows the blocks too.
             let load = or_on_crash(|| CommentsLoad::read(&p), || CommentsLoad { target: Err(CRASHED.to_owned()), parsed: None, label: None });
+            #[cfg(test)]
+            if slow_comments { crate::platform::work_queue::late::pause(); }
             answer(&comments_tx, &ctx2, load);
             let Some((job, target)) = job else { return };
             let Some(paint) = paint.upgrade() else { return; };
@@ -626,6 +630,8 @@ impl View {
             return;
         }
         let Some(rx) = &self.comments_rx else { return };
+        #[cfg(test)]
+        if crate::platform::work_queue::late::hold_comments() { return; }
         let load = match rx.try_recv() {
             Ok(load) => load,
             Err(TryRecvError::Empty) => return,

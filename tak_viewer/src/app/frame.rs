@@ -323,6 +323,8 @@ impl Drop for GraphFrame {
 impl TakViewerApp {
     /// One UI frame. Called by the window backend (`eframe::App::update`) and by `--headless`.
     pub fn frame(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        crate::platform::work_queue::late::frame(ctx, || self.active_recordings().is_some_and(|r| !r.is_empty()));
         #[cfg(windows)]
         let anatomy_start = std::time::Instant::now();
         self.action_log.tab_source = None;

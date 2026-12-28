@@ -627,6 +627,37 @@ fn writer_batch_cancelled_behind_lock_reports_each_event_and_writes_nothing() {
 }
 
 #[test]
+fn hard_link_comment_reservations_are_refused_at_command_write() {
+    let dir = temp_dir("comment_links");
+    let path = dir.join("one.takm");
+    crate::takm::write(&mut std::fs::File::create(&path).unwrap(),
+        &crate::sample_tak::sample_tak(), "synthetic.tak", "").unwrap();
+    let alias = dir.join("two.takm");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let attempts = std::thread::scope(|scope| {
+        let tasks = [&path, &alias].map(|file| {
+            let start = &barrier;
+            scope.spawn(move || {
+                start.wait();
+                let id = *reserve_takm_ids(file, 1).unwrap().start();
+                let result = crate::comment_command::add(file,
+                    br#"[{"markers":[],"start":0,"end":1,"text":"note"}]"#,
+                    Default::default(), || unreachable!());
+                (id, result.err().expect("a second name must prevent writing"))
+            })
+        });
+        tasks.map(|task| task.join().unwrap())
+    });
+    println!("reserved IDs {} and {}, both writes refused", attempts[0].0, attempts[1].0);
+    for (id, reason) in &attempts {
+        assert!(*id > 0 && reason.contains("이름이 여러 개"), "{id}: {reason}");
+    }
+    assert_eq!(std::fs::read(&alias).unwrap(), before);
+}
+
+#[test]
 fn two_writers_reserve_distinct_ids_and_edit_delete_one_comment() {
     let _dir_guard = temp_dir("unique_writers");
     let dir = _dir_guard.to_path_buf();

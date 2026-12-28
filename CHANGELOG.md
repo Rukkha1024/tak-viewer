@@ -1,5 +1,9 @@
 # 변경 사항
 
+## v0.147.0 — 2026-12-28
+
+- 화면과 사용 방법은 그대로입니다. 출시 전에 빠진 시험과 작업 결과가 늦게 도착할 때 생기는 오류를 더 찾아냅니다.
+
 ## v0.146.0 — 2026-12-28
 
 - Save a picture of the agent window before you save your edits. Use `--picture` for the whole window or `--picture-view` for the current 3D view.
