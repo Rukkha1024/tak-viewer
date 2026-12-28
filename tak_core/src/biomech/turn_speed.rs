@@ -17,6 +17,16 @@ pub struct TurnSpeeds {
 }
 
 impl TurnSpeeds {
+    /// Highest speed held for three consecutive samples by any one joint.
+    /// A gap breaks the run. With no run, even the smallest step suffices.
+    pub fn auto_step(&self) -> u16 {
+        let peak = self.joints.iter().flat_map(|lane| lane.windows(3))
+            .filter(|run| run.iter().all(|speed| speed.is_finite()))
+            .map(|run| run[0].min(run[1]).min(run[2]))
+            .fold(0_f32, f32::max);
+        [100, 200, 400, 800].into_iter().find(|&step| peak <= f32::from(step)).unwrap_or(1600)
+    }
+
     fn index(&self, frame: i64) -> Option<usize> {
         usize::try_from(frame.checked_sub(self.clock.first_frame)?).ok()
     }
@@ -236,6 +246,23 @@ mod tests {
             assert_eq!(missing(100.), [5, 7, 9, 10, 11, 13, 15].contains(&gap));
             // At 125 Hz the offsets are ±1.25, ±3.75 and ±6.25 frames.
             assert_eq!(missing(125.), [0, 1, 2, 3, 4, 6, 7].contains(&gap.abs_diff(10)));
+        }
+    }
+
+    #[test]
+    fn auto_step_uses_consecutive_samples_of_the_same_joint_without_rounding() {
+        let mut data = run(100., 0, |_| None);
+        assert_eq!(data.auto_step(), 100);
+        data.joints[0] = vec![500., 600.];
+        data.joints[1] = vec![0., 0., 900., 900., f32::NAN, 900., 900.];
+        assert_eq!(data.auto_step(), 100);
+        for lane in 0..8 {
+            for (low, expected) in [(100., 100), (100.01, 200), (200., 200), (201., 400),
+                (400., 400), (401., 800), (800., 800), (801., 1600), (1700., 1600)] {
+                data.joints[lane] = vec![0., 2100., low, 2200.];
+                assert_eq!(data.auto_step(), expected);
+            }
+            data.joints[lane].clear();
         }
     }
 

@@ -144,6 +144,8 @@ pub struct Input<'a> {
 
 pub struct Worker {
     work: BodyWorker<Request, Answer, Statics>,
+    scales: BodyWorker<Request, Option<u16>, ()>,
+    auto: bool,
     /// By `person`, so one pick serves all takes of a person and day in a folder.
     picked: HashMap<PathBuf, Arc<PathBuf>>,
     lookups: RefCell<HashMap<PathBuf, StaticLookup>>,
@@ -154,6 +156,8 @@ impl Default for Worker {
     fn default() -> Self {
         Self {
             work: BodyWorker::new("viewer-angles", Err(Reason::Stopped)),
+            scales: BodyWorker::new("viewer-joint-scale", None),
+            auto: false,
             picked: HashMap::new(),
             lookups: RefCell::new(HashMap::new()),
             statics: 0,
@@ -208,7 +212,18 @@ impl Worker {
     }
 
     pub fn ready(&self, slot: usize, input: &Input<'_>) -> bool {
-        self.work.ready(slot, &self.request(input))
+        let key = self.request(input);
+        self.work.ready(slot, &key) && (!self.auto || !input.bars
+            || self.work.accepted(slot).is_some_and(|(_, answer)| answer.is_err())
+            || self.scales.ready(slot, &key))
+    }
+
+    /// While a marker edit or Undo settles, keep only this take's previous step.
+    pub fn auto_step(&self, slot: usize, input: &Input<'_>) -> Option<u16> {
+        let (old, step) = self.scales.accepted(slot)?;
+        let mut key = self.request(input);
+        key.revision = old.revision;
+        (old == &key).then_some(*step).flatten()
     }
 
     pub fn speeds(&self, slot: usize, input: &Input<'_>, frame: i64) -> Option<Result<SpeedFrame, &str>> {
@@ -239,13 +254,27 @@ impl Worker {
     }
 
     /// `None` = no angle cell of that view is on screen.
-    pub fn update(&mut self, ctx: &egui::Context, inputs: [Option<Input<'_>>; SLOTS]) {
+    pub fn update(&mut self, ctx: &egui::Context, inputs: [Option<Input<'_>>; SLOTS], auto: bool) {
+        self.auto = auto;
         let requests = std::array::from_fn(|slot| inputs[slot].as_ref().map(|input| self.request(input)));
         self.work.update(ctx, requests, |slot, request, results| {
             let data = inputs[slot].as_ref().expect("requested angle input").data.clone();
             let request = request.clone();
             let earlier = results.iter().find(|(old, _)| old.file == request.file).and_then(|(_, answer)| answer.as_ref().ok().cloned());
             move |statics: &mut Statics, cancelled: &dyn Fn() -> bool| calculate(&data, &request, earlier, statics, cancelled)
+        });
+        // Share the angle worker's immutable output. Switching to Auto never repeats tracking.
+        if !auto && !self.scales.running() { return; }
+        let keys = std::array::from_fn(|slot| {
+            let input = inputs[slot].as_ref().filter(|input| auto && input.bars)?;
+            let (key, answer) = self.work.accepted(slot)?;
+            (answer.is_ok() && *key == self.request(input)).then(|| key.clone())
+        });
+        self.scales.update(ctx, keys, |slot, _, _| {
+            let output = self.work.accepted(slot).unwrap().1.as_ref().unwrap().clone();
+            move |_: &mut (), cancelled: &dyn Fn() -> bool| {
+                (!cancelled()).then(|| output.speeds.as_ref().map(crate::model::activity::Speeds::auto_step))
+            }
         });
     }
 

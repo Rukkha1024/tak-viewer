@@ -7,7 +7,6 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::{atomic::{AtomicBool, AtomicI64, Ordering}, Arc, Mutex, OnceLock, PoisonError};
 use tak_core::geom::v3;
 
-const FULL_SPEED: f32 = 800.;
 /// Seconds. A bar follows its joint, the choice of side follows the body.
 const CALM: f64 = 0.11;
 const TURN: f64 = 0.3;
@@ -71,7 +70,7 @@ struct Shared {
 /// Leg points of the whole take. The bars follow the movement around the drawn frame, so that they
 /// neither tremble nor jump.
 #[derive(Clone, Default)]
-pub struct Track(Option<Arc<Shared>>);
+pub struct Track(Option<Arc<Shared>>, Option<u16>);
 
 /// The draft rounds halves up.
 fn round(x: f64) -> i64 { (x + 0.5).floor() as i64 }
@@ -112,10 +111,20 @@ impl Points {
 }
 
 impl Track {
+    /// Installed once before drawing, so every pane sees the same completed step.
+    pub(crate) fn auto_step(&self) -> Option<u16> { self.1 }
+
+    pub(crate) fn set_auto_step(&mut self, step: Option<u16>) { self.1 = step; }
+
+    /// Zero selects this take's automatic step. Never substitute a manual step while waiting.
+    pub(crate) fn step(&self, choice: u16) -> Option<u16> {
+        if choice == 0 { self.auto_step() } else { Some(choice) }
+    }
+
     pub(super) fn off() -> Self { Self::with(State::Off) }
 
     fn with(state: State) -> Self {
-        Self(Some(Arc::new(Shared { state: Mutex::new(state), wanted: AtomicI64::new(NONE), urgent: AtomicBool::new(false) })))
+        Self(Some(Arc::new(Shared { state: Mutex::new(state), wanted: AtomicI64::new(NONE), urgent: AtomicBool::new(false) })), None)
     }
 
     fn points(&self) -> Option<Arc<Points>> {
@@ -370,15 +379,15 @@ fn places(support: &Support, view: &View, metre: f32, rect: Rect, size: &Size) -
 }
 
 /// Where the white part starts and how long it is. It fills away from the body.
-fn filled(side: f32, speed: f32, size: &Size) -> (f32, f32) {
-    let long = size.long * (speed / FULL_SPEED).min(1.);
+fn filled(side: f32, speed: f32, size: &Size, full: f32) -> (f32, f32) {
+    let long = size.long * (speed / full).min(1.);
     ((1. - side) / 2. * (size.long - long), long)
 }
 
 /// The text over a bar. Small bars carry only a speed that does not fit them.
-fn word(joint: usize, speed: f32, size: &Size) -> String {
-    if !speed.is_finite() || (!size.named && speed <= FULL_SPEED) { return String::new(); }
-    let over = if speed > FULL_SPEED { "+" } else { "" };
+fn word(joint: usize, speed: f32, size: &Size, full: f32) -> String {
+    if !speed.is_finite() || (!size.named && speed <= full) { return String::new(); }
+    let over = if speed > full { "+" } else { "" };
     let value = format!("{over}{}°/s", (speed / 10.).round() * 10.);
     if !size.named { return value; }
     if joint >= 6 { return format!("{} {value}", JOINTS[joint]); }
@@ -479,7 +488,8 @@ fn upper(joints: [Option<Pos2>; 2], legs: &[Option<Place>; 6], rect: Rect, metre
 
 /// Belongs to the body that was really drawn. Shapes only, so a click goes to the scene.
 pub(crate) fn paint(painter: &egui::Painter, view: &View, rect: Rect, scene: &SceneFrame,
-    pane: egui::Id, markers: impl Iterator<Item = (Pos2, f32)> + Clone) {
+    pane: egui::Id, choice: u16, markers: impl Iterator<Item = (Pos2, f32)> + Clone) {
+    let Some(full) = scene.legs.step(choice) else { return };
     let (frame, activity) = scene.drawn(painter.ctx());
     if !scene.legs.settled(frame) {
         painter.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -510,14 +520,14 @@ pub(crate) fn paint(painter: &egui::Painter, view: &View, rect: Rect, scene: &Sc
     let mut shapes = Vec::with_capacity(160);
     for (i, place) in legs.into_iter().chain(pair).enumerate() {
         let Some(place) = place else { continue };
-        gauge(painter, &mut shapes, i, place, activity.speeds[i], size);
+        gauge(painter, &mut shapes, i, place, activity.speeds[i], size, f32::from(full));
         let mut painter = painter.clone();
         painter.multiply_opacity(place.shown);
         painter.extend(shapes.drain(..));
     }
 }
 
-fn gauge(painter: &egui::Painter, shapes: &mut Vec<Shape>, joint: usize, place: Place, speed: f32, size: &Size) {
+fn gauge(painter: &egui::Painter, shapes: &mut Vec<Shape>, joint: usize, place: Place, speed: f32, size: &Size, full: f32) {
     let line = [place.joint, place.end];
     shapes.push(Shape::line_segment(line, Stroke::new(3.4_f32, BACK.gamma_multiply(0.55))));
     let stroke = Stroke::new(1.2_f32, LINE);
@@ -531,14 +541,14 @@ fn gauge(painter: &egui::Painter, shapes: &mut Vec<Shape>, joint: usize, place: 
 
     let bar = Rect::from_center_size(place.at, vec2(size.long, size.thick));
     shapes.push(egui::epaint::RectShape::new(bar.expand(1.5), 1.5, BACK.gamma_multiply(0.85), Stroke::new(1_f32, EMPTY)).into());
-    let (start, long) = filled(place.side, speed, size);
+    let (start, long) = filled(place.side, speed, size, full);
     if long > 0. {
         shapes.push(Shape::rect_filled(Rect::from_min_size(bar.min + vec2(start, 0.), vec2(long, size.thick)), 0., Color32::WHITE));
     }
     for (from, to) in [(bar.top() - 1., bar.top() + 1.5), (bar.bottom() + 1., bar.bottom() - 1.5)] {
         shapes.push(Shape::line_segment([pos2(place.at.x, from), pos2(place.at.x, to)], Stroke::new(1_f32, EMPTY)));
     }
-    let word = word(joint, speed, size);
+    let word = word(joint, speed, size, full);
     if !word.is_empty() { text(painter, shapes, pos2(place.at.x, bar.top() - size.lift), &word, size.word, WORD, true); }
 }
 

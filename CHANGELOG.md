@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.150.0 — 2026-12-28
+
+- Turn on Joint Bars and open its arrow in Anatomy. Choose Auto or 100, 200, 400, 800 or 1600 degrees/s. One choice covers every file and pane. The first setting is 800.
+- Auto fits all eight bars to each take. Brief spikes still show a plus sign. The speed beside a bar keeps its value.
+- Use `--joint-bar-scale` for pictures and activity numbers. Read the choice and effective step in the output.
+
 ## v0.149.1 — 2026-12-28
 
 - The player and the edit command now stop you from saving while recording or if the recording has changed. Stop recording, then reopen it and edit again.

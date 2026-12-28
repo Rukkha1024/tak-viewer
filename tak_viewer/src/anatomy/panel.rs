@@ -2,6 +2,9 @@
 mod checks;
 mod columns;
 mod emg;
+mod scale;
+pub(crate) use scale::has_keys as scale_has_keys;
+pub(crate) const JOINT_SCALES: [u16; 6] = [0, 100, 200, 400, 800, 1600];
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +26,10 @@ pub struct Display {
     pub xray: bool,
     pub gap_lines: bool,
     pub joint_bars: bool,
+    /// Zero selects the automatic step of each file.
+    pub joint_scale: u16,
+    #[serde(skip)]
+    pub replay_step: Option<u16>,
     pub emg_colors: bool,
     /// Muscles colored by their length. Only a command sets it, the panel has no button.
     #[serde(skip)]
@@ -33,7 +40,7 @@ pub struct Display {
 
 impl Default for Display {
     fn default() -> Self { Self { layers: [true; 4], xray: false, gap_lines: true, joint_bars: false,
-        emg_colors: false, stretch: false, hidden: Default::default() } }
+        joint_scale: 800, replay_step: None, emg_colors: false, stretch: false, hidden: Default::default() } }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -455,7 +462,7 @@ impl Panel {
         // In the head line of the list, or beside the button where that is too short.
         let head = emg::link_in_head(ui);
         ui.add_space(4.);
-        self.tools(ui, on, display, ready, state, !head, &mut event);
+        self.tools(ui, on, display, ready, state, !head, scene.and_then(|s| s.legs.auto_step()), &mut event);
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal(|ui| {
                 let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-40.).max(50.)));

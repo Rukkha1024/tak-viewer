@@ -152,6 +152,7 @@ pub(super) fn parse_example(command: &str) -> Result<(),String> {
         "--anatomy-probe" if headless => crate::anatomy::probe::parse_output(a).map(|_|()),
         "--capture" => {
             let mut capture = all.to_vec();
+            crate::anatomy::driver::parse_args(&mut capture,false)?;
             if generated() { crate::com_display::take_command(&mut capture)?; }
             require(crate::capture::parse(&capture)?.is_some())
         }

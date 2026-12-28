@@ -99,6 +99,7 @@ pub(crate) fn own_keys(ui: &egui::Ui) { ui.ctx().data_mut(|data| data.insert_tem
 
 /// Whether a control of such a window has the keyboard. Asked before drawing too, so it goes by the last frame.
 pub(crate) fn control_has_keys(ctx: &egui::Context) -> bool {
+    if crate::anatomy::panel::scale_has_keys(ctx) { return true; }
     let Some(layer) = ctx.data(|data| data.get_temp::<egui::LayerId>(own_keys_id())) else { return false };
     ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|control| control.layer_id == layer)
 }

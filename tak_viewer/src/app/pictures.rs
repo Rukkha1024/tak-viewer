@@ -1,5 +1,6 @@
 //! Pictures for `--screenshot`, `--capture` and the capture menu, taken over several frames.
 use super::*;
+use crate::anatomy::driver::BarScale;
 use crate::pictures::capture::{FrameSpec, ViewPreset};
 use crate::pictures::pixels;
 
@@ -19,6 +20,7 @@ struct ShotView {
     size: [usize; 2],
     body: bool,
     activity: crate::model::activity::Generation,
+    bars: Option<BarScale>,
 }
 
 #[derive(Default)]
@@ -32,6 +34,13 @@ pub(super) struct Readback {
 const SAVE_FAILED: &str = "캡처 그림 저장 작업이 멈췄어요.";
 
 impl TakViewerApp {
+    fn picture_bars(&self) -> Option<BarScale> {
+        let display = &self.settings.scene.anatomy_display;
+        if !self.settings.scene.anatomy || !display.joint_bars { return None; }
+        let step = self.view().anatomy.as_ref()?.legs.step(display.joint_scale)?;
+        Some(BarScale { joint_bar_scale: display.joint_scale, joint_bar_step: step })
+    }
+
     fn shot_view(&self, ctx: &egui::Context) -> ShotView {
         let v = self.view();
         let scale = ctx.pixels_per_point();
@@ -40,6 +49,7 @@ impl TakViewerApp {
             file: v.file_id, frame: v.pb.frame, camera: v.cam, rect: v.scene_rect, scale,
             size: [size.x, size.y].map(|n| (n * scale).round() as usize),
             activity: v.anatomy.as_ref().map(|a| a.activity.generation).unwrap_or_default(),
+            bars: self.picture_bars(),
             body: self.settings.scene.anatomy && (v.shown[0] || !v.has_overlays())
                 && v.anatomy.as_ref().is_some_and(|a| a.frame.layer_visible.iter().any(|&on| on)),
         }
@@ -148,7 +158,8 @@ impl TakViewerApp {
             return;
         }
         if let (Some(img), true) = (shot_image, auto.stage >= 7) {
-            let regions = self.shot_regions.take().unwrap_or_default();
+            let mut regions = self.shot_regions.take().unwrap_or_default();
+            regions.bars = self.picture_bars();
             let ppp = ctx.pixels_per_point();
             self.command_output = Some(work_queue::spawn(ctx, move || {
                 crate::pictures::shot_output::write(&auto, &img, ppp, regions)
@@ -676,7 +687,14 @@ impl TakViewerApp {
         let (Some((frame, view)), Some(out)) = (run.shots.get(run.index).copied(), run.out_dir.clone()) else { return };
         let name = run.file_name(frame, view);
         let v = self.view();
-        let record = v.data.as_ref().map(|d| capture::shot_record(d, frame, view, &name, &v.cam, &run.selected));
+        let record = v.data.as_ref().map(|d| {
+            let mut row = capture::shot_record(d, frame, view, &name, &v.cam, &run.selected);
+            if let Some(bars) = self.picture_bars() {
+                row["jointBarScale"] = serde_json::json!(crate::anatomy::driver::scale_name(bars.joint_bar_scale));
+                row["jointBarStep"] = serde_json::json!(bars.joint_bar_step);
+            }
+            row
+        });
         let command = run.plan.exit_when_done;
         let save = move || {
             let image = capture_image(&img, crop);

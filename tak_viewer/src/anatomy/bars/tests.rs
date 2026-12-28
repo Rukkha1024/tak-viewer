@@ -54,13 +54,13 @@ fn compare(draft: &Draft, track: &Track, own_scale: bool) -> [f32; 4] {
             let middle = pos2(bar.at[0], bar.at[1]) + vec2(size.long, size.thick) / 2.;
             let speed = bar.speed.unwrap_or(f32::NAN);
             assert_eq!(bar.none, speed.is_nan());
-            if bar.none { assert!(word(i, speed, size).is_empty()); }
+            if bar.none { assert!(word(i, speed, size, 800.).is_empty()); }
             let mut off = [place.joint.distance(pos2(x, y)), place.end.distance(pos2(ex, ey)), place.at.distance(middle), 0.];
             if speed.is_finite() {
-                let (start, long) = filled(place.side, speed, size);
+                let (start, long) = filled(place.side, speed, size, 800.);
                 off[3] = (start - bar.fill[0]).abs().max((long - bar.fill[1]).abs());
                 let number = |text: &str| text.split(|c: char| !c.is_ascii_digit() && c != '+').find(|t| !t.is_empty()).map(str::to_owned);
-                assert_eq!(number(&word(i, speed, size)), number(&bar.word));
+                assert_eq!(number(&word(i, speed, size, 800.)), number(&bar.word));
             }
             for (w, o) in worst.iter_mut().zip(off) { *w = w.max(o); }
             let gap = bar.dash.split(' ').nth(1).map_or(0., |gap| gap.parse().unwrap());
@@ -272,7 +272,7 @@ fn nothing_is_kept_or_made_before_the_bars_are_on_and_after() {
 
 #[test]
 fn texts_say_the_joint_and_a_round_speed() {
-    let large = |i, v| word(i, v, &LARGE);
+    let large = |i, v| word(i, v, &LARGE, 800.);
     assert_eq!(large(3, 31.), "R Hip 30°/s");
     assert_eq!(large(1, 694.9), "L Knee 690°/s");
     assert_eq!(large(5, 0.), "R Ankle 0°/s");
@@ -280,14 +280,29 @@ fn texts_say_the_joint_and_a_round_speed() {
     assert_eq!(large(0, f32::NAN), "", "a missing speed is not zero");
     assert_eq!(large(6, 0.), "Trunk 0°/s");
     assert_eq!(large(7, 811.), "Neck +810°/s");
-    assert_eq!(word(6, 800., &SMALL), "");
-    assert_eq!(word(7, 811., &SMALL), "+810°/s");
-    assert_eq!(filled(1., 800., &LARGE), (0., LARGE.long));
-    assert_eq!(filled(-1., 900., &SMALL), (0., SMALL.long));
-    assert_eq!([word(3, 31., &SMALL), word(3, 812., &SMALL), word(3, f32::NAN, &SMALL)], ["", "+810°/s", ""]);
+    assert_eq!(word(6, 800., &SMALL, 800.), "");
+    assert_eq!(word(7, 811., &SMALL, 800.), "+810°/s");
+    assert_eq!(filled(1., 800., &LARGE, 800.), (0., LARGE.long));
+    assert_eq!(filled(-1., 900., &SMALL, 800.), (0., SMALL.long));
+    assert_eq!([31., 812., f32::NAN].map(|v| word(3, v, &SMALL, 800.)), ["", "+810°/s", ""]);
     let size = |x, y| Size::of(Rect::from_min_size(pos2(9., 9.), vec2(x, y))).named;
     assert!(size(906., 799.) && size(1300., 500.));
     assert!(!size(453., 799.) && !size(610., 420.));
+}
+
+#[test]
+fn scale_changes_fill_and_overflow_but_keeps_the_speed() {
+    for full in [100., 200., 400., 800., 1600.] {
+        for size in [&LARGE, &SMALL] {
+            let half = size.long * 0.5;
+            assert_eq!(filled(-1., full * 0.5, size, full), (half, half));
+            assert_eq!(filled(1., full * 0.5, size, full), (0., half));
+            assert_eq!(filled(-1., full + 1., size, full), (0., size.long));
+            assert_eq!(word(7, full + 1., size, full), format!("{}+{full}°/s", if size.named { "Neck " } else { "" }));
+            assert!(!word(7, full, size, full).contains('+'));
+        }
+        assert_eq!(word(1, 181.1, &LARGE, full), if full < 181.1 { "L Knee +180°/s" } else { "L Knee 180°/s" });
+    }
 }
 
 #[test]
@@ -376,15 +391,16 @@ fn bars_follow_the_older_picture_that_is_on_screen() {
 
 /// Every text of the 3D view with the mouse at `mouse`, and what that click did.
 fn scene_texts(scene: &SceneFrame, bars: bool, camera: crate::model::camera::Camera, mouse: Pos2) -> (Vec<String>, crate::ui::scene::SceneOutput) {
-    scene_click(scene, bars, camera, mouse, Default::default())
+    scene_click(scene, bars.then_some(800), camera, mouse, Default::default())
 }
 
-fn scene_click(scene: &SceneFrame, bars: bool, camera: crate::model::camera::Camera, mouse: Pos2, modifiers: egui::Modifiers) -> (Vec<String>, crate::ui::scene::SceneOutput) {
+fn scene_click(scene: &SceneFrame, scale: Option<u16>, camera: crate::model::camera::Camera, mouse: Pos2, modifiers: egui::Modifiers) -> (Vec<String>, crate::ui::scene::SceneOutput) {
     use crate::ui::scene::{self, Layers, SceneOptions};
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 700.));
     let data = crate::model::views::sample_data("scene.tak", &["M", "N"]);
     let mut options = SceneOptions::default();
-    options.anatomy_display.joint_bars = bars;
+    options.anatomy_display.joint_bars = scale.is_some();
+    if let Some(step) = scale { options.anatomy_display.joint_scale = step; }
     let ctx = egui::Context::default();
     crate::anatomy::use_cpu(&ctx);
     let mut camera = camera;
@@ -417,7 +433,7 @@ fn ctrl_on_the_body_adds() {
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(900., 700.));
     let on = rect.center() + vec2(-60., 60.);
     let id = scene.renderer.pick(&scene.frame, &camera.view(rect), rect, on).unwrap().to_owned();
-    let at = |point, modifiers| { let out = scene_click(&scene, false, camera, point, modifiers).1; (out.anatomy_pick, out.clicked) };
+    let at = |point, modifiers| { let out = scene_click(&scene, None, camera, point, modifiers).1; (out.anatomy_pick, out.clicked) };
     use egui::Modifiers;
     assert_eq!(at(on, Modifiers::NONE), (Some((id.clone(), false)), None));
     for ctrl in [Modifiers::CTRL, Modifiers::COMMAND] { assert_eq!(at(on, ctrl), (Some((id.clone(), true)), None)); }
@@ -457,6 +473,13 @@ fn bars_show_only_when_on_and_leave_the_click_to_the_scene() {
         assert_eq!((click_on.clicked, click_on.anatomy_pick), (click_off.clicked, click_off.anatomy_pick));
     }
     scene.activity.speeds[2] = 0.;
+    let scaled = |choice| bar(&scene_click(&scene, Some(choice), camera, Pos2::ZERO, Default::default()).0);
+    assert!(scaled(0).is_empty(), "no bars until the first automatic step arrives");
+    let at_400 = scaled(400);
+    assert!(at_400.contains("R Knee +690°/s"));
+    assert!(scaled(1600).contains("R Hip 810°/s"));
+    scene.legs.set_auto_step(Some(400));
+    assert_eq!(bar(&scene_click(&scene, Some(0), camera, Pos2::ZERO, Default::default()).0), at_400);
     for (trunk, neck, count) in [(0., 0., 8), (0., f32::NAN, 7), (f32::NAN, f32::NAN, 6), (0., 0., 8)] {
         scene.activity.speeds[6..].copy_from_slice(&[trunk, neck]);
         assert_eq!(bar(&scene_texts(&scene, true, camera, Pos2::ZERO).0).len(), count);

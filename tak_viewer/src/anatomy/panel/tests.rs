@@ -323,6 +323,106 @@ mod foot {
         }
     }
 
+    impl Bench {
+        fn arrow(&mut self) -> Option<Pos2> {
+            let label = self.texts().into_iter().find(|t| t.0 == "Joint Bars").unwrap().1;
+            self.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.points.len() == 3 && p.fill == Color32::WHITE
+                    && (p.points[0].y - label.center().y).abs() < 5. && p.points[0].x > label.right() =>
+                    Some(p.points[2] - vec2(0., 2.)),
+                _ => None,
+            })
+        }
+
+        fn click_arrow(&mut self) {
+            let at = self.arrow().expect("scale arrow");
+            self.press(at);
+        }
+    }
+
+    #[test]
+    fn joint_scale_clicks_stay_in_the_panel() {
+        for width in [388., 177.] {
+            let mut b = Bench::new(width);
+            assert!(b.arrow().is_none());
+            b.click("Joint Bars");
+            assert!(b.display.joint_bars && b.arrow().is_some());
+            b.click_arrow();
+            assert!(b.has("Auto") && b.display.joint_bars);
+            let text = b.texts();
+            let auto = text.iter().find(|t| t.0 == "Auto").unwrap().1;
+            let left = auto.left() - 31.;
+            assert!((left + 155.) <= width - 6.);
+            if width == 177. { assert!((left - 15.).abs() < 1.); }
+            assert!(hover(&mut b, auto.center()).is_empty());
+            assert_eq!(b.display.joint_scale, 800);
+            b.click_arrow();
+            assert!(!b.has("Auto"));
+            for choice in JOINT_SCALES {
+                b.click_arrow();
+                b.click(&if choice == 0 { "Auto".to_owned() } else { format!("{choice}°/s") });
+                assert!(!b.has("Auto") && b.display.joint_bars);
+                assert_eq!(b.display.joint_scale, choice);
+            }
+            assert!(!b.display.emg_colors);
+            b.scene.as_mut().unwrap().legs.set_auto_step(Some(400));
+            b.click_arrow();
+            assert!(b.has("Auto · 400°/s"));
+            b.press(egui::pos2(8., 650.));
+            assert!(!b.has("Auto · 400°/s"));
+            b.click_arrow();
+            b.click("Joint Bars");
+            assert!(b.arrow().is_none() && !b.has("Auto · 400°/s"));
+            b.click("Joint Bars");
+            assert_eq!(b.display.joint_scale, 1600);
+            b.scene = None;
+            b.error = Some("No static");
+            assert!(b.arrow().is_none());
+            b.click("Joint Bars");
+            assert!(b.display.joint_bars);
+        }
+    }
+
+    #[test]
+    fn joint_scale_keys_follow_the_split_button() {
+        use egui::Key::*;
+        for width in [388., 177.] {
+            let mut b = Bench::new(width);
+            let tap = |b: &mut Bench, key, shift| {
+                for pressed in [true, false] {
+                    b.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false,
+                        modifiers: egui::Modifiers { shift, ..Default::default() } }]);
+                }
+            };
+            let keys = |b: &mut Bench, seq: &[egui::Key]| for &key in seq { tap(b, key, false); };
+            b.click("Joint Bars");
+            b.click_arrow();
+            keys(&mut b, &[Escape]);
+            assert!(!b.has("Auto") && scale_has_keys(&b.ctx));
+            let arrow = b.ctx.memory(|m| m.focused().unwrap());
+            keys(&mut b, &[ArrowDown, Home, ArrowUp, Enter]);
+            assert_eq!(b.display.joint_scale, 0);
+            keys(&mut b, &[Space, End, ArrowDown, Space]);
+            assert_eq!(b.display.joint_scale, 1600);
+            keys(&mut b, &[Enter, ArrowUp, ArrowUp, ArrowDown, Enter]);
+            assert_eq!(b.display.joint_scale, 800);
+            keys(&mut b, &[ArrowDown, Home, Tab]);
+            assert!(!b.has("Auto") && !scale_has_keys(&b.ctx));
+            tap(&mut b, Tab, true);
+            assert_eq!(b.ctx.memory(|m| m.focused()), Some(arrow));
+            keys(&mut b, &[Space, End]);
+            tap(&mut b, Tab, true);
+            assert!(!b.has("Auto") && scale_has_keys(&b.ctx));
+            assert_ne!(b.ctx.memory(|m| m.focused()), Some(arrow));
+            keys(&mut b, &[Enter]);
+            assert!(!b.display.joint_bars);
+            keys(&mut b, &[Space, Tab]);
+            assert!(b.display.joint_bars);
+            assert_eq!(b.ctx.memory(|m| m.focused()), Some(arrow));
+            assert_eq!(b.display.joint_scale, 800);
+        }
+    }
+
     /// The widest number, plain and in the bold letters of a checked box.
     #[test]
     fn a_hundred_fits_at_every_scale() {

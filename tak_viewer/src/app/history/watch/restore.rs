@@ -290,6 +290,13 @@ pub(super) fn apply(ctx: &egui::Context, app: &mut TakViewerApp, state: &Value, 
     }
     setting!(scene);
     let display = &mut s.scene.anatomy_display;
+    // Seeking back to a pending Auto frame must hide the bars again.
+    use crate::anatomy::panel::JOINT_SCALES;
+    if !JOINT_SCALES.contains(&display.joint_scale) || panels["scene"].is_null() {
+        display.joint_scale = 800;
+    }
+    display.replay_step = (display.joint_scale == 0).then(||
+        read::<u16>(&panels["joint_auto_step"]).filter(|n| JOINT_SCALES.contains(n)).unwrap_or(0));
     if let Some(ids) = read::<Vec<usize>>(&panels["anatomy_hidden"]) {
         if ids.len() != display.hidden.len() || ids.iter().any(|i| !display.hidden.contains(i)) {
             display.hidden = std::sync::Arc::new(ids.into_iter().collect());

@@ -58,6 +58,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | 3D Ctrl+A | Select visible markers in the last-clicked 3D view at its current frame. |
 | `View → Distance / Angle` | Toggle the readout for two or three selected markers. Select the angle vertex second. |
 | `View → 3D View → Center of Mass (COM)` | Show the 7 cm ball and its floor point from eight markers. Default off. |
+| Anatomy → `Joint Bars` | Click the label to show or hide all eight bars. Click its arrow to set one scale for all files and panes. Choose a number to compare takes or Auto for one scale per take. The viewer remembers your choice. |
 | Left drag / Ctrl+drag | Box-select / add box; nearest release marker primary |
 | Right drag / middle drag / wheel | Orbit / pan / zoom |
 | Click a panel name in the top bar | Open the panel, bring it to the front, or close it when in front |
@@ -141,7 +142,9 @@ Run `tak_viewer --commands edit edit-recording settings`. Pick one entry in `req
 
 Use `--joint-bars` or `--emg-colors --emg-map MAP` with an Anatomy screenshot or capture. A headless run never borrows personal bindings. MAP is a JSON array, for example `[{"device":3,"assignments":[{"channel":0,"structure_id":"tibialis_anterior_r"}]}]`. Count devices including plates and native channels from zero. Assign each channel and muscle or back electrode site once. Only nonplate channels qualify.
 
-Use `tak_viewer --activity-numbers FILE [--static STATIC] [--skeleton NAME_OR_UID] [--emg-map MAP] --out OUT.jsonl` for all recorded frames. Without MAP get speeds and the device list. With MAP get each assigned channel's 0.1 s mean relative to its own clean file peak. The first row includes reference values and peak frames. See [outputs](../docs/cli-outputs.md).
+Use `tak_viewer --activity-numbers FILE [--static STATIC] [--skeleton NAME_OR_UID] [--emg-map MAP] [--joint-bar-scale auto] --out OUT.jsonl` for all recorded frames. Without MAP get speeds and the device list. With MAP get each assigned channel's 0.1 s mean relative to its own clean file peak. The first row includes reference values and peak frames. See [outputs](../docs/cli-outputs.md).
+
+Use `--joint-bar-scale auto` for one step per take or pass 100, 200, 400, 800 or 1600 degrees/s to compare takes. Default 800. With `--screenshot` or `--capture` this turns on Joint Bars. Read `jointBarScale` for the choice and `jointBarStep` for the actual full bar. Speed values stay the same.
 
 `tak_viewer --watch-actions LOG_OR_TAKM [--recording N]` opens a recording in its own window. Cuts, speeds, zooms and hidden shortcuts are kept in the TAKM. Markers never change. Space plays or pauses. Left and Right step between actions. Pick a replacement take if the original moved.
 

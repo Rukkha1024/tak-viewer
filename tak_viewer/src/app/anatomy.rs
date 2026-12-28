@@ -50,21 +50,32 @@ impl TakViewerApp {
             self.anatomy.signals.matches(v.file_id, data, &self.settings.emg_bindings)) {
             self.anatomy.signals.snapshot(pose.frame_index, &pose.renderer.model, &pose.renderer.catalog)
         } else { Default::default() };
+        let mut step = display.replay_step.filter(|&value| value != 0);
         if display.joint_bars {
             if let Some(input) = Self::angle_input(v, &self.marker_ui[active], true) {
+                if display.replay_step.is_none() {
+                    step = self.angles.auto_step(active, &input);
+                    if display.joint_scale == 0 && !self.angles.ready(active, &input) {
+                        activity.pending = true;
+                    }
+                }
                 match self.angles.speeds(active, &input, pose.frame_index) {
                     Some(Ok((generation, values, anchors))) => {
                         activity.generation.speeds = generation;
                         activity.speeds = values;
                         activity.anchors = anchors;
                     }
-                    Some(Err(reason)) => activity.error = Some(reason.into()),
+                    Some(Err(reason)) => {
+                        step = None;
+                        activity.error = Some(reason.into());
+                    }
                     None => activity.pending = true,
                 }
             }
         }
         let Some(scene) = &mut self.views[active].anatomy else { return };
         scene.activity = activity;
+        scene.legs.set_auto_step(step);
         if !display.joint_bars { scene.legs.release(); }
         if scene.decoration.is_none() && self.anatomy.cli_expand {
             if let Some(name) = driver::expand() {
@@ -91,6 +102,7 @@ impl TakViewerApp {
             self.anatomy.panel.joint.clone(), scene.activity.generation);
         // Bars and speeds lie over the body. A new key would take the body away until its next picture.
         (key.0.joint_bars, key.3.speeds) = Default::default();
+        (key.0.joint_scale, key.0.replay_step) = Default::default();
         if scene.decoration.as_ref() != Some(&key) {
             scene.frame = panel::decorate_activity(&scene.renderer, &scene.original, &key.0, &key.1,
                 key.2.as_ref(), &scene.activity);

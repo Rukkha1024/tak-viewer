@@ -101,17 +101,18 @@ pub(super) fn small_width(ui: &Ui, text: &str) -> f32 { width(ui, text, egui::Fo
 const LAYERS: [&str; 4] = ["Muscles", "Bones", "Tendons and fasciae", "Head"];
 
 /// The gap between the buttons, a little less where a row of the drawn layout would just not fit.
-fn button_gap(ui: &Ui, narrow: bool) -> f32 {
+fn button_gap(ui: &Ui, narrow: bool, bars: bool) -> f32 {
     let usual = ui.spacing().item_spacing.x;
     let font = egui::TextStyle::Button.resolve(ui.style());
     let button = |text: &str| width(ui, text, font.clone()) + 2. * ui.spacing().button_padding.x;
     let show = ui.spacing().icon_width + ui.spacing().icon_spacing + width(ui, "Show in 3D", font.clone());
     let sum = |buttons: &[&str]| buttons.iter().map(|text| button(text)).sum::<f32>();
+    let joint = if bars { scale::size(narrow).x } else { button("Joint Bars") };
     let rows = if narrow {
-        vec![(show + button("Joint Bars"), 1.), (button("EMG Colors") + link_width(ui), 1.), (sum(&["Marker Gaps", "X-ray"]), 1.),
+        vec![(show + joint, 1.), (button("EMG Colors") + link_width(ui), 1.), (sum(&["Marker Gaps", "X-ray"]), 1.),
             (sum(&[LAYERS[0], LAYERS[1], LAYERS[3]]), 2.)]
     } else {
-        vec![(show + sum(&["Joint Bars", "EMG Colors", "Marker Gaps"]), 3.), (button("X-ray") + sum(&LAYERS), 4.)]
+        vec![(show + joint + sum(&["EMG Colors", "Marker Gaps"]), 3.), (button("X-ray") + sum(&LAYERS), 4.)]
     };
     // Less than two points is no gap any more: let the row wrap.
     rows.into_iter().map(|(sum, gaps)| ((ui.available_width() - sum) / gaps - 0.1).min(usual)).filter(|gap| *gap >= 2.).fold(usual, f32::min)
@@ -137,14 +138,14 @@ impl Panel {
     /// Show in 3D and every button in one flow. `beside`: the link stands next to EMG Colors.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tools(&mut self, ui: &mut Ui, on: &mut bool, display: &mut Display, ready: bool, state: State, beside: bool,
-        event: &mut impl FnMut(PanelEvent, &egui::Response)) {
+        auto: Option<u16>, event: &mut impl FnMut(PanelEvent, &egui::Response)) {
         let narrow = row_width(ui) < columns::NARROW;
-        let gap = button_gap(ui, narrow);
+        let gap = button_gap(ui, narrow, display.joint_bars && ready);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             let check = ui.checkbox(on, "Show in 3D");
             if check.changed() { event(PanelEvent::Display, &check); }
-            toggle(ui, ready, &mut display.joint_bars, "Joint Bars", event);
+            scale::button(ui, ready, narrow, display, auto, event);
             emg_button(ui, ready, display, state, event);
             if beside && ready && state != State::Unusable {
                 let size = egui::vec2(link_width(ui), ui.spacing().interact_size.y);

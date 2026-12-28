@@ -613,7 +613,7 @@ pub(crate) fn show_response(
     if opts.anatomy_display.joint_bars {
         if let Some(scene) = anatomy.filter(|s| s.decoration.as_ref().is_some_and(|d| d.2.is_none())) {
             let _span = crate::platform::bench_timing::span("scene.joint_bars");
-            crate::anatomy::bars::paint(&painter, &view, rect, scene, response.id,
+            crate::anatomy::bars::paint(&painter, &view, rect, scene, response.id, opts.anatomy_display.joint_scale,
                 projected.iter().map(|m| (m.pos, m.radius)));
         }
     }

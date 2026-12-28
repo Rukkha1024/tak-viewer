@@ -61,8 +61,30 @@ pub fn take_args(args: &mut Vec<String>) -> Result<(), String> {
     parse_args(args, true)
 }
 
+pub fn scale_name(scale: u16) -> String {
+    if scale == 0 { "auto".into() } else { scale.to_string() }
+}
+
+pub fn parse_scale(value: &str) -> Result<u16, String> {
+    super::panel::JOINT_SCALES.into_iter().find(|&s| scale_name(s) == value)
+        .ok_or_else(|| format!("--joint-bar-scale 값이 잘못됐어요. ({value})"))
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarScale {
+    #[serde(serialize_with = "serialize_scale")]
+    pub joint_bar_scale: u16,
+    pub joint_bar_step: u16,
+}
+
+fn serialize_scale<S: serde::Serializer>(choice: &u16, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&scale_name(*choice))
+}
+
 pub(crate) fn parse_args(args: &mut Vec<String>, install: bool) -> Result<(), String> {
     let mut on = false;
+    let mut scale = None;
     let mut config = Config {
         capture: args.iter().any(|a| a == "--headless") && args.iter().any(|a| a == "--screenshot"),
         ..Default::default()
@@ -70,6 +92,13 @@ pub(crate) fn parse_args(args: &mut Vec<String>, install: bool) -> Result<(), St
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--joint-bar-scale" => {
+                args.remove(i);
+                if i == args.len() || scale.is_some() { return Err("--joint-bar-scale 값을 하나만 지정해 주세요.".into()); }
+                scale = Some(parse_scale(&args.remove(i))?);
+                config.display.joint_bars = true;
+                on = true;
+            }
             "--joint-bars" | "--emg-colors" => {
                 on = true;
                 if args.remove(i) == "--joint-bars" { config.display.joint_bars = true; }
@@ -136,6 +165,7 @@ pub(crate) fn parse_args(args: &mut Vec<String>, install: bool) -> Result<(), St
             _ => i += 1,
         }
     }
+    if let Some(choice) = scale { config.display.joint_scale = choice; }
     if config.display.emg_colors && config.display.stretch {
         return Err("근전도 색과 근육 길이 색 중 하나만 골라 주세요.".into());
     }

@@ -67,6 +67,10 @@ fn option(cmd: &str, name: &str) -> Value {
         "--bench-play" if graph => { bounds=format!("{:?}",gesture::PLAY); ("number",bounds.as_str()) },
         "--bench-window" if graph => { bounds=format!("{:?}",gesture::WINDOW); ("integer",bounds.as_str()) },
         "--graph-y-zoom" => ("number","positive"),
+        "--joint-bar-scale" => {
+            choices = crate::anatomy::panel::JOINT_SCALES.map(crate::anatomy::driver::scale_name).join("|");
+            ("enum", choices.as_str())
+        }
         "--view" | "--views" if matches!(cmd,"--capture"|"--check") => {
             choices=crate::capture::VIEWS.iter().map(|p|p.0).chain(["all"]).collect::<Vec<_>>().join("|");
             ("list",choices.as_str())
@@ -431,7 +435,7 @@ pub(crate) fn query(usage: &str, args: &[String]) -> Result<Value, String> {
         match name {
             "--only" => extra("--overlay"),
             "--send" => extra("--start-recording --stop-recording --restore-recording"),
-            "--capture" => extra("--frames --views --view --size --trail --select --fit --ui --no-names --out --no-sheet --headless --com"),
+            "--capture" => extra("--frames --views --view --size --trail --select --fit --ui --no-names --out --no-sheet --headless --com --joint-bars --joint-bar-scale"),
             "--check" => extra("--roles --frames --views --select --top --no-pictures --size --fit --trail --no-names --no-sheet --ui"),
             "--bench-pan" | "--bench-value-zoom" | "--bench-time-zoom" | "--bench-paging" =>
                 super::headless::graph_gesture::OPTIONS.iter().for_each(|flag| extra(flag)),
@@ -455,7 +459,7 @@ pub(crate) fn query(usage: &str, args: &[String]) -> Result<Value, String> {
                 --anatomy-panel --anatomy-pick --anatomy-search --anatomy-skeleton --anatomy-static --anatomy-stretch
                 --anatomy-view-menu --anatomy-xray --context-menu --crop --crop-only --crop-panel --drop-preview
                 --edit-bottom --edit-comment --edit-pattern --edit-split --edit-tools --emg-colors --emg-map
-                --graph-fit-range --graph-lock --graph-y-zoom --hide --hover --joint-bars --labeling-link --menu-capture
+                --graph-fit-range --graph-lock --graph-y-zoom --hide --hover --joint-bars --joint-bar-scale --labeling-link --menu-capture
                 --progress-menu --regions --reverse-playing --scene-follow --scene-view --select-visible --settings-file
                 --shot-c3d-export --shot-c3d-sample --shot-comment-types --shot-help --shot-help-bottom --shot-help-size
                 --shot-label --shot-marker-menu --shot-marker-order --shot-overlay-picks --shot-tabs --shot-update

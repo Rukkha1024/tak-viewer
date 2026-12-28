@@ -713,6 +713,30 @@ fn z3_long() {
 }
 
 #[test]
+fn joint_scale_replay_seeks_between_auto_pending_manual_and_legacy() {
+    let root = TempDir::new("joint_scale");
+    let dir = root.join("w");
+    takes(&dir);
+    let mut run = begin(&dir, "a.takm");
+    let mut previous = Value::Null;
+    for (choice, step, expected) in [
+        (Some(0), Some(400), Some(400)), (Some(0), None, Some(0)),
+        (Some(200), None, None), (Some(0), Some(1600), Some(1600)),
+        (None, None, None), (Some(0), Some(400), Some(400)),
+    ] {
+        let mut display = json!({"joint_bars":true});
+        if let Some(n) = choice { display["joint_scale"] = json!(n); }
+        let mut state = json!({"panels":{"scene":{"anatomy_display":display}}});
+        if choice.is_some() { state["panels"]["joint_auto_step"] = json!(step); }
+        restore::apply(&run.ctx, &mut run.app, &state, &mut previous, &Default::default(), 0);
+        let shown = &run.app.settings.scene.anatomy_display;
+        assert!(shown.joint_bars);
+        assert_eq!(shown.joint_scale, choice.unwrap_or(800));
+        assert_eq!(shown.replay_step, expected);
+    }
+}
+
+#[test]
 fn z3_windows_and_bones() {
     let root = TempDir::new("bones");
     let dir = root.join("w");

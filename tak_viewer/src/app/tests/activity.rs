@@ -68,10 +68,31 @@ fn activity_numbers_from_synthetic_take_and_reread_protection() {
     let owned = |p: &Path| p.to_string_lossy().into_owned();
     let args = vec![owned(&record), "--static".into(), owned(&still), "--emg-map".into(), owned(&map),
         "--out".into(), owned(&output)];
+    let mut no_static = args.clone();
+    no_static[2] = owned(&synthetic("missing"));
+    no_static.extend(["--joint-bar-scale", "auto"].map(String::from));
+    assert_eq!(crate::command::activity::run(&no_static), 1);
+    assert!(!output.exists());
     assert_eq!(crate::command::activity::run(&args), 0);
     let text = std::fs::read_to_string(&output).unwrap();
     let rows: Vec<serde_json::Value> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
     assert_eq!(rows.len(), 300);
+    assert!(rows.iter().all(|row| row["jointBarScale"] == "800" && row["jointBarStep"] == 800));
+    for (choice, step) in [("auto", 100), ("1600", 1600)] {
+        let scaled_output = dir.join(format!("values-{choice}.jsonl"));
+        let mut scaled = args.clone();
+        *scaled.last_mut().unwrap() = owned(&scaled_output);
+        scaled.extend(["--joint-bar-scale", choice].map(String::from));
+        assert_eq!(crate::command::activity::run(&scaled), 0);
+        let text = std::fs::read_to_string(scaled_output).unwrap();
+        assert_eq!(text.lines().count(), rows.len());
+        for (line, original) in text.lines().zip(&rows) {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["jointBarScale"], choice);
+            assert_eq!(row["jointBarStep"], step);
+            assert_eq!(row["turnSpeed"], original["turnSpeed"]);
+        }
+    }
     assert_eq!(rows[0]["frame"], 0);
     assert_eq!(rows[299]["frame"], 299);
     assert!(rows[0]["turnSpeed"]["LHip"].is_null());

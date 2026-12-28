@@ -150,8 +150,8 @@ B89,Graph value zoom speed,tak_viewer --bench-value-zoom FRAMES FILE,full,Comman
 B90,Graph time zoom speed,tak_viewer --bench-time-zoom FRAMES FILE,full,Command only. Text output.,manual
 B91,Saved Progress read speed,tak_viewer --bench-progress FILE,full,Read-only benchmark.,manual
 B92,File load time and memory,tak_viewer --bench-load FILE,full,Command only. Text output.,manual
-B93,Joint bars and EMG colors,tak_viewer --headless --screenshot OUT.png --joint-bars --emg-colors --emg-map MAP FILE,full,Explicit file-specific assignments including individual back electrodes.,manual
-B94,Joint and EMG values,tak_viewer --activity-numbers FILE --static STATIC --emg-map MAP --out OUT.jsonl,full,Absolute frames with eight speeds and unclipped ratios per assigned target.,manual
+B93,Joint bars and EMG colors,tak_viewer --headless --screenshot OUT.png --joint-bars --joint-bar-scale 400 --emg-colors --emg-map MAP FILE,full,Pick a shared bar scale by keyboard or pointer. Explicit file-specific assignments include individual back electrodes.,Direct.button.Tab
+B94,Joint and EMG values,tak_viewer --activity-numbers FILE --static STATIC --joint-bar-scale auto --emg-map MAP --out OUT.jsonl,full,Absolute frames with eight speeds and the chosen scale and effective step plus unclipped ratios per assigned target.,manual
 B95,Set the muscle and side of a channel,tak_viewer --settings set emg --from REQUEST.json,full,"Save channel muscle and side by device signature and optional person",Direct.hold.Escape|Direct.muscle_cell.Escape|Direct.muscle_cell.Tab|Direct.muscle_cell.ArrowDown|Direct.muscle_cell.ArrowUp
 A46,Verify a TAKM on its own,tak_viewer --verify-takm FILE,full,Standalone seal and journal checks.,manual
 A47,"Explorer copy, cut, paste, rename, trash, new folder","",gap,pending: Explorer file changes need the user to choose destinations and resolve conflicts. Only the window moving files checks open requests against its batch. No viewer filesystem command.,WsAction.CommitName|Explorer.Cut|Explorer.Copy|Explorer.Paste|Explorer.Rename|Explorer.Delete|Explorer.NewFolder|Key.Copy|Key.Cut|Key.Paste|Direct.clipboard_keys.V

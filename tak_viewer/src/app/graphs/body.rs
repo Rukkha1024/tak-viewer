@@ -67,7 +67,7 @@ impl TakViewerApp {
                 .filter(|input| current(slot, input.data))
         });
         self.com.update(ctx, com_on, com);
-        self.angles.update(ctx, angles);
+        self.angles.update(ctx, angles, display.joint_scale == 0 && display.replay_step.is_none());
         let view = &mut self.views[slot];
         let explicit = crate::anatomy::driver::emg_map();
         let data = view.data.as_ref().filter(|d| visible && display.emg_colors && !d.is_preview() && !d.is_first_pose());

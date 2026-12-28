@@ -610,7 +610,7 @@ fn safe_key(k: &str) -> bool {
     matches!(k,
         "open" | "option" | "picked" | "surface" | "node" | "position" | "labeling_increment" | "labeling_link" |
         "open_files" | "overlay" | "graph" | "graph_layouts" | "layout" | "filters" | "omitted_cells" |
-        "scene" | "emg_map" | "anatomy_stretch" | "anatomy_hidden" | "anatomy_pick" | "anatomy_picks" | "anatomy_list" | "anatomy_scroll" | "anatomy_joint" | "marker_order" |
+        "scene" | "joint_auto_step" | "emg_map" | "anatomy_stretch" | "anatomy_hidden" | "anatomy_pick" | "anatomy_picks" | "anatomy_list" | "anatomy_scroll" | "anatomy_joint" | "marker_order" |
         "marker_orders" | "hidden" | "places" | "enlarged" | "tag_pick" | "total" |
         "preview" | "analog_pending" | "size" | "modified" | "secs_since_epoch" | "nanos_since_epoch" |
         "overlay_targets" | "comment_sort" | "chosen_static" | "explorer" | "root_count" | "host_count" |
@@ -780,6 +780,19 @@ fn recording_discard_privacy() {
         if file==owner {
             assert_eq!(row["details"],json!({"data":{"file":"this file","saved":checksum}}));
         } else { assert_eq!(row["details"],json!({})); }
+    }
+}
+
+#[test]
+fn joint_scale_survives_embedded_recording_and_pending_delta() {
+    let mut scene = crate::ui::scene::SceneOptions::default();
+    scene.anatomy_display.joint_scale = 0;
+    for step in [Some(400), None] {
+        let mut row = json!({"kind":"screen","details":{"state":{"panels":{"scene":scene,"joint_auto_step":step}}}});
+        project(&mut row, "owner");
+        let panels = &row["details"]["state"]["panels"];
+        assert_eq!(panels["scene"]["anatomy_display"]["joint_scale"], 0);
+        assert_eq!(panels.get("joint_auto_step"), Some(&json!(step)));
     }
 }
 

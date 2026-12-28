@@ -47,6 +47,41 @@ fn values(output: &Output, side: usize, joint: usize) -> &Curves {
 }
 
 #[test]
+fn auto_scale_tracks_the_take_and_marker_revision_without_retracking_on_selection() {
+    let mut lab = Lab::new("angle_steps");
+    let mut worker = Worker::default();
+    let ctx = egui::Context::default();
+    lab.write("000001_tsta_static.tak", sample_full_body_static());
+    let quiet = Arc::new(lab.walk("000001_tsta_walk.tak", ""));
+    let turn = || sample_full_body_tak(60, |name, i| {
+        Some(standing_marker(name, if name.ends_with("HD") { 9. * i as f32 } else { 0. }))
+    });
+    let edit = Arc::new(lab.edited("000001_tsta_walk.tak", turn()));
+    let other = Arc::new(lab.edited("000001_tsta_other.tak", turn()));
+    let missing = Arc::new(lab.walk("000002_tsta_walk.tak", ""));
+    let settle = |worker: &mut Worker, data: &Arc<ViewData>, auto: bool, previous, expected| {
+        let input = || Input { bars: true, file: 1, data, selected: None, remote: false };
+        assert_eq!(worker.auto_step(0, &input()), previous);
+        let watchdog = crate::platform::work_queue::TestWatchdog::new();
+        loop {
+            worker.update(&ctx, std::array::from_fn(|slot| (slot == 0).then(input)), auto);
+            if worker.ready(0, &input()) { break; }
+            assert_eq!(worker.auto_step(0, &input()), previous);
+            watchdog.pause(|| "angle step".into());
+        }
+        assert_eq!(worker.auto_step(0, &input()), expected);
+        worker.speeds(0, &input(), 10).unwrap().ok().map(|frame| frame.0)
+    };
+    let initial = settle(&mut worker, &quiet, false, None, None);
+    assert!(initial.is_some() && worker.scales.idle());
+    assert_eq!(settle(&mut worker, &quiet, true, None, Some(100)), initial);
+    settle(&mut worker, &edit, true, Some(100), Some(1600));
+    assert_eq!(settle(&mut worker, &quiet, true, Some(1600), Some(100)), initial);
+    settle(&mut worker, &other, true, None, Some(1600));
+    assert_eq!(settle(&mut worker, &missing, true, None, None), None);
+}
+
+#[test]
 fn an_edit_repeats_the_angles_and_not_the_static() {
     let mut lab = Lab::new("angle_edit");
     let still = lab.write("000001_tsta_static.tak", sample_full_body_static());

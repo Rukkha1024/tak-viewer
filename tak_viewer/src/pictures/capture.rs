@@ -28,6 +28,8 @@ tak_viewer --capture <file.tak|file.takm|file.c3d> [options]      (WSL paths are
   --fit frame|take|selected   what the camera frames (default frame = markers of that frame)
   --no-names           hide marker names (default: names of labeled markers are shown)
   --ui                 keep the side panels (default: 3D view only)
+  --joint-bars         show joint bars (default full scale 800 degrees/s)
+  --joint-bar-scale auto|100|200|400|800|1600   show bars with this scale
   --size 1600x1000     window size in points
   --out DIR            output folder (default <repo>/experiments/tak_captures/<time>_<file>,
                        outside a repo <temp folder>/tak_viewer/captures/<time>_<file>)

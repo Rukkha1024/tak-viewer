@@ -129,7 +129,7 @@ const SECTIONS: &[(&str, Rows)] = &[
     ("Anatomy", &[
         (concat!("Click a muscle / ", command_key!(), "+click"), "Pick this muscle, click it again to clear / add or remove it. Esc clears."),
         ("Boxes in the list", "Add or remove the left or right side. A dash means only a part of the group. Click a name for both sides."),
-        ("Joint Bars", "Neck, trunk and legs share one scale. Full = 800 degrees/s. Missing bars disappear. Dashed lines mark the farther leg."),
+        ("Joint Bars", "Use the arrow to set one scale for all views (starts at 800 degrees/s). Auto sets it per file. All eight bars share it. Missing bars disappear. Dashed lines mark the farther leg."),
         ("EMG Colors", "Each muscle uses a 0.1 s average. 100% is its highest clean average in this file."),
         ("Channels...", "Set muscle and side for everyone using the device or just this person."),
         ("Back muscle", "Color between the L4, T10 and C4 electrodes is an estimate."),

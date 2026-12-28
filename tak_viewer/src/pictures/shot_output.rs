@@ -231,6 +231,7 @@ pub fn parse(args: &[String]) -> Result<(Options, Vec<String>), String> {
 /// Rectangles are collected in the frame that requests the screenshot.
 #[derive(Default)]
 pub struct Regions {
+    pub bars: Option<crate::anatomy::driver::BarScale>,
     rects: BTreeMap<String, Rect>,
     collecting: bool,
     pixels_per_point: Option<f32>,
@@ -298,6 +299,8 @@ pub fn verify_png(path: &Path, [w, h]: [usize; 2]) -> io::Result<()> {
 
 #[derive(Serialize)]
 struct RegionFile {
+    #[serde(flatten)]
+    bars: Option<crate::anatomy::driver::BarScale>,
     size: [usize; 2],
     pixels_per_point: f32,
     regions: BTreeMap<String, [usize; 4]>,
@@ -376,6 +379,7 @@ pub fn write(
     }
     if let Some(path) = sidecar {
         let json = serde_json::to_vec_pretty(&RegionFile {
+            bars: regions.bars,
             size: [w, h],
             pixels_per_point: ppp,
             regions: rects,
@@ -384,6 +388,7 @@ pub fn write(
         check(&path, std::fs::write(&path, json))?;
         print_saved(&path, None);
     }
+    if let Some(bars) = regions.bars { println!("{}", serde_json::json!(bars)); }
     Ok(())
 }
 
@@ -562,6 +567,7 @@ mod tests {
         let image = ColorImage::new([10, 15], Color32::WHITE);
         assert!(write(&shot, &image, 1.0, Regions::default()).is_err());
         let mut regions = Regions::begin(1.0);
+        regions.bars = Some(crate::anatomy::driver::BarScale { joint_bar_scale: 0, joint_bar_step: 400 });
         regions.record("COMMENTS", parse_rect("2,4,6,3").unwrap());
         regions.freeze();
         regions.record("COMMENTS", parse_rect("0,0,1,1").unwrap());
@@ -572,6 +578,8 @@ mod tests {
             serde_json::from_slice(&std::fs::read(temp.join("picture.regions.json")).unwrap())
                 .unwrap();
         assert_eq!(json["regions"]["COMMENTS"], serde_json::json!([2, 4, 6, 3]));
+        assert_eq!(json["jointBarScale"], "auto");
+        assert_eq!(json["jointBarStep"], 400);
     }
 
     /// Colors go into the file as painted, with alpha multiplied in, and come back byte for byte.

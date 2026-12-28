@@ -11,6 +11,7 @@ use tak_core::{edit::fill::FillMethod, signal::Step};
 pub(super) struct Panels {
     marker_order: SharedOrders,
     scene: SceneOptions,
+    joint_auto_step: Option<u16>,
     anatomy_stretch: bool,
     #[serde(serialize_with = "hidden_ids")]
     anatomy_hidden: Arc<HashSet<usize>>,
@@ -166,6 +167,9 @@ pub(super) fn capture(app: &TakViewerApp, ctx: &egui::Context) -> Panels {
     Panels {
         marker_order: SharedOrders::capture(app),
         scene: s.scene.clone(),
+        joint_auto_step: app.view().anatomy.as_ref()
+            .filter(|scene| s.scene.anatomy_display.joint_scale == 0 && scene.file_id == app.view().file_id)
+            .and_then(|scene| scene.legs.auto_step()),
         anatomy_stretch: s.scene.anatomy_display.stretch,
         anatomy_hidden: s.scene.anatomy_display.hidden.clone(),
         anatomy_picks: app.anatomy.panel.chosen.clone(),
@@ -272,4 +276,24 @@ pub(super) fn capture(app: &TakViewerApp, ctx: &egui::Context) -> Panels {
         },
         recordings: app.shown_recordings(ctx.input(|i| i.time)),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn joint_scale_captures_only_the_active_take_and_not_a_stale_step() {
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.settings.scene.anatomy_display.joint_bars = true;
+    app.settings.scene.anatomy_display.joint_scale = 0;
+    let mut scene = crate::anatomy::SceneFrame::sample(app.view().file_id, 0);
+    scene.legs.set_auto_step(Some(400));
+    app.view_mut().anatomy = Some(scene);
+    let state = serde_json::to_value(capture(&app, &ctx)).unwrap();
+    assert_eq!(state["scene"]["anatomy_display"]["joint_scale"], 0);
+    assert_eq!(state["joint_auto_step"], 400);
+    app.settings.scene.anatomy_display.joint_scale = 200;
+    assert_eq!(capture(&app, &ctx).joint_auto_step, None);
+    app.settings.scene.anatomy_display.joint_scale = 0;
+    app.view_mut().anatomy.as_mut().unwrap().file_id ^= 1;
+    assert_eq!(capture(&app, &ctx).joint_auto_step, None);
 }

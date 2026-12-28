@@ -725,6 +725,9 @@ impl Settings {
         }
         super::layout::panes::fit_graph_places(&mut self.graph_boxes, &mut self.plate_boxes, &mut self.plate_channels);
         self.graph_opacity = self.graph_opacity.min(100);
+        if !crate::anatomy::panel::JOINT_SCALES.contains(&self.scene.anatomy_display.joint_scale) {
+            self.scene.anatomy_display.joint_scale = 800;
+        }
         crate::model::marker_order::remove_old_defaults(self);
         crate::model::marker_order::clean(&mut self.marker_order);
         for names in self.marker_orders.values_mut() {
@@ -802,6 +805,23 @@ fn activity_legacy_settings() {
     assert_eq!(legacy.speed, 0.5);
     assert!(!legacy.scene.anatomy_display.joint_bars && !legacy.scene.anatomy_display.emg_colors);
     assert!(legacy.emg_bindings.0.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn joint_scale_preserves_old_preferences_and_saves_only_the_choice() {
+    let mut old: Settings = ron::from_str(r#"(scene:(anatomy_display:(joint_bars:true)),speed:0.5)"#).unwrap();
+    old.migrate();
+    assert_eq!(old.scene.anatomy_display.joint_scale, 800);
+    assert!(old.scene.anatomy_display.joint_bars && old.speed == 0.5);
+    for choice in crate::anatomy::panel::JOINT_SCALES {
+        old.scene.anatomy_display.joint_scale = choice;
+        old.scene.anatomy_display.replay_step = Some(400);
+        let mut next: Settings = ron::from_str(&ron::to_string(&old).unwrap()).unwrap();
+        next.migrate();
+        assert_eq!(next.scene.anatomy_display.joint_scale, choice);
+        assert_eq!(next.scene.anatomy_display.replay_step, None);
+    }
 }
 
 #[cfg(test)]

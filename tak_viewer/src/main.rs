@@ -531,7 +531,7 @@ fn usage() -> String {
         command::types::USAGE,
         command::frames::USAGE,
         command::activity::USAGE,
-        "  Anatomy display: --joint-bars --emg-colors --emg-map MAP",
+        "  Anatomy display: --joint-bars --joint-bar-scale auto|100|200|400|800|1600 --emg-colors --emg-map MAP",
         command::update::USAGE,
         command::takes::USAGE,
         summary_command::USAGE,
