@@ -1063,8 +1063,21 @@ mod bench {
     }
 }
 
+pub(crate) fn parse_output(args: &[String]) -> Result<&str, String> {
+    let out = args.first().ok_or("Anatomy probe needs output directory")?;
+    if args.get(1).is_some_and(|arg| arg=="motion") {
+        if args.len()<5 || !args[2..4].iter().all(|p|tak_core::takm::is_takm_path(Path::new(p))) {
+            return Err("Motion requires WALK.takm STATIC.takm FIRST:LAST [FIRST:LAST …]".into());
+        }
+        for interval in args[4..].iter().filter(|a| !a.starts_with("--")) {
+            tak_core::frame_ranges::parse_colon(interval).ok_or("Use FIRST:LAST")?;
+        }
+    }
+    Ok(out)
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
-    let out = directory(args.first().ok_or("Anatomy probe needs output directory")?)?;
+    let out = directory(parse_output(args)?)?;
     if args.get(1).is_some_and(|s| s == "paired") { return paired::run(&out,&args[2..]); }
     if args.get(1).is_some_and(|s| s == "samples") {
         if args.len()==5 { return quality::run(&out,&args[2..]); }
@@ -1546,10 +1559,13 @@ impl eframe::App for Window {
     }
 }
 
+pub(crate) fn valid_window(args: &[String]) -> bool {
+    args.len() == 3 && matches!(args[1].as_str(), "1" | "4")
+        && matches!(args[2].as_str(), "off" | "solid" | "xray")
+}
+
 pub fn window(args: &[String]) -> eframe::Result<()> {
-    if args.len() != 3
-        || !matches!(args[1].as_str(), "1" | "4")
-        || !matches!(args[2].as_str(), "off" | "solid" | "xray")
+    if !valid_window(args)
     {
         super::super::cli_exit(2, "--anatomy-window OUT 1|4 off|solid|xray");
     }

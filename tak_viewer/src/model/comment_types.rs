@@ -93,11 +93,15 @@ pub fn read(path: Option<&Path>) -> Snapshot {
     }
 }
 
-pub fn run_list(args: &[String]) -> Result<(), (i32, String)> {
+pub const JSON_OUTPUT: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--json", optional: true, replace: true,
+};
+
+pub(crate) fn parse_list(args: &[String]) -> Result<Option<PathBuf>, (i32, String)> {
     let output = match args {
         [] => None,
-        [flag] if flag == "--json" => None,
-        [flag, file] if flag == "--json" && !file.starts_with('-') && !file.trim().is_empty() => {
+        [flag] if flag == JSON_OUTPUT.flag && JSON_OUTPUT.optional => None,
+        [flag, file] if flag == JSON_OUTPUT.flag && !file.starts_with('-') && !file.trim().is_empty() => {
             Some(workspace::resolve_path(file))
         }
         _ => {
@@ -107,6 +111,11 @@ pub fn run_list(args: &[String]) -> Result<(), (i32, String)> {
             ))
         }
     };
+    Ok(output)
+}
+
+pub fn run_list(args: &[String]) -> Result<(), (i32, String)> {
+    let output = parse_list(args)?;
     let dir = instances::data_dir_override().map_err(|msg| (2, msg))?;
     let path = path(dir.as_deref());
     let snapshot = read(path.as_deref());

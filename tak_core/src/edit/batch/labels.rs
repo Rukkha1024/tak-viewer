@@ -26,6 +26,13 @@ enum Action {
     DeleteDefinition { target: TrackRef },
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Action) = |action| match action {
+    Action::Assign { .. } | Action::Unlabel { .. } | Action::Merge { .. } | Action::Exchange { .. }
+    | Action::Move { .. } | Action::Rename { .. } | Action::DeleteDefinition { .. } => (),
+};
+
 fn label_key(s: &DocumentSnapshot, report: &mut Report, target: &TrackRef) -> Result<LabelKey, String> {
     // A declaration can exist before its first point. Never guess among groups.
     let key = if let TrackRef::Name(name) = target {

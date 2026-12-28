@@ -5,6 +5,11 @@ use serde_json::json;
 
 pub(crate) const USAGE: &str = "tak_viewer --comment-types --from types.json [--dry-run | --save]";
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<(&str, bool), String> {
     if let [from, path, rest @ ..] = args {
         if from == "--from" && !path.starts_with("--") {

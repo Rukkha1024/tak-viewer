@@ -1,5 +1,9 @@
 //! Exercise GRAPH with pointer events through the normal app frame, without a desktop.
 
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--bench-screenshot", optional: false, replace: true,
+};
+
 use super::{frame_input, ms, BenchTrace, FrameTiming, TakViewerApp, Textures, CLEAR};
 use crate::platform::bench_timing;
 use crate::ui::graph::tracks::{self, Layout};
@@ -40,6 +44,21 @@ impl Gesture {
     }
 }
 
+pub(crate) const SELECT: std::ops::RangeInclusive<usize> = 1..=8;
+pub(crate) const WINDOW: std::ops::RangeInclusive<u32> = 2..=100_000;
+pub(crate) const PLAY: std::ops::RangeInclusive<f64> = 0.1..=8.0;
+pub(crate) const DIMENSION: std::ops::RangeInclusive<usize> = 400..=8000;
+pub(crate) const LAYOUTS: [(&str, Layout); 2] = [("channels", Layout::Channels), ("combined", Layout::Combined)];
+pub(crate) const OPTIONS: &[&str] = &[
+    "--graph-layout", "--bench-select", "--bench-detached", "--bench-size", "--bench-overlay",
+    "--bench-trace", "--bench-play", "--bench-window", "--bench-screenshot",
+];
+
+#[cfg(test)]
+pub(crate) fn validate_args(args: &[String]) -> Result<(), String> {
+    Options::parse(args).map(|_| ()).ok_or_else(|| "invalid graph gesture".into())
+}
+
 struct Options {
     frames: usize,
     file: PathBuf,
@@ -77,25 +96,23 @@ impl Options {
             overlay: vec![],
         };
         while let Some(arg) = args.next() {
+            if !OPTIONS.contains(&arg) { return None; }
             match arg {
                 "--graph-layout" => {
-                    opt.layout = match args.next()? {
-                        "channels" => Layout::Channels,
-                        "combined" => Layout::Combined,
-                        _ => return None,
-                    }
+                    let name = args.next()?;
+                    opt.layout = LAYOUTS.iter().find(|pair| pair.0 == name)?.1;
                 }
                 "--bench-select" => {
                     opt.markers = args
                         .next()?
                         .parse::<usize>()
                         .ok()
-                        .filter(|n| (1..=8).contains(n))?
+                        .filter(|n| SELECT.contains(n))?
                 }
                 "--bench-detached" => opt.detached = true,
                 "--bench-size" => {
                     opt.size = tak_core::cli_args::size(args.next()?)?;
-                    if opt.size.iter().any(|n| !(400..=8000).contains(n)) { return None; }
+                    if opt.size.iter().any(|n| !DIMENSION.contains(n)) { return None; }
                 }
                 "--bench-overlay" => {
                     let path = crate::storage::workspace::resolve_path(args.next()?);
@@ -103,9 +120,9 @@ impl Options {
                     opt.overlay.push(path);
                 }
                 "--bench-trace" => opt.trace = true,
-                "--bench-play" => opt.play = Some(args.next()?.parse().ok().filter(|s| (0.1..=8.0).contains(s))?),
-                "--bench-window" => opt.window = args.next()?.parse().ok().filter(|n| (2..=100_000).contains(n))?,
-                "--bench-screenshot" => {
+                "--bench-play" => opt.play = Some(args.next()?.parse().ok().filter(|s| PLAY.contains(s))?),
+                "--bench-window" => opt.window = args.next()?.parse().ok().filter(|n| WINDOW.contains(n))?,
+                key if key == OUTPUT_PATH.flag => {
                     let path = crate::storage::workspace::resolve_path(args.next()?);
                     if !path
                         .extension()

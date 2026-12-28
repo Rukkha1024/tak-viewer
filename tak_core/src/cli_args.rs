@@ -2,6 +2,18 @@
 
 use std::iter::Peekable;
 
+pub fn ssh_command(args: &[String]) -> bool {
+    (5..=6).contains(&args.len()) && matches!(args[0].as_str(), "list" | "read")
+        && (args.len() == 5 || args[5] == "--dump")
+}
+
+#[derive(Clone, Copy)]
+pub struct OutputPath {
+    pub flag: &'static str,
+    pub optional: bool,
+    pub replace: bool,
+}
+
 #[derive(Debug)]
 pub enum CommandError {
     Argument(String),

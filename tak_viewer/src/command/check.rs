@@ -1,5 +1,9 @@
 //! Headless take check. Capture runs use the same CLI path and artifacts as standalone captures.
 
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--out", optional: false, replace: false,
+};
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -56,6 +60,11 @@ struct Options {
     picture_options: PictureOptions,
 }
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let mut paths = Vec::new();
@@ -85,7 +94,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         let mut value = || cli_args::next_value(&mut args, flag, ValuePolicy::AllowEmpty);
         match flag {
-            "--out" => {
+            key if key == OUTPUT_PATH.flag => {
                 let path = workspace::resolve_path(value()?);
                 if path.as_os_str().is_empty() {
                     return Err("--out 뒤에 저장할 폴더를 써 주세요.".into());

@@ -12,6 +12,13 @@ pub enum Preset {
     Bottom,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Preset) = |action| match action {
+    Preset::Perspective { .. } | Preset::Front { .. } | Preset::Back { .. } | Preset::Left { .. }
+    | Preset::Right { .. } | Preset::Top { .. } | Preset::Bottom { .. } => (),
+};
+
 impl Preset {
     pub const ALL: [Self; 7] = [
         Self::Perspective, Self::Front, Self::Back, Self::Left, Self::Right, Self::Top, Self::Bottom,

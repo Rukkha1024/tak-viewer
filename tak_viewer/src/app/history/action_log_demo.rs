@@ -71,13 +71,13 @@ pub(crate) fn run(take: PathBuf, out: PathBuf) -> Result<PathBuf, String> {
         .iter()
         .enumerate()
         .find(|(_, marker)| named(marker).is_some() && marker.present(frame))
-        .ok_or("No named source marker at this frame")?;
+        .ok_or_else(|| format!("{frame}프레임에 라벨이 지정된 점이 없어요. 두 라벨이 있는 다른 복사본을 쓰거나 --only 창에서 --send PID --start-recording으로 직접 녹화해 주세요."))?;
     let target = data
         .markers
         .iter()
         .filter_map(named)
         .find(|key| Some(*key) != named(source))
-        .ok_or("No different target label")?;
+        .ok_or("대상 라벨이 하나 더 필요해요. 서로 다른 라벨이 두 개 있는 복사본을 골라 주세요.")?;
     let uid = source.uid;
     demo.app.remember_view_source(slot, "selection", ActionSource::program());
     demo.app.view_mut().select(source_index, false);

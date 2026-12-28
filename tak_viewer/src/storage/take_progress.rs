@@ -288,9 +288,11 @@ pub fn read_pick(path: PathBuf, after: State) -> Option<Pick> {
     Some(Pick { target: Target::Row(path, source), before, after, stamp: Some(stamp) })
 }
 
+pub(crate) fn valid_bench(paths: &[String]) -> bool { !paths.is_empty() }
+
 pub fn bench(paths: &[String]) -> i32 {
     use std::time::Instant;
-    if paths.is_empty() {
+    if !valid_bench(paths) {
         eprintln!("--bench-progress 뒤에 TAK 또는 TAKM 파일 경로를 넣으세요.");
         return 2;
     }

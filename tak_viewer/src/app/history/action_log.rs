@@ -78,6 +78,14 @@ pub(in crate::app) enum MotionKind {
     GraphScroll,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(MotionKind) = |action| match action {
+    MotionKind::Playback { .. } | MotionKind::Scrub { .. } | MotionKind::Step { .. }
+    | MotionKind::Camera { .. } | MotionKind::Range { .. } | MotionKind::WorkingRange { .. }
+    | MotionKind::GraphTime { .. } | MotionKind::GraphValue { .. } | MotionKind::GraphScroll { .. } => (),
+};
+
 impl MotionKind {
     fn name(self) -> &'static str {
         match self {

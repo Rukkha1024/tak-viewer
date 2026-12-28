@@ -38,6 +38,12 @@ pub enum Action {
     ChoosePlate(usize),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Action) = |action| match action {
+    Action::GotoFrame { .. } | Action::GraphOver3d { .. } | Action::ChoosePlate { .. } => (),
+};
+
 pub fn kind_label(kind: MarkerKind) -> &'static str {
     match kind {
         MarkerKind::Template => "Marker Set",

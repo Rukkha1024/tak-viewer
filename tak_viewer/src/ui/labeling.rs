@@ -216,6 +216,25 @@ pub enum LabelingAction {
     RemoveMarker,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(LabelingAction) = |action| match action {
+    LabelingAction::FrameSelected { .. } | LabelingAction::SortColumn { .. }
+    | LabelingAction::SortUnlabeled { .. } | LabelingAction::SetReorder { .. }
+    | LabelingAction::MoveLabel { .. } | LabelingAction::MoveColumn { .. }
+    | LabelingAction::UseFileOrder { .. } | LabelingAction::AddOpenNames { .. }
+    | LabelingAction::SetFilter { .. } | LabelingAction::SetMode { .. }
+    | LabelingAction::SetIncrement { .. } | LabelingAction::SetLinkTo3d { .. }
+    | LabelingAction::SetBackward { .. } | LabelingAction::SetForward { .. }
+    | LabelingAction::SetFragment { .. } | LabelingAction::SetSpikeLimit { .. }
+    | LabelingAction::SetGapLimit { .. } | LabelingAction::SetAssetFilter { .. }
+    | LabelingAction::ToggleGroup { .. } | LabelingAction::StepLabel { .. }
+    | LabelingAction::SelectLabel { .. } | LabelingAction::SelectUnlabeled { .. }
+    | LabelingAction::SelectTracks { .. } | LabelingAction::LabelMarker { .. }
+    | LabelingAction::EditContextTrack { .. } | LabelingAction::Unlabel { .. }
+    | LabelingAction::RemoveMarker { .. } => (),
+};
+
 impl LabelingState {
     pub(crate) fn cycle_unlabeled_sort(&mut self) {
         self.unlabeled_sort = match self.unlabeled_sort {

@@ -20,10 +20,7 @@ fn run() -> Result<(), String> {
         println!("{}", verification_data(&take));
         return Ok(());
     }
-    if args.len() < 5
-        || args.len() > 6
-        || !matches!(args[0].as_str(), "list" | "read")
-        || (args.len() == 6 && args[5] != "--dump")
+    if !tak_core::cli_args::ssh_command(&args)
     {
         return Err("Usage: tak_ssh <list|read> <config.yaml> <SSH alias> <linux|windows> <remote path> [--dump]\n       tak_ssh reference-stdin <remote path> < in-memory pipe".into());
     }

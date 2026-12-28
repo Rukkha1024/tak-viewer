@@ -4,6 +4,10 @@
 //! `captures.json` (frame, view, camera, marker counts, missing marker-set markers, selected
 //! marker positions). Read-only: never writes a `.tak`, never writes under `input/`.
 
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--out", optional: false, replace: true,
+};
+
 use crate::model::camera::Camera;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -55,21 +59,18 @@ pub enum ViewPreset {
     MinusZ,
 }
 
+pub const VIEWS: &[(&str, ViewPreset)] = &[
+    ("persp", ViewPreset::Persp), ("perspective", ViewPreset::Persp), ("3d", ViewPreset::Persp),
+    ("top", ViewPreset::Top), ("bottom", ViewPreset::Bottom), ("down", ViewPreset::Bottom),
+    ("side", ViewPreset::Side), ("front", ViewPreset::Front), ("+x", ViewPreset::PlusX),
+    ("x", ViewPreset::PlusX), ("-x", ViewPreset::MinusX), ("+z", ViewPreset::PlusZ),
+    ("z", ViewPreset::PlusZ), ("-z", ViewPreset::MinusZ), ("current", ViewPreset::Current),
+];
+pub const FITS: &[(&str, Fit)] = &[("frame", Fit::Frame), ("take", Fit::Take), ("selected", Fit::Selected)];
+
 impl ViewPreset {
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "persp" | "perspective" | "3d" => Self::Persp,
-            "top" => Self::Top,
-            "bottom" | "down" => Self::Bottom,
-            "side" => Self::Side,
-            "front" => Self::Front,
-            "+x" | "x" => Self::PlusX,
-            "-x" => Self::MinusX,
-            "+z" | "z" => Self::PlusZ,
-            "-z" => Self::MinusZ,
-            "current" => Self::Current,
-            _ => return None,
-        })
+        VIEWS.iter().find(|(key,_)| key.eq_ignore_ascii_case(s.trim())).map(|p| p.1)
     }
 
     /// File-name part.
@@ -290,12 +291,10 @@ pub fn parse(args: &[String]) -> Result<Option<CapturePlan>, String> {
                 i += 1;
             }
             "--fit" => {
-                plan.fit = match value(i, a)?.trim() {
-                    "frame" => Fit::Frame,
-                    "take" => Fit::Take,
-                    "selected" => Fit::Selected,
-                    other => return Err(format!("--fit은 frame, take, selected 중 하나: {other}")),
-                };
+                let text = value(i, a)?;
+                let other = text.trim();
+                plan.fit = FITS.iter().find(|p| p.0 == other).map(|p| p.1)
+                    .ok_or_else(|| format!("--fit은 frame, take, selected 중 하나: {other}"))?;
                 i += 1;
             }
             "--no-names" => plan.names = false,
@@ -305,7 +304,7 @@ pub fn parse(args: &[String]) -> Result<Option<CapturePlan>, String> {
                 plan.size = parse_size(&value(i, a)?)?;
                 i += 1;
             }
-            "--out" => {
+            key if key == OUTPUT_PATH.flag => {
                 plan.out = Some(PathBuf::from(value(i, a)?));
                 i += 1;
             }

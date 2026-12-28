@@ -8,6 +8,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 
 | Output | Shape | Schema | Exit |
 |---|---|---|---|
+| `--commands [NAME ...]` | JSON producer, schema, defaults, commands. No names → index (name, purpose, effects, needs_window, details). Names → full entries (syntax, options, effects, systems, output, exit_codes, example, rows). Edit, recording edit and settings add request_examples with task, command, request and optional requires. `all` → every entry, controls, edit_example, help | 1 | 0 success, 2 unknown name or mixed all |
 | `--headless --save-c3d` | Fresh OUT.c3d only. JSON object with producer, schema, dry_run, output, frames, markers | 1 | 0 saved or previewed, 1 read/write failure, 2 arguments |
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
 | `--settings` | JSON producer, schema, group, op, saved and result. Changes return result.old and result.value. Requests | 1 | 0 success, 1 file or window conflict, 2 request |

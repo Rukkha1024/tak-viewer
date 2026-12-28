@@ -135,6 +135,10 @@ Labeling honors saved 3D-selection link and increment settings. A/S steps throug
 
 ## Agent commands
 
+`tak_viewer --commands` prints a short JSON index with purpose, effects, existing window requirement and a details command. Use `tak_viewer --commands summary --send` for one or more entries with or without leading dashes. Use `tak_viewer --commands all` for the full catalogue. Missing flags mean false. Missing conditions add no restrictions. Unknown names return 2 with suggestions. Replace sample paths and PID before use. `--bench-prepare-pattern` enables development-only pattern preparation with `--bench`.
+
+Run `tak_viewer --commands edit edit-recording settings`. Pick one entry in `request_examples`. Check its prerequisites. Write `request` as JSON to the path after `--from` and run `command` with the viewer. Use a fresh output for each edit. List track names, IDs and all gaps with `--dump FILE OUT.json`. Default summary gaps omit unlabeled tracks.
+
 Use `--joint-bars` or `--emg-colors --emg-map MAP` with an Anatomy screenshot or capture. A headless run never borrows personal bindings. MAP is a JSON array, for example `[{"device":3,"assignments":[{"channel":0,"structure_id":"tibialis_anterior_r"}]}]`. Count devices including plates and native channels from zero. Assign each channel and muscle or back electrode site once. Only nonplate channels qualify.
 
 Use `tak_viewer --activity-numbers FILE [--static STATIC] [--skeleton NAME_OR_UID] [--emg-map MAP] --out OUT.jsonl` for all recorded frames. Without MAP get speeds and the device list. With MAP get each assigned channel's 0.1 s mean relative to its own clean file peak. The first row includes reference values and peak frames. See [outputs](../docs/cli-outputs.md).
@@ -445,7 +449,7 @@ tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
 
 ### Read an action log
 
-Read the newest edit state with `tak_viewer --edit-recording FILE.takm`. Add `--recording N` to select a recording. Preview `--from EDITS.json --dry-run`, then replace `--dry-run` with `--recording N --if-edit TOKEN` to save once. Copy `token` from the preview. It checks the recording and saved edits before the change. It does not check the requested rows. Check `output_ms` and `state.clips` in the save reply. Read again if another editor saved first. Logs support read and preview only. For moved sources add `--relink OLD NEW` per exact logged path to either this command or `--watch-actions`. Links last one run.
+Read the newest edit state with `tak_viewer --edit-recording FILE.takm`. Select `--recording N` for both preview and save. Preview `--from EDITS.json --dry-run`, then replace `--dry-run` with `--if-edit TOKEN` to save once. Copy `token` from the preview. It checks the recording and saved edits before the change. It does not check the requested rows. Check `output_ms` and `state.clips` in the save reply. After refusal, read again, preview again and check the new clips before saving. Logs support read and preview only. For moved sources add `--relink OLD NEW` per exact logged path to either this command or `--watch-actions`. Links last one run.
 
 Use a JSON array such as `[{"cut":1000},{"speed":[1,2]},"undo","redo"]`. Recorded milliseconds, zero-based indices after each row. Invalid or unchanged row cancels all. Undo covers clips, zoom ranges and hidden shortcuts, as in the player. Use these row forms.
 

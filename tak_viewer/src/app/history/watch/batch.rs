@@ -63,25 +63,28 @@ fn commit(path: &Path, id: &str, bytes: &[u8], revision: &mut u64, token: &mut S
     }
 }
 
+const RETRY: &str = "먼저 --edit-recording FILE --recording N 으로 다시 읽고, --from rows.json --dry-run 으로 다시 미리 보세요. 구간과 길이를 확인한 뒤 미리보기의 확인값으로 저장해 주세요.";
+
 pub(crate) fn execute(path: &Path, choice: Option<&str>, links: BTreeMap<String, PathBuf>,
                       input: Option<&[u8]>, dry: bool, expected: Option<&str>) -> Result<Value, String> {
     let mut r = Recording::open(path, None, choice, links, false)?;
     if let Some(current) = r.token.as_deref().filter(|_| input.is_some() && !dry) {
         if choice.and_then(|n| n.parse::<usize>().ok()).is_none() || expected != Some(current) {
-            return Err(format!("녹화 번호와 편집본을 확인해 주세요. --recording N --if-edit {current}"));
+            return Err(format!("녹화 번호와 편집본을 확인해 주세요. 현재 확인값 {current}. {RETRY}"));
         }
     }
     let s = &mut r.studio;
     let mut saved = false;
     if let Some(input) = input {
         let before = s.encode()?;
-        apply(s, input)?;
+        apply(s, input).map_err(|e| format!("{e} 요청 예시를 보세요. tak_viewer --commands edit-recording"))?;
         let bytes = s.encode()?;
         if !dry {
             let id = r.id.as_deref().ok_or("독립 로그에는 저장할 수 없어요. --dry-run으로 확인해 주세요.")?;
-            if !r.writable { return Err(r.storage); }
+            if !r.writable { return Err(format!("{} {RETRY}", r.storage)); }
             if before != bytes {
-                commit(path, id, &bytes, &mut r.revision, r.token.as_mut().ok_or("편집본을 확인할 수 없어요.")?)?;
+                commit(path, id, &bytes, &mut r.revision, r.token.as_mut().ok_or("편집본을 확인할 수 없어요.")?)
+                    .map_err(|e| format!("{e} {RETRY}"))?;
                 saved = true;
             }
         }

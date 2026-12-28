@@ -52,7 +52,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
         let opt = parse(args, true).map_err(Argument)?;
         let rows = opt.rows.map(|p| std::fs::read(&p)
-            .map_err(|e| Failure(format!("{} {e}", p.display())))).transpose()?;
+            .map_err(|e| Failure(format!("{} 경로와 읽기 권한을 확인해 주세요. {e}", p.display())))).transpose()?;
         let result = batch::execute(&opt.path, opt.choice.as_deref(), opt.links, rows.as_deref(), opt.dry, opt.token.as_deref())
             .map_err(Failure)?;
         println!("{result}");

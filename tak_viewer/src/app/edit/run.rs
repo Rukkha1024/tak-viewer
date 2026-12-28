@@ -42,6 +42,14 @@ pub(super) enum MarkerCommand {
         selection: EditSelection,
     },
 }
+
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(MarkerCommand) = |action| match action {
+    MarkerCommand::Definition { .. } | MarkerCommand::Merge { .. } | MarkerCommand::Label { .. }
+    | MarkerCommand::Unlabel { .. } | MarkerCommand::Delete { .. } | MarkerCommand::Fill { .. }
+    | MarkerCommand::Smooth { .. } => (),
+};
 impl MarkerCommand {
     pub(super) fn selection(&self) -> &EditSelection {
         match self {

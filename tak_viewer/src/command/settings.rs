@@ -21,36 +21,78 @@ struct Request {
     search: Option<String>,
 }
 
+fn examples() -> String {
+    let mut text = String::from("tak_viewer --settings get GROUP --from row.json\nUse tak_viewer --settings list hotkey --from row.json to find current names.\nSave the JSON after each group in row.json.");
+    for (group, _, _, op, example) in GROUPS {
+        text.push_str(&format!("\n{op} {group} {example}"));
+    }
+    text
+}
+
+const WRITE_OPS: [&str; 2] = ["set", "remove"];
+const GROUPS: [(&str, &str, &str, &str, &str); 8] = [
+    ("order", "extra, set:NAME or labels:NAME", "ordered array of marker names", "get", r#"{"key":"extra"}"#),
+    ("folder", "absolute directory", "display name", "get", r#"{"key":"/demo"}"#),
+    ("layout", "layout name", "object with matching name, rows, cols and cells", "get", r#"{"key":"pair"}"#),
+    ("start", "graph", "saved layout name or layout object", "get", r#"{"key":"graph"}"#),
+    ("channel", "[device title, zero-based channel index]", "short name up to 64 characters", "get", r#"{"key":["demo",0]}"#),
+    ("emg", "[device signature, person or null]", "array of {channel, structure_id}", "get", r#"{"key":[{"name":"demo","channels":[{"name":"1","kind":"analog","dim":1,"slots":10,"rate_millihz":1000000}]},null]}"#),
+    ("hotkey", "Comment type name", "stroke string", "list", r#"{}"#),
+    ("server", "host alias", "{platform: linux or windows, python: interpreter path or empty string}", "get", r#"{"key":"demo"}"#),
+];
+
+pub(super) fn describe(entry: &mut Value) {
+    entry["dry_run"] = json!(WRITE_OPS);
+    entry["requests"] = json!({"list":"no file or hotkey search", "get":"key", "remove":"key", "set":"key and value"});
+    for (group, key, value, op, request) in GROUPS {
+        let example: Value = serde_json::from_str(request).unwrap();
+        entry["groups"][group] = json!({"key":key,"value":value,"operation":op,"example":example});
+    }
+    let channel = &mut entry["groups"]["channel"];
+    channel["source"] = json!("--summary FILE --json");
+    channel["selector"] = json!("[0].devices.analog[].channels");
+    channel["device_source"] = json!("--dump-device-signal FILE DEVICE CHANNEL raw OUT.json");
+    channel["device_field"] = json!("device");
+    channel["confirm"] = json!("--settings get channel --from row.json");
+    channel["confirm_request"] = json!({"key":["Analog",0]});
+    channel["field"] = json!("result");
+    entry["groups"]["channel"]["set"] = json!({"key":["Analog",0],"value":"new"});
+}
+
 pub(crate) fn run(args: &[String]) -> i32 {
-    const EXAMPLES: &str = r#"tak_viewer --settings get GROUP --from row.json
-Use tak_viewer --settings list hotkey --from row.json to find current names.
-Save the JSON after each group in row.json.
-get order {"key":"extra"}
-get folder {"key":"/demo"}
-get layout {"key":"pair"}
-get start {"key":"graph"}
-get channel {"key":["demo",0]}
-get emg {"key":[{"name":"demo","channels":[{"name":"1","kind":"analog","dim":1,"slots":10,"rate_millihz":1000000}]},null]}
-list hotkey {}
-get server {"key":"demo"}"#;
-    cli_args::run_with_help(args, &format!("{USAGE}\n{EXAMPLES}"), || {
+    cli_args::run_with_help(args, &format!("{USAGE}\n{}",examples()), || {
         let data = instances::data_dir_override().map_err(Argument)?;
         let root = instances::storage_dir(data.as_deref()).ok_or_else(|| Failure("설정 폴더가 없어요.".into()))?;
-        println!("{}", execute(&root, args)?);
+        let result = execute(&root, args).map_err(|e| match e {
+            Argument(msg) => Argument(format!("{msg} 요청 예시를 보세요. tak_viewer --commands settings")),
+            other => other,
+        })?;
+        println!("{result}");
         Ok(0)
     })
 }
 
-pub(crate) fn execute(root: &Path, args: &[String]) -> Result<Value, CommandError> {
+pub(super) fn parse(args: &[String]) -> Result<(&String, &String, bool, bool, &[String]), CommandError> {
     let invalid = || Argument("설정 작업과 요청 파일을 확인해 주세요.".into());
     let [op, group, rest @ ..] = args else { return Err(invalid()) };
-    let write = matches!(op.as_str(), "set" | "remove");
+    let write = WRITE_OPS.contains(&op.as_str());
     let dry = rest.last().is_some_and(|s| s == "--dry-run");
     if dry && !write || !write && !matches!(op.as_str(), "get" | "list") { return Err(invalid()); }
-    let request: Request = match &rest[..rest.len() - usize::from(dry)] {
+    let input = &rest[..rest.len() - usize::from(dry)];
+    if !GROUPS.iter().any(|g| g.0 == group)
+        || !(input.is_empty() && op == "list" || matches!(input, [flag,file] if flag=="--from" && !file.starts_with("--"))) {
+        return Err(invalid());
+    }
+    Ok((op,group,write,dry,input))
+}
+
+pub(crate) fn execute(root: &Path, args: &[String]) -> Result<Value, CommandError> {
+    let invalid = || Argument("설정 작업과 요청 파일을 확인해 주세요.".into());
+    let (op,group,write,dry,input) = parse(args)?;
+    let mut request: Request = match input {
         [] if op == "list" => Request::default(),
         [flag, file] if flag == "--from" && !file.starts_with("--") => {
-            let bytes = std::fs::read(workspace::literal_path(file)).map_err(|e| Failure(e.to_string()))?;
+            let bytes = std::fs::read(workspace::literal_path(file)).map_err(|e| Failure(format!("{file} 경로를 확인해 주세요. {e}")))?;
             if Settings::request_has_value(&bytes).map_err(Argument)? != (op == "set") { return Err(invalid()); }
             serde_json::from_slice(&bytes).map_err(|e| Argument(format!("요청 파일 {}행 {}열을 확인해 주세요.", e.line(), e.column())))?
         }
@@ -58,6 +100,9 @@ pub(crate) fn execute(root: &Path, args: &[String]) -> Result<Value, CommandErro
     };
     if (op == "list") != request.key.is_null()
         || request.search.is_some() && (op != "list" || group != "hotkey") { return Err(invalid()); }
+    if op == "set" && matches!(group.as_str(),"layout" | "start") && request.value.is_object() {
+        layout_defaults(&mut request.value, group == "layout")?;
+    }
     let save = write && !dry;
     let changed: &[&str] = if !write { &[] } else { match group.as_str() {
         "order" => &["marker_orders"],
@@ -125,7 +170,10 @@ pub(crate) fn execute(root: &Path, args: &[String]) -> Result<Value, CommandErro
             let equivalent = group == "hotkey" && expected.as_str().zip(requested.as_str())
                 .is_some_and(|(a,b)| hotkeys::same_shortcut(a,b));
             if got != receipt["value"] || (op == "set" && expected != &requested && !equivalent) {
-                return Err(format!("다시 읽으면 {group} {} 값이 달라져요.", request.key));
+                let (before,after) = if got != receipt["value"] { (&receipt["value"], &got) }
+                    else { (&requested,expected) };
+                let field = changed_field(before,after);
+                return Err(format!("다시 읽으면 {group} {} value{field} 값이 달라져요.", request.key));
             }
             Ok(())
         })?;
@@ -230,7 +278,7 @@ fn access(s: &mut Settings, root: &Path, op: &str, group: &str, r: &Request) -> 
             if set {
                 let layout = checked_layout(value)?;
                 if layout.name != key || key.trim() != key || key.chars().count() > 64 {
-                    return Err("배치 이름과 칸 수를 확인해 주세요.".into());
+                    return Err("배치의 key와 value.name을 같은 이름으로 써 주세요. 앞뒤 공백 없이 64자까지예요.".into());
                 }
                 s.change_graph_layouts(Preset::Save(layout));
             } else if remove {
@@ -356,11 +404,50 @@ fn server(s: &Settings, key: &str) -> Result<Value, String> {
     Ok(row)
 }
 
+// Keep unknown fields for the loss check. Only expand defaults written by the window.
+fn layout_defaults(value: &mut Value, preset: bool) -> Result<(), CommandError> {
+    if preset {
+        if value.get("chosen").is_some_and(|v| !v.is_boolean()) {
+            return Err(Argument("chosen 값은 true 또는 false예요.".into()));
+        }
+        value["chosen"] = json!(true);
+    }
+    for cell in value.get_mut("cells").and_then(Value::as_array_mut).into_iter().flatten() {
+        for (variant,field) in [("Marker","binding"), ("Com","front")] {
+            if let Some(data) = cell.get_mut(variant).and_then(Value::as_object_mut) {
+                data.entry(field).or_insert(Value::Null);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn changed_field(a: &Value, b: &Value) -> String {
+    match (a,b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for k in x.keys().chain(y.keys()) {
+                if x.get(k) != y.get(k) { return format!(".{k}{}",changed_field(&a[k],&b[k])); }
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            for i in 0..x.len().max(y.len()) {
+                if x.get(i) != y.get(i) { return format!("[{i}]{}",changed_field(&a[i],&b[i])); }
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
 fn checked_layout(value: &Value) -> Result<Layout, String> {
-    let mut layout: Layout = decode(value)?;
+    let mut layout: Layout = serde_json::from_value(value.clone())
+        .map_err(|e| format!("배치의 name, rows, cols, cells 형식을 확인해 주세요. {e}"))?;
     let original = layout.clone();
     layout.normalize();
-    if layout != original { return Err("배치의 행과 열, 칸 수를 확인해 주세요.".into()); }
+    if layout != original {
+        let field = changed_field(&json!(original), &json!(layout));
+        return Err(format!("배치의 value{field} 값이 달라져요. 행과 열, 칸 수를 확인해 주세요."));
+    }
     Ok(layout)
 }
 

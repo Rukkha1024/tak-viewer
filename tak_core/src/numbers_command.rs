@@ -24,6 +24,10 @@ struct Options {
     com: bool,
 }
 
+pub fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
 fn parse(args: &[String]) -> Result<(&str, Options), String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let file = cli_args::next_value(&mut args, "--numbers", ValuePolicy::NonEmpty)?;

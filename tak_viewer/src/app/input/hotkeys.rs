@@ -480,6 +480,12 @@ enum RowAction {
     Reset,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(RowAction) = |action| match action {
+    RowAction::Edit { .. } | RowAction::Clear { .. } | RowAction::Reset { .. } => (),
+};
+
 const ROW_HEIGHT: f32 = 26.0;
 const GUTTER: f32 = 28.0;
 const SEARCH_HINT: &str = "Type to search in keybindings";

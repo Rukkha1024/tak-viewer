@@ -11,10 +11,10 @@ A09,Save or reset personal labeling order,tak_viewer --settings set order --from
 A10,Move definition,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Move within the group by final index. Server uses --ssh-open ALIAS --ssh-path FILE instead of local paths. Add --ssh-save to write. Motive C3D keeps its original column order.,MarkerCommand.Definition|DefinitionEdit.MoveTo|tak_core::edit::batch::labels.Move
 A11,Rename definition,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Rename a definition and its associated track. Server uses --ssh-open ALIAS --ssh-path FILE instead of local paths. Add --ssh-save to write. C3D names must round-trip.,DefinitionEdit.Rename|Direct.row.Enter|tak_core::edit::batch::labels.Rename
 A12,Delete definition,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Delete a definition while retaining its points. Server uses --ssh-open ALIAS --ssh-path FILE instead of local paths. Add --ssh-save to write.,DefinitionEdit.Delete|tak_core::edit::batch::labels.DeleteDefinition
-A13,Set working bounds,tak_viewer --headless --screenshot OUT.png --working-range A-B FILE,partial,Viewer playback state only. No physical take trim.,MotionKind.WorkingRange
+A13,Set working bounds,"tak_viewer --send PID --set working-range=10,30",full,Playback bounds as in B32.,MotionKind.WorkingRange
 A14,Set edit interval,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,full,Set an inclusive range per edit in the saved take.,MotionKind.Range
-A15,Undo,tak_viewer --send PID --undo,partial,Only last command marker edit in active document. Refuse manual edits.,Key.Undo
-A16,Redo,tak_viewer --send PID --redo,partial,Only last command marker edit in active document. Refuse manual edits.,Key.Redo
+A15,Undo,tak_viewer --send PID --undo,partial,pending: Only last command marker edit in active document. Refuse manual edits.,Key.Undo
+A16,Redo,tak_viewer --send PID --redo,partial,pending: Only last command marker edit in active document. Refuse manual edits.,Key.Redo
 A17,Save edited markers locally,tak_viewer --send PID --save,full,Pin the revision on local TAKM or Motive C3D. Poll job ID. Manual edits can continue. Another live command waits for the window to be idle. Disk --edit needs a fresh output of the matching format.,Explorer.Save|Key.Save|Menu.Save
 A18,Save edited markers under a new name,tak_viewer --send PID --save-as NEW.takm,full,Fresh local TAKM or NEW.c3d for Motive C3D. Reject existing files and links.,Menu.Save As…
 A19,Rescue edits after source change or loss,tak_viewer --send PID --save-as NEW.takm,full,Use retained records while the edited local document remains open in --only. No recovery after closing.,manual
@@ -24,18 +24,18 @@ A22,Convert a folder of TAK files,tak_viewer --convert-folder DIR,full,Direct TA
 A23,Export C3D,tak_viewer --headless --export-c3d OUT.c3d --names asset:marker --frames take:90 FILE,full,Saved file only. Use --send PID --export-c3d OUT.c3d FILE for open edits. Fresh output only. Preview with --dry-run. Poll --lookup ID for origin and edits.,Explorer.ExportC3d|Menu.Export to C3D…|Direct.names.Enter
 A48,Export several takes to C3D,tak_viewer --headless --export-c3d-batch DIR --names unique --frames working:take --working-range 10-90 FILE FILE2,full,Saved files only. Use --send PID --export-c3d-batch DIR FILE FILE2 for open edits. Resolve bounds per take. Skip changed sources. Number collisions. Poll --lookup ID for origin and edits.,manual
 A49,Edit markers in an open window,tak_viewer --send PID --edit EDITS.json,full,One history step for ordered rows. Apply window C3D restrictions on names and column order.,manual
-A51,Save a Motive C3D with original settings,tak_viewer --headless --save-c3d OUT.c3d FILE,full,Write a fresh C3D. Never overwrite the input. Use --dry-run to preview.,manual
+A51,Save a Motive C3D with original settings,tak_viewer --headless --save-c3d OUT.c3d FILE.c3d,full,Write a fresh C3D. Never overwrite the input. Use --dry-run to preview.,manual
 A50,Save edits from an open window,tak_viewer --send PID --save,full,Follow window checks for in-place Save. Use --save-as NEW.c3d for an open Motive C3D or NEW.takm for TAKM. Poll job ID.,manual
 A24,Add local comments,tak_viewer --add-comments FILE.takm --from ROWS.json,full,Text markers interval and type. Omit file for batch JSON. Dry run and duplicate controls. C3D has no Comments.,DeckAction.MakeComment|Key.Add Comment (Hold or Tap)|CommentCommand.Write|Direct.input_priority.M|Direct.draw_scene_marker_menu.M|Direct.handle_hold.Escape|Direct.handle_keys.M|Direct.handle_keys.M#2|Direct.scene_tab.M|Direct.frame.M|Direct.hold_keys.M
 A25,List stored comments,tak_viewer --list-comments FILE.takm,full,JSON. Also accepts multiple files or directory.,CommentCommand.List
 A26,Edit existing comment,tak_viewer --edit-comments FILE.takm --from ROWS.json,full,Checked snapshots for text markers frames and type. Returns per-row receipts.,ListAction.Edit|ListAction.TypeBox|ListAction.SetType|ListAction.SaveEdit|Direct.comment_edit_keys.ArrowUp|Direct.comment_edit_keys.ArrowDown|Direct.comment_edit_keys.Enter|Direct.comment_edit_keys.Escape
 A27,Delete comments,tak_viewer --delete-comments FILE.takm --from ROWS.json,full,Checks each stored ID and snapshot before deleting.,DeckAction.DeleteComment|ListAction.Delete
-A28,Retry pending comment writes,"",gap,App owns pending event queue and conflict handling.,manual
+A28,Retry pending comment writes,"",gap,pending: App owns pending event queue and conflict handling.,manual
 A29,List comment types,tak_viewer --list-comment-types,full,Settings JSON.,manual
 A30,Change comment types,tak_viewer --comment-types --from types.json --save,full,Replace ordered definitions using settings validation. Preview without --save.,manual
 A31,Read local Progress,tak_viewer --summary FILE --json,full,File metadata. Also --bench-progress for timed reads.,manual
-A32,Change local Progress,"",excluded,Only the user changes Progress.,WsAction.Progress|EditorAction.Progress|Explorer.Progress|Menu.Set Progress
-A33,Change Progress on multiple files,"",excluded,Only the user changes Progress.,manual
+A32,Change local Progress,"",excluded,user: Only the user changes Progress.,WsAction.Progress|EditorAction.Progress|Explorer.Progress|Menu.Set Progress
+A33,Change Progress on multiple files,"",excluded,user: Only the user changes Progress.,manual
 A34,List remote directory,tak_ssh list CONFIG ALIAS PLATFORM DIR,full,JSON. Also viewer --ssh-list.,SshCommand.List
 A35,Read a remote take,tak_ssh read CONFIG ALIAS PLATFORM PATH --dump,full,Markers then analog data. Also viewer --ssh-open.,SshAction.Open|SshCommand.Open|SshCommand.Analog|SshCommand.ReleaseAnalog
 A36,Unlabel on server,tak_viewer --edit --ssh-open ALIAS --ssh-path FILE --from ROWS.json --ssh-save,full,Choose tracks and frames in edit rows.,manual
@@ -43,10 +43,10 @@ A37,Add server comments,tak_viewer --add-comments --ssh-open ALIAS --ssh-path FI
 A38,Save server edits,tak_viewer --edit-comments --ssh-open ALIAS --ssh-path FILE --from ROWS.json --ssh-save,full,Use --ssh-save for marker and Comment commands. TAK creates a sibling. TAKM updates in place.,SshCommand.Write
 A39,Convert server TAK to TAKM,tak_viewer --to-takm --ssh-open ALIAS --ssh-path FILE --ssh-save,full,Convert without opening a view. Keep existing sibling.,SshCommand.Convert
 A40,Read remote Progress,tak_ssh read CONFIG ALIAS PLATFORM PATH --dump,full,Remote metadata includes Progress.,SshCommand.ProgressRead
-A41,Change remote Progress,"",excluded,Only the user changes Progress. Restricted sample probe can write a real change.,SshAction.Progress|SshCommand.ProgressWrite
+A41,Change remote Progress,"",excluded,user: Only the user changes Progress. Restricted sample probe can write a real change.,SshAction.Progress|SshCommand.ProgressWrite
 A42,Check for a new version,tak_viewer --check-update --json,full,Check the same upstream as Help.,tak_viewer::platform::update.Check|Menu.MENU_ITEM
-A43,Install update,tak_viewer --install-update --dry-run --json,partial,Preview only. The command cannot rule out running copies across folders during replacement. Install from Help.,tak_viewer::platform::update.Build|tak_viewer::platform::update.Decline
-A44,Restart into installed version,"",gap,The user chooses when to leave the current session. Installation never restarts a window.,tak_viewer::platform::update.Restart|tak_viewer::platform::update.Later
+A43,Install update,tak_viewer --install-update --dry-run --json,partial,pending: Preview only. The command cannot rule out running copies across folders during replacement. Install from Help.,tak_viewer::platform::update.Build|tak_viewer::platform::update.Decline
+A44,Restart into installed version,"",gap,user: The user chooses when to leave the current session. Installation never restarts a window.,tak_viewer::platform::update.Restart|tak_viewer::platform::update.Later
 A45,List remote comments,tak_viewer --list-comments --ssh-open ALIAS --ssh-path FILE,full,Return live rows including markers and types.,manual
 B01,"Open a take in a window (dialog, path, recent, drop)",tak_viewer --only FILE,full,Starts a fresh window and prints its PID. Recent marker identities belong to normal window settings. Isolated commands skip that history and --select skips ambiguous names.,WsAction.EnterPath|Key.Open File|Key.Open by Path|Menu.Open File…|Menu.Open by Path…|Menu.Recent Files|WindowCommand.Only|Direct.small_windows.Enter
 B02,Open or replace a file in a window that is already open,tak_viewer --send PID --open FILE,full,Open local take in active view.,WsAction.Open|Explorer.Open
@@ -54,7 +54,7 @@ B03,Show 2-4 takes side by side,tak_viewer --only FILE FILE2 FILE3 FILE4,full,Ne
 B04,Open several layout tabs with names,tak_viewer --only --tab --name FIRST FILE --tab --name SECOND FILE2,full,New window only.,manual
 B05,"Lay one or two takes over a view (menu, picked view tags)",tak_viewer --only FILE --overlay FILE2 --overlay FILE3,full,New window only. Overlay files go to views in order.,WsAction.Overlay|Explorer.Overlay|Menu.VIEW_OVERLAY_MENU
 B06,"Next / previous take in the folder (PageDown, PageUp)",tak_viewer --send PID --next,full,Use --previous for reverse Explorer order.,Key.Next File|Key.Previous File
-B07,Drag a file onto a view,"",gesture,Mouse equivalent of opening a file. Preview only draws the drop target.,manual
+B07,Drag a file onto a view,"",gesture,pointer: Mouse equivalent of opening a file. Preview only draws the drop target.,manual
 B08,List open windows with their tabs and files (OPEN EDITORS),tak_viewer --list-windows --envelope,full,Lists PID and tabs with files and overlays. Use --send PID --state for active view details.,WindowCommand.List
 B09,Wait until a window has loaded its files,tak_viewer --list-windows --wait PID --timeout SECONDS,full,No GUI counterpart. Load state shows in the window.,WindowCommand.Wait
 B10,"Read the current frame, selection, range and camera of an open window",tak_viewer --send PID --state,full,Includes camera and green working range.,Direct.live_busy.M
@@ -65,7 +65,7 @@ B15,List the takes of a folder,tak_viewer --list-takes DIR,full,Direct take entr
 B16,Find files by name under a folder,tak_viewer --list-takes DIR --find TEXT,full,Recursive filename matches.,WsAction.Scope|WsAction.Search|Explorer.Find|Key.Find in Folder
 B17,"Show the take progress letter (Recorded, Labeled ...)",tak_viewer --summary FILE --json,full,file.progress in the JSON. Several files per call.,manual
 B18,"Rename the shown name, reset it, remove a saved folder",tak_viewer --settings set folder --from REQUEST.json,full,"Rename or reset with empty name. Remove forgets folder only",Explorer.RenameShown|Explorer.ResetShown|Explorer.RemoveRoot
-B19,"Copy path or name, show in File Explorer, open capture folder","",gesture,Clipboard and desktop handling. The agent already has the path.,Explorer.ShowWorkspace|Explorer.ShowFiles|Explorer.CopyPath|Explorer.CopyName|Key.Copy Path|Key.Show in File Explorer|Menu.Copy WSL Path
+B19,"Copy path or name, show in File Explorer, open capture folder","",gesture,pending: Clipboard and desktop handling. The agent already has the path.,Explorer.ShowWorkspace|Explorer.ShowFiles|Explorer.CopyPath|Explorer.CopyName|Key.Copy Path|Key.Show in File Explorer|Menu.Copy WSL Path
 B20,"File details: frames, rate, length, marker counts, sets, devices",tak_viewer --summary FILE --json OUT.json,full,Includes Motive C3D. No stored Progress or Comments in C3D.,manual
 B21,Read warnings,tak_viewer --summary FILE --json,full,warnings in the JSON.,manual
 B22,"Marker tree: names, kinds, sets, slots, UIDs, sticks, colours",tak_viewer --dump FILE OUT.json,full,"Also bin tak_dump. No coordinates, only a hash per track.",manual
@@ -76,7 +76,7 @@ B26,Distance of two / angle of three selected markers,"tak_viewer --numbers FILE
 B27,Go to a frame when opening,tak_viewer --only --frame F FILE,full,Out-of-range frames are clamped. Requires window launch mode.,manual
 B28,"Go to or step a frame in an open window (keys, ruler, frame box, graph click)",tak_viewer --send PID --frame F,full,Absolute frame in --only windows. For a step read --state first and add the offset. Playback continues.,tak_viewer::ui::panels.GotoFrame|Key.Next Frame|Key.Previous Frame|Key.Next 10 Frames|Key.Previous 10 Frames|Key.First Frame|Key.Last Frame|MotionKind.Scrub|MotionKind.Step|Direct.frame_field.Escape
 B29,Play / pause,tak_viewer --send PID --set playing=on,full,"",Key.Play or Stop|MotionKind.Playback
-B30,Playback speed 0.1x-8x,tak_viewer --bench-paging FRAMES FILE --bench-play SPEED,full,Live speed with --send PID --set speed=2.,manual
+B30,Playback speed 0.1x-8x,tak_viewer --send PID --set speed=2,full,Live speed with --send PID --set speed=2.,manual
 B31,Play in reverse,tak_viewer --send PID --set reverse=on,full,"",manual
 B32,Working range (green),"tak_viewer --send PID --set working-range=10,30",full,"",Key.Set Work Start|Key.Set Work End|Key.Reset Work Range|Direct.owns_escape.Escape|Direct.field.Escape
 B33,"Edit range (yellow): V, B, Shift+V, Shift+B, drag",tak_viewer --send PID --range A B,full,Inclusive yellow range in --only windows. Use --clear-range to clear.,Key.Set Edit Start|Key.Set Edit End|Key.Clear Edit Range|Key.Select Full Edit Range
@@ -85,7 +85,7 @@ B35,Select markers by name when opening,"tak_viewer --only --select A,B FILE",fu
 B36,"Change the selection in an open window (click, Ctrl, Shift, box, list, Esc)","tak_viewer --send PID --select A,B",full,Use uid:HEX in --only for duplicate names. Bare numbers remain names. Read selected_uids. Also works in cell settings and live edits. Empty selection clears.,LabelingAction.SelectLabel|LabelingAction.SelectUnlabeled|LabelingAction.SelectTracks|Key.Clear or Cancel
 B37,Select every visible marker (Ctrl+A in 3D),tak_viewer --send PID --set select=visible,full,"",Key.Select All
 B38,"View direction: perspective, front, back, left, right, top, bottom",tak_viewer --send PID --set preset=top,full,"",Camera.Perspective|Camera.Front|Camera.Back|Camera.Left|Camera.Right|Camera.Top|Camera.Bottom|Menu.View Direction
-B39,"Free turn, move and zoom",tak_viewer --action-log-demo FILE OUT_DIR,full,"Live --send PID --set orbit=10,20 or pan by pixel deltas. Zoom by scroll points.",MotionKind.Camera
+B39,"Free turn, move and zoom","tak_viewer --send PID --set orbit=10,20",full,"Live --send PID --set orbit=10,20 or pan by pixel deltas. Zoom by scroll points.",MotionKind.Camera
 B40,"Fit the 3D view to all, to this frame or to the selection",tak_viewer --headless --capture FILE --fit selected --select NAME --out DIR,full,Live --send PID --set fit=frame or fit all or selection.,LabelingAction.FrameSelected|Menu.Fit View
 B41,Follow the selected marker (G),tak_viewer --send PID --set follow=on,full,"",Key.Follow Selected|Menu.Follow Selected
 B42,Marker names on / off (L),tak_viewer --send PID --set names=on,full,"",Key.Show Marker Names|Menu.Marker Names
@@ -94,7 +94,7 @@ B44,"Grid, axes, unlabeled, sticks, standard sticks, force plates, asset names, 
 B45,Centre of mass ball,tak_viewer --send PID --set com=on,full,Use --numbers --display-com for coordinates.,Menu.Center of Mass
 B46,"Hide or show file 1, 2, 3 of an overlay","tak_viewer --send PID --set shown=2,off",full,"",EditorAction.ToggleShown|Key.Show or Hide Take|Key.Show or Hide File 2|Key.Show or Hide File 3
 B47,"Compare takes in numbers: moved points, label changes, slots",tak_viewer --check FILE FILE2 --out DIR,full,Command only. The GUI shows the difference as overlay rings and dashed curves.,manual
-B48,See takes laid over each other in 3D and in graphs,tak_viewer --overlay-numbers FILE --overlay FILE2 --out distances.jsonl,full,Compare equal-length takes at equal rates by graph marker and frame offset. Omit ambiguous pairs.,manual
+B48,See takes laid over each other in 3D and in graphs,tak_viewer --only FILE --overlay FILE2,full,Put second take in the same view.,manual
 B49,Marker X/Y/Z curve values over the take,"tak_viewer --numbers FILE --markers A,B",full,Streams positions across the whole take.,manual
 B50,"Graph arrangement: rows x columns, which cells, enlarge, list",tak_viewer --send PID --set graph=joints,full,"Use graph=joints or swap=1,2 or lanes=1,Fx,Fz in isolated windows. Existing grid and cell controls still apply",GraphEdit.Click|GraphEdit.Joint|GraphEdit.Close|GraphEdit.Reshape|GraphEdit.Fill|GraphEdit.FillJoints|GraphEdit.Drop|GraphEdit.Move|GraphEdit.Lanes|GraphEdit.Enlarge|GraphEdit.List
 B51,"Ready layouts: Channels, Combined, Tracks, Force plates, EMG",tak_viewer --send PID --set graph=combined,full,Channels or combined or tracks or plates or emg.,GraphEdit.Load|Layout.Channels|Layout.Combined|Layout.Tracks|Layout.Force plates|Layout.EMG
@@ -103,19 +103,19 @@ B52a,Load named graph layout on next open,tak_viewer --settings set start --from
 B53,"Zoom and move along time, fit to range or take",tak_viewer --headless --screenshot OUT.png --graph-layout channels --select NAME --graph-zoom A-B FILE,full,Live --send PID --set time=range or all fits graph and playback. Absolute endpoints change graph only.,Key.Fit All|Key.Fit Selection or Range|MotionKind.GraphTime|MotionKind.GraphScroll
 B54,"Zoom values, Auto Extents",tak_viewer --headless --screenshot OUT.png --graph-layout channels --select NAME --graph-y-zoom N FILE,full,Live --send PID --set values=2 scales all cells. Drag one lane by cell and lane number. Use auto to reset.,MotionKind.GraphValue
 B55,Lock Selection,"tak_viewer --headless --screenshot OUT.png --graph-layout channels --graph-lock A,B FILE",full,Skip ambiguous names. Live --send PID --set lock=on locks the current selection.,manual
-B56,Read a curve by pointing at it,"tak_viewer --headless --screenshot OUT.png --graph-layout channels --select A,B --hover A FILE",partial,Pointing chooses a curve and time. Use --numbers for marker samples or --hover for a preview.,manual
+B56,Read a curve by pointing at it,"tak_viewer --headless --screenshot OUT.png --graph-layout channels --select A,B --hover A FILE",partial,screen: Pointing chooses a curve and time. Use --numbers for marker samples or --hover for a preview.,manual
 B57,"Float the graph over 3D: on/off, lines of a plate, background",tak_viewer --send PID --set float=on,full,Set lines and opacity separately.,tak_viewer::ui::panels.GraphOver3d|Menu.Float Graph
 B58,"EMG, analog and force plate channel values",tak_viewer --dump-device-signal FILE DEVICE CHANNEL raw OUT.json,full,One channel per call. One value per frame for force plates.,manual
 B59,"Filter a device signal (7 step kinds, any order)",tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json,full,Raw and filtered values. --device-chain draws the same chain in a picture.,Menu.+ Add|Direct.filter_box.Escape|Direct.typed.Escape|Direct.typed.Enter
 B60,Own names for channels,tak_viewer --settings set channel --from REQUEST.json,full,"Save or remove device channel name",Direct.channel_table.show.Escape
 B61,Choose a force plate and see its graph,tak_viewer --send PID --set plate=1,full,"",tak_viewer::ui::panels.ChoosePlate
 B62,Force plate names and corner positions,tak_viewer --dump FILE OUT.json,full,"",manual
-B63,"Centre of pressure, ground reaction force, free moment (per plate, combined)",tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,Command only. Also bin tak_biomech.,manual
+B63,Centre of pressure,tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,Command only. Also bin tak_biomech.,manual
 B64,"Joint angle curves (hip, knee, ankle)",tak_viewer --biomech FILE --vars angles --json OUT,full,Same angle code. Equality with the drawn curve was not run.,manual
 B65,Centre of mass curve (eight markers),tak_viewer --numbers FILE --display-com,full,Eight-marker series used by the graph.,manual
 B66,COM directions follow walking (auto dir),tak_viewer --numbers FILE --display-com,full,Reports graph direction and axis. Missing pelvis direction returns null.,manual
 B67,Pick the static and the skeleton,tak_viewer --biomech FILE --static STATIC --skeleton NAME,full,Without --static it searches the folder and reports the candidates.,manual
-B68,"Whole-body COM position, speed, acceleration / segment centres",tak_viewer --biomech FILE --vars com --json OUT.json,full,Command only.,manual
+B68,"Whole-body COM position, speed, acceleration",tak_viewer --biomech FILE --vars com --json OUT.json,full,Command only.,manual
 B69,"Joint centres, segment poses, virtual inner points",tak_viewer --biomech FILE --internal --json OUT,full,Command only.,manual
 B70,"Body inputs: mass, height, joint widths, marker roles, extra segments",tak_viewer --biomech FILE --mass KG --height M --marker ROLE=NAME,full,Command only.,manual
 B71,"Show the body model in 3D, with a chosen static or skeleton",tak_viewer --send PID --set anatomy=on,full,Set static path and skeleton name separately. Model loads asynchronously. Use --body-numbers for the fit.,Menu.Anatomy
@@ -138,10 +138,10 @@ B79h,Cursor shortcut labels visibility and hiding,tak_viewer --edit-recording FI
 B79i,Save recording edits,tak_viewer --edit-recording FILE.takm --from EDITS.json --recording 1 --if-edit TOKEN,full,TAKM only. Logs allow preview.,manual
 B79j,Relink moved source,tak_viewer --watch-actions LOG --relink OLD NEW,full,One session per log.,manual
 B79k,Count actions,tak_viewer --read-actions LOG --counts,full,Read only.,manual
-B80,"Show, hide, place and reset panels",tak_viewer --headless --screenshot OUT.png --comments FILE,partial,Live --send PID --set panels=reset resets layout. Toggle sides or show or hide named panels. Personal placement by dragging depends on pointer location.,tak_viewer::ui::marker_order.GoToLabeling|Key.Toggle Left Panels|Key.Toggle Right Panels|Key.Toggle Bottom Panels|Menu.Left Panels|Menu.Bottom Panels|Menu.Right Panels|Menu.Reset Layout
-B81,"Drag panel edges, detach panels, fold or resize a floating graph","",gesture,Window handling without a result for an agent.,manual
+B80,"Show, hide, place and reset panels",tak_viewer --headless --screenshot OUT.png --comments FILE,partial,pending: Live --send PID --set panels=reset resets layout. Toggle sides or show or hide named panels. Personal placement by dragging depends on pointer location.,tak_viewer::ui::marker_order.GoToLabeling|Key.Toggle Left Panels|Key.Toggle Right Panels|Key.Toggle Bottom Panels|Menu.Left Panels|Menu.Bottom Panels|Menu.Right Panels|Menu.Reset Layout
+B81,"Drag panel edges, detach panels, fold or resize a floating graph","",gesture,pointer: Window handling without a result for an agent.,manual
 B82,"Hotkey list: search, record, clear",tak_viewer --settings set hotkey --from REQUEST.json,full,"List or search all. Change Comment keys only. Empty clears and remove resets",RowAction.Edit|RowAction.Clear|RowAction.Reset|Menu.Edit keybinding|Menu.Clear|Menu.Reset to Default|Direct.table.Delete|Direct.table.Backspace
-B83,Controls list,tak_viewer --headless --shot-help --shot-help-bottom --screenshot OUT.png,full,Render the end of the controls reference. Omit --shot-help-bottom for the start.,Menu.Controls
+B83,Controls list,tak_viewer --headless --screenshot OUT.png --shot-help --shot-help-bottom,full,Render the end of the controls reference. Omit --shot-help-bottom for the start.,Menu.Controls
 B84,About and credits,tak_viewer --headless --screenshot OUT.png --anatomy-about FILE,full,Render the About and credits view.,Menu.About TAK Viewer…
 B85,Program version,tak_viewer --version,full,"",manual
 B87,"Open, draw and play speed",tak_viewer --bench FRAMES FILE,full,Command only. Text output.,manual
@@ -154,16 +154,16 @@ B93,Joint bars and EMG colors,tak_viewer --headless --screenshot OUT.png --joint
 B94,Joint and EMG values,tak_viewer --activity-numbers FILE --static STATIC --emg-map MAP --out OUT.jsonl,full,Absolute frames with six speeds and unclipped ratios per assigned target.,manual
 B95,Set the muscle and side of a channel,tak_viewer --settings set emg --from REQUEST.json,full,"Save channel muscle and side by device signature and optional person",Direct.hold.Escape|Direct.muscle_cell.Escape|Direct.muscle_cell.Tab|Direct.muscle_cell.ArrowDown|Direct.muscle_cell.ArrowUp
 A46,Verify a TAKM on its own,tak_viewer --verify-takm FILE,full,Standalone seal and journal checks.,manual
-A47,"Explorer copy, cut, paste, rename, trash, new folder","",gap,Explorer file changes need the user to choose destinations and resolve conflicts. Only the window moving files checks open requests against its batch. No viewer filesystem command.,WsAction.CommitName|Explorer.Cut|Explorer.Copy|Explorer.Paste|Explorer.Rename|Explorer.Delete|Explorer.NewFolder|Key.Copy|Key.Cut|Key.Paste|Direct.clipboard_keys.V
-C01,Sort and filter label lists,"",gap,Sorting and filtering only change the visible label list.,LabelingAction.SortColumn|LabelingAction.SortUnlabeled|LabelingAction.SetFilter|LabelingAction.SetAssetFilter|LabelingAction.ToggleGroup
-C02,Configure QuickLabel and step through labels,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,partial,Edit rows set direction and fragment thresholds. Stepping through proposed labels needs a person.,LabelingAction.SetMode|LabelingAction.SetIncrement|LabelingAction.SetLinkTo3d|LabelingAction.SetBackward|LabelingAction.SetForward|LabelingAction.SetFragment|LabelingAction.SetSpikeLimit|LabelingAction.SetGapLimit|LabelingAction.StepLabel|Key.Toggle QuickLabel|Key.Next Label|Key.Previous Label
-C03,"Select, sort and navigate comments and types","",gap,Needs the live list and playback cursor.,DeckAction.GotoComment|ListAction.Select|ListAction.MultiSelect|ListAction.Goto|ListAction.Sort|Key.Next Comment Type
+A47,"Explorer copy, cut, paste, rename, trash, new folder","",gap,pending: Explorer file changes need the user to choose destinations and resolve conflicts. Only the window moving files checks open requests against its batch. No viewer filesystem command.,WsAction.CommitName|Explorer.Cut|Explorer.Copy|Explorer.Paste|Explorer.Rename|Explorer.Delete|Explorer.NewFolder|Key.Copy|Key.Cut|Key.Paste|Direct.clipboard_keys.V
+C01,Sort and filter label lists,"",gap,screen: Sorting and filtering only change the visible label list.,LabelingAction.SortColumn|LabelingAction.SortUnlabeled|LabelingAction.SetFilter|LabelingAction.SetAssetFilter|LabelingAction.ToggleGroup
+C02,Configure QuickLabel and step through labels,tak_viewer --edit FILE --from EDITS.json --out NEW.takm,partial,pending: Edit rows set direction and fragment thresholds. Stepping through proposed labels needs a person.,LabelingAction.SetMode|LabelingAction.SetIncrement|LabelingAction.SetLinkTo3d|LabelingAction.SetBackward|LabelingAction.SetForward|LabelingAction.SetFragment|LabelingAction.SetSpikeLimit|LabelingAction.SetGapLimit|LabelingAction.StepLabel|Key.Toggle QuickLabel|Key.Next Label|Key.Previous Label
+C03,"Select, sort and navigate comments and types","",gap,pending: Needs the live list and playback cursor.,DeckAction.GotoComment|ListAction.Select|ListAction.MultiSelect|ListAction.Goto|ListAction.Sort|Key.Next Comment Type
 C04,Remove overlays,tak_viewer --send PID --set overlay=all,full,Remove all or specify file 2 or 3.,EditorAction.OverlayOff|Explorer.RemoveAllOverlays
-C05,Select and accept Explorer entries,"",gap,Needs pane focus and the current selection.,WsAction.Select|WsAction.Command|EditorAction.Select|EditorAction.Command|Key.Open or Accept
-C06,Manage SSH connection settings and notices,tak_viewer --settings set server --from REQUEST.json,partial,"Platform and Python executable only. Connection notices and disconnect stay in the window",SshAction.Notice|SshAction.Failure|SshAction.Menu|Menu.Python Command…|SshCommand.Stop|Direct.path_input.Enter|Direct.ssh.show.Escape|Direct.ssh.show.Enter|Direct.frame.Escape
-C07,Move keyboard focus,"",gesture,Focus only moves between controls.,Key.Next Control|Key.Previous Control
-C08,Open viewer settings,"",gap,Settings preview does not open the live dialog.,Menu.Settings…
-C09,Keep a copy of unreadable settings,"",excluded,Automatic protection for normal window startup only. Command runs leave personal settings alone.,manual
+C05,Select and accept Explorer entries,"",gap,screen: Needs pane focus and the current selection.,WsAction.Select|WsAction.Command|EditorAction.Select|EditorAction.Command|Key.Open or Accept
+C06,Manage SSH connection settings and notices,tak_viewer --settings set server --from REQUEST.json,partial,"pending: Platform and Python executable only. Connection notices and disconnect stay in the window",SshAction.Notice|SshAction.Failure|SshAction.Menu|Menu.Python Command…|SshCommand.Stop|Direct.path_input.Enter|Direct.ssh.show.Escape|Direct.ssh.show.Enter|Direct.frame.Escape
+C07,Move keyboard focus,"",gesture,pointer: Focus only moves between controls.,Key.Next Control|Key.Previous Control
+C08,Open viewer settings,"",gap,screen: Settings preview does not open the live dialog.,Menu.Settings…
+C09,Keep a copy of unreadable settings,"",excluded,automatic: Automatic protection for normal window startup only. Command runs leave personal settings alone.,manual
 D01,Show command help,tak_viewer --help,full,"",manual
 D02,Dump markers first,tak_viewer --dump-fast FILE OUT.json,full,"",manual
 D03,Measure anatomy window rendering,tak_viewer --anatomy-window OUT 1 solid,full,Native window diagnostic.,manual
@@ -173,3 +173,18 @@ D06,Read Progress in the dedicated SSH test folder,tak_viewer --headless --ssh-t
 A35a,Open remote view,tak_viewer --headless --ssh-open ALIAS --ssh-path FILE --screenshot OUT.png,full,Open server view and capture a picture.,manual
 D07,Measure marker editing speed,tak_viewer --bench-edit cubic FILE --markers NAME,full,Time a fill and undo.,manual
 D08,Run the anatomy motion diagnostic,tak_viewer --headless --anatomy-probe OUT motion FILE.takm STATIC.takm 7:11,full,macOS motion pictures and measurements for the chosen interval.,manual
+D09,Discover commands,tak_viewer --commands,full,Index by default. Append one or more command names for details and request examples or all for every entry.,manual
+D10,Send ordered requests,tak_viewer --send PID --from REQUESTS.json,full,,manual
+D11,Look up a request,tak_viewer --send PID --lookup move-1,full,,manual
+D12,Guard target before seeking,tak_viewer --send PID --if-window TOKEN --if-tab 1 --if-target 1 --if-file 1 --frame 2,full,,manual
+D13,Time remote load,tak_viewer --headless --ssh-open ALIAS --ssh-path FILE --ssh-timeline OUT.json,full,,manual
+D14,Cancel remote load,tak_viewer --headless --ssh-open ALIAS --ssh-path FILE --ssh-cancel-after-ms 100 --screenshot OUT.png,full,,manual
+D15,Measure paging,tak_viewer --bench-paging 600 FILE --bench-play 2,full,,manual
+D16,Generate an action log,tak_viewer --action-log-demo FILE OUT_DIR,full,,manual
+D17,List live settings,tak_viewer --send PID --list-settings,full,,manual
+B63a,Ground reaction force,tak_viewer --biomech FILE --vars grf --rate analog --json OUT.json,full,,manual
+B63b,Free moment,tak_viewer --biomech FILE --vars free_moment --rate analog --json OUT.json,full,,manual
+B68a,Segment centres,tak_viewer --biomech FILE --vars segment_centroid --json OUT.json,full,,manual
+B39a,Pan,"tak_viewer --send PID --set pan=10,20",full,,manual
+B39b,Zoom,tak_viewer --send PID --set zoom=20,full,,manual
+B48a,Measure overlay distances,tak_viewer --overlay-numbers FILE --overlay FILE2 --out distances.jsonl,full,,manual

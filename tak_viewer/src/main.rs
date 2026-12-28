@@ -74,9 +74,77 @@ use tak_core::summary_command;
 
 const BENCH_USAGE: &str = "tak_viewer --bench [frames] <file.tak|file.takm|file.c3d> [more files …] [--overlay FILE …] [--bench-select N] [--bench-hover] [--bench-emg] [--bench-trace] [--bench-workspace DIR] [--bench-record-actions] (up to 4 views, two overlays per view)";
 
+fn demo_args(args: &[String]) -> Option<(&str,&str)> {
+    let [take, out] = args else { return None };
+    Some((take,out))
+}
+
+fn bench_inputs(args: &[String], overlays: usize) -> Result<(Vec<PathBuf>,usize),String> {
+    let rest: Vec<_> = args.iter().filter(|a| *a != "--bench" && *a != "--bench-record-actions").collect();
+    let frames = rest.first().and_then(|a| a.parse::<usize>().ok());
+    let files: Vec<_> = rest.iter().skip(usize::from(frames.is_some())).map(|a| workspace::resolve_path(a)).collect();
+    if files.is_empty() { return Err(format!("usage: {BENCH_USAGE}")); }
+    bench_load::validate_ui_count(files.len(), overlays)?;
+    Ok((files,frames.unwrap_or(300)))
+}
+
+fn take_ssh_demo(args: &mut Vec<String>) -> Result<(), &'static str> {
+    if let Some(i) = args.iter().position(|a| a == "--ssh-demo") {
+        let state = args.get(i + 1).map(String::as_str).unwrap_or("");
+        if !matches!(state, "off" | "connecting" | "connected" | "markers_ready" | "lost" | "top_windows" | "top_linux" | "progress") || !args.iter().any(|a| a == "--screenshot") {
+            return Err("--ssh-demo는 --screenshot과 함께 off|connecting|connected|markers_ready|lost|top_windows|top_linux|progress를 써요.");
+        }
+        ssh::set_demo_state(state);
+        args.drain(i..i + 2);
+    }
+    Ok(())
+}
+
+fn take_bench_options(args: &mut Vec<String>) -> Result<Option<PathBuf>, &'static str> {
+    let mut folder = None;
+    if let Some(i) = args.iter().position(|a| a == "--bench-workspace") {
+        let Some(path) = args.get(i + 1) else {
+            return Err("--bench-workspace 뒤에 폴더 경로를 넣으세요.");
+        };
+        folder = Some(workspace::resolve_path(path));
+        args.drain(i..i + 2);
+    }
+    // `--bench-select N` (v0.27.0, agent-only): play with the first N markers selected.
+    if let Some(i) = args.iter().position(|a| a == "--bench-select") {
+        let n = args.get(i + 1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(1);
+        headless::BENCH_SELECT.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+        args.drain(i..(i + 2).min(args.len()));
+    }
+    // `--bench-hover` (v0.29.0, agent-only): while playing, the marker graphs' hover moves from
+    // curve to curve and off them (`headless::bench`).
+    if let Some(i) = args.iter().position(|a| a == "--bench-hover") {
+        headless::BENCH_HOVER.store(true, std::sync::atomic::Ordering::Relaxed);
+        args.remove(i);
+    }
+    // Exercise real lazy non-forceplate/device graph access while frames keep running.
+    if let Some(i) = args.iter().position(|a| a == "--bench-emg") {
+        headless::BENCH_EMG.store(true, std::sync::atomic::Ordering::Relaxed);
+        args.remove(i);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--bench-trace") {
+        headless::BENCH_TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+        args.remove(i);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--bench-prepare-pattern") {
+        headless::BENCH_PREPARE_PATTERN.store(true, std::sync::atomic::Ordering::Relaxed);
+        args.remove(i);
+    }
+    Ok(folder)
+}
+
 fn main() -> eframe::Result<()> {
     let mut args: Vec<String> = std::env::args_os().map(|arg| arg.into_string()
         .unwrap_or_else(|raw| cli_exit(2, &format!("명령에 글자로 표시할 수 없는 값이 있어요. ({raw:?})")))).collect();
+    if args.get(1).map(String::as_str) == Some("--commands") {
+        let output = command::catalogue::query(&usage(), &args[2..]).unwrap_or_else(|e| cli_exit(2, &e));
+        println!("{output}");
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--send") {
         std::process::exit(command::send::run(&args[2..]));
     }
@@ -242,15 +310,7 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| matches!(a.as_str(), "--ssh-open" | "--ssh-list")) {
         std::process::exit(ssh_probe::run(&args[1..]));
     }
-    if let Some(i) = args.iter().position(|a| a == "--ssh-demo") {
-        let state = args.get(i + 1).map(String::as_str).unwrap_or("");
-        if !matches!(state, "off" | "connecting" | "connected" | "markers_ready" | "lost" | "top_windows" | "top_linux" | "progress") || !args.iter().any(|a| a == "--screenshot") {
-            eprintln!("--ssh-demo는 --screenshot과 함께 off|connecting|connected|markers_ready|lost|top_windows|top_linux|progress를 써요.");
-            std::process::exit(2);
-        }
-        ssh::set_demo_state(state);
-        args.drain(i..i + 2);
-    }
+    take_ssh_demo(&mut args).unwrap_or_else(|error| cli_exit(2,error));
     let mut headless = args.iter().skip(1).any(|a| a == "--headless");
     if headless {
         args.retain(|a| a != "--headless");
@@ -293,7 +353,7 @@ fn main() -> eframe::Result<()> {
         std::process::exit(app::edit_bench::run(&args[2..]));
     }
     if args.get(1).is_some_and(|a| a == "--action-log-demo") {
-        let [_, _, take, out] = args.as_slice() else {
+        let Some((take,out)) = demo_args(&args[2..]) else {
             cli_exit(2, "Use --action-log-demo TAKE OUT_DIR");
         };
         match app::history::action_log_demo::run(workspace::resolve_path(take), workspace::resolve_path(out)) {
@@ -308,55 +368,10 @@ fn main() -> eframe::Result<()> {
         // (`headless::bench`, never a window).
         // `--overlay <b.tak>` (may repeat): the n-th laid over the n-th view.
         let (overlays, mut args) = shot::take_overlays(&args);
-        let mut folder = None;
-        if let Some(i) = args.iter().position(|a| a == "--bench-workspace") {
-            let Some(path) = args.get(i + 1) else {
-                eprintln!("--bench-workspace 뒤에 폴더 경로를 넣으세요.");
-                std::process::exit(2);
-            };
-            folder = Some(workspace::resolve_path(path));
-            args.drain(i..i + 2);
-        }
-        // `--bench-select N` (v0.27.0, agent-only): play with the first N markers selected.
-        if let Some(i) = args.iter().position(|a| a == "--bench-select") {
-            let n = args.get(i + 1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(1);
-            headless::BENCH_SELECT.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
-            args.drain(i..(i + 2).min(args.len()));
-        }
-        // `--bench-hover` (v0.29.0, agent-only): while playing, the marker graphs' hover moves from
-        // curve to curve and off them (`headless::bench`).
-        if let Some(i) = args.iter().position(|a| a == "--bench-hover") {
-            headless::BENCH_HOVER.store(true, std::sync::atomic::Ordering::Relaxed);
-            args.remove(i);
-        }
-        // Exercise real lazy non-forceplate/device graph access while frames keep running.
-        if let Some(i) = args.iter().position(|a| a == "--bench-emg") {
-            headless::BENCH_EMG.store(true, std::sync::atomic::Ordering::Relaxed);
-            args.remove(i);
-        }
-        if let Some(i) = args.iter().position(|a| a == "--bench-trace") {
-            headless::BENCH_TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
-            args.remove(i);
-        }
-        if let Some(i) = args.iter().position(|a| a == "--bench-prepare-pattern") {
-            headless::BENCH_PREPARE_PATTERN.store(true, std::sync::atomic::Ordering::Relaxed);
-            args.remove(i);
-        }
+        let folder = take_bench_options(&mut args).unwrap_or_else(|error| cli_exit(2,error));
         let record_actions = args.iter().any(|arg| arg == "--bench-record-actions");
-        let rest: Vec<&String> = args.iter().skip(1)
-            .filter(|a| *a != "--bench" && *a != "--bench-record-actions").collect();
-        let frames = rest.first().and_then(|a| a.parse::<usize>().ok());
-        let files: Vec<PathBuf> =
-            rest.iter().skip(usize::from(frames.is_some())).map(|a| workspace::resolve_path(a)).collect();
-        if files.is_empty() {
-            eprintln!("usage: {BENCH_USAGE}");
-            std::process::exit(2);
-        }
-        if let Err(error) = bench_load::validate_ui_count(files.len(), overlays.len()) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-        std::process::exit(headless::bench(files, overlays, frames.unwrap_or(300), [1600.0, 960.0], folder, record_actions));
+        let (files, frames) = bench_inputs(&args[1..], overlays.len()).unwrap_or_else(|e| cli_exit(2,&e));
+        std::process::exit(headless::bench(files, overlays, frames, [1600.0, 960.0], folder, record_actions));
     }
     if let Err(error) = app::edit::label_shot::take_probe(&mut args, headless) {
         eprintln!("{error}");
@@ -458,6 +473,7 @@ fn usage() -> String {
     let bench_load_usage = bench_load::usage();
     [
         "tak_viewer [file.tak|file.takm|file.c3d …]\ntak_viewer --help (-h)\ntak_viewer --version (-V)",
+        "tak_viewer --commands [NAME ... | all]\n  JSON index, details by name (with or without dashes), or full catalogue with all.\nDevelopment only: --bench-prepare-pattern with --bench",
         "Anatomy diagnostic: tak_viewer --headless --anatomy-probe OUT [REFERENCE_DIR]",
         "Anatomy motion (macOS): tak_viewer --headless --anatomy-probe OUT motion WALK STATIC FIRST:LAST [--control=A=B] [--exchange=NAME:A=B]",
         "Anatomy window diagnostic: tak_viewer --anatomy-window OUT 1|4 off|solid|xray",

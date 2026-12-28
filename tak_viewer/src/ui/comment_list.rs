@@ -342,6 +342,14 @@ pub enum ListAction {
     SaveEdit,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(ListAction) = |action| match action {
+    ListAction::Select { .. } | ListAction::MultiSelect { .. } | ListAction::Goto { .. }
+    | ListAction::Delete { .. } | ListAction::Sort { .. } | ListAction::Edit { .. }
+    | ListAction::TypeBox { .. } | ListAction::SetType { .. } | ListAction::SaveEdit { .. } => (),
+};
+
 #[derive(Default)]
 pub struct ListOut {
     pub source: Option<crate::model::action_source::ActionSource>,

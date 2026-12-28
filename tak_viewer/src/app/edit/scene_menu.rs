@@ -29,6 +29,12 @@ enum Action {
     Unlabel,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Action) = |action| match action {
+    Action::Label { .. } | Action::Unlabel { .. } => (),
+};
+
 struct Selection {
     count: usize,
     source: Option<Uid>,

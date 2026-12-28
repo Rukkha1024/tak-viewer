@@ -9,15 +9,20 @@ use serde_json::{json, Value};
 
 pub const USAGE: &str = "Usage: tak_viewer --convert-folder DIR|FILE.c3d [--dry-run]";
 
+pub fn parse_folder(args: &[String]) -> Result<(&str, bool), CommandError> {
+    let mut args = args.iter().map(String::as_str).peekable();
+    let dir = cli_args::next_value(&mut args, "--convert-folder", ValuePolicy::NonEmpty)
+        .map_err(CommandError::Argument)?;
+    let dry_run = args.next_if_eq(&"--dry-run").is_some();
+    if let Some(extra) = args.next() {
+        return Err(CommandError::Argument(format!("이 값은 쓸 수 없어요. ({extra})")));
+    }
+    Ok((dir, dry_run))
+}
+
 pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
     cli_args::run_with_help(args, USAGE, || {
-        let mut args = args.iter().map(String::as_str).peekable();
-        let dir = cli_args::next_value(&mut args, "--convert-folder", ValuePolicy::NonEmpty)
-            .map_err(CommandError::Argument)?;
-        let dry_run = args.next_if_eq(&"--dry-run").is_some();
-        if let Some(extra) = args.next() {
-            return Err(CommandError::Argument(format!("이 값은 쓸 수 없어요. ({extra})")));
-        }
+        let (dir, dry_run) = parse_folder(args)?;
         let (report, code) = batch(&resolve(dir), dry_run)?;
         println!("{report}");
         Ok(code)

@@ -15,6 +15,20 @@ pub enum Command {
     RemoveRoot, AddRoot, Save, Close, RemoveAllOverlays, CloseOthers, CloseSaved, CloseAll, Progress(i64),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Command) = |action| match action {
+    Command::Open { .. } | Command::Beside { .. } | Command::NewTab { .. } | Command::Overlay { .. }
+    | Command::Convert { .. } | Command::ExportC3d { .. } | Command::ShowWorkspace { .. }
+    | Command::ShowFiles { .. } | Command::CopyPath { .. } | Command::CopyName { .. } | Command::Cut { .. }
+    | Command::Copy { .. } | Command::Paste { .. } | Command::Rename { .. } | Command::Delete { .. }
+    | Command::NewFolder { .. } | Command::Find { .. } | Command::ConvertFolder { .. }
+    | Command::RenameShown { .. } | Command::ResetShown { .. } | Command::RemoveRoot { .. }
+    | Command::AddRoot { .. } | Command::Save { .. } | Command::Close { .. }
+    | Command::RemoveAllOverlays { .. } | Command::CloseOthers { .. } | Command::CloseSaved { .. }
+    | Command::CloseAll { .. } | Command::Progress { .. } => (),
+};
+
 #[derive(Debug, PartialEq)]
 enum Item {
     Action(String, &'static str, Command),

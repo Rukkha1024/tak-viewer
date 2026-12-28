@@ -25,6 +25,8 @@ struct Command<'a> {
     frame_list: Option<Vec<i64>>,
 }
 
+pub const XYZ: &str = "--xyz";
+pub const FRAME_LIST_CONDITION: &str = "Comma list or single frame requires --xyz. Otherwise use A:B.";
 const MAX_NAMES: usize = 8;
 const MAX_FRAMES: usize = 500;
 const FRAME_CAP: &str =
@@ -35,6 +37,14 @@ fn check_xyz_range(range: FrameRange) -> Result<(), SummaryError> {
         return Err(SummaryError::Argument(FRAME_CAP.into()));
     }
     Ok(())
+}
+
+pub const JSON_OUTPUT: crate::cli_args::OutputPath = crate::cli_args::OutputPath {
+    flag: "--json", optional: true, replace: true,
+};
+
+pub fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ()).map_err(|e| format!("{e:?}"))
 }
 
 fn parse(args: &[String]) -> Result<Command<'_>, SummaryError> {
@@ -63,7 +73,7 @@ fn parse(args: &[String]) -> Result<Command<'_>, SummaryError> {
             "--markers" if options.markers.is_empty() => {
                 options.markers = cli_args::names(value()?, flag).map_err(SummaryError::Argument)?;
             }
-            "--xyz" if xyz.is_none() => {
+            XYZ if xyz.is_none() => {
                 let names = cli_args::names(value()?, flag).map_err(SummaryError::Argument)?;
                 if names.len() > MAX_NAMES {
                     return Err(SummaryError::Argument(
@@ -85,7 +95,7 @@ fn parse(args: &[String]) -> Result<Command<'_>, SummaryError> {
                     SummaryError::Argument("--top 뒤에 0 이상의 정수를 써 주세요.".into())
                 })?);
             }
-            "--json" if json.is_none() => json = Some(args.next_if(|s| !s.starts_with('-'))),
+            flag if flag == JSON_OUTPUT.flag && json.is_none() => json = Some(args.next_if(|s| !s.starts_with('-'))),
             "--json" | "--top" | "--frames" | "--markers" | "--xyz" | "--envelope" => {
                 return Err(SummaryError::Argument(format!(
                     "{flag}는 한 번만 쓸 수 있어요."
@@ -216,6 +226,8 @@ fn execute(
                 SummaryError::Argument(message) => {
                     SummaryError::Argument(format!("{file} {message}"))
                 }
+                SummaryError::Read(message) if !path.exists() =>
+                    SummaryError::Read(format!("{file} {message} 파일 경로와 이름을 확인해 주세요.")),
                 SummaryError::Read(message) => SummaryError::Read(format!("{file} {message}")),
             })
         })

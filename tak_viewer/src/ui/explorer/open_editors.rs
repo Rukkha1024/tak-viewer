@@ -145,6 +145,14 @@ pub enum EditorAction {
     Command { command: Command, row: EditorRowId, selected: BTreeSet<EditorRowId> },
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(EditorAction) = |action| match action {
+    EditorAction::Progress { .. } | EditorAction::Select { .. } | EditorAction::Activate { .. }
+    | EditorAction::ToggleShown { .. } | EditorAction::Close { .. } | EditorAction::OverlayOff { .. }
+    | EditorAction::AddFolder { .. } | EditorAction::Full { .. } | EditorAction::Command { .. } => (),
+};
+
 /// Files listed, laid-over ones included.
 pub fn count(groups: &[Group]) -> usize {
     groups.iter().map(|g| g.entries.len()).sum()

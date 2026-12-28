@@ -59,6 +59,14 @@ struct Command<'a> {
     output: Option<&'a str>,
 }
 
+pub const JSON_OUTPUT: crate::cli_args::OutputPath = crate::cli_args::OutputPath {
+    flag: "--json", optional: true, replace: true,
+};
+
+pub fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
 fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
     let mut args = args.iter().map(String::as_str).peekable();
     let file = args
@@ -142,7 +150,7 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
                     }
                 }
             }
-            "--json" => {
+            flag if flag == JSON_OUTPUT.flag => {
                 command.output = args.next_if(|arg| !arg.starts_with("--"));
                 if command.output == Some("") {
                     return Err(CommandError::Argument(

@@ -190,6 +190,14 @@ pub enum Edit {
     List(bool),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Edit) = |action| match action {
+    Edit::Click { .. } | Edit::Joint { .. } | Edit::Close { .. } | Edit::Reshape { .. }
+    | Edit::Load { .. } | Edit::Fill { .. } | Edit::FillJoints { .. } | Edit::Drop { .. }
+    | Edit::Move { .. } | Edit::Lanes { .. } | Edit::Enlarge { .. } | Edit::List { .. } => (),
+};
+
 #[derive(Clone)]
 struct Payload {
     label: String,
@@ -201,6 +209,12 @@ pub enum Preset {
     Save(Layout),
     Delete(usize),
 }
+
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Preset) = |action| match action {
+    Preset::Save { .. } | Preset::Delete { .. } => (),
+};
 
 /// What the pane shows, from the view and the settings.
 pub struct Pane<'a> {

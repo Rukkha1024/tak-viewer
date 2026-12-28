@@ -1061,6 +1061,13 @@ enum Action {
     Later,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Action) = |action| match action {
+    Action::Check { .. } | Action::Build { .. } | Action::Decline { .. } | Action::Restart { .. }
+    | Action::Later { .. } => (),
+};
+
 fn progress(ui: &mut egui::Ui, step: &str) {
     ui.horizontal(|ui| {
         ui.spinner();

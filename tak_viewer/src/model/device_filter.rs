@@ -454,7 +454,7 @@ pub fn apply_probe(view: &mut crate::model::views::View, ctx: &egui::Context, on
     open.is_some()
 }
 /// Agent-only, read-only export: --dump-device-signal file device channel chain out.json.
-pub fn dump(args: &[String]) -> Result<(), String> {
+pub(crate) fn dump_paths(args: &[String]) -> Result<(std::path::PathBuf, std::path::PathBuf, usize, Vec<Step>), String> {
     if args.len() != 5 {
         return Err("Use --dump-device-signal file device channel chain out.json".into());
     }
@@ -463,15 +463,20 @@ pub fn dump(args: &[String]) -> Result<(), String> {
     if tak_core::take_paths::is_take_output(&out) {
         return Err("Output cannot be TAK/TAKM/C3D".into());
     }
+    Ok((input, out, args[2].parse().map_err(|_| "Invalid channel")?, parse_chain(&args[3])?))
+}
+
+pub fn dump(args: &[String]) -> Result<(), String> {
+    let (input, out, ci, steps) = dump_paths(args)?;
     let data = ViewData::build(tak_core::tak::read_take(&input).map_err(|e| e.to_string())?);
     let di = find_device(&data, &args[1]).ok_or("Device not found")?;
-    let ci = args[2].parse::<usize>().map_err(|_| "Invalid channel")?;
+
     let channel = data.devices[di]
         .channels
         .get(ci)
         .ok_or("Channel not found")?;
     let fs = sample_rate(&data, di).ok_or("Sample rate unavailable")?;
-    let steps = parse_chain(&args[3])?;
+
     let raw = if data.devices[di].plate.is_some() {
         channel.per_frame.iter().map(|v| *v as f64).collect()
     } else {

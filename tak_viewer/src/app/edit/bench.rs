@@ -969,6 +969,11 @@ fn source_stamp(path: &Path) -> Result<file_stamp::FileStamp, String> {
     file_stamp::at(path).map_err(|e| format!("파일을 읽을 수 없어요. {e}"))
 }
 
+#[cfg(test)]
+pub(crate) fn validate_args(args: &[String]) -> Result<(), String> {
+    Options::parse(args).map(|_| ()).map_err(String::from)
+}
+
 pub(crate) fn run(args: &[String]) -> i32 {
     let options = match Options::parse(args) {
         Ok(value) => value,

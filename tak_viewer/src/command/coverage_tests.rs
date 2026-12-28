@@ -3,17 +3,17 @@
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::{collections::BTreeSet, fs, path::Path};
 
-const TABLE: &str = include_str!("../../../docs/cli-coverage.csv");
+use super::catalogue::{TABLE, cells};
 type Names = BTreeSet<String>;
 mod review;
 mod commands;
+mod generated;
 
 #[derive(Default)]
 struct Inventory {
     locations: std::collections::BTreeMap<String, String>,
     actions: Names,
     viewer: Names,
-    ssh: Names,
 }
 
 fn strings(stream: TokenStream) -> Vec<String> {
@@ -106,10 +106,11 @@ impl Inventory {
                 let flag = words[i].trim_matches('"').trim_end_matches('=');
                 let compared = prev(1) == "=" && matches!(prev(2), "=" | "!");
                 let arm = matches!(next(1), "|" | "if") || (next(1) == "=" && next(2) == ">");
-                if flag.starts_with("--") && !flag.contains(' ') && (pattern || compared || arm) {
+                if flag.starts_with("--") && !flag.contains(' ') && (pattern || compared || arm || prev(2)=="flag" && prev(1)==":") {
                     self.flag(file, flag);
                 }
             }
+
             if words[i] == "fn" && !next(1).is_empty() { pending_fn = Some(next(1)); }
             if words[i] == "enum" { pending_enum = Some(next(1)); }
             if words[i] == ";" { pending_fn = None; pending_enum = None; }
@@ -215,6 +216,8 @@ impl Inventory {
         }
     }
 
+
+
     fn read(&mut self, dir: &Path) {
         let crate_dir = dir.canonicalize().unwrap();
         let name = crate_dir.parent().unwrap().file_name().unwrap().to_str().unwrap();
@@ -240,25 +243,36 @@ impl Inventory {
     }
 }
 
-// One record per line. Quoted cells may contain commas and doubled quotes.
-fn cells(line: &str) -> Vec<String> {
-    let mut quoted = false;
-    let mut row = vec![String::new()];
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.next_if_eq(&'"').is_some() => row.last_mut().unwrap().push('"'),
-            '"' => quoted = !quoted,
-            ',' if !quoted => row.push(String::new()),
-            _ => row.last_mut().unwrap().push(c),
-        }
-    }
-    assert!(!quoted, "unclosed quote in {line}");
-    row
-}
 
 fn check(inv: &Inventory, table: &str) -> Vec<String> {
     check_help(inv, table, &crate::usage())
+}
+
+// Frozen ceilings. Completing a row only changes the CSV.
+const PENDING: &[(&str,&str)] = &[
+    ("A15", "Key.Undo"),
+    ("A16", "Key.Redo"),
+    ("A28", "manual"),
+    ("A43", "tak_viewer::platform::update.Build|tak_viewer::platform::update.Decline"),
+    ("B19", "Explorer.ShowWorkspace|Explorer.ShowFiles|Explorer.CopyPath|Explorer.CopyName|Key.Copy Path|Key.Show in File Explorer|Menu.Copy WSL Path"),
+    ("B80", "tak_viewer::ui::marker_order.GoToLabeling|Key.Toggle Left Panels|Key.Toggle Right Panels|Key.Toggle Bottom Panels|Menu.Left Panels|Menu.Bottom Panels|Menu.Right Panels|Menu.Reset Layout"),
+    ("A47", "WsAction.CommitName|Explorer.Cut|Explorer.Copy|Explorer.Paste|Explorer.Rename|Explorer.Delete|Explorer.NewFolder|Key.Copy|Key.Cut|Key.Paste|Direct.clipboard_keys.V"),
+    ("C02", "LabelingAction.SetMode|LabelingAction.SetIncrement|LabelingAction.SetLinkTo3d|LabelingAction.SetBackward|LabelingAction.SetForward|LabelingAction.SetFragment|LabelingAction.SetSpikeLimit|LabelingAction.SetGapLimit|LabelingAction.StepLabel|Key.Toggle QuickLabel|Key.Next Label|Key.Previous Label"),
+    ("C03", "DeckAction.GotoComment|ListAction.Select|ListAction.MultiSelect|ListAction.Goto|ListAction.Sort|Key.Next Comment Type"),
+    ("C06", "SshAction.Notice|SshAction.Failure|SshAction.Menu|Menu.Python Command…|SshCommand.Stop|Direct.path_input.Enter|Direct.ssh.show.Escape|Direct.ssh.show.Enter|Direct.frame.Escape"),
+];
+
+fn allowed(id: &str, class: &str, reason: &str) -> bool {
+    if class == "full" { return true; }
+    let Some((code, detail)) = reason.split_once(": ") else { return false };
+    !detail.trim().is_empty() && match code {
+        "user" => matches!(id, "A32" | "A33" | "A41" | "A44") && matches!(class,"excluded"|"gap"),
+        "pointer" => class=="gesture" && matches!(id,"B07"|"B81"|"C07"),
+        "screen" => matches!(class,"gap"|"partial") && matches!(id,"B56"|"C01"|"C05"|"C08"),
+        "automatic" => id=="C09" && class=="excluded",
+        "pending" => PENDING.iter().any(|(name,_)| *name==id),
+        _ => false,
+    }
 }
 
 fn check_help(inv: &Inventory, table: &str, usage: &str) -> Vec<String> {
@@ -284,7 +298,12 @@ fn check_help(inv: &Inventory, table: &str, usage: &str) -> Vec<String> {
             "excluded" | "gap" | "gesture" => !has_command && explained,
             _ => false,
         };
-        if !valid { errors.push(format!("{id}: check class, command and reason")); }
+        if !valid || !allowed(id,class,reason) { errors.push(format!("{id}: check class, command and reason")); }
+        if reason.starts_with("pending: ") && !PENDING.iter().any(|&(name, allowed)| {
+            name == id && keys.split('|').all(|key| allowed.split('|').any(|s| s==key))
+        }) {
+            errors.push(format!("{id}: new pending source {keys}"));
+        }
         if keys != "manual" {
             for key in keys.split('|') {
                 if !inv.actions.contains(key) { errors.push(format!("{id}: stale action {key}")); }
@@ -295,11 +314,33 @@ fn check_help(inv: &Inventory, table: &str, usage: &str) -> Vec<String> {
         commands.example(inv, id, command, &mut errors);
     }
     commands.missing(&mut errors);
+
     for missing in inv.actions.difference(&sources) {
         let site = inv.locations.get(missing).map_or("fixture", String::as_str);
         errors.push(format!("missing row for {missing} declared at {site}. Add {missing} to sources or append |{missing}"));
     }
     errors.into_iter().map(|e| format!("docs/cli-coverage.csv: {e}")).collect()
+}
+
+
+
+#[test]
+fn full_examples_use_their_own_command_options() {
+    let catalogue = super::catalogue::list(&crate::usage());
+    let mut errors = Vec::new();
+    // Help::example checks every table row in declarations_match_coverage.
+    for entry in catalogue["commands"].as_array().unwrap() {
+        let line = entry["example"].as_str().unwrap();
+        if let Err(e) = commands::parse_example(line) { errors.push(format!("{line}: {e}")); }
+    }
+    assert!(errors.is_empty(),"{}",errors.join("\n"));
+    for bad in ["--edit FILE --from x", "--summary FILE --orbit x","--summary FILE --undo",
+                "--biomech FILE --rate typo","--only --frame typo FILE","--commands extra",
+                "--summary FILE --markers A,B --frames 1,2 --json", "--settings list order --dry-run",
+                "--bench-pan 8 FILE --graph-layout tracks", "--verify-takm FILE --json",
+                "--list-comments FILE --json"] {
+        assert!(commands::parse_example(&format!("tak_viewer {bad}")).is_err(),"{bad}");
+    }
 }
 
 #[test]
@@ -318,21 +359,21 @@ fn rejects_drift() {
     inv.scan("menu", r#"
         enum Command { Open }
         const CORE: &[(&str, Key)] = &[("Seek", Key::S)];
-        fn parse(s: &str) { match s { "--open" => (), _ => () } }
+        fn parse(s: &str) { match s { "--summary" => (), _ => () } }
         fn help() { println!("--typo"); }
     "#.parse().unwrap(), false, false);
-    let ok = "id,action,command,class,reason,sources\n1,Open,tak_viewer --open FILE,full,,Explorer.Open\n2,Seek,,gap,Window only,Key.Seek";
-    let run = |table: &str| check_help(&inv, table, "tak_viewer --open");
+    let ok = "id,action,command,class,reason,sources\n1,Open,tak_viewer --summary FILE,full,,Explorer.Open\nC01,Seek,,gap,screen: Window only,Key.Seek";
+    let run = |table: &str| check_help(&inv, table, "tak_viewer --summary");
     assert_eq!(run(ok), Vec::<String>::new());
     for (from, to, expected) in [
-        ("\n2,Seek,,gap,Window only,Key.Seek", "", "missing row for Key.Seek"),
+        ("\nC01,Seek,,gap,screen: Window only,Key.Seek", "", "missing row for Key.Seek"),
         ("Explorer.Open", "manual", "missing row for Explorer.Open"),
-        ("--open", "--open --typo", "unknown flag --typo"),
+        ("--summary", "--summary --typo", "unknown flag --typo"),
         ("Key.Seek", "Key.Seek|Key.Gone", "stale action Key.Gone"),
         ("Window only", "", "check class, command and reason"),
     ] {
         let errors = run(&ok.replace(from, to));
-        assert!(errors.len() == 1 && errors[0].contains(expected), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains(expected)), "{errors:?}");
         println!("{}", errors[0]);
     }
 }

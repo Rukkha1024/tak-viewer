@@ -68,6 +68,14 @@ pub enum EditToolsAction {
     Smooth(SmoothScope),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(EditToolsAction) = |action| match action {
+    EditToolsAction::SetInterpolation { .. } | EditToolsAction::SetMaxGap { .. }
+    | EditToolsAction::SetMaxFrequency { .. } | EditToolsAction::Fill { .. }
+    | EditToolsAction::Smooth { .. } => (),
+};
+
 impl EditToolsState {
     pub fn parsed_max_gap(&self) -> Option<u32> {
         self.max_gap.trim().parse::<u32>().ok().filter(|&v| v > 0)

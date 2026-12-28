@@ -15,6 +15,11 @@ const WARNING: &str = "명령으로 녹화를 지우면 되돌릴 수 없어요.
 
 struct Options { path: String, numbers: BTreeSet<usize>, dry_run: bool, json: bool }
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let path = cli_args::next_value(&mut args, "--remove-recording", ValuePolicy::NonEmpty)?.to_owned();

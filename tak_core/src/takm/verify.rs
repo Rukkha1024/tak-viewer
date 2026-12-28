@@ -647,6 +647,14 @@ struct Args<'a> {
     envelope: bool,
 }
 
+pub const JSON_OUTPUT: crate::cli_args::OutputPath = crate::cli_args::OutputPath {
+    flag: "--json", optional: false, replace: false,
+};
+
+pub fn validate_args(args: &[String]) -> std::result::Result<(), String> {
+    parse_args(args).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
 fn parse_args(args: &[String]) -> std::result::Result<Args<'_>, &'static str> {
     let path = |s: &&str| !s.is_empty() && !s.starts_with("--");
     let mut args = args.iter().map(String::as_str).peekable();
@@ -683,7 +691,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Args<'_>, &'static str> {
                         .ok_or("--source-dir 뒤에 원본 폴더를 넣어 주세요.")?,
                 );
             }
-            "--json" if output.is_none() => {
+            flag if flag == JSON_OUTPUT.flag && output.is_none() => {
                 output = Some(
                     args.next()
                         .filter(path)

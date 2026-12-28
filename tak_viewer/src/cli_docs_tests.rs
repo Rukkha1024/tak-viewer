@@ -31,6 +31,22 @@ fn cli_reference_matches_help() {
     let output_commands: BTreeSet<_> = first_column.flat_map(flags).collect();
 
     let usage = super::usage();
+    let catalogue = crate::command::catalogue::list(&usage);
+    let entries = catalogue["commands"].as_array().unwrap();
+    let mut listed = BTreeSet::new();
+    for entry in entries {
+        let name = entry["name"].as_str().unwrap();
+        assert!(!entry["rows"].as_array().unwrap().is_empty(), "{name} missing row");
+        if name != "open" {
+            assert_ne!(entry["output"]["shape"], "Desktop window", "{name} needs an output contract");
+        }
+        assert!(!entry["example"].as_str().unwrap().is_empty(), "{name} missing example");
+        if name != "open" { listed.insert(name); }
+        for option in entry["options"].as_array().unwrap() {
+            listed.insert(option["name"].as_str().unwrap());
+        }
+    }
+    assert_eq!(listed, flags(&usage).collect());
     let help_flags: BTreeSet<_> = flags(&usage).collect();
     let readme_flags: BTreeSet<_> = flags(&agent_commands).collect();
     // The first flag in each help invocation is the command. A leading

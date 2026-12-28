@@ -31,6 +31,11 @@ pub(super) struct Target {
     config: RemoteConfig,
 }
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<(Target, Vec<String>), String> {
     let mut rest = vec![args[0].clone()];
     let mut iter = args[1..].iter().map(String::as_str).peekable();

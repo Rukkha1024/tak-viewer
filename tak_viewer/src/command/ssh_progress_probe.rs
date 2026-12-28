@@ -30,6 +30,11 @@ fn test_folder(path: &str, platform: &str) -> bool {
         })
 }
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<Options<'_>, String> {
     let [alias, rest @ ..] = args else {
         return Err("SSH 서버 별칭을 넣어 주세요.".into());

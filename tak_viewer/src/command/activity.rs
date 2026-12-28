@@ -1,4 +1,8 @@
 //! Numeric counterpart of the two anatomy overlays. No window or preference access.
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--out", optional: false, replace: false,
+};
+
 use crate::model::activity::{self, reader, JOINTS};
 use crate::storage::workspace::literal_path;
 use serde_json::{json, Value};
@@ -17,6 +21,11 @@ struct Options {
     output: PathBuf,
 }
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let file = literal_path(cli_args::next_value(&mut args, "FILE", ValuePolicy::NonEmpty)?);
@@ -30,7 +39,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--static" if still.is_none() => still = Some(literal_path(value)),
             "--skeleton" if skeleton.is_none() => skeleton = Some(value.to_owned()),
             "--emg-map" if bindings.is_none() => bindings = Some(reader::read_map(value)?),
-            "--out" if output.is_none() => output = Some(literal_path(value)),
+            key if key == OUTPUT_PATH.flag && output.is_none() => output = Some(literal_path(value)),
             _ => return Err(format!("옵션을 확인해 주세요. ({flag})")),
         }
     }

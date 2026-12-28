@@ -27,22 +27,27 @@ pub const USAGE: &str = "Usage: tak_viewer --headless --export-c3d OUT.c3d [OPTI
 
 pub const SAVE_USAGE: &str = "Usage: tak_viewer --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]";
 
+pub fn parse_save(args: &[String]) -> Result<(&str, &str, bool), CommandError> {
+    let (out, file, dry) = match args {
+        [out, file] => (out, file, false),
+        [out, file, flag] if flag == "--dry-run" => (out, file, true),
+        [flag, out, file] if flag == "--dry-run" => (out, file, true),
+        _ => {
+            return Err(CommandError::Argument(format!(
+                "파일과 옵션을 확인해 주세요. {}",
+                args.join(" ")
+            )))
+        }
+    };
+    if file.starts_with("--") || out.starts_with("--") || !is_c3d(Path::new(file)) || !is_c3d(Path::new(out)) {
+        return Err(CommandError::Argument(format!("C3D 파일을 골라 주세요. {file}")));
+    }
+    Ok((out, file, dry))
+}
+
 pub fn run_save(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
     cli_args::run_with_help(args, SAVE_USAGE, || {
-        let (out, file, dry) = match args {
-            [out, file] => (out, file, false),
-            [out, file, flag] if flag == "--dry-run" => (out, file, true),
-            [flag, out, file] if flag == "--dry-run" => (out, file, true),
-            _ => {
-                return Err(CommandError::Argument(format!(
-                    "파일과 옵션을 확인해 주세요. {}",
-                    args.join(" ")
-                )))
-            }
-        };
-        if file.starts_with("--") || out.starts_with("--") || !is_c3d(Path::new(file)) || !is_c3d(Path::new(out)) {
-            return Err(CommandError::Argument(format!("C3D 파일을 골라 주세요. {file}")));
-        }
+        let (out, file, dry) = parse_save(args)?;
         let fail = |e: tak::TakError| CommandError::Failure(e.to_string());
         let mut opened = super::open(&resolve(file)).map_err(fail)?;
         let output = resolve(out);
@@ -97,6 +102,12 @@ pub fn path_indices(args: &[String], batch: bool) -> Result<Vec<usize>, String> 
     })
 }
 
+pub const UNITS: [(&str, Units); 3] = [("m",Units::Meters),("cm",Units::Centimeters),("mm",Units::Millimeters)];
+pub const NAMES: [(&str, NameSyntax); 4] = [
+    ("unique",NameSyntax::Unique), ("marker",NameSyntax::Marker),
+    ("asset:marker",NameSyntax::AssetColonMarker), ("asset_marker",NameSyntax::AssetUnderscoreMarker),
+];
+
 fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError> {
     let count = args.len();
     let mut paths = vec![0];
@@ -125,19 +136,21 @@ fn parse_inputs(args: &[String], batch: bool) -> Result<Inputs<'_>, CommandError
             "--zero-based" | "--one-based" => options.zero_based = arg == "--zero-based",
             "--unlabeled" | "--no-unlabeled" => options.unlabeled = arg == "--unlabeled",
             "--rename-unlabeled" => options.rename_unlabeled = true,
-            "--units" => options.units = match value()? {
-                "m" => Units::Meters, "cm" => Units::Centimeters, "mm" => Units::Millimeters,
-                _ => return Err(bad("--units 뒤에 m, cm, mm 가운데 하나를 써 주세요.".into())),
-            },
+            "--units" => {
+                let unit = value()?;
+                options.units = UNITS.iter().find(|p| p.0==unit).map(|p|p.1)
+                    .ok_or_else(|| bad("--units 뒤에 m, cm, mm 가운데 하나를 써 주세요.".into()))?;
+            }
             "--axis" => options.axes = match value()? {
                 "motionbuilder" => MOTION_BUILDER, "visual3d" => VISUAL_3D,
                 text => axes(text).ok_or_else(|| bad("--axis 뒤에 motionbuilder, visual3d 또는 +X,-Z,+Y 모양을 써 주세요.".into()))?,
             },
-            "--names" => options.names = match value()? {
-                "unique" => NameSyntax::Unique, "marker" => NameSyntax::Marker, "asset:marker" => NameSyntax::AssetColonMarker, "asset_marker" => NameSyntax::AssetUnderscoreMarker,
-                label => NameSyntax::IN_WINDOW.into_iter().find(|s| s.label() == label)
-                    .ok_or_else(|| bad(format!("이름 형식을 확인해 주세요. ({label})")))?,
-            },
+            "--names" => {
+                let label = value()?;
+                options.names = NAMES.iter().find(|p| p.0==label).map(|p|p.1)
+                    .or_else(|| NameSyntax::IN_WINDOW.into_iter().find(|s| s.label()==label))
+                    .ok_or_else(|| bad(format!("이름 형식을 확인해 주세요. ({label})")))?;
+            }
             _ => return Err(bad(format!("이 옵션을 알 수 없어요. ({arg})"))),
         }
     }

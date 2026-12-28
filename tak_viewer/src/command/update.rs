@@ -10,6 +10,13 @@ pub(crate) fn run(args: &[String]) -> Option<i32> {
 }
 
 fn run_with(args: &[String], check: impl FnOnce() -> Outcome) -> Option<i32> {
+    let json = match parse(args)? { Ok(json) => json, Err(code) => return Some(code) };
+    let report = check();
+    println!("{}", render(&report, json));
+    Some(i32::from(report.error.is_some()))
+}
+
+pub(super) fn parse(args: &[String]) -> Option<Result<bool, i32>> {
     let apply = match args.first()?.as_str() {
         "--check-update" => false,
         "--install-update" => true,
@@ -23,17 +30,15 @@ fn run_with(args: &[String], check: impl FnOnce() -> Outcome) -> Option<i32> {
             "--dry-run" if apply && !dry => dry = true,
             _ => {
                 eprintln!("옵션을 확인해 주세요. ({flag})\n{USAGE}");
-                return Some(2);
+                return Some(Err(2));
             }
         }
     }
     if apply && !dry {
         eprintln!("실행 중인 모든 뷰어를 확인할 수 없어 명령으로 설치할 수 없어요. 뷰어 도움말에서 설치해 주세요.");
-        return Some(2);
+        return Some(Err(2));
     }
-    let report = check();
-    println!("{}", render(&report, json));
-    Some(i32::from(report.error.is_some()))
+    Some(Ok(json))
 }
 
 fn render(out: &Outcome, as_json: bool) -> String {

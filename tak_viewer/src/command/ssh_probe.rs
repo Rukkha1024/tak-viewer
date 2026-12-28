@@ -262,6 +262,16 @@ impl Probe {
     }
 }
 
+pub const DUMP: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--ssh-dump", optional: false, replace: true,
+};
+pub const TIMELINE: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--ssh-timeline", optional: false, replace: false,
+};
+pub const SHOTS: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--ssh-milestone-shots", optional: false, replace: false,
+};
+
 pub fn run(args: &[String]) -> i32 {
     match parse(args) {
         Ok((probe, auto)) => headless::run_ssh(probe, auto),
@@ -271,6 +281,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 }
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<(Probe, Option<shot::AutoShot>), String> {
     let (mut alias, mut platform, mut python, mut path) =
         (None, "linux".to_owned(), String::new(), None);
@@ -328,9 +343,9 @@ fn parse(args: &[String]) -> Result<(Probe, Option<shot::AutoShot>), String> {
                     stall_after = Some(Duration::from_millis(value.parse::<u64>().ok()
                         .filter(|n| *n > 0 && *n <= 600000).ok_or("시험 중 무수신 취소 시간은 1~600000 ms예요.")?));
                 }
-                "--ssh-dump" => dump = Some(workspace::resolve_path(value)),
-                "--ssh-timeline" => timeline_path = Some(workspace::resolve_path(value)),
-                "--ssh-milestone-shots" => milestone_shots = Some(workspace::resolve_path(value)),
+                key if key == DUMP.flag => dump = Some(workspace::resolve_path(value)),
+                key if key == TIMELINE.flag => timeline_path = Some(workspace::resolve_path(value)),
+                key if key == SHOTS.flag => milestone_shots = Some(workspace::resolve_path(value)),
                 "--ssh-comment"=>comment=Some(value.clone()),
                 "--ssh-label"=>{if value!="unlabel"{return Err("--ssh-label 값은 unlabel이에요.".into());} label=true;},
                 _ => unreachable!(),
@@ -520,17 +535,25 @@ mod tests {
 }
 
 /// Opt-in saved-root probe, including a real in-memory app.ron round trip before any connect.
-pub fn run_workspace(args: &[String]) -> i32 {
+pub(super) fn parse_workspace(args: &[String]) -> Result<(String,String,String,String,std::path::PathBuf,bool),String> {
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-    let Some(alias) = value("--ssh-workspace").filter(|s| !s.trim().is_empty()) else { eprintln!("--ssh-workspace 별칭이 필요해요."); return 2; };
-    let Some(path) = value("--ssh-path").filter(|s| !s.trim().is_empty() && !s.contains('\0')) else { eprintln!("--ssh-path 폴더가 필요해요."); return 2; };
+    let Some(alias) = value("--ssh-workspace").filter(|s| !s.trim().is_empty()) else { return Err("--ssh-workspace 별칭이 필요해요.".into()); };
+    let Some(path) = value("--ssh-path").filter(|s| !s.trim().is_empty() && !s.contains('\0')) else { return Err("--ssh-path 폴더가 필요해요.".into()); };
     let platform = value("--ssh-platform").unwrap_or_else(|| "linux".into());
-    if !matches!(platform.as_str(), "linux" | "windows") { eprintln!("플랫폼은 linux 또는 windows예요."); return 2; }
+    if !matches!(platform.as_str(), "linux" | "windows") { return Err("플랫폼은 linux 또는 windows예요.".into()); }
     let python = value("--ssh-python").unwrap_or_default();
-    let Some(output) = value("--screenshot") else { eprintln!("--screenshot 그림 경로가 필요해요."); return 2; };
+    let Some(output) = value(shot::OUTPUT_PATH.flag) else { return Err("--screenshot 그림 경로가 필요해요.".into()); };
     let output = workspace::resolve_path(&output);
-    if tak_core::take_paths::is_take_output(&output) { eprintln!("TAK · TAKM에는 그림을 쓰지 않아요."); return 2; }
+    if tak_core::take_paths::is_take_output(&output) { return Err("TAK · TAKM에는 그림을 쓰지 않아요.".into()); }
     let expand = args.iter().any(|a| a == "--ssh-workspace-expand");
+    Ok((alias,path,platform,python,output,expand))
+}
+
+pub fn run_workspace(args: &[String]) -> i32 {
+    let (alias,path,platform,python,output,expand) = match parse_workspace(args) {
+        Ok(opts) => opts,
+        Err(error) => { eprintln!("{error}"); return 2; }
+    };
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     let key = match app.ssh_workspace_probe(&ctx, &alias, &path, &platform, &python, expand) {

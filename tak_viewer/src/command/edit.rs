@@ -1,4 +1,8 @@
 //! Ordered edits on one document. Remote publication belongs to the SSH command.
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--out", optional: false, replace: false,
+};
+
 use crate::storage::workspace;
 use same_file::Handle;
 use serde_json::{json, Value};
@@ -22,6 +26,11 @@ struct Options {
     from: PathBuf,
     out: PathBuf,
     dry_run: bool,
+}
+
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -58,7 +67,7 @@ fn parse_flags<'a>(
         let slot = match flag {
             "--out" | "--dry-run" if !local => return Err(format!("서버 편집 목록에는 {flag}를 쓸 수 없어요.")),
             "--from" if from.is_none() => &mut from,
-            "--out" if out.is_none() => &mut out,
+            key if key == OUTPUT_PATH.flag && out.is_none() => &mut out,
             "--dry-run" if !dry_run => {
                 dry_run = true;
                 continue;
@@ -157,9 +166,9 @@ fn execute(options: Options) -> Result<Value, String> {
 
 fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, String> {
     let Options { source, from, out, dry_run } = options;
-    let io_error = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let io_error = |path: &Path, e: std::io::Error| format!("{} 경로와 읽기 권한을 확인해 주세요. {e}", path.display());
     let edit_error = |e: tak_core::edit::EditError| format!("{}: {e}", source.display());
-    let occupied = || format!("이미 있는 파일은 덮어쓸 수 없어요. ({})", out.display());
+    let occupied = || format!("이미 있는 파일은 덮어쓸 수 없어요. --out 뒤에 다른 이름을 써 주세요. ({})", out.display());
     match fs::symlink_metadata(&out) {
         Ok(_) => return Err(occupied()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -174,7 +183,7 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
         doc.c3d = Some(handle.clone());
         doc.install_prepared(doc.revision(), input).map_err(edit_error)?;
         let bytes = fs::read(&from).map_err(|e| io_error(&from, e))?;
-        let rows = batch::apply_rows(&mut doc, &bytes, &streams, scale)?;
+        let rows = batch::apply_rows(&mut doc, &bytes, &streams, scale).map_err(edit_hint)?;
         let mut opened = handle.lock().map_err(|e| e.to_string())?;
         opened.live_target(Some(&out)).map_err(|e| e.to_string())?;
         if !dry_run {
@@ -202,7 +211,7 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
     let scale = batch::unit_scale(&take);
     drop(take);
     let streams = CreationStreams::read_from_path(&source).map_err(edit_error)?;
-    let (rows, snapshot) = apply(&source, input, &bytes, &streams, scale)?;
+    let (rows, snapshot) = apply(&source, input, &bytes, &streams, scale).map_err(edit_hint)?;
     let unchanged = || FileVersion::capture(&source).is_ok_and(|current| current == version)
         && stamp(&source).is_ok_and(|current| current == before);
     let conflict = || format!("원본이 바뀌었거나 다시 확인할 수 없어요. ({})", source.display());
@@ -232,6 +241,10 @@ fn execute_with(options: Options, after_save: impl FnOnce()) -> Result<Value, St
         "source": source, "out": out, "dry_run": dry_run, "rows": rows,
         "source_unchanged": true, "saved": !dry_run, "verified": !dry_run,
     }))
+}
+
+fn edit_hint(error: String) -> String {
+    format!("{error}\n이름과 고유번호는 tak_viewer --dump FILE OUT.json 결과의 trajectories에서 확인해 주세요. 요청 예시는 tak_viewer --commands edit 명령으로 보세요.")
 }
 
 pub(crate) fn run(args: &[String]) -> i32 {

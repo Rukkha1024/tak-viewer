@@ -17,6 +17,10 @@
 //! Reading gives the same `Take` as the TAK (`read_take` here; markers first in
 //! `tak::fast_read`, through the same stream walk).
 
+pub const OUTPUT_PATH: crate::cli_args::OutputPath = crate::cli_args::OutputPath {
+    flag: "--out-dir", optional: false, replace: false,
+};
+
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -723,7 +727,7 @@ pub fn parse_args(args: &[String]) -> std::result::Result<(Vec<PathBuf>, Option<
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--out-dir" => {
+            key if key == OUTPUT_PATH.flag => {
                 let Some(d) = it.next().filter(|s| !s.is_empty() && !s.starts_with("--")) else { return Err("--out-dir 뒤에 폴더가 없어요".into()) };
                 if out_dir.replace(PathBuf::from(d)).is_some() {
                     return Err("--out-dir은 한 번만 써요".into());

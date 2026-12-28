@@ -58,6 +58,10 @@ pub fn search() -> Option<&'static str> { CONFIG.get().and_then(|c| c.search.as_
 pub fn joint() -> Option<super::panel::JointFocus> { CONFIG.get().and_then(|c| c.joint.clone()) }
 pub fn static_override() -> Option<&'static PathBuf> { CONFIG.get().and_then(|c| c.static_path.as_ref()) }
 pub fn take_args(args: &mut Vec<String>) -> Result<(), String> {
+    parse_args(args, true)
+}
+
+pub(crate) fn parse_args(args: &mut Vec<String>, install: bool) -> Result<(), String> {
     let mut on = false;
     let mut config = Config {
         capture: args.iter().any(|a| a == "--headless") && args.iter().any(|a| a == "--screenshot"),
@@ -154,7 +158,7 @@ pub fn take_args(args: &mut Vec<String>) -> Result<(), String> {
             }
         }
     }
-    if on {
+    if on && install {
         let _ = CONFIG.set(config);
     }
     Ok(())

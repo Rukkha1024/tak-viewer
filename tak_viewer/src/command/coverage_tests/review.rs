@@ -1,4 +1,225 @@
+#[test]
+fn planted_untyped_actions_and_reasons() {
+    let mut inv = Inventory::default();
+    inv.scan("tak_core::edit", "enum Action { Process }".parse().unwrap(),false,false);
+    let errors = check_help(&inv,"id,action,command,class,reason,sources","");
+    assert!(errors.iter().any(|e| e.contains("tak_core::edit.Process")));
+    assert!(!allowed("new","gap","not built yet"));
+    assert!(!allowed("new","gap","pending: later"));
+
+    inv.viewer.extend(["--send","--frame"].map(String::from));
+    let bad = "id,action,command,class,reason,sources\nX,Seek,tak_viewer --send PID --frame bad,full,,manual";
+    assert!(check_help(&inv,bad,"tak_viewer --send PID --frame N").iter()
+        .any(|e| e.contains("invalid example")));
+}
+
 use super::*;
+
+#[test]
+fn copied_channel_command() {
+    let settings = entry("--settings");
+    let ch = &settings["groups"]["channel"];
+    assert_eq!(ch["source"], "--summary FILE --json");
+    assert_eq!(ch["selector"], "[0].devices.analog[].channels");
+    assert_eq!(ch["device_source"], "--dump-device-signal FILE DEVICE CHANNEL raw OUT.json");
+    assert_eq!(ch["device_field"], "device");
+    assert_eq!(ch["confirm"], "--settings get channel --from row.json");
+    assert_eq!(ch["field"], "result");
+}
+
+#[test]
+fn positional_outputs() {
+    for (cmd,index) in [("--dump",2),("--dump-fast",2),("--dump-device-signal",5),("--screenshot",1)] {
+        let item = entry(cmd);
+        let path = &item["destination"];
+        assert_eq!(path["position"],index,"{cmd}");
+        for key in ["writes_path","creates","replaces"] { assert_eq!(path[key],true,"{cmd}"); }
+    }
+}
+
+// Walk every field. Syntax and help are grammar, not runnable examples.
+#[test]
+fn copied_commands_have_expected_destinations() {
+    use serde_json::Value;
+    fn collect<'a>(node:&'a Value, lines:&mut Vec<&'a str>) {
+        match node {
+            Value::Object(map) => for (key,v) in map {
+                if !matches!(key.as_str(),"help"|"syntax"|"requires_example") { collect(v,lines); }
+            },
+            Value::Array(items) => for v in items { collect(v,lines); },
+            Value::String(s) if s.starts_with("tak_viewer ") ||
+                (s.starts_with("--") && s.contains(' ')) => lines.push(s),
+            _ => {}
+        }
+    }
+    let list = super::super::catalogue::list(&crate::usage());
+    let entries = list["commands"].as_array().unwrap();
+    let mut lines = vec![];
+    collect(&list,&mut lines);
+    assert!(lines.len()>=entries.len()+2);
+    for line in lines {
+        let args = line.strip_prefix("tak_viewer ").unwrap_or(line);
+        commands::parse_example(&format!("tak_viewer {args}")).unwrap_or_else(|e|panic!("{line}: {e}"));
+        let words = args.strip_prefix("--headless ").unwrap_or(args).split_whitespace().collect::<Vec<_>>();
+        let name = if words[0].starts_with("--") {words[0]} else {"open"};
+        let entry = entries.iter().find(|e| e["name"]==name).unwrap();
+        let mut paths = vec![];
+        if let Some(i) = entry["destination"]["position"].as_u64() {
+            if let Some(path) = words.get(i as usize) { paths.push(*path); }
+            else { assert_eq!(entry["destination"]["value_optional"],true,"{line}"); }
+        }
+        for option in entry["options"].as_array().unwrap() {
+            if option["writes_path"]!=true { continue; }
+            for pair in words.windows(2) {
+                if option["name"]==pair[0] && !pair[1].starts_with("--") { paths.push(pair[1]); }
+            }
+        }
+        // Independent expected operands. An accidental suffix after --json must fail.
+        let expected: &[&str] = match name {
+            "--dump"|"--dump-fast"|"--dump-device-signal"|"--biomech" => &["OUT.json"],
+            "--action-log-demo" => &["OUT_DIR"],
+            "--anatomy-probe" => &["probe"],
+            "--anatomy-window" => &["OUT"],
+            "--activity-numbers" => &["OUT.jsonl"],
+            "--body-numbers" => &["stretch.jsonl"],
+            "--overlay-numbers" => &["distances.jsonl"],
+            "--capture"|"--check"|"--export-c3d-batch"|"--to-takm" => &["output"],
+            "--edit" => &["NEW.takm"],
+            "--export-c3d"|"--save-c3d" => &["OUT.c3d"],
+            "--screenshot" => &["shot.png"],
+            "--ssh-open"|"--ssh-workspace" => &["OUT.png"],
+            _ => &[],
+        };
+        assert_eq!(paths,expected,"{line}");
+    }
+}
+
+#[test]
+fn batch_folder() {
+    assert_eq!(entry("--export-c3d-batch")["destination"]["folder_must_exist"],true);
+    let send = entry("--send");
+    assert!(send["options"].as_array().unwrap().iter().any(|o|o["name"]=="--export-c3d-batch" && o["folder_must_exist"]==true));
+}
+
+#[test]
+fn shot_prerequisites() {
+    for cmd in ["--screenshot","--bench"] {
+        let item = entry(cmd);
+        let option = |flag:&str| item["options"].as_array().unwrap().iter().find(|o|o["name"]==flag).unwrap();
+        assert_eq!(option("--device-grid")["allowed"],serde_json::json!(["1x1","2x2","3x3","4x4"]));
+        assert!(option("--graph-enlarge")["condition"].as_str().unwrap().contains("--graph-cells"));
+        if cmd=="--screenshot" { assert!(option("--shot-marker-menu")["condition"].as_str().unwrap().contains("--select")); }
+    }
+}
+
+#[test]
+fn working_endpoints() {
+    for cmd in ["--export-c3d","--export-c3d-batch","--send"] {
+        let item = entry(cmd);
+        let opt = item["options"].as_array().unwrap().iter().find(|o|o["name"]=="--frames").unwrap();
+        assert!(opt["condition"].as_str().unwrap().contains("--working-range"),"{cmd}");
+    }
+}
+
+
+#[test]
+fn reviewer_mutations() {
+    let mut inv = Inventory::default();
+    inv.scan("tak_core", "pub fn review_new_processing() {}".parse().unwrap(),false,false);
+    assert!(inv.actions.is_empty(), "helper names alone are outside the inventory");
+    let header = "id,action,command,class,reason,sources";
+    let unrelated = format!("{header}\nB85,Version,tak_viewer --version,full,,Fn.tak_core.review_new_processing");
+    assert!(check(&inv,&unrelated).iter().any(|s| s.contains("stale action Fn.")));
+    let broken = TABLE.replace("B21,Read warnings,tak_viewer --summary FILE --json",
+        "B21,Read warnings,tak_viewer --summary FILE --frames nonsense --json");
+    assert_ne!(broken,TABLE);
+    assert!(check(&inv,&broken).iter().any(|s| s.contains("B21: invalid example")));
+    inv.actions.insert("Key.Undo".into());
+    inv.actions.insert("Key.New".into());
+    let extra = format!("{header}\nA15,Undo,tak_viewer --send PID --undo,partial,pending: later,Key.Undo|Key.New");
+    assert!(check(&inv,&extra).iter().any(|s|s.contains("new pending source")));
+    let done = extra.replace("partial,pending: later","full,");
+    inv.viewer.extend(["--send","--undo"].map(String::from));
+    assert!(check_help(&inv,&done,"tak_viewer --send PID --undo").is_empty());
+}
+
+#[test]
+fn every_write_is_visible() {
+    let catalogue = super::super::catalogue::list(&crate::usage());
+    for item in catalogue["commands"].as_array().unwrap() {
+        if item["effects"].as_array().unwrap().iter().any(|e| e=="write") { continue; }
+        assert!(item["options"].as_array().unwrap().iter().all(|o| o.get("writes_path").is_none()));
+        assert!(matches!(item["name"].as_str().unwrap(), "--version"|"--help"|"--commands"|
+            "--list-windows"|"--list-takes"|"--numbers"|"--read-actions"|"--bench-load"|"--bench-progress"));
+    }
+    for name in ["--only","--read-actions"] {
+        assert_eq!(entry(name)["codes"], serde_json::json!([0,1,2]));
+    }
+}
+
+fn entry(name: &str) -> serde_json::Value {
+    super::super::catalogue::list(&crate::usage())["commands"].as_array().unwrap()
+        .iter().find(|v| v["name"] == name).unwrap().clone()
+}
+
+#[test]
+fn output_path_contract() {
+    for (name, optional, replace) in [("--verify-takm",false,false),("--list-comments",false,true),
+        ("--list-comment-types",true,true),("--summary",true,true),("--biomech",true,true)] {
+        let item = entry(name);
+        assert!(item["effects"].as_array().unwrap().iter().any(|v| v=="write"), "{name}");
+        let opt = item["options"].as_array().unwrap().iter().find(|v| v["name"]=="--json").unwrap();
+        assert_eq!(opt["type"],"path");
+        assert_eq!(opt.get("value_optional"), optional.then_some(&serde_json::Value::Bool(true)));
+        assert_eq!(opt["creates"],true);
+        assert_eq!(opt.get("replaces"),replace.then_some(&serde_json::Value::Bool(true)));
+    }
+}
+
+#[test]
+fn reject_nonsense_frames() {
+    assert!(commands::parse_example(
+        "tak_viewer --summary FILE --frames nonsense --json").is_err());
+}
+
+#[test]
+fn gesture_and_summary_domains() {
+    for name in ["--bench-pan","--bench-paging","--bench-value-zoom","--bench-time-zoom"] {
+        let item = entry(name);
+        let options = item["options"].as_array().unwrap();
+        for key in ["--bench-size","--bench-overlay","--bench-play","--bench-window"] {
+            assert!(options.iter().any(|o|o["name"]==key),"{name} {key}");
+        }
+        assert_eq!(options.iter().find(|o| o["name"]=="--graph-layout").unwrap()["allowed"],
+            serde_json::json!(["channels","combined"]));
+        for layout in ["channels","combined"] {
+            commands::parse_example(&format!("tak_viewer {name} 8 FILE --graph-layout {layout} --bench-overlay FILE2 --bench-size 800x600 --bench-play 2 --bench-window 10")).unwrap();
+        }
+        assert!(commands::parse_example(&format!("tak_viewer {name} 8 FILE --graph-layout tracks")).is_err());
+    }
+    assert!(entry("--summary")["options"].as_array().unwrap().iter()
+        .any(|o| o["name"]=="--frames" && o["condition"].as_str().unwrap_or("").contains("--xyz")));
+}
+
+#[test]
+fn settings_requests() {
+    let settings = entry("--settings");
+    assert_eq!(settings["groups"].as_object().unwrap().len(),8);
+    assert_eq!(settings["dry_run"],serde_json::json!(["set","remove"]));
+    assert_eq!(settings["groups"]["channel"]["example"]["key"][1],0);
+    let root = tak_core::test_support::TempDir::new("catalogue_settings");
+    let request = root.join("request.json");
+    for (group, spec) in settings["groups"].as_object().unwrap() {
+        std::fs::write(&request,spec["example"].to_string()).unwrap();
+        let args = [spec["operation"].as_str().unwrap().into(),group.clone(),"--from".into(),
+            request.display().to_string()];
+        crate::command::settings::execute(&root,&args).unwrap_or_else(|e| panic!("{group}: {e:?}"));
+    }
+    std::fs::write(&request, settings["groups"]["channel"]["set"].to_string()).unwrap();
+    let args = ["set".into(),"channel".into(),"--from".into(),request.display().to_string(),"--dry-run".into()];
+    crate::command::settings::execute(&root,&args).unwrap();
+    assert!(!root.join("app.ron").exists());
+}
 
 #[test]
 fn examples_reach_expanded_and_scrolled_views() {
@@ -33,7 +254,7 @@ fn action_log_example_reads_counts_from_a_log() {
     help.example(&inv, "B79k", &counts[2], &mut errors);
     assert!(errors.is_empty(), "{errors:?}");
     help.example(&inv, "B79", "tak_viewer --read-actions --counts", &mut errors);
-    assert!(errors.iter().any(|e| e.contains("missing value for --read-actions")));
+    assert!(errors.iter().any(|e| e.contains("invalid example")));
 }
 
 #[test]
@@ -104,7 +325,7 @@ fn broken_examples() {
     ] {
         let mut errors = Vec::new();
         commands::Help::new(usage).example(&inv, "X", &format!("tak_viewer {bad}"), &mut errors);
-        assert!(errors.iter().any(|e| e.contains(reason)), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains(reason) || e.contains("invalid example")), "{errors:?}");
     }
 }
 

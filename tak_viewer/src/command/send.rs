@@ -1,5 +1,15 @@
 //! Send one action or an ordered JSON list to an open window.
 
+pub const EXPORT: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--export-c3d", optional: false, replace: false,
+};
+pub const BATCH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--export-c3d-batch", optional: false, replace: false,
+};
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--save-as", optional: false, replace: false,
+};
+
 use crate::platform::control::{self, Request};
 use crate::storage::workspace;
 use serde_json::{json, Value};
@@ -97,7 +107,7 @@ fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
         .map_err(|_| format!("{flag} 뒤에 쓴 숫자를 확인해 주세요. {text}"))
 }
 
-fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
+pub(super) fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let pid = number::<u32>("--send", next_value(&mut args, "--send", ValuePolicy::NonEmpty)?)?;
     if pid == 0 {
@@ -125,7 +135,7 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
         let mut value = || next_value(&mut args, flag, ValuePolicy::NonEmpty);
         match flag {
             "--state" if !state => state = true,
-            "--export-c3d" | "--export-c3d-batch" => {
+            key if key == EXPORT.flag || key == BATCH.flag => {
                 let mut options = Vec::new();
                 for arg in args.by_ref() {
                     if arg == "--dry-run" {
@@ -133,7 +143,7 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
                         request.dry_run = true;
                     } else { options.push(arg.to_owned()); }
                 }
-                if flag == "--export-c3d" { request.export_c3d = Some(options); }
+                if flag == EXPORT.flag { request.export_c3d = Some(options); }
                 else { request.export_c3d_batch = Some(options); }
             }
             "--open" if request.open.is_none() => request.open = Some(value()?.into()),
@@ -153,7 +163,7 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
                 request.restore_recording = Some(n.parse().map_err(|_| format!("녹화 번호를 확인해 주세요. {n}"))?);
             }
             "--save" if !request.save => request.save = true,
-            "--save-as" if request.save_as.is_none() => request.save_as = Some(value()?.into()),
+            key if key == OUTPUT_PATH.flag && request.save_as.is_none() => request.save_as = Some(value()?.into()),
             "--dry-run" if !request.dry_run => request.dry_run = true,
             "--edit" if request.edit.is_none() => {
                 let path = value()?;

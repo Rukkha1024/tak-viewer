@@ -1,4 +1,8 @@
 //! Stream fitted display numbers and dashed graph comparisons without painting.
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--out", optional: false, replace: false,
+};
+
 use crate::{anatomy::panel::Catalog, model::views::overlay_mismatch, storage::workspace::literal_path};
 use serde_json::{json, Value};
 use std::{fs::File, io::{self, BufWriter, Write}, path::PathBuf};
@@ -19,6 +23,11 @@ struct Options<'a> {
     dry: bool,
 }
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String], body: bool) -> Result<(), String> {
+    parse(args, body).map(|_| ())
+}
+
 fn parse(args: &[String], body: bool) -> Result<Options<'_>, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let file = cli_args::next_value(&mut args, "FILE", ValuePolicy::NonEmpty)?;
@@ -29,7 +38,7 @@ fn parse(args: &[String], body: bool) -> Result<Options<'_>, String> {
             "--static" if body && other.is_none() => other = Some(value()?),
             "--overlay" if !body && other.is_none() => other = Some(value()?),
             "--skeleton" if body && skeleton.is_none() => skeleton = Some(value()?),
-            "--out" if output.is_none() => output = Some(literal_path(value()?)),
+            key if key == OUTPUT_PATH.flag && output.is_none() => output = Some(literal_path(value()?)),
             "--dry-run" if !dry => dry = true,
             _ => return Err(format!("옵션을 확인해 주세요. ({flag})")),
         }

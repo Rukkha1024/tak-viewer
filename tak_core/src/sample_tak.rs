@@ -258,6 +258,10 @@ pub(crate) fn definition_text(out: &mut Vec<u8>, s: &str) {
 
 // Independent fixture encoder. Color identifies the original row after a move.
 pub(crate) fn definition_group(rows: &[(&str, u8)]) -> Vec<u8> {
+    definition_group_with_id(rows, 90)
+}
+
+fn definition_group_with_id(rows: &[(&str, u8)], parent: u8) -> Vec<u8> {
     let mut b = b"\x0a\x00LabelGroup".to_vec();
     definition_text(
         &mut b,
@@ -265,7 +269,7 @@ pub(crate) fn definition_group(rows: &[(&str, u8)]) -> Vec<u8> {
     );
     b.extend([0; 16]);
     b.push(8);
-    b.extend([90; 16]);
+    b.extend([parent; 16]);
     b.extend([0; 4]);
     definition_text(&mut b, "Set");
     b.extend((rows.len() as u32).to_le_bytes());
@@ -276,7 +280,7 @@ pub(crate) fn definition_group(rows: &[(&str, u8)]) -> Vec<u8> {
     b.extend([1, 0, 0, 0, 0]);
     b.extend((rows.len() as u32).to_le_bytes());
     for (i, (_, color)) in rows.iter().enumerate() {
-        b.extend([90; 16]);
+        b.extend([parent; 16]);
         b.extend((i as u32).to_le_bytes());
         b.extend((*color as f32 / 4.).to_le_bytes());
         b.extend([0; 8]);
@@ -298,6 +302,13 @@ pub fn sample_tak_for_edit_list() -> Vec<u8> {
         Some(xyz)
     });
     with_definitions(raw, &[("RMKN", 1), ("Spare1", 2), ("Spare2", 3)])
+}
+
+/// Label names are unique within each set. Two sets may both have a Heel.
+pub fn sample_duplicate_labels() -> Vec<u8> {
+    let mut groups = definition_group(&[("Empty", 1), ("Heel", 2)]);
+    groups.extend(definition_group_with_id(&[("Empty", 1), ("Spare", 2), ("Heel", 3)], 91));
+    label_tracks_in_sets(&[("Heel", 1, None), ("Heel", 2, None)], None, groups, 2, |uid| 89 + uid)
 }
 
 fn with_definitions(raw: Vec<u8>, rows: &[(&str, u8)]) -> Vec<u8> {
@@ -363,9 +374,15 @@ pub fn sample_tak_for_legs() -> Vec<u8> {
 }
 
 fn sample_label_tracks(labels: &[(&str, u8, Option<u32>)], unlabeled: Option<(&str, u8)>) -> Vec<u8> {
+    label_tracks_in_sets(labels, unlabeled, Vec::new(), 0, |_| 90)
+}
+
+fn label_tracks_in_sets(labels: &[(&str, u8, Option<u32>)], unlabeled: Option<(&str, u8)>,
+                        groups: Vec<u8>, group_count: u32, parent: impl Fn(u8) -> u8) -> Vec<u8> {
     let count = (labels.len() + usize::from(unlabeled.is_some())) as u32;
     let mut nodes = vec![2];
-    nodes.extend(count.to_le_bytes());
+    nodes.extend((count + group_count).to_le_bytes());
+    nodes.extend(groups);
     let mut channels = CHANNELS_HEADER.to_vec();
     channels.extend(count.to_le_bytes());
     for (name, uid, gap, labeled) in labels.iter().map(|&(name, uid, gap)| (name, uid, gap, true))
@@ -380,7 +397,7 @@ fn sample_label_tracks(labels: &[(&str, u8, Option<u32>)], unlabeled: Option<(&s
         node[8..10].copy_from_slice(&updated_words.to_le_bytes());
         let size = node.len();
         if labeled {
-            node[size - 20..size - 4].fill(90);
+            node[size - 20..size - 4].fill(parent(uid));
             node[size - 4..].copy_from_slice(&i32::from(uid).to_le_bytes());
         }
         nodes.extend(node);

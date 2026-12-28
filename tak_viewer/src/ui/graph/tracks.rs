@@ -513,7 +513,15 @@ pub(crate) struct Probe {
 
 pub(crate) static PROBE: OnceLock<Probe> = OnceLock::new();
 
+pub(crate) const LAYOUTS: [(&str, Layout); 3] = [
+    ("channels", Layout::Channels), ("tracks", Layout::Tracks), ("combined", Layout::Combined),
+];
+
 pub(crate) fn take_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
+    parse_probe(args, true)
+}
+
+pub(crate) fn parse_probe(args: &mut Vec<String>, install: bool) -> Result<(), &'static str> {
     // `--graph-cells` puts GRAPH in place itself; the other options then need no layout name.
     let cells = crate::model::graph_cells::GRAPH_PROBE.get().is_some_and(crate::model::graph_cells::GraphProbe::has_cells);
     if cells && !args.iter().any(|a| a == "--graph-layout") {
@@ -529,12 +537,8 @@ pub(crate) fn take_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
     if !args.iter().any(|a| a == "--screenshot" || a == "--bench") {
         return Err("--graph-layout은 --screenshot 또는 --bench와 함께 써요.");
     }
-    let layout = match args.get(index + 1).map(String::as_str) {
-        Some("channels") => Layout::Channels,
-        Some("tracks") => Layout::Tracks,
-        Some("combined") => Layout::Combined,
-        _ => return Err("--graph-layout 뒤에 channels, tracks, combined 중 하나를 써요."),
-    };
+    let layout = LAYOUTS.iter().find(|p| Some(p.0)==args.get(index + 1).map(String::as_str))
+        .map(|p|p.1).ok_or("--graph-layout 뒤에 channels, tracks, combined 중 하나를 써요.")?;
     args.drain(index..index + 2);
     let zoom = if let Some(index) = args.iter().position(|a| a == "--graph-zoom") {
         let range = args
@@ -567,7 +571,7 @@ pub(crate) fn take_probe(args: &mut Vec<String>) -> Result<(), &'static str> {
     if layout == Layout::Tracks && (magnification.is_some() || lock.is_some()) {
         return Err("값 확대와 마커 고정은 Channels와 Combined에서 써요.");
     }
-    let _ = PROBE.set(Probe { layout, zoom, fit_range, magnification: magnification.unwrap_or(1.0), lock });
+    if install { let _ = PROBE.set(Probe { layout, zoom, fit_range, magnification: magnification.unwrap_or(1.0), lock }); }
     Ok(())
 }
 

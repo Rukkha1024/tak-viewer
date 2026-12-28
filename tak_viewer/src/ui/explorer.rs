@@ -76,6 +76,15 @@ pub enum WsAction {
     Search(PathBuf, String),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(WsAction) = |action| match action {
+    WsAction::Progress { .. } | WsAction::Open { .. } | WsAction::OpenSide { .. }
+    | WsAction::OpenNewTab { .. } | WsAction::PickFolder { .. } | WsAction::EnterPath { .. }
+    | WsAction::Overlay { .. } | WsAction::Select { .. } | WsAction::Command { .. }
+    | WsAction::CommitName { .. } | WsAction::Scope { .. } | WsAction::Search { .. } => (),
+};
+
 #[derive(Default)]
 pub struct ExplorerState {
     pub progress: crate::storage::take_progress::Cache,

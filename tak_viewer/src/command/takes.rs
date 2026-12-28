@@ -8,6 +8,11 @@ use tak_core::cli_json::Envelope;
 
 pub(crate) const USAGE: &str = "tak_viewer --list-takes DIR [--find TEXT]";
 
+#[cfg(test)]
+pub(super) fn validate_args(args: &[String]) -> Result<(), String> {
+    parse(args).map(|_| ())
+}
+
 fn parse(args: &[String]) -> Result<(PathBuf, Option<&str>), String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let path = next_value(&mut args, "--list-takes", ValuePolicy::NonEmpty)?;

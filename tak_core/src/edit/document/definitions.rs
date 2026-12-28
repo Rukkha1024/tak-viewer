@@ -10,6 +10,12 @@ pub enum DefinitionEdit {
     Delete,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(DefinitionEdit) = |action| match action {
+    DefinitionEdit::Rename { .. } | DefinitionEdit::MoveTo { .. } | DefinitionEdit::Delete { .. } => (),
+};
+
 impl DocumentSnapshot {
     pub(crate) fn definition_prefix(&self) -> Option<&[u8]> {
         self.state.definition_prefix.as_deref()

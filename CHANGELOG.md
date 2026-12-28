@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.145.0 — 2026-12-28
+
+- In v0.144.0, you could not save a copy of the starting graph layout with a command. Now you can give it a name and save it.
+- Run `tak_viewer --commands` to see a short list of 55 commands. No window or internet needed.
+- Pick a command to see examples and which files it can change. Try `tak_viewer --commands --edit` or use `tak_viewer --commands all` for the full list.
+
 ## v0.144.0 — 2026-12-28
 
 - Read, change or reset personal settings with a command. Preview a change and see the old value. Close all viewer windows before you save.

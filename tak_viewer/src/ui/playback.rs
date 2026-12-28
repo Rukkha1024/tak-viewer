@@ -328,6 +328,12 @@ pub enum DeckAction {
     DeleteComment(u64),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(DeckAction) = |action| match action {
+    DeckAction::MakeComment { .. } | DeckAction::GotoComment { .. } | DeckAction::DeleteComment { .. } => (),
+};
+
 /// The comment part of a view's playback bar.
 pub struct CommentBar<'a> {
     pub list: &'a Comments,

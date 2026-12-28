@@ -937,6 +937,7 @@ pub struct Probe {
     pub pane: Option<[f32; 2]>,
 }
 pub static PROBE: std::sync::OnceLock<Probe> = std::sync::OnceLock::new();
+pub const DEVICE_GRIDS: [&str; 4] = ["1x1", "2x2", "3x3", "4x4"];
 pub fn take_probe(args: &mut Vec<String>) -> Result<(), String> {
     let mut probe = Probe::default();
     let mut i = 1;
@@ -984,13 +985,8 @@ pub fn take_probe(args: &mut Vec<String>) -> Result<(), String> {
                 ));
             }
             "--device-grid" => {
-                probe.size = Some(match value.as_str() {
-                    "1x1" => 1,
-                    "2x2" => 2,
-                    "3x3" => 3,
-                    "4x4" => 4,
-                    _ => return Err("Grid must be 1x1, 2x2, 3x3 or 4x4".into()),
-                })
+                probe.size = Some(DEVICE_GRIDS.iter().position(|s| *s == value.as_str())
+                    .ok_or("Grid must be 1x1, 2x2, 3x3 or 4x4")? + 1)
             }
             "--device-cells" => {
                 for part in value.split(',') {

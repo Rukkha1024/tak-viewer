@@ -2914,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "tak_core"
-version = "0.144.0"
+version = "0.145.0"
 dependencies = [
  "base64",
  "flate2",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "tak_viewer"
-version = "0.144.0"
+version = "0.145.0"
 dependencies = [
  "ab_glyph",
  "base64",

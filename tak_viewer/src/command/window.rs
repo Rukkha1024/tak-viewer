@@ -110,6 +110,12 @@ pub enum Command {
     Wait { pid: u32, timeout: Duration },
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Command) = |action| match action {
+    Command::Only { .. } | Command::List { .. } | Command::Wait { .. } => (),
+};
+
 pub fn parse(args: &[String]) -> Result<Option<Command>, String> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(None);

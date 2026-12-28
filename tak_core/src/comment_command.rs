@@ -603,6 +603,12 @@ enum Command<'a> {
     List(ListArgs<'a>),
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Command<'_>) = |action| match action {
+    Command::Write { .. } | Command::List { .. } => (),
+};
+
 #[derive(Debug, Default)]
 struct ListArgs<'a> {
     files: Vec<&'a str>,
@@ -615,6 +621,14 @@ struct ListArgs<'a> {
 
 fn is_arg_path(s: &&str) -> bool {
     !s.starts_with('-') && !s.trim().is_empty()
+}
+
+pub const JSON_OUTPUT: crate::cli_args::OutputPath = crate::cli_args::OutputPath {
+    flag: "--json", optional: false, replace: true,
+};
+
+pub fn validate_args(args: &[String]) -> Result<(), String> {
+    parse_args(args).map(|_| ()).map_err(|e| format!("{e:?}"))
 }
 
 fn parse_args(args: &[String]) -> Result<Command<'_>, String> {
@@ -648,7 +662,7 @@ fn parse_for_target(args: &[String], remote: bool) -> Result<Command<'_>, String
                                 .ok_or("--dir 뒤에 폴더를 지정해 주세요.")?,
                         );
                     }
-                    "--json" if list.output.is_none() => {
+                    flag if flag == JSON_OUTPUT.flag && list.output.is_none() => {
                         list.output = Some(
                             args.next()
                                 .filter(is_arg_path)

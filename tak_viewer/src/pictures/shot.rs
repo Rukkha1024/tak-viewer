@@ -115,6 +115,10 @@ pub fn find_plate(plates: &[PlateView], want: &str) -> Option<usize> {
     plates.iter().position(|p| p.name == want).or_else(|| want.parse::<usize>().ok().filter(|&k| k < plates.len()))
 }
 
+pub const OUTPUT_PATH: tak_core::cli_args::OutputPath = tak_core::cli_args::OutputPath {
+    flag: "--screenshot", optional: false, replace: true,
+};
+
 /// Parse screenshot output options and the existing frame/layout options.
 pub fn parse_command(args: &[String]) -> Result<(Option<AutoShot>, Vec<String>), String> {
     let (output, args) = crate::pictures::shot_output::parse(args)?;
@@ -155,7 +159,7 @@ pub fn parse(args: &[String]) -> (Option<AutoShot>, Vec<String>) {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--screenshot" if i + 1 < args.len() => {
+            key if key == OUTPUT_PATH.flag && i + 1 < args.len() => {
                 shot = Some(AutoShot {
                     out: crate::storage::workspace::resolve_path(&args[i + 1]),
                     output: Default::default(),

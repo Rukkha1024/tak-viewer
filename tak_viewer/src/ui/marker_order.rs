@@ -10,6 +10,12 @@ pub enum Action {
     UseFileOrder,
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Action) = |action| match action {
+    Action::GoToLabeling { .. } | Action::UseFileOrder { .. } => (),
+};
+
 pub fn show(ui: &mut Ui, summaries: &[String], can_reset: bool) -> Option<(Action, ActionSource)> {
     ui.separator();
     ui.label("Labeled marker order");

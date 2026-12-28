@@ -1,6 +1,40 @@
 use super::*;
 use crate::model::action_source::{ActionSource, By, Via};
 
+#[test]
+fn trial_duplicate_live_rename() {
+    use crate::platform::control::Request;
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("duplicate_rename");
+    let file = dir.join("pair.takm");
+    let saved = dir.join("result.takm");
+    tak_core::takm::write(&mut std::fs::File::create(&file).unwrap(),
+        &tak_core::sample_tak::sample_duplicate_labels(), "synthetic.tak", "").unwrap();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.window.settings_read_only = true;
+    app.open_in(&ctx, 0, file.clone());
+    wait_for(&ctx, &mut app, |a| a.views[0].data.as_ref().is_some_and(|v| !v.is_preview() && !v.analog_pending)
+        && !a.views[0].analog_work_pending() && settled(a));
+    let select = |name| Request { select: Some(name), ..Default::default() };
+    assert!(app.live_view(&select("Heel".into()), 0., &ctx).unwrap_err().contains("여러"));
+    let uid = tak_core::tak::uid_hex(&[2;16]);
+    let state = app.live_view(&select(format!("uid:{uid}")), 1., &ctx).unwrap();
+    assert_eq!(state["selected_uids"], serde_json::json!([uid]));
+    let rows = serde_json::json!([{"op":"rename","target":{"uid":uid},"name":"RightHeel"}]);
+    let (ticket, reply) = Ticket::test_pair();
+    app.live_edit(&ctx, rows.to_string().into_bytes(), ticket, false).unwrap();
+    wait_for(&ctx, &mut app, settled);
+    reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let (ticket, reply) = Ticket::test_pair();
+    app.agent_save(&ctx, ticket, saved.to_str(), false).unwrap();
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0) && settled(a));
+    reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    let take = tak_core::tak::read_take(&saved).unwrap();
+    for (id,name) in [(1,"Heel"),(2,"RightHeel")] {
+        assert_eq!(take.trajectories.iter().find(|t| t.uid == [id;16]).unwrap().name, name);
+    }
+}
+
 fn export_request(file: &Path, output: &Path) -> crate::platform::control::Request {
     crate::platform::control::Request { export_c3d: Some(vec![output.display().to_string(),
         file.display().to_string()]), ..Default::default() }

@@ -42,6 +42,13 @@ pub enum SshAction {
     Menu { command: crate::ui::explorer::menu::Command, location: RemoteLocation, platform: String },
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(SshAction) = |action| match action {
+    SshAction::Progress { .. } | SshAction::AddWorkspace { .. } | SshAction::Open { .. }
+    | SshAction::Notice { .. } | SshAction::Failure { .. } | SshAction::Menu { .. } => (),
+};
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct RemoteLocation {
     pub host: String,
@@ -383,6 +390,14 @@ enum Command {
     ReleaseAnalog(u64),
     Stop,
 }
+
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(Command) = |action| match action {
+    Command::ProgressRead { .. } | Command::Convert { .. } | Command::ProgressWrite { .. }
+    | Command::List { .. } | Command::Open { .. } | Command::Analog { .. } | Command::Write { .. }
+    | Command::ReleaseAnalog { .. } | Command::Stop { .. } => (),
+};
 
 enum WorkerEvent {
     ProgressRows { id: u64, rows: Vec<(String, Option<tak_core::remote::RemoteProgress>)> },

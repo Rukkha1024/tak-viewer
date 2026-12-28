@@ -142,13 +142,17 @@ pub const USAGE: &str = "usage: tak_viewer --dump <file.tak|file.takm|file.c3d> 
        tak_viewer --dump-fast <file.tak|file.takm|file.c3d> <out.json>   (same output through the viewer's markers-first read)";
 
 /// `args` = `["--dump", "<file.tak>", "<out.json>"]`. Returns the process exit code.
+pub fn parse_args(args: &[String]) -> Option<(&Path, &Path)> {
+    match args {
+        [flag, input, output] if flag == "--dump" || flag == "--dump-fast" => Some((Path::new(input), Path::new(output))),
+        _ => None,
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
-    let (input, output) = match args {
-        [flag, input, output] if flag == "--dump" || flag == "--dump-fast" => (Path::new(input), Path::new(output)),
-        _ => {
-            eprintln!("{USAGE}");
-            return 2;
-        }
+    let Some((input, output)) = parse_args(args) else {
+        eprintln!("{USAGE}");
+        return 2;
     };
     if crate::take_paths::is_take_output(output) {
         eprintln!("refusing to write dump output to a .tak/.takm/.c3d path: {}", output.display());

@@ -156,7 +156,10 @@ impl Recording {
         let mut captured = None;
         let missing = "녹화를 열 수 없어요. 파일과 녹화 번호를 확인해 주세요.";
         let (reader,id) = if embedded && !interactive {
-            let id = recordings::select(path, choice).map_err(|_| missing)?;
+            let id = recordings::select(path, choice).map_err(|e| {
+                if !path.is_file() { return format!("{} 경로를 확인해 주세요. {e}", path.display()); }
+                format!("{e} 녹화가 없으면 복사본을 --only로 열고 --send PID --start-recording 후 --send PID --stop-recording으로 마쳐 주세요.")
+            })?;
             let (reader, n, block, guard) = tak_core::takm::actions::command_reader(path, &id, 1)
                 .map_err(|e| e.to_string())?;
             token = Some(guard);

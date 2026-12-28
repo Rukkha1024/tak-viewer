@@ -5,6 +5,20 @@ use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
+fn trial_demo_unlabeled() {
+    let dir = tak_core::test_support::TempDir::new("trial_demo");
+    fs::create_dir(dir.join("Downloads")).unwrap();
+    let path = dir.join("file.takm");
+    tak_core::takm::write(&mut fs::File::create(&path).unwrap(),
+        &tak_core::sample_tak::sample_tak(), "synthetic.tak", "test").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(&*dir)
+        .env("TAK_VIEWER_DATA_DIR",&*dir).env("HOME",&*dir).env("XDG_DOWNLOAD_DIR",dir.join("Downloads"))
+        .arg("--action-log-demo").arg(path).arg(dir.join("demo")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("라벨") && err.contains("--start-recording"),"{err}");
+}
+
+#[test]
 fn recording_save_guard() {
     use tak_core::takm;
     let dir = tak_core::test_support::TempDir::new("recording_guard");
@@ -24,6 +38,9 @@ fn recording_save_guard() {
     };
     let token = |flags: &[&str]| serde_json::from_slice::<Value>(&call(flags).stdout).unwrap()["token"].as_str().unwrap().to_owned();
     let first = token(&[]);
+    fs::write(dir.join("bad"), r#"[{"speed":2}]"#).unwrap();
+    let bad = call(&["--from","bad","--dry-run"]);
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("--commands edit-recording"));
     let link = dir.join("alias.takm");
     std::os::unix::fs::symlink(&path, &link).unwrap();
     let alias = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(dir.as_path())
@@ -44,6 +61,8 @@ fn recording_save_guard() {
         let old = fs::read(&path).unwrap();
         let out = call(flags);
         assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(current));
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("--edit-recording") && message.contains("--dry-run") && message.contains("저장"));
         assert!(old == fs::read(&path).unwrap());
     };
     refuse(&["--from","rows","--recording","1"], &first);

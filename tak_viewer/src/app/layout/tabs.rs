@@ -409,6 +409,13 @@ pub enum TabAction {
     },
 }
 
+// Adding an action also needs a source in cli-coverage.csv.
+#[cfg(test)]
+const _: fn(TabAction) = |action| match action {
+    TabAction::New { .. } | TabAction::Activate { .. } | TabAction::Close { .. }
+    | TabAction::Rename { .. } | TabAction::Move { .. } => (),
+};
+
 #[derive(Debug)]
 struct RenameState {
     id: TabId,
