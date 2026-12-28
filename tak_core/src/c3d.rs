@@ -184,7 +184,7 @@ impl ExportFolder {
     fn destination(&self, requested: &Path, taken: Taken) -> Result<PathBuf> {
         let name = requested.file_name().ok_or_else(|| TakError("파일 이름을 적어 주세요.".into()))?;
         let path = self.0.join(name);
-        if name.to_string_lossy().contains(':') { return err("파일 이름을 확인해 주세요."); }
+        if cfg!(windows) && name.to_string_lossy().contains(':') { return err("파일 이름을 확인해 주세요."); }
         if !command::is_c3d(&path) || crate::take_paths::protected_c3d_destination(&path) { return err("파일 이름 끝을 .c3d로 해 주세요."); }
         if taken == Taken::Refuse && path.is_symlink() { return err("새 C3D 파일을 골라 주세요."); }
         if taken == Taken::Refuse && path.try_exists().map_err(write_error)? { return Err(write_error(std::io::ErrorKind::AlreadyExists.into())); }
@@ -200,10 +200,73 @@ impl Source {
     /// Read a local TAK, TAKM or Motive C3D.
     pub fn read(path: &Path) -> Result<Source> {
         if uses_c3d(path) {return Ok(open(path)?.source)}
-        tak::with_streams(path, |size, nodes, channels, meta| {
-            let read::Parts { take, devices, assets } = read::read(path, size, nodes, channels, meta)?;
-            Ok(Source { take, devices, assets, subjects: vec![] })
-        })
+        tak::with_streams(path, |size, nodes, channels, meta| Self::decode(path, size, nodes, channels, meta))
+    }
+
+    fn decode(path: &Path, size: usize, nodes: &[u8], channels: &[u8], meta: &[u8]) -> Result<Self> {
+        let read::Parts { take, devices, assets } = read::read(path, size, nodes, channels, meta)?;
+        Ok(Source { take, devices, assets, subjects: vec![] })
+    }
+
+    /// Local open document. C3D (including embedded C3D) already has a resident source.
+    pub fn read_open(path: &Path, mut file: std::fs::File, expected: crate::file_stamp::FileStamp,
+        version: Option<&crate::edit::save::FileVersion>, packed: Option<(u64, [u8; 32])>) -> Result<Self> {
+        use std::io::Read;
+        let check = |file: &std::fs::File| {
+            if expected.1.is_none() || crate::file_stamp::of(&file.metadata()?) != expected {
+                return err("Source changed");
+            }
+            Ok(())
+        };
+        check(&file)?;
+        let decode = |size, nodes: &[u8], channels: &[u8], meta: &[u8]| Self::decode(path, size, nodes, channels, meta);
+        let source = if let Some(version) = version {
+            version.export_streams(&file, decode).map_err(|e| TakError(e.to_string()))?
+        } else if crate::takm::is_takm_path(path) {
+            let identity = crate::takm::verify_open_seal(&file)?;
+            if packed.is_some_and(|old| old != identity) { return err("Archive changed"); }
+            crate::takm::with_open_streams(&file, decode)?
+        } else {
+            let mut bytes = Vec::with_capacity(expected.0 as usize);
+            file.read_to_end(&mut bytes)?;
+            tak::with_data_streams(&bytes, decode)?
+        };
+        check(&file)?;
+        Ok(source)
+    }
+
+    /// Empty channels in a fast view are deferred. Keep every sample already loaded.
+    pub fn use_open_devices(&mut self, shown: &Take) -> bool {
+        if self.take.analog.len() != shown.analog.len() || self.take.plates.len() != shown.plates.len()
+            || self.take.start_frame != shown.start_frame || self.take.end_frame != shown.end_frame
+            || self.take.frame_rate.to_bits() != shown.frame_rate.to_bits() { return false; }
+        for (plate, old) in self.take.plates.iter().zip(&shown.plates) {
+            if plate.corners.map(|p| p.map(f32::to_bits)) != old.corners.map(|p| p.map(f32::to_bits)) { return false; }
+        }
+        for (device, old) in self.take.analog.iter_mut().zip(&shown.analog) {
+            if device.channels.len() != old.channels.len() { return false; }
+            for (channel, loaded) in device.channels.iter_mut().zip(&old.channels) {
+                if channel.name != loaded.name || channel.kind != loaded.kind || channel.dim != loaded.dim { return false; }
+                if !loaded.frames.is_empty() {
+                    if !loaded.frames.iter().eq(channel.frames.iter())
+                        || !loaded.values.iter().map(|x| x.to_bits()).eq(channel.values.iter().map(|x| x.to_bits())) { return false; }
+                    *channel = loaded.clone();
+                }
+            }
+        }
+        true
+    }
+
+    /// No edit session yet. Compare the displayed original, including exact float bits.
+    pub fn matches_original(&self, original: &Take) -> bool {
+        let take = self.take();
+        take.start_frame == original.start_frame && take.end_frame == original.end_frame
+            && take.frame_rate.to_bits() == original.frame_rate.to_bits()
+            && take.trajectories.len() == original.trajectories.len()
+            && take.trajectories.iter().zip(&original.trajectories).all(|(a,b)|
+                a.uid == b.uid && a.name == b.name && a.parent_uid == b.parent_uid && a.slot == b.slot
+                && a.frames.iter().eq(b.frames.iter())
+                && a.xyz.iter().map(|p| p.map(f32::to_bits)).eq(b.xyz.iter().map(|p| p.map(f32::to_bits))))
     }
 
     pub fn take(&self) -> &Take { &self.take }

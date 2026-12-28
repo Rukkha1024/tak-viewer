@@ -285,6 +285,11 @@ pub fn deferred_job_after_save(path: &Path) -> Result<Option<AnalogJob>> {
 }
 
 impl AnalogJob {
+    /// Immutable archive identity retained with deferred device data.
+    pub fn packed_identity(&self) -> Option<(u64, [u8; 32])> {
+        self.packed.as_ref().map(|packed| packed.identity)
+    }
+
     /// Device positions loaded by this job. Indices remain stable through both stages.
     pub fn device_indices(&self) -> &[usize] {
         &self.indices

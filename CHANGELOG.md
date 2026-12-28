@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.143.1 — 2026-12-28
+
+- When you export to C3D, the viewer now checks for more signs that the file changed. It skips the take if it finds a change, even when the file size and time stayed the same.
+- If the file is busy, the viewer tries again. On Unix, you can use a colon in the export name.
+
 ## v0.143.0 — 2026-12-28
 
 - Use commands to check a recording, try edits and save them in the same TAKM file. You can try edits on a log file too. If a file moved, you can point to its new home for one replay.

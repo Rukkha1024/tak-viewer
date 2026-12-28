@@ -304,7 +304,7 @@ fn decode(path: &Path, data: &[u8]) -> Result<Take> {
     with_data_streams(data, |size, nodes, channels, meta| decode_streams(path, size, nodes, channels, meta))
 }
 
-fn with_data_streams<R>(data: &[u8], use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
+pub(crate) fn with_data_streams<R>(data: &[u8], use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
     let container = container::Container::parse(data)?;
     let streams = container.read_named(&["Nodes.dat", "Channels.dat", "MetaData.dat"])?;
     let get = |name: &str| streams.iter().find(|(p, _)| p == name).map(|(_, raw)| raw.as_slice());

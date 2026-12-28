@@ -53,7 +53,10 @@ pub fn export_with(
     let mut items = Vec::new();
     let mut code = 0;
     let outputs = if batch {
-        free_names(&dir, &wanted).into_iter().map(|name| dir.join(name)).collect()
+        let folder = crate::c3d::ExportFolder(dir);
+        free_names(&folder.0, &wanted).into_iter().map(|name|
+            folder.destination(std::path::Path::new(&name), Taken::Number)
+                .map_err(|e| CommandError::Argument(e.to_string()))).collect::<Result<Vec<_>, _>>()?
     } else { vec![dir] };
     for (source, output) in files.into_iter().zip(outputs) {
         let (open, loaded) = load(&source);
@@ -91,6 +94,18 @@ mod tests {
     use std::fs;
 
     fn resolve(name: &str) -> PathBuf { name.into() }
+
+    #[test]
+    fn one_take_platform_names() {
+        let dir = TempDir::new("clock");
+        for batch in [false, true] {
+            let name = dir.join("12:30.c3d");
+            let out = if batch { dir.to_path_buf() } else { name };
+            let args = vec![out.display().to_string(), dir.join("12:30.takm").display().to_string()];
+            let result = export_with(&args, batch, true, resolve, |_| (false, Err("load".into())));
+            assert_eq!(result.is_err(), cfg!(windows), "batch={batch}");
+        }
+    }
 
     #[test]
     fn g1_disk_full_removes_partial_file() {

@@ -320,7 +320,10 @@ pub fn read_take(path: &Path) -> Result<Take> {
 
 /// See `tak::with_streams`.
 pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
-    let file = File::open(path)?;
+    with_open_streams(&File::open(path)?, use_streams)
+}
+
+pub(crate) fn with_open_streams<R>(file: &File, use_streams: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> Result<R>) -> Result<R> {
     let len = file.metadata()?.len();
     if v2::is_archive(&file, len)? {
         return v2::Archive::open(&file, len)?.with_streams(use_streams);
@@ -333,7 +336,7 @@ pub(crate) fn with_streams<R>(path: &Path, use_streams: impl FnOnce(usize, &[u8]
         Ok(buf)
     };
     let (nodes, channels, meta) = (get("Nodes.dat")?, get("Channels.dat")?, get("MetaData.dat")?);
-    if std::fs::metadata(path)?.len() < index.tail_start() {
+    if file.metadata()?.len() < index.tail_start() {
         return err(".takm became shorter than its fixed part while reading");
     }
     use_streams(len as usize, &nodes, &channels, &meta)

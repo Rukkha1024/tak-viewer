@@ -112,7 +112,7 @@ impl TakViewerApp {
                 if doc.as_ref().is_some_and(|d| d.save_path().unwrap_or(d.source_path()) != file) {
                     return Ok(None);
                 }
-                Ok::<_, String>(Some(capture(view, doc.as_deref())))
+                Ok::<_, String>(Some(capture(self, view, doc.as_deref())))
             })();
             if let Some(result) = input.transpose() { captures.push((file.to_owned(), result)); }
         }
@@ -181,7 +181,7 @@ impl TakViewerApp {
         let work: Vec<Work> = window.files.iter().zip(&chosen.names).map(|(source, name)| {
             let view = self.c3d_view(source);
             let doc = view.and_then(|v| v.edit_document.as_ref()).and_then(|d| d.lock().ok());
-            let input = view.map(|v| capture(v, doc.as_deref()));
+            let input = view.map(|v| capture(self, v, doc.as_deref()));
             // A name that was taken meanwhile gets the next number. No file is ever replaced (user).
             Work { source: source.clone(), input, output: chosen.folder.join(name) }
         }).collect();
@@ -240,16 +240,29 @@ fn start(ctx: &egui::Context, work: Vec<Work>, options: Options, request: Reques
     Job { request, files, rx, line, waiting: VecDeque::new(), done: Done::default() }
 }
 
+#[derive(Default)]
 struct Capture {
     stamp: Option<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    busy: Option<crate::model::views::SourceStamp>,
+    packed: Option<(u64, [u8; 32])>,
+    version: Option<tak_core::edit::save::FileVersion>,
+    original: Option<Arc<tak_core::view_data::ViewData>>,
     opened: Option<Arc<std::sync::Mutex<tak_core::c3d::Opened>>>,
     edited: Option<DocumentSnapshot>,
     dirty: bool,
 }
 
-fn capture(view: &View, doc: Option<&tak_core::edit::EditDocument>) -> Capture {
+fn capture(app: &TakViewerApp, view: &View, doc: Option<&tak_core::edit::EditDocument>) -> Capture {
+    let mut busy = None;
+    let stamp = view.source_stamp.as_ref().and_then(|s| match s.try_lock() {
+        Ok(value) => value.clone(),
+        Err(_) => { busy = Some(s.clone()); None }
+    });
+    let version = doc.and_then(|d| app.marker_sessions.get(&d.id())).and_then(|s| s.current_version.clone());
     Capture {
-        stamp: view.source_stamp.as_ref().and_then(|s| s.try_lock().ok()?.clone()),
+        stamp, busy, packed: view.packed_identity(),
+        original: view.data.clone(),
+        version,
         opened: view.data.as_ref().and_then(|data| data.c3d.clone()),
         edited: doc.map(|d| d.snapshot()).filter(DocumentSnapshot::is_loaded),
         dirty: doc.is_some_and(|d| d.is_dirty()),
@@ -257,26 +270,35 @@ fn capture(view: &View, doc: Option<&tak_core::edit::EditDocument>) -> Capture {
 }
 
 fn read_source(file: &Path, input: Option<&Capture>) -> Result<Source, String> {
-    let mut source = match input.and_then(|c| c.opened.as_ref()) {
-        Some(opened) => opened.lock().map_err(|_| "열린 C3D를 읽지 못했어요.".to_owned())?.export_source(),
-        None => {
-            let check = || {
-                if let Some(c) = input {
-                    if !c.stamp.as_ref().is_some_and(|(path, size, time)| time.is_some()
-                        && file.canonicalize().ok().as_ref() == Some(path)
-                        && tak_core::file_stamp::at(file).ok() == Some((*size, *time))) {
-                        return Err("열어 둔 파일이 바뀌었거나 확인할 수 없어요. 다시 열어 주세요.".to_owned());
-                    }
-                }
-                Ok(())
-            };
-            check()?;
-            let read = Source::read(file);
-            check()?;
-            read.map_err(|e| read_error(&e.to_string()))?
-        }
+    read_using(file, input, |path| std::fs::File::open(path))
+}
+
+fn read_using(file: &Path, input: Option<&Capture>, open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>) -> Result<Source, String> {
+    let Some(c) = input else { return Source::read(file).map_err(|e| read_error(&e.to_string())) };
+    let mut source = if let Some(opened) = &c.opened {
+        opened.lock().map_err(|_| "열린 C3D를 읽지 못했어요.".to_owned())?.export_source()
+    } else {
+        let changed = || "열어 둔 파일이 바뀌었거나 확인할 수 없어요. 다시 열어 주세요.".to_owned();
+        let stamp = if let Some(busy) = &c.busy {
+            let mut attempts = 10;
+            loop {
+                if let Ok(value) = busy.try_lock() { break value.clone(); }
+                if attempts == 0 { return Err("파일 정보를 사용 중이에요. 잠시 뒤 다시 해 주세요.".into()); }
+                attempts -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        } else { c.stamp.clone() };
+        let (path, size, time) = stamp.ok_or_else(changed)?;
+        if file.canonicalize().ok().as_ref() != Some(&path) { return Err(changed()); }
+        let handle = open(&path).map_err(|_| changed())?;
+        let mut source = Source::read_open(file, handle, (size, time), c.version.as_ref(), c.packed).map_err(|_| changed())?;
+        if let Some(view) = &c.original {
+            if !source.use_open_devices(&view.take)
+                || (c.version.is_none() && !source.matches_original(&view.take)) { return Err(changed()); }
+        } else if c.version.is_none() { return Err(changed()); }
+        source
     };
-    if let Some(edited) = input.and_then(|c| c.edited.as_ref()) { source.apply(edited); }
+    if let Some(edited) = &c.edited { source.apply(edited); }
     Ok(source)
 }
 
@@ -298,6 +320,112 @@ fn read_error(why: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn one_take_formats() {
+        let dir = tak_core::test_support::TempDir::new("formats");
+        let raw = tak_core::sample_tak::sample_tak_with_export_plate();
+        let mut plain = Vec::new();
+        tak_core::takm::write(&mut plain, &raw, "walk.tak", "").unwrap();
+        let mut packed = Vec::new();
+        tak_core::takm::write_v2_from_v1(&mut packed, &plain).unwrap();
+        for (name, bytes) in [("raw.bin", raw), ("plain.takm", plain), ("packed.takm", packed)] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut input = fixture(&path);
+            let mut expected = Vec::new();
+            let source = Source::read(&path).unwrap();
+            source.write(&Options::default(), &mut expected).unwrap();
+            for prepared in [true, false] {
+                if !prepared {
+                    input.version = None;
+                    input.edited = None;
+                    input.original = Some(Arc::new(tak_core::view_data::ViewData::build(source.take().clone())));
+                }
+                let mut actual = Vec::new();
+                read_source(&path, Some(&input)).unwrap().write(&Options::default(), &mut actual).unwrap();
+                assert!(actual == expected, "{name}, prepared={prepared}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_take_restore() {
+        let dir = tak_core::test_support::TempDir::new("restore");
+        let path = dir.join("walk.takm");
+        let put = |data: &[u8]| tak_core::takm::write(&mut std::fs::File::create(&path).unwrap(), data, "walk.tak", "").unwrap();
+        put(&tak_core::sample_tak::sample_tak_for_label_walk());
+        let input = fixture(&path);
+        let result = read_using(&path, Some(&input), |file| {
+            let backup = dir.join("held.takm");
+            std::fs::rename(file, &backup).unwrap();
+            put(&tak_core::sample_tak::sample_tak_with_devices());
+            let read = std::fs::File::open(file);
+            std::fs::remove_file(file).unwrap();
+            std::fs::rename(backup, file).unwrap();
+            read
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn one_take_same_stamp() {
+        let dir = tak_core::test_support::TempDir::new("same_stamp");
+        let path = dir.join("source.takm");
+        let original = tak_core::sample_tak::sample_tak_with_export_plate();
+        let put = |data: &[u8]| tak_core::takm::write(&mut std::fs::File::create(&path).unwrap(), data, "walk.tak", "").unwrap();
+        put(&original);
+        let input = fixture(&path);
+        let meta = path.metadata().unwrap();
+        let mut other = original;
+        let key: Vec<u8> = "LKNE".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let pos = other.windows(key.len()).position(|x| x == key).unwrap();
+        other[pos] = b'Z';
+        let sample = [299u32.to_le_bytes(), 150.5f32.to_le_bytes()].concat();
+        let last = other.windows(sample.len()).rposition(|x| x == sample).unwrap();
+        other[last + 4..last + 8].copy_from_slice(&42f32.to_le_bytes());
+        put(&other);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), meta.len());
+        assert!(Source::read(&path).unwrap().take().trajectories.iter().any(|t| t.name == "ZKNE"));
+        assert!(read_source(&path, Some(&input)).is_err());
+    }
+
+    fn fixture(path: &Path) -> Capture {
+        use tak_core::edit::{EditDocument, PreparedInput};
+        let mut doc = EditDocument::unloaded(path.to_owned());
+        doc.install_prepared(doc.revision(), PreparedInput::read_from_path(path).unwrap().0).unwrap();
+        let meta = path.metadata().unwrap();
+        Capture { stamp: Some((path.canonicalize().unwrap(), meta.len(), meta.modified().ok())),
+            version: Some(tak_core::edit::save::FileVersion::capture(path).unwrap()),
+            edited: Some(doc.snapshot()), ..Default::default() }
+    }
+
+    #[test]
+    #[ignore = "explicit export timing"]
+    fn one_take_timing() {
+        let dir = tak_core::test_support::TempDir::new("timing");
+        let path = dir.join("long.takm");
+        std::fs::write(&path, tak_core::sample_tak::long_takm(150_000)).unwrap();
+        let input = fixture(&path);
+        for baseline in [true, false, true, false, true, false] {
+            let start = std::time::Instant::now();
+            let source = if baseline {
+                let check = || {
+                    let (name, size, time) = input.stamp.as_ref().unwrap();
+                    assert_eq!(&path.canonicalize().unwrap(), name);
+                    assert_eq!(tak_core::file_stamp::at(&path).unwrap(), (*size, *time));
+                };
+                check();
+                let mut source = Source::read(&path).unwrap();
+                check();
+                source.apply(input.edited.as_ref().unwrap());
+                source
+            } else { read_source(&path, Some(&input)).unwrap() };
+            let report = source.write(&Options::default(), &mut std::io::sink()).unwrap();
+            eprintln!("baseline={baseline} export {} frames {} ms", report.frames, start.elapsed().as_millis());
+        }
+    }
+
+    #[test]
     fn g1_window_source_version() {
         use tak_core::edit::{EditDocument, PreparedInput};
         let dir = tak_core::test_support::TempDir::new("window_version");
@@ -310,8 +438,7 @@ mod tests {
         let output = dir.join("out.c3d");
         let folder = ExportFolder::new(&dir).unwrap();
         let work = Work { source: source.clone(), output: output.clone(),
-            input: Some(Capture { stamp: Some((source.canonicalize().unwrap(), std::fs::metadata(&source).unwrap().len(),
-                std::fs::metadata(&source).unwrap().modified().ok())), opened: None, edited: Some(doc.snapshot()), dirty: false }) };
+            input: Some(fixture(&source)) };
         let options = Options::default();
         write(&work, &options, &folder).unwrap();
         let bytes = std::fs::read(&output).unwrap();
@@ -352,7 +479,7 @@ mod tests {
         let work = Work {
             source: source.clone(), output: output.clone(),
             input: Some(Capture { opened: Some(Arc::new(std::sync::Mutex::new(opened))),
-                stamp: None, edited: Some(doc.snapshot()), dirty: true }),
+                stamp: None, edited: Some(doc.snapshot()), dirty: true, ..Default::default() }),
         };
         write(&work, &Options::default(), &ExportFolder::new(&dir).unwrap()).unwrap();
         assert_eq!(tak_core::c3d::read(&output).unwrap().trajectories[0].name, "Changed");

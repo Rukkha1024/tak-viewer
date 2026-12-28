@@ -76,6 +76,28 @@ impl FileVersion {
         };
         Ok(Self { path, digest })
     }
+    /// Decode the exact streams checked against the prepared (or last saved) document.
+    pub(crate) fn export_streams<R>(&self, file: &File, decode: impl FnOnce(usize, &[u8], &[u8], &[u8]) -> tak::Result<R>) -> Result<R, EditError> {
+        let len = file.metadata().map_err(error)?.len();
+        if takm::v2::is_archive(file, len).map_err(error)? {
+            let mut archive = takm::v2::Archive::open(file, len).map_err(error)?;
+            if Some(archive.verify_for_save().map_err(error)?.1) != self.digest { return Err(conflict()); }
+            return archive.with_streams(decode).map_err(error);
+        }
+        let mut source = super::source::Source::load_open(file, None, false, None)?;
+        if Some(source.digest_using(|| file.metadata())?) != self.digest { return Err(conflict()); }
+        // Preparation skips device payloads. Fill only those holes from this handle.
+        for stream in &mut source.streams {
+            for &(start, end) in &stream.deferred {
+                let bytes = stream.map.read(file, start, end).map_err(error)?;
+                stream.bytes[start as usize..end as usize].copy_from_slice(&bytes);
+            }
+        }
+        if source.seal.is_some() { source.verify_resident()?; }
+        decode(len as usize, &source.unique("Nodes.dat")?.bytes, &source.unique("Channels.dat")?.bytes,
+            &source.unique("MetaData.dat")?.bytes).map_err(error)
+    }
+
     pub fn exists(&self) -> bool { self.digest.is_some() }
     pub fn path(&self) -> &Path { &self.path }
     pub(super) fn same_content(&self, other: &Self) -> bool { self.digest.is_some() && self.digest == other.digest }

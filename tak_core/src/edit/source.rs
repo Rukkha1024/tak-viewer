@@ -105,7 +105,10 @@ impl Source {
     }
 
     fn load(path: &Path, layout: Option<&mut Option<NativeLayout>>, save: bool, prepared: Option<&Rescue>) -> Result<Self,EditError> {
-        let file = File::open(path).map_err(error)?;
+        Self::load_open(&File::open(path).map_err(error)?, layout, save, prepared)
+    }
+
+    pub(super) fn load_open(file: &File, layout: Option<&mut Option<NativeLayout>>, save: bool, prepared: Option<&Rescue>) -> Result<Self,EditError> {
         let metadata = file.metadata().map_err(error)?;
         let stamp = (metadata.len(), metadata.modified().ok());
         let len = metadata.len();
@@ -237,6 +240,10 @@ impl Source {
         Ok(&self.streams[Self::unique_at(&self.streams, name)?])
     }
     pub fn digest(&self,path:&Path)->Result<[u8;32],EditError>{
+        self.digest_using(|| std::fs::metadata(path))
+    }
+
+    pub(super) fn digest_using(&self, metadata: impl FnOnce() -> std::io::Result<std::fs::Metadata>) -> Result<[u8;32], EditError> {
         let mut h=Sha256::new();
         h.update(&self.header);h.update(&self.table_bytes);
         if let Some(seal)=self.seal {h.update(seal);}
@@ -252,7 +259,7 @@ impl Source {
             h.update(&s.bytes[prev..]); // hash actual reads only, excluding deferred placeholders.
         }
         if self.seal.is_none() {
-            let m=std::fs::metadata(path).map_err(error)?;h.update(m.len().to_le_bytes());
+            let m=metadata().map_err(error)?;h.update(m.len().to_le_bytes());
             if let Some(t)=m.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()){h.update(t.as_nanos().to_le_bytes());}
         }
         Ok(h.finalize().into())

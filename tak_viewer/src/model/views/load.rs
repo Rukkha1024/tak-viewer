@@ -671,6 +671,10 @@ impl View {
         }
     }
 
+    pub fn packed_identity(&self) -> Option<(u64, [u8; 32])> {
+        self.lazy_job.as_ref()?.packed_identity()
+    }
+
     pub fn analog_work_pending(&self) -> bool {
         self.analog_rx.is_some() || self.emg_rx.is_some() || self.analog_merge.is_some() || !self.analog_queue.is_empty()
     }

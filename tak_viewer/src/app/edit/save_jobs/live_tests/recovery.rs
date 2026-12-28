@@ -53,6 +53,61 @@ fn g1_devices_and_edits_match_save_then_export() {
 }
 
 #[test]
+fn one_take_after_save() {
+    for overlay in [false, true] {
+        let ctx = egui::Context::default();
+        let dir = TempDir::new("saved_export");
+        let mut app = prepared(&ctx, &dir);
+        let file = dir.join("source.takm");
+        if overlay {
+            super::super::super::integration_tests::add_overlay_host(&ctx, &mut app);
+        }
+        app.save_markers(&ctx, 0, false, false);
+        wait_for(&ctx, &mut app, |a| !a.marker_saving(0) && settled(a));
+        assert!(!app.views[0].marker_dirty(), "{:?}", app.takm_note);
+        if overlay {
+            app.close_view(0);
+            assert!(app.views[1].overlay_owner().is_some());
+        } else {
+            let shared = app.views[0].shared_file().unwrap();
+            app.new_layout_tab();
+            app.dock = dock::default_layout_for(&[0]);
+            app.views[0].show_shared_file(shared, 99, 1., 0.);
+        }
+        let output = dir.join("after.c3d");
+        let (ticket, reply) = Ticket::test_pair();
+        app.live_c3d(&export_request(&file, &output), ticket).unwrap();
+        let result = reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(result["items"][0]["origin"], "open_document");
+        assert_eq!(result["items"][0]["unsaved_edits"], false);
+        let mut expected = Vec::new();
+        tak_core::c3d::Source::read(&file).unwrap().write(&Default::default(), &mut expected).unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), expected);
+    }
+}
+
+#[test]
+fn one_take_busy_stamp() {
+    let ctx = egui::Context::default();
+    let dir = TempDir::new("busy_stamp");
+    let app = prepared(&ctx, &dir);
+    let stamp = app.views[0].source_stamp.as_ref().unwrap().clone();
+    let request = export_request(&dir.join("source.takm"), &dir.join("busy.c3d"));
+    for release in [false, true] {
+        let guard = stamp.lock().unwrap();
+        let (ticket, reply) = Ticket::test_pair();
+        app.live_c3d(&request, ticket).unwrap();
+        if release {
+            drop(guard);
+            reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        } else {
+            let why = reply.recv_timeout(Duration::from_secs(10)).unwrap().unwrap_err();
+            assert!(why.contains("사용 중"), "{why}");
+        }
+    }
+}
+
+#[test]
 fn g1_snapshot_survives_undo_tab_and_overlay() {
     let ctx = egui::Context::default();
     let dir = TempDir::new("export_tabs");
