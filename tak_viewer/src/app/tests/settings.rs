@@ -5,6 +5,66 @@ use eframe::{App, Storage};
 use crate::command::window::StartupView;
 
 #[test]
+fn personal_eight_groups_through_window() {
+    use serde_json::{json, Value};
+    let root = tak_core::test_support::TempDir::new("personal_eight");
+    let path = root.join("app.ron");
+    let row = root.join("row.json");
+    let call = |op: &str, group: &str, request: Value| {
+        std::fs::write(&row, request.to_string()).unwrap();
+        let args = [op.into(), group.into(), "--from".into(), row.display().to_string()];
+        crate::command::settings::execute(&root, &args).unwrap_or_else(|_| panic!("{op} {group}"))["result"].clone()
+    };
+    let device = json!({"name":"demo","channels":[{"name":"1","kind":"analog","dim":1,"slots":10,"rate_millihz":1000000}]});
+    let layout = json!({"name":"pair","rows":1,"cols":2,"cells":["Combined","Tracks"],"chosen":true});
+    let mut swapped = layout.clone();
+    swapped["cells"] = json!(["Tracks","Combined"]);
+    let rows = [
+        ("folder",json!(root.display().to_string()),json!("first"),json!("second")),
+        ("channel",json!(["demo",0]),json!("TA"),json!("TB")),
+        ("emg",json!([device,null]),json!([{"channel":0,"structure_id":"tibialis_anterior_r"}]),json!([])),
+        ("layout",json!("pair"),layout.clone(),swapped.clone()),
+        ("start",json!("graph"),layout,swapped),
+        ("hotkey",json!("Range OK"),json!("F9"),json!("F10")),
+        ("server",json!("demo"),json!({"platform":"linux","python":"python3"}),json!({"platform":"linux","python":"python"})),
+        ("order",json!("extra"),json!(["A"]),json!(["B"])),
+    ];
+    for (group,key,before,_) in &rows {
+        call("set",group,json!({"key":key,"value":before}));
+    }
+    let mut storage = FileLike::default();
+    storage.kv = ron::de::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    let mut app = TakViewerApp::build(&egui::Context::default(), Some(&storage), vec![], None, None);
+    assert_eq!(app.workspace.name_of(&root), Some("first"));
+    app.workspace.set_name(&root,"second");
+    let s = &mut app.settings;
+    assert_eq!(s.channel_names["demo"][&0],"TA");
+    crate::ui::channel_table::set_short_name(s.channel_names.get_mut("demo").unwrap(),0,"TB");
+    let signature = serde_json::from_value(device).unwrap();
+    assert_eq!(json!(s.emg_bindings.get(&signature,None)), rows[2].2);
+    s.emg_bindings.save(signature,None,vec![]).unwrap();
+    assert_eq!(json!(s.graph_layouts()[0]),rows[3].2);
+    s.graph_layouts_mut()[0].cells.swap(0,1);
+    assert_eq!(json!(s.graph_start()),rows[4].2);
+    s.graph_start.as_mut().unwrap().cells.swap(0,1);
+    assert_eq!(s.comment_hotkeys["Range OK"],"F9");
+    s.comment_hotkeys.insert("Range OK".into(),"F10".into());
+    assert_eq!(app.remote.manager.python_settings["demo"].explicit.as_deref(),Some("python3"));
+    app.remote.manager.add_host("demo");
+    app.remote.manager.set_python("demo","python").unwrap();
+    assert_eq!(s.marker_order_for("extra"),["A"]);
+    s.marker_orders.insert("extra".into(),vec!["B".into()]);
+    app.save(&mut storage);
+    storage.flush();
+    assert_eq!(storage.writes,1);
+    std::fs::write(&path,ron::to_string(&storage.kv).unwrap()).unwrap();
+    for (group,key,_,after) in rows {
+        assert_eq!(call("get",group,json!({"key":key})),after,"{group}");
+    }
+    call("set","order",json!({"key":"extra","value":["C"]}));
+}
+
+#[test]
 fn v2a_15_unreadable_settings_cannot_be_saved_without_a_copy() {
     let mut storage = FileLike::default();
     storage.kv.insert(eframe::APP_KEY.into(), "(speed:invalid".into());

@@ -9,6 +9,8 @@ mod tests;
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{ours,private_file,copy_access};
 
 #[cfg(unix)]
 type Stream = std::os::unix::net::UnixStream;

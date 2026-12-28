@@ -208,7 +208,9 @@ impl TakViewerApp {
                     ui.label("Resized per segment and posed to motion capture.");
                     ui.end_row();
                     ui.label("License");
-                    ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
+                    // Keep the URL separate from adjacent source paths in the executable.
+                    static LICENSE: &std::ffi::CStr = c"https://creativecommons.org/licenses/by/4.0/";
+                    ui.hyperlink_to("CC BY 4.0", LICENSE.to_str().unwrap());
                     ui.end_row();
                 });
                 ui.separator();

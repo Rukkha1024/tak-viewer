@@ -74,12 +74,7 @@ impl TakViewerApp {
     /// nothing is written to the user's app.ron and no process starts before explicit expand.
     pub fn ssh_workspace_probe(&mut self, ctx: &egui::Context, host: &str, path: &str,
         platform: &str, python: &str, expand: bool) -> Result<PathBuf, String> {
-        struct MemoryStorage(Option<String>);
-        impl eframe::Storage for MemoryStorage {
-            fn get_string(&self, key: &str) -> Option<String> { (key == eframe::APP_KEY).then(|| self.0.clone()).flatten() }
-            fn set_string(&mut self, key: &str, value: String) { if key == eframe::APP_KEY { self.0 = Some(value); } }
-            fn flush(&mut self) {}
-        }
+        use super::settings::MemoryStorage;
         let root = workspace::RemoteRoot { alias: host.into(), path: path.into(), platform: platform.into() };
         let key = root.key();
         self.workspace.add_root(key.clone());

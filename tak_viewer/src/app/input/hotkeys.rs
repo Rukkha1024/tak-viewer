@@ -791,39 +791,7 @@ impl Window {
         let interactive = self.draft.is_none() && ui.is_enabled();
         let query = self.filter.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
-        let mut rows = Vec::with_capacity(types.rows().len() + CORE.len());
-        rows.extend(types.names().map(|name| Row {
-            id: id.with(("comment", name)),
-            command: Cow::Owned(format!("Add Comment: {name}")),
-            name: Some(name),
-            stroke: binding(bindings, name),
-            scope: "Writable Take",
-            source: if bindings.contains_key(name) {
-                "User"
-            } else {
-                "Default"
-            },
-        }));
-        rows.extend(
-            CORE.iter()
-                .enumerate()
-                .map(|(index, &(command, key, mods, scope))| Row {
-                    id: id.with(index),
-                    command: Cow::Borrowed(command),
-                    name: None,
-                    stroke: Some(Stroke { key, mods }),
-                    scope,
-                    source: "Default",
-                }),
-        );
-        rows.push(Row {
-            id: id.with("record_actions"),
-            command: Cow::Borrowed(crate::app::history::action_log_writer::LABEL),
-            name: None,
-            stroke: None,
-            scope: "Viewer",
-            source: "Default",
-        });
+        let mut rows = shortcut_rows(id, types, bindings);
         rows.retain(|row| {
             if self.record_keys {
                 self.recorded
@@ -1174,6 +1142,75 @@ fn pressed_key_stroke(event: &egui::Event) -> Option<Stroke> {
 
 fn pressed_stroke(event: &egui::Event) -> Option<Stroke> {
     if matches!(event, egui::Event::Key { .. }) { pressed_key_stroke(event) } else { event_stroke(event) }
+}
+
+fn shortcut_rows<'a>(id: egui::Id, types: &'a TypeList, bindings: &Bindings) -> Vec<Row<'a>> {
+    let mut rows = Vec::with_capacity(types.rows().len() + CORE.len());
+    rows.extend(types.names().map(|name| Row {
+        id: id.with(("comment", name)),
+        command: Cow::Owned(format!("Add Comment: {name}")),
+        name: Some(name),
+        stroke: binding(bindings, name),
+        scope: "Writable Take",
+        source: if bindings.contains_key(name) {
+            "User"
+        } else {
+            "Default"
+        },
+    }));
+    rows.extend(
+        CORE.iter()
+            .enumerate()
+            .map(|(index, &(command, key, mods, scope))| Row {
+                id: id.with(index),
+                command: Cow::Borrowed(command),
+                name: None,
+                stroke: Some(Stroke { key, mods }),
+                scope,
+                source: "Default",
+            }),
+    );
+    rows.push(Row {
+        id: id.with("record_actions"),
+        command: Cow::Borrowed(crate::app::history::action_log_writer::LABEL),
+        name: None,
+        stroke: None,
+        scope: "Viewer",
+        source: "Default",
+    });
+    rows
+}
+
+pub(crate) fn shortcuts(types: &TypeList, bindings: &Bindings, query: &str) -> serde_json::Value {
+    let lower = query.to_lowercase();
+    let words = lower.split_whitespace().collect::<Vec<_>>();
+    let rows = shortcut_rows(egui::Id::new("keys"), types, bindings);
+    json!(rows.iter().filter(|row| row.matches(&words)).map(|r| json!({
+        "command": r.command, "key": r.name, "scope": r.scope, "source": r.source,
+        "value": r.name.and_then(|n| bindings.get(n).cloned()).or_else(|| r.stroke.map(|s| s.to_string()))
+    })).collect::<Vec<_>>())
+}
+
+pub(crate) fn same_shortcut(a: &str, b: &str) -> bool {
+    a == b || matches!((a.parse::<Stroke>(), b.parse::<Stroke>()), (Ok(x), Ok(y)) if x == y)
+}
+
+pub(crate) fn set_shortcut(types: &TypeList, bindings: &mut Bindings, name: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        None => { bindings.remove(name); }
+        Some("") => { bindings.insert(name.into(), String::new()); }
+        Some(text) => {
+            let stroke: Stroke = text.parse().map_err(|_| "단축키를 확인해 주세요.")?;
+            if !cfg!(target_os = "macos") && stroke.mods & CMD != 0 {
+                return Err("이 컴퓨터에서는 Cmd 키를 받을 수 없어요. 맥에서만 쓸 수 있어요.".into());
+            }
+            if let Some(other) = conflict(stroke, name, types, bindings) {
+                return Err(format!("이미 쓰는 단축키예요. {other}"));
+            }
+            bindings.insert(name.into(), stroke.to_string());
+        }
+    }
+    Ok(())
 }
 
 struct Row<'a> {
@@ -1555,6 +1592,15 @@ mod tests {
                 Some((DIGITS[i], false))
             );
         }
+    }
+
+    #[test]
+    fn native_personal_settings_modifiers() {
+        let stored: Stroke = "Cmd+F9".parse().unwrap();
+        let mac = cfg!(target_os = "macos");
+        let event = Modifiers { command: true, mac_cmd: mac, ctrl: !mac, ..Modifiers::NONE };
+        assert_eq!(Stroke::new(Key::F9, event) == stored, mac);
+        assert_eq!(stored.to_string(), "Cmd+F9");
     }
 
     #[test]

@@ -46,6 +46,22 @@ fn d9_empty_cells_and_single_cell_enlarge_refuse() {
 }
 
 #[test]
+fn live_graph_joint_swap_and_plate_lanes() {
+    let mut app = sample();
+    app.display_control("graph", "joints").unwrap();
+    let before = app.views[0].graph.layout.clone().unwrap();
+    assert_eq!(before.cells.len(), 6);
+    app.display_control("swap", "1,6").unwrap();
+    assert_eq!(app.views[0].graph.layout.as_ref().unwrap().cells[5], before.cells[0]);
+    assert!(app.display_control("lanes", "1,Fx").is_err());
+    app.display_control("graph", "plates").unwrap();
+    app.display_control("lanes", "1,Fx,Fz").unwrap();
+    assert!(matches!(&app.views[0].graph.layout.as_ref().unwrap().cells[0],
+        Some(Cell::Plate { lanes, .. }) if lanes.0 == 5));
+    assert!(app.display_control("lanes", "1,unknown").is_err());
+}
+
+#[test]
 fn d9_plate_lines_require_offered_channels() {
     let mut app = sample();
     assert!(app.display_control("lines", "Fx").is_err());

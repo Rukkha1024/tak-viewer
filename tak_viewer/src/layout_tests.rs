@@ -346,7 +346,7 @@ impl Tokens<'_> {
 // Only direct dependencies of the viewer, including platform-specific dependencies.
 fn external(name: &str) -> bool {
     matches!(name, "std" | "core" | "tak_core" | "eframe" | "rfd" | "serde" | "serde_json"
-        | "ron" | "same_file" | "sha2" | "base64" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
+        | "ron" | "same_file" | "sha2" | "base64" | "getrandom" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
         | "windows" | "windows_core" | "winit" | "zstd" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
 }
 

@@ -27,6 +27,30 @@ const OLD_SETTINGS: [(&str, &str); 16] = [
     ("user panels", include_str!("old_settings/v0980_user_panels.ron")),
 ];
 
+#[test]
+fn personal_old_settings_advice() {
+    use std::fs;
+    use tak_core::cli_args::CommandError;
+    let dir = tak_core::test_support::TempDir::new("old_advice");
+    let path = dir.join("app.ron");
+    let row = dir.join("row.json");
+    fs::write(&row, r#"{"key":"extra","value":["A"]}"#).unwrap();
+    let args = ["set".into(),"order".into(),"--from".into(),row.display().to_string()];
+    let extra = ("beside",include_str!("old_settings/v01010_graph_beside_3d.ron"));
+    for (name,text) in OLD_SETTINGS.into_iter().chain([extra]) {
+        let before = ron::to_string(&std::collections::BTreeMap::from([(eframe::APP_KEY,text)])).unwrap();
+        fs::write(&path,&before).unwrap();
+        let result = crate::command::settings::execute(&dir,&args);
+        if matches!(name,"user panels" | "beside") {
+            assert!(result.is_ok(),"{name}");
+        } else {
+            let Err(CommandError::Failure(error)) = result else { panic!("{name}") };
+            assert!(error.contains("열었다가 닫고 다시"),"{name} {error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(),before);
+        }
+    }
+}
+
 pub(super) fn old_settings(name: &str) -> &'static str {
     OLD_SETTINGS.iter().find(|(n, _)| *n == name).unwrap().1
 }

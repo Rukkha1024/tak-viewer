@@ -109,7 +109,7 @@ impl<'a> Help<'a> {
         }
         if viewer && !file && !args.iter().any(|s| matches!(*s,
             "--help" | "--version" | "--read-actions" | "--watch-actions" | "--edit-recording" | "--remove-recording" | "--list-comment-types" | "--list-windows" | "--shot-help"
-            | "--comment-types" | "--check-update" | "--install-update"
+            | "--settings" | "--comment-types" | "--check-update" | "--install-update"
             | "--shot-comment-types" | "--anatomy-window" | "--ssh-list" | "--ssh-workspace"
             | "--ssh-open" | "--ssh-test-progress" | "--convert-folder" | "--list-takes" | "--send")) && args != ["tak_viewer", "FOLDER"] {
             errors.push(format!("{id}: missing FILE"));

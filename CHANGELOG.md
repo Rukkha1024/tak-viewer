@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.144.0 — 2026-12-28
+
+- Read, change or reset personal settings with a command. Preview a change and see the old value. Close all viewer windows before you save.
+- The command keeps file permissions and stops if a setting would be lost. It tells you when it hides a saved server command.
+- In a separate agent window, show joint graphs, swap two graph cells or choose which force plate lines to show.
+
 ## v0.143.1 — 2026-12-28
 
 - When you export to C3D, the viewer now checks for more signs that the file changed. It skips the take if it finds a change, even when the file size and time stayed the same.

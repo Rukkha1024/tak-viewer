@@ -295,6 +295,11 @@ struct Hit {
 
 fn table_id() -> Id { Id::new("channel_table") }
 /// `key` is `TableKey::id`.
+pub(crate) fn set_short_name(texts: &mut std::collections::BTreeMap<usize, String>, ch: usize, name: &str) {
+    let name = name.trim();
+    if name.is_empty() { texts.remove(&ch); } else { texts.insert(ch, name.into()); }
+}
+
 fn name_id(key: Id, ch: usize) -> Id { key.with(("name", ch)) }
 fn muscle_id(key: Id, ch: usize) -> Id { key.with(("muscle", ch)) }
 fn side_id(key: Id, ch: usize, side: usize) -> Id { key.with(("side", ch, side)) }
@@ -714,7 +719,7 @@ pub fn show(ui: &mut Ui, table: Table<'_>) -> (Option<ActionSource>, bool) {
             if current != value {
                 source = Some(if later.is_some() { ActionSource::user(By::Keyboard, Some(Via::TextField)) } else { text_source(&field) });
             }
-            if value.is_empty() { texts.remove(&ch); } else { texts.insert(ch, value.clone()); }
+            set_short_name(&mut texts, ch, &value);
             *draft = value;
             if let Some(later) = later {
                 ui.memory_mut(|m| m.surrender_focus(id));

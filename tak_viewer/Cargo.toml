@@ -11,6 +11,7 @@ private-tests = []
 
 [dependencies]
 base64 = "0.21"
+getrandom = "0.3"
 zstd = { version = "0.13.5", default-features = false }
 sha2 = "0.10"
 tak_core = { path = "../tak_core" }

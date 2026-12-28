@@ -388,6 +388,7 @@ tak_viewer.exe --dump-fast file.takm out.json
 Both C3D exports accept `--names unique`, `asset:marker`, `asset_marker`, `marker` and the three quoted window labels. For example, `--names "<Asset Name>:<Marker Name>" --frames working:take --working-range 10-90` exports frame 10 through the last frame. Each endpoint accepts a number, `take` or `working`. Supply the working range explicitly.
 
 ```text
+tak_viewer --settings list|get|set|remove GROUP [--from REQUEST.json] [--dry-run]
 tak_viewer --comment-types --from types.json [--dry-run | --save]
 tak_viewer --check-update [--json]
 tak_viewer --install-update --dry-run [--json]

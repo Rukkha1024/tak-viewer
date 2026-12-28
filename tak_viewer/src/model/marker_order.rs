@@ -76,6 +76,20 @@ pub fn group_scope(take: &Take, kind: GroupKind, parent: Option<Uid>) -> Option<
     }
 }
 
+pub fn reset_scope(orders: &mut BTreeMap<String, Vec<String>>, scope: &str, no_legacy: bool) {
+    if scope.eq_ignore_ascii_case(CONVENTIONAL) {
+        for key in SIDES { orders.remove(key); }
+    }
+    let saved = saved_scope(orders, scope);
+    if no_legacy {
+        if let Some(key) = saved.cloned() {
+            orders.remove(&key);
+        }
+    } else {
+        orders.insert(saved.cloned().unwrap_or_else(|| scope.to_owned()), Vec::new());
+    }
+}
+
 pub fn saved_scope<'a>(orders: &'a BTreeMap<String, Vec<String>>, scope: &str) -> Option<&'a String> {
     orders.get_key_value(scope).map(|(key, _)| key).or_else(|| {
         let folded = scope.to_lowercase();

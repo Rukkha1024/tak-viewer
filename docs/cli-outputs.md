@@ -10,6 +10,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 |---|---|---|---|
 | `--headless --save-c3d` | Fresh OUT.c3d only. JSON object with producer, schema, dry_run, output, frames, markers | 1 | 0 saved or previewed, 1 read/write failure, 2 arguments |
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
+| `--settings` | JSON producer, schema, group, op, saved and result. Changes return result.old and result.value. Requests | 1 | 0 success, 1 file or window conflict, 2 request |
 | `--comment-types` | JSON path, saved, types (ordered name and meaning) | 1 | 0 success, 1 file or window conflict, 2 input |
 | `--check-update`, `--install-update --dry-run` | [Viewer updates](#viewer-updates), plain or JSON | 1 | 0 success, 1 failed, 2 input or real install |
 | `--activity-numbers` | JSON Lines with absolute frame, `turnSpeed` in degrees/s for LHip, LKnee, LAnkle, RHip, RKnee, RAnkle and unclipped `emgOfMaxSmooth` by muscle or electrode site ID. Missing values are null. Unmapped IDs omitted. First row also gives devices, `fileMaxSmooth` and absolute `peakFrame` per assigned ID. | 1 | 0 success, 1 calculation or I/O failure, 2 arguments |

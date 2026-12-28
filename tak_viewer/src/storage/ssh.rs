@@ -1829,6 +1829,12 @@ fn serve_host(mut session: RemoteSession, out: &Outgoing, initial_path: String, 
     }
 }
 
+pub(crate) fn host_alias(alias: &str) -> bool {
+    !alias.is_empty() && !alias.starts_with('-')
+        && !alias.contains(['*', '?', '!', '[', ']', '\0', '/', '\\', '='])
+        && !alias.chars().any(char::is_whitespace)
+}
+
 /// Concrete Host aliases only. Parsing never expands substitutions or runs a command.
 fn aliases_from_config(text: &str) -> Vec<String> {
     let mut aliases = Vec::new();
@@ -1875,11 +1881,7 @@ fn aliases_from_config(text: &str) -> Vec<String> {
                 used_fields.clear();
                 active.extend(
                     args.iter()
-                        .filter(|alias| {
-                            !alias.starts_with('-')
-                                && !alias.contains(['*', '?', '!', '[', ']', '\0', '/', '\\', '='])
-                                && !alias.chars().any(char::is_whitespace)
-                        })
+                        .filter(|alias| host_alias(alias))
                         .cloned(),
                 );
                 literal_block = !active.is_empty() && active.len() == args.len();

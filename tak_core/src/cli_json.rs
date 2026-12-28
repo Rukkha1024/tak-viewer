@@ -82,17 +82,31 @@ pub(crate) fn replace_file_with(
     destination: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    replace_checked(destination, write, || Ok(()))
+}
+
+/// Finish writing before acquiring the caller's guard. Keep it through rename.
+pub fn replace_checked<G>(
+    destination: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    check: impl FnOnce() -> io::Result<G>,
+) -> io::Result<()> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let temporary = destination.with_file_name(format!(
         ".tak-cli-{}-{}.part",
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ));
-    replace_via(destination, &temporary, write)
+    stage(destination, &temporary, write, check)
 }
 
 /// The window registry owns a fixed scratch name under its PID lock.
 pub fn replace_via(destination: &Path, temporary: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    stage(destination, temporary, write, || Ok(()))
+}
+
+fn stage<G>(destination: &Path, temporary: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    check: impl FnOnce() -> io::Result<G>) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(temporary)?;
     let written = (|| {
         #[cfg(unix)]
@@ -104,7 +118,10 @@ pub fn replace_via(destination: &Path, temporary: &Path, write: impl FnOnce(&mut
         write(&mut file)
     })();
     drop(file);
-    let result = written.and_then(|()| fs::rename(temporary, destination));
+    let result = written.and_then(|()| {
+        let _guard = check()?;
+        fs::rename(temporary, destination)
+    });
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }

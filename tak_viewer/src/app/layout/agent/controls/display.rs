@@ -5,6 +5,17 @@ use crate::model::graph_cells::{self as cells, Cell, Layout};
 use graph::cells::Edit;
 #[cfg(test)]
 mod tests;
+fn lanes(s: &str, offer: graph::float::LaneSet) -> Result<graph::float::LaneSet, String> {
+    let mut bits = 0;
+    for name in s.split(',') {
+        let i = graph::float::PLATE_LANES.iter().position(|p| p.0 == name)
+            .ok_or_else(|| format!("힘판 선 이름을 확인해 주세요. {name}"))?;
+        if !offer.has(i) { return Err(format!("이 힘판에는 {name} 선이 없어요.")); }
+        bits |= 1 << i;
+    }
+    Ok(graph::float::LaneSet(bits))
+}
+
 impl TakViewerApp {
     /// How much of each list row the choice covers. Rows without any are left out.
     pub(super) fn checked_rows(&self) -> Vec<serde_json::Value> {
@@ -94,17 +105,7 @@ impl TakViewerApp {
                     .ok_or("힘판을 먼저 골라 주세요.")?;
                 if data.analog_pending { return Err("힘판 자료를 읽고 있어요.".into()); }
                 let offer = graph::lanes::plate_offer(data, plate);
-                let mut bits = 0;
-                for name in s.split(',') {
-                    let i = graph::float::PLATE_LANES
-                        .iter()
-                        .position(|p| p.0 == name)
-                        .ok_or_else(bad)?;
-                    if !offer.has(i) { return Err(format!("이 힘판에는 {name} 선이 없어요.")); }
-                    bits |= 1 << i;
-                }
-                *self.settings.plate_channels.get_mut(slot).ok_or_else(bad)? =
-                    graph::float::LaneSet(bits);
+                *self.settings.plate_channels.get_mut(slot).ok_or_else(bad)? = lanes(s, offer)?;
             }
             "plate" => {
                 let target = if s == "off" {
@@ -159,7 +160,7 @@ impl TakViewerApp {
                     }
                 }
             }
-            "graph" | "list" | "shape" | "cell" | "enlarge" => {
+            "graph" | "list" | "shape" | "cell" | "enlarge" | "swap" | "lanes" => {
                 let layout = v.graph.layout.as_ref();
                 let count = layout.map_or(0, |l| l.cells.len());
                 let edit = match k {
@@ -167,6 +168,20 @@ impl TakViewerApp {
                     "shape" => {
                         let (a, b) = pair(s)?;
                         Edit::Reshape(index(a, cells::SIDE)? + 1, index(b, cells::SIDE)? + 1)
+                    }
+                    "swap" => {
+                        let (a, b) = pair(s)?;
+                        let (from, to) = (index(a, count)?, index(b, count)?);
+                        if from == to || layout.unwrap().cells[from].is_none() { return Err(bad()); }
+                        Edit::Move(from, to)
+                    }
+                    "lanes" => {
+                        let (a, names) = pair(s)?;
+                        let at = index(a, count)?;
+                        let Some(cell @ Cell::Plate { .. }) = &layout.unwrap().cells[at] else { return Err(bad()) };
+                        if data.analog_pending { return Err("힘판 자료를 읽고 있어요.".into()); }
+                        let (di, _) = cell.resolve(data).ok_or_else(bad)?;
+                        Edit::Lanes(at, lanes(names, graph::float::LaneSet::first(data.devices[di].channels.len()))?)
                     }
                     "cell" => {
                         let (a, name) = pair(s)?;
@@ -198,6 +213,7 @@ impl TakViewerApp {
                         Some(at)
                     }),
                     _ => match s {
+                        "joints" => Edit::FillJoints,
                         "channels" => Edit::Load(Layout::channels()),
                         "combined" => Edit::Load(Layout::stacked(vec![Cell::Combined])),
                         "tracks" => Edit::Load(Layout::stacked(vec![Cell::Tracks])),

@@ -19,6 +19,7 @@ pub(crate) mod ssh_probe;
 pub(crate) mod ssh_progress_probe;
 pub(crate) mod ssh_timeline;
 pub(crate) mod takes;
+pub(crate) mod settings;
 pub(crate) mod types;
 pub(crate) mod update;
 pub(crate) mod window;

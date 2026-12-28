@@ -92,17 +92,7 @@ impl TakViewerApp {
             LabelingAction::UseFileOrder => {
                 let mut orders = self.settings.marker_orders.clone();
                 for scope in self.labeling_order_scopes(slot) {
-                    if scope.eq_ignore_ascii_case(marker_order::CONVENTIONAL) {
-                        for key in marker_order::SIDES { orders.remove(key); }
-                    }
-                    let saved = marker_order::saved_scope(&orders, scope);
-                    if self.settings.marker_order.is_empty() {
-                        if let Some(key) = saved.cloned() {
-                            orders.remove(&key);
-                        }
-                    } else {
-                        orders.insert(saved.cloned().unwrap_or_else(|| scope.to_owned()), Vec::new());
-                    }
+                    marker_order::reset_scope(&mut orders, scope, self.settings.marker_order.is_empty());
                 }
                 self.set_marker_orders(orders, false);
             }

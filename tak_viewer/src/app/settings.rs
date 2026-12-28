@@ -16,7 +16,7 @@ pub(crate) enum SettingsFile {
 /// None for first use or a window which makes no settings writes.
 pub(crate) type SettingsCheck = Result<Option<SettingsFile>, PathBuf>;
 
-fn check_settings(path: &Path) -> io::Result<Option<SettingsFile>> {
+fn settings_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     // eframe truncates the existing file, including any other names for it.
     if tak_core::takm::in_input(path) {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -33,6 +33,11 @@ fn check_settings(path: &Path) -> io::Result<Option<SettingsFile>> {
     }
     let mut bytes = Vec::new();
     source.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn check_settings(path: &Path) -> io::Result<Option<SettingsFile>> {
+    let Some(bytes) = settings_bytes(path)? else { return Ok(None) };
     if let Ok(settings) = crate::pictures::shot_output::decode_settings(&bytes) {
         return Ok(Some(SettingsFile::Loaded(settings)));
     }
@@ -223,7 +228,7 @@ pub struct Settings {
     pub marker_orders: BTreeMap<String, Vec<String>>,
     /// Comment type name → key combination. An empty value represents Clear.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) comment_hotkeys: BTreeMap<String, String>,
+    pub(crate) comment_hotkeys: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -273,7 +278,389 @@ impl Default for Settings {
     }
 }
 
+pub(super) struct MemoryStorage(pub(super) Option<String>);
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> { (key == eframe::APP_KEY).then(|| self.0.clone()).flatten() }
+    fn set_string(&mut self, key: &str, value: String) { if key == eframe::APP_KEY { self.0 = Some(value); } }
+    fn flush(&mut self) {}
+}
+
+#[cfg(test)]
+thread_local! {
+    static LATE_WINDOW: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+    #[cfg(target_os = "linux")]
+    static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn personal_late_window_warns() {
+    let root = tak_core::test_support::TempDir::new("late_window");
+    std::fs::create_dir(root.join("windows")).unwrap();
+    LATE_WINDOW.set(Some(std::fs::File::create(root.join("windows/12345.lock")).unwrap()));
+    let row = root.join("row.json");
+    std::fs::write(&row, r#"{"key":"extra","value":["New"]}"#).unwrap();
+    let args = ["set".into(),"order".into(),"--from".into(),row.display().to_string()];
+    let result = crate::command::settings::execute(&root, &args);
+    LATE_WINDOW.take();
+    let Err(tak_core::cli_args::CommandError::Failure(msg)) = result else { panic!("expected late conflict") };
+    assert!(msg.contains("old") && msg.contains("New") && msg.contains("닫"));
+    assert!(root.join("app.ron").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn personal_preflight_before_stage() {
+    let root = tak_core::test_support::TempDir::new("preflight");
+    let row = root.join("row.json");
+    fs::write(&row,r#"{"key":"extra","value":["New"]}"#).unwrap();
+    let _window = crate::platform::instances::shared_settings(&root).unwrap();
+    DISK_FULL.set(true);
+    let args = ["set".into(),"order".into(),"--from".into(),row.display().to_string()];
+    let result = crate::command::settings::execute(&root,&args);
+    DISK_FULL.set(false);
+    let Err(tak_core::cli_args::CommandError::Failure(msg)) = result else { panic!("expected busy") };
+    assert!(msg.contains("창"),"{msg}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn personal_full_disk() {
+    let root = tak_core::test_support::TempDir::new("full_disk");
+    let path = root.join("app.ron");
+    let row = root.join("row.json");
+    let original = ron::to_string(&BTreeMap::from([(eframe::APP_KEY,"(speed:0.75,)")])).unwrap();
+    fs::write(&path,&original).unwrap();
+    fs::write(&row,r#"{"key":"extra","value":["New"]}"#).unwrap();
+    drop(crate::platform::instances::exclusive(Some(&root)).unwrap());
+    let entries = || fs::read_dir(&*root).unwrap().map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    let before = entries();
+    DISK_FULL.set(true);
+    let args = ["set".into(),"order".into(),"--from".into(),row.display().to_string()];
+    let result = crate::command::settings::execute(&root,&args);
+    DISK_FULL.set(false);
+    let Err(tak_core::cli_args::CommandError::Failure(msg)) = result else { panic!("expected ENOSPC") };
+    assert!(msg.contains("os error 28"), "{msg}");
+    assert_eq!(fs::read_to_string(path).unwrap(),original);
+    assert_eq!(entries(),before);
+}
+
+fn sibling(path: &Path) -> io::Result<PathBuf> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(path.with_file_name(format!(".tak-viewer-{:032x}.part", u128::from_le_bytes(random))))
+}
+
+#[cfg(unix)]
+fn private_file(path:&Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options().create_new(true).read(true).write(true).mode(0o600).open(path)
+}
+
+#[cfg(unix)]
+fn ours(file:&File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.uid() == unsafe { libc::geteuid() })
+}
+
+#[cfg(windows)]
+use crate::platform::control::{private_file,ours,copy_access};
+
+#[cfg(unix)]
+fn copy_access(source: &File, stage: &File) -> io::Result<()> {
+    use std::os::unix::{fs::MetadataExt,io::AsRawFd};
+    let old = source.metadata()?;
+    let current = stage.metadata()?;
+    if (current.uid(),current.gid()) != (old.uid(),old.gid())
+        && unsafe { libc::fchown(stage.as_raw_fd(),old.uid(),old.gid()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stage.set_permissions(old.permissions())?;
+    let new = stage.metadata()?;
+    if (old.uid(),old.gid(),old.mode()) != (new.uid(),new.gid(),new.mode()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn still_stage(path:&Path,file:&File) -> io::Result<bool> {
+    use tak_core::file_stamp::{link_count,number};
+    Ok(fs::symlink_metadata(path)?.is_file() && link_count(file)? == 1
+        && number(file)? == number(&File::open(path)?)?)
+}
+
+fn access_source(path: &Path) -> io::Result<File> {
+    match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Sample the same directory defaults and umask as File::create.
+            let probe = sibling(path)?;
+            let file = File::create_new(&probe)?;
+            if !still_stage(&probe,&file)? { return Err(io::ErrorKind::PermissionDenied.into()); }
+            fs::remove_file(probe)?;
+            Ok(file)
+        }
+        result => result,
+    }
+}
+
+fn publish<G>(path:&Path,bytes:&[u8],check:impl Fn() -> io::Result<G>) -> io::Result<()> {
+    let part = sibling(path)?;
+    let guard = check()?;
+    let mut file = private_file(&part)?;
+    let result = (|| {
+        file.try_lock().map_err(io::Error::from)?;
+        drop(guard);
+        if !ours(&file)? || !still_stage(&part,&file)? { return Err(io::ErrorKind::PermissionDenied.into()); }
+        #[cfg(all(test, target_os = "linux"))]
+        if DISK_FULL.get() {
+            file.write_all(&bytes[..32])?;
+            return File::options().write(true).open("/dev/full")?.write_all(bytes);
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let _guard = check()?;
+        if !still_stage(&part,&file)? { return Err(io::ErrorKind::PermissionDenied.into()); }
+        copy_access(&access_source(path)?, &file)?;
+        fs::rename(&part,path)
+    })();
+    if result.is_err() && still_stage(&part,&file).unwrap_or(false) {
+        let _ = fs::remove_file(part);
+    }
+    result
+}
+
+#[cfg(test)]
+fn staged(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(root).unwrap().map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "part"))
+}
+
+#[test]
+fn personal_killed_stage() {
+    const CHILD: &str = "TAK_TEST_STAGE_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(root).join("app.ron");
+        publish(&path,b"private",|| {
+            if staged(path.parent().unwrap()).is_some() {
+                fs::write(path.with_file_name("ready"),b"")?;
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            Ok(())
+        }).unwrap();
+        return;
+    }
+    let dir = tak_core::test_support::TempDir::new("killed_stage");
+    let mut child = tak_core::test_support::child_test(module_path!(),"personal_killed_stage")
+        .env(CHILD,&*dir).env("TAK_VIEWER_DATA_DIR",&*dir)
+        .spawn().unwrap();
+    for _ in 0..500 {
+        if dir.join("ready").exists() || child.try_wait().unwrap().is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(dir.join("ready").exists());
+    let part = staged(&dir).unwrap();
+    let args = ["list".into(),"order".into()];
+    assert!(crate::command::settings::execute(&dir,&args).is_ok());
+    assert_eq!(fs::read(&part).unwrap(), b"private");
+    assert!(!dir.join("app.ron").exists());
+    publish(&dir.join("app.ron"),b"new",|| Ok(())).unwrap();
+    assert_eq!(fs::read(part).unwrap(), b"private");
+}
+
+#[test]
+fn personal_private_stage() {
+    let root = tak_core::test_support::TempDir::new("private_stage");
+    let path = root.join("app.ron");
+    fs::write(&path,"old").unwrap();
+    let seen = std::cell::Cell::new(false);
+    publish(&path,b"new",|| {
+        if let Some(part) = staged(&root) {
+            seen.set(true);
+            assert!(File::open(&part)?.try_lock().is_err());
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&part)?.permissions().mode() & 0o777,0o600);
+                assert_eq!(fs::read(&part)?,b"new");
+            }
+        }
+        Ok(())
+    }).unwrap();
+    assert!(seen.get());
+    assert_eq!(fs::read(path).unwrap(),b"new");
+}
+
+// Validate before a typed map can collapse two entries. Visit keys too.
+struct Unique(ron::Value);
+
+impl<'de> serde::Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self,D::Error> {
+        use ron::Value as V;
+        use serde::de::{Visitor,MapAccess,SeqAccess,Error};
+        struct Check;
+        impl<'de> Visitor<'de> for Check {
+            type Value = Unique;
+            fn expecting(&self,f:&mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("settings") }
+            fn visit_map<M:MapAccess<'de>>(self,mut m:M) -> Result<Unique,M::Error> {
+                let mut seen = ron::value::Map::new();
+                while let Some(Unique(k)) = m.next_key()? {
+                    let Unique(v) = m.next_value()?;
+                    if seen.insert(k.clone(),v).is_some() {
+                        return Err(M::Error::custom(format!("중복된 항목이 있어요. {k:?}")));
+                    }
+                }
+                Ok(Unique(V::Map(seen)))
+            }
+            fn visit_seq<S:SeqAccess<'de>>(self,mut s:S) -> Result<Unique,S::Error> {
+                let mut values = Vec::new();
+                while let Some(Unique(v)) = s.next_element()? { values.push(v); }
+                Ok(Unique(V::Seq(values)))
+            }
+            fn visit_some<D:serde::Deserializer<'de>>(self,d:D) -> Result<Unique,D::Error> {
+                Ok(Unique(V::Option(Some(Box::new(Unique::deserialize(d)?.0)))))
+            }
+            fn visit_none<E>(self) -> Result<Unique,E> { Ok(Unique(V::Option(None))) }
+            fn visit_unit<E>(self) -> Result<Unique,E> { Ok(Unique(V::Unit)) }
+            fn visit_str<E>(self,v:&str) -> Result<Unique,E> { Ok(Unique(V::String(v.into()))) }
+            fn visit_char<E>(self,v:char) -> Result<Unique,E> { Ok(Unique(V::Char(v))) }
+            fn visit_bool<E>(self,v:bool) -> Result<Unique,E> { Ok(Unique(V::Bool(v))) }
+            fn visit_i64<E>(self,v:i64) -> Result<Unique,E> { Ok(Unique(V::Number(ron::value::Number::new(v)))) }
+            fn visit_u64<E>(self,v:u64) -> Result<Unique,E> { Ok(Unique(V::Number(ron::value::Number::new(v)))) }
+            fn visit_f64<E>(self,v:f64) -> Result<Unique,E> { Ok(Unique(V::Number(ron::value::Number::new(v)))) }
+        }
+        d.deserialize_any(Check)
+    }
+}
+
+fn unique_ron(bytes:&[u8]) -> Result<ron::Value,String> {
+    match ron::de::from_bytes::<Unique>(bytes) {
+        Ok(Unique(value)) => Ok(value),
+        Err(e) => match e.code {
+            ron::error::Error::Message(msg) => Err(msg),
+            _ => Err("설정 파일을 읽을 수 없어요. 원본을 확인해 주세요.".into()),
+        }
+    }
+}
+
+// The window stores some structures as RON strings so an older viewer can skip them.
+fn check_app_keys(raw:&str) -> Result<(),String> {
+    use ron::Value;
+    fn embedded(v:&Value) -> Result<(),String> {
+        match v {
+            Value::Option(Some(inner)) => embedded(inner)?,
+            Value::Seq(rows) => for row in rows { embedded(row)?; },
+            Value::String(text) => { unique_ron(text.as_bytes())?; }
+            _ => {}
+        }
+        Ok(())
+    }
+    if let Value::Map(fields) = unique_ron(raw.as_bytes())? {
+        for (key,value) in fields.iter() {
+            if matches!(key,Value::String(n) if matches!(n.as_str(),
+                "graph_layouts" | "graph_start" | "panel_places" | "graph_place" | "c3d_export")) {
+                embedded(value).map_err(|e| format!("{key:?} {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compare untyped RON before and after a window round trip. A typed decode
+/// alone silently skips newer fields, including fields inside saved objects.
+fn preserved(original: &str, encoded: &str, changed: &[&str]) -> Result<(), String> {
+    use ron::Value;
+    fn fields(text: &str) -> Result<ron::value::Map, String> {
+        match ron::from_str(text) {
+            Ok(Value::Map(map)) => Ok(map),
+            Ok(Value::Unit) => Ok(ron::value::Map::new()),
+            _ => Err("app.ron 항목을 대조하지 못했어요.".into()),
+        }
+    }
+    let after = fields(encoded)?;
+    for (key, value) in fields(original)?.iter() {
+        if matches!(key, Value::String(field) if changed.contains(&field.as_str())) { continue; }
+        if !after.iter().any(|(k, v)| k == key && v == value) {
+            return Err(format!("다시 읽으면 {key:?} 설정이 사라지거나 달라져요."));
+        }
+    }
+    Ok(())
+}
+
 impl Settings {
+    pub(crate) fn request_has_value(bytes:&[u8]) -> Result<bool,String> {
+        match serde_json::from_slice::<Unique>(bytes) {
+            Ok(Unique(ron::Value::Map(map))) => Ok(map.iter().any(|(k,_)| k == &ron::Value::String("value".into()))),
+            Err(e) if e.to_string().starts_with("중복") => Err(e.to_string()),
+            Err(e) => Err(format!("요청 파일 {}행 {}열을 확인해 주세요.",e.line(),e.column())),
+            _ => Err("요청 파일을 확인해 주세요.".into()),
+        }
+    }
+
+    /// Preserve geometry, egui state and other owners' keys. Never repair a damaged file here.
+    pub(crate) fn transaction(
+        path: &Path, changed: &[&str], save: bool,
+        change: impl FnOnce(&mut Self) -> Result<(serde_json::Value,bool), String>,
+        verify: impl FnOnce(&mut Self, &serde_json::Value) -> Result<(), String>,
+    ) -> Result<serde_json::Value, tak_core::cli_args::CommandError> {
+        use tak_core::cli_args::CommandError::{Failure, Argument};
+        let failed = || Failure("설정 파일을 읽거나 저장할 수 없어요. 원본을 확인해 주세요.".into());
+        let original = settings_bytes(path).map_err(|_| failed())?;
+        let mut storage: BTreeMap<String, String> = BTreeMap::new();
+        let mut settings = if let Some(bytes) = &original {
+            unique_ron(bytes).map_err(Failure)?;
+            storage = ron::de::from_bytes(bytes).map_err(|_| failed())?;
+            if let Some(raw) = storage.get(eframe::APP_KEY) { check_app_keys(raw).map_err(Failure)?; }
+            let decoded = crate::pictures::shot_output::decode_settings(bytes).map_err(|_| failed())?;
+            // Reads use the same tolerant decoder as the window.
+            *decoded
+        } else { Self::default() };
+        settings.migrate();
+        let write = !changed.is_empty();
+        if let Some(raw) = storage.get(eframe::APP_KEY).filter(|_| write) {
+            preserved(raw, &ron::to_string(&settings).map_err(|_| failed())?, &[])
+                .map_err(|msg| Failure(format!("{msg} 예전 설정이라면 지금 쓰는 뷰어를 한 번 열었다가 닫고 다시 해 주세요.")))?;
+        }
+        let (receipt,replay) = change(&mut settings).map_err(Argument)?;
+        if replay { return Ok(receipt); }
+        if write {
+            let mut encoded = MemoryStorage(None);
+            eframe::set_value(&mut encoded, eframe::APP_KEY, &settings);
+            let encoded = encoded.0.ok_or_else(failed)?;
+            if let Some(raw) = storage.get(eframe::APP_KEY) {
+                preserved(raw, &encoded, changed).map_err(Failure)?;
+            }
+            storage.insert(eframe::APP_KEY.into(), encoded);
+            let next = ron::to_string(&storage).map_err(|_| failed())?;
+            let mut loaded = crate::pictures::shot_output::decode_settings(next.as_bytes()).map_err(|_| failed())?;
+            loaded.migrate();
+            verify(&mut loaded, &receipt).map_err(Argument)?;
+            preserved(&storage[eframe::APP_KEY], &ron::to_string(&*loaded).map_err(|_| failed())?, &[]).map_err(Failure)?;
+            if !save { return Ok(receipt); }
+            use crate::platform::instances;
+            let root = path.parent().ok_or_else(failed)?;
+            fs::create_dir_all(root).map_err(|_| failed())?;
+            publish(path, next.as_bytes(), || {
+                let guard = instances::exclusive(Some(root)).map_err(io::Error::other)?;
+                if settings_bytes(path)? != original {
+                    return Err(io::Error::other("app.ron 파일이 바뀌었어요."));
+                }
+                if original.is_some() {
+                    if fs::metadata(path)?.permissions().readonly() {
+                        return Err(io::Error::other("app.ron 파일이 읽기 전용이에요."));
+                    }
+                    File::options().write(true).open(path)?;
+                }
+                Ok(guard)
+            }).map_err(|e| Failure(format!("app.ron 파일을 저장하지 못했어요. {e}")))?;
+            #[cfg(test)]
+            LATE_WINDOW.with_borrow(|file| if let Some(f) = file { f.lock().unwrap() });
+            if instances::check_windows(root).is_err() {
+                return Err(Failure(format!("저장했지만 창을 닫을 때 이전 설정으로 돌아갈 수 있어요. {receipt}")));
+            }
+        }
+        Ok(receipt)
+    }
+
     /// Start panels and the list divider fresh. Keep the editor split and other preferences.
     pub(super) fn reset_panels(&mut self, dock: &mut DockState<Pane>, hidden: &mut dock::Hidden) {
         let editor = dock::editor_layout(dock);

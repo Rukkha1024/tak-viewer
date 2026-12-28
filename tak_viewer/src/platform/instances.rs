@@ -171,7 +171,7 @@ pub fn register(dir: Option<&Path>, only: bool) -> io::Result<(Option<FileLock>,
     Ok((Some(FileLock(guard)), Some(register_entry(dir, true)?)))
 }
 
-/// Called only by the background Comment type worker.
+/// Shared by normal window startup and the background Comment type worker.
 pub(crate) fn shared_settings(root: &Path) -> Option<FileLock> {
     let file = maintenance_file(root).ok()?;
     let deadline = Instant::now() + Duration::from_millis(200);
@@ -253,6 +253,13 @@ pub(crate) fn exclusive(data: Option<&Path>) -> Result<FileLock, String> {
     let busy = "뷰어 창을 모두 닫고 다시 해 주세요.";
     let file = maintenance_file(&root).map_err(fail)?;
     let guard = FileLock::try_exclusive(file).map_err(|_| busy)?;
+    check_windows(&root)?;
+    Ok(guard)
+}
+
+pub(crate) fn check_windows(root: &Path) -> Result<(), String> {
+    let fail = |e: io::Error| format!("창 목록을 확인하지 못했어요. ({e})");
+    let busy = "뷰어 창을 모두 닫고 다시 해 주세요.";
     // Older windows hold only a PID lock. An unreadable entry is not proof
     // that the window has closed.
     let dir = root.join("windows");
@@ -265,7 +272,7 @@ pub(crate) fn exclusive(data: Option<&Path>) -> Result<FileLock, String> {
         let file = File::open(path).map_err(|_| busy)?;
         FileLock::try_exclusive(file).map_err(|_| busy)?;
     }
-    Ok(guard)
+    Ok(())
 }
 
 fn lock_entry(dir: &Path, pid: u32) -> io::Result<Registration> {

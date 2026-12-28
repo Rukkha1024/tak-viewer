@@ -97,6 +97,7 @@ fn main() -> eframe::Result<()> {
         Some("--activity-numbers") => std::process::exit(command::activity::run(&args[first + 1..])),
         Some("--body-numbers") => std::process::exit(command::frames::run(&args[first + 1..], true)),
         Some("--overlay-numbers") => std::process::exit(command::frames::run(&args[first + 1..], false)),
+        Some("--settings") => std::process::exit(command::settings::run(&args[first + 1..])),
         Some("--comment-types") => std::process::exit(command::types::run(&args[first + 1..])),
         Some("--numbers") => std::process::exit(tak_core::numbers_command::run(&args[first + 1..], workspace::literal_path)),
         Some("--list-takes") => {
@@ -510,6 +511,7 @@ fn usage() -> String {
         comment_command::USAGE,
         window_command::USAGE,
         tak_core::numbers_command::USAGE,
+        command::settings::USAGE,
         command::types::USAGE,
         command::frames::USAGE,
         command::activity::USAGE,
@@ -533,6 +535,31 @@ fn usage() -> String {
 fn cli_exit(code: i32, message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(code);
+}
+
+fn personal_guard(root: Option<&std::path::Path>, options: &eframe::NativeOptions) -> Option<platform::FileLock> {
+    // PID registration precedes this wait. Never change storage options on failure.
+    if !options.persist_window { return None; }
+    root.and_then(instances::shared_settings)
+}
+
+#[test]
+fn personal_window_keeps_storage() {
+    let root = tak_core::test_support::TempDir::new("window_guard");
+    let path = root.join("app.ron");
+    let options = eframe::NativeOptions { persistence_path: Some(path.clone()), persist_window: true, ..Default::default() };
+    let start = std::time::Instant::now();
+    let free = personal_guard(Some(&root), &options).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    drop(free);
+    let held = instances::exclusive(Some(&root)).unwrap();
+    assert!(personal_guard(Some(&root), &options).is_none());
+    assert!(options.persist_window && options.persistence_path.as_ref() == Some(&path));
+    drop(held);
+    std::fs::remove_file(root.join("maintenance.lock")).unwrap();
+    std::fs::create_dir(root.join("maintenance.lock")).unwrap();
+    assert!(personal_guard(Some(&root), &options).is_none());
+    assert!(options.persist_window && options.persistence_path == Some(path));
 }
 
 fn run_window(
@@ -591,6 +618,11 @@ fn run_window(
         },
         ..Default::default()
     };
+    // Hold through eframe's final geometry and app flush, also without PID registration.
+    let _personal_guard = if options.persist_window {
+        let root = data.as_ref().and_then(|d| instances::storage_dir(d.as_deref()));
+        personal_guard(root.as_deref(), &options)
+    } else { None };
     let settings = app::TakViewerApp::prepare_settings_copy(&mut options);
     let opened = eframe::run_native(
         "tak_viewer",
