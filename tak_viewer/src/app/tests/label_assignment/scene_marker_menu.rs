@@ -3,6 +3,7 @@ use eframe::egui::{Event, PointerButton, Pos2, Rect, Shape};
 use tak_core::edit::{EditDocument, PreparedInput, RawSample, RawTrack};
 
 mod save_during_edit;
+mod additional;
 #[cfg(all(test, feature = "private-tests"))]
 mod private_tests;
 

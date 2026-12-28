@@ -12,7 +12,7 @@ fn fixture() -> Take {
         }).collect();
     Take {
         path: "selectors.takm".into(), file_size: 0, metadata: vec![], frame_rate: 100.0,
-        start_frame: 0, end_frame: 0, trajectories, assets: vec![], label_groups: vec![],
+        start_frame: 0, end_frame: 0, trajectories, assets: vec![], label_groups: vec![], label_groups_unread: false,
         plates: vec![], analog: vec![], device_sampling: vec![], device_names: vec![], warnings: vec![],
     }
 }

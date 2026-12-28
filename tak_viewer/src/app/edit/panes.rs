@@ -206,6 +206,7 @@ impl TakViewerApp {
                         .map(|asset| format!("{} · Extra Markers", asset.name))
                         .unwrap_or_else(|| "Extra Markers".into()),
                     GroupKind::Unknown => "Unknown Membership".into(),
+                    GroupKind::LabelGroup => group.title.strip_suffix(" (LabelGroup)").unwrap_or(&group.title).to_owned(),
                     _ => crate::ui::panels::group_title(group, asset_uid),
                 },
                 collapsed: view.labels.collapsed.contains(&(id as usize)),
@@ -326,6 +327,7 @@ impl TakViewerApp {
         } else {
             None
         };
+        ui.labeling.sets_unread = data.take.label_groups_unread;
         ui.tools.selected_tracks = view.ordered_selection().into_iter()
             .filter_map(|index| data.markers.get(index))
             .map(|marker| TrackChoice { uid: marker.uid, name: marker.name.clone() })

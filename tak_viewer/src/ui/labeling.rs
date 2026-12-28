@@ -121,6 +121,7 @@ pub struct LabelingState {
     pub selected_labeled_count: usize,
     /// A caller-provided reason, e.g. a read-only document or a pending edit.
     pub blocked_reason: Option<String>,
+    pub sets_unread: bool,
 }
 
 impl Default for LabelingState {
@@ -154,6 +155,7 @@ impl Default for LabelingState {
             scroll_to_track: None,
             selected_labeled_count: 0,
             blocked_reason: None,
+            sets_unread: false,
         }
     }
 }
@@ -211,9 +213,29 @@ pub enum LabelingAction {
     /// Selection only: never arms or applies a QuickLabel target.
     SelectTracks { list: MarkerList, uid: Option<Uid>, gesture: SelectionGesture },
     LabelMarker(LabelKey),
+    AddAdditional { uid: Uid, anchor: egui::Pos2 },
     EditContextTrack { uid: Uid, unlabel: bool },
     Unlabel,
     RemoveMarker,
+}
+
+pub(crate) fn additional_button(
+    ui: &mut Ui,
+    multiple: bool,
+    unread: bool,
+    blocked: Option<&str>,
+) -> egui::Response {
+    let reason = if multiple {
+        Some("이름 없는 마커를 하나만 골라 주세요.")
+    } else if let Some(blocked) = blocked {
+        Some(blocked)
+    } else if unread {
+        Some("추가 마커 세트를 읽지 못한 파일이라 넣을 수 없어요.")
+    } else {
+        None
+    };
+    let button = ui.add_enabled(reason.is_none(), egui::Button::new("Add Additional…"));
+    if let Some(reason) = reason { button.on_disabled_hover_text(reason) } else { button }
 }
 
 // Adding an action also needs a source in cli-coverage.csv.
@@ -231,6 +253,7 @@ const _: fn(LabelingAction) = |action| match action {
     | LabelingAction::ToggleGroup { .. } | LabelingAction::StepLabel { .. }
     | LabelingAction::SelectLabel { .. } | LabelingAction::SelectUnlabeled { .. }
     | LabelingAction::SelectTracks { .. } | LabelingAction::LabelMarker { .. }
+    | LabelingAction::AddAdditional { .. }
     | LabelingAction::EditContextTrack { .. } | LabelingAction::Unlabel { .. }
     | LabelingAction::RemoveMarker { .. } => (),
 };
@@ -1327,6 +1350,14 @@ fn show_content(ui: &mut Ui, state: &LabelingState, reorder: Reorder, pane_width
                             }, widget_source(&resp, Via::List)));
                         }
                         if gesture.is_none() { resp.context_menu(|ui| {
+                            let multiple = row.selected && (state.selected_labeled_count != 0
+                                || state.unlabeled.iter().any(|other| other.selected && other.uid != row.uid));
+                            let add = additional_button(ui, multiple, state.sets_unread, state.blocked_reason.as_deref());
+                            if add.clicked() {
+                                let anchor = rect.left_center() - vec2(210.0, 38.0);
+                                action = Some((LabelingAction::AddAdditional { uid: row.uid, anchor }, widget_source(&add, Via::ContextMenu)));
+                                ui.close_menu();
+                            }
                             let remove = ui.add_enabled(state.blocked_reason.is_none(), egui::Button::new("Remove Marker"));
                             if let Some(reason) = state.blocked_reason.as_deref() {
                                 remove.on_disabled_hover_text(reason);

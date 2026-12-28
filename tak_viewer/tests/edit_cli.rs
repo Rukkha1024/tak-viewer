@@ -61,6 +61,78 @@ fn bundle_version_probe_skips_graphics_even_with_cpu_override() {
 }
 
 #[test]
+fn additional_creates_sets_then_selects_the_second_and_reports_named_points() {
+    let temp = TempDir::new("additional_sets_cli");
+    let dir = temp.as_path();
+    let source = dir.join("source.takm");
+    tak_core::takm::write(&mut fs::File::create(&source).unwrap(),
+        &tak_core::sample_tak::sample_additional_sets(&[]), "fixture.tak", "").unwrap();
+    let original = fs::read(&source).unwrap();
+    let rows = json!([
+        {"op":"add_additional","source":"Unlabeled 5009","name":"First","range":[0,9]},
+        {"op":"add_additional","source":"Unlabeled 5010","name":"Second","new_group":"Review"},
+        {"op":"add_additional","source":"Unlabeled 5009","name":"Third","group":2}
+    ]);
+    fs::write(dir.join("edits.json"), rows.to_string()).unwrap();
+    let receipt = run(dir, &["--edit","source.takm","--from","edits.json","--out","result.takm"]);
+    assert_eq!(receipt["verified"], true);
+    let after = snapshot(&dir.join("result.takm"));
+    let groups = after.definition_groups().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].name, "Additional");
+    assert_eq!(groups[1].name, "Review");
+    assert_ne!(groups[0].uid, groups[1].uid);
+    for (index, (set, slot, name, count)) in [(0,0,"First",10), (1,0,"Second",10), (1,1,"Third",330)].into_iter().enumerate() {
+        let definition = &receipt["rows"][index]["definition"];
+        assert_eq!(definition["set_created"], index < 2);
+        assert_eq!(definition["set_uid"], tak_core::tak::uid_hex(&groups[set].uid));
+        let track = after.tracks().find(|t| t.name == name).unwrap();
+        assert_eq!(track.samples.len(), count);
+        assert_eq!(track.label.unwrap(), tak_core::edit::LabelKey { parent: groups[set].uid, slot });
+    }
+    let summary = run(dir, &["--summary","result.takm","--xyz","Second","--frames","340:349","--json"]);
+    assert_eq!(summary[0]["markers"]["extra"], 3);
+    assert_eq!(summary[0]["xyz"]["trajectories"][0]["kind"], "other_parent");
+    let check = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(dir)
+        .args(["--check","source.takm","result.takm","--out","review","--no-pictures"]).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    let report: Value = serde_json::from_slice(&fs::read(dir.join("review/check.json")).unwrap()).unwrap();
+    assert_eq!(report["files"][1]["summary"]["markers"]["extra"], 3);
+    assert_eq!(fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn additional_marker_reopens_named_with_every_sample_across_the_gap() {
+    let temp = TempDir::new("additional_cli");
+    let dir = temp.as_path();
+    let source = dir.join("source.takm");
+    tak_core::takm::write(&mut fs::File::create(&source).unwrap(),
+        &tak_core::sample_tak::sample_tak_for_definitions(), "fixture.tak", "").unwrap();
+    let original = fs::read(&source).unwrap();
+    let rows = json!([
+        {"op":"delete_definition","target":"A"},
+        {"op":"add_additional","source":"A","name":"New","group":1,"frame":6,"forward":false}
+    ]);
+    fs::write(dir.join("edits.json"), rows.to_string()).unwrap();
+    let receipt = run(dir, &["--edit","source.takm","--from","edits.json","--out","result.takm"]);
+    assert_eq!(receipt["verified"], true);
+    assert_eq!(receipt["rows"][1]["changed_frames"], json!([[0,5],[7,12]]));
+    assert_eq!(fs::read(&source).unwrap(), original);
+    let before = snapshot(&source);
+    let after = snapshot(&dir.join("result.takm"));
+    let new = after.tracks().find(|t| t.name == "New").unwrap();
+    assert_eq!(new.samples, before.track(&[1;16]).unwrap().samples);
+    assert_eq!(after.label(&new.label.unwrap()).unwrap().name, "New");
+    for (frame, status) in [("5:5", "valid"), ("6:6", "absent")] {
+        let numbers = run(dir, &["--numbers", "result.takm", "--markers", "New", "--frames", frame]);
+        let marker = &numbers["markers"][0];
+        assert_eq!(marker["kind"], "other_parent");
+        assert_eq!(marker["sample_status"], status);
+        assert_eq!(marker["uid_hex"], tak_core::tak::uid_hex(&new.uid));
+    }
+}
+
+#[test]
 fn ordered_edits_match_every_surviving_sample() {
     let temp = TempDir::new("edit_cli");
     let dir = temp.as_path();

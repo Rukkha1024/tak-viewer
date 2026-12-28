@@ -122,6 +122,9 @@ impl TakViewerApp {
                 self.settings.labeling_link = link;
                 self.observe(true);
             }
+            LabelingAction::AddAdditional { uid, anchor } => {
+                self.begin_additional(slot, uid, anchor);
+            }
             LabelingAction::LabelMarker(target) => {
                 match label_marker_source(&self.views[slot]) {
                     Ok(source) => self.assign_point_label(ctx, slot, source, target, true),

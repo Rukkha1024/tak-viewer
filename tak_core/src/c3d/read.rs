@@ -79,7 +79,7 @@ fn without_markers(path: &Path, size: usize, nodes: &[u8], channels: &[u8], meta
     let mut warnings: Vec<String> = warning.into_iter().collect();
     Ok(Take {
         path: path.to_owned(), file_size: size as u64, frame_rate, start_frame, end_frame, trajectories: vec![],
-        assets: skeleton::read_assets(nodes, &[], &mut warnings), label_groups: vec![], plates: vec![], analog,
+        assets: skeleton::read_assets(nodes, &[], &mut warnings), label_groups: vec![], label_groups_unread: false, plates: vec![], analog,
         device_sampling: vec![], device_names: vec![], warnings, metadata,
     })
 }

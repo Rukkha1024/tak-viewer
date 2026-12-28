@@ -1244,6 +1244,7 @@ mod tests {
             trajectories: vec![],
             assets: vec![],
             label_groups: vec![],
+            label_groups_unread: false,
             plates: vec![ForcePlate { name: "P1".into(), corners: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]] }],
             analog: vec![device.clone(), device],
             device_sampling: vec![], device_names: vec![],
@@ -1289,7 +1290,7 @@ mod tests {
         for d in &mut manifest { for c in &mut d.channels { c.frames.clear(); c.values.clear(); } }
         let take = Take {
             path: "x.tak".into(), file_size: 0, metadata: vec![], frame_rate: 100.0,
-            start_frame: 0, end_frame: 2, trajectories: vec![], assets: vec![], label_groups: vec![],
+            start_frame: 0, end_frame: 2, trajectories: vec![], assets: vec![], label_groups: vec![], label_groups_unread: false,
             plates: vec![ForcePlate { name: "P1".into(), corners: [[0.0; 3]; 4] }],
             analog: manifest.clone(), device_sampling: vec![], device_names: vec![], warnings: vec![],
         };
@@ -1322,7 +1323,7 @@ mod tests {
     fn analog_test_take(channel: AnalogChannel, sampling: Option<DeviceSampling>) -> Take {
         Take {
             path: "fullrate.tak".into(), file_size: 0, metadata: vec![], frame_rate: 100.0,
-            start_frame: 100, end_frame: 103, trajectories: vec![], assets: vec![], label_groups: vec![],
+            start_frame: 100, end_frame: 103, trajectories: vec![], assets: vec![], label_groups: vec![], label_groups_unread: false,
             plates: vec![], analog: vec![AnalogDevice { channels: vec![channel] }],
             device_sampling: vec![sampling], device_names: vec![], warnings: vec![],
         }

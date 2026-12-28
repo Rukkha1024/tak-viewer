@@ -229,6 +229,8 @@ pub struct Take {
     pub trajectories: Vec<Trajectory>,
     pub assets: Vec<SkeletonAsset>,
     pub label_groups: Vec<LabelGroup>,
+    /// The file holds label groups that could not be read. label_groups is empty then.
+    pub label_groups_unread: bool,
     pub plates: Vec<ForcePlate>,
     pub analog: Vec<AnalogDevice>,
     /// Same device order as `analog`; None when the stored sampling cannot be proven.
@@ -438,10 +440,13 @@ pub(crate) fn decode_markers(
         .collect();
     let assets = skeleton::read_assets(nodes, &trajectories, &mut warnings);
     apply_lenient_memberships(nodes, &asset_set, &assets, &mut trajectories);
-    let label_groups = nodes::label_groups(nodes).unwrap_or_else(|e| {
-        warnings.push(format!("label groups not loaded: {e}"));
-        Vec::new()
-    });
+    let (label_groups, label_groups_unread) = match nodes::label_groups(nodes) {
+        Ok(groups) => (groups, false),
+        Err(e) => {
+            warnings.push(format!("label groups not loaded: {e}"));
+            (Vec::new(), true)
+        }
+    };
     let plates = match nodes::extract_plates(nodes) {
         Ok((plates, notes)) => {
             warnings.extend(notes.into_iter().map(|n| format!("plates: {n}")));
@@ -462,6 +467,7 @@ pub(crate) fn decode_markers(
         trajectories,
         assets,
         label_groups,
+        label_groups_unread,
         plates,
         analog: Vec::new(),
         device_sampling: Vec::new(),
@@ -611,5 +617,58 @@ mod tests {
         assert!(!ts[1].lenient_membership && !ts[2].lenient_membership);
         assert_eq!((ts[0].asset_uid, ts[0].slot, ts[0].parent_uid), (Some(asset), Some(1), Some(asset)));
         assert_eq!(ts[3].asset_uid, None);
+    }
+
+    fn malformed_label_groups_take() -> (Vec<u8>, Vec<u8>) {
+        let raw = crate::sample_tak::sample_tak_for_definitions();
+        let old = crate::sample_tak::definition_group(&[("Empty", 1), ("A", 2), ("B", 3)]);
+        let mut record = crate::sample_tak::definition_group(
+            &[("Empty", 1), ("A", 2), ("B", 3), ("C", 4), ("D", 5)],
+        );
+        // The display header and member count follow the label table: make the last label
+        // index and its member slot skip from 4 to 6.
+        let header = record
+            .windows(9)
+            .position(|w| w == &[1, 0, 0, 0, 0, 5, 0, 0, 0][..])
+            .unwrap();
+        record[header - 4..header].copy_from_slice(&6u32.to_le_bytes());
+        let slot = record.len() - 16;
+        record[slot..slot + 4].copy_from_slice(&6u32.to_le_bytes());
+        let c = container::Container::parse(&raw).unwrap();
+        let mut streams = Vec::new();
+        let mut nodes = Vec::new();
+        for (name, entry) in c.streams().unwrap() {
+            let mut bytes = c.read_stream(entry).unwrap();
+            if name == "Nodes.dat" {
+                assert_eq!(&bytes[5..5 + old.len()], old.as_slice());
+                bytes.splice(5..5 + old.len(), record.iter().copied());
+                nodes = bytes.clone();
+            }
+            streams.push((name, bytes));
+        }
+        let owned: Vec<(&str, Vec<u8>)> = streams.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        (crate::sample_tak::cfb(&owned), nodes)
+    }
+
+    #[test]
+    fn label_groups_unread_is_true_when_set_table_is_malformed() {
+        let (raw, nodes) = malformed_label_groups_take();
+        assert!(nodes::label_groups(&nodes).is_err());
+        let dir = crate::test_support::TempDir::new("label_groups_unread");
+        let path = dir.join("damaged.tak");
+        std::fs::write(&path, raw).unwrap();
+        let take = read_take(&path).unwrap();
+        assert!(take.label_groups.is_empty());
+        assert!(take.label_groups_unread);
+        for (name, raw, groups) in [
+            ("no_sets.tak", crate::sample_tak::sample_tak_for_label_walk(), 0),
+            ("normal.tak", crate::sample_tak::sample_tak_for_definitions(), 1),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, raw).unwrap();
+            let take = read_take(&path).unwrap();
+            assert_eq!(take.label_groups.len(), groups, "{name}");
+            assert!(!take.label_groups_unread, "{name}");
+        }
     }
 }

@@ -1,5 +1,14 @@
 # 변경 사항
 
+## v0.151.0 — 2026-12-28
+
+- Right-click one Unlabeled point in 3D or its row in Labeling. Choose Add Additional…, type the marker name and press Enter. The row also works during a gap.
+- With no set, Enter creates Additional. With one set, use it or pick New set…. With several, choose a set first. Give a new set its own name. Esc closes an open list or cancels the box.
+- Sets that read the same get a number in front, like 1 · Arms and 2 · Arms. Point at a long name to read all of it. The number is not saved.
+- Move the whole track or use the yellow range and arrows. Undo and redo the points, name and any new set together. Save to TAKM.
+- If the sets of a file cannot be read, the menu stays off and tells why.
+- In `--edit`, use `add_additional` with `group` for a set number starting at 1 or `new_group` for a new set name.
+
 ## v0.150.0 — 2026-12-28
 
 - Turn on Joint Bars and open its arrow in Anatomy. Choose Auto or 100, 200, 400, 800 or 1600 degrees/s. One choice covers every file and pane. The first setting is 800.

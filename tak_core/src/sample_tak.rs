@@ -262,16 +262,20 @@ pub(crate) fn definition_group(rows: &[(&str, u8)]) -> Vec<u8> {
 }
 
 fn definition_group_with_id(rows: &[(&str, u8)], parent: u8) -> Vec<u8> {
+    named_definition_group("Set", rows, parent)
+}
+
+fn named_definition_group(group: &str, rows: &[(&str, u8)], parent: u8) -> Vec<u8> {
     let mut b = b"\x0a\x00LabelGroup".to_vec();
     definition_text(
         &mut b,
-        r#"{"properties":[{"name":"NodeName","value":"Set"}]}"#,
+        &format!(r#"{{"properties":[{{"name":"NodeName","value":"{group}"}}]}}"#),
     );
     b.extend([0; 16]);
     b.push(8);
     b.extend([parent; 16]);
     b.extend([0; 4]);
-    definition_text(&mut b, "Set");
+    definition_text(&mut b, group);
     b.extend((rows.len() as u32).to_le_bytes());
     for (i, (name, _)) in rows.iter().enumerate() {
         definition_text(&mut b, name);
@@ -312,13 +316,21 @@ pub fn sample_duplicate_labels() -> Vec<u8> {
 }
 
 fn with_definitions(raw: Vec<u8>, rows: &[(&str, u8)]) -> Vec<u8> {
+    with_named_definitions(raw, "Set", rows)
+}
+
+fn with_named_definitions(raw: Vec<u8>, group: &str, rows: &[(&str, u8)]) -> Vec<u8> {
+    with_group_bytes(raw, named_definition_group(group, rows, 90), 1)
+}
+
+fn with_group_bytes(raw: Vec<u8>, groups: Vec<u8>, count: u8) -> Vec<u8> {
     let c = crate::tak::container::Container::parse(&raw).unwrap();
     let mut streams = Vec::new();
     for (name, entry) in c.streams().unwrap() {
         let mut bytes = c.read_stream(entry).unwrap();
         if name == "Nodes.dat" {
-            bytes[1] += 1;
-            bytes.splice(5..5, definition_group(rows));
+            bytes[1] += count;
+            bytes.splice(5..5, groups.iter().copied());
         }
         streams.push((name, bytes));
     }
@@ -576,6 +588,33 @@ pub fn sample_full_body_static() -> Vec<u8> {
 }
 
 fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Option<[f32; 3]>) -> Vec<u8> {
+    body_with_free(frames, extra, &["Unlabeled 001"], |name, frame| {
+        if name == "Unlabeled 001" { Some([1.5, 0.5, 1.5]) } else { at(name, frame) }
+    })
+}
+
+/// Disjoint elbow fragments, 340 + 10 frames. All coordinates synthetic.
+pub fn sample_additional_tracks() -> Vec<u8> {
+    sample_additional_sets(&["Additional"])
+}
+
+pub fn sample_additional_sets(names: &[&str]) -> Vec<u8> {
+    let raw = body_with_free(1000, &[], &["Unlabeled 5009", "Unlabeled 5010"], |name, frame| match name {
+        "Unlabeled 5009" => (frame < 340).then_some([0.33, 1.17, -0.02]),
+        "Unlabeled 5010" => (340..350).contains(&frame).then_some([0.33, 1.17, -0.02]),
+        _ => Some(standing_marker(name, 0.0)),
+    });
+    if names.is_empty() { return raw; }
+    let mut groups = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let rows: &[(&str, u8)] = if i == 0 { &[("LMKN", 1), ("LMML", 2), ("RMKN", 3), ("RMML", 4)] }
+            else { &[("LWRM", 1), ("RWRM", 2)] };
+        groups.extend(named_definition_group(name, rows, 90 + i as u8));
+    }
+    with_group_bytes(raw, groups, names.len() as u8)
+}
+
+fn body_with_free(frames: u32, extra: &[&'static str], free: &[&'static str], at: impl Fn(&str, u32) -> Option<[f32; 3]>) -> Vec<u8> {
     use crate::tak::{Constraint, SkeletonAsset, SkeletonModel};
     let profile = &crate::biomech::profile::PROFILES[0];
     let asset = SkeletonAsset {
@@ -596,7 +635,7 @@ fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Opti
         sticks: vec![],
         marker_colors: vec![],
     };
-    let count = (profile.slots.len() + extra.len() + 1) as u32;
+    let count = (profile.slots.len() + extra.len() + free.len()) as u32;
     let mut nodes = vec![2];
     nodes.extend((count + 1).to_le_bytes());
     nodes.extend(skeleton_node(&asset));
@@ -605,7 +644,7 @@ fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Opti
     // Name, slot, and whether the Skeleton owns it. An owned marker without a slot is an extra one.
     let tracks = profile.slots.iter().map(|&(slot, _, role)| (role.spec().id, slot as u32, true))
         .chain(extra.iter().map(|&name| (name, 0, true)))
-        .chain([("Unlabeled 001", 0, false)]);
+        .chain(free.iter().map(|&name| (name, 0, false)));
     for (index, (name, slot, owned)) in tracks.enumerate() {
         let uid = index as u8 + 100;
         let mut node = marker_node(name, uid);
@@ -616,7 +655,7 @@ fn full_body(frames: u32, extra: &[&'static str], at: impl Fn(&str, u32) -> Opti
         }
         nodes.extend(node);
         let samples: Vec<_> = (0..frames)
-            .filter_map(|f| Some((f, if owned { at(name, f)? } else { [1.5, 0.5, 1.5] })))
+            .filter_map(|f| Some((f, at(name, f)?)))
             .collect();
         channels.extend(TRANSLATION);
         channels.extend([uid; 16]);

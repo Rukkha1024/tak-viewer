@@ -7,12 +7,15 @@ use tak_core::edit::LabelKey;
 use tak_core::tak::Uid;
 use tak_core::view_data::{GroupKind, MarkerView, ViewData};
 
+mod additional;
+
 #[derive(Default)]
 pub(in crate::app) struct Menu {
     root: menu::MenuRootManager,
     owner: Option<(usize, usize)>,
     catalog: Option<Vec<CatalogRow>>,
     pending: Option<(usize, usize, Action, ActionSource)>,
+    additional: Option<additional::Draft>,
     drawn: bool,
     shot_hover: Option<Pos2>,
     shot_visible_since: Option<f64>,
@@ -20,25 +23,27 @@ pub(in crate::app) struct Menu {
 
 impl Menu {
     pub(in crate::app) fn is_open(&self) -> bool {
-        self.root.is_some()
+        self.root.is_some() || self.additional.is_some()
     }
 }
 
 enum Action {
     Label(LabelKey),
+    Additional(Uid, Pos2),
     Unlabel,
 }
 
 // Adding an action also needs a source in cli-coverage.csv.
 #[cfg(test)]
 const _: fn(Action) = |action| match action {
-    Action::Label { .. } | Action::Unlabel { .. } => (),
+    Action::Label { .. } | Action::Unlabel { .. } | Action::Additional { .. } => (),
 };
 
 struct Selection {
     count: usize,
     source: Option<Uid>,
     named: bool,
+    free: bool,
 }
 
 impl Selection {
@@ -56,6 +61,8 @@ impl Selection {
             count: selected.len(),
             source,
             named,
+            free: selected.iter().filter_map(|&i| data.markers.get(i))
+                .any(|m| super::is_free(m, data.groups[m.group].kind)),
         }
     }
 }
@@ -291,7 +298,7 @@ impl TakViewerApp {
         let shot = SHOT.get().copied().filter(|_| {
             slot == self.active && self.auto.as_ref().is_some_and(|auto| auto.stage >= 6)
         });
-        if picked.is_none() && shot.is_none() && !self.scene_marker_menu.is_open() {
+        if picked.is_none() && shot.is_none() && self.scene_marker_menu.root.is_none() {
             return;
         }
         let blocked = self.capture.is_some()
@@ -423,11 +430,26 @@ impl TakViewerApp {
                     .color(crate::ui::theme::TEXT_DIM)).extend());
             }
 
+            let mut additional = None;
+            if selection.free {
+                let blocked = if self.labeling_reorder {
+                    Some(crate::ui::labeling::LABEL_REORDER)
+                } else {
+                    (!can_edit).then_some("지금은 마커를 편집할 수 없어요.")
+                };
+                let add = crate::ui::labeling::additional_button(
+                    ui, selection.count != 1, data.take.label_groups_unread, blocked,
+                );
+                if let Some(uid) = selection.source.filter(|_| add.clicked()) {
+                    let anchor = ui.min_rect().min;
+                    additional = Some((Action::Additional(uid, anchor), widget_source(&add, Via::ContextMenu)));
+                }
+            }
             let action = if let Some((key, source)) = label.inner.flatten() {
                 Some((Action::Label(key), source))
             } else {
                 let response = ui.add_enabled(can_edit && selection.named, Button::new("Unlabel Marker(s)"));
-                response.clicked().then(|| (Action::Unlabel, widget_source(&response, Via::ContextMenu)))
+                additional.or_else(|| response.clicked().then(|| (Action::Unlabel, widget_source(&response, Via::ContextMenu))))
             };
             if let Some((action, source)) = action {
                 self.scene_marker_menu.pending = Some((slot, file_id, action, source));
@@ -467,6 +489,7 @@ impl TakViewerApp {
     }
 
     pub(in crate::app) fn apply_scene_marker_menu(&mut self, ctx: &egui::Context) {
+        self.draw_additional(ctx);
         if !std::mem::take(&mut self.scene_marker_menu.drawn) || !self.scene_marker_menu.is_open() {
             self.scene_marker_menu.root = menu::MenuRootManager::default();
             self.scene_marker_menu.catalog = None;
@@ -478,10 +501,15 @@ impl TakViewerApp {
             self.with_source(source, |app| {
                 app.log_menu("3D marker", match action {
                     Action::Label(..) => "Label Marker",
+                    Action::Additional(..) => "Add Additional…",
                     Action::Unlabel => "Unlabel Marker(s)",
                 });
                 match action {
                     Action::Label(key) => app.labeling_action(ctx, slot, crate::ui::labeling::LabelingAction::LabelMarker(key)),
+                    Action::Additional(uid, anchor) => {
+                        app.begin_additional(slot, uid, anchor);
+                        ctx.request_repaint();
+                    }
                     Action::Unlabel => app.unlabel_selected(ctx, slot),
                 }
             });

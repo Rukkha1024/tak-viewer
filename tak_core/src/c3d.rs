@@ -273,6 +273,12 @@ impl Source {
 
     /// Put the unsaved edits of the open document in place of the markers read from the file.
     pub fn apply(&mut self, edited: &DocumentSnapshot) {
+        // Unsaved sets qualify duplicate and asset-prefixed export names.
+        if let Ok(current) = edited.definition_groups() {
+            for old in &self.take.label_groups { self.assets.remove(&old.uid); }
+            self.assets.extend(current.iter().map(|g| (g.uid, g.name.clone())));
+            self.take.label_groups = current;
+        }
         let groups: HashSet<Uid> = self.take.assets.iter().map(|asset| asset.uid).collect();
         let mut old: HashMap<Uid, Trajectory> = self.take.trajectories.drain(..).map(|t| (t.uid, t)).collect();
         self.take.trajectories = edited.track_order().iter().filter_map(|uid| edited.track(uid)).map(|track| {

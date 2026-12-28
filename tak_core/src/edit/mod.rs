@@ -17,6 +17,7 @@ pub mod save;
 pub mod smooth;
 
 pub use document::{
+    validate_additional_name, validate_additional_set_name, validate_new_marker_name,
     AffectedFrames, DeclaredLabel, DefinitionEdit, DocumentId, DocumentInput, DocumentSnapshot, EditDocument,
     EditError, EditPatch, EditResult, EditSelection, LabelKey, PreparedInput, RawSample, RawTrack, RecordBytes,
     Revision, StreamRef, TrackChange, LeftOut, left_out_text,

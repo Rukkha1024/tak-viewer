@@ -95,6 +95,7 @@ fn take(name: &str, count: u32, trajectories: Vec<Trajectory>) -> Take {
         trajectories,
         assets: vec![fixture_asset(&PROFILES[0])],
         label_groups: Vec::new(),
+        label_groups_unread: false,
         plates: Vec::new(),
         analog: Vec::new(),
         device_sampling: Vec::new(),

@@ -479,11 +479,15 @@ fn project(row: &mut Value, owner: &str) {
     if let Some(mut request) = request {
         let scope = request.get_mut("scope").map(Value::take);
         let name = request.pointer_mut("/settings/name").map(Value::take);
+        let set = request.pointer_mut("/settings/new_set").map(Value::take);
         filter(&mut request, "", owner);
         if request.is_object() {
             if let Some(scope) = scope { request["scope"] = scope; }
-            if request["method"] == "rename" {
+            if matches!(request["method"].as_str(), Some("rename" | "add_additional")) {
                 if let Some(name) = name { request["settings"]["name"] = name; }
+            }
+            if request["method"] == "add_additional" {
+                if let Some(Value::String(set)) = set { request["settings"]["new_set"] = set.into(); }
             }
         }
         details["request"] = request;
@@ -836,6 +840,17 @@ fn flow_private_graph_deltas_and_picks() {
     project(&mut pick,"owner");
     assert!(!pick.to_string().contains("secret"));
     assert_eq!(pick["details"]["data"]["parts"][0]["data"]["change"]["after"],json!({"markers":[null,null]}));
+}
+
+#[test]
+fn additional_name_belongs_only_to_its_recording() {
+    for owner in ["take", "other"] {
+        let mut row = json!({"kind":"edit_request","details":{"context":{"file":"take"},
+            "request":{"method":"add_additional","settings":{"name":"새점","new_set":"새세트"}}}});
+        project(&mut row, owner);
+        assert_eq!(row.to_string().contains("새점"), owner == "take");
+        assert_eq!(row.to_string().contains("새세트"), owner == "take");
+    }
 }
 
 #[test]

@@ -197,6 +197,7 @@ fn label(row: &Value, kind: &str) -> String {
         "edit_request" => match d["request"]["method"].as_str() {
             Some("delete") if d["request"]["scope"] == "definition" => "Delete a marker name",
             Some("rename") => "Rename a marker",
+            Some("add_additional") => "Add an additional marker",
             Some("move") => "Move a marker name",
             Some("delete") => "Delete markers",
             Some("unlabel") => "Remove marker labels",

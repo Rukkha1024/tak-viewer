@@ -1115,6 +1115,7 @@ pub(crate) fn sample_take(path: &str, names: &[&str]) -> tak_core::tak::Take {
         trajectories,
         assets: vec![],
         label_groups: vec![],
+        label_groups_unread: false,
         plates: vec![],
         analog: vec![],
         warnings: vec![],

@@ -2,6 +2,9 @@ use super::*;
 use crate::edit::{DefinitionEdit::*, EditDocument, EditSelection, LabelKey};
 use crate::test_support::TempDir;
 
+mod additional;
+mod additional_cut;
+
 #[cfg(all(test, feature = "private-tests"))]
 mod private_tests;
 
@@ -14,6 +17,54 @@ fn key(slot: i32) -> LabelKey {
 }
 
 use crate::sample_tak::definition_group as group;
+
+fn check_additional_outputs(path: &Path, snapshot: &DocumentSnapshot, name: &str) {
+    use crate::view_data::{ColorSource, ViewData};
+    let view = ViewData::rebuild_edited(tak::read_take(path).unwrap(), snapshot).unwrap();
+    let marker = view.markers.iter().find(|m| m.name == name).unwrap();
+    let samples = &snapshot.track(&marker.uid).unwrap().samples;
+    assert_eq!(marker.kind, tak::MarkerKind::OtherParent);
+    assert_eq!(marker.color, ColorSource::File([101., 212., 239.].map(|v| v / 255.)));
+    assert_eq!(marker.n_samples, samples.len());
+    assert!(marker.fill_pct > 0.0 && !marker.segments.is_empty());
+    for sample in samples.iter() {
+        assert!(marker.present(i64::from(sample.frame())));
+    }
+
+    let mut export = crate::c3d::Source::read(path).unwrap();
+    export.apply(snapshot);
+    let mut bytes = Vec::new();
+    export.write(&crate::c3d::Options { unlabeled: false, ..Default::default() }, &mut bytes).unwrap();
+    assert!(bytes.windows(name.len()).any(|w| w == name.as_bytes()));
+    let parent = marker.parent.unwrap();
+    let sets = snapshot.definition_groups().unwrap();
+    let group = sets.iter().find(|g| g.uid == parent).unwrap();
+    assert!(export.take().label_groups.iter().any(|g| g.uid == parent && g.name == group.name));
+    if group.name.is_ascii() {
+        let mut qualified = Vec::new();
+        export.write(&crate::c3d::Options { unlabeled: false,
+            names: crate::c3d::NameSyntax::AssetColonMarker, ..Default::default() }, &mut qualified).unwrap();
+        let expected = format!("{}:{name}", group.name);
+        assert!(qualified.windows(expected.len()).any(|w| w == expected.as_bytes()));
+    }
+
+    let source = source_data(path).unwrap();
+    let stream = |key: &str| -> std::sync::Arc<[u8]> {
+        source.streams.iter().find(|s| s.name == key).unwrap().bytes.as_slice().into()
+    };
+    let mut remote = crate::remote::RemoteEditStreams {
+        nodes: stream("Nodes.dat"), channels: stream("Channels.dat"), metadata: stream("MetaData.dat"),
+    };
+    let (nodes, channels) = remote.serialize(snapshot).unwrap();
+    remote.nodes = nodes.into();
+    remote.channels = channels.into();
+    let (_, take) = remote.prepare(path, source.streams.iter().map(|s| s.bytes.len()).sum()).unwrap();
+    let loaded = ViewData::build(take);
+    let row = loaded.markers.iter().find(|m| m.uid == marker.uid).unwrap();
+    assert_eq!(row.name, name);
+    assert_eq!((row.color, row.fill_pct, row.slot), (marker.color, marker.fill_pct, marker.slot));
+    assert_eq!(&*row.segments, &*marker.segments);
+}
 
 fn fixture(dir: &Path) -> PathBuf {
     let data = crate::sample_tak::sample_tak_for_definitions();

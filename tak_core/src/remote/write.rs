@@ -12,13 +12,25 @@ pub struct RemoteEditStreams {
 }
 impl RemoteEditStreams {
     pub fn prepare(&self, path: &Path, file_size: usize) -> Result<(edit::PreparedInput, tak::Take)> {
+        self.prepare_parts(path, file_size, &self.nodes, &self.channels)
+    }
+    fn prepare_parts(&self, path: &Path, file_size: usize, nodes: &[u8], channels: &[u8])
+        -> Result<(edit::PreparedInput, tak::Take)>
+    {
         let streams = ["Nodes.dat", "Channels.dat", "MetaData.dat"].into_iter().enumerate()
             .map(|(index, name)| edit::StreamRef { index, name: name.into() }).collect();
-        edit::PreparedInput::read_from_streams(path, file_size, &self.nodes, &self.channels, &self.metadata, streams)
+        edit::PreparedInput::read_from_streams(path, file_size, nodes, channels, &self.metadata, streams)
             .map_err(|e| e.to_string())
     }
     pub fn serialize(&self, snapshot: &edit::DocumentSnapshot) -> Result<(Vec<u8>, Vec<u8>)> {
-        edit::save::serialize_markers(snapshot, &self.nodes, &self.channels).map_err(|e| e.to_string())
+        let (nodes, channels) = edit::save::serialize_markers(snapshot, &self.nodes, &self.channels)
+            .map_err(|e| e.to_string())?;
+        if snapshot.definition_prefix().is_some() || nodes.get(..5) != self.nodes.get(..5) {
+            let size = nodes.len() + channels.len() + self.metadata.len();
+            let (parsed, _) = self.prepare_parts(Path::new("remote.takm"), size, &nodes, &channels)?;
+            parsed.verify_saved_markers(snapshot).map_err(|e| e.to_string())?;
+        }
+        Ok((nodes, channels))
     }
 }
 

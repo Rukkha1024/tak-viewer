@@ -17,6 +17,7 @@ const fn key(slot: i32) -> LabelKey {
     LabelKey { parent: [90; 16], slot }
 }
 
+mod additional_shots;
 mod scene_marker_menu;
 mod quicklabel_mode;
 mod panel_undo;

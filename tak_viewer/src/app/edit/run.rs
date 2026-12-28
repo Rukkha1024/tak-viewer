@@ -25,6 +25,7 @@ pub(super) enum MarkerCommand {
     Definition { key: LabelKey, action: DefinitionEdit, selection: EditSelection },
     Merge { up: bool, upper: Uid, range: Option<(u32, u32)>, selection: EditSelection },
     Label { request: LabelRequest, keep_armed: bool },
+    Additional { request: LabelRequest, name: String, new_set: Option<String> },
     Unlabel(UnlabelRequest),
     Delete(DeleteRequest),
     Fill {
@@ -47,13 +48,14 @@ pub(super) enum MarkerCommand {
 #[cfg(test)]
 const _: fn(MarkerCommand) = |action| match action {
     MarkerCommand::Definition { .. } | MarkerCommand::Merge { .. } | MarkerCommand::Label { .. }
+    | MarkerCommand::Additional { .. }
     | MarkerCommand::Unlabel { .. } | MarkerCommand::Delete { .. } | MarkerCommand::Fill { .. }
     | MarkerCommand::Smooth { .. } => (),
 };
 impl MarkerCommand {
     pub(super) fn selection(&self) -> &EditSelection {
         match self {
-            Self::Label { request, .. } => &request.selection,
+            Self::Label { request, .. } | Self::Additional { request, .. } => &request.selection,
             Self::Unlabel(r) => &r.selection,
             Self::Delete(r) => &r.selection,
             Self::Definition { selection, .. } => selection,
@@ -151,6 +153,12 @@ pub(super) fn run_marker_command(
         MarkerCommand::Delete(request) => {
             let outcome = delete_samples(snapshot, &request).map_err(edit_error)?;
             Ok((outcome.patch, outcome.result.message, String::new()))
+        }
+        MarkerCommand::Additional { request, name, new_set } => {
+            let patch = LabelEditor::with_creation_streams(&session.creation)
+                .add_additional_in(snapshot, &request, &name, new_set.as_deref()).map_err(edit_error)?;
+            let message = patch.result.message.clone();
+            Ok((Some(patch), message, String::new()))
         }
         MarkerCommand::Label { request, keep_armed } => {
             let mut outcome = LabelEditor::with_creation_streams(&session.creation)
@@ -388,7 +396,7 @@ impl TakViewerApp {
         let (command, ticket) = Dispatch::new(self, slot, command);
         self.sync_marker_command_view(slot);
         let now = ctx.input(|i| i.time);
-        let is_label = matches!(*command, MarkerCommand::Label { .. });
+        let is_label = matches!(*command, MarkerCommand::Label { .. } | MarkerCommand::Additional { .. });
         let benchmark = self.edit_benchmark.as_ref().filter(|_| {
             matches!(*command, MarkerCommand::Fill { .. }) && self.edit_benchmark_view(slot)
         });
@@ -763,6 +771,10 @@ impl TakViewerApp {
                         let changed = done.patch.is_some();
                         let proof = done.patch.as_ref().filter(|_| self.action_log.on()).map(|p| (p.changes.clone(), p.after_snapshot()));
                         if let Some(patch) = done.patch {
+                            let added = patch.selection_after.armed_label.filter(|key| {
+                                retained_selection.is_none() && patch.before_snapshot().label(key).is_none()
+                                    && patch.after_snapshot().label(key).is_some()
+                            });
                             mark(self.edit_bench_timing(slot), Stamp::CommitStart);
                             let patch = Arc::new(patch);
                             let committed = if let Some(ticket) = self.marker_ui[slot].edit_ticket.clone() {
@@ -784,6 +796,9 @@ impl TakViewerApp {
                                             self.takm_note =
                                                 Some((edit_error(error), ctx.input(|i| i.time)));
                                             continue;
+                                        }
+                                        if let Some(target) = added {
+                                            self.reveal_additional(slot, target);
                                         }
                                         mark(self.edit_bench_timing(slot), Stamp::PublishEnd);
                                     }

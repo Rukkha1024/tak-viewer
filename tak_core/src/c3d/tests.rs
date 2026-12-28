@@ -464,7 +464,7 @@ pub(super) fn source(devices: Vec<(AnalogDevice, Device)>) -> Source {
     let (analog, devices): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
     Source { devices, subjects: vec![], assets: HashMap::from([(ASSET, "Subject".into())]), take: Take { path: "a.tak".into(), file_size: 0, metadata: vec![], frame_rate: 100.0, start_frame: 10, end_frame: 12,
         trajectories: vec![marker(1, "LASI", true, &[(10, [1.0, 2.0, 3.0]), (12, [4.0, 5.0, 6.0])]), marker(2, "Unlabeled_7", false, &[(11, [7.0, 8.0, 9.0])]), marker(3, "Never", true, &[])],
-        assets: vec![asset(ASSET, "Subject")], label_groups: vec![], plates: vec![], analog,
+        assets: vec![asset(ASSET, "Subject")], label_groups: vec![], label_groups_unread: false, plates: vec![], analog,
         device_sampling: vec![], device_names: vec![], warnings: vec![] } }
 }
 

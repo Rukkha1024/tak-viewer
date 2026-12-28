@@ -9,6 +9,10 @@ enum Direction { Up, Down }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    AddAdditional {
+        source: TrackRef, name: String, group: Option<usize>, new_group: Option<String>, range: Option<[u32; 2]>,
+        frame: Option<u32>, backward: Option<bool>, forward: Option<bool>,
+    },
     Assign {
         source: TrackRef, target: TrackRef, range: Option<[u32; 2]>, frame: Option<u32>,
         backward: Option<bool>, forward: Option<bool>, fragment: Option<bool>,
@@ -29,7 +33,7 @@ enum Action {
 // Adding an action also needs a source in cli-coverage.csv.
 #[cfg(test)]
 const _: fn(Action) = |action| match action {
-    Action::Assign { .. } | Action::Unlabel { .. } | Action::Merge { .. } | Action::Exchange { .. }
+    Action::AddAdditional { .. } | Action::Assign { .. } | Action::Unlabel { .. } | Action::Merge { .. } | Action::Exchange { .. }
     | Action::Move { .. } | Action::Rename { .. } | Action::DeleteDefinition { .. } => (),
 };
 
@@ -120,6 +124,16 @@ fn definition(
     Ok(patch)
 }
 
+fn additional_group(groups: &[crate::tak::LabelGroup], number: Option<usize>) -> Result<&crate::tak::LabelGroup, String> {
+    match (number, groups) {
+        (_, []) => Err("추가 마커를 넣을 그룹이 없어요.".into()),
+        (None, [only]) => Ok(only),
+        (None, _) => Err("그룹이 여러 개예요. group 번호를 입력해 주세요.".into()),
+        (Some(n), sets) => n.checked_sub(1).and_then(|i| sets.get(i))
+            .ok_or_else(|| "그룹 번호를 1부터 확인해 주세요.".into()),
+    }
+}
+
 pub(super) fn prepare(
     s: &DocumentSnapshot, row: Value, report: &mut Report, streams: &CreationStreams, unit_scale: f32,
 ) -> Result<Option<EditPatch>, String> {
@@ -142,7 +156,24 @@ pub(super) fn prepare(
         Action::Rename { target, name } => return definition(s, report, target, DefinitionEdit::Rename(name)),
         Action::DeleteDefinition { target } => return definition(s, report, target, DefinitionEdit::Delete),
         _ => {
+            let mut addition = None;
             let (selection, target, bounds, frame, backward, forward, fragment, gap, spike) = match action {
+                Action::AddAdditional { source, name, group, new_group, range, frame, backward, forward } => {
+                    let groups = s.definition_groups().map_err(|_| "추가 마커 세트를 읽지 못한 파일이라 넣을 수 없어요.")?;
+                    let (key, set, create) = match (group, new_group) {
+                        (Some(_), Some(_)) => return Err("group과 new_group 중 하나만 입력해 주세요.".into()),
+                        (None, Some(title)) => (LabelKey { parent: [0;16], slot: 0 }, title, true),
+                        (None, None) if groups.is_empty() =>
+                            (LabelKey { parent: [0;16], slot: 0 }, "Additional".into(), true),
+                        (number, None) => {
+                            let set = additional_group(&groups, number)?;
+                            let key = LabelKey { parent: set.uid, slot: set.labels.len() as i32 };
+                            (key, set.name.clone(), false)
+                        }
+                    };
+                    addition = Some((key, set, name, create));
+                    (select(s, report, &[source])?, Some(key), range, frame, backward, forward, Some(false), None, None)
+                }
                 Action::Assign { source, target, range, frame, backward, forward, fragment, max_gap, max_spike_mm } =>
                     (select(s, report, &[source])?, Some(label_key(s, report, &target)?),
                         range, frame, backward, forward, fragment, max_gap, max_spike_mm),
@@ -171,6 +202,16 @@ pub(super) fn prepare(
             });
             range(s, Some([current_frame, current_frame]))?;
             report.frame = Some(current_frame);
+            if let Some((target, set, name, create)) = addition {
+                let patch = editor.add_additional_in(s, &LabelRequest {
+                    source, target, current_frame, scope, backward, forward,
+                    increment: false, visible_labels: Vec::new(), selection,
+                }, &name, create.then_some(set.as_str())).map_err(|e| e.to_string())?;
+                let key = patch.selection_after.armed_label.ok_or("새 마커를 찾을 수 없어요.")?;
+                report.definition = Some(json!({"set":set, "set_uid":uid_hex(&key.parent),
+                    "set_created":create,"before":null, "after":{"name":name,"index":key.slot}}));
+                return Ok(Some(patch));
+            }
             let has_anchor = |uid: &Uid| {
                 let present = s.track(uid).is_some_and(|t|
                     t.samples.binary_search_by_key(&current_frame, |p| p.frame()).is_ok());
@@ -274,6 +315,57 @@ mod tests {
 
     fn run(s: &DocumentSnapshot, streams: &CreationStreams, row: Value) -> EditPatch {
         prepare(s, row, &mut Report::default(), streams, 1.0).unwrap().unwrap()
+    }
+
+    #[test]
+    fn additional_group_requires_a_number_for_multiple_groups_even_with_identical_names() {
+        let (doc, _) = fixture();
+        let mut groups = doc.snapshot().definition_groups().unwrap();
+        assert!(additional_group(&[], None).is_err());
+        let mut second = groups[0].clone();
+        second.uid = [91;16];
+        groups.push(second);
+        assert!(additional_group(&groups, None).is_err());
+        assert_eq!(additional_group(&groups, Some(2)).unwrap().uid, [91;16]);
+    }
+
+    #[test]
+    fn additional_invalid_set_choices_leave_the_whole_batch_untouched() {
+        let (mut doc, streams) = fixture();
+        let original = doc.revision();
+        for (name, group) in [("", None), (" ", None), ("bad\nname", None), ("Set", None), ("New", Some(1))] {
+            let mut row = json!({"op":"add_additional","source":"A","name":"Point","new_group":name});
+            if let Some(n) = group { row["group"] = json!(n); }
+            let rows = json!([{"op":"delete_definition","target":"A"}, row]).to_string();
+            let error = apply_rows(&mut doc, rows.as_bytes(), &streams, 1.0).unwrap_err();
+            assert!(error.contains("2행"), "{error}");
+            assert_eq!(doc.revision(), original);
+        }
+    }
+
+    #[test]
+    fn additional_appends_in_one_group_and_accepts_a_missing_reference() {
+        let (mut doc, streams) = fixture();
+        let release = json!({"op":"delete_definition","target":"A"});
+        let mut add = json!({"op":"add_additional","source":{"uid":uid_hex(&[1;16])},
+            "name":"New","range":[4,8],"frame":6,"backward":false});
+        for group in [json!(0), json!(2), Value::Null] {
+            add["group"] = group;
+            let original = doc.revision();
+            let rows = json!([release, add]).to_string();
+            assert!(apply_rows(&mut doc, rows.as_bytes(), &streams, 1.0).unwrap_err().contains("2행"));
+            assert_eq!(doc.revision(), original);
+        }
+        add.as_object_mut().unwrap().remove("group");
+        let rows = json!([release, add]).to_string();
+        let receipt = apply_rows(&mut doc, rows.as_bytes(), &streams, 1.0).unwrap();
+        assert_eq!(receipt[1]["definition"], json!({"set":"Set","set_uid":uid_hex(&[90;16]),"set_created":false,
+            "before":null,"after":{"name":"New","index":2}}));
+        assert_eq!(receipt[1]["frame"], 6);
+        assert_eq!(receipt[1]["changed_frames"], json!([[7,8]]));
+        let snapshot = doc.snapshot();
+        let track = snapshot.tracks().find(|t| t.name == "New").unwrap();
+        assert_eq!(track.samples.iter().map(|p| p.frame()).collect::<Vec<_>>(), [7,8]);
     }
 
     #[test]
@@ -436,5 +528,58 @@ mod tests {
         assert_eq!(patch.changes, window.changes);
         let merged = run(&s, &streams, json!({"op":"merge","direction":"down","tracks":["B","A"],"range":[4,4]}));
         assert_eq!(merged.changes, window.changes);
+    }
+
+    fn malformed_label_groups_take() -> Vec<u8> {
+        let raw = crate::sample_tak::sample_tak_for_definitions();
+        let old = crate::sample_tak::definition_group(&[("Empty", 1), ("A", 2), ("B", 3)]);
+        let mut record = crate::sample_tak::definition_group(
+            &[("Empty", 1), ("A", 2), ("B", 3), ("C", 4), ("D", 5)],
+        );
+        // The display header and member count follow the label table: make the last label
+        // index and its member slot skip from 4 to 6.
+        let header = record
+            .windows(9)
+            .position(|w| w == &[1, 0, 0, 0, 0, 5, 0, 0, 0][..])
+            .unwrap();
+        record[header - 4..header].copy_from_slice(&6u32.to_le_bytes());
+        let slot = record.len() - 16;
+        record[slot..slot + 4].copy_from_slice(&6u32.to_le_bytes());
+        let c = crate::tak::container::Container::parse(&raw).unwrap();
+        let mut streams = Vec::new();
+        for (name, entry) in c.streams().unwrap() {
+            let mut bytes = c.read_stream(entry).unwrap();
+            if name == "Nodes.dat" {
+                assert_eq!(&bytes[5..5 + old.len()], old.as_slice());
+                bytes.splice(5..5 + old.len(), record.iter().copied());
+            }
+            streams.push((name, bytes));
+        }
+        let owned: Vec<(&str, Vec<u8>)> = streams.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        crate::sample_tak::cfb(&owned)
+    }
+
+    fn malformed_fixture() -> (EditDocument, CreationStreams) {
+        let dir = crate::test_support::TempDir::new("batch_labels_unread");
+        let path = dir.join("damaged.takm");
+        let mut file = std::fs::File::create(&path).unwrap();
+        crate::takm::write(&mut file, &malformed_label_groups_take(), "fixture.tak", "").unwrap();
+        drop(file);
+        let (input, take) = PreparedInput::read_from_path(&path).unwrap();
+        assert!(take.label_groups.is_empty());
+        let streams = CreationStreams::read_from_path(&path).unwrap();
+        let mut doc = EditDocument::unloaded(path);
+        doc.install_prepared(doc.revision(), input).unwrap();
+        (doc, streams)
+    }
+
+    #[test]
+    fn add_additional_refuses_label_groups_unread() {
+        let (mut doc, streams) = malformed_fixture();
+        let original = doc.revision();
+        let rows = json!([{"op":"add_additional","source":"A","name":"Point"}]).to_string();
+        let error = apply_rows(&mut doc, rows.as_bytes(), &streams, 1.0).unwrap_err();
+        assert!(error.contains("추가 마커 세트를 읽지 못한 파일이라 넣을 수 없어요."), "{error}");
+        assert_eq!(doc.revision(), original);
     }
 }

@@ -564,6 +564,7 @@ mod tests {
             trajectories: vec![trajectory],
             assets: vec![],
             label_groups: vec![],
+            label_groups_unread: false,
             plates: vec![],
             analog: vec![],
             device_sampling: vec![],

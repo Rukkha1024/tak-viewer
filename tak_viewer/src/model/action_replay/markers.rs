@@ -164,8 +164,29 @@ fn z4_result_identity() {
     assert_ne!(empty("A"),empty("B"));
 }
 
+// Keep name order and exact RGB bits even when the recording is opened
+// against a file saved before or after a definition change.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct GroupRow(
+    pub Uid, pub Vec<(String, u32)>, pub Vec<(u32, [u32; 3])>,
+    // Earlier recordings could only edit existing groups. Read their name from the take.
+    #[serde(default)] pub Option<String>,
+);
+pub(crate) type GroupRows = Vec<GroupRow>;
+
+fn groups(snapshot: &tak_core::edit::DocumentSnapshot) -> Option<GroupRows> {
+    Some(snapshot.definition_groups().ok()?.into_iter().map(|g| GroupRow(
+        g.uid, g.labels, g.member_rgb.into_iter().map(|(slot, rgb)| (slot, rgb.map(f32::to_bits))).collect(),
+        Some(g.name),
+    )).collect())
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_groups: Option<GroupRows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<GroupRows>,
     #[serde(default)]
     pub labels: Labels,
     pub doc: usize,
@@ -248,7 +269,11 @@ impl Archive {
             self.used += cost;
             stored.extend(images.keys().cloned());
         }
-        json!({"doc":doc,"start":start,"delta":delta,"images":images,"omitted":omitted,"labels":labels(&to)})
+        let after = labels(&to);
+        let mut row = json!({"doc":doc,"start":start,"delta":delta,"images":images,"omitted":omitted,"labels":after});
+        if first { row["start_groups"] = json!(groups(&from)); }
+        if labels(&from) != after { row["groups"] = json!(groups(&to)); }
+        row
     }
 }
 

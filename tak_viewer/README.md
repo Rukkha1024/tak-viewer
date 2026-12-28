@@ -442,6 +442,16 @@ Read one TAK or TAKM, or use `--edit FILE.c3d --from EDITS.json --out NEW.c3d` f
 [{"op":"delete","tracks":["A"],"range":[1,2]}]
 ```
 
+To create an Additional marker from an Unlabeled track, use the same command with this array.
+Count entries in [`--dump` output](../docs/cli-outputs.md#reader-dump) under `label_groups` from 1.
+Replace `"group":2` with `"new_group":"Review"` to create a new set even beside existing sets.
+Omit both to use the only set or create `Additional` when none exists. Several sets require a choice.
+Without `range`, move the whole track. Within `range`, use `frame`, `backward` and `forward` to limit the move. The reference frame may be empty.
+
+```json
+[{"op":"add_additional","source":"Unlabeled 5009","name":"LMEL","group":2}]
+```
+
 Check the JSON receipt on stdout. Omit `--dry-run` to save once. Use a new name outside repo input. A bad row stops the whole list before save. [Operations, track names and IDs, receipt and exits](../docs/cli-outputs.md#marker-edits)
 
 ### Save Motive C3D

@@ -95,6 +95,7 @@ Supply `range` as exactly two unsigned integer frames.
 | op | Required fields | Optional fields and defaults |
 |---|---|---|
 | `assign` | `source`, `target` (existing label or unique empty declaration) | Label options below |
+| `add_additional` | `source` (one Unlabeled track), `name` | `group` (1-based position in `label_groups`) or `new_group` (new set name), `range`, `frame`, `backward`, `forward` |
 | `unlabel` | `tracks` array | Label options below |
 | `merge` | `tracks` pair, `direction` = `up` or `down` | `range`, default whole take. Document order, named above unnamed. Destination keeps overlaps |
 | `exchange` | `tracks` pair | `range`, default whole take. Swap points and gaps, keep identities |
@@ -111,7 +112,13 @@ Explicit `range` takes priority. Assigning a name to a free point spans its whol
 Named sources and unlabel use fragments unless `fragment` is false. Direction limits still apply.
 Assign and unlabel receipts give the effective `frame`. The window uses the current frame.
 Pass that frame explicitly to match its choice of fragment and direction.
-For a missing reference point, skip that track and report the single frame.
+For assign and unlabel, skip a missing reference point and report the single frame.
+For `add_additional`, create or select a LabelGroup, append the definition and move points in one step.
+Omit both choices to create `Additional` when no set exists or to use the only set.
+With several sets, specify one choice. Supplying both always fails.
+The receipt gives `definition.set_created` and the resulting `set` and `set_uid`.
+Without `range`, move the whole track. With `range`, apply direction limits at `frame` even in a gap.
+Reject out-of-range group numbers, blank names, control characters, duplicate set names and repeated marker names within the chosen set.
 Fill and smooth default to full tracks. Example with a later reference to a renamed track
 
 ```json
@@ -122,7 +129,7 @@ Receipt includes producer, schema, source, out, dry_run, source_unchanged, saved
 Each row gives row, op, changed, tracks (uid, name before/after and changed frame ranges),
 changed_frames (union of inclusive ranges), skipped (uid, range, reason) and message.
 Definition changes can leave all sample bytes intact. Even without a track, `definition` gives
-`set`, `set_uid`, `before` and `after`. Each side gives `name` and zero-based `index`. Deletion sets `after` to null.
+`set`, `set_uid`, `before` and `after`. Each side gives `name` and zero-based `index`. Addition sets `before` to null. Deletion sets `after` to null.
 Dry run reports edits with saved and verified false. A late source conflict returns exit 1 without a success receipt.
 
 ## Action log

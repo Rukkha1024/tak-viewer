@@ -194,6 +194,7 @@ pub(crate) fn decode(path: &Path, b: Vec<u8>) -> Result<Opened> {
         trajectories: vec![],
         assets: vec![],
         label_groups: vec![],
+        label_groups_unread: false,
         plates: vec![],
         analog: vec![],
         device_sampling: vec![],

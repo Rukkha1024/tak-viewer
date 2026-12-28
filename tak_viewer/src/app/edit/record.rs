@@ -20,6 +20,7 @@ impl Dispatch {
         let text = match command {
             MarkerCommand::Merge { up, .. } => if up { "Merge Up" } else { "Merge Down" },
             MarkerCommand::Label { .. } => "Assign label",
+            MarkerCommand::Additional { .. } => "Add Additional",
             MarkerCommand::Unlabel(_) => "Unlabel",
             MarkerCommand::Delete(_) => "Remove Marker",
             MarkerCommand::Definition { .. } => "Edit Markerset",
@@ -98,7 +99,7 @@ fn scope_values(scope: &LabelScope, frame: u32, backward: bool, forward: bool) -
     value
 }
 
-fn payload(command: &MarkerCommand) -> Value {
+pub(super) fn payload(command: &MarkerCommand) -> Value {
     let selection = command.selection();
     let mut value = match command {
         MarkerCommand::Definition { key, action, .. } => {
@@ -117,6 +118,15 @@ fn payload(command: &MarkerCommand) -> Value {
             "target":selection.selected, "scope":"selected_or_current", "range":r.range,
             "method":"delete", "settings":{"current_frame":r.current_frame},
         }),
+        MarkerCommand::Additional { request:r, name, new_set } => {
+            let mut v = scope_values(&r.scope, r.current_frame, r.backward, r.forward);
+            v["target"] = label(&r.target);
+            v["method"] = json!("add_additional");
+            v["settings"]["source"] = json!(r.source);
+            v["settings"]["name"] = json!(name);
+            if let Some(set) = new_set { v["settings"]["new_set"] = json!(set); }
+            v
+        }
         MarkerCommand::Label { request:r, keep_armed } => {
             let mut v = scope_values(&r.scope, r.current_frame, r.backward, r.forward);
             v["target"] = label(&r.target);

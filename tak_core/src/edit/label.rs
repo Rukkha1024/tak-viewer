@@ -353,18 +353,21 @@ fn new_uid(
         let mut uid: Uid = digest[..16].try_into().unwrap();
         uid[6] = (uid[6] & 0x0f) | 0x40;
         uid[8] = (uid[8] & 0x3f) | 0x80;
-        if snapshot.track(&uid).is_none()
-            && !pending.contains(&uid)
-            && memchr::memmem::find(proof.nodes, &uid).is_none()
-            && memchr::memmem::find(proof.channels, &uid).is_none()
-            && !snapshot.tracks().any(|t| {
-                t.records.node.windows(16).any(|s| s == uid)
-                    || t.records.translation_header.windows(16).any(|s| s == uid)
-            })
-        {
+        if !pending.contains(&uid) && available_uid(proof, snapshot, uid) {
             return uid;
         }
     }
+}
+
+fn available_uid(proof: &VerifiedCreation<'_>, snapshot: &DocumentSnapshot, uid: Uid) -> bool {
+    uid != [0; 16] && snapshot.track(&uid).is_none()
+        && memchr::memmem::find(proof.nodes, &uid).is_none()
+        && memchr::memmem::find(proof.channels, &uid).is_none()
+        && !snapshot.definition_prefix().is_some_and(|p| memchr::memmem::find(p, &uid).is_some())
+        && !snapshot.tracks().any(|t| {
+            t.records.node.windows(16).any(|s| s == uid)
+                || t.records.translation_header.windows(16).any(|s| s == uid)
+        })
 }
 
 // Find the raw JSON string token for the NodeName property's value, keeping all other bytes.
@@ -905,14 +908,17 @@ fn missing_label_donor<'a>(
     {
         return Err(EditError::MissingDeclaration);
     }
-    // LabelGroup uses the observed common Marker property shape.
-    let donor = snapshot
+    Ok((group_donor(snapshot)?, declaration.name.clone()))
+}
+
+fn group_donor(snapshot: &DocumentSnapshot) -> Result<&RawTrack, EditError> {
+    snapshot
         .track_order()
         .iter()
         .filter_map(|id| snapshot.track(id))
         .find(|t| common_marker(t))
-        .ok_or_else(|| other("같은 파일에 확인된 마커 기록이 없어 새 궤적을 만들 수 없어요."))?;
-    Ok((donor.as_ref(), declaration.name.clone()))
+        .map(Arc::as_ref)
+        .ok_or_else(|| other("같은 파일에 확인된 마커 기록이 없어 새 궤적을 만들 수 없어요."))
 }
 /// Share Unlabel's safe fallback. Preserve the collision target's trailer when it is ordinary.
 fn free_template<'a>(input: &'a DocumentSnapshot, target: Option<&'a RawTrack>) -> Result<&'a RawTrack, EditError> {
@@ -924,6 +930,10 @@ fn free_template<'a>(input: &'a DocumentSnapshot, target: Option<&'a RawTrack>) 
 }
 
 fn common_marker(t: &RawTrack) -> bool {
+    marker_properties(t, false)
+}
+
+fn marker_properties(t: &RawTrack, allow_name_only: bool) -> bool {
     if strict_track(t).is_err() {
         return false;
     }
@@ -941,11 +951,11 @@ fn common_marker(t: &RawTrack) -> bool {
     let Some(props) = obj.get("properties").and_then(|v| v.as_array()) else {
         return false;
     };
-    props.len() == 2
+    (props.len() == 2 || (allow_name_only && props.len() == 1))
         && props[0].get("name").and_then(|v| v.as_str()) == Some("NodeName")
         && props[0].get("value").and_then(|v| v.as_str()) == Some(&t.name)
-        && props[1].get("name").and_then(|v| v.as_str()) == Some("NodeVisible")
-        && props[1].get("value").and_then(|v| v.as_str()) == Some("true")
+        && (props.len() == 1 || (props[1].get("name").and_then(|v| v.as_str()) == Some("NodeVisible")
+            && props[1].get("value").and_then(|v| v.as_str()) == Some("true")))
 }
 fn replace_selection(selection: &mut EditSelection, old: Uid, new: Uid) {
     if selection.selected.remove(&old) && !selection.selected.insert(new) {
@@ -1019,6 +1029,68 @@ impl<'a> LabelEditor<'a> {
         input: &DocumentSnapshot,
         request: &LabelRequest,
     ) -> Result<LabelOutcome, EditError> {
+        self.assign(input, request, false)
+    }
+
+    /// Append a LabelGroup member and assign its first samples as one undo step.
+    pub fn add_additional(
+        &self,
+        input: &DocumentSnapshot,
+        request: &LabelRequest,
+        name: &str,
+    ) -> Result<EditPatch, EditError> {
+        self.add_additional_in(input, request, name, None)
+    }
+
+    /// For a new set, a zero parent requests allocation. Replay supplies its recorded UID.
+    pub fn add_additional_in(
+        &self,
+        input: &DocumentSnapshot,
+        request: &LabelRequest,
+        name: &str,
+        new_set: Option<&str>,
+    ) -> Result<EditPatch, EditError> {
+        if !input.track(&request.source).is_some_and(|t| t.label.is_none()) {
+            return Err(other("이름 없는 마커를 선택하세요."));
+        }
+        let mut request = request.clone();
+        let proof;
+        let editor;
+        let (stage, header, assignment) = if let Some(set_name) = new_set {
+            proof = self.proof(input, 1)?;
+            let parent = &mut request.target.parent;
+            if *parent == [0; 16] {
+                *parent = new_uid(&proof, input, &HashSet::new());
+            } else if !available_uid(&proof, input, *parent) {
+                return Err(EditError::DuplicateUid);
+            }
+            let (stage, header) = input.with_empty_group(*parent, set_name)?;
+            editor = LabelEditor::with_creation(&proof);
+            (stage, Some(header), &editor)
+        } else {
+            (input.clone(), None, self)
+        };
+        let staged = stage.with_additional(request.target, name)?;
+        request.increment = false;
+        if !matches!(request.scope, LabelScope::SelectedOrAll { range: Some(_) }) {
+            request.scope = LabelScope::default();
+            request.forward = true;
+            request.backward = true;
+        }
+        let mut patch = assignment.assign(&staged, &request, true)?.patch.ok_or(EditError::NoChange)?;
+        patch.start_before_definition(input);
+        if let Some(header) = header {
+            input.remember_group(request.target.parent, header)?;
+        }
+        Ok(patch)
+    }
+
+    fn assign(
+        &self,
+        input: &DocumentSnapshot,
+        request: &LabelRequest,
+        additional: bool,
+    ) -> Result<LabelOutcome, EditError> {
         validate_scope(
             input,
             request.current_frame,
@@ -1030,7 +1102,7 @@ impl<'a> LabelEditor<'a> {
             .track(&request.source)
             .ok_or_else(|| other("선택한 마커가 없어요."))?
             .clone();
-        if source
+        if !additional && source
             .samples
             .binary_search_by_key(&request.current_frame, |s| s.frame())
             .is_err()
@@ -1112,7 +1184,14 @@ impl<'a> LabelEditor<'a> {
             (*uid, destination.name.clone())
         } else {
             let proof = self.proof(input, 1)?;
-            let (donor, name) = missing_label_donor(input, &proof, request.target)?;
+            let (donor, name) = if additional {
+                // Staging already proved the exact parent, fresh slot and local name.
+                let label = input.label(&request.target).ok_or(EditError::MissingDeclaration)?;
+                let donor = if marker_properties(&source, true) { source.as_ref() } else { group_donor(input)? };
+                (donor, label.name.clone())
+            } else {
+                missing_label_donor(input, &proof, request.target)?
+            };
             let uid = new_uid(&proof, input, &HashSet::new());
             let created = new_track(
                 donor,
@@ -1130,7 +1209,11 @@ impl<'a> LabelEditor<'a> {
             (uid, name)
         };
         let mut selection_after = request.selection.clone();
-        if collision_here && source.label.is_some() {
+        if additional {
+            selection_after.selected = [destination_uid].into();
+            selection_after.order = vec![destination_uid];
+            selection_after.primary = Some(destination_uid);
+        } else if collision_here && source.label.is_some() {
             // The scene counts present picks, but keeps the clicked name through its gap.
             selection_after.selected = [request.source].into();
             selection_after.order = vec![request.source];

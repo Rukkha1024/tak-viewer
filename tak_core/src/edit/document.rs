@@ -1,6 +1,6 @@
 use crate::tak::{Take, Uid};
 mod definitions;
-pub use definitions::DefinitionEdit;
+pub use definitions::{validate_additional_name, validate_additional_set_name, validate_new_marker_name, DefinitionEdit};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,6 +128,33 @@ pub struct PreparedInput {
     pattern_source: Option<Arc<PatternSource>>,
 }
 impl PreparedInput {
+    /// Reparse the proposed output before replacing a file or sending a remote patch.
+    pub(crate) fn verify_saved_markers(&self, snapshot: &DocumentSnapshot) -> Result<(), EditError> {
+        let input = snapshot.input().ok_or(EditError::NotLoaded)?;
+        let prefix = snapshot.definition_prefix().unwrap_or(&input.nodes_prefix);
+        if self.input.nodes_prefix.get(5..) != prefix.get(5..) || self.labels != snapshot.state.labels {
+            return Err(EditError::UnsupportedLayout);
+        }
+        let added = if snapshot.definition_prefix().is_some() {
+            let count = |bytes: &[u8]| crate::tak::nodes::label_groups(bytes)
+                .map(|rows| rows.len() as i64).map_err(|_| EditError::UnsupportedLayout);
+            count(prefix)? - count(&input.nodes_prefix)?
+        } else { 0 };
+        super::save::verify_counts(input, &self.input.nodes_prefix, &self.input.channels_prefix, self.tracks.len(), added)?;
+        if self.tracks.len() != snapshot.state.tracks.len() {
+            return Err(EditError::UnsupportedLayout);
+        }
+        for t in snapshot.tracks() {
+            let other = self.tracks.get(&t.uid).ok_or(EditError::UnsupportedLayout)?;
+            if t.name != other.name || t.label != other.label || t.samples != other.samples
+                || t.records.node != other.records.node
+            {
+                return Err(EditError::UnsupportedLayout);
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(input: DocumentInput) -> Result<Self, EditError> {
         if input.first_frame > input.last_frame { return Err(EditError::InvalidRange); }
         let mut tracks = HashMap::new();
@@ -288,8 +315,12 @@ pub enum EditError {
     Other(String),
 }
 
+// Save after undo may need to remove a group absent from the current revision.
+type CreatedGroups = Arc<std::sync::Mutex<HashMap<Uid, Arc<[u8]>>>>;
+
 #[derive(Clone, Debug)]
 struct State {
+    created_groups: CreatedGroups,
     // Sparse C3D lineage travels with the immutable undo state. No map for TAK/TAKM.
     origins: Option<Arc<HashMap<(Uid, u32), Uid>>>,
     definition_prefix: Option<Arc<[u8]>>,
@@ -348,7 +379,7 @@ pub struct EditDocument {
 impl EditDocument {
     /// Does not read or copy a file. Install verified records later on a worker.
     pub fn unloaded(source_path: PathBuf) -> Self {
-        let state = Arc::new(State { origins: None, definition_prefix: None, revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
+        let state = Arc::new(State { created_groups: Default::default(), origins: None, definition_prefix: None, revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
         Self { c3d: None, id: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)), source_path, save_path: None, current: state.clone(), saved: state }
     }
     pub fn id(&self) -> DocumentId { self.id }
@@ -369,7 +400,7 @@ impl EditDocument {
         if self.revision() != expected { return Err(EditError::StaleRevision); }
         if self.current.input.is_some() { return Err(EditError::AlreadyLoaded); }
         if prepared.source_path.as_ref().is_some_and(|path| path != &self.source_path) { return Err(EditError::WrongDocument); }
-        let state = Arc::new(State { origins: (self.c3d.is_some() || crate::c3d::command::is_c3d(&self.source_path)).then(Default::default), definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
+        let state = Arc::new(State { created_groups: Default::default(), origins: (self.c3d.is_some() || crate::c3d::command::is_c3d(&self.source_path)).then(Default::default), definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
         self.current = state.clone();
         self.saved = state;
         Ok(())
@@ -450,6 +481,13 @@ pub struct EditPatch {
     pub result: EditResult,
 }
 impl EditPatch {
+    /// The staged append changes declarations alone. Keep assignment changes in source-first order.
+    pub(super) fn start_before_definition(&mut self, original: &DocumentSnapshot) {
+        debug_assert_eq!(self.id, original.id);
+        debug_assert_eq!(self.before.revision, original.revision());
+        self.before = original.state.clone();
+    }
+
     /// Fold validated consecutive row edits. Keep the final state including declaration changes.
     pub(super) fn start_at(&mut self, start: &DocumentSnapshot, selected: EditSelection, touched: BTreeSet<Uid>) {
         debug_assert_eq!(self.id, start.id);
@@ -515,7 +553,7 @@ impl EditPatch {
                 tracks.get(uid).and_then(sample).is_some_and(|s| snapshot.track(uid).and_then(sample) == Some(s))
             });
         }
-        let after = Arc::new(State { origins: origins, definition_prefix: snapshot.state.definition_prefix.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
+        let after = Arc::new(State { created_groups: snapshot.state.created_groups.clone(), origins: origins, definition_prefix: snapshot.state.definition_prefix.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
         Ok(Self { id: snapshot.id, before: snapshot.state.clone(), after, changes: changes.into(), selection_before, selection_after, affected, result })
     }
     pub fn document_id(&self) -> DocumentId { self.id }

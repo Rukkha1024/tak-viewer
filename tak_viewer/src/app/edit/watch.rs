@@ -37,6 +37,13 @@ fn command(r: &Value, ids: &Ids) -> Option<MarkerCommand> {
     });
     let frame = || get(&settings["current_frame"]);
     Some(match r["method"].as_str()? {
+        "add_additional" => MarkerCommand::Additional {
+            new_set: get(&settings["new_set"])?,
+            request: LabelRequest { selection, source: uid(&settings["source"])?, target: label(t)?,
+                current_frame: frame()?, scope: scope()?, backward: get(&settings["backward"])?,
+                forward: get(&settings["forward"])?, increment: false, visible_labels: Vec::new(),
+            }, name: get(&settings["name"])?,
+        },
         "label" => MarkerCommand::Label {
             request: LabelRequest { selection, source: uid(&settings["source"])?, target: label(t)?,
                 current_frame: frame()?, scope: scope()?, backward: get(&settings["backward"])?,
@@ -90,7 +97,7 @@ pub(in crate::app) fn changes(row: &Value) -> impl Iterator<Item = &Value> {
     }).filter(|d| d["change"].get("changes").is_some())
 }
 
-use crate::model::action_replay::markers::{Entry, Track};
+use crate::model::action_replay::markers::{Entry, GroupRow, GroupRows, Track};
 use std::collections::{BTreeSet, HashMap};
 use tak_core::tak::{Take, Trajectory};
 
@@ -259,6 +266,7 @@ fn measure_images(large: bool) {
 
 struct Frames<'a> {
     present: &'a Take,
+    groups: Option<&'a GroupRows>,
     order: Vec<Track>,
     blocks: HashMap<&'a str, &'a [String]>,
     cache: HashMap<tak_core::tak::Uid, Trajectory>,
@@ -289,6 +297,7 @@ impl<'a> Frames<'a> {
         }
         Some(Self {
             present,
+            groups: events.first()?.3.start_groups.as_ref(),
             order,
             blocks,
             cache,
@@ -297,6 +306,15 @@ impl<'a> Frames<'a> {
     }
     fn take(&self) -> Take {
         let mut take = self.present.clone();
+        if let Some(groups) = self.groups {
+            take.label_groups = groups.iter().filter_map(|GroupRow(uid, labels, colors, name)| {
+                let name = name.as_ref().or_else(|| self.present.label_groups.iter().find(|g| g.uid == *uid).map(|g| &g.name))?;
+                Some(tak_core::tak::LabelGroup {
+                    uid: *uid, name: name.clone(), labels: labels.clone(),
+                    member_rgb: colors.iter().map(|(slot, rgb)| (*slot, rgb.map(f32::from_bits))).collect(),
+                })
+            }).collect();
+        }
         take.trajectories = self
             .order
             .iter()
@@ -349,10 +367,11 @@ impl<'a> Frames<'a> {
         &mut self,
         row: &Value,
         part: &Value,
-        entry: &Entry,
+        entry: &'a Entry,
         result: Option<&Value>,
         same_version: bool,
     ) -> Option<()> {
+        if let Some(groups) = &entry.groups { self.groups = Some(groups); }
         let logged = part["change"]["changes"].as_array()?;
         if logged.len() != entry.delta.len() || logged.is_empty() {
             return None;
@@ -455,16 +474,16 @@ fn recorded_from(present: &Take, name: &str, rows: &[(u64, Value)]) -> Option<(I
     }
     if !targets.is_empty() {
         let disk: Vec<_> = present.trajectories.iter().map(Track::present).collect();
-        for order in [&disk, &frames.order] {
+        for (order, groups) in [(&disk, None), (&frames.order, frames.groups)] {
             if let Some(saved) = targets.get_mut(Track::fingerprint(order).as_str()) {
-                *saved = Some(order.clone());
+                *saved = Some((order.clone(), groups));
             }
         }
     }
     let mut pending = events.iter().peekable();
     for (time, current) in rows {
         if discard(current, name) {
-            frames.order = targets.get(current["details"]["data"]["saved"].as_str()?)?.clone()?;
+            (frames.order, frames.groups) = targets.get(current["details"]["data"]["saved"].as_str()?)?.clone()?;
             frames.cache.clear();
             for track in &frames.order {
                 if let Some(t) = track.resolve(present, &frames.blocks) {
@@ -483,7 +502,7 @@ fn recorded_from(present: &Take, name: &str, rows: &[(u64, Value)]) -> Option<(I
             frames.apply(row, part, entry, result, same)?;
             if !targets.is_empty() {
                 if let Some(saved) = targets.get_mut(Track::fingerprint(&frames.order).as_str()) {
-                    *saved = Some(frames.order.clone());
+                    *saved = Some((frames.order.clone(), frames.groups));
                 }
             }
             images.push((*ms, frames.image(Some(&images.last()?.1))));
@@ -533,26 +552,42 @@ pub(in crate::app) fn pictures(path: &Path, name: &str, rows: &[(u64, Value)]) -
                 if !used.insert(id) { return None; }
                 let result = results.get(&id)?;
                 if result["accepted"] != true || result["changed"] == false { return None; }
-                let cmd = command(&requests.get(&id)?["request"], &ids)?;
+                let mut cmd = command(&requests.get(&id)?["request"], &ids)?;
+                // The request predates allocation. Subsequent commands refer to this exact set.
+                if let MarkerCommand::Additional { request, new_set: Some(name), .. } = &mut cmd {
+                    let GroupRow(uid, _, _, recorded) = get::<GroupRows>(&part["marker_start"]["groups"])?.pop()?;
+                    if recorded.as_deref()? != name.as_str() || uid == [0; 16] { return None; }
+                    request.target.parent = uid;
+                }
                 let (patch, _, _) = run::run_marker_command(&revisions[at], &session, cmd, None, None).ok()?;
                 let patch = patch?;
-                match result.get("marker_sha256") {
-                    Some(value) if value.as_str()? == digest(&patch.changes, &patch.after_snapshot()) => {}
-                    None if same_version => {}
-                    _ => return None,
-                }
                 if change["samples"] != patch.result.samples || change["skipped"] != patch.result.skipped ||
                     change["frames"] != serde_json::json!([patch.affected.first, patch.affected.last]) ||
                     change["changes"].as_array()?.len() != patch.changes.len() { return None; }
+                // Generated UIDs differ on recalculation. Hash the verified samples and
+                // labels with the recorded identities, just as the original writer did.
+                let mut tracks = Vec::new();
                 for (a,b) in change["changes"].as_array()?.iter().zip(patch.changes.iter()) {
                     let logged = a["uid"].as_str()?;
                     if b.before.is_none() {
-                        if ids.insert(logged.to_owned(), b.uid).is_some() { return None; }
+                        if logged.len() != 32 || !logged.bytes().all(|c| c.is_ascii_hexdigit())
+                            || ids.insert(logged.to_owned(), b.uid).is_some() { return None; }
                     } else if ids.get(logged).map_or_else(|| tak_core::tak::uid_hex(&b.uid) != logged, |u| *u != b.uid) {
                         return None;
                     }
                     if a["before"] != serde_json::json!(b.before.as_ref().map(|t| &t.name)) ||
                        a["after"] != serde_json::json!(b.after.as_ref().map(|t| &t.name)) { return None; }
+                    let mut track = b.after.as_deref().map(Track::new);
+                    if let Some(t) = &mut track {
+                        t.uid = u128::from_str_radix(logged, 16).ok()?.to_be_bytes();
+                    }
+                    tracks.push(track);
+                }
+                use crate::model::action_replay::markers::{labels, result_digest};
+                match result.get("marker_sha256") {
+                    Some(value) if value.as_str()? == result_digest(&tracks, &labels(&patch.after_snapshot())) => {}
+                    None if same_version => {}
+                    _ => return None,
                 }
                 let data = stack[at].rebuild_marker_patch(&patch).ok()?;
                 applied.truncate(at);
@@ -573,6 +608,98 @@ pub(in crate::app) fn pictures(path: &Path, name: &str, rows: &[(u64, Value)]) -
         }
     }
     Some(images)
+}
+
+#[cfg(test)]
+#[test]
+fn additional_replays_new_uid_colour_range_and_undo() {
+    replay_additional(false);
+}
+
+#[test]
+fn additional_replays_new_set_before_and_after_save() {
+    replay_additional(true);
+}
+
+#[cfg(test)]
+fn replay_additional(new: bool) {
+    use crate::model::action_replay::markers::Archive;
+    use serde_json::json;
+    let dir = tak_core::test_support::TempDir::new("additional_replay");
+    let path = dir.join("take.takm");
+    tak_core::takm::write(&mut std::fs::File::create(&path).unwrap(),
+        &tak_core::sample_tak::sample_tak_for_definitions(), "source.tak", "").unwrap();
+    let (input, _) = PreparedInput::read_from_path(&path).unwrap();
+    let session = PreparedSession { current_version: None, rescue: None,
+        creation: Arc::new(CreationStreams::read_from_path(&path).unwrap()) };
+    let mut doc = EditDocument::unloaded(path.clone());
+    doc.install_prepared(doc.revision(), input).unwrap();
+    let key = |slot| LabelKey { parent: [90; 16], slot };
+    let release = MarkerCommand::Definition { key: key(1), action: DefinitionEdit::Delete, selection: EditSelection::default() };
+    let target = if new { LabelKey { parent: [0; 16], slot: 0 } } else { key(2) };
+    let add = MarkerCommand::Additional { name: "Extra".into(), new_set: new.then(|| "New set".into()), request: LabelRequest {
+        source: [1; 16], target, current_frame: 6, backward: false, forward: true,
+        scope: LabelScope::SelectedOrAll { range: Some((4, 8)) }, increment: false,
+        visible_labels: vec![], selection: EditSelection::default(),
+    }};
+    let mut archive = Archive::default();
+    let mut rows = Vec::new();
+    let mut snapshot = doc.snapshot();
+    for (seq, cmd) in [(1, release), (2, add)] {
+        let request = super::record::payload(&cmd);
+        let patch = run::run_marker_command(&snapshot, &session, cmd, None, None).unwrap().0.unwrap();
+        snapshot = patch.after_snapshot();
+        rows.push((seq, json!({"kind":"edit_request","seq":seq,"details":{"request":request}})));
+        let change = json!({"samples":patch.result.samples,"skipped":patch.result.skipped,
+            "frames":[patch.affected.first,patch.affected.last],
+            "changes":patch.changes.iter().map(|c| json!({"uid":tak_core::tak::uid_hex(&c.uid),
+                "before":c.before.as_ref().map(|t| &t.name),"after":c.after.as_ref().map(|t| &t.name)})).collect::<Vec<_>>()});
+        for (ms, kind) in [(seq, "edit"), (3, "undo"), (4, "redo")] {
+            let mut entry = archive.record(&patch, kind == "undo");
+            if !new {
+                // Reproduce an earlier recording with no group name field.
+                for key in ["groups", "start_groups"] {
+                    for group in entry[key].as_array_mut().into_iter().flatten() {
+                        group.as_array_mut().unwrap().truncate(3);
+                    }
+                }
+            }
+            let part = json!({"file":"take","change":change,"marker_start":entry});
+            rows.push((ms, json!({"kind":kind,"source":{"cause":seq},"details":{"data":{"parts":[{"data":part}]}}})));
+            if kind == "edit" {
+                rows.push((ms, json!({"kind":"edit_result","source":{"cause":seq},
+                    "details":{"accepted":true,"marker_sha256":digest(&patch.changes, &snapshot)}})));
+            }
+            if seq == 1 { break; }
+        }
+    }
+    let computed = pictures(&path, "take", &rows).unwrap();
+    let (stored, missing) = recorded_from(&computed.last().unwrap().1.take, "take", &rows).unwrap();
+    assert!(missing.is_empty());
+    let (unsaved, missing) = recorded_from(&computed[0].1.take, "take", &rows).unwrap();
+    assert!(missing.is_empty());
+    let expected = snapshot.definition_groups().unwrap().pop().unwrap();
+    for images in [computed, stored, unsaved] {
+        assert_eq!(images.len(), 5);
+        for (index, ((_, data), count)) in images.iter().zip([3, 2, 3, 2, 3]).enumerate() {
+            let extra = usize::from(new && matches!(index, 2 | 4));
+            assert_eq!(data.take.label_groups.len(), 1 + extra);
+            let group = &data.take.label_groups[0];
+            assert_eq!(group.labels.len(), count - extra);
+            assert_eq!(group.member_rgb.len(), count - extra);
+        }
+        for i in [2, 4] {
+            let data = &images[i].1;
+            let group = data.take.label_groups.last().unwrap();
+            assert_eq!(group.uid, expected.uid);
+            assert_eq!(group.name, expected.name);
+            assert_eq!(group.labels, expected.labels);
+            assert_eq!(group.member_rgb, expected.member_rgb);
+            let marker = data.markers.iter().find(|m| m.name == "Extra").unwrap();
+            assert_eq!(marker.color, tak_core::view_data::ColorSource::File([101., 212., 239.].map(|v| v / 255.)));
+            assert_eq!(&data.take.trajectories[marker.traj].frames[..], &[7, 8]);
+        }
+    }
 }
 
 #[cfg(test)]

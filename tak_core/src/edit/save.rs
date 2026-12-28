@@ -335,23 +335,63 @@ fn change_count(bytes: &mut [u8], at: usize, delta: i64) -> Result<(), EditError
     Ok(())
 }
 
-// A previous save may already contain an edit now undone. Match all bytes
-// outside the two declaration tables, excluding the independently updated node count.
-fn definition_parents(src: &[u8], dst: &[u8]) -> Result<HashSet<tak::Uid>, EditError> {
-    if src.get(5..) == dst.get(5..) { return Ok(HashSet::new()); }
-    let tables = |b: &[u8]| tak::nodes::collect_groups(b, |g,r| (g.uid,r)).map_err(error);
-    let a = tables(src)?;
-    let b = tables(dst)?;
-    if a.len() != b.len() { return Err(conflict()); }
-    let mut parents = HashSet::new();
-    let (mut i,mut j) = (5,5);
-    for ((uid,x),(other,y)) in a.into_iter().zip(b) {
-        if uid != other || src.get(i..x.start) != dst.get(j..y.start) { return Err(conflict()); }
-        (i,j) = (x.end,y.end);
-        if src[x] != dst[y] { parents.insert(uid); }
+// Check both sides against the original, including when a save already contains
+// edits now undone. Only this document's generated headers may follow the prefix.
+fn definition_parents(snapshot: &DocumentSnapshot, src: &[u8], dst: &[u8])
+    -> Result<(HashSet<tak::Uid>, i64, i64), EditError>
+{
+    let base = &snapshot.input().ok_or(EditError::NotLoaded)?.nodes_prefix;
+    if dst.get(..5) != base.get(..5) { return Err(conflict()); }
+    if src.get(5..) == base.get(5..) && dst == base.as_ref() {
+        return Ok((HashSet::new(), 0, 0));
     }
-    if src.get(i..) != dst.get(j..) || parents.is_empty() { return Err(conflict()); }
-    Ok(parents)
+    let tables = |b: &[u8]| tak::nodes::collect_groups(b, |g,r| (g.uid,r)).map_err(error);
+    let original = tables(base)?;
+    let check = |bytes: &[u8]| {
+        let rows = tables(bytes)?;
+        if rows.len() < original.len() { return Err(conflict()); }
+        let mut index = HashMap::new();
+        let (mut i,mut j) = (5,5);
+        for ((uid,x),(other,y)) in original.iter().zip(&rows) {
+            if uid != other || base.get(i..x.start) != bytes.get(j..y.start) { return Err(conflict()); }
+            (i,j) = (x.end,y.end);
+            if index.insert(*uid, y.clone()).is_some() { return Err(conflict()); }
+        }
+        let tail = base.get(i..).ok_or_else(conflict)?;
+        if !bytes.get(j..).is_some_and(|b| b.starts_with(tail)) { return Err(conflict()); }
+        j += tail.len();
+        for (uid,y) in &rows[original.len()..] {
+            let header = snapshot.created_group(*uid).ok_or_else(conflict)?;
+            if bytes.get(j..y.start) != Some(header.as_ref()) || index.insert(*uid,y.clone()).is_some() {
+                return Err(conflict());
+            }
+            j = y.end;
+        }
+        if j != bytes.len() { return Err(conflict()); }
+        Ok(index)
+    };
+    let a = check(src)?;
+    let b = check(dst)?;
+    let parents = a.keys().chain(b.keys()).copied().filter(|uid|
+        a.get(uid).map(|x| &src[x.clone()]) != b.get(uid).map(|y| &dst[y.clone()])
+    ).collect();
+    Ok((parents, (a.len() - original.len()) as i64, (b.len() - original.len()) as i64))
+}
+
+// Count from the immutable input, independent of deltas used to write the file.
+pub(super) fn verify_counts(input: &super::DocumentInput, nodes: &[u8], channels: &[u8],
+    tracks: usize, groups_added: i64) -> Result<(), EditError>
+{
+    let delta = tracks as i64 - input.tracks.len() as i64;
+    for (base, actual, at, change) in [
+        (&input.nodes_prefix, nodes, 1, delta + groups_added),
+        (&input.channels_prefix, channels, 6, delta),
+    ] {
+        let mut expected = base.get(..at + 4).ok_or_else(conflict)?.to_vec();
+        change_count(&mut expected, at, change)?;
+        if !actual.starts_with(&expected) { return Err(conflict()); }
+    }
+    Ok(())
 }
 
 // After a save and undo, either side may have the original JSON escaping.
@@ -381,7 +421,8 @@ pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], chann
     let mut replacements = Vec::new();
     let prefix_end = props[0].start;
     let prefix = snapshot.definition_prefix().unwrap_or(&input.nodes_prefix);
-    let parents = definition_parents(&nodes[..prefix_end], prefix)?;
+    let (parents, old_sets, new_sets) = definition_parents(snapshot, &nodes[..prefix_end], prefix)?;
+    verify_counts(input, nodes, channels, parsed.len(), old_sets)?;
     let mut last_end = 0;
     for (node, prop) in parsed.iter().zip(&props) {
         if !present.insert(node.uid) { return Err(EditError::DuplicateUid); }
@@ -429,7 +470,7 @@ pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], chann
     let appended: Vec<u8> = new_tracks.iter().flat_map(|t| t.records.node.iter().copied()).collect();
     new_nodes.extend(appended);
     new_nodes.extend_from_slice(&nodes[last_end..]);
-    change_count(&mut new_nodes, 1, new_tracks.len() as i64 - removals.len() as i64)?;
+    change_count(&mut new_nodes, 1, new_tracks.len() as i64 - removals.len() as i64 + new_sets - old_sets)?;
 
     let inventory = tak::channels::iter_channel_inventory(channels).map_err(error)?;
     let mut rebuilt = channels[..10].to_vec();
