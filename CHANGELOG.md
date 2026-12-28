@@ -1,5 +1,12 @@
 # 변경 사항
 
+## v0.152.0 — 2026-12-28
+
+- Drag a yellow range in the playback bar and press `F`. The green working range becomes that range, and playback stays inside it.
+- Point at the playback bar and press `Shift+F` to play the whole file again. `F` there uses the yellow range, also one made with V and B.
+- The frame, the yellow range, the graph and the camera stay as they are. `F` over the 3D view and in a graph works as before.
+- A recording of your actions now shows this `F`.
+
 ## v0.151.0 — 2026-12-28
 
 - Right-click one Unlabeled point in 3D or its row in Labeling. Choose Add Additional…, type the marker name and press Enter. The row also works during a gap.

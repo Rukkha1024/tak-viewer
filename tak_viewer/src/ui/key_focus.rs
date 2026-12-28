@@ -9,6 +9,9 @@ pub(crate) enum Target {
     Blocked,
     Scene(usize),
     Markers(usize),
+    /// The yellow edit-range band of a 3D view's playback bar. Delete and other marker keys act
+    /// as on the view pane (`Markers`); F sets the green working range to the yellow range.
+    PlaybackBand(usize),
     /// Marker curves or Tracks rows of a GRAPH cell: view, cell. Keys that edit act only while
     /// that cell shows exactly the selected markers (`edit_key_refused`).
     Graph(usize, usize),
@@ -40,6 +43,13 @@ impl Target {
     pub(crate) fn cell(self) -> Option<(usize, usize)> {
         match self {
             Self::Graph(slot, at) | Self::GraphCell(slot, at) => Some((slot, at)),
+            _ => None,
+        }
+    }
+    /// The yellow band of a 3D view's playback bar.
+    pub(crate) fn playback_band(self) -> Option<usize> {
+        match self {
+            Self::PlaybackBand(slot) => Some(slot),
             _ => None,
         }
     }

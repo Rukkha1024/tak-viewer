@@ -64,7 +64,8 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | Click a panel name in the top bar | Open the panel, bring it to the front, or close it when in front |
 | Ctrl+B / Ctrl+J / Ctrl+Alt+B | Toggle left / bottom / right panels |
 | Right-click 3D point | Selected Markers count, Marker Info, Label Marker for free points, Unlabel Marker(s) for named points. Keep existing selection on any selected point |
-| 3D double-click / F / Shift+F | Double-click fits the selected marker. With GRAPH outside key focus, F fits selected and Shift+F fits all in the 3D view under the pointer |
+| 3D double-click / F / Shift+F | Double-click fits the selected marker. With GRAPH outside key focus, F fits selected and Shift+F fits all in the 3D view under the pointer, except plain F with a yellow range after a click or drag in the yellow band. Over the playback bar, see the next row |
+| F / Shift+F over the playback bar (timeline, yellow band, green strip, buttons) | Set the green working range to the yellow range / whole file. Plain F without a yellow range does nothing. After a click or drag in the yellow band with a yellow range, plain F sets it to that range, even with the pointer elsewhere |
 | Plate click / plate `3D` in the GRAPH list | Toggle chosen plate graph |
 | Space | Play/stop |
 | Reverse | Toggle reverse direction at same speed; Space plays/stops chosen direction |

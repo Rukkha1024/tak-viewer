@@ -163,6 +163,7 @@ impl TakViewerApp {
             if v.preview_fit.is_none() { v.fit_source = None; }
         }
         v.scene_rect = rect;
+        ui.ctx().data_mut(|d| d.insert_temp(playback::deck_rect_id(slot), deck_rect));
         // A press on this view (3D, bar or name tag), not on a menu or list popped over it.
         let press = ui.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
         let pressed = press.is_some_and(|p| whole.contains(p) && ui.ctx().layer_id_at(p).map_or(true, |l| l == ui.layer_id()));

@@ -22,7 +22,7 @@ pub const TIMELINE_H: f32 = SEEK_H + BAND_H;
 /// right edge (both zones, so a range lines up with the ticks).
 const TIMELINE_PAD: f32 = 6.0;
 /// Hover text of the band strip.
-const BAND_TIP: &str = concat!("Drag to pick a range. Click or press Esc to clear.\nV / B sets the yellow start / end to this frame. [ / ] sets the green range.\nTap M to add a Comment for the range and picked markers.\nHold M during play to mark those frames.\nRight-click a Comment to delete it. ", command_key!(), "+Z / ", command_key!(), "+Y undo / redo.");
+const BAND_TIP: &str = concat!("Drag to pick a range. Click or press Esc to clear.\nV / B sets the yellow start / end to this frame. [ / ] sets the green range.\nF sets the green range to the yellow one. Shift+F sets it to the whole file.\nTap M to add a Comment for the range and picked markers.\nHold M during play to mark those frames.\nRight-click a Comment to delete it. ", command_key!(), "+Z / ", command_key!(), "+Y undo / redo.");
 /// A comment block is at least this wide (a one-frame comment stays visible and clickable).
 pub const BLOCK_MIN_W: f32 = 4.0;
 /// Text on a comment block (dark on orange).
@@ -42,6 +42,8 @@ fn inline_working_fields(width: f32, pb: &Playback) -> bool {
 pub fn deck_height(width: f32, pb: &Playback) -> f32 {
     if inline_working_fields(width, pb) { INLINE_DECK_H } else { DECK_H }
 }
+/// Key of a view's playback bar rectangle in the last drawn frame (`egui` temp data).
+pub fn deck_rect_id(slot: usize) -> Id { Id::new(("view_deck_rect", slot)) }
 /// From this bar width on every button is in the row (wide bar). Narrower bars keep
 /// −1 · play · +1 · frame · speed and put the rest in the ⋯ menu. The `Comment` button at the
 /// right end of the wide row needs about 90 pt, and 5-digit frame numbers widen the frame and
@@ -460,6 +462,7 @@ fn timeline(
     whole.max.y = whole.min.y + TIMELINE_H;
     let rect = Rect::from_min_size(whole.min, vec2(whole.width(), SEEK_H));
     let band = Rect::from_min_max(pos2(whole.left(), rect.bottom()), whole.max);
+    super::key_focus::region(ui, band, super::key_focus::Target::PlaybackBand(slot));
     let resp = ui.interact(rect, ui.id().with(("timeline_seek", slot)), Sense::click_and_drag());
     let band_resp = ui.interact(band, ui.id().with(("timeline_band", slot)), Sense::click_and_drag()).on_hover_text(BAND_TIP);
     ui.painter().rect_filled(whole, 2.0, theme::NAV_BG);

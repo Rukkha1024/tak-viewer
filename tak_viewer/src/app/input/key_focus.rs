@@ -148,7 +148,7 @@ impl TakViewerApp {
         if let Some(stroke) = (!matches!(focus, Target::Comments | Target::Editors | Target::Workspace))
             .then(|| exact_key(ctx, Key::Delete, false, false, false)).flatten().filter(|_| !self.edit_key_refused(ctx, "Delete")) {
             let slot = match focus {
-                Target::Markers(slot) | Target::Scene(slot) | Target::Graph(slot, _) | Target::NamedMarkers(slot) | Target::UnlabeledMarkers(slot) => Some(slot),
+                Target::Markers(slot) | Target::PlaybackBand(slot) | Target::Scene(slot) | Target::Graph(slot, _) | Target::NamedMarkers(slot) | Target::UnlabeledMarkers(slot) => Some(slot),
                 _ => None,
             };
             if focus.graph().is_some_and(|slot| !matches!(focus, Target::Graph(..)) && !self.views[slot].selected.is_empty()) {

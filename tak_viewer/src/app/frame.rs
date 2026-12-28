@@ -561,8 +561,9 @@ impl TakViewerApp {
         // and store the layout. It takes the drawn copy (tab moves, sizes) afterwards.
         let open = self.open_views();
         // Only views drawn this frame have a place on screen (a view behind another tab has none).
-        for v in &mut self.views {
+        for (slot, v) in self.views.iter_mut().enumerate() {
             v.scene_rect = egui::Rect::NOTHING;
+            ctx.data_mut(|d| d.remove::<egui::Rect>(crate::ui::playback::deck_rect_id(slot)));
             v.graph_rect = None;
             v.plate_rect = None;
         }

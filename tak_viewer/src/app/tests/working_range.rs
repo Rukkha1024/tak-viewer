@@ -326,3 +326,293 @@ fn wide_deck_keeps_working_bounds_on_the_transport_row() {
     click_at(&ctx, &mut app, reset.center());
     assert_eq!(app.views[0].pb.working_range(), (0, 12_901));
 }
+
+// ───────────── F over the playback bar sets the green working range ─────────────
+
+fn f_bar_setup(ctx: &egui::Context, working: (i64, i64)) -> TakViewerApp {
+    let mut app = one_view(ctx);
+    app.views[0].pb.set_working_range(working.0, working.1, 0.0);
+    app.quiet();
+    app
+}
+
+fn bar_pointer(ctx: &egui::Context, app: &mut TakViewerApp, at: egui::Pos2) {
+    frame_with(ctx, app, vec![egui::Event::PointerMoved(at)]);
+}
+
+#[test]
+fn f_after_band_drag_sets_the_working_range_to_the_yellow_range() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (0, 9));
+    app.views[0].pb.set_frame(8, 0.0);
+    app.views[0].select(0, false);
+    app.quiet();
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    assert_eq!(app.views[0].range, Some((2, 6)));
+    let camera = app.views[0].cam;
+    let zoom = app.views[0].graph.zoom_scales();
+    let extent = graph::tracks::zoom_extent(&ctx, app.views[0].file_id);
+    let actions = app.history.actions.len();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    let view = &app.views[0];
+    assert_eq!(view.pb.working_range(), (2, 6), "F after a band drag limits playback to the yellow range");
+    assert_eq!(view.range, Some((2, 6)), "yellow range stays");
+    assert_eq!(view.pb.frame, 8, "frame stays");
+    assert_eq!(view.cam, camera, "camera stays");
+    assert_eq!(view.graph.zoom_scales(), zoom, "value zoom stays");
+    assert_eq!(graph::tracks::zoom_extent(&ctx, view.file_id), extent, "graph extent stays");
+    assert!(view.selected.contains(&0), "marker selection stays");
+    assert_eq!(app.history.actions[actions..], ["PlaybackControls"]);
+}
+
+#[test]
+fn f_after_band_drag_works_with_pointer_over_the_3d_view_and_keeps_camera() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (0, 9));
+    app.views[0].select(0, false);
+    app.quiet();
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    let at = app.views[0].scene_rect.left_center() + egui::vec2(20.0, 0.0);
+    bar_pointer(&ctx, &mut app, at);
+    let camera = app.views[0].cam;
+    let zoom = app.views[0].graph.zoom_scales();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6), "last click in the band wins over the pointer");
+    assert_eq!(app.views[0].cam, camera, "the 3D camera stays");
+    assert_eq!(app.views[0].graph.zoom_scales(), zoom);
+    assert_eq!(app.views[0].range, Some((2, 6)));
+}
+
+#[test]
+fn f_over_the_playback_bar_uses_the_range_from_v_and_b() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (0, 9));
+    app.views[0].pb.set_frame(2, 0.0);
+    app.quiet();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::V)]);
+    app.views[0].pb.set_frame(6, 0.0);
+    app.quiet();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::B)]);
+    assert_eq!(app.views[0].range, Some((2, 6)));
+    let bar = Bar::of(&app, 0);
+    bar_pointer(&ctx, &mut app, bar.seek(5.0));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6), "pointer over the bar uses the yellow range");
+    assert_eq!(app.views[0].range, Some((2, 6)));
+    assert_eq!(app.views[0].pb.frame, 6);
+}
+
+#[test]
+fn shift_f_over_the_playback_bar_sets_the_whole_file() {
+    for yellow in [Some((2, 6)), None] {
+        let ctx = egui::Context::default();
+        let mut app = f_bar_setup(&ctx, (3, 5));
+        app.views[0].range = yellow;
+        app.views[0].pb.set_frame(8, 0.0);
+        app.quiet();
+        let camera = app.views[0].cam;
+        let bar = Bar::of(&app, 0);
+        bar_pointer(&ctx, &mut app, bar.seek(4.0));
+        run_frame(&ctx, &mut app, &[(Modifiers::SHIFT, Key::F)]);
+        let view = &app.views[0];
+        assert_eq!(view.pb.working_range(), (0, 9), "yellow {yellow:?}");
+        assert_eq!(view.range, yellow);
+        assert_eq!(view.pb.frame, 8);
+        assert_eq!(view.cam, camera, "Shift+F over the bar fits no camera");
+        assert_eq!(app.history.actions.last().map(String::as_str), Some("PlaybackControls"));
+    }
+}
+
+#[test]
+fn f_over_the_playback_bar_without_a_yellow_range_does_nothing() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (3, 5));
+    let dir = comment_dir("f_bar_no_range");
+    app.start_test_action_log(&ctx, dir.join("record"));
+    frame_with(&ctx, &mut app, vec![]);
+    let bar = Bar::of(&app, 0);
+    bar_pointer(&ctx, &mut app, bar.seek(4.0));
+    let actions = app.history.actions.len();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (3, 5));
+    assert_eq!(app.views[0].range, None);
+    assert_eq!(app.history.actions.len(), actions, "no action without a range");
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(rows.iter().all(|r| r["kind"] != "playback_controls" && r["source"]["shortcut"] != "F"),
+        "no working range row and no F row: {rows:?}");
+}
+
+#[test]
+fn f_after_a_click_in_the_3d_view_keeps_the_range_and_fits_the_camera() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (2, 5));
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    let at = marker_on_screen(&app, 0);
+    click_at(&ctx, &mut app, at);
+    assert_eq!(key_focus::target(&ctx), key_focus::Target::Scene(0));
+    app.views[0].cam.pivot = v3(9.0, 9.0, 9.0);
+    app.views[0].cam.distance *= 2.0;
+    app.quiet();
+    let camera = app.views[0].cam;
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_ne!(app.views[0].cam, camera, "F over 3D fits the selection as today");
+    assert_eq!(app.views[0].range, Some((2, 6)), "yellow range stays");
+    assert_eq!(app.views[0].pb.working_range(), (2, 5), "working range stays");
+}
+
+#[test]
+fn f_over_the_3d_view_after_a_timeline_click_fits_the_camera_as_before() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (2, 5));
+    app.views[0].select(0, false);
+    app.views[0].range = Some((3, 4));
+    app.views[0].cam.pivot = v3(9.0, 9.0, 9.0);
+    app.views[0].cam.distance *= 2.0;
+    app.quiet();
+    let bar = Bar::of(&app, 0);
+    click_at(&ctx, &mut app, bar.seek(4.0));
+    assert_eq!(app.views[0].pb.frame, 4);
+    let at = app.views[0].scene_rect.left_center() + egui::vec2(20.0, 0.0);
+    bar_pointer(&ctx, &mut app, at);
+    let camera = app.views[0].cam;
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_ne!(app.views[0].cam, camera, "F over 3D fits the selection as today");
+    assert_eq!(app.views[0].pb.working_range(), (2, 5));
+    assert_eq!(app.views[0].range, Some((3, 4)));
+    let camera = app.views[0].cam;
+    run_frame(&ctx, &mut app, &[(Modifiers::SHIFT, Key::F)]);
+    frame_with(&ctx, &mut app, vec![]);
+    frame_with(&ctx, &mut app, vec![]);
+    assert_ne!(app.views[0].cam, camera, "Shift+F over 3D fits all as today");
+    assert_eq!(app.views[0].pb.working_range(), (2, 5), "working range stays");
+    assert_eq!(app.views[0].range, Some((3, 4)));
+}
+
+#[test]
+fn playback_after_f_over_the_band_stays_inside_forward_and_reverse() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (0, 9));
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6));
+    app.views[0].pb.rate = 50.0;
+
+    app.views[0].pb.set_frame(2, 0.0);
+    app.quiet();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Space)]);
+    assert!(app.views[0].pb.playing);
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        frame_with(&ctx, &mut app, vec![]);
+        seen.push(app.views[0].pb.frame);
+    }
+    assert!(seen.iter().all(|f| (2..=6).contains(f)), "forward stayed inside: {seen:?}");
+    assert!(seen.contains(&6) && seen.contains(&2), "forward looped inside: {seen:?}");
+
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Space)]);
+    assert!(!app.views[0].pb.playing);
+    app.views[0].pb.set_reverse(true, 0.0);
+    app.views[0].pb.set_frame(6, 0.0);
+    app.quiet();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Space)]);
+    assert!(app.views[0].pb.playing);
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        frame_with(&ctx, &mut app, vec![]);
+        seen.push(app.views[0].pb.frame);
+    }
+    assert!(seen.iter().all(|f| (2..=6).contains(f)), "reverse stayed inside: {seen:?}");
+    assert!(seen.contains(&2) && seen.contains(&6), "reverse looped inside: {seen:?}");
+}
+
+#[test]
+fn f_over_the_band_undo_and_redo_match_the_bracket_keys() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (0, 9));
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    let before = app.history.actions.len();
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6));
+    assert_eq!(app.history.actions[before..], ["PlaybackControls"], "one recorded action like the bracket keys");
+    let before_steps = steps(&app, 0);
+    undo_key(&ctx, &mut app);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6), "working range is a view action, like the bracket keys");
+    assert_eq!(app.views[0].range, Some((2, 6)));
+    redo_key(&ctx, &mut app);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6));
+    assert_eq!(app.views[0].range, Some((2, 6)));
+    assert_eq!(steps(&app, 0), before_steps);
+}
+
+#[test]
+fn f_over_the_band_logs_the_f_key() {
+    let ctx = egui::Context::default();
+    let mut app = f_bar_setup(&ctx, (0, 9));
+    let dir = comment_dir("f_bar_log");
+    app.start_test_action_log(&ctx, dir.join("record"));
+    frame_with(&ctx, &mut app, vec![]);
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (2, 6));
+    let path = app.finish_action_log().unwrap().unwrap();
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let row = rows.iter().find(|r| r["kind"] == "playback_controls").expect("working range row");
+    assert_eq!(row["source"]["shortcut"], "F");
+    assert_eq!(row["source"]["by"], "keyboard");
+    assert_eq!(row["source"]["via"], "shortcut");
+}
+
+#[test]
+fn f_over_one_playback_bar_changes_only_that_view() {
+    let ctx = egui::Context::default();
+    let mut app = two_views(&ctx);
+    app.views[0].range = Some((0, 1));
+    app.views[1].range = Some((4, 6));
+    app.views[0].pb.set_working_range(0, 9, 0.0);
+    app.views[1].pb.set_working_range(0, 9, 0.0);
+    app.quiet();
+    let at = Bar::of(&app, 1).seek(5.0);
+    bar_pointer(&ctx, &mut app, at);
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[1].pb.working_range(), (4, 6));
+    assert_eq!(app.views[0].pb.working_range(), (0, 9), "the other view stays");
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(1.0), bar.band(2.0));
+    assert_eq!(app.views[0].range, Some((1, 2)));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::F)]);
+    assert_eq!(app.views[0].pb.working_range(), (1, 2));
+    assert_eq!(app.views[1].pb.working_range(), (4, 6), "the other view stays");
+}
+
+#[test]
+fn delete_and_escape_after_a_band_drag_keep_their_old_behaviour() {
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    app.views[0].select(0, false);
+    app.quiet();
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    assert_eq!(key_focus::target(&ctx), key_focus::Target::PlaybackBand(0));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Delete)]);
+    assert!(app.marker_job_running(0), "Delete after a band drag still removes selected samples");
+
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    app.views[0].select(0, false);
+    app.quiet();
+    let bar = Bar::of(&app, 0);
+    drag(&ctx, &mut app, bar.band(2.0), bar.band(6.0));
+    assert_eq!(app.views[0].range, Some((2, 6)));
+    run_frame(&ctx, &mut app, &[(Modifiers::NONE, Key::Escape)]);
+    assert_eq!(app.views[0].range, None, "Esc clears the yellow range first");
+    assert!(app.views[0].selected.contains(&0), "marker selection stays");
+}

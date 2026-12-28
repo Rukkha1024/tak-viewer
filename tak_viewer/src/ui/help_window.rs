@@ -107,6 +107,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Shift+B / Shift+V", "Clear the edit range / select the whole file."),
         ("Green handles / Working Range", "Drag the handles or change Start and End to set where to play."),
         ("Shift+[ / Shift+] / Reset", "Set the play range back to the whole file."),
+        ("F / Shift+F over the playback bar", "Set the green working range to the yellow range / the whole file. Plain F with no yellow range does nothing."),
         ("Z / Shift+Z", "Go to the middle of the next / previous gap of your picks. Sets the yellow range to that gap."),
     ]),
     ("Tabs and Files", &[

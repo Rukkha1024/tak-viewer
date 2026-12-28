@@ -211,10 +211,10 @@ impl TakViewerApp {
             return;
         }
         // Two presses can arrive in one UI frame. Record each changed range separately.
-        self.observe(true);
         for press in presses {
             let stroke = press.stroke;
-            let pb = &mut self.views[self.active].pb;
+            let slot = self.active;
+            let pb = &self.views[slot].pb;
             let (start, end) = pb.working_range();
             let bounds = if press.modifiers.shift {
                 (pb.first, pb.last)
@@ -223,12 +223,27 @@ impl TakViewerApp {
             } else {
                 (start, pb.frame)
             };
-            pb.set_working_range(bounds.0, bounds.1, now);
-            if pb.working_range() != (start, end) {
-                self.action_log.mark_motion(self.active, "working_range", stroke.source());
-                self.remember_view_source(self.active, "playback_controls", stroke.source());
-                self.observe(true);
-            }
+            self.set_working_range_action(slot, bounds, now, stroke.source());
+        }
+    }
+
+    /// Set the green working range at `now` as one recorded action and action-log row with
+    /// `source` when it changes. Shared by `[` / `]` and `F` over the playback bar.
+    pub(in crate::app) fn set_working_range_action(
+        &mut self,
+        slot: usize,
+        bounds: (i64, i64),
+        now: f64,
+        source: crate::model::action_source::ActionSource,
+    ) {
+        self.observe(true);
+        let pb = &mut self.views[slot].pb;
+        let (start, end) = pb.working_range();
+        pb.set_working_range(bounds.0, bounds.1, now);
+        if pb.working_range() != (start, end) {
+            self.action_log.mark_motion(slot, "working_range", source);
+            self.remember_view_source(slot, "playback_controls", source);
+            self.observe(true);
         }
     }
 

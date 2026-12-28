@@ -162,20 +162,47 @@ impl TakViewerApp {
 
     pub(in crate::app) fn graph_fit_keys(&mut self, ctx: &egui::Context) {
         if key_focus::keys_blocked(ctx) || self.capture.is_some() || self.dirty_prompt.is_some()
-            || self.hold.is_some() || self.comment_edit.is_some() || self.view().data.is_none() {
+            || self.hold.is_some() || self.comment_edit.is_some() {
             return;
         }
         let whole = exact_key(ctx, Key::F, false, true, false);
         let selected = exact_key(ctx, Key::F, false, false, false);
         let Some(stroke) = whole.or(selected) else { return };
         let source = stroke.source();
-        if let Some(slot) = key_focus::target(ctx).graph() {
+        let target = key_focus::target(ctx);
+        if let Some(slot) = target.graph() {
+            if self.view().data.is_none() { return; }
             fit_graph(&mut self.views[slot], ctx, whole.is_some());
             self.action_log.mark_motion(slot, "graph_time", source);
             self.action_log.mark_motion(slot, "graph_value", source);
             return;
         }
+        let now = ctx.input(|input| input.time);
+        // Plain F after a click or drag in the yellow band wins over the pointer place.
+        if selected.is_some() {
+            if let Some(slot) = target.playback_band() {
+                if let Some(range) = self.views[slot].range {
+                    self.set_working_range_action(slot, range, now, source);
+                    return;
+                }
+            }
+        }
         let pointer = ctx.input(|input| input.pointer.hover_pos());
+        let bar = pointer.and_then(|p| self.open_views().into_iter().find(|&slot| {
+            let view = &self.views[slot];
+            view.data.is_some() && ctx.data(|d| d.get_temp::<egui::Rect>(crate::ui::playback::deck_rect_id(slot)))
+                .is_some_and(|rect| rect.contains(p))
+        }));
+        if let Some(slot) = bar {
+            if whole.is_some() {
+                let bounds = { let pb = &self.views[slot].pb; (pb.first, pb.last) };
+                self.set_working_range_action(slot, bounds, now, source);
+            } else if let Some(range) = self.views[slot].range {
+                self.set_working_range_action(slot, range, now, source);
+            }
+            return;
+        }
+        if self.view().data.is_none() { return; }
         let slot = pointer.and_then(|p| self.open_views().into_iter().find(|&slot| {
             let view = &self.views[slot];
             view.scene_rect.contains(p) && !view.graph_rect.is_some_and(|r| r.contains(p))

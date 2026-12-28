@@ -259,7 +259,7 @@ const CORE: &[(&str, Key, u8, &str)] = &[
     ("Previous Frame", Key::ArrowLeft, 0, "Playback"),
     ("Next 10 Frames", Key::ArrowUp, 0, "Playback"),
     ("Previous 10 Frames", Key::ArrowDown, 0, "Playback"),
-    ("Fit All", Key::F, SHIFT, "3D or Graph"),
+    ("Fit All", Key::F, SHIFT, "3D, Graph or Playback"),
     ("Add Comment (Hold or Tap)", Key::M, 0, "Comments"),
     ("Next Comment Type", Key::T, 0, "Comments"),
     ("Open File", Key::O, COMMAND, "Viewer"),
@@ -301,7 +301,7 @@ const CORE: &[(&str, Key, u8, &str)] = &[
     ("Show or Hide File 3", Key::Num3, 0, "Overlay"),
     ("Follow Selected", Key::G, 0, "3D"),
     ("Show Marker Names", Key::L, 0, "3D"),
-    ("Fit Selection or Range", Key::F, 0, "3D or Graph"),
+    ("Fit Selection or Range", Key::F, 0, "3D, Graph or Playback"),
     ("Toggle QuickLabel", Key::D, 0, "Markers"),
     ("Toggle QuickLabel", Key::Q, 0, "Markers"),
     ("Next Label", Key::S, 0, "Markers"),
@@ -427,6 +427,7 @@ impl TakViewerApp {
                 key_focus::target(ctx),
                 key_focus::Target::Scene(_)
                     | key_focus::Target::Markers(_)
+                    | key_focus::Target::PlaybackBand(_)
                     | key_focus::Target::Graph(..)
                     | key_focus::Target::GraphCell(..)
                     | key_focus::Target::NamedMarkers(_)
