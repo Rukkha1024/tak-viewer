@@ -3,23 +3,23 @@ use super::*;
 use tak_core::takm::actions::{self, EditBlock};
 
 /// Notice and whether a real change may be written. Never write over a newer block.
-pub(super) fn load_edits(path: &Path, id: &str, studio: &mut Studio, revision: &mut u64, captured: Option<(u64, EditBlock)>) -> (String, bool) {
-    let edit = captured.map_or_else(|| actions::read_edits_at(path, id, 1), Ok);
-    match edit.map(|(n, block)| { *revision = n; block }) {
-        Ok(EditBlock::None) => (String::new(), true),
-        Ok(EditBlock::Readable { bytes, .. }) => restore_block(studio, &bytes),
-        Ok(EditBlock::Newer { .. }) => ("편집을 불러오거나 저장할 수 없어요. 뷰어를 업데이트해 주세요.".into(), false),
-        Ok(EditBlock::Damaged) => ("저장한 편집이 손상됐어요. 원래 녹화에서 다시 편집해 주세요.".into(), true),
-        Err(_) => ("편집을 읽거나 저장할 수 없어요. 파일을 다시 열어 주세요.".into(), false),
+pub(super) fn load_edits(studio: &mut Studio, block: EditBlock) -> (String, bool) {
+    match block {
+        EditBlock::None => (String::new(), true),
+        EditBlock::Readable { bytes, .. } => restore_block(studio, &bytes),
+        EditBlock::Newer { .. } => ("편집을 불러오거나 저장할 수 없어요. 뷰어를 업데이트해 주세요.".into(), false),
+        EditBlock::Damaged => ("저장한 편집이 손상됐어요. 원래 녹화에서 다시 편집해 주세요.".into(), true),
     }
 }
 
-pub(super) fn save_edits(path: &Path, id: &str, bytes: &[u8], revision: &mut u64, token: Option<&mut String>) -> String {
-    let reason = match actions::write_edits_checked(path, id, 1, bytes, Some(*revision), token) {
+pub(super) fn save_edits(path: &Path, id: &str, bytes: &[u8], revision: &mut u64, token: &mut String) -> String {
+    let reason = match actions::write_edits_checked(path, id, 1, bytes, Some(*revision), Some(token)) {
         Ok(next) => { *revision = next; return String::new(); }
         Err(e) => e.to_string(),
     };
-    if reason == actions::OTHER_WINDOW { return reason; }
+    if matches!(reason.as_str(), actions::OTHER_WINDOW | actions::RECORDING_CHANGED | actions::RECORDING_RUNNING | actions::RECORDING_RECENT | actions::RECORDING_UNKNOWN) {
+        return reason;
+    }
     if reason == "다른 창에서 저장 중이에요." { return format!("편집 저장 실패. {reason}"); }
     let what = if reason == actions::FULL { "녹화 공간이 꽉 찼어요. 새 파일에 녹화해 주세요." }
         else if reason.contains("너무 커") { "편집한 양을 줄여 주세요." }
@@ -38,22 +38,25 @@ pub(super) struct Writer {
     thread: std::thread::JoinHandle<()>,
     pending: usize,
     pub attempted: bool,
+    warned_on_close: Option<&'static str>,
 }
 
 impl Writer {
-    pub fn new(path: PathBuf, id: String, mut revision: u64) -> Self {
+    pub fn new(path: PathBuf, id: String, mut revision: u64, mut token: String) -> Self {
         let (send, jobs) = channel::<Vec<u8>>();
         let (reply, result) = channel();
         let thread = std::thread::spawn(move || {
             for bytes in jobs {
-                if reply.send(save_edits(&path, &id, &bytes, &mut revision, None)).is_err() { break; }
+                let message = save_edits(&path, &id, &bytes, &mut revision, &mut token);
+                if reply.send(message).is_err() { break; }
             }
         });
-        Self { send, result, thread, pending: 0, attempted: false }
+        Self { send, result, thread, pending: 0, attempted: false, warned_on_close: None }
     }
 
     pub fn queue(&mut self, studio: &Studio) -> String {
         self.attempted = true;
+        self.warned_on_close = None;
         let Ok(bytes) = studio.encode() else { return "편집을 저장할 수 없어요. 편집한 양을 줄여 주세요.".into() };
         if self.send.send(bytes).is_err() { return "저장이 멈췄어요. 녹화를 다시 열어 주세요.".into(); }
         self.pending += 1;
@@ -68,11 +71,25 @@ impl Writer {
         if self.pending > 0 { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 
-    pub fn finish(self, notice: &mut String) {
-        drop(self.send);
-        // Use the recorder's full drain budget. A second close has no writer to wait for.
+    /// Retry a refused autosave on close. Keep the original token for a later close
+    /// unless the person already saw the warning and chose to close again.
+    pub fn keep_open(&mut self, studio: &Studio, notice: &mut String) -> Option<bool> {
+        let warned = self.warned_on_close;
+        let retry = [actions::RECORDING_RUNNING, actions::RECORDING_RECENT, actions::RECORDING_UNKNOWN];
+        if retry.iter().any(|reason| notice.starts_with(*reason)) {
+            *notice = self.queue(studio);
+        }
+        self.drain(notice);
+        let reason = retry.into_iter().chain([actions::RECORDING_CHANGED]).find(|reason| notice.starts_with(reason))?;
+        if warned == Some(reason) { return Some(false); }
+        notice.push_str(" 다시 닫으면 저장하지 못한 편집이 사라져요.");
+        self.warned_on_close = Some(reason);
+        Some(true)
+    }
+
+    fn drain(&mut self, notice: &mut String) {
         let deadline = std::time::Instant::now() + action_log_writer::CLOSE_WAIT;
-        for _ in 0..self.pending {
+        for _ in 0..std::mem::take(&mut self.pending) {
             match self.result.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
                 Ok(last) => *notice = last,
                 Err(_) => {
@@ -81,6 +98,11 @@ impl Writer {
                 }
             }
         }
+    }
+
+    pub fn finish(mut self, notice: &mut String) {
+        self.drain(notice);
+        drop(self.send);
         if self.thread.is_finished() && self.thread.join().is_err() {
             *notice = "저장이 멈췄어요. 녹화를 다시 열어 주세요.".into();
         }

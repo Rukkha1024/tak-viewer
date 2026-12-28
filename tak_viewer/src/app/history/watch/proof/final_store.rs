@@ -516,6 +516,240 @@ fn fs_progress_after_a_cut() {
     assert!(bad.is_empty(), "Progress refused: {bad:?}");
 }
 
+fn replay_sample(root: &Path, archive: bool) -> PathBuf {
+    use std::fs;
+    let mut raw = Vec::new();
+    takm::write(&mut raw, &tak_core::sample_tak::sample_tak(), "demo.tak", "test").unwrap();
+    let path = root.join(if archive { "two.takm" } else { "one.takm" });
+    if archive {
+        takm::write_v2_from_v1(&mut fs::File::create(&path).unwrap(), &raw).unwrap();
+    } else { fs::write(&path, &raw).unwrap(); }
+    path
+}
+
+fn unfinished_sample(path: &Path) -> actions::Recording {
+    let mut rec = actions::Recording::open(path).unwrap();
+    rec.append(0, 3000, br#"{"kind":"start","seq":1,"elapsed_ms":0,"details":{"format":2,"state":{}}}
+{"kind":"state","seq":2,"elapsed_ms":3000,"details":{}}
+"#).unwrap();
+    rec
+}
+
+#[test]
+fn recording_snapshot_player_long() {
+    let root = TempDir::new("player_long");
+    let mut lines = String::from("{\"kind\":\"start\",\"seq\":1,\"elapsed_ms\":0,\"details\":{\"format\":2,\"state\":{}}}\n");
+    for i in 2..=10001 {
+        lines += &format!("{{\"kind\":\"step\",\"seq\":{i},\"elapsed_ms\":{},\"details\":{{}}}}\n", i*360);
+    }
+    for archive in [false, true] {
+        let path = replay_sample(&root, archive);
+        let mut rec = actions::Recording::open(&path).unwrap();
+        rec.append(0, 3600360, lines.as_bytes()).unwrap();
+        rec.finish(1, 5400000, b"{\"kind\":\"stop\",\"seq\":10002,\"elapsed_ms\":5400000,\"details\":{}}\n").unwrap();
+        let mut times = Vec::new();
+        for n in 1..=7 {
+            let mut p = Player::new(&egui::Context::default(), Recording::load(&path, None).unwrap());
+            assert!(p.studio.trim(0, n as f64 * 1000., 5400000.));
+            p.dirty = Some(0.);
+            let start = Instant::now();
+            p.finish();
+            times.push(start.elapsed());
+            assert!(p.storage.is_empty(), "{}", p.storage);
+        }
+        times.sort();
+        println!("90 min player archive={archive} median {:?}, all {times:?}", times[3]);
+        assert_eq!(Recording::load(&path, None).unwrap().studio.output_len(), 5393000.);
+    }
+}
+
+fn refusal_picture(ctx: &egui::Context, textures: &mut soft_render::Textures, player: &mut Player, name: &str) {
+    let Some(out) = std::env::args_os().map(PathBuf::from).find(|p| p.ends_with(name)) else { return; };
+    player.playing = false;
+    player.at = 1500.;
+    let start = Instant::now();
+    for _ in 0..2 { render(ctx, textures, start, true, |c| player.present(c, None)); }
+    let image = render(ctx, textures, start, true, |c| player.present(c, None));
+    save(&out, &image);
+}
+
+#[test]
+fn recording_snapshot_player() {
+    use std::fs;
+    let root = TempDir::new("player_growth");
+    for archive in [false, true] {
+        let path = replay_sample(&root, archive);
+        let mut rec = unfinished_sample(&path);
+        let ctx = egui::Context::default();
+        let open = || Player::new(&ctx, Recording::load(&path, None).unwrap());
+        let mut player = open();
+        assert!(player.studio.trim(0, 1500., 3000.));
+        player.dirty = Some(0.);
+        let edit = player.studio.encode().unwrap();
+        let unchanged = fs::read(&path).unwrap();
+        let mut textures = soft_render::Textures::default();
+        player.save();
+        let start = Instant::now();
+        while player.storage == "Saving edits…" {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            player.writer.as_mut().unwrap().poll(&ctx, &mut player.storage);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(player.storage.contains("녹화 중이라"), "{}", player.storage);
+        if archive { refusal_picture(&ctx, &mut textures, &mut player, "running.png"); }
+        assert!(player.storage.contains("녹화가 끝난 뒤 녹화를 다시 열고 다시 편집해 주세요"));
+        assert!(player.hold_failed_close(), "archive={archive} accepted live edit");
+        assert!(player.storage.contains("녹화 중이라"), "{}", player.storage);
+        assert!(player.writable);
+        assert_eq!(player.studio.encode().unwrap(), edit);
+        assert!(fs::read(&path).unwrap() == unchanged);
+        rec.append(1, 6000, b"{\"kind\":\"state\",\"seq\":3,\"elapsed_ms\":6000,\"details\":{}}\n").unwrap();
+        let before = fs::read(&path).unwrap();
+        player.save();
+        assert!(player.hold_failed_close(), "archive={archive} accepted stale edit");
+        assert!(player.storage.contains("녹화가 끝난 뒤 녹화를 다시 열고 다시 편집해 주세요"), "{}", player.storage);
+        assert_eq!(player.studio.encode().unwrap(), edit);
+        assert!(fs::read(&path).unwrap() == before);
+        if archive { refusal_picture(&ctx, &mut textures, &mut player, "growth.png"); }
+        drop(player);
+        rec.finish(2, 7000, b"{\"kind\":\"stop\",\"seq\":4,\"elapsed_ms\":7000,\"details\":{}}\n").unwrap();
+        let mut live = open();
+        assert_eq!(live.studio.output_len(), 7000.);
+        assert!(live.storage.is_empty(), "{}", live.storage);
+        takm::append_lines(&path, &["2026-01-01T00:00:00+00:00,add,5,M,1,2,,hello,1,,x,".into()]).unwrap();
+        tak_core::edit::save::save_progress(&path, None, Some(4), None, None).unwrap();
+        for end in [4000., 3000.] {
+            assert!(live.studio.trim(0, 1500., end));
+            live.dirty = Some(0.);
+            live.save();
+        }
+        live.finish();
+        assert!(live.storage.is_empty(), "{}", live.storage);
+        assert_eq!(open().studio.output_len(), 1500.);
+    }
+}
+
+#[test]
+fn recording_snapshot_close_key() {
+    let root = TempDir::new("close_key");
+    takes(&root);
+    let path = root.join("a.takm");
+    let _rec = unfinished_sample(&path);
+    let ctx = egui::Context::default();
+    let mut player = Player::new(&ctx, Recording::load(&path, None).unwrap());
+    assert!(player.studio.trim(0, 1500., 3000.));
+    player.dirty = Some(0.);
+    for first in [true, false] {
+        let mut input = egui::RawInput::default();
+        input.modifiers.ctrl = true;
+        for _ in 0..if first { 2 } else { 1 } {
+            input.events.push(egui::Event::Key { key:egui::Key::W, physical_key:None,
+                pressed:true, repeat:false, modifiers:input.modifiers });
+        }
+        let out = ctx.run(input, |c| player.close_input(c));
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert_eq!(cmds.iter().filter(|c| matches!(c,egui::ViewportCommand::CancelClose)).count(), usize::from(first));
+        assert!(!cmds.iter().any(|c| matches!(c,egui::ViewportCommand::Close)));
+    }
+}
+
+#[test]
+fn recording_snapshot_claims() {
+    use tak_core::test_support::{ChildGuard, child_test, coordination_root};
+    use std::fs;
+    const KEY: &str = "TAK_CLAIM_TEST";
+    if std::env::var_os(KEY).is_none() {
+        let root = TempDir::new("claims");
+        let mut child = child_test(module_path!(), "recording_snapshot_claims");
+        child.args(std::env::args_os().filter(|p| Path::new(p).extension().is_some_and(|e| e == "png")));
+        ChildGuard(child.env(KEY, "1").env("TAK_TEST_COORDINATION_ROOT", &*root).spawn().unwrap()).assert_one_passed();
+        return;
+    }
+    let root = coordination_root();
+    let folder = root.join("tak_viewer_recordings_v1");
+    fs::write(&folder, b"blocked").unwrap();
+    let ctx = egui::Context::default();
+    let mut textures = soft_render::Textures::default();
+    let mut players = Vec::new();
+    for archive in [false, true] {
+        let path = replay_sample(&root, archive);
+        drop(unfinished_sample(&path));
+        let before = fs::read(&path).unwrap();
+        let mut player = Player::new(&ctx, Recording::load(&path, None).unwrap());
+        assert!(player.studio.trim(0, 1500., 3000.));
+        player.dirty = Some(0.);
+        let run = |token: Option<&str>| batch::execute(&path, Some("1"), Default::default(),
+            Some(br#"[{"cut":1500},{"remove":0}]"#), token.is_none(), token);
+        let preview = run(None).unwrap();
+        for (reason, name) in [(actions::RECORDING_UNKNOWN, "folder.png"), (actions::RECORDING_RECENT, "recent.png")] {
+            if reason == actions::RECORDING_RECENT {
+                fs::remove_file(&folder).unwrap();
+                fs::create_dir(&folder).unwrap();
+            }
+            assert!(run(preview["token"].as_str()).unwrap_err().starts_with(reason));
+            assert!(player.hold_failed_close());
+            assert!(player.storage.starts_with(reason), "{}", player.storage);
+            if archive { refusal_picture(&ctx, &mut textures, &mut player, name); }
+            assert!(fs::read(&path).unwrap() == before);
+        }
+        fs::remove_dir(&folder).unwrap();
+        fs::write(&folder, b"blocked").unwrap();
+        players.push((path, player));
+    }
+    fs::remove_file(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    std::thread::sleep(Duration::from_secs(34));
+    for (path, mut player) in players {
+        assert!(!player.hold_failed_close());
+        assert!(player.storage.is_empty(), "{}", player.storage);
+        assert_eq!(Recording::load(&path, None).unwrap().studio.output_len(), 1500.);
+    }
+}
+
+#[test]
+fn recording_snapshot_running() {
+    use tak_core::test_support::{ChildGuard, child_test};
+    use std::fs;
+    const KEY: &str = "TAK_RUNNING_REPLAY_TEST";
+    if let Some(path) = std::env::var_os(KEY) {
+        let path = Path::new(&path);
+        let mut player = Player::new(&egui::Context::default(), Recording::load(path, None).unwrap());
+        assert!(player._in_use.is_some());
+        let run = |token: Option<&str>| batch::execute(path, Some("1"), Default::default(),
+            Some(br#"[{"cut":1500},{"remove":0}]"#), token.is_none(), token);
+        let preview = run(None).unwrap();
+        let reason = run(Some(preview["token"].as_str().unwrap())).unwrap_err();
+        assert!(reason.contains("녹화 중이라"), "{reason}");
+        assert!(player.studio.trim(0, 1500., 3000.));
+        player.dirty = Some(0.);
+        assert!(player.hold_failed_close());
+        assert!(player.storage.contains("녹화 중이라"), "{}", player.storage);
+        assert!(player.storage.contains("다시 닫으면 저장하지 못한 편집이 사라져요."));
+        assert!(!player.hold_failed_close());
+        return;
+    }
+    let root = TempDir::new("running_replay");
+    for archive in [false, true] {
+        let path = replay_sample(&root, archive);
+        let mut rec = actions::Recording::open(&path).unwrap();
+        // Synthetic clock outside the 30 s grace period. Only the recorder's claim can block.
+        rec.append(0, 3600000, br#"{"kind":"start","seq":1,"elapsed_ms":0,"details":{"format":2,"state":{}}}
+{"kind":"state","seq":2,"elapsed_ms":3600000,"details":{}}
+"#).unwrap();
+        let before = fs::read(&path).unwrap();
+        ChildGuard(child_test(module_path!(), "recording_snapshot_running").env(KEY, &path).spawn().unwrap()).assert_one_passed();
+        let mut player = Player::new(&egui::Context::default(), Recording::load(&path, None).unwrap());
+        assert!(player.studio.trim(0, 1500., 3000.));
+        player.dirty = Some(0.);
+        assert!(player.hold_failed_close());
+        assert!(fs::read(&path).unwrap() == before);
+        drop(rec); // Crash without a final part. Retry in the same player, still holding its claim.
+        assert!(!player.hold_failed_close());
+        assert!(player.storage.is_empty(), "{}", player.storage);
+        assert_eq!(Recording::load(&path, None).unwrap().studio.output_len(), 1500.);
+    }
+}
+
 /// Watch pressed twice: two replay windows on one recording, a change in each.
 #[test]
 fn fs_two_replay_windows() {

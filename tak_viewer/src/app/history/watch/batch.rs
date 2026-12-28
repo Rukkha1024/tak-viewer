@@ -53,7 +53,10 @@ fn apply(s: &mut Studio, input: &[u8]) -> Result<(), String> {
 
 fn commit(path: &Path, id: &str, bytes: &[u8], revision: &mut u64, token: &mut String) -> Result<(), String> {
     use tak_core::takm::actions::{self, EditBlock};
-    let error = saves::save_edits(path, id, bytes, revision, Some(token));
+    let error = saves::save_edits(path, id, bytes, revision, token);
+    if matches!(error.as_str(), actions::RECORDING_RUNNING | actions::RECORDING_RECENT | actions::RECORDING_CHANGED | actions::RECORDING_UNKNOWN) {
+        return Err(error);
+    }
     if error.is_empty() { return Ok(()); }
     match actions::read_edits_checked(path, id, 1, Some(token)) {
         Ok((n, EditBlock::Readable { .. } | EditBlock::None)) if n > *revision || (n == *revision && error != actions::OTHER_WINDOW) =>
@@ -131,16 +134,21 @@ mod tests {
             drop(rec);
             let full = fs::read(&path).unwrap();
             states.push(full.clone());
-            let mut writer = saves::Writer::new(path.clone(), window.id.clone().unwrap(), window.revision);
+            let reason = commit(&path, window.id.as_deref().unwrap(), &window.studio.encode().unwrap(),
+                &mut window.revision.clone(), &mut window.token.clone().unwrap()).unwrap_err();
+            assert_eq!(reason, takm::actions::RECORDING_CHANGED);
+            let mut writer = saves::Writer::new(path.clone(), window.id.clone().unwrap(), window.revision, window.token.take().unwrap());
             writer.queue(&window.studio);
             let mut notice = String::new();
             writer.finish(&mut notice);
-            assert!(notice.is_empty(), "{notice}");
+            assert_eq!(notice, takm::actions::RECORDING_CHANGED);
+            assert_eq!(window.studio.output_len(), 1500.);
+            assert!(fs::read(&path).unwrap() == full);
             drop(window);
             let reopened = Recording::load(&path, None).unwrap();
             println!("window length={} output={} storage={}", reopened.studio.length(), reopened.studio.output_len(), reopened.storage);
-            assert_eq!(reopened.revision, 1);
-            assert!(reopened.storage.contains("손상"));
+            assert_eq!(reopened.revision, 0);
+            assert!(reopened.storage.is_empty(), "{}", reopened.storage);
             assert_eq!(reopened.studio.output_len(), duration as f64);
             drop(reopened);
             fs::write(&path, &full).unwrap();

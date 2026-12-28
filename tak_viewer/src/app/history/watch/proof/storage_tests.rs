@@ -325,6 +325,9 @@ fn recording_cut_two_processes() {
         let expected = crate::model::action_replay::take_digest(&run.app.views[0].data.as_ref().unwrap().take);
         assert_ne!(expected,old);
         ChildGuard(child_test(module_path!(),"recording_cut_two_processes").env(KEY,&path).spawn().unwrap()).assert_one_passed();
+        let mut player = Player::new(&egui::Context::default(), Recording::load(&path, None).unwrap());
+        assert!(player.studio.cut(20000.));
+        player.dirty = Some(0.);
         run.app.save_markers(&ctx,0,false,false);
         for _ in 0..100 {
             steps(&mut run,3);
@@ -333,7 +336,10 @@ fn recording_cut_two_processes() {
         assert!(!run.app.views[0].marker_dirty(),"layout {layout}");
         drop(run);
         assert_eq!(crate::model::action_replay::take_digest(&tak_core::tak::read_take(&path).unwrap()),expected);
+        player.finish();
+        assert!(player.storage.is_empty(), "{}", player.storage);
         let studio=Recording::load(&path,None).unwrap().studio;
+        assert_eq!(studio.clips().len(), 2);
         assert_eq!(studio.output_len(),40000.);
         for (n,key) in ["Ctrl+Z","Ctrl+S"].into_iter().enumerate() {
             let i=studio.actions().iter().position(|a|a.seq==seq+n as u64).unwrap();

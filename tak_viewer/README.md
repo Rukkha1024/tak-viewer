@@ -455,6 +455,8 @@ tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
 
 ### Read an action log
 
+Wait for recording to end before saving. You can preview while recording. After stop, read again and repeat preview. After a crash, wait 30 seconds from the last event. Saving requires readable recorder status.
+
 Read the newest edit state with `tak_viewer --edit-recording FILE.takm`. Select `--recording N` for both preview and save. Preview `--from EDITS.json --dry-run`, then replace `--dry-run` with `--if-edit TOKEN` to save once. Copy `token` from the preview. It checks the recording and saved edits before the change. It does not check the requested rows. Check `output_ms` and `state.clips` in the save reply. After refusal, read again, preview again and check the new clips before saving. Logs support read and preview only. For moved sources add `--relink OLD NEW` per exact logged path to either this command or `--watch-actions`. Links last one run.
 
 Use a JSON array such as `[{"cut":1000},{"speed":[1,2]},"undo","redo"]`. Recorded milliseconds, zero-based indices after each row. Invalid or unchanged row cancels all. Undo covers clips, zoom ranges and hidden shortcuts, as in the player. Use these row forms.

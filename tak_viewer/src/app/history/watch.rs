@@ -153,17 +153,20 @@ impl Recording {
         let embedded = tak_core::takm::is_takm_path(path);
         use crate::storage::recordings;
         let mut token = None;
+        let mut revision = 0;
         let mut captured = None;
         let missing = "녹화를 열 수 없어요. 파일과 녹화 번호를 확인해 주세요.";
-        let (reader,id) = if embedded && !interactive {
+        let (reader,id) = if embedded {
             let id = recordings::select(path, choice).map_err(|e| {
+                if interactive { return missing.to_owned(); }
                 if !path.is_file() { return format!("{} 경로를 확인해 주세요. {e}", path.display()); }
                 format!("{e} 녹화가 없으면 복사본을 --only로 열고 --send PID --start-recording 후 --send PID --stop-recording으로 마쳐 주세요.")
             })?;
             let (reader, n, block, guard) = tak_core::takm::actions::command_reader(path, &id, 1)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| if interactive { missing.to_owned() } else { e.to_string() })?;
             token = Some(guard);
-            captured = Some((n, block));
+            revision = n;
+            captured = Some(block);
             (Box::new(reader) as Box<dyn std::io::Read>, Some(id))
         } else { recordings::open(path, choice).map_err(|_| missing)? };
         let in_use = id.as_deref().and_then(|id| tak_core::takm::actions::playing(path, id));
@@ -229,9 +232,8 @@ impl Recording {
         }
         if timeline.cut { warning = format!("녹화 끝이 잘렸어요. 남은 부분만 볼 수 있어요. {warning}").trim_end().to_owned(); }
         let mut studio = actions::build(&mut timeline,&files,&edits);
-        let mut revision = 0;
-        let (storage,writable) = match id.as_deref() {
-            Some(key) => saves::load_edits(path,key,&mut studio,&mut revision,captured),
+        let (storage,writable) = match captured {
+            Some(block) => saves::load_edits(&mut studio, block),
             None => (NOT_KEPT.into(),true),
         };
         Ok(Self { in_use,path:path.to_owned(),studio,storage,writable,revision,token,id,timeline, files, stamps, warning, edits })
@@ -340,8 +342,8 @@ impl Player {
         app.no_persist = true;
         app.anatomy.replay = true;
         app.action_log.recordings.replay = Some(Default::default());
-        let writer = recording.id.as_ref().filter(|_| recording.writable)
-            .map(|id| saves::Writer::new(recording.path.clone(),id.clone(),recording.revision));
+        let writer = recording.id.as_ref().zip(recording.token).filter(|_| recording.writable)
+            .map(|(id, token)| saves::Writer::new(recording.path.clone(), id.clone(), recording.revision, token));
         Self { _in_use:recording.in_use, path:recording.path, studio:recording.studio, storage:recording.storage,writable:recording.writable,
             id:recording.id,writer,dirty:None,editor:Default::default(),strip:Default::default(),
             app, files: recording.files, stamps: recording.stamps, opened: Default::default(),
@@ -365,7 +367,9 @@ impl Player {
 
     fn close_input(&mut self, ctx: &egui::Context) {
         let (button, key) = ctx.input(|i| (i.viewport().close_requested(),
-            (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::W)));
+            i.key_pressed(egui::Key::W) && i.events.iter().any(|e| matches!(e, egui::Event::Key {
+                key: egui::Key::W, pressed: true, repeat: false, modifiers, ..
+            } if modifiers.command || modifiers.ctrl))));
         if !button && !key { return; }
         if self.hold_failed_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -374,8 +378,11 @@ impl Player {
 
     fn hold_failed_close(&mut self) -> bool {
         if !self.writer.as_ref().is_some_and(|w| w.attempted || self.dirty.is_some()) { return false; }
-        self.finish();
-        if self.storage.is_empty() { return false; }
+        self.save();
+        let hold = self.writer.as_mut().and_then(|w| w.keep_open(&self.studio, &mut self.storage));
+        if hold == Some(true) { return true; }
+        if let Some(writer) = self.writer.take() { writer.finish(&mut self.storage); }
+        if self.storage.is_empty() || hold == Some(false) { return false; }
         self.writable = false;
         true
     }

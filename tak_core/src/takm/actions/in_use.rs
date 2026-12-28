@@ -47,22 +47,41 @@ impl Drop for InUse {
 /// Why a recording must stay for now. Viewers up to 0.136.0 give no sign, but a recorder adds a part
 /// every five seconds, so a recording without an end is left alone for half a minute.
 pub fn blocked(take: &Path, id: &str, last_ms: u64, complete: bool) -> Option<Use> {
+    used(take, id).or_else(|| (!complete && recent(last_ms)).then_some(Use::Making))
+}
+
+fn recent(last_ms: u64) -> bool {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    used(take, id).or_else(|| (!complete && now.abs_diff(last_ms) < 30_000).then_some(Use::Making))
+    now.abs_diff(last_ms) < 30_000
 }
 
 pub(crate) fn used(take: &Path, id: &str) -> Option<Use> {
-    [Use::Making, Use::Playing].into_iter().find(|&what| {
-        let Ok(prefix) = prefix(take, id, what) else { return false };
-        std::fs::read_dir(folder()).into_iter().flatten().flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-            .any(|e| {
-                let Ok(file) = File::open(e.path()) else { return false };
-                match file.try_lock() {
-                    Err(std::fs::TryLockError::WouldBlock) => true,
-                    Err(_) => false,
-                    Ok(()) => { drop(file); let _ = std::fs::remove_file(e.path()); false }
-                }
-            })
-    })
+    [Use::Making, Use::Playing].into_iter().find(|&what| claimed(take, id, what).unwrap_or(false))
+}
+
+pub(super) fn check_save(take: &Path, id: &str, last_ms: u64) -> Result<()> {
+    match claimed(take, id, Use::Making) {
+        Err(_) => err(RECORDING_UNKNOWN),
+        Ok(true) => err(RECORDING_RUNNING),
+        Ok(false) if recent(last_ms) => err(RECORDING_RECENT),
+        Ok(false) => Ok(()),
+    }
+}
+
+fn claimed(take: &Path, id: &str, what: Use) -> io::Result<bool> {
+    let prefix = prefix(take, id, what)?;
+    for entry in std::fs::read_dir(folder())? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) { continue; }
+        let file = File::open(entry.path())?;
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(e) => return Err(e.into()),
+            Ok(()) => {
+                drop(file);
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(false)
 }

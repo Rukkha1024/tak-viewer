@@ -132,10 +132,10 @@ B79,Record my actions,tak_viewer --send PID --start-recording,full,Only in --onl
 B79c,Stop recording,tak_viewer --send PID --stop-recording,full,Command starts only. Poll recording.closing and the list.,manual
 B79d,Restore deleted recording,tak_viewer --send PID --restore-recording 1,full,Deleting --only window with row still in history.,manual
 B79e,Read edit state,tak_viewer --edit-recording FILE.takm,full,Newest or --recording N.,manual
-B79f,Cut remove pin speed trim clean undo redo,tak_viewer --edit-recording FILE.takm --from EDITS.json --dry-run,full,One ordered list.,manual
+B79f,Cut remove pin speed trim clean undo redo,tak_viewer --edit-recording FILE.takm --from EDITS.json --dry-run,full,One ordered list. Preview during recording. Save after stop.,manual
 B79g,Zoom add resize aim level remove disable and motion,tak_viewer --edit-recording FILE.takm --from EDITS.json --dry-run,full,Same player requests.,manual
 B79h,Cursor shortcut labels visibility and hiding,tak_viewer --edit-recording FILE.takm --from EDITS.json --dry-run,full,Same player settings.,manual
-B79i,Save recording edits,tak_viewer --edit-recording FILE.takm --from EDITS.json --recording 1 --if-edit TOKEN,full,TAKM only. Logs allow preview.,manual
+B79i,Save recording edits,tak_viewer --edit-recording FILE.takm --from EDITS.json --recording 1 --if-edit TOKEN,full,TAKM only. No save during recording. Logs allow preview.,manual
 B79j,Relink moved source,tak_viewer --watch-actions LOG --relink OLD NEW,full,One session per log.,manual
 B79k,Count actions,tak_viewer --read-actions LOG --counts,full,Read only.,manual
 B80,"Show, hide, place and reset panels",tak_viewer --headless --screenshot OUT.png --comments FILE,partial,pending: Live --send PID --set panels=reset resets layout. Toggle sides or show or hide named panels. Personal placement by dragging depends on pointer location.,tak_viewer::ui::marker_order.GoToLabeling|Key.Toggle Left Panels|Key.Toggle Right Panels|Key.Toggle Bottom Panels|Menu.Left Panels|Menu.Bottom Panels|Menu.Right Panels|Menu.Reset Layout

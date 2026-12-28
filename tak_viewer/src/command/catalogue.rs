@@ -360,7 +360,7 @@ fn request_details(name: &str, entry: &mut Value) {
             entry["groups"]["layout"]["save"] = json!("Copy result from get start with key graph. Match name to key. Saving pins the shape (chosen=true).");
         }
         "--edit-recording" => {
-            entry["retry"] = json!("Read the recording again. Check clips, repeat --dry-run and verify output_ms. Only then replace --dry-run with --if-edit and the preview token.");
+            entry["retry"] = json!("Wait for recording to end. Read the recording again. Check clips, repeat --dry-run and verify output_ms. Only then replace --dry-run with --if-edit and the preview token.");
             entry["request_examples"] = json!([{"task":"recording",
                 "command":"--edit-recording example.takm --recording 1 --from rows.json --dry-run",
                 "requires":"Recording 1 with one original clip longer than 400 ms. Cut at 400 ms, double speed of piece 1 before removing piece 0. Indices change after removal.",

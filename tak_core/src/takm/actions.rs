@@ -11,9 +11,12 @@ pub use remove::notice_removed;
 #[cfg(feature = "test-support")]
 pub use remove::notices;
 pub use in_use::{InUse, Use, blocked, playing};
+pub const RECORDING_RUNNING: &str = "녹화 중이라 편집을 저장하지 못했어요. 녹화가 끝난 뒤 녹화를 다시 열고 다시 편집해 주세요.";
+pub const RECORDING_UNKNOWN: &str = "녹화 상태 폴더를 읽을 수 없어 편집을 저장하지 못했어요.";
+pub const RECORDING_RECENT: &str = "녹화가 방금 끊겨 편집을 저장하지 못했어요. 30초 뒤에 다시 시도해 주세요.";
 #[cfg(test)]
 pub(crate) use in_use::used;
-pub use edits::{EditBlock, OTHER_WINDOW, read_edits, read_edits_at, write_edits, write_edits_after};
+pub use edits::{EditBlock, OTHER_WINDOW, RECORDING_CHANGED, read_edits, read_edits_at, write_edits, write_edits_after};
 pub use edits::{command_reader, read_edits_checked, write_edits_checked};
 
 const PART: usize = 1 << 20;
@@ -136,7 +139,7 @@ fn count<'a>(line: &'a str, seen: &mut Vec<Seen>, exact: &mut BTreeMap<&'a str, 
     let Some(r) = whole else { return true };
     exact.insert(r.id, place);
     let info = entry.info.get_or_insert_with(|| Info {
-        number: entry.number, id: r.id.into(), start_ms: u64::from_str_radix(&r.id[..16], 16).unwrap(),
+        number: entry.number, id: r.id.into(), start_ms: r.start_ms(),
         elapsed_ms: 0, parts: 0, complete: false,
     });
     if info.id != r.id {
@@ -152,6 +155,10 @@ fn count<'a>(line: &'a str, seen: &mut Vec<Seen>, exact: &mut BTreeMap<&'a str, 
 }
 
 const HEAD: &str = "@AR1,action,";
+
+impl Row<'_> {
+    fn start_ms(&self) -> u64 { u64::from_str_radix(&self.id[..16], 16).unwrap() }
+}
 
 /// The rows of a line. More than one when the line break between them is damaged.
 fn joined(line: &str) -> impl Iterator<Item = &str> {

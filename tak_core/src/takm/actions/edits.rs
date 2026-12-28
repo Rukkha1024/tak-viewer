@@ -169,6 +169,7 @@ pub fn write_edits(path: &Path, id: &str, version: u32, bytes: &[u8]) -> Result<
 }
 
 pub const OTHER_WINDOW: &str = "다른 창에서 이 녹화를 고쳤어요. 그 편집은 그대로 있어요.";
+pub const RECORDING_CHANGED: &str = "녹화 내용이 바뀌어 편집을 저장하지 못했어요. 녹화가 끝난 뒤 녹화를 다시 열고 다시 편집해 주세요.";
 
 /// `after` is the revision this editor started from or wrote last. A newer one belongs to another
 /// window and stays.
@@ -210,9 +211,18 @@ pub fn write_edits_checked(path: &Path, id: &str, version: u32, bytes: &[u8], af
     let (current, key) = if let Some(expected) = token.as_deref() {
         #[cfg(test)]
         let started = std::time::Instant::now();
-        let (_, current, key) = snapshot(&target, &text, id)?;
+        let (rows, current, key) = snapshot(&target, &text, id)?;
         if *expected != edit_token(&key, id, current.revision, current.line, current.damaged) {
+            // The recording key precedes the edit digest in edit_token.
+            if expected.rsplit('.').nth(1) != Some(key.as_str()) {
+                return err(RECORDING_CHANGED);
+            }
             return err(OTHER_WINDOW);
+        }
+        let last = rows.last().ok_or_else(|| TakError("녹화를 찾을 수 없어요.".into()))?;
+        let last_ms = last.start_ms().saturating_add(last.elapsed);
+        if !last.end {
+            in_use::check_save(&target, id, last_ms)?;
         }
         #[cfg(test)]
         println!("locked snapshot {} bytes {:?}", text.len(), started.elapsed());
@@ -267,7 +277,16 @@ fn recording_snapshot_long() {
         } else { std::fs::write(&path, &raw).unwrap(); }
         let mut rec = Recording::open(&path).unwrap();
         rec.append(0, 3600360, lines.as_bytes()).unwrap();
-        rec.finish(1, 5400000, b"{\"kind\":\"stop\",\"seq\":10002,\"elapsed_ms\":5400000,\"details\":{}}\n").unwrap();
+        let stop = b"{\"kind\":\"stop\",\"seq\":10002,\"elapsed_ms\":5400000,\"details\":{}}\n";
+        rec.finish(1, 5400000, stop).unwrap();
+        // v0.148.0 wire bytes, substituting only this recording's ID.
+        let mut expected = String::new();
+        for (part, ms, kind, raw) in [(0, 3600360, "part", lines.as_bytes()), (1, 5400000, "end", stop.as_slice())] {
+            let packed = zstd::bulk::compress(raw, 3).unwrap();
+            expected += &format!("@AR1,action,{},{part},{ms},{kind},zstd,{},{:x},{},,\r\n",
+                rec.id(), raw.len(), Sha256::digest(&packed), STANDARD.encode(packed));
+        }
+        assert!(read_tail_text(&path).unwrap().ends_with(&expected));
         let (_, n, _, mut token) = command_reader(&path, rec.id(), 1).unwrap();
         let now = std::time::Instant::now();
         write_edits_checked(&path, rec.id(), 1, b"{}", Some(n), Some(&mut token)).unwrap();

@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.149.1 — 2026-12-28
+
+- The player and the edit command now stop you from saving while recording or if the recording has changed. Stop recording, then reopen it and edit again.
+- If recording stopped by accident, wait 30 seconds and try again in the same player. The player warns you before you lose your edits.
+
 ## v0.149.0 — 2026-12-28
 
 - See Neck and Trunk with both legs in Joint Bars. All eight bars fill at 800 degrees/s. A missing value hides the entire bar until it returns. Zero stays visible.

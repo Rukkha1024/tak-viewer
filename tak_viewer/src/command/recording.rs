@@ -6,6 +6,7 @@ use tak_core::cli_args::{self, CommandError::{Argument, Failure}, ValuePolicy};
 pub(crate) const USAGE: &str = "tak_viewer --watch-actions LOG_OR_TAKM [--recording N] [--relink OLD NEW]
 tak_viewer --edit-recording LOG_OR_TAKM [--recording N] [--relink OLD NEW] [--from EDITS.json [--dry-run | --if-edit TOKEN]]
 Save requires --recording N and --if-edit TOKEN from state or preview.
+Wait for recording to end before saving. You can preview while recording.
 The token checks the state before editing. It does not check your list of changes.
 Check the saved length (output_ms) and pieces (state.clips) in the reply.
 tak_viewer --send PID [--start-recording | --stop-recording | --restore-recording N]
