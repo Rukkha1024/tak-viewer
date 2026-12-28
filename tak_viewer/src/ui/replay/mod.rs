@@ -24,9 +24,12 @@ pub struct Frame<'a> {
     pub pointer: Option<Pointer>,
     pub estimated: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Request {
+    #[serde(skip)]
     Seek(f64),
+    #[serde(skip)]
     Play(bool),
     Cut(f64),
     Remove(usize),
@@ -45,7 +48,9 @@ pub enum Request {
     Visibility(bool, bool, bool),
     Label(f32),
     Cursor(Cursor),
+    #[serde(skip)]
     Begin,
+    #[serde(skip)]
     End,
     Undo,
     Redo,

@@ -5,6 +5,90 @@ use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
+fn recording_save_guard() {
+    use tak_core::takm;
+    let dir = tak_core::test_support::TempDir::new("recording_guard");
+    let src = dir.join("guard.tak");
+    fs::write(&src, tak_core::sample_tak::sample_tak()).unwrap();
+    let path = takm::convert(&src, None).unwrap().out;
+    let log = br#"{"kind":"start","seq":1,"elapsed_ms":0,"details":{"format":2,"state":{}}}
+{"kind":"stop","seq":2,"elapsed_ms":3000,"details":{}}
+"#;
+    let add = || takm::actions::Recording::open(&path).unwrap().finish(0, 3000, log).unwrap();
+    add();
+    let call = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(dir.as_path())
+            .arg("--edit-recording").arg(&path).args(flags).output().unwrap();
+        println!("{flags:?} {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let token = |flags: &[&str]| serde_json::from_slice::<Value>(&call(flags).stdout).unwrap()["token"].as_str().unwrap().to_owned();
+    let first = token(&[]);
+    let link = dir.join("alias.takm");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let alias = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(dir.as_path())
+        .args(["--edit-recording", "./alias.takm"]).output().unwrap();
+    assert!(alias.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&alias.stdout).unwrap()["token"], first);
+    fs::write(dir.join("rows"), r#"[{"cut":1500}]"#).unwrap();
+    let copy = dir.join("copy.takm");
+    fs::copy(&path, &copy).unwrap();
+    let before = fs::read(&copy).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(dir.as_path())
+        .args(["--edit-recording", "copy.takm", "--from", "rows", "--recording", "1", "--if-edit", &first])
+        .output().unwrap();
+    println!("copy guard: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(before == fs::read(&copy).unwrap());
+    let refuse = |flags: &[&str], current: &str| {
+        let old = fs::read(&path).unwrap();
+        let out = call(flags);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(current));
+        assert!(old == fs::read(&path).unwrap());
+    };
+    refuse(&["--from","rows","--recording","1"], &first);
+    refuse(&["--from","rows","--if-edit",&first], &first);
+    let save = |t: &str| token(&["--from","rows","--recording","1","--if-edit",t]);
+    let second = save(&first);
+    fs::write(dir.join("rows"), r#"[{"remove":1}]"#).unwrap();
+    assert_eq!(token(&["--from","rows","--dry-run"]), second);
+    fs::write(dir.join("rows"), r#"[{"cut":700}]"#).unwrap();
+    let third = save(&second);
+    fs::write(dir.join("rows"), r#"[{"remove":1}]"#).unwrap();
+    refuse(&["--from","rows","--recording","1","--if-edit",&second], &third);
+    add();
+    refuse(&["--from","rows","--recording","2","--if-edit",&first], &token(&[]));
+}
+
+#[test]
+fn replay_command_synthetic() {
+    let dir = tak_core::test_support::TempDir::new("command_replay");
+    let log = r#"{"kind":"start","seq":1,"elapsed_ms":0,"details":{"format":2,"state":{"views":[{"file":{"path":"old.takm"}}]}}}
+{"kind":"stop","seq":2,"elapsed_ms":3000,"details":{}}
+"#;
+    fs::write(dir.join("demo.jsonl"), log).unwrap();
+    fs::write(dir.join("edits.json"), r#"[{"cut":1000},{"speed":[1,2]},"undo","redo",{"add":0},{"resize":[0,100,700]},{"level":[0,3]},{"aim":[0,[10,20]]},{"disable":[0,true]}]"#).unwrap();
+    let src = dir.join("new.tak");
+    fs::write(&src, tak_core::sample_tak::sample_tak()).unwrap();
+    let moved = tak_core::takm::convert(&src, None).unwrap().out;
+    let call = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tak_viewer")).current_dir(dir.as_path())
+            .args(["--edit-recording", "demo.jsonl", "--from", "edits.json"]).args(flags).output().unwrap();
+        println!("tak_viewer --edit-recording demo.jsonl --from edits.json {}\n{}{}exit {}",
+            flags.join(" "), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), out.status);
+        out
+    };
+    let preview = call(&["--dry-run", "--relink", "old.takm", moved.to_str().unwrap()]);
+    assert!(preview.status.success());
+    let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(result["output_ms"], 2000.0);
+    assert_eq!(result["state"]["zooms"][0]["disabled"], true);
+    assert_eq!(result["files"]["old.takm"], moved.to_str().unwrap());
+    assert_eq!(call(&[]).status.code(), Some(1));
+    assert_eq!(fs::read_to_string(dir.join("demo.jsonl")).unwrap(), log);
+}
+
+#[test]
 #[ignore = "pass a TAKM copy and an absolute new evidence directory as extra test filters"]
 fn replay_cli() {
     let args = || std::env::args_os().map(PathBuf::from);

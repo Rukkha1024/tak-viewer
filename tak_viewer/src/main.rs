@@ -180,10 +180,11 @@ fn main() -> eframe::Result<()> {
         std::process::exit(tak_core::c3d::command::run_save(&args[3..], workspace::resolve_path));
     }
     if args.get(1).is_some_and(|a| a == "--watch-actions") {
-        if args.len() != 3 && !(args.len() == 5 && args[3] == "--recording") {
-            cli_exit(2, "Use --watch-actions LOG_OR_TAKM [--recording N]");
-        }
-        return app::history::watch::window(workspace::resolve_path(&args[2]), args.get(4).cloned());
+        let opt = command::recording::parse(&args[2..], false).unwrap_or_else(|e| cli_exit(2, &e));
+        return app::history::watch::window(opt.path, opt.choice, opt.links);
+    }
+    if args.get(1).is_some_and(|a| a == "--edit-recording") {
+        std::process::exit(command::recording::run(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("--read-actions") {
         std::process::exit(command::read_actions::run(&args[2..]));
@@ -494,7 +495,7 @@ fn usage() -> String {
         &bench_load_usage,
         command::read_actions::USAGE,
         command::remove_recording::USAGE,
-        "Watch a recording: tak_viewer --watch-actions LOG_OR_TAKM [--recording N]",
+        command::recording::USAGE,
         "Action log demo: tak_viewer --action-log-demo TAKE OUT_DIR",
         "tak_viewer --dump-device-signal FILE DEVICE CHANNEL CHAIN OUT.json\nDevice screenshot or benchmark: --device-chain DEVICE=CHAIN (repeat) --device-open DEVICE --device-bypass\nDevice grid: --device-grid CxR --device-cells CELLS --device-list folded --device-fill DEVICE --channel-names NAMES --device-drag DEVICE:CELL --device-pane-size WxH",
         comment_types::LIST_USAGE,

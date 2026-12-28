@@ -18,15 +18,19 @@ fn examples_reach_expanded_and_scrolled_views() {
 #[test]
 fn action_log_example_reads_counts_from_a_log() {
     let row = TABLE.lines().map(cells).find(|row| row[0] == "B79").unwrap();
-    assert_eq!(row[2], "tak_viewer --read-actions LOG --counts");
-    assert_eq!(row[3], "partial");
+    assert_eq!(row[2], "tak_viewer --send PID --start-recording");
+    assert_eq!(row[3], "full");
+    let counts = TABLE.lines().map(cells).find(|row| row[0] == "B79k").unwrap();
+    assert_eq!(counts[2], "tak_viewer --read-actions LOG --counts");
     let mut inv = Inventory::default();
     inv.scan("main", include_str!("../../main.rs").parse().unwrap(), false, false);
     inv.scan("reader", include_str!("../read_actions.rs").parse().unwrap(), false, false);
+    inv.scan("sender", include_str!("../send.rs").parse().unwrap(), false, false);
     let usage = crate::usage();
     let mut help = commands::Help::new(&usage);
     let mut errors = Vec::new();
     help.example(&inv, "B79", &row[2], &mut errors);
+    help.example(&inv, "B79k", &counts[2], &mut errors);
     assert!(errors.is_empty(), "{errors:?}");
     help.example(&inv, "B79", "tak_viewer --read-actions --counts", &mut errors);
     assert!(errors.iter().any(|e| e.contains("missing value for --read-actions")));

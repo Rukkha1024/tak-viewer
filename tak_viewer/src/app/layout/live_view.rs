@@ -120,6 +120,10 @@ impl TakViewerApp {
         json!({
             "tab": tab, "tab_id": active, "view": slot, "tabs": summaries,
             "file_id": loaded.then_some(v.live_file_id()), "busy": self.live_busy(ctx),
+            "recording": {"on": self.action_log.on(), "converting": self.action_log.converting.is_some(),
+                "closing": !self.action_log.on() && self.action_log.pending(),
+                "restoring": self.recording_replaying(),
+                "deleted": self.deleted_rows().0.iter().map(|r| r.number).collect::<Vec<_>>()},
             "recording_list": {"open": self.action_log.recordings.list.open,
                 "old_logs_open": self.action_log.recordings.list.open && self.action_log.recordings.list.old_open},
             "recordings": self.active_recordings().map(|items| json!({"count": items.len(), "items": items})),

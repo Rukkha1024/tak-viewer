@@ -146,6 +146,12 @@ fn parse(args: &[String]) -> Result<(u32, Vec<Request>), String> {
             }
             "--undo" if !request.undo => request.undo = true,
             "--redo" if !request.redo => request.redo = true,
+            "--start-recording" if request.record.is_none() => request.record = Some(true),
+            "--stop-recording" if request.record.is_none() => request.record = Some(false),
+            "--restore-recording" if request.restore_recording.is_none() => {
+                let n = value()?;
+                request.restore_recording = Some(n.parse().map_err(|_| format!("녹화 번호를 확인해 주세요. {n}"))?);
+            }
             "--save" if !request.save => request.save = true,
             "--save-as" if request.save_as.is_none() => request.save_as = Some(value()?.into()),
             "--dry-run" if !request.dry_run => request.dry_run = true,
@@ -268,6 +274,20 @@ mod tests {
         assert!(rows[0].dry_run);
         assert!(parse(&args("5 --save --export-c3d out.c3d a.takm")).is_err());
         assert!(parse(&args("5 --export-c3d out.c3d --unknown a.takm")).is_err());
+    }
+
+    #[test]
+    fn recording_commands_are_exclusive() {
+        for (flag, on) in [("--start-recording", true), ("--stop-recording", false)] {
+            let (_, rows) = parse(&args(&format!("7 {flag}"))).unwrap();
+            assert_eq!(rows[0].record, Some(on));
+            assert!(!rows[0].is_state());
+        }
+        assert_eq!(parse(&args("7 --restore-recording 2")).unwrap().1[0].restore_recording, Some(2));
+        for line in ["7 --restore-recording 0", "7 --restore-recording 1 --undo",
+                     "7 --start-recording --stop-recording", "7 --state --stop-recording"] {
+            assert!(parse(&args(line)).is_err());
+        }
     }
 
     #[test]

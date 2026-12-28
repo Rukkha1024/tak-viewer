@@ -5,6 +5,31 @@ use std::fs;
 use std::process::Stdio;
 
 #[test]
+fn recording_token_survives_marker_save() {
+    for layout in [1, 2] {
+        let f = Fixture::new("marker_guard");
+        let p = fixture_file(&f, "marker.takm", layout);
+        let mut rec = Recording::open(&p).unwrap();
+        rec.finish(0, 3000, b"{}\n").unwrap();
+        let id = rec.id();
+        write_edits(&p, id, 1, b"old").unwrap();
+        let mut token = String::new();
+        let (revision, _) = actions::read_edits_checked(&p, id, 1, Some(&mut token)).unwrap();
+        let mut doc = open_doc(&p, false);
+        let before = FileVersion::capture(&p).unwrap();
+        let old = first(&doc);
+        crate::edit::shift_first_sample(&mut doc, 0.125);
+        assert_ne!(old, first(&doc));
+        TakmSave.save(SaveRequest {
+            snapshot: doc.snapshot(), source: p.clone(), destination: p.clone(),
+            expected_source: before.clone(), expected_destination: before,
+        }).unwrap();
+        assert_eq!(actions::write_edits_checked(&p, id, 1, b"next", Some(revision), Some(&mut token)).unwrap(), 2);
+        assert_eq!(first(&open_doc(&p, false)), first(&doc));
+    }
+}
+
+#[test]
 fn recording_edit_states() {
     for layout in [1, 2] {
         let f = Fixture::new("edit_states");

@@ -149,6 +149,42 @@ fn delete_and_take_back() {
 }
 
 #[test]
+fn agent_restores_deleted_row_and_records() {
+    use crate::platform::control::Request;
+    let root = TempDir::new("agent_restore");
+    let (mut run, path, ids) = opened(&root, &[(3000, true)]);
+    let raw = actions::read(&path, &ids[0]).unwrap();
+    let send = |run: &mut Run, id: &str, mut request: Request| {
+        request.id = Some(id.into());
+        run.app.agent_request(id, request.kind(), &request, run.t, &run.ctx)
+    };
+    delete(&mut run, 1);
+    assert!(wait(&mut run, "delete", settled));
+    tap(&mut run, Key::Escape, 0);
+    steps(&mut run, 4);
+    assert!(numbers(&path).is_empty());
+    takm::append_lines(&path, &["2026-01-01T00:00:00+00:00,add,5,M,1,2,,external,1,,x,".into()]).unwrap();
+    send(&mut run, "restore", Request { restore_recording: Some(1), ..Default::default() }).unwrap();
+    assert!(wait(&mut run, "restore", settled));
+    assert_eq!(actions::read(&path, &ids[0]).unwrap(), raw);
+    assert!(takm::read_tail_text(&path).unwrap().contains(",external,"));
+    assert!(matches!(send(&mut run, "again", Request { restore_recording: Some(1), ..Default::default() }),
+        Err(message) if message.contains("삭제한 창")));
+    send(&mut run, "start", Request { record: Some(true), ..Default::default() }).unwrap();
+    assert!(wait(&mut run, "start", |a| a.action_log.elapsed().is_some()));
+    send(&mut run, "stop", Request { record: Some(false), ..Default::default() }).unwrap();
+    assert!(wait(&mut run, "stop", |a| !a.action_log.pending()));
+    assert_eq!(numbers(&path), [2, 1]);
+    run.app.toggle_action_log(&run.ctx);
+    assert!(wait(&mut run, "manual", |a| a.action_log.elapsed().is_some()));
+    assert!(send(&mut run, "human", Request { record: Some(false), ..Default::default() }).is_err());
+    assert!(run.app.action_log.on());
+    drop(run);
+    assert!(actions::list(&path).unwrap()[0].complete);
+    assert_eq!(numbers(&path), [3, 2, 1]);
+}
+
+#[test]
 fn delete_the_last_one() {
     let root = TempDir::new("del_last");
     let (mut run, path, _) = opened(&root, &[(1000, true)]);

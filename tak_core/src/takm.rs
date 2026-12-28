@@ -897,6 +897,9 @@ fn parse_comment_bytes(tail: &[u8]) -> (comments::Parsed, Option<&'static str>, 
     (parsed, damage, count)
 }
 
+#[cfg(test)]
+thread_local! { static EDIT_FAILURE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+
 struct CommentAppend {
     file: File,
     tail: Vec<u8>,
@@ -935,14 +938,30 @@ impl CommentAppend {
                     v2_write::check_append_size(append_at - start, pending.len())?;
                 }
                 self.file.seek(SeekFrom::Start(append_at))?;
+                #[cfg(test)]
+                if EDIT_FAILURE.get() == 1 {
+                    let mut bytes = Vec::new();
+                    v2_write::append_member(&mut bytes, ordinal, pending)?;
+                    self.file.write_all(&bytes[..512 + pending.len() / 2])?;
+                    return err("partial member");
+                }
                 v2_write::append_member(&mut self.file, ordinal, pending)?;
                 let end = self.file.stream_position()?;
                 self.file.set_len(end)?;
+                #[cfg(test)]
+                if EDIT_FAILURE.get() == 2 { return err("before sync"); }
                 self.file.sync_data()?;
             }
         } else {
+            #[cfg(test)]
+            if EDIT_FAILURE.get() == 1 {
+                self.file.write_all(&pending[..pending.len() / 2])?;
+                return err("partial line");
+            }
             self.file.write_all(pending)?;
             self.file.flush()?;
+            #[cfg(test)]
+            if EDIT_FAILURE.get() == 2 { return err("before sync"); }
         }
         Ok(())
     }

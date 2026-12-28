@@ -444,6 +444,16 @@ tak_viewer.exe --headless --save-c3d OUT.c3d FILE.c3d [--dry-run]
 
 ### Read an action log
 
+Read the newest edit state with `tak_viewer --edit-recording FILE.takm`. Add `--recording N` to select a recording. Preview `--from EDITS.json --dry-run`, then replace `--dry-run` with `--recording N --if-edit TOKEN` to save once. Copy `token` from the preview. It checks the recording and saved edits before the change. It does not check the requested rows. Check `output_ms` and `state.clips` in the save reply. Read again if another editor saved first. Logs support read and preview only. For moved sources add `--relink OLD NEW` per exact logged path to either this command or `--watch-actions`. Links last one run.
+
+Use a JSON array such as `[{"cut":1000},{"speed":[1,2]},"undo","redo"]`. Recorded milliseconds, zero-based indices after each row. Invalid or unchanged row cancels all. Undo covers clips, zoom ranges and hidden shortcuts, as in the player. Use these row forms.
+
+- `{"remove":1}`, `{"pin":1}` (boundary), `{"trim":[0,0,900]}`, `"clean"`. Speed 0.5 to 16. Trim at least 300 ms.
+- `{"add":500}`, `{"resize":[0,200,900]}`, `{"aim":[0,[100,80]]}`, `{"level":[0,2]}`, `{"disable":[0,true]}`, `{"drop_zoom":0}`. Use null for automatic aim or level. Global `{"zoom":[true,"Smooth",2]}` takes Smooth or Focused and level 1.2 to 4.
+- `{"hide":[0,false,true]}` takes action index, all matching shortcuts, hidden. `{"visibility":[true,false,true]}` sets shortcuts, single keys, mouse. State reports shortcuts, mouse, single keys. `{"label":20}` sets size. `{"cursor":{"show":true,"size":32,"idle":false,"effect":"Ring"}}` takes None, Ring or Filled.
+
+Send `--start-recording`, `--stop-recording` or `--restore-recording N` with `tak_viewer --send PID` to an `--only` window. Stop only a recording started by command. Check `--state` for recording.on, converting, closing, restoring, deleted and the refreshed recordings list. Acceptance precedes disk completion. Restore only while this window holds the deleted row for the active file. Permanent command removal cannot be undone.
+
 Turn on View → Record my actions in the window. Turn it off, then click `Watch` in the status bar to play the newest recording. `Recordings N` beside it lists all recordings of this file and old Downloads logs. × at the end of a row deletes it, `Undo` or Ctrl+Z brings it back. The recording is in the open TAKM. The log marks live commands separately from shortcuts and clicks. Reading the window state or repeating a request ID adds no action.
 
 ```text

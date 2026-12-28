@@ -3,8 +3,9 @@ use super::*;
 use tak_core::takm::actions::{self, EditBlock};
 
 /// Notice and whether a real change may be written. Never write over a newer block.
-pub(super) fn load_edits(path: &Path, id: &str, studio: &mut Studio, revision: &mut u64) -> (String, bool) {
-    match actions::read_edits_at(path, id, 1).map(|(n, block)| { *revision = n; block }) {
+pub(super) fn load_edits(path: &Path, id: &str, studio: &mut Studio, revision: &mut u64, captured: Option<(u64, EditBlock)>) -> (String, bool) {
+    let edit = captured.map_or_else(|| actions::read_edits_at(path, id, 1), Ok);
+    match edit.map(|(n, block)| { *revision = n; block }) {
         Ok(EditBlock::None) => (String::new(), true),
         Ok(EditBlock::Readable { bytes, .. }) => restore_block(studio, &bytes),
         Ok(EditBlock::Newer { .. }) => ("편집을 불러오거나 저장할 수 없어요. 뷰어를 업데이트해 주세요.".into(), false),
@@ -13,8 +14,8 @@ pub(super) fn load_edits(path: &Path, id: &str, studio: &mut Studio, revision: &
     }
 }
 
-fn save_edits(path: &Path, id: &str, bytes: &[u8], revision: &mut u64) -> String {
-    let reason = match actions::write_edits_after(path, id, 1, bytes, Some(*revision)) {
+pub(super) fn save_edits(path: &Path, id: &str, bytes: &[u8], revision: &mut u64, token: Option<&mut String>) -> String {
+    let reason = match actions::write_edits_checked(path, id, 1, bytes, Some(*revision), token) {
         Ok(next) => { *revision = next; return String::new(); }
         Err(e) => e.to_string(),
     };
@@ -45,7 +46,7 @@ impl Writer {
         let (reply, result) = channel();
         let thread = std::thread::spawn(move || {
             for bytes in jobs {
-                if reply.send(save_edits(&path, &id, &bytes, &mut revision)).is_err() { break; }
+                if reply.send(save_edits(&path, &id, &bytes, &mut revision, None)).is_err() { break; }
             }
         });
         Self { send, result, thread, pending: 0, attempted: false }

@@ -14,6 +14,7 @@ pub use in_use::{InUse, Use, blocked, playing};
 #[cfg(test)]
 pub(crate) use in_use::used;
 pub use edits::{EditBlock, OTHER_WINDOW, read_edits, read_edits_at, write_edits, write_edits_after};
+pub use edits::{command_reader, read_edits_checked, write_edits_checked};
 
 const PART: usize = 1 << 20;
 const PACKED: usize = 120 << 10; // Fits Python's default CSV field limit.
@@ -54,6 +55,7 @@ pub struct Info {
 }
 
 struct Row<'a> {
+    line: &'a str,
     id: &'a str,
     part: u64,
     elapsed: u64,
@@ -78,7 +80,7 @@ fn row(line: &str) -> Option<Row<'_>> {
     if !hex(id, 48) || !hex(hash, 64) || size > PART || payload.is_empty()
         || payload.len() > PACKED || payload.len() % 4 != 0 || payload.contains('"')
         || f.next()? != "" || f.next()? != "" || f.next().is_some() { return None; }
-    Some(Row { id, part, elapsed, end, size, hash, payload })
+    Some(Row { line, id, part, elapsed, end, size, hash, payload })
 }
 
 pub(crate) fn is_row(line: &str) -> bool { row(line).is_some() || edits::is_edit(line) }
@@ -236,8 +238,16 @@ pub fn read(path: &Path, id: &str) -> Result<Vec<u8>> {
 /// Keep only the selected packed parts and one expanded part while scanning.
 pub fn reader(path: &Path, id: &str) -> Result<impl Read + use<>> {
     let text = read_tail_text(path)?;
+    parts(selected(&text, id))
+}
+
+fn selected<'a>(text: &'a str, id: &str) -> Vec<Row<'a>> {
     let mut rows = Vec::new();
-    visit(&text, |r| if r.id == id { rows.push(r) });
+    visit(text, |r| if r.id == id { rows.push(r) });
+    rows
+}
+
+fn parts(rows: Vec<Row<'_>>) -> Result<Parts> {
     if rows.is_empty() { return err("녹화를 찾을 수 없어요."); }
     let mut parts = Vec::new();
     let (mut elapsed, mut ended, mut total) = (0, false, 0usize);

@@ -128,7 +128,7 @@ impl TakViewerApp {
     pub(super) fn deleted_ids(&self) -> Vec<&str> { self.deletions().filter(|d| d.gone.load(Relaxed)).map(|d| d.row.id.as_str()).collect() }
 
     /// Rows with `Undo`, and rows that are on their way back into the file.
-    pub(super) fn deleted_rows(&self) -> (Vec<&RecordingInfo>, Vec<&RecordingInfo>) {
+    pub(in crate::app) fn deleted_rows(&self) -> (Vec<&RecordingInfo>, Vec<&RecordingInfo>) {
         let coming = |d: &Arc<Deletion>| self.action_log.recordings.deleting.iter().any(|t| Arc::ptr_eq(&t.deletion, d));
         let (gone, back): (Vec<_>, Vec<_>) = self.deletions().partition(|d| d.gone.load(Relaxed));
         (gone.into_iter().map(|d| &d.row).collect(), back.into_iter().filter(|d| coming(d)).map(|d| &d.row).collect())
@@ -160,20 +160,27 @@ impl TakViewerApp {
 
     /// `Undo` in the row: this recording comes back, whatever was done since.
     pub(super) fn undelete_recording(&mut self, ctx: &egui::Context, number: usize, source: ActionSource) {
+        let _ = self.request_restore(ctx, number, source);
+    }
+
+    pub(in crate::app) fn request_restore(&mut self, ctx: &egui::Context, number: usize, source: ActionSource) -> Result<(), String> {
         let here = self.deletion_here();
         let step = self.history.undo.iter().rev().find(|parts| matches!(parts.as_slice(),
             [part] if here(part).is_some_and(|d| d.number() == number && d.gone.load(Relaxed)))).cloned();
         drop(here);
-        let Some([Part::Recording { file, real, deletion }]) = step.as_deref() else { return };
+        let Some([Part::Recording { file, real, deletion }]) = step.as_deref() else {
+            return Err(format!("{number}번 녹화를 되살릴 수 없어요. 녹화를 삭제한 창에 기록이 남아 있어야 해요."));
+        };
         if self.recording_replaying() {
             self.takm_note = Some((BUSY.into(), ctx.input(|i| i.time)));
-            return;
+            return Err(BUSY.into());
         }
         let (file, real, deletion) = (file.clone(), real.clone(), deletion.clone());
         self.with_source(source, |app| {
             app.log_row_undo(step.as_deref().unwrap_or_default());
             app.replay_recording(ctx, file, real, deletion, false);
         });
+        Ok(())
     }
 
     /// Undo or Redo of the step. It stays on its side until the file is written.

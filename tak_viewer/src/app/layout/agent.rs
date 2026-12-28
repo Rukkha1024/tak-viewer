@@ -66,6 +66,27 @@ impl TakViewerApp {
         if kind == Kind::Close {
             return self.live_navigation(request, None, ctx);
         }
+        if let Some(start) = request.record {
+            if self.action_log.on() == start {
+                return Err(if start { "이미 녹화 중이에요." } else { "녹화 중이 아니에요." }.into());
+            }
+            if start && (self.action_log.pending() || self.action_log.converting.is_some()) {
+                return Err("이전 녹화 준비나 저장이 끝나면 다시 눌러 주세요.".into());
+            }
+            if !start && !self.action_log.command_started {
+                return Err("사람이 시작한 녹화는 창에서 직접 멈춰 주세요.".into());
+            }
+            self.toggle_action_log(ctx);
+            self.action_log.command_started = start && (self.action_log.on() || self.action_log.converting.is_some());
+            if start && !self.action_log.on() && self.action_log.converting.is_none() {
+                return Err(self.action_log.note.as_ref().map(|n| n.0.clone()).unwrap_or_else(|| "녹화를 시작할 수 없어요.".into()));
+            }
+            return self.live_view(&Request::default(), now, ctx);
+        }
+        if let Some(number) = request.restore_recording {
+            self.request_restore(ctx, number, self.action_source())?;
+            return self.live_view(&Request::default(), now, ctx);
+        }
         if request.undo || request.redo {
             self.live_history(ctx, request.redo)?;
             return self.live_view(&Request::default(), now, ctx);

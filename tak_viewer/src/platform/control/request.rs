@@ -63,6 +63,10 @@ pub struct Request {
     pub undo: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_recording: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub next: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -99,7 +103,7 @@ fn edit_rows<'de, D: serde::Deserializer<'de>>(
 
 impl Request {
     pub fn kind(&self) -> Kind {
-        if self.edit.is_some() || self.undo || self.redo {
+        if self.edit.is_some() || self.undo || self.redo || self.record.is_some() || self.restore_recording.is_some() {
             Kind::Edit
         } else if self.export_c3d.is_some() || self.export_c3d_batch.is_some() {
             Kind::Export
@@ -155,7 +159,9 @@ impl Request {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.restore_recording == Some(0) { return Err("녹화 번호는 1부터예요.".into()); }
         let actions = [self.changes_view(), self.edit.is_some(), self.undo, self.redo,
+            self.record.is_some(), self.restore_recording.is_some(),
             self.open.is_some(), self.next, self.previous, self.close, self.exit,
             self.export_c3d.is_some(), self.export_c3d_batch.is_some(),
             self.save, self.save_as.is_some(), self.set.is_some(), self.list_settings];

@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.143.0 — 2026-12-28
+
+- Use commands to check a recording, try edits and save them in the same TAKM file. You can try edits on a log file too. If a file moved, you can point to its new home for one replay.
+- To save, give the recording number and the edit token from your last check. If the recording grew, its edits changed or you picked a different copy, check again. The token checks what you started with. If you change the steps, check the new length and clips before saving.
+- In an agent window, a command can start a recording and stop one started by command. You can undo a removal while that window still has a copy. The remove command warns you that it deletes the recording for good.
+
 ## v0.142.0 — 2026-12-28
 
 - Versions v0.111.0 through v0.140.0 could mix two takes in one C3D file if the open file was replaced. Markers could come from the first take and force data from the second. If this happened, export again from the right file. The viewer now skips a file when it detects a change.

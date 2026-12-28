@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 fn command(r: &Request) -> &'static str {
     if r.undo { "undo" }
     else if r.redo { "redo" }
+    else if r.record == Some(true) { "start_recording" }
+    else if r.record == Some(false) { "stop_recording" }
+    else if r.restore_recording.is_some() { "restore_recording" }
     else if r.edit.is_some() { "edit" }
     else if r.export_c3d.is_some() || r.export_c3d_batch.is_some() { "export_c3d" }
     else if r.save_as.is_some() { "save_as" }

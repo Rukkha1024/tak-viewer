@@ -49,6 +49,7 @@ pub(super) fn is_edit(line: &str) -> bool {
 #[derive(Default)]
 struct Latest<'a> {
     recording: bool,
+    line: &'a str,
     revision: u64,
     version: u32,
     block: Option<Block<'a>>,
@@ -65,6 +66,7 @@ fn latest<'a>(text: &'a str, id: &str) -> Result<Latest<'a>> {
         if line.ends_with(comments::INCOMPLETE_SUFFIX) { return false; }
         if let Some((owner, revision, data)) = header(line) {
             if owner == id && revision >= found.revision {
+                found.line = line;
                 // A future codec need not have the current payload layout.
                 let version = data.split(',').next().and_then(|s|s.parse::<u32>().ok()).unwrap_or_default();
                 found.version = if revision == found.revision { found.version.max(version) } else { version };
@@ -102,9 +104,52 @@ pub fn read_edits(path: &Path, id: &str, supported_version: u32) -> Result<EditB
 
 /// Return the revision and contents from one snapshot, including a damaged latest block.
 pub fn read_edits_at(path: &Path, id: &str, supported_version: u32) -> Result<(u64, EditBlock)> {
+    read_edits_checked(path, id, supported_version, None)
+}
+
+// Hash exactly the rows passed to the decoder, including their payloads. Under
+// lock this needs neither decompression nor trust in a stored checksum.
+fn snapshot<'a>(target: &Path, text: &'a str, id: &str) -> Result<(Vec<Row<'a>>, Latest<'a>, String)> {
+    let rows = selected(text, id);
+    let mut hash = Sha256::new();
+    let path = target.as_os_str().as_encoded_bytes();
+    hash.update((path.len() as u64).to_le_bytes());
+    hash.update(path);
+    for row in &rows {
+        hash.update((row.line.len() as u64).to_le_bytes());
+        hash.update(row.line.as_bytes());
+    }
+    Ok((rows, latest(text, id)?, format!("{:x}", hash.finalize())))
+}
+
+pub fn command_reader(path: &Path, id: &str, version: u32) -> Result<(impl Read + use<>, u64, EditBlock, String)> {
+    let target = canonical_target(path)?;
+    let text = read_tail_text(&target)?;
+    let (rows, edit, key) = snapshot(&target, &text, id)?;
+    let token = edit_token(&key, id, edit.revision, edit.line, edit.damaged);
+    let (revision, block) = restore(edit, version);
+    Ok((parts(rows)?, revision, block, token))
+}
+fn edit_token(key: &str, id: &str, revision: u64, line: &str, damaged: bool) -> String {
+    let digest = Sha256::new().chain_update([damaged as u8]).chain_update(line.as_bytes()).finalize();
+    format!("{id}.{revision}.{key}.{digest:x}")
+}
+
+/// Capture the command token from the very row restored by the player.
+pub fn read_edits_checked(path: &Path, id: &str, supported_version: u32, token: Option<&mut String>) -> Result<(u64, EditBlock)> {
     if !is_takm_path(path) { return err("녹화 편집은 TAKM 파일에서만 열 수 있어요."); }
+    let target = token.is_some().then(|| canonical_target(path)).transpose()?;
+    let path = target.as_deref().unwrap_or(path);
     let text = read_tail_text(path)?;
-    let latest = latest(&text, id)?;
+    let edit = if let Some(token) = token {
+        let (_, edit, key) = snapshot(path, &text, id)?;
+        *token = edit_token(&key, id, edit.revision, edit.line, edit.damaged);
+        edit
+    } else { latest(&text, id)? };
+    Ok(restore(edit, supported_version))
+}
+
+fn restore(latest: Latest<'_>, supported_version: u32) -> (u64, EditBlock) {
     let version = latest.version;
     let revision = latest.revision;
     let result = if version > supported_version { EditBlock::Newer { version } }
@@ -115,7 +160,7 @@ pub fn read_edits_at(path: &Path, id: &str, supported_version: u32) -> Result<(u
                 None => EditBlock::Damaged,
             }
         } else { EditBlock::None };
-    Ok((revision, result))
+    (revision, result)
 }
 
 /// Append one snapshot after idle or at close. Return the assigned revision.
@@ -128,6 +173,12 @@ pub const OTHER_WINDOW: &str = "다른 창에서 이 녹화를 고쳤어요. 그
 /// `after` is the revision this editor started from or wrote last. A newer one belongs to another
 /// window and stays.
 pub fn write_edits_after(path: &Path, id: &str, version: u32, bytes: &[u8], after: Option<u64>) -> Result<u64> {
+    write_edits_checked(path, id, version, bytes, after, None)
+}
+
+/// Check the command token under the append lock and advance it only on success.
+pub fn write_edits_checked(path: &Path, id: &str, version: u32, bytes: &[u8], after: Option<u64>,
+                           token: Option<&mut String>) -> Result<u64> {
     if !is_takm_path(path) || path.to_string_lossy().starts_with("ssh:") {
         return err("이 컴퓨터에 있는 TAKM 파일에만 녹화 편집을 저장할 수 있어요.");
     }
@@ -156,7 +207,17 @@ pub fn write_edits_after(path: &Path, id: &str, version: u32, bytes: &[u8], afte
     let mut writer = CommentAppend::open(&target)?;
     if stamp(&writer.file)? != before { return err("녹화 파일이 바뀌었어요."); }
     let text = String::from_utf8_lossy(&writer.tail);
-    let current = latest(&text, id)?;
+    let (current, key) = if let Some(expected) = token.as_deref() {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        let (_, current, key) = snapshot(&target, &text, id)?;
+        if *expected != edit_token(&key, id, current.revision, current.line, current.damaged) {
+            return err(OTHER_WINDOW);
+        }
+        #[cfg(test)]
+        println!("locked snapshot {} bytes {:?}", text.len(), started.elapsed());
+        (current, Some(key))
+    } else { (latest(&text, id)?, None) };
     if current.version > version {
         return err("These edits need a newer viewer.");
     }
@@ -169,6 +230,7 @@ pub fn write_edits_after(path: &Path, id: &str, version: u32, bytes: &[u8], afte
         line.push_str(comments::INCOMPLETE_SUFFIX);
         line.push_str(EOL);
     }
+    let start = line.len();
     line.push_str(&format!("@AR1,edit,{id},{revision},{version},block,zstd,{},{:x},{payload},,{EOL}",
         bytes.len(), Sha256::digest(&packed)));
     if let Some((start, at, ..)) = writer.v2 {
@@ -178,8 +240,121 @@ pub fn write_edits_after(path: &Path, id: &str, version: u32, bytes: &[u8], afte
     }
     writer.commit(line.as_bytes())?;
     if writer.v2.is_none() { writer.file.sync_data()?; }
+    #[cfg(test)]
+    if EDIT_FAILURE.get() == 3 { return err("last check"); }
     if file_stamp::number(&File::open(&target)?)? != before.number || read_seal(&writer.file)? != before.seal {
         return err("저장하는 동안 녹화 파일이 바뀌었어요.");
     }
+    if let (Some(token), Some(key)) = (token, key) {
+        *token = edit_token(&key, id, revision, &line[start..line.len() - EOL.len()], false);
+    }
     Ok(revision)
+}
+
+#[test]
+fn recording_snapshot_long() {
+    let dir = crate::test_support::TempDir::new("long");
+    let mut raw = Vec::new();
+    crate::takm::write(&mut raw, &crate::sample_tak::sample_tak(), "demo.tak", "test").unwrap();
+    let mut lines = String::from("{\"kind\":\"start\",\"seq\":1,\"elapsed_ms\":0,\"details\":{\"format\":2,\"state\":{}}}\n");
+    for i in 2..=10001 {
+        lines += &format!("{{\"kind\":\"step\",\"seq\":{i},\"elapsed_ms\":{},\"details\":{{}}}}\n", i*360);
+    }
+    for archive in [false, true] {
+        let path = dir.join(if archive { "two.takm" } else { "one.takm" });
+        if archive {
+            crate::takm::write_v2_from_v1(&mut File::create(&path).unwrap(), &raw).unwrap();
+        } else { std::fs::write(&path, &raw).unwrap(); }
+        let mut rec = Recording::open(&path).unwrap();
+        rec.append(0, 3600360, lines.as_bytes()).unwrap();
+        rec.finish(1, 5400000, b"{\"kind\":\"stop\",\"seq\":10002,\"elapsed_ms\":5400000,\"details\":{}}\n").unwrap();
+        let (_, n, _, mut token) = command_reader(&path, rec.id(), 1).unwrap();
+        let now = std::time::Instant::now();
+        write_edits_checked(&path, rec.id(), 1, b"{}", Some(n), Some(&mut token)).unwrap();
+        println!("archive={archive} total save {:?}", now.elapsed());
+        assert_eq!(token, command_reader(&path, rec.id(), 1).unwrap().3);
+    }
+}
+
+#[test]
+fn recording_snapshot_growth() {
+    snapshot_change(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn recording_snapshot_case() {
+    snapshot_change(true);
+}
+
+#[cfg(test)]
+fn snapshot_change(case: bool) {
+    let dir = crate::test_support::TempDir::new("growth");
+    let path = dir.join("A.takm");
+    let mut raw = Vec::new();
+    crate::takm::write(&mut raw, &crate::sample_tak::sample_tak(), "demo.tak", "test").unwrap();
+    std::fs::write(&path, raw).unwrap();
+    let mut rec = Recording::open(&path).unwrap();
+    rec.append(0, 3000, b"{}\n").unwrap();
+    let mut token = String::new();
+    read_edits_checked(&path, rec.id(), 1, Some(&mut token)).unwrap();
+    let id = rec.id().to_owned();
+    let target = if case {
+        drop(rec);
+        let other = dir.join("a.takm");
+        if other.exists() {
+            let mut alias = String::new();
+            read_edits_checked(&other, &id, 1, Some(&mut alias)).unwrap();
+            assert_eq!(token, alias);
+        }
+        std::fs::rename(&path, dir.join("backup.takm")).unwrap();
+        std::fs::copy(dir.join("backup.takm"), &other).unwrap();
+        other
+    } else {
+        rec.finish(1, 9000, b"{}\n").unwrap();
+        path
+    };
+    let before = std::fs::read(&target).unwrap();
+    assert!(write_edits_checked(&target, &id, 1, b"old", Some(0), Some(&mut token)).is_err());
+    assert!(before == std::fs::read(&target).unwrap());
+}
+
+#[test]
+fn recording_append_failures() {
+    use crate::{takm, test_support::TempDir};
+    for archive in [false, true] {
+        for failure in 1..=3 {
+            let dir = TempDir::new("edit_fault");
+            let path = dir.join("test.takm");
+            let mut raw = Vec::new();
+            takm::write(&mut raw, &crate::sample_tak::sample_tak(), "demo.tak", "test").unwrap();
+            if archive {
+                takm::write_v2_from_v1(&mut File::create(&path).unwrap(), &raw).unwrap();
+            } else { std::fs::write(&path, raw).unwrap(); }
+            let markers = || format!("{:?}", takm::read_take(&path).unwrap().trajectories);
+            let old = markers();
+            takm::append_lines(&path, &["2026-01-01T00:00:00+00:00,add,5,M,1,2,,hello,1,,x,".into()]).unwrap();
+            let comments = || takm::read_comments(&path).unwrap().events;
+            let events = comments();
+            assert!(!events.is_empty());
+            let mut recording = Recording::open(&path).unwrap();
+            recording.finish(0, 3000, b"{}\n").unwrap();
+            let id = recording.id();
+            let save = |n, bytes: &[u8]| write_edits_after(&path, id, 1, bytes, Some(n));
+            save(0, b"old").unwrap();
+            EDIT_FAILURE.set(failure);
+            let error = save(1, b"new").unwrap_err();
+            EDIT_FAILURE.set(0);
+            assert_eq!(read(&path, id).unwrap(), b"{}\n");
+            assert_eq!(comments(), events);
+            assert_eq!(markers(), old);
+            let (n, edit) = read_edits_at(&path, id, 1).unwrap();
+            println!("archive={archive} fault={failure} {error} revision={n} {edit:?}");
+            let (expected, bytes) = if failure == 1 { (1, b"old") } else { (2, b"new") };
+            assert_eq!(n, expected);
+            assert_eq!(edit, EditBlock::Readable { revision:n, version:1, bytes:bytes.to_vec() });
+            assert!(takm::read_tail_text(&path).unwrap().contains(&STANDARD.encode(zstd::bulk::compress(b"old", 3).unwrap())));
+            assert_eq!(save(n, b"next").unwrap(), n + 1);
+        }
+    }
 }

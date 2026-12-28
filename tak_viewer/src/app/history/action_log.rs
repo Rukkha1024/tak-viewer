@@ -26,6 +26,7 @@ pub(crate) fn ui_action(ctx: &egui::Context, response: Option<&egui::Response>, 
 
 #[derive(Default)]
 pub(in crate::app) struct ActionLog {
+    pub(in crate::app) command_started: bool,
     pub(in crate::app) agent_request: Option<Request>,
     pub(in crate::app) replay_rows: std::cell::Cell<u64>,
     pub(in crate::app) save_previews: Vec<(Request, std::sync::mpsc::Receiver<bool>)>,
@@ -228,7 +229,7 @@ impl ActionLog {
         self.writer.as_ref().and_then(Writer::elapsed)
     }
 
-    fn pending(&self) -> bool {
+    pub(in crate::app) fn pending(&self) -> bool {
         self.on() || !self.closing.is_empty()
     }
 
@@ -433,6 +434,7 @@ impl ActionLog {
     }
 
     pub(in crate::app) fn stop(&mut self) {
+        self.command_started = false;
         self.owner = None;
         if let Some(ctx) = self.queue_ctx.take() { clear_ui_queue(&ctx); }
         let last = self.screen.take();
@@ -563,6 +565,7 @@ impl TakViewerApp {
             return;
         }
         let now = ctx.input(|i| i.time);
+        self.action_log.command_started = false;
         let Some(path) = self.view().path().filter(|_| self.view().data.is_some()).map(Path::to_owned) else {
             self.action_log.note = Some(("먼저 파일을 열어 주세요.".into(), now));
             return;

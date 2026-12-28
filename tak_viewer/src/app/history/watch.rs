@@ -8,6 +8,7 @@ mod picture;
 mod actions;
 mod strip;
 mod saves;
+pub(crate) mod batch;
 pub(in crate::app) mod catalog;
 pub(in crate::app) mod delete;
 pub(in crate::app) mod bar;
@@ -89,7 +90,7 @@ impl Recordings {
     }
 }
 
-pub(crate) fn window(path: PathBuf, choice: Option<String>) -> eframe::Result<()> {
+pub(crate) fn window(path: PathBuf, choice: Option<String>, links: BTreeMap<String, PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         persist_window: false,
         persistence_path: Some(PathBuf::new()),
@@ -102,7 +103,7 @@ pub(crate) fn window(path: PathBuf, choice: Option<String>) -> eframe::Result<()
         let (tx, rx) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Recording::load_choice(&path, None, choice.as_deref()));
+            let _ = tx.send(Recording::open(&path, None, choice.as_deref(), links, true));
             ctx.request_repaint();
         });
         #[cfg(windows)]
@@ -119,6 +120,7 @@ struct Window {
 
 struct Recording {
     revision: u64,
+    token: Option<String>,
     path: PathBuf,
     studio: Studio,
     storage: String,
@@ -141,10 +143,26 @@ impl Recording {
         Self::load_choice(path, replacement, None)
     }
 
+    #[cfg(test)]
     fn load_choice(path: &Path, replacement: Option<PathBuf>, choice: Option<&str>) -> Result<Self, String> {
+        Self::open(path, replacement, choice, BTreeMap::new(), true)
+    }
+
+    fn open(path: &Path, replacement: Option<PathBuf>, choice: Option<&str>,
+            mut links: BTreeMap<String, PathBuf>, interactive: bool) -> Result<Self, String> {
         let embedded = tak_core::takm::is_takm_path(path);
-        let (reader,id) = crate::storage::recordings::open(path, choice)
-            .map_err(|_| "녹화를 열 수 없어요. 파일과 녹화 번호를 확인해 주세요.")?;
+        use crate::storage::recordings;
+        let mut token = None;
+        let mut captured = None;
+        let missing = "녹화를 열 수 없어요. 파일과 녹화 번호를 확인해 주세요.";
+        let (reader,id) = if embedded && !interactive {
+            let id = recordings::select(path, choice).map_err(|_| missing)?;
+            let (reader, n, block, guard) = tak_core::takm::actions::command_reader(path, &id, 1)
+                .map_err(|e| e.to_string())?;
+            token = Some(guard);
+            captured = Some((n, block));
+            (Box::new(reader) as Box<dyn std::io::Read>, Some(id))
+        } else { recordings::open(path, choice).map_err(|_| missing)? };
         let in_use = id.as_deref().and_then(|id| tak_core::takm::actions::playing(path, id));
         let mut timeline = Timeline::load(reader)?;
         let mut warning = String::new();
@@ -169,8 +187,15 @@ impl Recording {
         for file in views.flat_map(|v| std::iter::once(&v["file"]).chain(v["overlays"].as_array().into_iter().flatten())) {
             let Some(name) = file["path"].as_str() else { continue };
             if embedded || files.contains_key(name) || missing_files.contains(name) { continue; }
-            let mut take = replacement.take().unwrap_or_else(|| PathBuf::from(name));
+            let linked = links.remove(name);
+            let explicit = linked.is_some();
+            let mut take = linked.or_else(|| replacement.take()).unwrap_or_else(|| PathBuf::from(name));
             if !take.is_file() {
+                if explicit { return Err(format!("연결할 파일을 찾지 못했어요. {}", take.display())); }
+                if !interactive {
+                    missing_files.insert(name.to_owned());
+                    continue;
+                }
                 let Some(chosen) = rfd::FileDialog::new().set_title(format!("파일을 찾지 못했어요. 이 촬영 파일을 골라 주세요. {name}"))
                     .add_filter("Take", &["tak","takm","c3d"]).pick_file() else {
                     missing_files.insert(name.to_owned());
@@ -187,6 +212,7 @@ impl Recording {
             stamps.insert(take.clone(), (meta.len(), meta.modified().ok()));
             files.insert(name.to_owned(), take);
         }
+        if let Some(name) = links.keys().next() { return Err(format!("녹화에 없는 경로예요. {name}")); }
         let edits = restore::pictures(&mut timeline, &files, &changed, &mut warning);
         // Restore removes this internal suffix for edits it could verify.
         for cue in &mut timeline.cues {
@@ -202,10 +228,10 @@ impl Recording {
         let mut studio = actions::build(&mut timeline,&files,&edits);
         let mut revision = 0;
         let (storage,writable) = match id.as_deref() {
-            Some(key) => saves::load_edits(path,key,&mut studio,&mut revision),
+            Some(key) => saves::load_edits(path,key,&mut studio,&mut revision,captured),
             None => (NOT_KEPT.into(),true),
         };
-        Ok(Self { in_use,path:path.to_owned(),studio,storage,writable,revision,id,timeline, files, stamps, warning, edits })
+        Ok(Self { in_use,path:path.to_owned(),studio,storage,writable,revision,token,id,timeline, files, stamps, warning, edits })
     }
 }
 

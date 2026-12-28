@@ -11,6 +11,11 @@ pub(crate) fn open(path: &Path, choice: Option<&str>) -> Result<(Box<dyn Read>, 
         if choice.is_some() { return Err("녹화 번호는 TAKM 파일에만 쓸 수 있어요.".into()); }
         return Ok((Box::new(std::fs::File::open(path).map_err(|e| e.to_string())?), None));
     }
+    let id = select(path, choice)?;
+    Ok((Box::new(actions::reader(path, &id).map_err(|e| e.to_string())?), Some(id)))
+}
+
+pub(crate) fn select(path: &Path, choice: Option<&str>) -> Result<String, String> {
     let list = actions::list(path).map_err(|e| e.to_string())?;
     let info = match choice {
         None => list.first(),
@@ -19,7 +24,7 @@ pub(crate) fn open(path: &Path, choice: Option<&str>) -> Result<(Box<dyn Read>, 
             None => list.iter().find(|i| choice.parse() == Ok(i.number)),
         },
     }.ok_or_else(|| missing(&list))?;
-    Ok((Box::new(actions::reader(path, &info.id).map_err(|e| e.to_string())?), Some(info.id.clone())))
+    Ok(info.id.clone())
 }
 
 /// The numbers that can be asked for, after a script used one that is not there.
