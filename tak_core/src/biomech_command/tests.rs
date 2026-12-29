@@ -672,20 +672,25 @@ mod recorded_day {
             ("missing", first.canonicalize().unwrap())
         };
         let take = read_take(&walk).unwrap();
-        let reason = resolve_for_take(&take, typed.then_some(first.as_path()), false)
-            .unwrap_err().to_string();
+        let inputs = BiomechInputs {
+            static_path: typed.then_some(first.clone()),
+            ..Default::default()
+        };
+        let selection = resolve_static(&walk, &inputs);
+        let reason = selection.path.value.as_ref().unwrap_err().clone();
         assert!(reason.contains("2031-01-02") && reason.contains("2031-01-01"));
+        let resolved = resolve_for_take(&take, typed.then_some(first.as_path()), false);
+        if typed {
+            assert_eq!(resolved, Ok(first.clone()));
+        } else {
+            assert_eq!(resolved.unwrap_err().to_string(), reason);
+        }
         let report = json_report(&dir, &args);
         assert_eq!(report["inputs"]["static_candidates"], json!([candidate]));
         assert_eq!(
             report["inputs"]["static_trial"],
             json!({"source":source,"value":null,"reason":reason})
         );
-        let inputs = BiomechInputs {
-            static_path: typed.then_some(first),
-            ..Default::default()
-        };
-        let selection = resolve_static(&walk, &inputs);
         assert_eq!(selection.path.value, Err(reason.clone()));
         assert_eq!(selection.search.is_none(), typed);
         if let Some(search) = selection.search {

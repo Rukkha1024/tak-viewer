@@ -58,6 +58,17 @@ impl TakViewerApp {
             request.check_deadline()?;
             if let Some(reason) = self.live_busy(ctx) { return Err(reason); }
             if let Some(path) = setting.strip_prefix("static=") {
+                if path == "auto" {
+                    let current = self.view();
+                    if current.remote.is_some() || !crate::app::layout::live_view::ready(current) {
+                        return Err("로컬 촬영 파일을 먼저 열어 주세요.".into());
+                    }
+                    let active = self.active;
+                    self.clear_body_static(active);
+                    if !self.settings.scene.anatomy { self.take_body_away(); }
+                    ctx.request_repaint();
+                    return self.live_view(&Request::default(), now, ctx);
+                }
                 let session = self.window.control.as_ref().ok_or("창 명령을 받을 수 없어요.")?.session();
                 return session.start_job(id, |ticket| self.start_live_static(request, path, ticket, ctx));
             }

@@ -396,7 +396,7 @@ pub struct ModelCalibration {
 }
 
 impl ModelCalibration {
-    fn match_walking(&self, walking: &BoundRoles<'_>) -> Result<&'static str, String> {
+    fn match_walking(&self, walking: &BoundRoles<'_>, manual: bool) -> Result<&'static str, String> {
         let selected = walking.selected.ok_or_else(|| {
             walking
                 .profile_report
@@ -409,6 +409,9 @@ impl ModelCalibration {
                 "Walking asset {:?} uses {}, but static asset {:?} uses {}.",
                 selected.asset.name, selected.profile.name, self.asset_name, self.set_name
             ));
+        }
+        if manual {
+            return Ok("manual_static");
         }
         match (
             session_key(&walking.take.path),
@@ -871,6 +874,7 @@ fn track_bound<'a>(
     calibration: &'a ModelCalibration,
     bindings: &BoundRoles<'_>,
     fits: Fits,
+    manual: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<TrackedModel<'a>, String> {
     let fitted = |spec: &SegmentSpec| {
@@ -878,7 +882,7 @@ fn track_bound<'a>(
             || (fits == Fits::Bars && matches!(spec.id, Head | Thorax))
     };
     let take = bindings.take;
-    calibration.match_walking(bindings)?;
+    calibration.match_walking(bindings, manual)?;
     let (clock, first, last, count) = point_clock(take)?;
     let mut cursors = Vec::new();
     let mut indices = HashMap::new();

@@ -9,15 +9,18 @@ use crate::ui::dock::{self, DropZone};
 pub enum Target {
     View(usize, DropZone),
     NewTab,
+    /// The Anatomy panel body: pick the active take's static.
+    Static,
     /// Empty editor, outside a view, or a backend with no pointer position.
     Fallback,
 }
 
 pub fn supported(path: &Path) -> bool { crate::storage::workspace::is_take_file(&path.to_string_lossy()) }
 
-pub fn target(position: Option<Pos2>, strip: Option<Rect>, views: &[(usize, Rect)]) -> Target {
+pub fn target(position: Option<Pos2>, strip: Option<Rect>, views: &[(usize, Rect)], anatomy: Option<Rect>) -> Target {
     let Some(p) = position else { return Target::Fallback };
     if strip.is_some_and(|r| r.contains(p)) { return Target::NewTab; }
+    if anatomy.is_some_and(|r| r.contains(p)) { return Target::Static; }
     views.iter().find(|(_, r)| r.contains(p)).map_or(Target::Fallback,
         |(slot, r)| Target::View(*slot, dock::drop_zone(*r, p)))
 }
@@ -136,11 +139,16 @@ mod tests {
     fn positions_choose_all_edges_center_and_strip_first() {
         let r = Rect::from_min_max(egui::pos2(100.0, 40.0), egui::pos2(900.0, 640.0));
         for (x, y, zone) in [(0.05,0.5,DropZone::Left),(0.95,0.5,DropZone::Right),(0.5,0.05,DropZone::Above),(0.5,0.95,DropZone::Below),(0.5,0.5,DropZone::Center)] {
-            assert_eq!(target(Some(r.lerp_inside(egui::vec2(x,y))), None, &[(2,r)]), Target::View(2,zone));
+            assert_eq!(target(Some(r.lerp_inside(egui::vec2(x,y))), None, &[(2,r)], None), Target::View(2,zone));
         }
-        assert_eq!(target(Some(r.center()),Some(r),&[(2,r)]),Target::NewTab);
-        assert_eq!(target(None,Some(r),&[(2,r)]),Target::Fallback);
-        assert_eq!(target(Some(Pos2::ZERO),None,&[(2,r)]),Target::Fallback);
+        let anatomy = Rect::from_min_max(egui::pos2(910.0, 40.0), egui::pos2(1100.0, 640.0));
+        let over = Rect::from_min_max(egui::pos2(200.0, 100.0), egui::pos2(300.0, 300.0));
+        assert_eq!(target(Some(r.center()),Some(r),&[(2,r)],None),Target::NewTab);
+        assert_eq!(target(Some(anatomy.center()),None,&[(2,r)],Some(anatomy)),Target::Static);
+        assert_eq!(target(Some(anatomy.center()),Some(anatomy),&[(2,r)],Some(anatomy)),Target::NewTab);
+        assert_eq!(target(Some(over.center()),None,&[(2,r)],Some(over)),Target::Static);
+        assert_eq!(target(None,Some(r),&[(2,r)],Some(anatomy)),Target::Fallback);
+        assert_eq!(target(Some(Pos2::ZERO),None,&[(2,r)],Some(anatomy)),Target::Fallback);
         assert_eq!(client_points(450,300,1.5),egui::pos2(300.0,200.0));
     }
     #[test]

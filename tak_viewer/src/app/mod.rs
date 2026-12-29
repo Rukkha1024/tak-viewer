@@ -142,6 +142,8 @@ struct AppAnatomy {
     cli_hide: Option<&'static str>,
     cli_expand: bool,
     show_about: bool,
+    /// The panel body drawn this frame; None while hidden.
+    panel_rect: Option<egui::Rect>,
 }
 
 struct AppWindow {
@@ -394,6 +396,8 @@ impl TakViewerApp {
     /// A run that only reads (`--bench`): no settings, no comment files written.
     pub fn set_command_run(&mut self) {
         self.no_persist = true;
+        self.settings.static_picks.clear();
+        self.angles.set_static_picks(std::iter::empty::<(String, String)>());
     }
 
     pub(crate) fn show_help_for_shot(&mut self) {
@@ -484,6 +488,7 @@ impl TakViewerApp {
             settings.workspace_open.clear();
             settings.workspace_roots.clear();
             settings.workspace_names.clear();
+            settings.static_picks.clear();
         }
         let (mut dock, mut hidden) = settings.take_layout();
         settings.reset_panels(&mut dock, &mut hidden);
@@ -502,6 +507,7 @@ impl TakViewerApp {
                 cli_hide: crate::anatomy::driver::hide(),
                 cli_expand: crate::anatomy::driver::expand().is_some(),
                 show_about: crate::anatomy::driver::about_open(),
+                panel_rect: None,
             },
             views: std::array::from_fn(|_| View::default()),
             marker_ui: std::array::from_fn(|_| marker_edit::MarkerUi::default()),
@@ -658,6 +664,7 @@ impl TakViewerApp {
                 title_shown: String::new(),
             },
         };
+        app.angles.set_static_picks(app.settings.static_picks.clone());
         // Saved folders come back; only the ones that were expanded are read (one level).
         for r in app.settings.workspace_roots.clone() {
             app.workspace.add_root(PathBuf::from(r));

@@ -90,12 +90,14 @@ fn resolve_live_paths(request: &mut Request) -> Result<(), String> {
         }
     }
     if let Some(path) = request.set.as_deref().and_then(|s| s.strip_prefix("static=")) {
-        let local = workspace::literal_path(path);
-        if !local.is_file() {
-            return Err(format!("정적 촬영 파일을 찾을 수 없어요. {path}"));
+        if path != "auto" {
+            let local = workspace::literal_path(path);
+            if !local.is_file() {
+                return Err(format!("정적 촬영 파일을 찾을 수 없어요. {path}"));
+            }
+            let absolute = std::env::current_dir().map_err(|e| e.to_string())?.join(local);
+            request.set = Some(format!("static={}", absolute.to_str().ok_or("파일 경로를 읽을 수 없어요.")?));
         }
-        let absolute = std::env::current_dir().map_err(|e| e.to_string())?.join(local);
-        request.set = Some(format!("static={}", absolute.to_str().ok_or("파일 경로를 읽을 수 없어요.")?));
     }
     if let Some(path) = &mut request.open {
         let local = workspace::literal_path(&path.to_string_lossy());
@@ -348,6 +350,22 @@ mod tests {
             "7 --set tab=close --view 2", "7 --set speed=2 --exit"] {
             assert!(parse(&args(line)).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn live_static_auto_is_a_keyword_and_other_names_are_paths() {
+        let (_, rows) = parse(&args("7 --set static=auto")).unwrap();
+        assert_eq!(rows[0].set.as_deref(), Some("static=auto"));
+        assert_eq!(batch(r#"[{"set":"static=auto"}]"#).unwrap()[0].set.as_deref(), Some("static=auto"));
+        let missing = parse(&args("7 --set static=./auto"));
+        assert!(missing.is_err() || missing.unwrap().1[0].set.as_deref() != Some("static=auto"));
+        let dir = tak_core::test_support::TempDir::new("send_static_auto");
+        let file = dir.join("auto");
+        std::fs::write(&file, b"").unwrap();
+        let argv = vec!["7".to_owned(), "--set".to_owned(), format!("static={}", file.display())];
+        let (_, rows) = parse(&argv).unwrap();
+        let expected = format!("static={}", file.display());
+        assert_eq!(rows[0].set.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

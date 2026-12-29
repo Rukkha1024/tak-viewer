@@ -59,6 +59,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | `View → Distance / Angle` | Toggle the readout for two or three selected markers. Select the angle vertex second. |
 | `View → 3D View → Center of Mass (COM)` | Show the 7 cm ball and its floor point from eight markers. Default off. |
 | Anatomy → `Joint Bars` | Click the label to show or hide all eight bars. Click its arrow to set one scale for all files and panes. Choose a number to compare takes or Auto for one scale per take. The viewer remembers your choice. |
+| Anatomy static row | Click the file name to pick a static file. `×` forgets a remembered or window pick and searches again. |
 | Left drag / Ctrl+drag | Box-select / add box; nearest release marker primary |
 | Right drag / middle drag / wheel | Orbit / pan / zoom |
 | Click a panel name in the top bar | Open the panel, bring it to the front, or close it when in front |
@@ -160,7 +161,7 @@ Anatomy diagnostics use the shared render code with the bundled atlas and synthe
 On macOS, use `tak_viewer --headless --anatomy-probe OUT motion WALK.takm STATIC.takm FIRST:LAST [FIRST:LAST …]` to review the fitted anatomy in motion. Output is a 1920×640 image every two frames, with fixed back, side and front cameras for each interval, stretch colors, floor grid and marker sticks. `motion.json` gives the intervals and visible joint counts. The probe reads converted takes only.
 At a single frame, add `--exchange=NAME:A=B,C=D` to make a separate picture and JSON row for an in-memory exchange. Repeat for other exchanges. An optional `--control=A=B,C=D` defines the starting labels at that frame. The receipt includes the observed points, the fit input after gap bridging and the fitted bone matrices.
 
-Use `tak_viewer.exe --headless --screenshot OUT.png --frame N --anatomy --anatomy-static STATIC.takm WALK.takm` to capture the marker-driven anatomy overlay. The optional static path must match subject and capture day. Without it, search beside the walking file. `--anatomy-skeleton NAME_OR_UID` resolves multiple eligible Skeletons. The picture waits for the completed pose or displays the short failure reason. Default off.
+Use `tak_viewer.exe --headless --screenshot OUT.png --frame N --anatomy --anatomy-static STATIC.takm WALK.takm` to capture the marker-driven anatomy overlay. The optional static path is used as given, also for another subject or day. Without it, search beside the walking file for the same subject and day. `--anatomy-skeleton NAME_OR_UID` resolves multiple eligible Skeletons. The picture waits for the completed pose or displays the short failure reason. Default off.
 
 `--anatomy-hide external_oblique,erector_spinae_l` hides both external obliques and the left erector spinae for capture. Separate atlas IDs with commas. Omit `_l` or `_r` for both sides.
 
@@ -244,7 +245,7 @@ Replace 1234 with the PID from `--list-windows`. Omit options or use `--state` t
 
 List names and accepted values with `--list-settings`. The sender lists its own controls locally. Send one setting per row on the active view. Example batch `[{"set":"names=on"},{"set":"orbit=30,-10"},{"set":"playing=on"}]`. Use pixel deltas for orbit and pan, scroll points for zoom. Read state again after redraw for fit and animation. Use `tab_discard_token` for a dirty tab and the matching `overlay_tokens` entry for overlay removal. Pass no token for clean targets. Reopen the last closed view or tab with `tab=reopen`. Use `view=new` before opening another file. Switches stay in the isolated window.
 
-Use `--set close=others`, `close=all` or `close=saved` for Open Editors. Review unsaved work first. Pass the current `close_tokens` entry for others or all when dirty. Saved skips unsaved work. Set `history=on` or `history=off` for fixed-length trails. Use `--lookup ID` after `--set static=FILE.takm` and wait for model readiness. Show the graph before scaling a drawn lane. Pick a plate before choosing lines. Enlarge requires two populated cells.
+Use `--set close=others`, `close=all` or `close=saved` for Open Editors. Review unsaved work first. Pass the current `close_tokens` entry for others or all when dirty. Saved skips unsaved work. Set `history=on` or `history=off` for fixed-length trails. Use `--lookup ID` after `--set static=FILE.takm` and wait for model readiness. Send `--set static=auto` to forget the remembered pick in that window and search again; a real file named auto needs `./auto`. Show the graph before scaling a drawn lane. Pick a plate before choosing lines. Enlarge requires two populated cells.
 
 Use the returned `state.window` as `--if-window TOKEN` to reject a reused PID. For several requests, give `--from` a UTF-8 JSON list. Send up to 128 requests within 1 MiB. Each object gets one result in order. An empty object reads state.
 
@@ -310,7 +311,7 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --scene-follow | Enable Follow Selected in all screenshot views |
 | --com | Show the Center of Mass ball and wait for the result or reason. Use with screenshot, capture or bench. Its graph: `--graph-cells 1x1:com` |
 | --com-auto-dir | `auto dir` of the Center of Mass cell on. |
-| --static FILE | Static for joint-angle cells of a screenshot or bench. Omit to search the folder of the take. Cells: `--graph-cells 2x3:lhip,lknee,lankle,rhip,rknee,rankle` |
+| --static FILE | Static for joint-angle cells of a screenshot or bench. Omit to search the folder of the take. Remembered picks do not apply. Cells: `--graph-cells 2x3:lhip,lknee,lankle,rhip,rknee,rankle` |
 | --range a-b | Clamp/sort endpoints; malformed warns, never filename |
 | --shot-label SOURCE=TARGET | Headless screenshot only. Repeat in order, one local file. Exact unique names. Turn QuickLabel on and apply it in memory at --frame. With --range A-B use only A-B. Otherwise All is off. Label the whole Unlabeled track. Named tracks stop above 45 mm/frame or over 10 missing frames. NAME=NAME confirms and advances. =TARGET arms the row for a before shot |
 | --shot-marker-menu menu\|info\|label | Headless screenshot only. Use --select and --frame to pick visible points in the active view. Open the 3D marker menu alone or with Marker Info / Label Marker expanded. Label submenu needs one selected free point. Read/write no settings or take data |
@@ -414,7 +415,7 @@ Edit a JSON array like `[{"name":"Review","meaning":"Check this range"}]`. Add, 
 
 Both commands check for updates without installing. Windows checks the latest published release. Mac checks the build checkout. Use Help in the window to install. The command cannot rule out a running copy during replacement.
 
-Use a fresh output file. For body numbers, both filenames must start with the same `date_person_` prefix, for example `261231_abc_walk.takm` and `261231_abc_static.takm`. Use 6 or 8 date digits and 2 to 4 letters for the person. Stretch groups and muscles may share a name. Match by id. Overlay numbers require distinct files and follow dashed graph markers, pairing first frames and skipping unlabeled tracks. See [output fields](../docs/cli-outputs.md).
+Use a fresh output file. For body numbers without `--static`, both filenames must start with the same `date_person_` prefix, for example `261231_abc_walk.takm` and `261231_abc_static.takm`. A typed `--static` is used as given. Use 6 or 8 date digits and 2 to 4 letters for the person. Stretch groups and muscles may share a name. Match by id. Overlay numbers require distinct files and follow dashed graph markers, pairing first frames and skipping unlabeled tracks. See [output fields](../docs/cli-outputs.md).
 
 ### Read frame numbers and find takes
 

@@ -517,3 +517,69 @@ fn v2a_15_first_start_old_settings_and_read_only_runs_make_no_copy() {
     assert_eq!(std::fs::read(path).unwrap(), b"broken");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
+
+#[test]
+fn static_pick_is_remembered_in_settings_and_cleared_back_to_auto() {
+    let ctx = egui::Context::default();
+    let dir = tak_core::test_support::TempDir::new("static_pick_settings");
+    let files = take_files(&dir, &["000001_tsta_walk.takm", "000001_tsta_static.takm"]);
+    let (walk, still) = (&files[0], &files[1]);
+    let walk_bytes = std::fs::read(walk).unwrap();
+    let still_bytes = std::fs::read(still).unwrap();
+    let walk_text = walk.to_str().unwrap();
+    let key = crate::model::body::angles::person_key(walk);
+    let still_text = still.to_string_lossy().into_owned();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[0].show(views::sample_data(walk_text, &["M"]), rx, 10, 1.0, 0.0);
+    app.choose_body_static(0, still.clone());
+    assert_eq!(app.settings.static_picks.get(&key), Some(&still_text));
+    assert_eq!(app.angles.picked_static(walk).as_deref(), Some(still));
+    let text = ron::to_string(&app.settings).unwrap();
+    let mut storage = FileLike::default();
+    app.save(&mut storage);
+    storage.flush();
+    let saved: Settings = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+    assert_eq!(saved.static_picks.get(&key), Some(&still_text));
+    let mut restored = FileLike::default();
+    restored.set_string(eframe::APP_KEY, text);
+    let mut next = TakViewerApp::build(&ctx, Some(&restored), vec![], None, None);
+    assert_eq!(next.settings.static_picks.get(&key), Some(&still_text));
+    assert_eq!(next.angles.picked_static(walk).as_deref(), Some(still));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    next.views[0].show(views::sample_data(walk_text, &["M"]), rx, 10, 1.0, 0.0);
+    next.clear_body_static(0);
+    assert!(next.settings.static_picks.is_empty());
+    assert!(next.angles.picked_static(walk).is_none());
+    let mut after = FileLike::default();
+    next.save(&mut after);
+    after.flush();
+    let saved_after: Settings = eframe::get_value(&after, eframe::APP_KEY).unwrap();
+    assert!(saved_after.static_picks.is_empty());
+    assert_eq!(std::fs::read(walk).unwrap(), walk_bytes, "no take write");
+    assert_eq!(std::fs::read(still).unwrap(), still_bytes, "no take write");
+}
+
+#[test]
+fn screenshots_bench_and_command_runs_ignore_remembered_picks() {
+    let ctx = egui::Context::default();
+    let mut settings = Settings::default();
+    settings.static_picks.insert("a.tak".into(), "/s/remembered.takm".into());
+    let mut storage = FileLike::default();
+    storage.set_string(eframe::APP_KEY, ron::to_string(&settings).unwrap());
+    let normal = TakViewerApp::build(&ctx, Some(&storage), vec![], None, None);
+    assert!(normal.angles.picked_static(Path::new("a.tak")).is_some());
+    let mut bench = TakViewerApp::build(&ctx, Some(&storage), vec![], None, None);
+    bench.set_command_run();
+    assert!(bench.angles.picked_static(Path::new("a.tak")).is_none());
+    assert!(bench.settings.static_picks.is_empty());
+    let dir = tak_core::test_support::TempDir::new("static_pick_shot");
+    let copy = dir.join("copy.ron");
+    let text = ron::to_string(&BTreeMap::from([(eframe::APP_KEY, ron::to_string(&settings).unwrap())])).unwrap();
+    std::fs::write(&copy, text).unwrap();
+    let args = ["--screenshot", "out.png", "--settings-file", copy.to_str().unwrap()].map(String::from);
+    let (auto, _) = crate::pictures::shot::parse_command(&args).unwrap();
+    let shot = TakViewerApp::build(&ctx, None, vec![], auto, None);
+    assert!(shot.angles.picked_static(Path::new("a.tak")).is_none());
+    assert!(shot.settings.static_picks.is_empty());
+}

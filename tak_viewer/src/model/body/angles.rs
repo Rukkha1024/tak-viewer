@@ -2,7 +2,7 @@
 //! An edit repeats only the last part.
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -28,6 +28,8 @@ use crate::{
 type SpeedFrame = (u64, [f32; 8], [[f32; 3]; 2]);
 
 const KEPT_STATICS: usize = 4;
+/// Settings keeps at most this many remembered picks.
+pub(crate) const MAX_STATIC_PICKS: usize = 500;
 /// `--static`: the static of every take that has no pick of its own.
 static COMMAND: OnceLock<Arc<PathBuf>> = OnceLock::new();
 
@@ -147,7 +149,9 @@ pub struct Worker {
     scales: BodyWorker<Request, Option<u16>, ()>,
     auto: bool,
     /// By `person`, so one pick serves all takes of a person and day in a folder.
-    picked: HashMap<PathBuf, Arc<PathBuf>>,
+    picked: BTreeMap<String, Arc<PathBuf>>,
+    /// Picks chosen in this window; they win over a typed command-line static.
+    session_picks: BTreeSet<String>,
     lookups: RefCell<HashMap<PathBuf, StaticLookup>>,
     statics: u32,
 }
@@ -158,7 +162,8 @@ impl Default for Worker {
             work: BodyWorker::new("viewer-angles", Err(Reason::Stopped)),
             scales: BodyWorker::new("viewer-joint-scale", None),
             auto: false,
-            picked: HashMap::new(),
+            picked: BTreeMap::new(),
+            session_picks: BTreeSet::new(),
             lookups: RefCell::new(HashMap::new()),
             statics: 0,
         }
@@ -170,14 +175,65 @@ fn person(take: &Path) -> PathBuf {
     session_key(take).map_or_else(|| take.to_path_buf(), |(day, code)| take.with_file_name(format!("{day}_{code}")))
 }
 
+/// The text `Settings::static_picks` keys use.
+pub(crate) fn person_key(take: &Path) -> String {
+    person(take).to_string_lossy().into_owned()
+}
+
+/// Drops the first key in sorted order when the map is full, then inserts.
+pub(crate) fn remember_static_pick<V>(map: &mut BTreeMap<String, V>, key: String, value: V) {
+    if !map.contains_key(&key) && map.len() >= MAX_STATIC_PICKS {
+        if let Some(first) = map.keys().next().cloned() { map.remove(&first); }
+    }
+    map.insert(key, value);
+}
+
+/// Drops the first keys in sorted order above `MAX_STATIC_PICKS`.
+pub(crate) fn trim_static_picks<V>(map: &mut BTreeMap<String, V>) {
+    while map.len() > MAX_STATIC_PICKS {
+        let Some(first) = map.keys().next().cloned() else { break };
+        map.remove(&first);
+    }
+}
+
 impl Worker {
+    /// Loads remembered picks from settings. None was picked in this window yet.
+    pub fn set_static_picks(&mut self, picks: impl IntoIterator<Item = (String, String)>) {
+        self.picked = picks.into_iter().map(|(key, path)| (key, Arc::new(PathBuf::from(path)))).collect();
+        trim_static_picks(&mut self.picked);
+        self.session_picks.clear();
+    }
+
     pub fn choose_static(&mut self, take: &Path, still: PathBuf) {
-        self.picked.insert(person(take), still.into());
+        let key = person_key(take);
+        remember_static_pick(&mut self.picked, key.clone(), Arc::new(still));
+        self.session_picks.insert(key);
+    }
+
+    pub fn clear_static(&mut self, take: &Path) {
+        let key = person_key(take);
+        self.picked.remove(&key);
+        self.session_picks.remove(&key);
+    }
+
+    /// A pick in this window beats a typed static, which beats a remembered pick.
+    fn chosen_static(&self, take: &Path, typed: Option<Arc<PathBuf>>) -> Option<Arc<PathBuf>> {
+        let key = person_key(take);
+        if self.session_picks.contains(&key) {
+            if let Some(picked) = self.picked.get(&key) { return Some(picked.clone()); }
+        }
+        typed.or_else(|| self.picked.get(&key).cloned())
     }
 
     pub fn picked_static(&self, take: &Path) -> Option<Arc<PathBuf>> {
-        self.picked.get(&person(take)).or(COMMAND.get()).cloned()
-            .or_else(|| crate::anatomy::driver::static_override().cloned().map(Arc::new))
+        let typed = COMMAND.get().cloned()
+            .or_else(|| crate::anatomy::driver::static_override().cloned().map(Arc::new));
+        self.chosen_static(take, typed)
+    }
+
+    /// A remembered or window pick is there, so clearing changes the static.
+    pub fn can_clear_static(&self, take: &Path) -> bool {
+        self.picked.contains_key(&person_key(take))
     }
 
     pub fn static_lookup(&self, take: &Take, remote: bool) -> StaticLookup {
@@ -297,6 +353,7 @@ struct Kept {
     selected: Option<Uid>,
     still: PathBuf,
     stamp: FileStamp,
+    manual: bool,
     calibration: Result<Calibration, Unavailable>,
 }
 
@@ -307,19 +364,23 @@ fn stamp(path: &Path) -> Option<FileStamp> {
 
 impl Statics {
     fn calibration(&mut self, data: &ViewData, request: &Request) -> Result<&Calibration, Reason> {
+        let manual = request.lookup.is_manual();
         let still = request.lookup.resolve(&data.take).map_err(Reason::from)?;
         let stamp = stamp(&still).ok_or(Reason::StaticUnreadable)?;
         let kept = self.kept.iter().position(|kept| {
-            (&kept.take, kept.selected, &kept.still, kept.stamp) == (&request.path, request.selected, &still, stamp)
+            (&kept.take, kept.selected, &kept.still, kept.stamp, kept.manual)
+                == (&request.path, request.selected, &still, stamp, manual)
         });
         if let Some(kept) = kept.and_then(|at| self.kept.remove(at)) {
             self.kept.push_front(kept);
         } else {
             self.reads += 1;
             let take = fast_read::read_take_fast(&still, false).map_err(|_| Reason::StaticUnreadable)?.take;
-            validate_capture_days(&data.take, &take).map_err(|dates| Reason::CaptureDayMismatch(dates.to_string()))?;
-            let calibration = display_angles::calibrate(&data.take, request.selected, data.unit_scale, &take);
-            self.kept.push_front(Kept { take: request.path.clone(), selected: request.selected, still, stamp, calibration });
+            if !manual {
+                validate_capture_days(&data.take, &take).map_err(|dates| Reason::CaptureDayMismatch(dates.to_string()))?;
+            }
+            let calibration = display_angles::calibrate(&data.take, request.selected, data.unit_scale, &take, manual);
+            self.kept.push_front(Kept { take: request.path.clone(), selected: request.selected, still, stamp, manual, calibration });
             self.kept.truncate(KEPT_STATICS);
         }
         self.kept[0].calibration.as_ref().map_err(|reason| Reason::Angles(*reason))

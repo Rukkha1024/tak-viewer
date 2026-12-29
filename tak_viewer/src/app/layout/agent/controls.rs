@@ -68,7 +68,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("opacity", "0..100"),
     ("lines", "Fx,Fy,Fz,Mx,My,Mz (subset)"),
     ("plate", "N|off"),
-    ("static", "FILE.takm"),
+    ("static", "FILE.takm|auto"),
     ("skeleton", "NAME"),
     ("layers", "4 bits (muscles,bones,connective,head)"),
     ("search", "TEXT"),

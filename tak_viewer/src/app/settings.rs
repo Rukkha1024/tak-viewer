@@ -148,6 +148,8 @@ pub struct Settings {
     /// SSH platform/Python settings; saved WORKSPACE addresses live in workspace_roots only.
     pub ssh_platforms: BTreeMap<String, String>,
     pub ssh_python: BTreeMap<String, crate::storage::ssh::PythonSetting>,
+    /// Picked static file by person key (folder and `day_person`). At most `MAX_STATIC_PICKS`.
+    pub static_picks: BTreeMap<String, String>,
     /// Old single workspace folder (before 2026-11-10). Moved into `workspace_roots` once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
@@ -238,6 +240,7 @@ impl Default for Settings {
             recent: vec![],
             ssh_platforms: BTreeMap::new(),
             ssh_python: BTreeMap::new(),
+            static_picks: BTreeMap::new(),
             workspace: None,
             workspace_roots: vec![],
             workspace_open: vec![],
@@ -717,6 +720,7 @@ impl Settings {
         self.recent.retain(|s| !Path::new(s).parent().is_some_and(workspace::in_trash));
         self.recent_workspaces.retain(|s| !workspace::in_trash(Path::new(s)));
         self.c3d_folders.retain(|s| !workspace::in_trash(Path::new(s)));
+        crate::model::body::angles::trim_static_picks(&mut self.static_picks);
         if let Some(old) = self.workspace.take() {
             if self.workspace_roots.is_empty() {
                 self.workspace_roots = vec![old.clone()];
@@ -758,6 +762,15 @@ impl Settings {
 
     pub(crate) fn marker_order_for(&self, scope: &str) -> &[String] {
         crate::model::marker_order::effective_order(&self.marker_orders, &self.marker_order, scope)
+    }
+
+    pub(super) fn remember_static_pick(&mut self, take: &Path, still: &Path) {
+        use crate::model::body::angles;
+        angles::remember_static_pick(&mut self.static_picks, angles::person_key(take), still.to_string_lossy().into_owned());
+    }
+
+    pub(super) fn forget_static_pick(&mut self, take: &Path) {
+        self.static_picks.remove(&crate::model::body::angles::person_key(take));
     }
 }
 
@@ -865,5 +878,58 @@ mod ssh_settings_tests {
         assert_eq!(settings.ssh_platforms, decoded.ssh_platforms);
         let old: Settings = ron::from_str("(ssh_platforms:{\"lab\":\"windows\"})").unwrap();
         assert!(old.ssh_python.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod static_pick_settings_tests {
+    use super::*;
+
+    #[test]
+    fn static_picks_round_trip() {
+        let mut settings = Settings::default();
+        settings.static_picks.insert("/lab/person".into(), "/lab/still.takm".into());
+        settings.speed = 0.5;
+        let decoded: Settings = ron::from_str(&ron::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(decoded.static_picks, settings.static_picks);
+        assert_eq!(decoded.speed, 0.5);
+    }
+
+    #[test]
+    fn old_settings_without_static_picks_keep_every_other_field() {
+        let saved = Settings {
+            speed: 0.5,
+            recent: vec!["/lab/keep.takm".into()],
+            workspace_roots: vec!["/lab".into()],
+            workspace_names: BTreeMap::from([("/lab".into(), "Lab".into())]),
+            graph_opacity: 37,
+            ..Default::default()
+        };
+        let text = ron::to_string(&saved).unwrap();
+        assert!(text.contains("static_picks:{},"), "{text}");
+        let old = text.replacen("static_picks:{},", "", 1);
+        assert_ne!(old, text);
+        let back: Settings = ron::from_str(&old).expect("old settings still load");
+        assert!(back.static_picks.is_empty());
+        assert_eq!(ron::to_string(&back).unwrap(), text);
+    }
+
+    #[test]
+    fn static_picks_keep_at_most_500_and_drop_the_first_key() {
+        let mut settings = Settings::default();
+        for i in 0..crate::model::body::angles::MAX_STATIC_PICKS {
+            settings.static_picks.insert(format!("p{i:04}"), format!("/s/{i}.takm"));
+        }
+        settings.remember_static_pick(Path::new("zzzz"), Path::new("/s/new.takm"));
+        assert_eq!(settings.static_picks.len(), crate::model::body::angles::MAX_STATIC_PICKS);
+        assert!(!settings.static_picks.contains_key("p0000"));
+        assert_eq!(settings.static_picks.get("zzzz").map(String::as_str), Some("/s/new.takm"));
+        settings.remember_static_pick(Path::new("p0001"), Path::new("/s/updated.takm"));
+        assert_eq!(settings.static_picks.len(), crate::model::body::angles::MAX_STATIC_PICKS);
+        assert_eq!(settings.static_picks.get("p0001").map(String::as_str), Some("/s/updated.takm"));
+        settings.static_picks.insert("p5000".into(), "/s/extra.takm".into());
+        settings.migrate();
+        assert_eq!(settings.static_picks.len(), crate::model::body::angles::MAX_STATIC_PICKS);
+        assert!(!settings.static_picks.contains_key("p0001"));
     }
 }

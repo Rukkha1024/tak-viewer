@@ -1,5 +1,6 @@
 use super::*;
 use crate::anatomy::{driver, panel};
+use crate::model::action_source::{ActionSource, By, Via};
 
 /// The Anatomy list in a recording, applied once the body is there.
 pub(super) struct Recorded {
@@ -127,11 +128,13 @@ impl TakViewerApp {
     }
 
     pub(super) fn anatomy_tab(&mut self, ui: &mut egui::Ui) {
-        use crate::model::action_source::Via;
         use crate::ui::action_queue::{text_source, ui_action_from, widget_source};
         use panel::PanelEvent;
+        let rect = ui.max_rect();
+        self.anatomy.panel_rect = Some(rect);
         let mut options = None;
         let mut choose = None;
+        let mut clear_static = None;
         let mut channels = false;
         self.anatomy.panel.channels = self.emg_channels(ui.ctx());
         self.anatomy.panel.replay = self.anatomy.replay;
@@ -139,14 +142,26 @@ impl TakViewerApp {
         let v = &self.views[self.active];
         let scene = v.anatomy.as_ref().filter(|a| a.file_id == v.file_id);
         let error = self.anatomy.driver.as_ref().and_then(|d| d.error.as_deref());
+        let picked = v.data.as_ref().and_then(|data| self.angles.picked_static(&data.take.path));
+        let clearable = v.data.as_ref().is_some_and(|data| self.angles.can_clear_static(&data.take.path));
+        let known = if v.data.is_some() { self.anatomy.driver.as_ref().and_then(|d| d.static_info(v)) } else { None };
+        let (driver_path, differs): (Option<PathBuf>, bool) = known.map_or((None, false), |(path, differs)| (Some(path.to_path_buf()), differs));
+        let manual = picked.is_some();
+        let static_row = panel::StaticRow {
+            path: picked.as_deref().cloned().or(driver_path),
+            manual,
+            differs: manual && differs,
+            clear: manual && clearable,
+        };
         let before = (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.chosen.clone());
         if self.anatomy.panel.show(ui, &mut self.settings.scene.anatomy, &mut self.settings.scene.anatomy_display,
-            scene, error, v.data.is_some(), |event, response| {
+            scene, error, v.data.is_some(), &static_row, |event, response| {
                 let ctx = &response.ctx;
                 match event {
                     PanelEvent::Channels => channels = true,
                     PanelEvent::Display => options = Some(widget_source(response, Via::Button)),
                     PanelEvent::Static => choose = Some(widget_source(response, Via::Button)),
+                    PanelEvent::StaticAuto => clear_static = Some(widget_source(response, Via::Button)),
                     PanelEvent::Search { active } => {
                         let source = if response.clicked() { widget_source(response, Via::Button) } else { text_source(response) };
                         ui_action_from(ctx, source, "anatomy_search", "Applied anatomy search", || serde_json::json!({"active":active}));
@@ -159,17 +174,58 @@ impl TakViewerApp {
                             serde_json::json!({"row":row, "side":side, "enabled":chosen})),
                 }
             }) {
-            let file = rfd::FileDialog::new().add_filter("Take", &["tak", "takm"]).pick_file();
+            let local = self.views[self.active].remote.is_none();
+            let folder = self.views[self.active].data.as_ref().filter(|_| local)
+                .and_then(|data| data.take.path.parent())
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .map(|folder| folder.to_path_buf());
+            let mut dialog = rfd::FileDialog::new().add_filter("Take", &["tak", "takm"]);
+            if let Some(folder) = folder { dialog = dialog.set_directory(folder); }
+            let file = dialog.pick_file();
             if let Some(path) = file {
                 self.with_source(choose.expect("static link clicked"), |app| app.choose_body_static(app.active, path));
                 ui.ctx().request_repaint();
             }
+        }
+        if let Some(source) = clear_static {
+            self.with_source(source, |app| app.clear_body_static(app.active));
+            ui.ctx().request_repaint();
         }
         if channels { self.show_settings = true; }
         if let Some(source) = options { self.remember_app_source("options", source); }
         if before != (self.settings.scene.anatomy, self.settings.scene.anatomy_display.clone(), self.anatomy.panel.chosen.clone()) {
             ui.ctx().request_repaint();
         }
+        if let Some(file) = egui::DragAndDrop::payload::<explorer::FileDrag>(ui.ctx()) {
+            let hovered = ui.ctx().pointer_hover_pos().is_some_and(|p| rect.contains(p)
+                && ui.ctx().layer_id_at(p).map_or(true, |layer| layer == ui.layer_id()));
+            if hovered {
+                ui.painter().rect_filled(rect, 0.0, theme::DROP_FILL);
+                ui.painter().rect_stroke(rect.shrink(1.0), 0.0, egui::Stroke::new(1.5_f32, theme::ACTIVE_VIEW));
+                if ui.input(|i| i.pointer.any_released()) {
+                    self.drop_static(ui.ctx(), vec![file.0.clone()]);
+                }
+            }
+        }
+    }
+
+    /// A take file dropped on the Anatomy panel picks the active take's static.
+    pub(super) fn drop_static(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.request_repaint();
+        let mut takes = paths.into_iter().filter(|p| crate::platform::desktop_drop::supported(p));
+        let Some(path) = takes.next() else { return; };
+        if self.views[self.active].data.is_none() {
+            self.notice = Some("먼저 걷기 파일을 열어 주세요.".into());
+            return;
+        }
+        if takes.next().is_some() {
+            self.notice = Some("static은 파일 하나만 놓아 주세요.".into());
+            return;
+        }
+        self.with_source(ActionSource::user(By::Mouse, Some(Via::FileDrop)), |app| {
+            app.choose_body_static(app.active, path);
+        });
     }
 
     /// The graph and anatomy must use the same chosen standing recording.
@@ -178,7 +234,19 @@ impl TakViewerApp {
         self.log_action("static_pick", "Picked a static", || serde_json::json!({
             "view": slot + 1, "file":action_queue::path_text(&data.take.path), "static":action_queue::path_text(&path),
         }));
+        if !self.no_persist { self.settings.remember_static_pick(&data.take.path, &path); }
         self.angles.choose_static(&data.take.path, path);
+        self.restart_body_model(slot);
+    }
+
+    /// Forgets a remembered static pick and searches again.
+    pub(super) fn clear_body_static(&mut self, slot: usize) {
+        let Some(data) = &self.views[slot].data else { return; };
+        self.log_action("static_auto", "Cleared static pick", || serde_json::json!({
+            "view": slot + 1, "file": action_queue::path_text(&data.take.path), "static": null,
+        }));
+        if !self.no_persist { self.settings.forget_static_pick(&data.take.path); }
+        self.angles.clear_static(&data.take.path);
         self.restart_body_model(slot);
     }
 

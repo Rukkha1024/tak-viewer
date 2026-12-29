@@ -30,7 +30,7 @@ impl<'a> WalkingMarkers<'a> {
         &self,
         calibration: &'model ModelCalibration,
     ) -> Result<TrackedModel<'model>, String> {
-        track_bound(calibration, &self.bound, Fits::Everything, &|| false)
+        track_bound(calibration, &self.bound, Fits::Everything, false, &|| false)
     }
 
     /// Joint angles reuse the pelvis. Only bars need head and thorax too.
@@ -38,10 +38,11 @@ impl<'a> WalkingMarkers<'a> {
         &self,
         calibration: &'model ModelCalibration,
         bars: bool,
+        manual: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TrackedModel<'model>, String> {
         let fits = if bars { Fits::Bars } else { Fits::Angles };
-        track_bound(calibration, &self.bound, fits, cancelled)
+        track_bound(calibration, &self.bound, fits, manual, cancelled)
     }
 
     pub(crate) fn profile_reason(&self) -> Option<&str> {
@@ -70,8 +71,9 @@ impl<'a> WalkingMarkers<'a> {
     pub(crate) fn match_static(
         &self,
         calibration: &ModelCalibration,
+        manual: bool,
     ) -> Result<&'static str, String> {
-        calibration.match_walking(&self.bound)
+        calibration.match_walking(&self.bound, manual)
     }
 
     /// Record walking marker bindings and virtual diagnostics across the take.
@@ -84,7 +86,7 @@ impl<'a> WalkingMarkers<'a> {
         self.report = calibration.map_or_else(MarkerReport::default, |model| model.markers.clone());
         self.report.walking_profile = Some(self.bound.profile_report.clone());
         if let Some(model) = calibration {
-            match self.match_static(model) {
+            match self.match_static(model, false) {
                 Ok(method) => self.report.static_match = Some(method),
                 Err(reason) => self.report.static_match_reason = Some(reason),
             }

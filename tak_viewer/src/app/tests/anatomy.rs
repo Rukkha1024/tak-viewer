@@ -267,6 +267,100 @@ fn the_anatomy_pane_is_filled_after_the_3d_view_wherever_it_stands() {
     }
 }
 
+fn pane_texts(out: &egui::FullOutput, place: egui::Rect, text: &str) -> Vec<egui::Rect> {
+    text_rects(out, text).into_iter().filter(|r| place.contains(r.center())).collect()
+}
+
+#[test]
+fn anatomy_static_row_shows_only_a_hand_pick_on_error_and_none_when_off() {
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    app.settings.scene.anatomy = true;
+    app.dock = egui_dock::DockState::new(vec![Pane::View(0)]);
+    app.dock.main_surface_mut().split(egui_dock::NodeIndex::root(), egui_dock::Split::Left, 0.3, egui_dock::Node::leaf(Pane::Anatomy));
+    close_wait_until(&ctx, &mut app, |a| a.anatomy.driver.as_ref().is_some_and(|d| d.error.is_some()));
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    assert!(pane_texts(&out, place, "Static").is_empty() && pane_texts(&out, place, "×").is_empty());
+    assert_eq!(pane_texts(&out, place, "Pick Static…").len(), 1);
+    let picked = std::path::PathBuf::from("000001_tsta_gone.tak");
+    app.choose_body_static(0, picked.clone());
+    close_wait_until(&ctx, &mut app, |a| a.anatomy.driver.as_ref().is_some_and(|d| d.error.is_some()));
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    let name = pane_texts(&out, place, "000001_tsta_gone.tak");
+    let pick = pane_texts(&out, place, "Pick Static…");
+    assert_eq!((pane_texts(&out, place, "Static").len(), name.len(), pane_texts(&out, place, "×").len(), pick.len()), (1, 1, 1, 1));
+    assert!(name[0].bottom() < pick[0].top(), "the row stays above Pick Static…");
+    app.settings.scene.anatomy = false;
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    assert!(pane_texts(&out, place, "Static").is_empty() && pane_texts(&out, place, "000001_tsta_gone.tak").is_empty()
+        && pane_texts(&out, place, "×").is_empty(), "anatomy off hides the row");
+}
+
+/// The synthetic body has no bones to draw, so both statics end in a reason. A failed pick must still be clearable.
+#[test]
+fn clearing_a_hand_pick_returns_to_the_automatic_static() {
+    use tak_core::sample_tak::{sample_full_body_static, sample_full_body_tak, standing_marker};
+    let dir = tak_core::test_support::TempDir::new("anatomy_static_row");
+    let ctx = egui::Context::default();
+    let walk = dir.join("000001_tsta_walk.tak");
+    std::fs::write(&walk, sample_full_body_tak(2, |name, _| Some(standing_marker(name, 0.)))).unwrap();
+    std::fs::write(dir.join("000001_tsta_static.tak"), sample_full_body_static()).unwrap();
+    let walk = tak_core::takm::convert(&walk, None).unwrap().out;
+    let mut app = TakViewerApp::build(&ctx, None, vec![walk], None, None);
+    close_wait_until(&ctx, &mut app, |a| a.views[0].data.as_ref().is_some_and(|d| !d.is_first_pose() && !d.is_preview()) && !a.views[0].busy());
+    app.settings.scene.anatomy = true;
+    app.dock = egui_dock::DockState::new(vec![Pane::View(0)]);
+    app.dock.main_surface_mut().split(egui_dock::NodeIndex::root(), egui_dock::Split::Left, 0.3, egui_dock::Node::leaf(Pane::Anatomy));
+    let used = |a: &TakViewerApp| {
+        let take = &a.views[0].data.as_ref().unwrap().take;
+        a.angles.static_lookup(take, false).resolve(take).unwrap()
+    };
+    let failed = |a: &TakViewerApp| a.anatomy.driver.as_ref().is_some_and(|d| d.error.is_some());
+    close_wait_until(&ctx, &mut app, failed);
+    assert!(used(&app).ends_with("000001_tsta_static.tak"));
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    assert_eq!((pane_texts(&out, place, "Static").len(), pane_texts(&out, place, "×").len()), (0, 0));
+    let elsewhere = tak_core::test_support::TempDir::new("anatomy_static_pick");
+    let picked = elsewhere.join("000001_tstb_pick.tak");
+    std::fs::write(&picked, sample_full_body_static()).unwrap();
+    app.choose_body_static(0, picked.clone());
+    assert_eq!(used(&app), picked);
+    close_wait_until(&ctx, &mut app, failed);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    let clear = pane_texts(&out, place, "×");
+    assert_eq!((pane_texts(&out, place, "000001_tstb_pick.tak").len(), clear.len()), (1, 1));
+    assert_eq!(app.settings.static_picks.len(), 1);
+    click_at(&ctx, &mut app, clear[0].center());
+    assert!(app.settings.static_picks.is_empty(), "× forgets the pick");
+    assert!(used(&app).ends_with("000001_tsta_static.tak"), "× goes back to automatic");
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    assert_eq!((pane_texts(&out, place, "000001_tstb_pick.tak").len(), pane_texts(&out, place, "×").len()), (0, 0));
+}
+
+#[test]
+fn anatomy_static_row_follows_the_active_view() {
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 2);
+    app.settings.scene.anatomy = true;
+    app.activate(0);
+    app.show_pane(Pane::Anatomy);
+    app.angles.choose_static(std::path::Path::new("a.tak"), std::path::PathBuf::from("a_pick.tak"));
+    app.angles.choose_static(std::path::Path::new("b.tak"), std::path::PathBuf::from("b_pick.tak"));
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    assert_eq!((pane_texts(&out, place, "a_pick.tak").len(), pane_texts(&out, place, "b_pick.tak").len()), (1, 0));
+    app.activate(1);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    let place = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    assert_eq!((pane_texts(&out, place, "a_pick.tak").len(), pane_texts(&out, place, "b_pick.tak").len()), (0, 1));
+}
+
 #[test]
 fn exiting_the_app_cancels_the_parked_anatomy_job() {
     let mut app = window_app();

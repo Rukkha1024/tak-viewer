@@ -142,7 +142,9 @@ fn the_static_of_the_folder_is_searched_until_there_is_one_and_a_pick_comes_firs
     lab.write("000002_tsta_static.tak", sample_full_body_static());
     assert_eq!(refused(lab.ask(&walk, None, None)), Some(Reason::NoStatic), "another day");
     let other_day = lab.dir.join("000002_tsta_static.tak");
-    assert_eq!(refused(lab.ask(&walk, Some(&other_day), None)), Some(Reason::Angles(Unavailable::StaticMismatch)));
+    assert!(lab.ask(&walk, Some(&other_day), None).is_ok(), "another day");
+    let other_person = lab.write("000001_tstb_static.tak", sample_full_body_static());
+    assert!(lab.ask(&walk, Some(&other_person), None).is_ok(), "another person");
     let picked = elsewhere.join("000001_tsta_static.tak");
     assert_eq!(refused(lab.ask(&walk, Some(&picked), None)), Some(Reason::StaticUnreadable), "a file that is gone");
     std::fs::write(&picked, b"no take").unwrap();
@@ -225,4 +227,60 @@ fn every_reason_is_one_short_korean_line_and_offers_a_static_only_when_one_can_h
     for reason in pick.into_iter().chain(other) {
         assert!(!reason.text().contains('\n') && reason.text().chars().count() < 45, "{reason:?}");
     }
+}
+
+#[test]
+fn remembered_picks_are_used_and_cleared_back_to_the_folder_search() {
+    let mut lab = Lab::new("angle_remembered");
+    let auto = lab.write("000001_tsta_static.tak", sample_full_body_static());
+    let picked = lab.write("000001_tsta_pick.tak", sample_full_body_static());
+    let data = Arc::new(lab.walk("000001_tsta_walk.tak", ""));
+    let key = person_key(&data.take.path);
+    let mut worker = Worker::default();
+    worker.set_static_picks([(key.clone(), picked.to_string_lossy().into_owned())]);
+    assert_eq!(worker.picked_static(&data.take.path).as_deref(), Some(&picked));
+    let input = Input { bars: false, file: 1, data: &data, selected: None, remote: false };
+    let request = worker.request(&input);
+    assert_eq!(request.lookup.resolve(&data.take).unwrap(), picked);
+    assert!(calculate(&data, &request, None, &mut lab.statics, &|| false).unwrap().is_ok());
+    worker.clear_static(&data.take.path);
+    assert!(worker.picked_static(&data.take.path).is_none());
+    assert!(!worker.picked.contains_key(&key));
+    let request = worker.request(&Input { bars: false, file: 1, data: &data, selected: None, remote: false });
+    assert_eq!(request.lookup.resolve(&data.take).unwrap(), auto.canonicalize().unwrap());
+}
+
+#[test]
+fn typed_static_beats_a_remembered_pick_and_a_window_pick_beats_both() {
+    let mut worker = Worker::default();
+    let walk = Path::new("/a/000004_tstb_walk_1.takm");
+    let remembered = PathBuf::from("/s/remembered.takm");
+    let typed = PathBuf::from("/s/typed.takm");
+    let window = PathBuf::from("/s/window.takm");
+    worker.set_static_picks([(person_key(walk), remembered.to_string_lossy().into_owned())]);
+    assert_eq!(worker.picked_static(walk).as_deref(), Some(&remembered));
+    assert!(worker.picked_static(Path::new("/a/000005_tstb_walk_1.takm")).is_none());
+    let typed_arc = Some(Arc::new(typed.clone()));
+    assert_eq!(worker.chosen_static(walk, typed_arc.clone()).as_deref(), Some(&typed));
+    worker.choose_static(walk, window.clone());
+    assert_eq!(worker.chosen_static(walk, typed_arc.clone()).as_deref(), Some(&window));
+    assert_eq!(worker.picked_static(walk).as_deref(), Some(&window));
+    worker.clear_static(walk);
+    assert_eq!(worker.chosen_static(walk, typed_arc).as_deref(), Some(&typed));
+    assert_eq!(worker.chosen_static(walk, None), None);
+}
+
+#[test]
+fn a_missing_remembered_static_keeps_the_reason_and_the_entry() {
+    let mut lab = Lab::new("angle_remembered_gone");
+    lab.write("000001_tsta_static.tak", sample_full_body_static());
+    let data = Arc::new(lab.walk("000001_tsta_walk.tak", ""));
+    let gone = lab.dir.join("gone_static.tak");
+    let mut worker = Worker::default();
+    worker.set_static_picks([(person_key(&data.take.path), gone.to_string_lossy().into_owned())]);
+    let input = Input { bars: false, file: 1, data: &data, selected: None, remote: false };
+    let request = worker.request(&input);
+    let answer = calculate(&data, &request, None, &mut lab.statics, &|| false).unwrap();
+    assert_eq!(answer.err(), Some(Reason::StaticUnreadable));
+    assert_eq!(worker.picked_static(&data.take.path).as_deref(), Some(&gone));
 }

@@ -200,6 +200,19 @@ pub fn validate_capture_days(take: &Take, still: &Take) -> Result<(), CaptureDay
     compare_days(capture_day(&take.metadata), capture_day(&still.metadata))
 }
 
+/// One short note when an explicit static has another person or day. `None` when they agree.
+pub fn manual_difference(take: &Take, still: &Path) -> Option<&'static str> {
+    const DIFFERENT: &str = "걷기 파일과 사람이나 날짜가 다른 static이에요.";
+    if let (Some(walk), Some(still_key)) = (session_key(&take.path), session_key(still)) {
+        if walk != still_key {
+            return Some(DIFFERENT);
+        }
+    }
+    compare_days(capture_day(&take.metadata), capture_day_at(still))
+        .err()
+        .map(|_| DIFFERENT)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticUnavailable {
     NoStatic,
@@ -233,7 +246,18 @@ pub(super) fn choose_local(
         Some(properties) => capture_day(properties),
         None => capture_day_at(path),
     };
-    choose(path, day, explicit, false, |_| {})
+    let (choice, search) = choose(path, day, explicit, false, |_| {});
+    // Research keeps its capture-day check for a typed static.
+    let choice = match (explicit, choice) {
+        (Some(explicit), Ok(_)) => check_day(day, explicit).map(|()| explicit.to_owned()),
+        (_, choice) => choice,
+    };
+    (choice, search)
+}
+
+fn check_day(day: Option<CaptureDay>, path: &Path) -> Result<(), StaticUnavailable> {
+    compare_days(day, day.and_then(|_| capture_day_at(path)))
+        .map_err(StaticUnavailable::CaptureDayMismatch)
 }
 
 fn choose(
@@ -243,13 +267,9 @@ fn choose(
     remote: bool,
     mut observe: impl FnMut(&Path),
 ) -> (Choice, Option<StaticSearch>) {
-    let check_day = |path: &Path| {
-        compare_days(day, day.and_then(|_| capture_day_at(path)))
-            .map_err(StaticUnavailable::CaptureDayMismatch)
-    };
     if let Some(path) = explicit {
         observe(path);
-        return (check_day(path).map(|()| path.to_owned()), None);
+        return (Ok(path.to_owned()), None);
     }
     if remote {
         return (Err(StaticUnavailable::RemoteTake), None);
@@ -264,7 +284,7 @@ fn choose(
     let mut reason = StaticUnavailable::NoStatic;
     for candidate in &search.candidates {
         observe(candidate);
-        match check_day(candidate) {
+        match check_day(day, candidate) {
             Ok(()) => {
                 search.chosen = Some(candidate.clone());
                 return (Ok(candidate.clone()), Some(search));
@@ -280,7 +300,7 @@ fn choose(
     (Err(reason), Some(search))
 }
 
-/// Standalone callers have no shared viewer request.
+/// Standalone callers have no shared viewer request. An explicit path is used as given.
 pub fn resolve_for_take(take: &Take, explicit: Option<&Path>, remote: bool) -> Result<PathBuf, StaticUnavailable> {
     choose(&take.path, capture_day(&take.metadata), explicit, remote, |_| {}).0
 }
@@ -313,6 +333,11 @@ impl StaticLookup {
 
     pub fn matches(&self, explicit: Option<&Arc<PathBuf>>, remote: bool) -> bool {
         self.explicit.as_ref() == explicit && self.remote == remote
+    }
+
+    /// True when the user picked the static by hand.
+    pub fn is_manual(&self) -> bool {
+        self.explicit.is_some()
     }
 
     /// Resolve on a worker. Both consumers share the first search and its decision.
@@ -463,7 +488,7 @@ mod tests {
         assert!(matches!(wrong, StaticUnavailable::CaptureDayMismatch(_)));
         let note = wrong.to_string();
         assert!(note.contains("이 파일 2031-01-02") && note.contains("static 2031-01-01"));
-        assert_eq!(resolve_for_take(&take, Some(&first), false), Err(wrong));
+        assert_eq!(resolve_for_take(&take, Some(&first), false), Ok(first.clone()));
 
         write_capture(&first, None);
         assert_eq!(lookup.resolve(&take), Ok(first.canonicalize().unwrap()));
@@ -484,5 +509,67 @@ mod tests {
         assert!(validate_capture_days(&take, &still).is_ok());
         still.metadata.push(("CaptureStart".into(), (noon + 86_400_000).to_string()));
         assert!(validate_capture_days(&take, &still).is_err());
+    }
+
+    #[test]
+    fn manual_difference_names_the_person_and_the_capture_day() {
+        let dir = crate::test_support::TempDir::new("biomech_manual_difference");
+        let walk_path = dir.join("000001_tsta_walk.tak");
+        fs::write(&walk_path, crate::sample_tak::sample_tak()).unwrap();
+        let mut take = tak::read_take(&walk_path).unwrap();
+        let noon = crate::comments::unix_from_civil([2031, 1, 1, 12, 0, 0]) * 1000;
+        take.metadata.push(("CaptureStart".into(), noon.to_string()));
+        let different = Some("걷기 파일과 사람이나 날짜가 다른 static이에요.");
+        let still = |name: &str, day: i64| {
+            let path = dir.join(name);
+            write_capture(&path, Some(day));
+            path
+        };
+        let same = still("000001_tsta_static.tak", noon);
+        assert_eq!(manual_difference(&take, &same), None);
+        let other_person = still("000001_tstb_static.tak", noon);
+        assert_eq!(manual_difference(&take, &other_person), different);
+        let other_day = still("000002_tsta_static.tak", noon);
+        assert_eq!(manual_difference(&take, &other_day), different);
+        let other_capture = still("000001_tsta_static_b.tak", noon + 86_400_000);
+        assert_eq!(manual_difference(&take, &other_capture), different);
+        // A name without a session key is judged by capture day alone.
+        let unnamed = still("still.tak", noon);
+        assert_eq!(manual_difference(&take, &unnamed), None);
+        let unnamed_other = still("other.tak", noon + 86_400_000);
+        assert_eq!(manual_difference(&take, &unnamed_other), different);
+        take.path = "walk.tak".into();
+        let other_person_same_day = still("000001_tstb_static_2.tak", noon);
+        assert_eq!(manual_difference(&take, &other_person_same_day), None);
+    }
+
+    #[test]
+    fn search_without_a_pick_still_refuses_another_day() {
+        let dir = crate::test_support::TempDir::new("biomech_search_other_day");
+        let walk = dir.join("000001_tsta_walk.tak");
+        fs::write(&walk, crate::sample_tak::sample_tak()).unwrap();
+        fs::write(dir.join("000002_tsta_static.tak"), crate::sample_tak::sample_tak()).unwrap();
+        let take = tak::read_take(&walk).unwrap();
+        assert!(matches!(resolve_for_take(&take, None, false), Err(StaticUnavailable::NoStatic)));
+        assert!(matches!(
+            StaticLookup::new(None, false).resolve(&take),
+            Err(StaticUnavailable::NoStatic)
+        ));
+    }
+
+    #[test]
+    fn choose_local_checks_the_capture_day_of_an_explicit_static() {
+        let dir = crate::test_support::TempDir::new("biomech_local_capture_day");
+        let walk = dir.join("000001_tsta_walk.tak");
+        let still = dir.join("000002_tstb_static.tak");
+        let noon = crate::comments::unix_from_civil([2031, 1, 1, 12, 0, 0]) * 1000;
+        fs::write(&walk, crate::sample_tak::sample_tak()).unwrap();
+        let mut take = tak::read_take(&walk).unwrap();
+        take.metadata.push(("CaptureStart".into(), noon.to_string()));
+        write_capture(&still, Some(noon - 86_400_000));
+        let (choice, search) = choose_local(&take.path, Some(&take.metadata), Some(&still));
+        assert!(matches!(choice, Err(StaticUnavailable::CaptureDayMismatch(_))));
+        assert!(search.is_none());
+        assert_eq!(resolve_for_take(&take, Some(&still), false), Ok(still));
     }
 }

@@ -253,26 +253,29 @@ pub fn prepare(
     reuse: Option<Arc<Calibration>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Prepared, String> {
+    let manual = static_override.is_some();
     prepare_after_search(take, || {
         static_find::resolve_for_take(take, static_override, false).map_err(|e| e.to_string())
-    }, skeleton_choice, reuse, cancelled)
+    }, manual, skeleton_choice, reuse, cancelled)
 }
 
-/// Prepare using the path selected by the shared viewer lookup.
+/// Prepare using the path selected by the shared viewer lookup. `manual` keeps a hand pick.
 pub fn prepare_chosen(
     take: &Take,
     path: &Path,
+    manual: bool,
     skeleton_choice: Option<&str>,
     reuse: Option<Arc<Calibration>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Prepared, String> {
-    prepare_after_search(take, || Ok(path.to_path_buf()),
+    prepare_after_search(take, || Ok(path.to_path_buf()), manual,
         skeleton_choice, reuse, cancelled)
 }
 
 fn prepare_after_search(
     take: &Take,
     search: impl FnOnce() -> Result<PathBuf, String>,
+    manual: bool,
     skeleton_choice: Option<&str>,
     reuse: Option<Arc<Calibration>>,
     cancelled: impl Fn() -> bool,
@@ -282,6 +285,7 @@ fn prepare_after_search(
         None => Arc::new(prepare_static(
             take,
             search,
+            manual,
             skeleton_choice,
             &cancelled,
         )?),
@@ -297,6 +301,7 @@ fn prepare_after_search(
 fn prepare_static(
     take: &Take,
     search: impl FnOnce() -> Result<PathBuf, String>,
+    manual: bool,
     skeleton_choice: Option<&str>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Calibration, String> {
@@ -307,15 +312,22 @@ fn prepare_static(
     if cancelled() {
         return Err("취소했어요.".into());
     }
-    let (Some(session), Some(static_session)) =
-        (static_find::session_key(&take.path), static_find::session_key(&path))
-    else {
-        return Err(static_find::StaticUnavailable::UnnamedTake.to_string());
+    let session = if manual {
+        None
+    } else {
+        let (Some(session), Some(static_session)) =
+            (static_find::session_key(&take.path), static_find::session_key(&path))
+        else {
+            return Err(static_find::StaticUnavailable::UnnamedTake.to_string());
+        };
+        Some((session, static_session))
     };
     let still = tak::read_take(&path).map_err(|_| "정적 촬영 파일을 읽을 수 없어요.")?;
-    static_find::validate_capture_days(take, &still).map_err(|e| e.to_string())?;
-    if static_session != session {
-        return Err("같은 사람의 같은 날 정적 촬영을 골라 주세요.".into());
+    if let Some((session, static_session)) = session {
+        static_find::validate_capture_days(take, &still).map_err(|e| e.to_string())?;
+        if static_session != session {
+            return Err("같은 사람의 같은 날 정적 촬영을 골라 주세요.".into());
+        }
     }
     let body_mass = mass(&still);
     calibrate_anatomy(take, &still, body_mass, skeleton_choice, &cancelled)
@@ -454,8 +466,30 @@ mod tests {
         let automatic = prepare(&walk, None, None, None, || false).err().unwrap();
         assert!(automatic.contains("날짜_사람_"));
         walk.path = "261231_abc_walk.takm".into();
-        let chosen = prepare_chosen(&walk, Path::new("static.takm"), None, None, || false);
+        let chosen = prepare_chosen(&walk, Path::new("static.takm"), false, None, None, || false);
         assert!(chosen.err().unwrap().contains("261231_abc_"));
+    }
+
+    #[test]
+    fn manual_static_of_another_day_and_person_is_accepted() {
+        let dir = crate::test_support::TempDir::new("anatomy_manual_static");
+        let (_, walk) = model::tests::anatomy_lower_fixture();
+        let still = dir.join("000002_tstb_static.tak");
+        std::fs::write(&still, model::tests::command_lower_body(true)).unwrap();
+        let refused = prepare_chosen(&walk, &still, false, None, None, || false).err().unwrap();
+        assert!(refused.contains("같은 사람의 같은 날"));
+        assert!(prepare(&walk, Some(still.as_path()), None, None, || false).is_ok());
+        assert!(prepare_chosen(&walk, &still, true, None, None, || false).is_ok());
+    }
+
+    #[test]
+    fn manual_static_with_another_marker_set_is_refused() {
+        let dir = crate::test_support::TempDir::new("anatomy_manual_set");
+        let (_, walk) = model::tests::anatomy_lower_fixture();
+        let still = dir.join("000002_tstb_static.tak");
+        std::fs::write(&still, crate::sample_tak::sample_full_body_static()).unwrap();
+        let reason = prepare_chosen(&walk, &still, true, None, None, || false).err().unwrap();
+        assert_eq!(reason, "정적 촬영에서 스켈레톤을 고를 수 없어요.");
     }
 
     #[test]

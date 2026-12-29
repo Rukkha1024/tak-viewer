@@ -30,7 +30,10 @@ pub enum Unavailable {
 }
 
 /// A static calibrated for one Skeleton of one walking take.
-pub struct Calibration(ModelCalibration);
+pub struct Calibration {
+    model: ModelCalibration,
+    manual: bool,
+}
 
 /// X, Y and Z in degrees with the signs of the registry, on the walking take's frames.
 /// `[side][joint]`: left, right and hip, knee, ankle.
@@ -39,7 +42,8 @@ pub struct DisplayAngles {
 }
 
 /// `scale` maps the stored walking coordinates to metres, as the viewer shows them.
-pub fn calibrate(walking: &Take, selected: Option<Uid>, scale: f32, still: &Take) -> Result<Calibration, Unavailable> {
+/// `manual` skips the person and day check for a static the user picked.
+pub fn calibrate(walking: &Take, selected: Option<Uid>, scale: f32, still: &Take, manual: bool) -> Result<Calibration, Unavailable> {
     let inputs = inputs(walking, selected)?;
     let (walking, still) = (metres(walking, scale), metres(still, detect_unit_scale(still)));
     let walking = WalkingMarkers::new(&walking, &inputs);
@@ -47,8 +51,8 @@ pub fn calibrate(walking: &Take, selected: Option<Uid>, scale: f32, still: &Take
         return Err(Unavailable::NoSkeleton);
     }
     let calibration = walking.calibrate_static(&still, Default::default()).map_err(|_| Unavailable::StaticSkeleton)?;
-    walking.match_static(&calibration).map_err(|_| Unavailable::StaticMismatch)?;
-    Ok(Calibration(calibration))
+    walking.match_static(&calibration, manual).map_err(|_| Unavailable::StaticMismatch)?;
+    Ok(Calibration { model: calibration, manual })
 }
 
 /// Whether the walking take has a Skeleton to follow at all. Without one no static helps.
@@ -124,7 +128,7 @@ fn track<T>(
         Err(reason) => return Some(Err(reason)),
     };
     let take = metres(take, scale);
-    let model = match WalkingMarkers::new(&take, &inputs).track_angles(&calibration.0, bars, cancelled) {
+    let model = match WalkingMarkers::new(&take, &inputs).track_angles(&calibration.model, bars, calibration.manual, cancelled) {
         Ok(model) => model,
         Err(_) if cancelled() => return None,
         Err(_) => return Some(Err(Unavailable::Markers)),

@@ -317,7 +317,7 @@ const ACTIONS: &[&str] = &[
     "scrub_start", "search", "selection", "speed", "ssh",
     "ssh_host_fold", "ssh_menu", "ssh_open", "ssh_read", "ssh_read_result",
     "ssh_save", "ssh_save_result", "start", "startup_view", "state",
-    "static_pick", "step", "step_end", "step_start", "stop",
+    "static_auto", "static_pick", "step", "step_end", "step_start", "stop",
     "tab_lifecycle", "tab_move", "tab_rename", "tab_rename_start", "tab_switch",
     "tool_setting", "ui_zoom", "undo", "update", "view_options", "view_tag_pick",
     "view_transfer", "warnings", "window_close", "window_exit", "window_geometry",

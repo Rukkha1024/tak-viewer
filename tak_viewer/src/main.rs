@@ -489,7 +489,7 @@ fn usage() -> String {
         "Headless Labeling link: --labeling-link with --select NAME",
         "Headless 3D selection: --select-visible or --select A,B[,C]",
         "Headless 3D camera: --scene-view perspective|front|back|left|right|top|bottom and --scene-follow",
-        "Headless anatomy: --anatomy [--anatomy-static SAME_DAY_STATIC] [--anatomy-skeleton NAME_OR_UID]",
+        "Headless anatomy: --anatomy [--anatomy-static STATIC] [--anatomy-skeleton NAME_OR_UID]",
         "  --anatomy-panel --anatomy-layers muscles,bones,connective,head --anatomy-xray --anatomy-stretch",
         "  --anatomy-hide ID1,ID2 (omit _l or _r for both sides)",
         "  --anatomy-pick IDS --anatomy-search TEXT --anatomy-expand GROUP",

@@ -309,7 +309,7 @@ mod tests {
                 Some(standing_marker(name, rate * i as f32))
             });
             let take = read("motion", motion);
-            let calibration = calibrate(&take, None, 1., &still).unwrap();
+            let calibration = calibrate(&take, None, 1., &still, false).unwrap();
             display_angles_with_speeds(&take, None, 1., &calibration, &|| false).unwrap().unwrap().1
         };
         let common = measure(true, false);
@@ -350,7 +350,7 @@ mod tests {
         let take = crate::tak::read_take(&path).unwrap();
         let mut still = take.clone();
         still.trajectories.retain(|track| track.name != "RTOE");
-        let calibration = calibrate(&take, None, 1., &still).unwrap();
+        let calibration = calibrate(&take, None, 1., &still, false).unwrap();
         let curves = display_angles(&take, None, 1., &calibration, &|| false).unwrap().unwrap();
         let both = |cancel: &dyn Fn() -> bool| display_angles_with_speeds(&take, None, 1., &calibration, cancel);
         assert!(both(&|| true).is_none());

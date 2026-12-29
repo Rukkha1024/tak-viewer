@@ -567,6 +567,7 @@ impl TakViewerApp {
             v.graph_rect = None;
             v.plate_rect = None;
         }
+        self.anatomy.panel_rect = None;
         let mut lone = [false; MAX_VIEWS];
         for k in dock::lone_views(&self.dock) {
             if let Some(l) = lone.get_mut(usize::from(k)) {
@@ -620,6 +621,9 @@ impl TakViewerApp {
         }
         let graph_was_front = dock::graph_in_front(&self.dock);
         let drawn = std::mem::replace(&mut self.dock, dock_state);
+        if !dock::shown_tabs(&self.dock).contains(&Pane::Anatomy) {
+            self.anatomy.panel_rect = None;
+        }
         self.dock_area = area;
         // egui_dock may skip the moving tab's button on drop. Match the actual moved pane.
         if let Some(pane) = self.dock_drag.filter(|_| self.action_log.on() && dock_before.is_none() && ctx.input(|i| i.pointer.primary_released())) {

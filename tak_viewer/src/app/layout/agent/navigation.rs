@@ -310,6 +310,32 @@ mod tests {
     }
 
     #[test]
+    fn live_static_auto_clears_the_pick_and_answers_like_a_control() {
+        let ctx = egui::Context::default();
+        let mut app = setup(&ctx);
+        let walk = PathBuf::from("takes/b.takm");
+        let still = PathBuf::from("/s/remembered.takm");
+        let key = crate::model::body::angles::person_key(&walk);
+        app.angles.set_static_picks([(key.clone(), still.to_string_lossy().into_owned())]);
+        app.settings.static_picks.insert(key, still.to_string_lossy().into_owned());
+        app.settings.scene.anatomy = true;
+        app.anatomy.driver = Some(Default::default());
+        assert_eq!(app.angles.picked_static(&walk).as_deref(), Some(&still));
+        let mut req = Request { set: Some("static=auto".into()), ..Default::default() };
+        req.prepare();
+        let state = app.agent_request(req.id.as_deref().unwrap(), req.kind(), &req, 0., &ctx).unwrap();
+        assert!(app.angles.picked_static(&walk).is_none());
+        assert!(app.settings.static_picks.is_empty());
+        assert!(app.anatomy.driver.is_none(), "the body model restarts");
+        assert!(state["display"]["static"].is_null());
+        app.views[0].data = None;
+        let mut req = Request { set: Some("static=auto".into()), ..Default::default() };
+        req.prepare();
+        let error = app.agent_request(req.id.as_deref().unwrap(), req.kind(), &req, 0., &ctx).unwrap_err();
+        assert_eq!(error, "로컬 촬영 파일을 먼저 열어 주세요.");
+    }
+
+    #[test]
     fn live_controls_guard_public_file_after_save_as() {
         let ctx = egui::Context::default();
         let mut app = setup(&ctx);

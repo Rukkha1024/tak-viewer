@@ -7,7 +7,7 @@ use crate::{anatomy::panel::Catalog, model::views::overlay_mismatch, storage::wo
 use serde_json::{json, Value};
 use std::{fs::File, io::{self, BufWriter, Write}, path::PathBuf};
 use tak_core::{
-    anatomy::{take, Layer, Model}, cli_args::{self, CommandError, ValuePolicy},
+    anatomy::{take, Layer, Model}, biomech::static_find, cli_args::{self, CommandError, ValuePolicy},
     cli_json::Version, comment_command::check_output, geom::distance_mm,
     tak::{self, Take}, takm, view_data::{same_name, ViewData},
 };
@@ -105,6 +105,11 @@ fn body_frame_needs_recorded_markers() {
 
 fn body_rows(o: &Options, source: Take) -> Result<(), CommandError> {
     let path = o.other.map(literal_path);
+    if let Some(path) = path.as_deref() {
+        if let Some(difference) = static_find::manual_difference(&source, path) {
+            eprintln!("{difference}");
+        }
+    }
     let p = take::prepare(&source, path.as_deref(), o.skeleton, None, || false).map_err(CommandError::Failure)?;
     let subject = &p.calibration.subject;
     let catalog = Catalog::new(&subject.model);

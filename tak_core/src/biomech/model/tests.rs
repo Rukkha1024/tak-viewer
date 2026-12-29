@@ -1075,6 +1075,29 @@ fn static_filename_session_must_match_even_when_asset_names_match() {
 }
 
 #[test]
+fn manual_static_skips_subject_and_day_but_not_the_marker_set() {
+    let calibration = calibrate(&static_take(), &typed(), Default::default()).unwrap();
+    let mut walk = walking(8);
+    walk.path = "000001_tstb_walk.takm".into();
+    let inputs = typed();
+    let markers = WalkingMarkers::new(&walk, &inputs);
+    assert_eq!(markers.match_static(&calibration, true), Ok("manual_static"));
+    assert!(markers
+        .match_static(&calibration, false)
+        .err()
+        .unwrap()
+        .contains("differs from static subject/day"));
+    let lower = as_lower_body(walking(8));
+    let inputs = typed();
+    let markers = WalkingMarkers::new(&lower, &inputs);
+    assert!(markers
+        .match_static(&calibration, true)
+        .err()
+        .unwrap()
+        .contains("uses Conventional Lower Body (16)"));
+}
+
+#[test]
 fn added_tracking_point_uses_static_offset_and_changes_only_its_chosen_fit() {
     let mut still = static_take();
     let mut walk = walking(8);

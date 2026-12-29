@@ -5,7 +5,7 @@ use crate::platform::bench_timing::ms_since;
 use eframe::egui;
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tak_core::anatomy::{fit::Fitted, gap};
-use tak_core::biomech::static_find::StaticLookup;
+use tak_core::biomech::static_find::{manual_difference, StaticLookup};
 use tak_core::file_stamp::TimedStamp;
 
 const CACHE_FRAMES: usize = 96;
@@ -201,6 +201,8 @@ struct Person {
     skeleton: Option<String>,
     static_path: PathBuf,
     static_stamp: Option<TimedStamp>,
+    /// A hand pick that names another person or day than the take.
+    static_differs: bool,
     calibration: Arc<Calibration>,
     renderer: Arc<Renderer>,
     surface: Arc<OnceLock<gap::Surface>>,
@@ -716,6 +718,11 @@ impl Driver {
     pub fn ready(&self, view: &View) -> bool {
         self.failed == Some(key(view)) || self.published == Some((key(view), view.pb.frame))
     }
+    /// The static file of `view` and whether a hand pick differs, once the worker has it.
+    pub fn static_info(&self, view: &View) -> Option<(&Path, bool)> {
+        let person = self.saved.get(&view.file_id)?;
+        Some((person.static_path.as_path(), person.static_differs))
+    }
     /// Take the lines away as if they were still being worked out, or bring them back.
     #[cfg(test)]
     pub(crate) fn swap_lines(&mut self, lines: &mut Option<Arc<[gap::Line]>>) {
@@ -874,6 +881,7 @@ impl Driver {
         let config = CONFIG.get();
         let skeleton = view.chosen_skeleton().map(str::to_owned);
         let known: Vec<_> = self.saved.values().cloned().collect();
+        let manual = static_lookup.is_manual();
         #[cfg(windows)]
         let early = Arc::new(OnceLock::new());
         #[cfg(windows)]
@@ -894,6 +902,7 @@ impl Driver {
             };
             let static_path = static_path.canonicalize().unwrap_or(static_path);
             let static_stamp = TimedStamp::at(&static_path);
+            let static_differs = manual && manual_difference(&data.take, &static_path).is_some();
             let reuse = known.iter().find(|person| {
                 static_stamp.is_some() && person.static_stamp == static_stamp
                     && person.static_path == static_path && person.skeleton == skeleton
@@ -901,6 +910,7 @@ impl Driver {
             let prepared = tak_core::anatomy::take::prepare_chosen(
                 &data.take,
                 &static_path,
+                manual,
                 skeleton.as_deref(),
                 reuse.map(|person| person.calibration.clone()),
                 cancelled,
@@ -944,6 +954,7 @@ impl Driver {
                     skeleton,
                     static_path,
                     static_stamp,
+                    static_differs,
                     calibration: prepared.calibration.clone(),
                     renderer: renderer.clone(),
                     surface: surface.clone(),

@@ -85,7 +85,7 @@ fn crooked_still(dir: &TempDir) -> Take {
 }
 
 fn angles(walk: &Take, still: &Take) -> DisplayAngles {
-    let calibration = calibrate(walk, None, 1.0, still).unwrap_or_else(|reason| panic!("static: {reason:?}"));
+    let calibration = calibrate(walk, None, 1.0, still, false).unwrap_or_else(|reason| panic!("static: {reason:?}"));
     display_angles(walk, None, 1.0, &calibration, &|| false).unwrap().unwrap_or_else(|reason| panic!("walk: {reason:?}"))
 }
 
@@ -124,15 +124,15 @@ fn angles_are_the_same_numbers_as_the_full_calculation_gives() {
     let markers = WalkingMarkers::new(&walk, &inputs);
     let calibration = markers.calibrate_static(&still(&dir), Default::default()).unwrap_or_else(|report| panic!("{:?}", report.reason));
     let model = markers.track(&calibration).unwrap();
-    let curves = markers.track_angles(&calibration, false, &|| false).unwrap();
-    let bars = markers.track_angles(&calibration, true, &|| false).unwrap();
+    let curves = markers.track_angles(&calibration, false, false, &|| false).unwrap();
+    let bars = markers.track_angles(&calibration, true, false, &|| false).unwrap();
     use crate::biomech::model::SegmentId::{Head, Thorax};
     for segment in [Head, Thorax] {
         assert!(curves.pose(segment, 0).is_none());
         assert!(bars.pose(segment, 0).is_some());
     }
     let full = angles::compute_with_geometry(&model, &[]).angles;
-    let found = display_angles(&walk, None, 1.0, &calibrate(&walk, None, 1.0, &still(&dir)).unwrap_or_else(|reason| panic!("{reason:?}")), &|| false).unwrap().unwrap_or_else(|reason| panic!("{reason:?}"));
+    let found = display_angles(&walk, None, 1.0, &calibrate(&walk, None, 1.0, &still(&dir), false).unwrap_or_else(|reason| panic!("{reason:?}")), &|| false).unwrap().unwrap_or_else(|reason| panic!("{reason:?}"));
     assert_eq!(full.len(), 6);
     for variable in full {
         let ComputeKey::Angle(side, joint) = variable.spec.compute else { panic!("an angle") };
@@ -152,7 +152,7 @@ fn stored_millimetres_give_the_same_angles() {
     for track in &mut large.trajectories {
         track.xyz = track.xyz.iter().map(|xyz| xyz.map(|v| v * 1000.0)).collect::<Vec<_>>().into();
     }
-    let calibration = calibrate(&large, None, 0.001, &still).ok().unwrap();
+    let calibration = calibrate(&large, None, 0.001, &still, false).ok().unwrap();
     let found = display_angles(&large, None, 0.001, &calibration, &|| false).unwrap().ok().unwrap();
     assert!(row(&found.joints[0][1], 20).iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.01));
 }
@@ -198,7 +198,7 @@ fn every_refusal_says_what_is_missing() {
     let dir = TempDir::new("display_angles_refusals");
     let person = walk(&dir, |name, frame| Some(bending(name, frame)));
     let good = still(&dir);
-    let refused = |walk: &Take, still: &Take| calibrate(walk, None, 1.0, still).err();
+    let refused = |walk: &Take, still: &Take| calibrate(walk, None, 1.0, still, false).err();
 
     let mut other_day = good.clone();
     other_day.path = dir.join("000002_tsta_static.tak");
@@ -230,11 +230,37 @@ fn every_refusal_says_what_is_missing() {
     assert_eq!(left, [None, None, Some(Unavailable::NeverComplete)]);
 }
 
+/// A hand pick is used for another person and day; the search still refuses it.
+#[test]
+fn manual_static_of_another_day_and_person_is_accepted() {
+    let dir = TempDir::new("display_angles_manual");
+    let walk = walk(&dir, |name, frame| Some(bending(name, frame)));
+    let original = still(&dir);
+    let expected = bits(&angles(&walk, &original));
+    let mut other = original.clone();
+    other.path = dir.join("000002_tstb_static.tak");
+    assert_eq!(calibrate(&walk, None, 1.0, &other, false).err(), Some(Unavailable::StaticMismatch));
+    let calibration = calibrate(&walk, None, 1.0, &other, true)
+        .unwrap_or_else(|reason| panic!("manual: {reason:?}"));
+    let found = display_angles(&walk, None, 1.0, &calibration, &|| false)
+        .unwrap()
+        .unwrap_or_else(|reason| panic!("walk: {reason:?}"));
+    assert_eq!(bits(&found), expected);
+}
+
+#[test]
+fn manual_static_with_another_marker_set_is_refused() {
+    let dir = TempDir::new("display_angles_manual_set");
+    let walk = walk(&dir, |name, frame| Some(bending(name, frame)));
+    let lower = read(&dir, "000002_tstb_static.tak", crate::biomech::model::tests::command_lower_body(true));
+    assert_eq!(calibrate(&walk, None, 1.0, &lower, true).err(), Some(Unavailable::StaticSkeleton));
+}
+
 #[test]
 fn a_cancelled_run_gives_nothing() {
     let dir = TempDir::new("display_angles_cancel");
     let (walk, still) = (walk(&dir, |name, frame| Some(bending(name, frame))), still(&dir));
-    let calibration = calibrate(&walk, None, 1.0, &still).ok().unwrap();
+    let calibration = calibrate(&walk, None, 1.0, &still, false).ok().unwrap();
     let asked = std::cell::Cell::new(0);
     let after_a_few = || { asked.set(asked.get() + 1); asked.get() > 5 };
     assert!(display_angles(&walk, None, 1.0, &calibration, &after_a_few).is_none());

@@ -147,8 +147,13 @@ mod foot {
         pub display: Display,
         pub scene: Option<SceneFrame>,
         pub error: Option<&'static str>,
+        pub static_row: StaticRow,
+        pub on: bool,
         pub width: f32,
         pub asked: usize,
+        pub static_asked: usize,
+        pub auto_asked: usize,
+        pub pick_asked: usize,
     }
 
     /// Invented values for sixteen electrodes on the right side.
@@ -187,7 +192,8 @@ mod foot {
                 activity: Default::default(), legs: Default::default(), decoration: None, pick_name: None };
             let mut panel = Panel::default();
             panel.channels = Channels { count: 16, used: [0, 16] };
-            Bench { ctx, panel, display: Display::default(), scene: Some(scene), error: None, width, asked: 0 }
+            Bench { ctx, panel, display: Display::default(), scene: Some(scene), error: None,
+                static_row: StaticRow::default(), on: true, width, asked: 0, static_asked: 0, auto_asked: 0, pick_asked: 0 }
         }
 
         pub(super) fn color(&mut self, rows: &[(&str, f32)]) {
@@ -201,13 +207,23 @@ mod foot {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(self.width, 700.));
             let raw = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
             let ctx = self.ctx.clone();
-            ctx.run(raw, |ctx| {
+            let (mut on, mut asked, mut static_asked, mut auto_asked, mut pick_asked) =
+                (self.on, self.asked, self.static_asked, self.auto_asked, self.pick_asked);
+            let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(6.).fill(Color32::from_rgb(37, 37, 38))).show(ctx, |ui| {
-                    let mut on = true;
-                    self.panel.show(ui, &mut on, &mut self.display, self.scene.as_ref(), self.error, true,
-                        |event, _| if matches!(event, PanelEvent::Channels) { self.asked += 1; });
+                    let picked = self.panel.show(ui, &mut on, &mut self.display, self.scene.as_ref(), self.error, true, &self.static_row,
+                        |event, _| match event {
+                            PanelEvent::Channels => asked += 1,
+                            PanelEvent::Static => static_asked += 1,
+                            PanelEvent::StaticAuto => auto_asked += 1,
+                            _ => {}
+                        });
+                    if picked { pick_asked += 1; }
                 });
-            })
+            });
+            (self.on, self.asked, self.static_asked, self.auto_asked, self.pick_asked) =
+                (on, asked, static_asked, auto_asked, pick_asked);
+            out
         }
 
         /// Every text with the part of it that is seen.
@@ -257,7 +273,7 @@ mod foot {
                 scene.paint_live(&ctx.layer_painter(egui::LayerId::background()), &view, rect, scene.frame_index, 100., None, true, false);
                 drawn = scene.drawn(ctx).0;
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    b.panel.show(ui, &mut true, &mut b.display, b.scene.as_ref(), None, true, |_, _| {});
+                    b.panel.show(ui, &mut true, &mut b.display, b.scene.as_ref(), None, true, &b.static_row, |_, _| {});
                 });
             });
             let numbers: std::collections::BTreeSet<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -460,7 +476,7 @@ mod foot {
             let at = |name: &str| texts.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("{width}: {name}")).1;
             let above = at("Search").top();
             let mut rows: Vec<(f32, Vec<(f32, &str)>)> = vec![];
-            for (name, rect) in texts.iter().filter(|t| t.1.bottom() < above) {
+            for (name, rect) in texts.iter().filter(|t| t.1.bottom() < above && (BUTTONS.contains(&t.0.as_str()) || t.0 == "Channels…")) {
                 match rows.iter_mut().find(|r| (r.0 - rect.center().y).abs() < 6.) {
                     Some(row) => row.1.push((rect.left(), name)),
                     None => rows.push((rect.center().y, vec![(rect.left(), name)])),
@@ -531,7 +547,7 @@ mod foot {
     /// The user asked for no line in the panel, in no state. What it can show: controls, names of the list, numbers.
     #[test]
     fn no_state_writes_a_sentence() {
-        const OTHER: [&str; 15] = ["Name", "L", "R", "L %", "R %", "—", "Search", "×", "▼", "›", "Show all", "Channels…", "Pick Static…", "…", "3 hidden"];
+        const OTHER: [&str; 16] = ["Name", "L", "R", "L %", "R %", "—", "Search", "×", "▼", "›", "Show all", "Channels…", "Pick Static…", "Static", "…", "3 hidden"];
         let plain = |b: &mut Bench, what: &str| {
             for (n, bars) in [false, true].into_iter().enumerate() {
                 for colors in [false, true] {
@@ -604,6 +620,152 @@ mod foot {
             b.error = Some("같은 날 static 파일이 없어요.");
             for (_, rect) in b.texts() { assert_eq!(hover(&mut b, rect.center()), [""; 0], "{width}: no static"); }
         }
+    }
+
+    /// Amber warning triangles painted now.
+    fn warning_marks(b: &mut Bench) -> Vec<Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Path(p) if p.closed && p.points.len() == 3
+                    && p.stroke.color == egui::epaint::ColorMode::Solid(crate::ui::theme::WARN) =>
+                    out.push(Rect::from_points(&p.points)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        for clipped in b.frame(vec![]).shapes { walk(&clipped.shape, &mut out); }
+        out
+    }
+
+    /// Color of the first painted text with this whole string.
+    fn text_color(b: &mut Bench, text: &str) -> Option<Color32> {
+        b.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => t.galley.job.sections.first().map(|s| s.format.color),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn automatic_static_row_has_a_blue_name_and_no_clear() {
+        let mut b = Bench::new(388.);
+        b.static_row = StaticRow { path: Some(PathBuf::from("/takes/000001_tsta_static.takm")), manual: false, differs: false, clear: false };
+        let texts = b.texts();
+        let label = texts.iter().find(|t| t.0 == "Static").unwrap().1;
+        let name = texts.iter().find(|t| t.0 == "000001_tsta_static.takm").unwrap().1;
+        let search = texts.iter().find(|t| t.0 == "Search").unwrap().1;
+        assert!(label.right() < name.left() && name.bottom() < search.top());
+        assert!(texts.iter().all(|t| t.0 != "×"));
+        assert_eq!(text_color(&mut b, "Static"), Some(Color32::from_gray(0x8a)));
+        assert_eq!(text_color(&mut b, "000001_tsta_static.takm"), Some(emg::LINK));
+        assert!(warning_marks(&mut b).is_empty());
+    }
+
+    #[test]
+    fn hand_pick_static_row_has_clear_and_a_mark_only_when_it_differs() {
+        for (differs, marked) in [(false, false), (true, true)] {
+            let mut b = Bench::new(388.);
+            b.static_row = StaticRow { path: Some(PathBuf::from("/picks/000001_tstb_pick.tak")), manual: true, differs, clear: true };
+            let texts = b.texts();
+            let label = texts.iter().find(|t| t.0 == "Static").unwrap().1;
+            let name = texts.iter().find(|t| t.0 == "000001_tstb_pick.tak").unwrap().1;
+            let clear = texts.iter().find(|t| t.0 == "×").unwrap().1;
+            assert!(name.right() <= clear.left(), "the × is at the right end");
+            let marks = warning_marks(&mut b);
+            assert_eq!(marks.len(), marked as usize, "{differs}");
+            if marked {
+                assert!(marks[0].left() >= label.right() && marks[0].right() <= name.left(), "{:?}", marks[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn static_name_opens_the_picker_and_clear_asks_for_auto() {
+        let mut b = Bench::new(388.);
+        b.static_row = StaticRow { path: Some(PathBuf::from("pick.tak")), manual: true, differs: false, clear: true };
+        b.click("pick.tak");
+        assert_eq!((b.static_asked, b.pick_asked, b.auto_asked), (1, 1, 0));
+        b.click("×");
+        assert_eq!((b.static_asked, b.pick_asked, b.auto_asked), (1, 1, 1));
+    }
+
+    #[test]
+    fn loading_keeps_the_static_row_height_and_shows_a_known_hand_pick() {
+        for width in [177., 388.] {
+            let mut b = Bench::new(width);
+            b.scene = None;
+            b.error = None;
+            let plain = b.texts();
+            let label = plain.iter().find(|t| t.0 == "Static").unwrap().1;
+            assert!(plain.iter().all(|t| t.0 != "×"));
+            b.static_row = StaticRow { path: Some(PathBuf::from("000001_tsta_pick.tak")), manual: true, differs: false, clear: true };
+            let texts = b.texts();
+            let name = texts.iter().find(|t| t.0 == "000001_tsta_pick.tak").unwrap().1;
+            assert!((name.center().y - label.center().y).abs() < 0.5, "{width}");
+            assert!(texts.iter().any(|t| t.0 == "×"));
+            b.click("000001_tsta_pick.tak");
+            assert_eq!((b.static_asked, b.pick_asked), (1, 1), "{width}: clickable while loading");
+        }
+    }
+
+    #[test]
+    fn error_keeps_only_a_hand_pick_row_above_pick_static() {
+        for width in [177., 388.] {
+            let mut b = Bench::new(width);
+            b.scene = None;
+            b.error = Some("같은 날 static 파일이 없어요.");
+            b.static_row = StaticRow { path: Some(PathBuf::from("000001_tsta_static.tak")), manual: false, differs: false, clear: false };
+            let texts = b.texts();
+            assert!(texts.iter().all(|t| t.0 != "Static" && t.0 != "000001_tsta_static.tak" && t.0 != "×"), "{width}: {texts:?}");
+            assert_eq!(texts.last().unwrap().0, "Pick Static…");
+            b.static_row = StaticRow { path: Some(PathBuf::from("000001_tsta_pick.tak")), manual: true, differs: false, clear: true };
+            let texts = b.texts();
+            let label = texts.iter().find(|t| t.0 == "Static").unwrap().1;
+            let name = texts.iter().find(|t| t.0 == "000001_tsta_pick.tak").unwrap().1;
+            let clear = texts.iter().find(|t| t.0 == "×").unwrap().1;
+            let pick = texts.iter().find(|t| t.0 == "Pick Static…").unwrap().1;
+            assert!(label.bottom() < pick.top() && name.bottom() < pick.top() && clear.bottom() < pick.top(), "{width}");
+            b.click("000001_tsta_pick.tak");
+            assert_eq!((b.static_asked, b.pick_asked), (1, 1), "{width}");
+            b.click("×");
+            assert_eq!(b.auto_asked, 1, "{width}");
+        }
+    }
+
+    #[test]
+    fn anatomy_off_has_no_static_row() {
+        let mut b = Bench::new(388.);
+        b.on = false;
+        b.static_row = StaticRow { path: Some(PathBuf::from("000001_tsta_pick.tak")), manual: true, differs: true, clear: true };
+        let texts = b.texts();
+        assert!(texts.iter().all(|t| t.0 != "Static" && t.0 != "000001_tsta_pick.tak" && t.0 != "×"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_long_static_name_keeps_the_mark_and_clear_inside_a_177_pt_panel() {
+        let name = "000001_tsta_very_long_static_file_name_with_many_parts_0123456789.takm";
+        let mut b = Bench::new(177.);
+        b.static_row = StaticRow { path: Some(PathBuf::from(format!("/takes/{name}"))), manual: true, differs: true, clear: true };
+        let texts = b.texts();
+        let label = texts.iter().find(|t| t.0 == "Static").unwrap().1;
+        let file = texts.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("no name in {texts:?}")).1;
+        let clear = texts.iter().find(|t| t.0 == "×").unwrap().1;
+        let marks = warning_marks(&mut b);
+        assert_eq!(marks.len(), 1);
+        let mark = marks[0];
+        for rect in [label, file, clear, mark] {
+            assert!(rect.left() >= 5.5 && rect.right() <= 177. - 5.5, "{rect:?}");
+        }
+        assert!(mark.left() >= label.right() && mark.right() <= file.left());
+        assert!(file.right() <= clear.left());
+        assert!((label.center().y - file.center().y).abs() < 1.0);
+        assert!((clear.center().y - label.center().y).abs() < 2.0);
+        let top = [label, file, clear, mark].iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let bottom = [label, file, clear, mark].iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+        assert!(bottom - top <= 20.5, "one row: {top}..{bottom}");
+        assert_eq!(hover(&mut b, file.center()), [name.to_owned()]);
+        assert!(hover(&mut b, label.center()).is_empty());
+        assert!(hover(&mut b, clear.center()).is_empty());
     }
 
     /// Everything on: the list goes down to the end of the pane.
@@ -837,6 +999,12 @@ mod foot {
             let mut b = start(); show(&mut b, "vastus_lateralis", "");
             b.display.hide_ids(&b.scene.as_ref().unwrap().renderer.catalog, "vastus_lateralis"); states.push(("hidden", b));
             let mut b = start(); b.panel.search = "vastus".into(); states.push(("search", b));
+            for (name, file, manual, differs) in [("static_auto", "still_01.takm", false, false),
+                ("static_hand", "still_02.takm", true, false), ("static_other", "still_of_another_person_with_a_long_name.takm", true, true)] {
+                let mut b = start();
+                b.static_row = StaticRow { path: Some(PathBuf::from("/takes").join(file)), manual, differs, clear: manual };
+                states.push((name, b));
+            }
             let mut b = start(); b.color(&[("soleus_l", 0.2), ("soleus_r", 1.), ("vastus_lateralis_r", f32::NAN), ("rectus_femoris_l", 0.4)]);
             show(&mut b, "vastus_lateralis", "soleus,rectus_femoris_l"); states.push(("emg_both_sides", b));
             let mut b = start(); b.color(&SIXTEEN); show(&mut b, "vastus_lateralis", "");

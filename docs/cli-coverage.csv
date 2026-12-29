@@ -119,7 +119,7 @@ B67,Pick the static and the skeleton,tak_viewer --biomech FILE --static STATIC -
 B68,"Whole-body COM position, speed, acceleration",tak_viewer --biomech FILE --vars com --json OUT.json,full,Command only.,manual
 B69,"Joint centres, segment poses, virtual inner points",tak_viewer --biomech FILE --internal --json OUT,full,Command only.,manual
 B70,"Body inputs: mass, height, joint widths, marker roles, extra segments",tak_viewer --biomech FILE --mass KG --height M --marker ROLE=NAME,full,Command only.,manual
-B71,"Show the body model in 3D, with a chosen static or skeleton",tak_viewer --send PID --set anatomy=on,full,Set static path and skeleton name separately. Model loads asynchronously. Use --body-numbers for the fit.,Menu.Anatomy
+B71,"Show the body model in 3D, with a chosen static or skeleton",tak_viewer --send PID --set anatomy=on,full,Set static path or static=auto to forget the pick and skeleton name separately. Model loads asynchronously. Use --body-numbers for the fit.,Menu.Anatomy
 B72,"Layers, X-ray, stretch colours, marker gap lines",tak_viewer --send PID --set layers=1100,full,"Also xray, stretch and gap-lines. Stretch has no button.",manual
 B73,"Search, pick, hide and open structures / focus a joint","tak_viewer --headless --screenshot OUT.png --anatomy-panel --anatomy-expand GROUP --anatomy-search T --anatomy-pick IDS --anatomy-hide IDS --anatomy-joint A,B FILE",full,"Render structure selection, visibility, expansion or joint focus. In a live window use --send PID --set pick=IDS or pick=none and read pick_ids and checks in the state.",manual
 B74,"Muscle stretch in percent, left and right",tak_viewer --body-numbers FILE --static STATIC --out stretch.jsonl,full,"Percentages by side for each frame, commands only.",manual

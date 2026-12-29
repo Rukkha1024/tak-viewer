@@ -68,13 +68,20 @@ fn execute(options: Options) -> Result<i32, CommandError> {
     }
     let selected = options.skeleton.as_deref().map(|name| activity::skeleton(&data.take, name)).transpose().map_err(Argument)?;
     let path = static_find::resolve_for_take(&data.take, options.still.as_deref(), false).map_err(|e| Failure(e.to_string()))?;
-    if let (Some(motion), Some(still)) = (static_find::session_key(&data.take.path), static_find::session_key(&path)) {
+    let manual = options.still.is_some();
+    if manual {
+        if let Some(difference) = static_find::manual_difference(&data.take, &path) {
+            eprintln!("{difference}");
+        }
+    } else if let (Some(motion), Some(still)) = (static_find::session_key(&data.take.path), static_find::session_key(&path)) {
         if motion != still { return Err(Failure("같은 사람의 같은 날 정적 촬영을 골라 주세요.".into())); }
     }
     let still = fast_read::read_take_fast(&path, false).map_err(|e| Failure(e.to_string()))?.take;
-    static_find::validate_capture_days(&data.take, &still).map_err(|e| Failure(e.to_string()))?;
+    if !manual {
+        static_find::validate_capture_days(&data.take, &still).map_err(|e| Failure(e.to_string()))?;
+    }
     let reason = |e| Failure(crate::model::body::angles::Reason::Angles(e).text().to_owned());
-    let calibration = display_angles::calibrate(&data.take, selected, data.unit_scale, &still).map_err(reason)?;
+    let calibration = display_angles::calibrate(&data.take, selected, data.unit_scale, &still, manual).map_err(reason)?;
     let (_, speeds) = display_angles::display_angles_with_speeds(&data.take, selected, data.unit_scale, &calibration, &|| false)
         .ok_or_else(|| Failure("계산이 중단됐어요.".into()))?.map_err(reason)?;
     let step = if options.scale == 0 { speeds.auto_step() } else { options.scale };

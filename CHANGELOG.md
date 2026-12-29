@@ -1,5 +1,13 @@
 # 변경 사항
 
+## v0.153.0 — 2026-12-29
+
+- The Anatomy panel now shows which static file it uses. Click the name to pick another one, also when the viewer found one by itself.
+- Drag a file from EXPLORER or from the desktop onto the Anatomy panel to use it as the static. The open file stays open.
+- A static you pick is always used, also when its name or date says another person or day. An amber mark shows that. A static with another marker set still cannot be used.
+- The viewer remembers your pick after you close it. Click `×` to go back to the static it finds by itself.
+- `--send PID --set static=auto` does the same as `×`. `--biomech` still refuses a static from another day.
+
 ## v0.152.0 — 2026-12-28
 
 - Drag a yellow range in the playback bar and press `F`. The green working range becomes that range, and playback stays inside it.

@@ -53,7 +53,7 @@ fn activity_demand_after_paint_without_graph_and_undo_binding() {
 #[test]
 fn activity_numbers_from_synthetic_take_and_reread_protection() {
     let dir = TempDir::new("activity_cli");
-    // The pose driver requires matching session prefixes even with an explicit static.
+    // Use the same session prefix for both files.
     let synthetic = |kind| dir.join(format!("000001_tsta_{kind}.takm"));
     let (record, still, map, output) = (synthetic("record"), synthetic("stance"),
         dir.join("map.json"), dir.join("values.jsonl"));

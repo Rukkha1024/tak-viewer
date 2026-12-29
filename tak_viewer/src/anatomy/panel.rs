@@ -16,6 +16,7 @@ use super::{Frame, Mode, Paint, Renderer};
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use crate::model::{action_source::Scroll, activity::Strength};
 use tak_core::anatomy::{Layer, Model};
 
@@ -335,10 +336,23 @@ pub enum PanelEvent {
     Display,
     Channels,
     Static,
+    StaticAuto,
     Search { active: bool },
     Expand { row: usize, expanded: bool },
     /// A name: this row alone, `side` is `None`. A box: 0 left, 1 right, 2 middle, added or taken away.
     Select { row: usize, side: Option<usize>, chosen: bool },
+}
+
+/// What the static row shows. `path` is none while an automatic search has no answer yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticRow {
+    pub path: Option<PathBuf>,
+    /// A hand pick, from the command line, the panel or a drop.
+    pub manual: bool,
+    /// A hand pick whose person or day differs from the take.
+    pub differs: bool,
+    /// A remembered or window pick: × clears it. A typed static has none.
+    pub clear: bool,
 }
 
 /// How the list stands, for a recording. Its scroll place is kept with those of the other panels.
@@ -456,13 +470,18 @@ impl Panel {
     /// Names, numbers and controls only: no sentence, no reason and no hover text but the full name of a cut one.
     /// Return true when the person asks to choose a static file.
     pub fn show(&mut self, ui: &mut Ui, on: &mut bool, display: &mut Display,
-        scene: Option<&super::SceneFrame>, error: Option<&str>, has_file: bool, mut event: impl FnMut(PanelEvent, &egui::Response)) -> bool {
+        scene: Option<&super::SceneFrame>, error: Option<&str>, has_file: bool, static_row: &StaticRow,
+        mut event: impl FnMut(PanelEvent, &egui::Response)) -> bool {
         let ready = *on && scene.is_some() && error.is_none();
         let state = self.state(*on, display, error, has_file);
         // In the head line of the list, or beside the button where that is too short.
         let head = emg::link_in_head(ui);
         ui.add_space(4.);
         self.tools(ui, on, display, ready, state, !head, scene.and_then(|s| s.legs.auto_step()), &mut event);
+        let mut pick_static = false;
+        if *on && (error.is_none() || static_row.manual) && (has_file || static_row.path.is_some()) {
+            pick_static |= static_line(ui, static_row, &mut event);
+        }
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal(|ui| {
                 let search = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width((ui.available_width()-40.).max(50.)));
@@ -481,12 +500,11 @@ impl Panel {
         // The picture on screen can be some frames older than the scene. Its colors and these numbers agree.
         let shown = scene.filter(|_| ready && display.emg_colors).map(|s| (s, s.drawn(ui.ctx()).1));
         let measured = shown.as_ref().and_then(|(s, activity)| emg::Measured::new(&s.renderer.catalog, activity));
-        let mut pick_static = false;
         if *on {
             if error.is_some() {
                 let pick = ui.link(RichText::new("Pick Static…").color(emg::LINK));
                 if pick.clicked() { event(PanelEvent::Static, &pick); }
-                pick_static = pick.clicked();
+                pick_static |= pick.clicked();
             } else if let Some(scene) = scene {
                 self.list(ui, display, scene, measured.as_ref(), head && state != emg::State::Unusable, &mut event);
             }
@@ -627,6 +645,64 @@ impl Panel {
 
 /// A strip for the scrollbar stays free beside every row.
 fn row_width(ui: &Ui) -> f32 { (ui.available_width()-12.).max(24.) }
+
+/// One row: `Static`, an amber warning mark, the file name link and a clear ×.
+/// Returns true when the name was clicked.
+fn static_line(ui: &mut Ui, info: &StaticRow, event: &mut impl FnMut(PanelEvent, &egui::Response)) -> bool {
+    const HEIGHT: f32 = 20.;
+    const MARK: f32 = 12.;
+    let width = row_width(ui);
+    let (row, _) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::hover());
+    let gap = ui.spacing().item_spacing.x;
+    let label_w = emg::small_width(ui, "Static");
+    let name = info.path.as_deref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
+    let clear_size = info.clear.then(|| small_button_size(ui, "×"));
+    let mut clicked = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+        ui.set_min_size(row.size());
+        let color = Color32::from_gray(0x8a);
+        let label = egui::Rect::from_min_size(row.min, egui::vec2(label_w, HEIGHT));
+        cell(ui, label, ("static_label",), "Static", color, false);
+        let mut x = row.left() + label_w + gap;
+        if info.differs {
+            let mark = egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(MARK, HEIGHT));
+            warning_mark(ui.painter(), mark.center(), emg::WARN);
+            x += MARK + gap;
+        }
+        if let Some(name) = &name {
+            let reserve = clear_size.map_or(0., |size| size.x + gap);
+            let name_w = (row.right() - x - reserve).max(0.);
+            let rect = egui::Rect::from_min_max(egui::pos2(x, row.top()), egui::pos2(x + name_w, row.bottom()));
+            let link = cell(ui, rect, ("static_name",), name, emg::LINK, false);
+            if link.clicked() {
+                event(PanelEvent::Static, &link);
+                clicked = true;
+            }
+        }
+        if let Some(size) = clear_size {
+            let at = egui::pos2(row.right() - size.x / 2., row.center().y);
+            let clear = ui.put(egui::Rect::from_center_size(at, size), egui::Button::new("×").small().frame(false));
+            if clear.clicked() { event(PanelEvent::StaticAuto, &clear); }
+        }
+    });
+    clicked
+}
+
+/// Natural size of a small button with `text`, as the Search clear button gets it.
+fn small_button_size(ui: &Ui, text: &str) -> egui::Vec2 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE));
+    galley.size() + egui::vec2(2. * ui.spacing().button_padding.x, 0.)
+}
+
+/// Amber triangle outline with an exclamation mark.
+fn warning_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let stroke = egui::Stroke::new(1.2_f32, color);
+    let points = [egui::vec2(-5.5, 4.5), egui::vec2(5.5, 4.5), egui::vec2(0., -5.)];
+    painter.add(egui::Shape::closed_line(points.map(|p| center + p).to_vec(), stroke));
+    painter.line_segment([center + egui::vec2(0., -1.8), center + egui::vec2(0., 1.2)], stroke);
+    painter.circle_filled(center + egui::vec2(0., 3.), 0.75, color);
+}
 
 fn eye_button(ui: &mut Ui, rect: egui::Rect, index: usize, state: Eye) -> egui::Response {
     let response = ui.interact(rect, ui.id().with(("eye", index)), egui::Sense::click());

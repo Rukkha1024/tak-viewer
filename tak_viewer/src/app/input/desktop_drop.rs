@@ -26,7 +26,11 @@ impl TakViewerApp {
     }
 
     fn desktop_target(&self) -> Target {
-        crate::platform::desktop_drop::target(self.desktop_hover.position, dock::layout_strip_rect(&self.dock), &self.desktop_rects())
+        crate::platform::desktop_drop::target(self.desktop_hover.position, dock::layout_strip_rect(&self.dock), &self.desktop_rects(), self.anatomy_drop_rect())
+    }
+
+    fn anatomy_drop_rect(&self) -> Option<egui::Rect> {
+        self.anatomy.panel_rect.filter(|_| dock::shown_tabs(&self.dock).contains(&Pane::Anatomy))
     }
 
     fn desktop_empty(&self) -> bool {
@@ -38,7 +42,7 @@ impl TakViewerApp {
         match target {
             Target::View(slot, DropZone::Center) => Some(slot),
             Target::Fallback => Some(self.active),
-            _ => None,
+            Target::NewTab | Target::Static | Target::View(_, _) => None,
         }
     }
 
@@ -47,6 +51,7 @@ impl TakViewerApp {
         let empty = self.desktop_empty();
         if matches!(target, Target::View(_, DropZone::Center)) && paths.len() > 1 && !empty { return Some(Refusal::Center); }
         let count = match target {
+            Target::Static => return None,
             Target::NewTab => paths.len(),
             _ if empty => paths.len(),
             Target::View(_, DropZone::Center) => self.open_views().len(),
@@ -71,6 +76,10 @@ impl TakViewerApp {
     /// Admission is atomic for view/file caps. Load failures keep the existing loader behavior.
     pub(in crate::app) fn desktop_drop_files(&mut self, ctx: &egui::Context, target: Target, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.dirty_prompt.is_some() { return; }
+        if target == Target::Static {
+            self.drop_static(ctx, paths);
+            return;
+        }
         if self.defer_opens(ctx, &paths, move |app, ctx, paths| app.desktop_drop_files(ctx, target, paths)) { return; }
         // Resolve canonical aliases through the existing authoritative admission check once,
         // on drop, never every hover frame. Check geometry first without a file-count guess.
@@ -136,6 +145,7 @@ impl TakViewerApp {
             Target::View(slot, zone) => self.desktop_rects().iter().find(|(s, _)| *s == slot).map(|(_, r)| dock::drop_preview(*r, zone)),
             Target::Fallback if self.desktop_empty() => dock::empty_rect(&self.dock),
             Target::Fallback => None,
+            Target::Static => self.anatomy_drop_rect(),
         };
         let Some(rect) = rect.filter(|r| r.is_positive()) else { return };
         let refusal = self.desktop_refusal(target, paths, self.desktop_hover.identities.as_deref());
@@ -144,6 +154,7 @@ impl TakViewerApp {
         let fill = if refusal.is_some() { egui::Color32::from_black_alpha(100) } else { theme::DROP_FILL };
         painter.rect_filled(rect, 0.0, fill);
         painter.rect_stroke(rect.shrink(1.0), 0.0, egui::Stroke::new(2.0_f32, edge));
+        if target == Target::Static { return; }
         let label = if let Some(refusal) = refusal { refusal.label() } else {
             match target {
                 Target::NewTab => "Open in new tab".into(),

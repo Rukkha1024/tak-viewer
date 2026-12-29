@@ -61,6 +61,48 @@ fn an_explorer_file_dropped_on_a_view_opens_there_or_beside_it() {
     assert_eq!(app.active, 1);
 }
 
+/// One view (a.tak) with the Anatomy panel shown and an Explorer row "z.tak".
+fn explorer_with_anatomy(ctx: &egui::Context) -> (TakViewerApp, PathBuf) {
+    use crate::storage::workspace::{Listing, WsFile};
+    let dir = PathBuf::from("no_such_dir_tak_viewer_test");
+    let file = |name: &str| WsFile { path: dir.join(name), name: name.into(), size: 0, modified: None };
+    let mut app = one_view(ctx);
+    app.show_pane(Pane::Anatomy);
+    let listing = Listing::Ready { dirs: vec![], files: vec![file("z.tak")] };
+    app.workspace = Workspace::from_listings(vec![dir.clone()], std::collections::HashMap::from([(dir.clone(), listing)]));
+    app.explorer.expand(&mut app.workspace, &dir);
+    frame_with(ctx, &mut app, vec![]);
+    (app, dir)
+}
+
+#[test]
+fn an_explorer_file_dropped_on_the_anatomy_panel_chooses_the_static_and_opens_nothing() {
+    let ctx = egui::Context::default();
+    let (mut app, dir) = explorer_with_anatomy(&ctx);
+    let explorer = place_of(&app, Pane::Explorer);
+    let panel = app.anatomy.panel_rect.expect("the Anatomy panel is drawn");
+    let from = text_in(&ctx, &mut app, "z.tak", explorer);
+    drag(&ctx, &mut app, from, panel.center());
+    let still = dir.join("z.tak");
+    assert_eq!(app.angles.picked_static(Path::new("a.tak")).as_deref(), Some(&still));
+    assert_eq!(app.open_views(), vec![0]);
+    assert_eq!(app.views[0].target(), Some(Path::new("a.tak")));
+    assert!(egui::DragAndDrop::payload::<explorer::FileDrag>(&ctx).is_none(), "drag over");
+}
+
+#[test]
+fn an_explorer_file_dropped_on_a_view_still_opens_while_anatomy_is_shown() {
+    let ctx = egui::Context::default();
+    let (mut app, dir) = explorer_with_anatomy(&ctx);
+    let explorer = place_of(&app, Pane::Explorer);
+    let view = place_of(&app, Pane::View(0));
+    let from = text_in(&ctx, &mut app, "z.tak", explorer);
+    drag(&ctx, &mut app, from, view.center());
+    assert_eq!(app.views[0].target(), Some(dir.join("z.tak").as_path()));
+    assert!(app.angles.picked_static(Path::new("a.tak")).is_none());
+    assert!(egui::DragAndDrop::payload::<explorer::FileDrag>(&ctx).is_none(), "drag over");
+}
+
 // ── `.takm` in the window (sub-task 2): every place that opens a `.tak` opens a `.takm` too ──
 
 /// A folder (not under any repo's `input/`) with a TAK, its `.takm`, another `.takm` in

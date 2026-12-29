@@ -12,8 +12,11 @@ pub struct Channels {
 
 pub(super) const LINK: Color32 = Color32::from_rgb(60, 191, 255);
 
+/// Amber of a warning mark, the same as `theme::WARN`.
+pub(super) const WARN: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
+
 /// The dash of a muscle that two devices of this file name.
-pub(super) const WRONG: Color32 = Color32::from_rgb(0xe8, 0xa3, 0x3d);
+pub(super) const WRONG: Color32 = WARN;
 
 pub(super) const CHANNELS: &str = "Channels…";
 

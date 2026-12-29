@@ -297,7 +297,7 @@ pub(super) fn calculate(
                     }
                 } else if calculation.model_reason.is_none() {
                     match markers.calibrate_static(&static_take, Default::default()) {
-                        Ok(model) => match markers.match_static(&model) {
+                        Ok(model) => match markers.match_static(&model, false) {
                             Ok(_) => {
                                 calculation
                                     .inputs

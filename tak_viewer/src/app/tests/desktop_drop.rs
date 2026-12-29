@@ -164,3 +164,96 @@ fn desktop_center_dirty_last_reference_cancel_preserves_edits_and_file() {
     click_at(&ctx,&mut app,cancel);
     assert!(app.dirty_prompt.is_none()); assert!(app.views[0].marker_dirty()); assert_eq!(app.views[0].target(),Some(source.as_path())); assert_eq!(app.history.seen,seen);
 }
+
+fn anatomy_panel(ctx: &egui::Context, app: &mut TakViewerApp) -> egui::Rect {
+    app.show_pane(Pane::Anatomy);
+    frame_with(ctx, app, vec![]);
+    app.anatomy.panel_rect.expect("the Anatomy panel is drawn")
+}
+
+#[test]
+fn desktop_file_dropped_on_the_anatomy_panel_sets_the_static_and_opens_nothing() {
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    let panel = anatomy_panel(&ctx, &mut app);
+    let still = PathBuf::from("chosen_static.tak");
+    let out = os_drop_input(&ctx, &mut app, Some(panel.center()), &[still.clone()], false);
+    assert!(filled(&out, theme::DROP_FILL).iter().any(|r| r.contains(panel.center())), "blue preview over the panel");
+    os_drop_input(&ctx, &mut app, Some(panel.center()), &[still.clone()], true);
+    assert_eq!(app.angles.picked_static(Path::new("a.tak")).as_deref(), Some(&still));
+    assert_eq!(app.open_views(), vec![0]);
+    assert_eq!(app.views[0].target(), Some(Path::new("a.tak")));
+    assert!(app.notice.is_none());
+}
+
+#[test]
+fn desktop_static_drop_on_a_dirty_take_asks_nothing_and_keeps_the_file() {
+    let ctx = egui::Context::default();
+    let _dir = comment_dir("desktop_drop_static_dirty");
+    let source = _dir.join("source.takm");
+    make_takm(&source);
+    let still = _dir.join("chosen_static.takm");
+    make_takm(&still);
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    anatomy_panel(&ctx, &mut app);
+    app.open(&ctx, source.clone());
+    close_wait_until(&ctx, &mut app, |a| a.views[0].data.is_some() && !a.views[0].busy());
+    app.views[0].select(0, false);
+    app.views[0].pb.frame = 10;
+    let before = app.views[0].edit_document.as_ref().unwrap().lock().unwrap().revision();
+    app.delete_selected(&ctx, 0);
+    wait_for_close_edit(&ctx, &mut app, before);
+    assert!(app.views[0].marker_dirty());
+    frame_with(&ctx, &mut app, vec![]);
+    let panel = app.anatomy.panel_rect.expect("the Anatomy panel is still drawn");
+    let seen = app.history.seen;
+    os_drop_input(&ctx, &mut app, Some(panel.center()), &[still.clone()], true);
+    assert!(app.dirty_prompt.is_none(), "choosing a static asks nothing");
+    assert!(app.views[0].marker_dirty());
+    assert_eq!(app.views[0].target(), Some(source.as_path()));
+    assert_eq!(app.open_views(), vec![0]);
+    assert_eq!(app.angles.picked_static(&source).as_deref(), Some(&still));
+    assert_eq!(app.history.seen, seen, "choosing a static is no undo step");
+}
+
+#[test]
+fn desktop_two_files_on_the_anatomy_panel_choose_no_static() {
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    let panel = anatomy_panel(&ctx, &mut app);
+    let paths = [PathBuf::from("one.tak"), PathBuf::from("two.takm")];
+    os_drop_input(&ctx, &mut app, Some(panel.center()), &paths, true);
+    assert_eq!(app.notice.as_deref(), Some("static은 파일 하나만 놓아 주세요."));
+    assert!(app.angles.picked_static(Path::new("a.tak")).is_none());
+    assert_eq!(app.views[0].target(), Some(Path::new("a.tak")));
+    assert_eq!(app.open_views(), vec![0]);
+}
+
+#[test]
+fn desktop_drop_where_a_hidden_anatomy_panel_was_keeps_the_old_target() {
+    let ctx = egui::Context::default();
+    let mut app = one_view(&ctx);
+    app.hold_loads = true;
+    let panel = anatomy_panel(&ctx, &mut app);
+    app.hide_pane(Pane::Anatomy);
+    frame_with(&ctx, &mut app, vec![]);
+    assert!(app.anatomy.panel_rect.is_none(), "a hidden panel is forgotten");
+    let path = PathBuf::from("after_hide.tak");
+    os_drop_input(&ctx, &mut app, Some(panel.center()), &[path.clone()], true);
+    assert_eq!(app.views[0].target(), Some(path.as_path()));
+    assert!(app.angles.picked_static(Path::new("a.tak")).is_none());
+}
+
+#[test]
+fn desktop_static_drop_without_a_loaded_take_shows_a_notice() {
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    let panel = anatomy_panel(&ctx, &mut app);
+    assert!(app.views[0].data.is_none());
+    let path = PathBuf::from("no_take.tak");
+    os_drop_input(&ctx, &mut app, Some(panel.center()), &[path], true);
+    assert_eq!(app.notice.as_deref(), Some("먼저 걷기 파일을 열어 주세요."));
+    assert!(app.views[0].data.is_none());
+    assert_eq!(app.views[0].target(), None);
+    assert_eq!(app.open_views(), vec![0]);
+}
