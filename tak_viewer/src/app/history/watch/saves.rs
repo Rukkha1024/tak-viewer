@@ -2,8 +2,16 @@
 use super::*;
 use tak_core::takm::actions::{self, EditBlock};
 
+pub(super) const LOCKED: &str = "이 파일에는 편집을 저장할 수 없어요. 다른 폴더에 복사해서 열어 주세요.";
+
 /// Notice and whether a real change may be written. Never write over a newer block.
-pub(super) fn load_edits(studio: &mut Studio, block: EditBlock) -> (String, bool) {
+/// Looks at the disk, so off the drawing thread.
+pub(super) fn load_edits(studio: &mut Studio, block: EditBlock, path: &Path) -> (String, bool) {
+    let (notice, writable) = read_edits(studio, block);
+    if writable && !actions::can_write_edits(path) { return (LOCKED.into(), false); }
+    (notice, writable)
+}
+fn read_edits(studio: &mut Studio, block: EditBlock) -> (String, bool) {
     match block {
         EditBlock::None => (String::new(), true),
         EditBlock::Readable { bytes, .. } => restore_block(studio, &bytes),
@@ -33,7 +41,7 @@ pub(super) fn save_edits(path: &Path, id: &str, bytes: &[u8], revision: &mut u64
 }
 
 pub(super) struct Writer {
-    send: std::sync::mpsc::Sender<Vec<u8>>,
+    send: std::sync::mpsc::Sender<Snapshot>,
     result: Receiver<String>,
     thread: std::thread::JoinHandle<()>,
     pending: usize,
@@ -43,22 +51,25 @@ pub(super) struct Writer {
 
 impl Writer {
     pub fn new(path: PathBuf, id: String, mut revision: u64, mut token: String) -> Self {
-        let (send, jobs) = channel::<Vec<u8>>();
+        let (send, jobs) = channel::<Snapshot>();
         let (reply, result) = channel();
         let thread = std::thread::spawn(move || {
-            for bytes in jobs {
-                let message = save_edits(&path, &id, &bytes, &mut revision, &mut token);
+            for edit in jobs {
+                let message = match edit.encode() {
+                    Ok(bytes) => save_edits(&path, &id, &bytes, &mut revision, &mut token),
+                    Err(_) => "편집을 저장할 수 없어요. 편집한 양을 줄여 주세요.".into(),
+                };
                 if reply.send(message).is_err() { break; }
             }
         });
         Self { send, result, thread, pending: 0, attempted: false, warned_on_close: None }
     }
 
-    pub fn queue(&mut self, studio: &Studio) -> String {
+    /// Hand over a snapshot. The writer's thread turns it into bytes.
+    pub fn queue(&mut self, edit: Snapshot) -> String {
         self.attempted = true;
         self.warned_on_close = None;
-        let Ok(bytes) = studio.encode() else { return "편집을 저장할 수 없어요. 편집한 양을 줄여 주세요.".into() };
-        if self.send.send(bytes).is_err() { return "저장이 멈췄어요. 녹화를 다시 열어 주세요.".into(); }
+        if self.send.send(edit).is_err() { return "저장이 멈췄어요. 녹화를 다시 열어 주세요.".into(); }
         self.pending += 1;
         "Saving edits…".into()
     }
@@ -73,11 +84,11 @@ impl Writer {
 
     /// Retry a refused autosave on close. Keep the original token for a later close
     /// unless the person already saw the warning and chose to close again.
-    pub fn keep_open(&mut self, studio: &Studio, notice: &mut String) -> Option<bool> {
+    pub fn keep_open(&mut self, edit: Snapshot, notice: &mut String) -> Option<bool> {
         let warned = self.warned_on_close;
         let retry = [actions::RECORDING_RUNNING, actions::RECORDING_RECENT, actions::RECORDING_UNKNOWN];
         if retry.iter().any(|reason| notice.starts_with(*reason)) {
-            *notice = self.queue(studio);
+            *notice = self.queue(edit);
         }
         self.drain(notice);
         let reason = retry.into_iter().chain([actions::RECORDING_CHANGED]).find(|reason| notice.starts_with(reason))?;

@@ -59,6 +59,8 @@ fn replay_picture_speed() {
                         start,
                         vec![],
                     );
+                    // Seek a little each frame, as playback does.
+                    let at = if i < 2 { 0 } else { (i % 150) as u64 };
                     let output = outer.run(raw, |c| {
                         egui::TopBottomPanel::bottom("watch")
                             .exact_height(70.)
@@ -66,12 +68,7 @@ fn replay_picture_speed() {
                         egui::TopBottomPanel::bottom("caption")
                             .exact_height(32.)
                             .show(c, |ui| ui.label("Caption"));
-                        let phase = match i {
-                            0 => 0.,
-                            1 => 1000.,
-                            _ => 1. + (i % 150) as f64 * 3.,
-                        };
-                        let view = pic.view(&player.film.seek(0)["inner"], phase);
+                        let inner = player.film.seek(at)["inner"].clone();
                         let mut draw = |c: &egui::Context| {
                             let ready = player.app.views.iter().all(|v| !v.busy());
                             player.scene(c, ready);
@@ -93,7 +90,7 @@ fn replay_picture_speed() {
                             }
                         };
                         if separate {
-                            pic.paint(c, view, anatomy, draw).unwrap();
+                            pic.paint(&inner, draw).unwrap();
                         } else {
                             draw(c);
                         }

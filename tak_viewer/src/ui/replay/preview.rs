@@ -1,7 +1,6 @@
 use super::*;
 #[derive(Clone, Copy)]
 pub struct Picture {
-    pub pad: Option<Rect>,
     pub id: TextureId,
     pub size: Point,
 }
@@ -13,48 +12,74 @@ pub struct Pointer {
     pub idle_ms: f64,
     pub click: Option<(Point, f64)>,
 }
-#[derive(Clone, Copy)]
-pub struct Mapping {
-    pub area: Rect,
-    pub view: View,
-    pub size: Point,
-}
-impl Mapping {
-    pub fn screen(self, p: Point) -> Pos2 {
-        let d = |i: usize| {
-            ((p[i] - self.view.centre[i]) * self.view.scale / self.size[i].max(1.)) as f32
-        };
-        self.area.center() + self.area.size() * vec2(d(0), d(1))
-    }
-    pub fn window(self, p: Pos2) -> Point {
-        let d = (p - self.area.center()) / self.area.size();
-        std::array::from_fn(|i| {
-            (self.view.centre[i] + d[i] as f64 * self.size[i] / self.view.scale)
-                .clamp(0., self.size[i])
-        })
+/// Between the picture and the playback bar.
+const CAPTION: f32 = 52.;
+const BAR: f32 = 64.;
+
+impl Editor {
+    pub(super) fn playback_bar(&mut self, c: &mut Canvas, r: Rect, f: &Frame<'_>) {
+        let s = &*f.studio;
+        let y = r.bottom() - BAR / 2.;
+        line(&c.p, pos2(r.left() + 1., r.bottom() - BAR + 0.5), pos2(r.right() - 1., r.bottom() - BAR + 0.5), 1., LINE);
+        c.hit(Rect::from_min_max(pos2(r.left(), r.bottom() - BAR), r.max), Hit::Bar);
+        self.playhead_time(c, pos2(r.left() + 20., y), true, f);
+        let mid = r.center().x;
+        let buttons = [
+            (-214., Act::Mark(false), "in"),
+            (-166., Act::Mark(true), "out"),
+            (-102., Act::GoMark(false), "gin"),
+            (-54., Act::Step(-1), "sb"),
+            (54., Act::Step(1), "sf"),
+            (102., Act::GoMark(true), "gout"),
+            (166., Act::Extract, "ext"),
+        ];
+        for (dx, act, name) in buttons {
+            // Watching needs no editing.
+            if self.watch && !matches!(act, Act::Step(_)) {
+                continue;
+            }
+            let a = Rect::from_center_size(pos2(mid + dx, y), vec2(44., 44.));
+            let ok = self.can(act, f);
+            if ok {
+                c.face(a, 8., None);
+                c.hit(a, Hit::Do(act));
+            }
+            icon(&c.p, a.center(), name, 24., if ok { INK } else { OFF });
+            c.tip(Side::Below(a), a, act.tip());
+        }
+        let q = pos2(mid, y);
+        let a = Rect::from_center_size(q, vec2(52., 52.));
+        c.face(a, 26., (!(c.over(a) && c.press.is_some_and(|p| a.contains(p)))).then_some(HOVER));
+        if f.rate == 0. {
+            c.p.add(Shape::convex_polygon(vec![q + vec2(-8., -11.), q + vec2(10., 0.), q + vec2(-8., 11.)], INK, egui::Stroke::NONE));
+        } else {
+            for dx in [-9., 3.] {
+                c.p.rect_filled(rect(q.x + dx, q.y - 10., 6., 20.), 0., INK);
+            }
+        }
+        c.hit(a, Hit::Do(Act::Play));
+        c.tip(Side::Below(a), a, Act::Play.tip());
+        let length = self.range(s).map_or(s.output_len(), |(a, b)| s.output_at(b) - s.output_at(a));
+        label(&c.p, pos2(r.right() - 20., y), Align2::RIGHT_CENTER, clock(length), 26., DIM);
     }
 }
 pub(super) fn draw(c: &mut Canvas, r: Rect, f: &Frame<'_>) {
-    let s = f.studio;
-    let v = s.zoom_at(f.time);
+    let s = &*f.studio;
     let size = s.size().map(|n| n.max(1.));
     let [w, h] = f.picture.map_or(size, |p| p.size).map(|n| n.max(1.) as f32);
-    let sh = ((r.height() - 16.) * 0.1).clamp(34., 58.);
-    let k = ((r.width() - 22.) / w)
-        .min((r.height() - 16. - sh) / h)
-        .max(0.);
-    let a = rect(r.center().x - w * k / 2., r.top() + 11., w * k, h * k);
-    let m = Mapping {
-        area: a,
-        view: v,
-        size,
+    let room = vec2(r.width() - 16., r.height() - 8. - CAPTION - BAR).max(Vec2::ZERO);
+    let k = (room.x / w).min(room.y / h);
+    let a = rect(r.center().x - w * k / 2., r.top() + 8., w * k, h * k);
+    let screen = |p: Point| {
+        let d = |i: usize| (p[i] / size[i]) as f32;
+        a.min + a.size() * vec2(d(0), d(1))
     };
     let p = c.p.with_clip_rect(a);
-    c.hit(r, Hit::Play);
+    c.hit(r, Hit::Do(Act::Play));
     if let Some(pic) = f.picture {
         p.image(
             pic.id,
-            Rect::from_min_max(m.screen([0.; 2]), m.screen(size)),
+            a,
             pic.uv(),
             WHITE,
         );
@@ -63,15 +88,15 @@ pub(super) fn draw(c: &mut Canvas, r: Rect, f: &Frame<'_>) {
         let scale = a.width() / size[0] as f32;
         if let Some((at, age)) = ptr.click.filter(|(_, t)| (0. ..480.).contains(t)) {
             let t = age as f32 / 480.;
-            let b = m.screen(at);
-            let d = (7. + 26. * t) * scale * v.scale as f32;
+            let b = screen(at);
+            let d = (7. + 26. * t) * scale;
             match s.cursor.effect {
                 Effect::Ring => {
                     p.circle_stroke(
                         b,
                         d,
                         (
-                            3. * scale * v.scale as f32,
+                            3. * scale,
                             WHITE.gamma_multiply(0.9 * (1. - t)),
                         ),
                     );
@@ -85,19 +110,22 @@ pub(super) fn draw(c: &mut Canvas, r: Rect, f: &Frame<'_>) {
         if s.cursor.show && (!s.cursor.idle || ptr.idle_ms < 900. || ptr.pressed) {
             pointer(
                 &p,
-                m.screen(ptr.at),
+                screen(ptr.at),
                 ptr.shape,
-                s.cursor.size * scale * v.scale.sqrt() as f32 * if ptr.pressed { 0.86 } else { 1. },
+                s.cursor.size * scale * if ptr.pressed { 0.86 } else { 1. },
             );
         }
     }
-    let Some(cap) = s.caption_at(f.time) else {
+    let Some(cap) = s.caption_at(s.shown_at(f.time)) else {
         return;
     };
     let p =
-        c.p.with_clip_rect(rect(a.left(), a.bottom(), a.width(), sh));
-    let z = (s.label_size * (a.width() / 900.).clamp(0.6, 1.4)).min(sh / 2.2);
-    let fade = |c: Color| c.gamma_multiply(cap.opacity as f32);
+        c.p.with_clip_rect(rect(r.left() + 8., a.bottom(), r.width() - 16., CAPTION));
+    // 22 gives the 21.6 of the screen draft at the usual window size. Never under 16.
+    let z = (s.label_size * (a.width() / 777.).clamp(0.6, 1.4)).clamp(16., CAPTION / 1.7);
+    // A stopped picture shows the whole caption, also at the very start of an action.
+    let opacity = if f.rate == 0. { 1. } else { cap.opacity };
+    let fade = |c: Color| c.gamma_multiply(opacity as f32);
     let width = |t: &str| {
         p.layout_no_wrap(t.into(), FontId::proportional(z), INK)
             .size()
@@ -116,7 +144,7 @@ pub(super) fn draw(c: &mut Canvas, r: Rect, f: &Frame<'_>) {
                 keys.iter().map(|v| v.1 + z * 0.25).sum()
             })
             / 2.;
-    let y = a.bottom() + sh / 2.;
+    let y = a.bottom() + CAPTION / 2.;
     if keys.is_empty() {
         let color = fade(rgb(0xd5d5da));
         let q = pos2(x + z * 0.44, y);
@@ -237,7 +265,7 @@ fn pointer(p: &Painter, q: Pos2, shape: egui::CursorIcon, h: f32) {
 impl Picture {
     pub(super) fn uv(self) -> Rect {
         if matches!(self.id,TextureId::User(_)) {
-            Rect { min: pos2(0.,1.), max: pos2(1.,self.pad.map_or(0., |r| r.min.y)) }
+            Rect { min: pos2(0.,1.), max: pos2(1.,0.) }
         } else { rect(0.,0.,1.,1.) }
     }
 }

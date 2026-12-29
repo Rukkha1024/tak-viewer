@@ -369,17 +369,18 @@ fn trial_printed_requests() {
                 _ => sample_tak::sample_tak_for_edit_list(),
             };
             takm::write(&mut fs::File::create(&src).unwrap(), &raw, "synthetic.tak", "test").unwrap();
-            if kind == "recording" {
+            if matches!(kind, "recording" | "extract") {
+                let shown = if kind == "extract" { 2000. } else { 1300. };
                 let log = br#"{"kind":"start","seq":1,"elapsed_ms":0,"details":{"format":2,"state":{}}}
 {"kind":"stop","seq":2,"elapsed_ms":3000,"details":{}}
 "#;
                 takm::actions::Recording::open(&src).unwrap().finish(0,3000,log).unwrap();
                 let preview = trial(&dir, command, true);
-                assert_eq!(preview["output_ms"],1300.0);
+                assert_eq!(preview["output_ms"],shown);
                 let save = command.replace("--dry-run", &format!("--if-edit {}",preview["token"].as_str().unwrap()));
                 assert_eq!(trial(&dir,&save,true)["saved"],true);
                 let got = trial(&dir,"--edit-recording example.takm --recording 1",true);
-                assert_eq!(got["output_ms"],1300.0);
+                assert_eq!(got["output_ms"],shown);
                 assert_eq!(got["state"]["clips"],preview["state"]["clips"]);
             } else if matches!(kind, "channel" | "emg") {
                 let answer = trial(&dir, command, true);
@@ -411,5 +412,5 @@ fn trial_printed_requests() {
             }
         }
     }
-    assert_eq!(tested, ["assign","channel","delete","emg","fill","layout","merge","recording","rename","smooth"].into());
+    assert_eq!(tested, ["assign","channel","delete","emg","extract","fill","layout","merge","recording","rename","smooth"].into());
 }

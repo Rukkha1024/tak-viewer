@@ -177,15 +177,30 @@ pub fn write_edits_after(path: &Path, id: &str, version: u32, bytes: &[u8], afte
     write_edits_checked(path, id, version, bytes, after, None)
 }
 
-/// Check the command token under the append lock and advance it only on success.
-pub fn write_edits_checked(path: &Path, id: &str, version: u32, bytes: &[u8], after: Option<u64>,
-                           token: Option<&mut String>) -> Result<u64> {
+/// The file itself, if it is one that may take edits at all.
+fn edit_target(path: &Path) -> Result<std::path::PathBuf> {
     if !is_takm_path(path) || path.to_string_lossy().starts_with("ssh:") {
         return err("이 컴퓨터에 있는 TAKM 파일에만 녹화 편집을 저장할 수 있어요.");
     }
     check_tail(path).map_err(TakError)?;
     let target = canonical_target(path)?;
     if !is_takm_path(&target) || in_input(&target) { return err("이 파일에는 녹화 편집을 저장할 수 없어요."); }
+    Ok(target)
+}
+
+/// Could edits be saved here? Writes nothing. A file that is only busy counts as yes.
+pub fn can_write_edits(path: &Path) -> bool {
+    edit_target(path).is_ok_and(|target| {
+        !target.metadata().is_ok_and(|m| m.permissions().readonly())
+            && !std::fs::OpenOptions::new().append(true).open(&target)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+/// Check the command token under the append lock and advance it only on success.
+pub fn write_edits_checked(path: &Path, id: &str, version: u32, bytes: &[u8], after: Option<u64>,
+                           token: Option<&mut String>) -> Result<u64> {
+    let target = edit_target(path)?;
     if bytes.len() > PART { return err("녹화 편집 내용이 너무 커요."); }
     let packed = zstd::bulk::compress(bytes, 3)?;
     let payload = STANDARD.encode(&packed);

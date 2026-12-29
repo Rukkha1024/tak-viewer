@@ -1,21 +1,14 @@
 //! Replay editor. All positions in recorded ms unless explicitly output time.
 //! Row indices refer to the current slices. Actions keep stable chronological order.
-mod zoom;
 mod block;
-pub use zoom::{Motion, Zoom};
 #[cfg(test)]
 mod tests;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 pub type Point = [f64; 2];
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct View {
-    pub scale: f64,
-    pub centre: Point,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -54,31 +47,34 @@ pub struct Caption<'a> {
     pub opacity: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// One kept part. Recorded time between two clips is removed and takes no output time.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
     pub start: f64,
     pub end: f64,
     pub speed: f64,
-    pub removed: bool,
 }
 
 impl Clip {
     fn elapsed(self, t: f64) -> f64 {
-        if self.removed {
-            0.
-        } else {
-            (t - self.start) / self.speed
-        }
+        (t - self.start) / self.speed
+    }
+    /// Output time of the whole part.
+    pub fn duration(self) -> f64 {
+        self.elapsed(self.end)
     }
 }
 
+mod cuts;
 mod editing;
-pub use editing::{Cursor, Effect};
+pub use block::Snapshot;
+pub use editing::{Cursor, Effect, Joint, LANES, MIN_PART, SPEEDS};
 
 #[derive(Clone, PartialEq)]
 struct State {
     clips: Arc<Vec<Clip>>,
-    zooms: Arc<Vec<Zoom>>,
+    /// Parts that the file marks as removed. They count only where no part lies now.
+    dropped: Arc<Vec<Clip>>,
     hidden: Arc<BTreeSet<u64>>,
 }
 
@@ -86,37 +82,46 @@ pub struct Studio {
     length: f64,
     size: Point,
     actions: Vec<Action>,
-    ends: Vec<f64>,
-    targets: Vec<(f64, Point)>,
-    kept_targets: Vec<(f64, Point)>,
-    removed: Vec<(f64, f64)>,
+    /// Written for viewers up to v0.152.0, which followed clicks with a zoom.
+    targets: Arc<Vec<(f64, Point)>>,
+    /// Zooms saved by those viewers. Not used here. Written back unchanged.
+    zooms: Arc<block::Zooms>,
     state: State,
     shortcuts: bool,
     mouse: bool,
-    motion: Motion,
-    level: f64,
-    enabled: bool,
     pub singles: bool,
     pub cursor: Cursor,
     pub label_size: f32,
     playback: Vec<(f64, f64)>,
     pauses: Vec<(f64, f64)>,
-    pub pause_count: usize,
+    /// Would Clean Up change anything? Found when asked, once per edit.
+    idle: OnceCell<bool>,
     pub key_groups: Vec<Vec<usize>>,
-    pub has_agent: bool,
+    /// Per group: at least one of its presses is not hidden.
+    pub key_shown: Vec<bool>,
+    lanes: [Vec<usize>; 3],
+    /// The same without the removed actions.
+    shown: [Vec<usize>; 3],
     past: Vec<State>,
     future: Vec<State>,
     drag: Option<State>,
     restored: bool,
     // Derived indices, rebuilt only for the affected track.
     output: Vec<f64>,
+    /// Parts with removed time before them, and parts with a speed of their own.
+    gaps: Vec<usize>,
+    fast: Vec<usize>,
+    /// The part that a drag changes, and how much later everything after it lies. `output` and
+    /// `shown` stay as they were, so that a move costs the same with any number of parts.
+    moved: Option<(usize, f64)>,
     captions: Vec<(f64, Option<usize>)>,
-    zoom_order: Vec<usize>,
-    zoom_ends: Vec<f64>,
 }
 
 fn bounded(x: f64, high: f64) -> f64 {
     x.max(0.).min(high)
+}
+fn inside(p: Point, size: Point) -> Point {
+    [bounded(p[0], size[0]), bounded(p[1], size[1])]
 }
 
 impl Studio {
@@ -145,7 +150,7 @@ impl Studio {
         for a in &mut actions {
             a.start = bounded(a.start, length);
             a.length = bounded(a.length, f64::MAX);
-            a.target = a.target.map(|p| zoom::inside(p, size));
+            a.target = a.target.map(|p| inside(p, size));
         }
         actions.sort_by(|a, b| a.start.total_cmp(&b.start));
         let targets: Vec<_> = actions
@@ -159,49 +164,45 @@ impl Studio {
                     start: 0.,
                     end: length,
                     speed: 1.,
-                    removed: false,
                 }]
             } else {
                 vec![]
             }),
-            zooms: Arc::new(zoom::initial(&targets, length)),
+            dropped: Default::default(),
             hidden: Default::default(),
         };
         let mut editor = Self {
             shortcuts: true,
             mouse: true,
-            motion: Motion::Focused,
-            level: 2.,
-            enabled: true,
             singles: true,
             cursor: Cursor::default(),
             label_size: 22.,
             playback: intervals,
             pauses: vec![],
-            pause_count: 0,
+            idle: OnceCell::new(),
             key_groups: vec![],
-            has_agent: false,
+            key_shown: vec![],
+            lanes: Default::default(),
+            shown: Default::default(),
             length,
             size,
             actions,
-            targets,
-            kept_targets: Vec::new(),
-            removed: Vec::new(),
-            ends: vec![],
+            targets: Arc::new(targets),
+            zooms: Default::default(),
             state,
             past: vec![],
             future: vec![],
             drag: None,
             restored: false,
             output: vec![],
+            gaps: vec![],
+            fast: vec![],
+            moved: None,
             captions: vec![],
-            zoom_order: vec![],
-            zoom_ends: vec![],
         };
         editor.prepare();
         editor.index_clips();
         editor.index_captions();
-        editor.index_zooms();
         editor
     }
 
@@ -219,13 +220,16 @@ impl Studio {
     }
 
     pub fn kept(&self, t: f64) -> bool {
-        let i = self.removed.partition_point(|&(start,_)| start <= t);
-        i == 0 || (self.removed[i-1].1 <= t && self.removed[i-1].1 != self.length)
+        let c = self.clips();
+        match c.get(c.partition_point(|c| c.end <= t)) {
+            Some(c) => c.start <= t,
+            None => c.last().is_none_or(|c| c.end >= self.length),
+        }
     }
 
     fn index_clips(&mut self) {
-        self.removed = self.clips().iter().filter(|c|c.removed).map(|c|(c.start,c.end)).collect();
-        self.kept_targets = self.targets.iter().copied().filter(|&(t,_)|self.kept(t)).collect();
+        self.moved = None;
+        self.idle = OnceCell::new();
         self.output.clear();
         let mut sum = 0.;
         for c in self.state.clips.iter() {
@@ -233,17 +237,20 @@ impl Studio {
             sum += c.elapsed(c.end);
         }
         self.output.push(sum);
-        self.count_pauses();
+        let c = &self.state.clips;
+        self.gaps = (1..c.len()).filter(|&i| c[i - 1].end < c[i].start).collect();
+        self.fast = (0..c.len()).filter(|&i| c[i].speed != 1.).collect();
+        self.shown = self.lanes.each_ref().map(|lane| lane.iter().copied().filter(|&i| self.kept(self.actions[i].start)).collect());
     }
 
     pub fn output_len(&self) -> f64 {
-        *self.output.last().unwrap()
+        self.cut_times().end()
     }
 
     pub fn output_at(&self, recorded: f64) -> f64 {
         let t = bounded(recorded, self.length);
         let i = self.clips().partition_point(|c| c.end <= t);
-        self.output[i]
+        self.cut_times().at(i)
             + self
                 .clips()
                 .get(i)
@@ -252,64 +259,60 @@ impl Studio {
 
     /// Right-continuous inverse. At a deleted span jump to its end, even at zero.
     pub fn recorded_at(&self, output: f64) -> f64 {
-        let t = bounded(output, self.output_len());
-        let i = self.output.partition_point(|&x| x <= t) - 1;
+        let cuts = self.cut_times();
+        let t = bounded(output, cuts.end());
+        let i = cuts.count(|x| x <= t).max(1) - 1;
         self.clips().get(i).map_or_else(
             || {
-                self.clips()
-                    .last()
-                    .map_or(self.length, |c| if c.removed { self.length } else { c.end })
+                self.clips().last().map_or(self.length, |c| c.end)
             },
             |c| {
                 // Dividing and multiplying by a speed can end just before a whole millisecond,
                 // which would show the moment before the action.
-                let at = c.start + (t - self.output[i]) * c.speed;
+                let at = c.start + (t - cuts.at(i)) * c.speed;
                 let whole = at.round();
                 (if (at - whole).abs() < 1e-6 { whole.max(c.start) } else { at }).min(c.end)
             },
         )
     }
 
+    /// The moment to show for a recorded time. The end of the last part already belongs to what
+    /// was removed after it, so the last whole millisecond before stands for it.
+    pub fn shown_at(&self, t: f64) -> f64 {
+        match self.clips().last() {
+            Some(c) if t >= c.end && c.end < self.length => (c.end.ceil() - 1.).max(c.start),
+            _ => t,
+        }
+    }
+
     pub fn advance(&self, recorded: f64, elapsed: f64, rate: f64) -> f64 {
         self.recorded_at(self.output_at(recorded) + elapsed * rate)
     }
 
-    pub fn cut(&mut self, t: f64) -> bool {
+    /// The part that a cut at this time would split. None if a side would get too short.
+    pub fn can_cut(&self, t: f64) -> Option<usize> {
         let i = self.clips().partition_point(|c| c.end <= t);
-        let Some(&c) = self.clips().get(i) else {
-            return false;
-        };
-        if !(c.start < t && t < c.end) {
-            return false;
-        }
+        let c = self.clips().get(i)?;
+        (editing::stays(t - c.start) && editing::stays(c.end - t)).then_some(i)
+    }
+    pub fn cut(&mut self, t: f64) -> bool {
+        let Some(i) = self.can_cut(t) else { return false };
         self.edit(|s| {
             let clips = Arc::make_mut(&mut s.clips);
+            let c = clips[i];
             clips[i].end = t;
             clips.insert(i + 1, Clip { start: t, ..c });
         })
     }
 
-    pub fn set_removed(&mut self, i: usize, removed: bool) -> bool {
-        self.edit(|s| {
-            if let Some(c) = Arc::make_mut(&mut s.clips).get_mut(i) {
-                c.removed = removed;
-            }
-        })
-    }
-
     pub fn set_speed(&mut self, i: usize, speed: f64) -> bool {
-        if !speed.is_finite() {
-            return false;
-        }
-        self.edit(|s| {
-            if let Some(c) = Arc::make_mut(&mut s.clips).get_mut(i) {
-                c.speed = speed.clamp(0.5, 16.);
-            }
-        })
+        let Some(&c) = self.clips().get(i).filter(|_| speed.is_finite()) else { return false };
+        self.edit_part(i, Clip { speed: speed.clamp(*SPEEDS.start(), *SPEEDS.end()), ..c })
     }
 
     // Sweep starts and expirations once. A long caption may resume after a short one.
     fn index_captions(&mut self) {
+        self.key_shown = self.key_groups.iter().map(|g| g.iter().any(|&i| !self.hidden(i))).collect();
         self.captions.clear();
         let mut events = Vec::new();
         for (i, a) in self.actions.iter().enumerate() {
@@ -348,8 +351,9 @@ impl Studio {
         let k = self.captions.partition_point(|&(x, _)| x <= t);
         let index = self.captions[k.checked_sub(1)?].1?;
         let action = &self.actions[index];
-        if !self.kept(t) || !self.kept(action.start) ||
-            self.removed.partition_point(|&(start,_)|start<=action.start) != self.removed.partition_point(|&(start,_)|start<=t) {
+        // Not across removed time.
+        let (a, b) = self.clip_at(action.start).zip(self.clip_at(t)).unwrap_or_default();
+        if !self.kept(t) || !self.kept(action.start) || self.apart(a, b) {
             return None;
         }
         let opacity = ((t - action.start) / 110.)
@@ -386,21 +390,10 @@ impl Studio {
         true
     }
 
-    /// Compare shared tracks and display settings without serializing the recording.
-    pub fn changed_by(&mut self, apply: impl FnOnce(&mut Self)) -> bool {
-        let settings = |s: &Self| (s.visibility(), s.singles, s.zoom_settings(), s.cursor, s.label_size);
-        let before = (self.state.clone(), settings(self));
-        apply(self);
-        before.0 != self.state || before.1 != settings(self)
-    }
-
     fn replace(&mut self, next: State) -> State {
         let old = std::mem::replace(&mut self.state, next);
-        if !Arc::ptr_eq(&old.clips, &self.state.clips) {
+        if !Arc::ptr_eq(&old.clips, &self.state.clips) || self.moved.is_some() {
             self.index_clips();
-        }
-        if !Arc::ptr_eq(&old.zooms, &self.state.zooms) {
-            self.index_zooms();
         }
         if !Arc::ptr_eq(&old.hidden, &self.state.hidden) {
             self.index_captions();
@@ -422,17 +415,53 @@ impl Studio {
         true
     }
 
+    /// Change one part. A drag calls this for every move, so it touches nothing else then.
+    fn edit_part(&mut self, i: usize, part: Clip) -> bool {
+        if self.clips()[i] == part {
+            return false;
+        }
+        if self.drag.is_none() {
+            return self.edit(|s| Arc::make_mut(&mut s.clips)[i] = part);
+        }
+        if self.moved.is_some_and(|(at, _)| at != i) {
+            self.index_clips();
+        }
+        // Only the first move copies the list, away from the state that the drag may go back to.
+        Arc::make_mut(&mut self.state.clips)[i] = part;
+        self.moved = Some((i, part.duration() - (self.output[i + 1] - self.output[i])));
+        true
+    }
+
     pub fn begin_drag(&mut self) {
         self.drag.get_or_insert_with(|| self.state.clone());
     }
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
 
     pub fn end_drag(&mut self) {
-        if let Some(old) = self.drag.take() {
-            if old != self.state {
-                self.past.push(old);
-                self.future.clear();
-            }
+        let Some(old) = self.drag.take() else { return };
+        if self.moved.is_some() {
+            self.index_clips();
         }
+        if old != self.state {
+            self.past.push(old);
+            self.future.clear();
+        }
+    }
+
+    /// Put back what the running drag changed. No undo step.
+    pub fn cancel_drag(&mut self) {
+        if let Some(old) = self.drag.take() {
+            self.replace(old);
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
     }
 
     pub fn undo(&mut self) -> bool {

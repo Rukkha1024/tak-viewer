@@ -6,13 +6,12 @@ mod timeline;
 mod restore;
 mod picture;
 mod actions;
-mod strip;
 mod saves;
 pub(crate) mod batch;
 pub(in crate::app) mod catalog;
 pub(in crate::app) mod delete;
 pub(in crate::app) mod bar;
-use crate::{ui::replay,model::action_studio::Studio};
+use crate::{ui::replay,model::action_studio::{Snapshot, Studio}};
 #[cfg(test)]
 mod proof;
 #[cfg(test)]
@@ -94,7 +93,7 @@ pub(crate) fn window(path: PathBuf, choice: Option<String>, links: BTreeMap<Stri
     let options = eframe::NativeOptions {
         persist_window: false,
         persistence_path: Some(PathBuf::new()),
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400., 910.]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440., 900.]).with_min_inner_size([1120., 700.]),
         ..Default::default()
     };
     eframe::run_native("TAK Viewer · Recording", options, Box::new(move |cc| {
@@ -233,7 +232,7 @@ impl Recording {
         if timeline.cut { warning = format!("녹화 끝이 잘렸어요. 남은 부분만 볼 수 있어요. {warning}").trim_end().to_owned(); }
         let mut studio = actions::build(&mut timeline,&files,&edits);
         let (storage,writable) = match captured {
-            Some(block) => saves::load_edits(&mut studio, block),
+            Some(block) => saves::load_edits(&mut studio, block, path),
             None => (NOT_KEPT.into(),true),
         };
         Ok(Self { in_use,path:path.to_owned(),studio,storage,writable,revision,token,id,timeline, files, stamps, warning, edits })
@@ -275,15 +274,19 @@ fn restore_block(studio:&mut Studio, bytes:&[u8]) -> (String,bool) {
 struct Player {
     /// Nobody removes the recording while this window shows it.
     _in_use: Option<tak_core::takm::actions::InUse>,
-    path: PathBuf,
     studio: Studio,
     editor: replay::Editor,
-    strip: strip::Strip,
     storage: String,
     writable: bool,
-    id: Option<String>,
     writer: Option<saves::Writer>,
+    /// Time of the last change that is not in the file yet.
     dirty: Option<f64>,
+    /// What the file holds or is about to hold. None after a failed save.
+    saved: Option<Snapshot>,
+    /// Ctrl+W in this frame.
+    leave: bool,
+    /// The frame before asked for the close and everything was saved. This one is the last, without input.
+    leaving: bool,
     files: BTreeMap<String, PathBuf>,
     stamps: Stamps,
     opened: [Option<PathBuf>; MAX_VIEWS],
@@ -293,6 +296,8 @@ struct Player {
     warning: String,
     at: f64,
     playing: bool,
+    /// Speed while playing. Negative = backwards.
+    rate: f64,
     last: Option<f64>,
     layout: serde_json::Value,
     missing: Vec<&'static str>,
@@ -301,9 +306,10 @@ struct Player {
 
 impl eframe::App for Window {
     fn persist_egui_memory(&self) -> bool { false }
-    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         raw.dropped_files.clear();
         raw.hovered_files.clear();
+        crate::app::input::scene_modes::cancel_lost_drag(ctx, raw, true);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if let Some(Ok(p)) = &mut self.result { p.finish(); }
@@ -324,8 +330,8 @@ impl eframe::App for Window {
         }
         match &mut self.result {
             Some(Ok(player)) => {
-                player.close_input(ctx);
                 player.present(ctx,self.picture.as_mut());
+                player.close_input(ctx);
             }
             other => { egui::CentralPanel::default().show(ctx, |ui| {
                 if let Some(Err(e)) = other { ui.label(e.as_str()); } else { ui.spinner(); }
@@ -344,10 +350,11 @@ impl Player {
         app.action_log.recordings.replay = Some(Default::default());
         let writer = recording.id.as_ref().zip(recording.token).filter(|_| recording.writable)
             .map(|(id, token)| saves::Writer::new(recording.path.clone(), id.clone(), recording.revision, token));
-        Self { _in_use:recording.in_use, path:recording.path, studio:recording.studio, storage:recording.storage,writable:recording.writable,
-            id:recording.id,writer,dirty:None,editor:Default::default(),strip:Default::default(),
+        let saved = Some(recording.studio.snapshot());
+        Self { _in_use:recording.in_use, saved, leave: false, leaving: false, studio:recording.studio, storage:recording.storage,writable:recording.writable,
+            writer,dirty:None,editor:Default::default(),
             app, files: recording.files, stamps: recording.stamps, opened: Default::default(),
-            edits: recording.edits, film: recording.timeline, warning: recording.warning, at: 0., playing: true,
+            edits: recording.edits, film: recording.timeline, warning: recording.warning, at: 0., playing: true, rate: 1.,
             last: None, layout: Default::default(), missing: Vec::new(), other_files: Vec::new() }
     }
 
@@ -360,29 +367,34 @@ impl Player {
     fn save(&mut self) {
         if self.dirty.take().is_some() {
             if let Some(writer) = &mut self.writer {
-                self.storage = writer.queue(&self.studio);
+                let now = self.studio.snapshot();
+                self.saved = Some(now.clone());
+                self.storage = writer.queue(now);
             }
         }
     }
 
+    /// After the edits of this frame.
     fn close_input(&mut self, ctx: &egui::Context) {
-        let (button, key) = ctx.input(|i| (i.viewport().close_requested(),
-            i.key_pressed(egui::Key::W) && i.events.iter().any(|e| matches!(e, egui::Event::Key {
-                key: egui::Key::W, pressed: true, repeat: false, modifiers, ..
-            } if modifiers.command || modifiers.ctrl))));
-        if !button && !key { return; }
+        let button = ctx.input(|i| i.viewport().close_requested());
+        let key = std::mem::take(&mut self.leave);
+        if (std::mem::take(&mut self.leaving) && button) || !(button || key) { return; }
         if self.hold_failed_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if key { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        } else if key && !button {
+            self.leaving = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn hold_failed_close(&mut self) -> bool {
         if !self.writer.as_ref().is_some_and(|w| w.attempted || self.dirty.is_some()) { return false; }
         self.save();
-        let hold = self.writer.as_mut().and_then(|w| w.keep_open(&self.studio, &mut self.storage));
-        if hold == Some(true) { return true; }
+        let now = self.studio.snapshot();
+        let hold = self.writer.as_mut().and_then(|w| w.keep_open(now, &mut self.storage));
+        if let Some(hold) = hold { return hold; }
+        if self.storage.is_empty() { return false; }
         if let Some(writer) = self.writer.take() { writer.finish(&mut self.storage); }
-        if self.storage.is_empty() || hold == Some(false) { return false; }
         self.writable = false;
         true
     }
@@ -394,35 +406,26 @@ impl Player {
 
     fn present(&mut self, ctx:&egui::Context, mut picture:Option<&mut picture::Picture>) {
         let now = ctx.input(|i| i.time);
+        if self.leaving { ctx.input_mut(|i| i.events.clear()); }
         let ready = self.app.views.iter().all(|v| !v.busy());
         if self.playing && ready {
-            self.at = self.studio.advance(self.at, (now-self.last.unwrap_or(now))*1000.,1.);
-            if self.studio.output_at(self.at)>=self.studio.output_len() { self.playing=false; }
+            self.at = self.studio.advance(self.at, (now-self.last.unwrap_or(now))*1000.,self.rate);
+            let at = self.studio.output_at(self.at);
+            if if self.rate<0. { at<=0. } else { at>=self.studio.output_len() } { self.playing=false; }
         }
         self.last=ready.then_some(now);
         if self.playing { ctx.request_repaint_after(Duration::from_millis(16)); }
         let mut image=None;
         if let Some(ref mut p)=picture {
-            p.editor=true;
-            p.overview=self.editor.needs_pad(&self.studio);
-            let state=self.film.seek(self.at as u64);
-            p.view(&state["inner"],0.);
-            let mut view=self.studio.zoom_at(self.at);
-            for i in 0..2 { view.centre[i] *= p.size()[i] / self.studio.size()[i].max(1.); }
-            let anatomy=self.app.settings.scene.anatomy || state["panels"]["scene"]["anatomy"]==true;
-            match p.paint(ctx,view,anatomy,|c| self.scene(c,ready)) {
+            let inner=self.film.seek(self.shown() as u64)["inner"].clone();
+            match p.paint(&inner,|c| self.scene(c,ready)) {
                 Err(_)=>self.warning="화면을 그릴 수 없어요. 창을 줄여 주세요.".into(),
-                Ok(())=>image=Some(replay::Picture{id:p.id(),size:p.size(),pad:p.pad}),
+                Ok(())=>image=Some(replay::Picture{id:p.id(),size:p.size()}),
             }
         }
         let before=self.at;
         self.edit_frame(ctx,image,now);
         if let Some(p)=picture { self.reset_after_seek(before,&p.ctx); }
-        if !self.playing && ready && !ctx.input(|i| i.pointer.any_down() || !i.events.is_empty()) {
-            let mut strip=std::mem::take(&mut self.strip);
-            strip.idle(ctx,self);
-            self.strip=strip;
-        }
     }
 
     fn reset_after_seek(&self, before:f64, ctx:&egui::Context) {
@@ -434,8 +437,11 @@ impl Player {
             });
         }
     }
-    fn fitted_pointer(&mut self, ms:u64, estimated:bool) -> Option<replay::Pointer> {
-        if !self.studio.kept(ms as f64) { return None; }
+    /// Recorded time of the picture. The end shows the last moment that is left.
+    fn shown(&self) -> f64 { self.studio.shown_at(self.at) }
+    fn fitted_pointer(&mut self, at:f64, estimated:bool) -> Option<replay::Pointer> {
+        if !self.studio.kept(at) { return None; }
+        let ms=at as u64;
         let mut pointer=if estimated && self.app.view().data.is_none() { None } else { self.film.overlay(ms) };
         if let Some(p)=&mut pointer {
             if p.click.is_some_and(|(_,age)|!self.studio.kept(ms as f64-age)) {
@@ -456,11 +462,18 @@ impl Player {
 
     fn edit_frame(&mut self,ctx:&egui::Context,image:Option<replay::Picture>,now:f64) {
         use replay::Request;
-        let ms=self.at as u64;
+        let ms=self.shown() as u64;
         let mut parts=Vec::new();
         if let Some(writer) = &mut self.writer { writer.poll(ctx,&mut self.storage); }
         let storage = self.studio.edited() || self.storage!=NOT_KEPT;
-        if storage && self.storage!="Saving edits…" { parts.push(self.storage.clone()); }
+        // A refused or failed save of this window, not a note about the file.
+        self.editor.failed = !["", "Saving edits…", NOT_KEPT, saves::LOCKED, Studio::NEWER].contains(&self.storage.as_str())
+            && self.writer.as_ref().map_or(!self.writable, |w| w.attempted);
+        if self.editor.failed { self.saved=None; }
+        if storage && self.storage!="Saving edits…" {
+            parts.push(if self.editor.failed { format!("Save failed. {}", self.storage.trim_start_matches("편집 저장 실패. ")) }
+                else { self.storage.clone() });
+        }
         if !self.film.known { parts.push("녹화가 끊겼어요. 다음 장면으로 이동해 주세요.".into()); }
         let warning = self.warning
             .replace("Reopened file. Unsaved marker edits may differ.", "\n저장하기 전의 마커와 조금 다르게 보일 수 있어요.")
@@ -492,30 +505,35 @@ impl Player {
         parts.retain(|s| !s.is_empty());
         self.editor.notice=parts.join("\n");
         let estimated=self.film.pointer_at(ms).estimated;
-        let pointer=self.fitted_pointer(ms, estimated);
-        let frame=replay::Frame{studio:&self.studio,time:self.at,playing:self.playing,picture:image,
-            film:&self.strip.ids,pointer,estimated};
-        let requests=egui::CentralPanel::default().frame(egui::Frame::none())
-            .show(ctx,|ui|self.editor.show(ui,frame)).inner;
-        for request in requests {
-            match request {
-                Request::Play(on)=>{self.playing=on; self.last=None;}
-                Request::Seek(t)=>{self.at=t; self.last=None;}
-                r=>if self.studio.changed_by(|s|r.apply(s)) && self.writable {
-                    self.dirty=Some(now);
-                }
-            }
-            self.at=self.studio.recorded_at(self.studio.output_at(self.at));
-            ctx.request_repaint();
+        let pointer=self.fitted_pointer(self.shown(), estimated);
+        let mut frame=replay::Frame{studio:&mut self.studio,time:self.at,rate:if self.playing {self.rate} else {0.},
+            picture:image,pointer,estimated,editable:self.writable,closing:ctx.input(|i|i.viewport().close_requested()),
+            done:vec![],changes:0};
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui|self.editor.show(ui,&mut frame));
+        let replay::Frame{time,rate,done,changes,..}=frame;
+        self.at=time;
+        let did=|ok:fn(&Request)->bool| done.iter().any(ok);
+        if did(|q|matches!(q,Request::Play(_))) {
+            self.playing=rate!=0.;
+            if self.playing { self.rate=rate; }
+        }
+        if did(|q|matches!(q,Request::Play(_)|Request::Seek(_))) { self.last=None; }
+        self.leave=did(|q|matches!(q,Request::Close));
+        let touched=did(|q|!matches!(q,Request::Play(_)|Request::Seek(_)|Request::Close));
+        if changes>0 { self.dirty=Some(now); }
+        // A cancelled drag or an undo can lead back to what the file holds.
+        if touched && self.dirty.is_some() && !self.studio.dragging() && self.saved.as_ref()==Some(&self.studio.snapshot()) {
+            self.dirty=None;
         }
         if let Some(t)=self.dirty {
             if now-t>=1. && !ctx.input(|i|i.pointer.any_down()) { self.save(); }
-            else { ctx.request_repaint_after(Duration::from_millis(100)); }
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
     fn scene(&mut self,ctx:&egui::Context,ready:bool) {
-        let state = self.film.seek(self.at as u64);
+        let ms = self.studio.shown_at(self.at) as u64;
+        let state = self.film.seek(ms);
         if ready && state.is_object() {
             for (k, v) in state["views"].as_array().into_iter().flatten().take(MAX_VIEWS).enumerate() {
                 let target = v["file"]["path"].as_str().and_then(|name| self.files.get(name));
@@ -543,7 +561,7 @@ impl Player {
                     self.warning = FILE_CHANGED.into();
                 }
             }
-            restore::apply(ctx, &mut self.app, state, &mut self.layout, &self.edits, self.at as u64);
+            restore::apply(ctx, &mut self.app, state, &mut self.layout, &self.edits, ms);
         }
         self.missing = restore::missing(state);
         if ready && self.app.settings.scene.anatomy_display.emg_colors && self.app.settings.emg_bindings.0.is_empty() {

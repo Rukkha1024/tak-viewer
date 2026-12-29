@@ -33,6 +33,10 @@ winit = { version = "0.30", default-features = false }
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 windows-core = "0.62"
 
+# The translation of real key messages, for the keys of the replay window. eframe brings the same one.
+[target.'cfg(windows)'.dev-dependencies]
+egui-winit = { version = "0.29", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 ab_glyph = "0.2"
 ttf-parser = "0.25"

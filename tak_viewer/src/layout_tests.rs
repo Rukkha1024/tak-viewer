@@ -347,7 +347,7 @@ impl Tokens<'_> {
 fn external(name: &str) -> bool {
     matches!(name, "std" | "core" | "tak_core" | "eframe" | "rfd" | "serde" | "serde_json"
         | "ron" | "same_file" | "sha2" | "base64" | "getrandom" | "png" | "egui_dock" | "raw_window_handle" | "windows_sys"
-        | "windows" | "windows_core" | "winit" | "zstd" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
+        | "windows" | "windows_core" | "winit" | "egui_winit" | "zstd" | "ab_glyph" | "ttf_parser" | "libc" | "objc2" | "objc2_foundation")
 }
 
 fn prelude(name: &str, space: Space) -> bool {
@@ -817,7 +817,6 @@ fn action_jobs_keep_their_request() {
         ("app/history/watch/delete.rs", "Held"), // Asks for the open list which recordings are in use.
         ("app/history/watch.rs", "Window"), // Standalone player reads the log before drawing.
         ("app/history/watch/catalog.rs", "Worker"), // Passive file cache, no user action.
-        ("app/history/watch/strip.rs", "Strip"), // Idle replay thumbnails only.
         ("app/history/watch/saves.rs", "Writer"), // Standalone replay snapshots. Never a viewer command.
         ("app/layout/agent/navigation.rs", "Source"), // LiveOpen.origin
         ("app/mod.rs", "AppComments"), // Writer startup, independent of individual edits.

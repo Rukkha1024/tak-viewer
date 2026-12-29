@@ -372,7 +372,10 @@ fn request_details(name: &str, entry: &mut Value) {
             entry["request_examples"] = json!([{"task":"recording",
                 "command":"--edit-recording example.takm --recording 1 --from rows.json --dry-run",
                 "requires":"Recording 1 with one original clip longer than 400 ms. Cut at 400 ms, double speed of piece 1 before removing piece 0. Indices change after removal.",
-                "request":[{"cut":400},{"speed":[1,2]},{"remove":0}]}]);
+                "request":[{"cut":400},{"speed":[1,2]},{"remove":0}]},
+                {"task":"extract","command":"--edit-recording example.takm --recording 1 --from rows.json --dry-run",
+                "requires":"Recording 1 with one original clip longer than 2400 ms. Takes out 1000 to 2000 ms in one step. {\"restore\":1} brings it back.",
+                "request":[{"extract":[1000,2000]}]}]);
         }
         "--action-log-demo" => entry["requires"] = json!("Use a copy with a labeled point present at the demo frame and a second distinct label. For unlabeled data use start and stop recording in an isolated window."),
         "--send" | "--edit" => {

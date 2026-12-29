@@ -1,5 +1,6 @@
 //! Windowless player. Apply one ordered list to private state, then commit once.
 use super::{Recording, Studio, replay::Request, saves};
+use crate::model::action_studio::SPEEDS;
 use serde_json::{Value, json, value::RawValue};
 use std::{collections::BTreeMap, path::{Path, PathBuf}};
 use tak_core::cli_json::PRODUCER;
@@ -28,15 +29,15 @@ fn apply(s: &mut Studio, input: &[u8]) -> Result<(), String> {
     if rows.is_empty() { return Err("편집할 내용을 적어 주세요.".into()); }
     for (index, row) in rows.iter().enumerate() {
         let number = index + 1;
+        if let Some(name) = zoom_row(row.get()) {
+            return Err(format!("{number}번째 편집 {name}은(는) 확대 기능이에요. 확대 기능은 없어졌어요. 이 줄을 빼 주세요. 예전에 저장한 확대는 파일에 그대로 있어요."));
+        }
         let op: Request = serde_json::from_str(row.get()).map_err(|e| format!("{number}번째 편집을 확인해 주세요. {e}"))?;
         let time = |t| (0.0..=s.length()).contains(&t);
-        let level = |v| (1.2..=4.0).contains(&v);
         let valid = match op {
-            Add(t) | Cut(t) => time(t),
-            Resize(_, a, b) | Trim(_, a, b) => time(a) && time(b) && a < b,
-            Speed(_, v) => (0.5..=16.).contains(&v),
-            Level(_, Some(v)) | Zoom(_, _, v) => level(v),
-            Aim(_, Some(p)) => p.into_iter().zip(s.size()).all(|(x, end)| (0.0..=end).contains(&x)),
+            Cut(t) => time(t),
+            Trim(_, a, b) | Extract(a, b) => time(a) && time(b) && a < b,
+            Speed(_, v) => SPEEDS.contains(&v),
             Cursor(c) => (1.0..=256.).contains(&c.size)
                 && serde_json::from_str::<Value>(row.get()).ok().is_some_and(|v|
                     v["cursor"].as_object().is_some_and(|fields| fields.len() == 4)),
@@ -44,11 +45,20 @@ fn apply(s: &mut Studio, input: &[u8]) -> Result<(), String> {
             Hide(i, _, _) => i < s.actions().len(),
             _ => true,
         };
-        if !valid || !s.changed_by(|s| op.apply(s)) {
+        if matches!(op, Cut(t) if valid && s.can_cut(t).is_none()) {
+            return Err(format!("{number}번째 편집은 할 수 없어요. 자른 자리 양쪽에 60 ms가 남아야 해요. {op:?}"));
+        }
+        if !valid || !op.apply(s) {
             return Err(format!("{number}번째 편집을 적용할 수 없어요. 값과 구간을 확인해 주세요. {op:?}"));
         }
     }
     Ok(())
+}
+
+/// Rows of the zoom, which v0.143.0 to v0.152.0 took.
+fn zoom_row(row: &str) -> Option<&'static str> {
+    let row: BTreeMap<String, &RawValue> = serde_json::from_str(row).ok()?;
+    ["add", "resize", "drop_zoom", "disable", "aim", "level", "zoom"].into_iter().find(|k| row.contains_key(*k))
 }
 
 fn commit(path: &Path, id: &str, bytes: &[u8], revision: &mut u64, token: &mut String) -> Result<(), String> {
@@ -93,10 +103,13 @@ pub(crate) fn execute(path: &Path, choice: Option<&str>, links: BTreeMap<String,
         }
     }
     let mut state: Value = serde_json::from_slice(&s.encode()?).map_err(|e| e.to_string())?;
-    state.as_object_mut().unwrap().remove("targets");
+    // Kept in the file for older viewers. Nothing here shows them.
+    for key in ["targets", "zooms", "zoom"] { state.as_object_mut().unwrap().remove(key); }
+    // The rows count pieces. Parts that the file marks as removed are none.
+    if let Some(clips) = state["clips"].as_array_mut() { clips.retain(|c| c["removed"] != true); }
     let actions: Vec<_> = s.actions().iter().enumerate().map(|(i, a)|
         json!({"seq":a.seq,"start":a.start,"keys":a.keys,"hidden":s.hidden(i)})).collect();
-    Ok(json!({"producer":PRODUCER,"schema":1,"id":r.id,"revision":r.revision,"token":r.token,
+    Ok(json!({"producer":PRODUCER,"schema":2,"id":r.id,"revision":r.revision,"token":r.token,
         "dry_run":dry,"saved":saved,"output_ms":s.output_len(),"state":state,"actions":actions,
         "files":r.files,"warning":r.warning,"storage":r.storage}))
 }
@@ -138,7 +151,7 @@ mod tests {
                 &mut window.revision.clone(), &mut window.token.clone().unwrap()).unwrap_err();
             assert_eq!(reason, takm::actions::RECORDING_CHANGED);
             let mut writer = saves::Writer::new(path.clone(), window.id.clone().unwrap(), window.revision, window.token.take().unwrap());
-            writer.queue(&window.studio);
+            writer.queue(window.studio.snapshot());
             let mut notice = String::new();
             writer.finish(&mut notice);
             assert_eq!(notice, takm::actions::RECORDING_CHANGED);
@@ -208,6 +221,19 @@ mod tests {
     }
 
     #[test]
+    fn cuts_of_the_command_are_as_long_as_those_of_the_window() {
+        for (rows, output) in [(r#"[{"cut":1}]"#, None), (r#"[{"cut":59}]"#, None), (r#"[{"cut":2941}]"#, None),
+            (r#"[{"cut":60}]"#, Some(3000.)), (r#"[{"cut":1000},{"cut":1059}]"#, None),
+            (r#"[{"cut":100.2},{"extract":[160.2,500]}]"#, Some(2660.2)), (r#"[{"trim":[0,212.3,512.3]}]"#, Some(300.))] {
+            let mut s = Studio::new(vec![], 3000., [1200., 760.]);
+            let result = apply(&mut s, rows.as_bytes());
+            assert_eq!(result.is_ok(), output.is_some(), "{rows} {result:?}");
+            if let Some(ms) = output { assert!((s.output_len() - ms).abs() < 1e-9, "{rows} {}", s.output_len()); }
+            else { assert!(result.unwrap_err().contains("60")); }
+        }
+    }
+
+    #[test]
     fn recording_equal_revision_swap() {
         use std::fs;
         for archive in [false, true] {
@@ -252,6 +278,65 @@ mod tests {
         }
     }
 
+    fn takm_with(dir: &TempDir, log: &[u8], ms: u64) -> PathBuf {
+        let src = dir.join("sample.tak");
+        std::fs::write(&src, tak_core::sample_tak::sample_tak()).unwrap();
+        let path = takm::convert(&src, None).unwrap().out;
+        takm::actions::Recording::open(&path).unwrap().finish(0, ms, log).unwrap();
+        path
+    }
+
+    #[test]
+    fn zoom_rows_are_refused_by_name() {
+        let dir = TempDir::new("zoom_rows");
+        let path = takm_with(&dir, LOG, 3000);
+        let old = std::fs::read(&path).unwrap();
+        for row in [r#"{"add":100}"#, r#"{"resize":[0,200,1400]}"#, r#"{"drop_zoom":0}"#, r#"{"aim":[0,[10,20]]}"#,
+            r#"{"level":[0,4]}"#, r#"{"disable":[1,true]}"#, r#"{"zoom":[true,"Smooth",1.2]}"#] {
+            let rows = format!(r#"[{{"cut":900}},{row}]"#);
+            let e = execute(&path, Some("1"), BTreeMap::new(), Some(rows.as_bytes()), true, None).unwrap_err();
+            assert!(e.contains("2번째") && e.contains("확대 기능은 없어졌어요"), "{e}");
+        }
+        assert!(std::fs::read(&path).unwrap() == old);
+    }
+
+    /// A file edited by an older viewer, zooms included: opening writes nothing, a new edit keeps them.
+    #[test]
+    fn old_file_with_zooms_opens_plays_and_saves() {
+        use tak_core::takm::actions;
+        let dir = TempDir::new("old_zooms");
+        let path = takm_with(&dir, LOG, 3000);
+        let zooms = serde_json::json!([{"start":100.0,"end":900.0,"level":3.0,"aim":[10.0,20.0],"disabled":false}]);
+        let block = serde_json::json!({"version":1,"length":3000.0,
+            "clips":[{"start":0.0,"end":1000.0,"speed":2.0,"removed":false},{"start":2000.0,"end":3000.0,"speed":1.0,"removed":false}],
+            "zooms":zooms,"hidden":[],"size":[1200.0,760.0],"targets":[],"visibility":[true,true,true],
+            "zoom":[true,"Smooth",2.5],"cursor":{"show":true,"size":38.0,"idle":false,"effect":"Ring"},"label":22.0});
+        let first = Recording::load(&path, None).unwrap();
+        let id = first.id.clone().unwrap();
+        actions::write_edits_checked(&path, &id, 1, block.to_string().as_bytes(), Some(0), first.token.clone().as_mut()).unwrap();
+        drop(first);
+        let before = std::fs::read(&path).unwrap();
+        let mut player = super::super::Player::new(&Default::default(), Recording::load(&path, None).unwrap());
+        assert_eq!((player.studio.output_len(), player.studio.recorded_at(500.)), (1500., 2000.));
+        assert!(player.storage.is_empty() && player.dirty.is_none());
+        player.finish();
+        drop(player);
+        assert!(std::fs::read(&path).unwrap() == before, "opening wrote to the file");
+        let saved = || {
+            let (_, block) = actions::read_edits_checked(&path, &id, 1, None).unwrap();
+            let actions::EditBlock::Readable { bytes, .. } = block else { panic!("no block") };
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let run = |dry, guard: Option<&str>| execute(&path, Some("1"), BTreeMap::new(), Some(br#"[{"restore":1}]"#), dry, guard).unwrap();
+        let preview = run(true, None);
+        assert_eq!((preview["output_ms"].as_f64(), &preview["schema"]), (Some(2000.), &serde_json::json!(2)));
+        assert!(preview["state"].get("zooms").is_none() && preview["state"].get("zoom").is_none());
+        run(false, preview["token"].as_str());
+        let now = saved();
+        assert_eq!((&now["zooms"], &now["zoom"]), (&zooms, &block["zoom"]));
+        assert_eq!(now["clips"][0]["end"], 2000.0);
+    }
+
     #[test]
     fn recording_zero_length() {
         let dir = TempDir::new("empty_recording");
@@ -265,12 +350,31 @@ mod tests {
         let preview = run(rows, true, None).unwrap();
         assert_eq!(preview["output_ms"], 0.);
         let guard = preview["token"].as_str();
-        for dry in [true, false] { assert!(run(br#"[{"add":0}]"#, dry, guard).is_err()); }
+        for dry in [true, false] { assert!(run(br#"[{"extract":[0,0]}]"#, dry, guard).is_err()); }
         let saved = run(rows, false, guard).unwrap();
         assert_eq!(saved["state"], preview["state"]);
         let player = super::super::Player::new(&Default::default(), Recording::load(&path, None).unwrap());
         assert_eq!(player.studio.output_len(), 0.);
         assert_eq!(player.studio.label_size, 16.);
+    }
+
+    #[test]
+    fn a_part_marked_as_removed_is_no_piece() {
+        let dir = TempDir::new("marked_part");
+        let path = takm_with(&dir, LOG, 3000);
+        let mut r = Recording::load(&path, None).unwrap();
+        let mut block: Value = serde_json::from_slice(&r.studio.encode().unwrap()).unwrap();
+        block["clips"] = json!([{"start":0.,"end":1000.,"speed":1.,"removed":false},{"start":1000.,"end":2000.,"speed":4.,"removed":true},
+            {"start":2000.,"end":3000.,"speed":1.,"removed":false}]);
+        commit(&path, r.id.as_deref().unwrap(), block.to_string().as_bytes(), &mut r.revision, r.token.as_mut().unwrap()).unwrap();
+        let first = execute(&path, Some("1"), BTreeMap::new(), None, true, None).unwrap();
+        assert_eq!((first["state"]["clips"].as_array().unwrap().len(), &first["output_ms"]), (2, &json!(2000.)));
+        // Piece 1 of the reply is piece 1 of the rows. The mark stays in the file.
+        let guard = first["token"].as_str();
+        let saved = execute(&path, Some("1"), BTreeMap::new(), Some(br#"[{"speed":[1,2]}]"#), false, guard).unwrap();
+        assert_eq!(saved["state"]["clips"][1], json!({"start":2000.,"end":3000.,"speed":2.,"removed":false}));
+        let block: Value = serde_json::from_slice(&Recording::load(&path, None).unwrap().studio.encode().unwrap()).unwrap();
+        assert_eq!(block["clips"][1], json!({"start":1000.,"end":2000.,"speed":4.,"removed":true}));
     }
 
     #[test]
@@ -287,14 +391,14 @@ mod tests {
         let run = |rows: &[u8], dry, guard: Option<&str>| execute(&path, Some("1"), BTreeMap::new(), Some(rows), dry, guard);
         let rows = br#"["clean","undo",{"cut":1000},{"pin":1},{"cut":1500},{"cut":3500},
             {"remove":2},{"trim":[0,0,300]},{"speed":[1,16]},"undo","redo",
-            {"add":100},{"resize":[0,200,1400]},{"add":600},{"add":2000},{"drop_zoom":2},
-            {"aim":[0,[10,20]]},{"level":[0,4]},{"disable":[1,true]},{"zoom":[true,"Smooth",1.2]},
+            {"extract":[2500,3000]},{"restore":3},{"cut":3200},{"join":3},
             {"hide":[0,false,true]},{"visibility":[true,false,true]},{"label":128},
             {"cursor":{"show":false,"size":256,"idle":true,"effect":"Filled"}}]"#;
         let preview = run(rows, true, None).unwrap();
         let guard = preview["token"].as_str();
         let old = std::fs::read(&path).unwrap();
-        for bad in [r#"[{"cut":-1}]"#, r#"[{"trim":[0,0,0]}]"#, r#"[{"add":0},{"resize":[0,1,1]}]"#] {
+        for bad in [r#"[{"cut":-1}]"#, r#"[{"trim":[0,0,0]}]"#, r#"[{"extract":[0,5000]}]"#,
+            r#"[{"extract":[2000,1000]}]"#, r#"[{"extract":[4000,6000]}]"#, r#"[{"restore":0}]"#, r#"[{"join":1}]"#] {
             assert!(run(bad.as_bytes(), true, None).is_err());
             assert!(run(bad.as_bytes(), false, guard).is_err());
         }
@@ -313,7 +417,7 @@ mod tests {
             assert_eq!(saved["output_ms"], preview["output_ms"]);
             let player = super::super::Player::new(&Default::default(), Recording::load(&path, None).unwrap());
             let mut state: Value = serde_json::from_slice(&player.studio.encode().unwrap()).unwrap();
-            state.as_object_mut().unwrap().remove("targets");
+            for key in ["targets", "zooms", "zoom"] { state.as_object_mut().unwrap().remove(key); }
             assert_eq!(state, preview["state"], "row {end}");
             assert_eq!(player.studio.output_len(), preview["output_ms"].as_f64().unwrap());
             if end == list.len() {

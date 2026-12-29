@@ -1,5 +1,18 @@
 # 변경 사항
 
+## v0.156.0 — 2026-12-29
+
+- Edit a recording of your actions like in Premiere Pro. Shortcuts, Mouse and Agent are three rows of one clip. They are cut, trimmed and sped up together.
+- Pick a tool with V, B, R or C. Press I and O, then `'` to take a part out. What comes after moves up, so no gap stays. One Ctrl+Z brings it back.
+- Press Ctrl+R for Speed/Duration, or drag the end of a clip with R. 50% to 1600%.
+- Right-click a cut to bring back the removed part or to join the two sides. This also works after you open the file again.
+- Find Mark In, Mark Out, Extract and bigger times under the picture. Press Clean Up above the rows to speed up idle parts. What plays keeps its speed, also when it was already playing as you began to record.
+- Read bigger text in the settings, the title bar and the rows. The timeline keeps its size after each edit.
+- Zoom and the picture row are gone. Zooms saved before are not shown and stay in the file. Saved cuts and speeds play as before, and older viewers can open what you save here.
+- The last edit before Ctrl+W or the close button is always saved.
+- A file that cannot take edits opens for playing only and says why. Before, you could edit it and lost the edits when you closed.
+- In `--edit-recording`, use `extract`, `restore` and `join`. A `cut` needs 60 ms on both sides. Zoom rows are refused by name. The output is schema 2 and has no zooms.
+
 ## v0.154.0 — 2026-12-29
 
 - Open View → Settings → Force plates. Show the plates, green light, force arrows and numbers separately. Light starts off. Click a plate to see its graph.

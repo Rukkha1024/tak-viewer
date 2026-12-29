@@ -86,7 +86,7 @@ fn replay_command_synthetic() {
 {"kind":"stop","seq":2,"elapsed_ms":3000,"details":{}}
 "#;
     fs::write(dir.join("demo.jsonl"), log).unwrap();
-    fs::write(dir.join("edits.json"), r#"[{"cut":1000},{"speed":[1,2]},"undo","redo",{"add":0},{"resize":[0,100,700]},{"level":[0,3]},{"aim":[0,[10,20]]},{"disable":[0,true]}]"#).unwrap();
+    fs::write(dir.join("edits.json"), r#"[{"cut":1000},{"speed":[1,2]},"undo","redo",{"extract":[200,400]},{"restore":1},{"join":1}]"#).unwrap();
     let src = dir.join("new.tak");
     fs::write(&src, tak_core::sample_tak::sample_tak()).unwrap();
     let moved = tak_core::takm::convert(&src, None).unwrap().out;
@@ -101,7 +101,8 @@ fn replay_command_synthetic() {
     assert!(preview.status.success());
     let result: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(result["output_ms"], 2000.0);
-    assert_eq!(result["state"]["zooms"][0]["disabled"], true);
+    assert_eq!(result["state"]["clips"].as_array().unwrap().len(), 2);
+    assert!(result["state"].get("zooms").is_none());
     assert_eq!(result["files"]["old.takm"], moved.to_str().unwrap());
     assert_eq!(call(&[]).status.code(), Some(1));
     assert_eq!(fs::read_to_string(dir.join("demo.jsonl")).unwrap(), log);

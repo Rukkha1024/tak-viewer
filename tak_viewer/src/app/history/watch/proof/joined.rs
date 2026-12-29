@@ -60,7 +60,7 @@ fn watch_joined() {
     let old=args().find(|p|p.extension().is_some_and(|e|e=="jsonl"));
     for (prefix,log) in std::iter::once(("take",log)).chain(old.map(|p|("old",p))) {
         let rec=Recording::load(&log,Some(take.clone())).unwrap();
-        println!("{prefix} {} actions, {} zooms",rec.studio.actions().len(),rec.studio.zooms().len());
+        println!("{prefix} {} actions",rec.studio.actions().len());
         let mut window=offscreen::Context::new([1400,910]).unwrap();
         let outer=egui::Context::default();
         theme::install_fonts(&outer);
@@ -88,8 +88,8 @@ fn watch_joined() {
             ms
         };
         let wait=Instant::now();
-        while p.app.view().data.is_none() || p.strip.ids.len()<16 {
-            assert!(wait.elapsed().as_secs()<25,"strip {}",p.strip.ids.len());
+        while p.app.view().data.is_none() {
+            assert!(wait.elapsed().as_secs()<25);
             draw(&mut p,vec![],"");
             pause(5);
         }
@@ -102,23 +102,21 @@ fn watch_joined() {
         let button=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
         if let Some(a)=p.studio.actions().iter().find(|a|a.keys=="Ctrl+Z") {
             p.at=a.start+210.;
-            let tab=egui::pos2(1133.,157.);
+            let tab=egui::pos2(1064.,128.);
             draw(&mut p,vec![button(tab,true)],"");
             draw(&mut p,vec![button(tab,false)],"");
             draw(&mut p,vec![],"keys");
         } else {assert_eq!(prefix,"old");}
-        let head=egui::pos2(180.,702.);
-        for mode in ["play","drag","zoom"] {
+        let head=egui::pos2(260.,764.);
+        for mode in ["play","drag"] {
             let mut samples=vec![];
             p.at=0.;
             p.last=None;
             p.playing=mode=="play";
             if mode=="drag" {draw(&mut p,vec![button(head,true)],"");}
-            if mode=="zoom" && p.studio.zooms().is_empty() {p.studio.add_zoom(pick);}
             for i in 0..180 {
                 let mut events=vec![];
-                if mode=="drag" {events.push(Event::PointerMoved(egui::pos2(180.+i as f32*6.,450.)));}
-                if mode=="zoom" {p.at=pick-650.+i as f64*5.;}
+                if mode=="drag" {events.push(Event::PointerMoved(egui::pos2(260.+i as f32*6.,450.)));}
                 samples.push(draw(&mut p,events,""));
             }
             if mode=="drag" {
@@ -132,19 +130,10 @@ fn watch_joined() {
         p.studio.cut(800.);
         p.studio.remove_clip(1);
         p.studio.set_speed(1,2.);
-        p.at=pick+135.;
-        let zoom=egui::pos2(if prefix=="take" {495.} else {320.},824.);
-        draw(&mut p,vec![button(zoom,true)],"");
-        draw(&mut p,vec![button(zoom,false)],"");
-        p.at=pick+135.;
-        if let Some(a)=p.studio.actions().iter().find(|a|a.keys=="C") {
-            p.at=a.start+170.;
-            let centre=p.studio.zoom_at(p.at).centre;
-            p.studio.aim(0,Some(centre));
-        }
+        p.at=p.studio.actions().iter().find(|a|a.keys=="C").map_or(pick+135.,|a|a.start+170.);
         draw(&mut p,vec![],"");
         draw(&mut p,vec![],"edited");
-        let watch=egui::pos2(1350.,20.);
+        let watch=egui::pos2(1350.,23.);
         draw(&mut p,vec![button(watch,true)],"");
         draw(&mut p,vec![button(watch,false)],"");
         draw(&mut p,vec![],"watch");

@@ -1,276 +1,142 @@
+//! Cursor and shortcut settings on the right.
 use super::*;
 use Request as R;
+const NAMES: [&str; 2] = ["Cursor", "Shortcuts"];
 struct Panel<'a> {
     c: &'a mut Canvas,
     x: f32,
     y: f32,
+    /// False when edits cannot be kept.
+    on: bool,
 }
 impl Panel<'_> {
     fn next(&mut self, h: f32) -> Rect {
-        let r = rect(self.x, self.y, 210., h);
+        let r = rect(self.x, self.y, 268., h);
         self.y += h;
         r
     }
-    fn sub(&mut self, t: &str) {
-        let r = self.next(35.);
-        label(
-            &self.c.p,
-            r.left_center() + vec2(0., 3.),
-            Align2::LEFT_CENTER,
-            t,
-            12.,
-            DIM,
-        );
+    fn text(&self, at: Pos2, align: Align2, t: &str, z: f32, c: Color) {
+        label(&self.c.p, at, align, t, z, if self.on { c } else { OFF });
     }
-    fn switch(&mut self, t: &str, on: bool, h: R) {
-        let r = self.next(32.);
+    fn hit(&mut self, r: Rect, h: Hit) {
+        if self.on {
+            self.c.hit(r, h);
+        }
+    }
+    fn group(&mut self, t: &str) {
+        let r = self.next(42.);
+        self.text(r.left_top() + vec2(0., 26.), Align2::LEFT_CENTER, t, 16., DIM);
+    }
+    fn switch(&mut self, t: &str, count: Option<usize>, high: f32, on: bool, h: R) {
+        let r = self.next(high);
         if !self.c.p.clip_rect().intersects(r) {
             return;
         }
-        label(
-            &self.c.p.with_clip_rect(rect(r.left(), r.top(), 177., 32.)),
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            t,
-            13.,
-            INK,
-        );
-        let b = rect(r.right() - 30., r.top() + 7., 30., 18.);
-        self.c
-            .p
-            .rect_filled(b, 9., if on { rgb(0x2563eb) } else { rgb(0x39393e) });
-        self.c
-            .p
-            .circle_filled(b.center() + vec2(if on { 6. } else { -6. }, 0.), 7., WHITE);
-        self.c.hit(r, Hit::Run(h));
+        let room = if count.is_some() { 170. } else { 222. };
+        let p = self.c.p.with_clip_rect(self.c.p.clip_rect().intersect(rect(r.left(), r.top(), room, high)));
+        label(&p, r.left_center(), Align2::LEFT_CENTER, t, 16., if self.on { INK } else { OFF });
+        if let Some(n) = count {
+            self.text(r.left_center() + vec2(216., 0.), Align2::RIGHT_CENTER, &format!("×{n}"), 16., DIM);
+        }
+        let b = Rect::from_center_size(pos2(r.right() - 19., r.center().y), vec2(38., 22.));
+        self.c.p.rect_filled(b, 11., if on && self.on { BLUE } else { RAIL });
+        self.c.p.circle_filled(b.center() + vec2(if on { 8. } else { -8. }, 0.), 9., if self.on { WHITE } else { DIM });
+        self.hit(r, Hit::Run(h));
     }
     fn range(&mut self, t: &str, v: f32, a: f32, b: f32, h: Handle) {
-        let r = self.next(32.);
-        label(&self.c.p, r.left_center(), Align2::LEFT_CENTER, t, 13., INK);
-        self.c.slider(
-            rect(self.x + 72., r.top() + 5., 84., 22.),
-            (v - a) / (b - a),
-            h,
-        );
-        let o = rect(self.x + 164., r.top() + 4., 46., 24.);
-        self.c.p.rect(o, 6., rgb(0x151517), (1., LINE));
-        centre(
-            &self.c.p,
-            o,
-            format!("{v}{}", if t == "Level" { "×" } else { "" }),
-            INK,
-        );
+        let r = self.next(38.);
+        self.text(r.left_center(), Align2::LEFT_CENTER, t, 16., INK);
+        let hits = self.c.hits.len();
+        self.c.slider(rect(self.x + 96., r.top() + 8., 104., 22.), (v - a) / (b - a), 4., h);
+        if !self.on {
+            self.c.hits.truncate(hits);
+        }
+        let o = rect(self.x + 212., r.top() + 4., 56., 30.);
+        boxed(&self.c.p, o, 6., BOX, 1., LINE);
+        self.text(o.center(), Align2::CENTER_CENTER, &v.to_string(), 16., INK);
     }
     fn choices(&mut self, items: &[(&str, bool, R)]) {
-        let r = self.next(32.);
-        self.c.p.rect(r, 8., rgb(0x151517), (1., LINE));
-        let w = 206. / items.len() as f32;
+        let r = self.next(34.);
+        boxed(&self.c.p, r, 8., BOX, 1., LINE);
+        let w = (r.width() - 6.) / items.len() as f32;
         for (i, &(t, on, h)) in items.iter().enumerate() {
-            self.c.button(
-                rect(self.x + 2. + w * i as f32, r.top() + 3., w, 26.),
-                t,
-                Hit::Run(h),
-                on,
-            );
+            let a = rect(r.left() + 3. + w * i as f32, r.top() + 3., w, 28.);
+            if self.on {
+                self.c.button(a, t, 16., Hit::Run(h), on.then_some(ON));
+            } else {
+                self.text(a.center(), Align2::CENTER_CENTER, t, 16., OFF);
+            }
         }
-    }
-    fn wide(&mut self, t: &str, h: Hit) {
-        self.y += 8.;
-        let r = self.next(30.);
-        self.c.p.rect(r, 7., rgb(0x151517), (1., LINE));
-        self.c.button(r, t, h, false);
     }
 }
 impl Editor {
-    pub fn needs_pad(&self, s: &Studio) -> bool {
-        !self.watch && self.tab == 1 && self.selected_zoom(s).is_some_and(|i| s.zooms()[i].aim.is_some())
-    }
-    pub(super) fn selected_zoom(&self, s: &Studio) -> Option<usize> {
-        match self.selected {
-            Some(Item::Zoom(i)) if i < s.zooms().len() => Some(i),
-            _ => None,
-        }
-    }
     pub(super) fn settings(&mut self, c: &mut Canvas, r: Rect, f: &Frame<'_>) {
-        let s = f.studio;
-        let names = ["Cursor", "Zoom", "Shortcuts"];
-        let x = r.left() + 59.;
-        let top = r.top() + 13.;
-        line(
-            &c.p,
-            r.left_top() + vec2(47., 0.),
-            r.left_bottom() + vec2(47., 0.),
-            1.,
-            LINE,
-        );
-        for (i, t) in names.iter().enumerate() {
-            let a = rect(r.left() + 7., r.top() + 9. + 39. * i as f32, 33., 33.);
-            c.button(a, "", Hit::Tab(i), self.tab == i);
-            icon(&c.p, a.center(), t, if self.tab == i { WHITE } else { DIM });
+        let s = &*f.studio;
+        line(&c.p, r.left_top() + vec2(56.5, 1.), r.left_bottom() + vec2(56.5, -1.), 1., LINE);
+        for (i, t) in NAMES.iter().enumerate() {
+            let a = rect(r.left() + 8., r.top() + 8. + 46. * i as f32, 40., 40.);
+            let on = self.tab == i;
+            c.face(a, 7., on.then_some(ON));
+            icon(&c.p, a.center(), t, 20., if on { WHITE } else { DIM });
+            c.hit(a, Hit::Tab(i));
+            c.tip(Side::Below(a), a, *t);
         }
-        let area = rect(x - 4., r.top() + 3., 225., r.height() - 6.);
+        let area = Rect::from_min_max(r.min + vec2(58., 3.), pos2(r.right() - 3., (r.bottom() - 3.).max(r.top() + 3.)));
         self.panel_area = Some(area);
         let old = c.p.clone();
-        c.p = c.p.with_clip_rect(area);
-        let mut p = Panel {
-            c,
-            x,
-            y: top - self.panel,
-        };
-        let sel = self.selected_zoom(s);
-        let head = p.next(26.);
-        label(
-            &p.c.p,
-            head.left_center(),
-            Align2::LEFT_CENTER,
-            if self.tab == 1 && sel.is_some() {
-                "Selected zoom"
+        c.p = c.p.with_clip_rect(area.intersect(old.clip_rect()));
+        let top = r.top() - self.panel;
+        let mut p = Panel { c, x: r.left() + 72., y: top + 56., on: f.editable };
+        title(&p.c.p, pos2(p.x, top + 29.), NAMES[self.tab], 18., INK);
+        let reset = rect(r.left() + 272., top + 13., 68., 32.);
+        boxed(&p.c.p, reset, 7., BOX, 1., LINE);
+        if p.on {
+            p.c.button(reset, "Reset", 16., Hit::Reset, None);
+        } else {
+            p.text(reset.center(), Align2::CENTER_CENTER, "Reset", 16., OFF);
+        }
+        if self.tab == 0 {
+            let a = s.cursor;
+            p.switch("Show cursor", None, 38., a.show, R::Cursor(Cursor { show: !a.show, ..a }));
+            p.range("Size", a.size, 14., 56., Handle::Size);
+            p.switch("Hide if it is not moving", None, 38., a.idle, R::Cursor(Cursor { idle: !a.idle, ..a }));
+            p.group("Click effect");
+            p.choices(&[("None", Effect::None), ("Ring", Effect::Ring), ("Filled", Effect::Filled)]
+                .map(|(t, e)| (t, e == a.effect, R::Cursor(Cursor { effect: e, ..a }))));
+            if f.estimated {
+                p.group("Cursor position is estimated.");
+            }
+        } else {
+            let (k, m) = s.visibility();
+            let o = s.singles;
+            p.switch("Show shortcuts", None, 38., k, R::Visibility(!k, o, m));
+            p.switch("Show single key shortcuts", None, 38., o, R::Visibility(k, !o, m));
+            p.switch("Show mouse actions", None, 38., m, R::Visibility(k, o, !m));
+            p.range("Label size", s.label_size, 12., 40., Handle::Label);
+            if s.key_groups.is_empty() {
+                p.group("No shortcuts were used in this recording.");
             } else {
-                names[self.tab]
-            },
-            13.,
-            INK,
-        );
-        let reset = rect(x + 154., head.top(), 56., 26.);
-        p.c.p.rect(reset, 6., rgb(0x151517), (1., LINE));
-        p.c.button(reset, "Reset", Hit::Reset, false);
-        p.y += 10.;
-        match self.tab {
-            0 => {
-                let a = s.cursor;
-                p.switch(
-                    "Show cursor",
-                    a.show,
-                    R::Cursor(Cursor { show: !a.show, ..a }),
-                );
-                p.range("Size", a.size, 14., 56., Handle::Size);
-                p.switch(
-                    "Hide if it is not moving",
-                    a.idle,
-                    R::Cursor(Cursor { idle: !a.idle, ..a }),
-                );
-                p.sub("Click effect");
-                p.choices(
-                    &[
-                        ("None", Effect::None),
-                        ("Ring", Effect::Ring),
-                        ("Filled", Effect::Filled),
-                    ]
-                    .map(|(t, e)| (t, e == a.effect, R::Cursor(Cursor { effect: e, ..a }))),
-                );
-                if f.estimated {
-                    p.sub("Cursor position is estimated.");
-                }
-            }
-            1 => {
-                let (on, m, l) = s.zoom_settings();
-                if let Some(i) = sel {
-                    let z = s.zooms()[i];
-                    let level = z.level.unwrap_or(l);
-                    p.sub("Zoom mode");
-                    p.choices(&[
-                        ("Follow clicks", z.aim.is_none(), R::Aim(i, None)),
-                        (
-                            "Fixed area",
-                            z.aim.is_some(),
-                            R::Aim(i, z.aim.or_else(|| Some(s.size().map(|v| v / 2.)))),
-                        ),
-                    ]);
-                    p.y += 8.;
-                    p.range("Level", level as f32, 1.2, 4., Handle::Level(sel));
-                    if let Some(at) = z.aim {
-                        p.sub("Drag the frame to the place to show");
-                        let a = p.next(122.);
-                        p.c.p.rect_filled(a, 5., Color::BLACK);
-                        if let Some(pic) = f.picture {
-                            p.c.p.image(pic.id, a, pic.pad.unwrap_or_else(|| pic.uv()), WHITE);
-                        }
-                        let m = Mapping {
-                            area: a,
-                            view: View {
-                                scale: 1.,
-                                centre: s.size().map(|v| v / 2.),
-                            },
-                            size: s.size(),
-                        };
-                        let size = a.size() / level as f32;
-                        let b =
-                            Rect::from_center_size(a.shrink2(size / 2.).clamp(m.screen(at)), size);
-                        for region in [
-                            Rect::from_min_max(a.min, pos2(a.right(), b.top())),
-                            Rect::from_min_max(pos2(a.left(), b.bottom()), a.max),
-                            rect(a.left(), b.top(), b.left() - a.left(), b.height()),
-                            rect(b.right(), b.top(), a.right() - b.right(), b.height()),
-                        ] {
-                            p.c.p.rect_filled(region, 0., Color::from_black_alpha(165));
-                        }
-                        p.c.p.rect_stroke(b, 0., (1., WHITE));
-                        p.c.hit(a, Hit::Slide(Handle::Pad(i)));
+                p.group("Used in this recording");
+                let y = p.y;
+                let first = ((area.top() - y) / 34.).max(0.) as usize;
+                p.y += first as f32 * 34.;
+                for (n, group) in s.key_groups.iter().enumerate().skip(first) {
+                    if p.y > area.bottom() {
+                        break;
                     }
-                    p.wide(
-                        if z.disabled {
-                            "Enable zoom"
-                        } else {
-                            "Disable zoom"
-                        },
-                        Hit::Run(R::Disable(i, !z.disabled)),
-                    );
-                    p.wide("Remove zoom", Hit::Delete);
-                } else {
-                    p.switch("Zoom in on clicks", on, R::Zoom(!on, m, l));
-                    p.range("Level", l as f32, 1.2, 4., Handle::Level(None));
-                    p.sub("Zoom animation");
-                    p.choices(
-                        &[("Focused", Motion::Focused), ("Smooth", Motion::Smooth)]
-                            .map(|(t, v)| (t, m == v, R::Zoom(on, v, l))),
-                    );
+                    let i = group[0];
+                    let on = s.key_shown[n];
+                    p.switch(&s.actions()[i].keys, Some(group.len()), 34., on, R::Hide(i, true, on));
                 }
-            }
-            _ => {
-                let (k, m) = s.visibility();
-                let o = s.singles;
-                p.switch("Show shortcuts", k, R::Visibility(!k, o, m));
-                p.switch("Show single key shortcuts", o, R::Visibility(k, !o, m));
-                p.switch("Show mouse actions", m, R::Visibility(k, o, !m));
-                p.range("Label size", s.label_size, 12., 40., Handle::Label);
-                if s.key_groups.is_empty() {
-                    p.sub("No shortcuts were used in this recording.");
-                } else {
-                    p.sub("Used in this recording");
-                    let y = p.y;
-                    let first = ((area.top() - y) / 32.) as usize;
-                    p.y += first as f32 * 32.;
-                    for group in s.key_groups.iter().skip(first) {
-                        if p.y > area.bottom() {
-                            break;
-                        }
-                        let i = group[0];
-                        let on = group.iter().any(|&j| !s.hidden(j));
-                        p.switch(
-                            &format!("{}  × {}", s.actions()[i].keys, group.len()),
-                            on,
-                            R::Hide(i, true, on),
-                        );
-                    }
-                    p.y = y + s.key_groups.len() as f32 * 32.;
-                }
+                p.y = y + s.key_groups.len() as f32 * 34.;
             }
         }
         self.extent = (p.y + self.panel + 12. - r.bottom()).max(0.);
         if self.extent > 0. {
-            let h = area.height();
+            let h = area.height().max(1.);
             let a = rect(area.right() - 6., area.top(), 6., h);
-            let thumb = (h * h / (h + self.extent)).max(15.);
-            p.c.p.rect_filled(
-                rect(
-                    a.left(),
-                    a.top() + (h - thumb) * self.panel / self.extent,
-                    6.,
-                    thumb,
-                ),
-                3.,
-                rgb(0x39393e),
-            );
+            let thumb = (h * h / (h + self.extent)).max(15.).min(h);
+            p.c.p.rect_filled(rect(a.left(), a.top() + (h - thumb) * self.panel / self.extent, 6., thumb), 3., ON);
             p.c.hit(a, Hit::Slide(Handle::Panel));
         }
         if self.panel > self.extent {

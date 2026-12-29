@@ -17,7 +17,7 @@ pub const RECORDING_RECENT: &str = "녹화가 방금 끊겨 편집을 저장하�
 #[cfg(test)]
 pub(crate) use in_use::used;
 pub use edits::{EditBlock, OTHER_WINDOW, RECORDING_CHANGED, read_edits, read_edits_at, write_edits, write_edits_after};
-pub use edits::{command_reader, read_edits_checked, write_edits_checked};
+pub use edits::{command_reader, read_edits_checked, write_edits_checked, can_write_edits};
 
 const PART: usize = 1 << 20;
 const PACKED: usize = 120 << 10; // Fits Python's default CSV field limit.

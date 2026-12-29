@@ -148,7 +148,7 @@ Use `tak_viewer --activity-numbers FILE [--static STATIC] [--skeleton NAME_OR_UI
 
 Use `--joint-bar-scale auto` for one step per take or pass 100, 200, 400, 800 or 1600 degrees/s to compare takes. Default 800. With `--screenshot` or `--capture` this turns on Joint Bars. Read `jointBarScale` for the choice and `jointBarStep` for the actual full bar. Speed values stay the same.
 
-`tak_viewer --watch-actions LOG_OR_TAKM [--recording N]` opens a recording in its own window. Cuts, speeds, zooms and hidden shortcuts are kept in the TAKM. Markers never change. Space plays or pauses. Left and Right step between actions. Pick a replacement take if the original moved.
+`tak_viewer --watch-actions LOG_OR_TAKM [--recording N]` opens a recording in its own window. It works like the Premiere timeline: tools V, B, R and C, In and Out with I and O, Extract with ', Speed/Duration with Ctrl+R. All keys. Cuts, speeds and hidden shortcuts are kept in the TAKM. Markers never change. Pick a replacement take if the original moved.
 
 - `--action-log-demo TAKE OUT_DIR` runs a headless recording through viewer controls. Moves one frame, picks a marker, assigns one label in memory, undoes/redoes, saves captures, orbits and stops. Saves the checked menu PNG in `OUT_DIR`. Use a take with editable marker data and two distinct labels. [Action log outputs](../docs/cli-outputs.md#action-log)
 
@@ -487,10 +487,13 @@ Wait for recording to end before saving. You can preview while recording. After 
 
 Read the newest edit state with `tak_viewer --edit-recording FILE.takm`. Select `--recording N` for both preview and save. Preview `--from EDITS.json --dry-run`, then replace `--dry-run` with `--if-edit TOKEN` to save once. Copy `token` from the preview. It checks the recording and saved edits before the change. It does not check the requested rows. Check `output_ms` and `state.clips` in the save reply. After refusal, read again, preview again and check the new clips before saving. Logs support read and preview only. For moved sources add `--relink OLD NEW` per exact logged path to either this command or `--watch-actions`. Links last one run.
 
-Use a JSON array such as `[{"cut":1000},{"speed":[1,2]},"undo","redo"]`. Recorded milliseconds, zero-based indices after each row. Invalid or unchanged row cancels all. Undo covers clips, zoom ranges and hidden shortcuts, as in the player. Use these row forms.
+Use a JSON array such as `[{"cut":1000},{"speed":[1,2]},"undo","redo"]`. Recorded milliseconds, zero-based indices after each row. Invalid or unchanged row cancels all. Undo covers clips and hidden shortcuts, as in the player. Use these row forms.
 
-- `{"remove":1}`, `{"pin":1}` (boundary), `{"trim":[0,0,900]}`, `"clean"`. Speed 0.5 to 16. Trim at least 300 ms.
-- `{"add":500}`, `{"resize":[0,200,900]}`, `{"aim":[0,[100,80]]}`, `{"level":[0,2]}`, `{"disable":[0,true]}`, `{"drop_zoom":0}`. Use null for automatic aim or level. Global `{"zoom":[true,"Smooth",2]}` takes Smooth or Focused and level 1.2 to 4.
+- `{"cut":1000}` needs 60 ms on both sides. Shorter pieces that a file already holds still play.
+- `{"extract":[8000,11000]}` takes out recorded time and closes up, over any number of pieces. A rest under 60 ms beside it goes too. One piece always stays.
+- `{"remove":1}`, `{"trim":[0,0,900]}`, `"clean"`. Speed 0.5 to 16. Trim leaves at least 300 ms, or the length of a piece that is shorter already.
+- `{"restore":1}` brings back the time removed before piece 1, `{"join":1}` drops a cut there with nothing missing and one speed. The number of pieces = the end of the recording. `{"pin":1}` does whichever applies, also between two speeds.
+- Zoom rows (`add`, `resize`, `aim`, `level`, `disable`, `drop_zoom`, `zoom`) are gone. Zooms saved earlier stay in the file and are not shown.
 - `{"hide":[0,false,true]}` takes action index, all matching shortcuts, hidden. `{"visibility":[true,false,true]}` sets shortcuts, single keys, mouse. State reports shortcuts, mouse, single keys. `{"label":20}` sets size. `{"cursor":{"show":true,"size":32,"idle":false,"effect":"Ring"}}` takes None, Ring or Filled.
 
 Send `--start-recording`, `--stop-recording` or `--restore-recording N` with `tak_viewer --send PID` to an `--only` window. Stop only a recording started by command. Check `--state` for recording.on, converting, closing, restoring, deleted and the refreshed recordings list. Acceptance precedes disk completion. Restore only while this window holds the deleted row for the active file. Permanent command removal cannot be undone.
@@ -507,7 +510,7 @@ tak_viewer.exe --remove-recording FILE.takm N[,N…] [--dry-run] [--json]
 
 The oldest recording is 1 and every recording keeps its number. Omit `--recording` for the newest. Before the numbers were fixed, 1 meant the newest.
 
-Remove recordings for good with `--remove-recording`. Their cuts, zooms and hidden shortcuts go too. Markers, Comments, Progress, other recordings and all numbers stay. Try `--dry-run` first, nothing brings a recording back. In the window use × in the `Recordings N` list, which has Undo. Close its replay window before. Copies of the file keep the recording.
+Remove recordings for good with `--remove-recording`. Their cuts and hidden shortcuts go too. Markers, Comments, Progress, other recordings and all numbers stay. Try `--dry-run` first, nothing brings a recording back. In the window use × in the `Recordings N` list, which has Undo. Close its replay window before. Copies of the file keep the recording.
 
  Read one [action log](../docs/cli-outputs.md#action-log) without opening a window or writing files. Rows show elapsed minutes, seconds and tenths, who ran the action, how and what happened. JSON keeps the original fields. Format 1 gives unknown sources even when keys were down. A cut last line gives a warning.
 

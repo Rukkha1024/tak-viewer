@@ -395,15 +395,12 @@ fn recording_caption_targets() {
     assert_eq!(captions(&old.studio),captions(&new.studio));
     assert!(new.studio.actions().iter().any(|a|a.caption=="Smooth the track" && a.target.is_some()));
     assert_eq!(old.studio.clips(),new.studio.clips());
-    assert_eq!(old.studio.zooms(),new.studio.zooms());
-    for t in (0..60000).step_by(50) { assert_eq!(old.studio.zoom_at(t as f64),new.studio.zoom_at(t as f64)); }
     assert_eq!(old.storage,NOT_KEPT);
     let open = || Player::new(&ctx,Recording::load(&path,None).unwrap());
     let mut p = open();
     let key = p.studio.actions().iter().position(|a|a.keys=="Ctrl+S").unwrap();
     assert!(p.studio.hide_key(key,true));
     assert!(p.studio.trim(0,0.,40000.));
-    assert!(p.studio.zooms().iter().any(|z|z.start<40000. && z.end>40000.));
     let encoded:Value = serde_json::from_slice(&p.studio.encode().unwrap()).unwrap();
     assert_eq!(encoded["hidden"],json!([seq+8]));
     p.dirty=Some(0.);
@@ -465,7 +462,7 @@ fn recording_cut_minute() {
     assert_eq!(path,dir.join("a.takm"));
     let open = || Player::new(&ctx,Recording::load(&path,None).unwrap());
     let mut p = open();
-    let id = p.id.clone().unwrap();
+    let id = Recording::load(&path,None).unwrap().id.unwrap();
     let bytes = || tak_core::takm::actions::read(&path,&id).unwrap();
     let original = bytes();
     let full = p.studio.length();

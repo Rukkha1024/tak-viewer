@@ -6,13 +6,14 @@ use crate::model::camera::Preset;
 
 // winit can send CursorLeft followed by a captured move outside. A bare
 // CursorLeft also makes egui-winit drop button releases until the next move.
-pub(in crate::app) fn cancel_lost_drag(ctx: &egui::Context, raw: &egui::RawInput) {
+// `primary`: also for the left button.
+pub(in crate::app) fn cancel_lost_drag(ctx: &egui::Context, raw: &egui::RawInput, primary: bool) {
     use egui::{Event, PointerButton as Button};
     let blur = !raw.focused || raw.events.contains(&Event::WindowFocused(false));
     let gone = raw.events.iter().rposition(|e| matches!(e, Event::PointerGone));
     let lost = ctx.input(|i| {
         let p = &i.pointer;
-        if !p.secondary_down() && !p.middle_down() && !(cfg!(target_os = "macos") && p.primary_down()) { return false; }
+        if !p.secondary_down() && !p.middle_down() && !(primary && p.primary_down()) { return false; }
         if blur { return true; }
         if gone.is_none() && p.latest_pos().is_some() { return false; }
         let screen = raw.screen_rect.unwrap_or(i.screen_rect);

@@ -114,10 +114,10 @@ fn last_removed_click() {
             "fields":["seq","ms","x","y","buttons"],"samples":[[2,4000,150,100,1],[3,4100,150,100,0]]}}),
         json!({"kind":"stop","seq":4,"elapsed_ms":5000,"details":{}})
     ]);
-    assert!(p.fitted_pointer(4450,false).unwrap().click.is_some());
-    assert!(p.studio.cut(3400.) && p.studio.cut(4400.) && p.studio.set_removed(1,true));
-    assert!(p.fitted_pointer(4000,false).is_none());
-    assert!(p.fitted_pointer(4450,false).unwrap().click.is_none());
+    assert!(p.fitted_pointer(4450.,false).unwrap().click.is_some());
+    assert!(p.studio.extract(3400.,4400.));
+    assert!(p.fitted_pointer(4000.,false).is_none());
+    assert!(p.fitted_pointer(4450.,false).unwrap().click.is_none());
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn last_resize() {
             "fields":["seq","ms","x","y","buttons"],"samples":[[4,200,150,100,1]]}}),
         json!({"kind":"stop","seq":5,"elapsed_ms":500,"details":{}})
     ]);
-    let pointer = p.fitted_pointer(200,false).unwrap();
+    let pointer = p.fitted_pointer(200.,false).unwrap();
     assert_eq!(pointer.at,[300.,200.]);
     assert_eq!(pointer.click.unwrap().0,pointer.at);
 }

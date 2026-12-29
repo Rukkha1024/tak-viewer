@@ -762,7 +762,7 @@ impl eframe::App for TakViewerApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        input::scene_modes::cancel_lost_drag(ctx, raw);
+        input::scene_modes::cancel_lost_drag(ctx, raw, cfg!(target_os = "macos"));
         self.desktop_hover.native_input(ctx, raw);
         self.layout_strip.wheel.route(ctx, raw);
         #[cfg(any(windows, test))]

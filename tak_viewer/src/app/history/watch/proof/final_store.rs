@@ -433,7 +433,7 @@ fn fs_growth() {
     let grew = std::fs::metadata(&path).unwrap().len() - before;
     println!("{n} frames, {} stored bytes per minute, full after {:.1} hours", grew * 2, (60 << 20) as f64 / (grew * 2) as f64 / 60.);
     let mut p = Player::new(&c, Recording::load(&path, None).unwrap());
-    println!("{} actions, {} zooms", p.studio.actions().len(), p.studio.zooms().len());
+    println!("{} actions", p.studio.actions().len());
     let size = std::fs::metadata(&path).unwrap().len();
     for k in 0..20 { assert!(p.studio.cut(500. + k as f64 * 700.)); p.dirty = Some(0.); p.save(); }
     p.finish();
@@ -516,7 +516,7 @@ fn fs_progress_after_a_cut() {
     assert!(bad.is_empty(), "Progress refused: {bad:?}");
 }
 
-fn replay_sample(root: &Path, archive: bool) -> PathBuf {
+pub(super) fn replay_sample(root: &Path, archive: bool) -> PathBuf {
     use std::fs;
     let mut raw = Vec::new();
     takm::write(&mut raw, &tak_core::sample_tak::sample_tak(), "demo.tak", "test").unwrap();
@@ -646,7 +646,7 @@ fn recording_snapshot_close_key() {
             input.events.push(egui::Event::Key { key:egui::Key::W, physical_key:None,
                 pressed:true, repeat:false, modifiers:input.modifiers });
         }
-        let out = ctx.run(input, |c| player.close_input(c));
+        let out = ctx.run(input, |c| { player.present(c, None); player.close_input(c); });
         let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert_eq!(cmds.iter().filter(|c| matches!(c,egui::ViewportCommand::CancelClose)).count(), usize::from(first));
         assert!(!cmds.iter().any(|c| matches!(c,egui::ViewportCommand::Close)));
@@ -813,7 +813,7 @@ fn fs_replay_window_cannot_save() {
                     input.events.push(egui::Event::Key { key:egui::Key::W, physical_key:None,
                         pressed:true, repeat:false, modifiers:input.modifiers });
                 } else { input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close); }
-                let out = egui::Context::default().run(input, |ctx| a.close_input(ctx));
+                let out = egui::Context::default().run(input, |ctx| { a.present(ctx, None); a.close_input(ctx); });
                 let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
                 assert_eq!(cmds.iter().any(|c|matches!(c,egui::ViewportCommand::CancelClose)), first, "{case}");
                 if *keyboard && !first { assert!(cmds.iter().any(|c|matches!(c,egui::ViewportCommand::Close))); }

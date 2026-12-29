@@ -1,16 +1,12 @@
 //! Private replay context. The window owns the registered texture until shutdown.
-use crate::model::action_studio::{Studio, View};
 use eframe::{
-    egui::{self, pos2, vec2, Rect, Vec2},
+    egui::{self, vec2, Rect, Vec2},
     egui_glow,
     glow::{self, HasContext},
 };
 use std::sync::Arc;
 
-// A stationary camera still needs a new scene at every timestamp.
-fn frame(ctx: &egui::Context, raw: egui::RawInput, still: bool, outer: &egui::Context,
-         mut draw: impl FnMut(&egui::Context)) -> egui::FullOutput {
-    if !still { outer.request_repaint(); }
+fn frame(ctx: &egui::Context, raw: egui::RawInput, mut draw: impl FnMut(&egui::Context)) -> egui::FullOutput {
     ctx.run(raw, |c| {
         draw(c);
         crate::anatomy::retire_gpu(c);
@@ -18,11 +14,11 @@ fn frame(ctx: &egui::Context, raw: egui::RawInput, still: bool, outer: &egui::Co
 }
 
 #[test]
-fn replay_stationary_camera_refreshes_scene() {
+fn replay_refreshes_scene_every_frame() {
     let ctx = egui::Context::default();
-    for (still, color) in [(false, egui::Color32::RED), (true, egui::Color32::GREEN)] {
-        let out = frame(&ctx, Default::default(), still, &ctx, |c| {
-            c.debug_painter().circle_filled(pos2(20.,20.), 5., color);
+    for color in [egui::Color32::RED, egui::Color32::GREEN] {
+        let out = frame(&ctx, Default::default(), |c| {
+            c.debug_painter().circle_filled(egui::pos2(20.,20.), 5., color);
         });
         assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Circle(c) if c.fill==color)));
     }
@@ -37,12 +33,7 @@ pub(super) struct Picture {
     texture: egui::TextureId,
     size: [u32; 2],
     start: std::time::Instant,
-    last: Option<View>,
-    pub studio: Studio,
     logical: Vec2,
-    pub editor: bool,
-    pub overview: bool,
-    pub pad: Option<Rect>,
 }
 
 impl Picture {
@@ -83,54 +74,18 @@ impl Picture {
             texture: register(color),
             size: [0; 2],
             start: std::time::Instant::now(),
-            last: None,
-            studio: Studio::new(vec![], 2000., [1.; 2]),
             logical: Vec2::ZERO,
-            editor: false,
-            overview: false,
-            pad: None,
         })
     }
 
-    pub fn view(&mut self, inner: &serde_json::Value, at: f64) -> View {
-        let dim = |i: usize, fallback: f64| {
-            inner[i].as_f64().filter(|v| *v > 0.).unwrap_or(fallback) as f32
-        };
-        let size = vec2(dim(2, 1200.), dim(3, 760.));
-        if size != self.logical {
-            self.logical = size;
-            self.studio = Studio::new(vec![], 2000., [size.x as f64, size.y as f64]);
-            self.studio.add_zoom(200.);
-        }
-        self.studio.zoom_at(at)
-    }
-
-    pub fn paint(
-        &mut self,
-        outer: &egui::Context,
-        view: View,
-        anatomy: bool,
-        draw: impl FnMut(&egui::Context),
-    ) -> Result<(), String> {
+    /// Draw one moment. `inner` is the window rectangle that the recording holds for it.
+    pub fn paint(&mut self, inner: &serde_json::Value, draw: impl FnMut(&egui::Context)) -> Result<(), String> {
         let _state = State::save(&self.gl);
-        let size = self.logical;
-        let still = self.last == Some(view);
-        self.last = Some(view);
-        let scale = if still && !anatomy {
-            view.scale as f32
-        } else {
-            1.
-        };
+        let side = |i: usize, fallback: f64| inner[i].as_f64().filter(|v| *v > 0.).unwrap_or(fallback) as f32;
+        let size = vec2(side(2, 1200.), side(3, 760.));
+        self.logical = size;
         // Density and allocation depend only on the recorded window.
-        let scale = if self.editor {
-            2.5_f32.min((4096. / size.max_elem()).max(1.))
-        } else { scale };
-        let region = crop(size, view);
-        let origin = if !self.editor && scale > 1. {
-            region.min
-        } else {
-            egui::Pos2::ZERO
-        };
+        let scale = 2.5_f32.min((4096. / size.max_elem()).max(1.));
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
             time: Some(self.start.elapsed().as_secs_f64()),
@@ -140,18 +95,7 @@ impl Picture {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(scale / self.ctx.zoom_factor());
-        let pixels = if self.editor { size * scale } else { size };
-        let mut target = [pixels.x.round() as u32, pixels.y.round() as u32];
-        // Reserve a narrow strip below the picture for the fixed-area pad.
-        let small = (224. / pixels.x).min(124. / pixels.y).min(1.);
-        let extra = (pixels.y * small).ceil() as u32;
-        if self.editor {
-            target[1] += extra;
-            self.pad = Some(Rect {
-                min: pos2(0., extra as f32 / target[1] as f32),
-                max: pos2(small, 0.),
-            });
-        }
+        let target = [size.x * scale, size.y * scale].map(|n| n.round() as u32);
         let gl = &self.gl;
         // SAFETY: same context as new. State restores both framebuffer bindings on early return.
         unsafe {
@@ -191,64 +135,18 @@ impl Picture {
                 self.size = target;
             }
             gl.disable(glow::FRAMEBUFFER_SRGB);
-            if self.editor {
-                gl.enable(glow::SCISSOR_TEST);
-                let min = region.min * scale;
-                let max = region.max * scale;
-                gl.scissor(min.x.floor() as i32 - 2, target[1] as i32 - max.y.ceil() as i32 - 2,
-                    (max.x-min.x).ceil() as i32 + 5, (max.y-min.y).ceil() as i32 + 5);
-            } else { gl.disable(glow::SCISSOR_TEST); }
+            gl.disable(glow::SCISSOR_TEST);
             gl.clear_color(0., 0., 0., 1.);
             gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.disable(glow::SCISSOR_TEST);
         }
-        let out = frame(&self.ctx, raw, still, outer, draw);
-        let mut shapes = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        if self.editor {
-            let visible = region.expand(2. / scale).intersect(Rect::from_min_size(egui::Pos2::ZERO,size));
-            let n = shapes.len();
-            if self.overview {
-                let offset = vec2(0., pixels.y.round()/scale);
-                let map = |r: Rect| Rect::from_min_max(r.min * small + offset, r.max * small + offset);
-                for i in 0..n {
-                    let mut tile = shapes[i].clone();
-                    tile.clip_rect = map(tile.clip_rect.intersect(Rect::from_min_size(egui::Pos2::ZERO,size)));
-                    match &mut tile.primitive {
-                        egui::epaint::Primitive::Mesh(m) => for v in &mut m.vertices { v.pos = v.pos * small + offset; },
-                        egui::epaint::Primitive::Callback(c) => c.rect = map(c.rect),
-                    }
-                    shapes.push(tile);
-                }
-            }
-            for s in &mut shapes[..n] { s.clip_rect = s.clip_rect.intersect(visible); }
-            shapes.retain(|s| s.clip_rect.is_positive());
-        }
-        if !self.editor && scale > 1. {
-            for s in &mut shapes {
-                s.clip_rect = s.clip_rect.translate(-origin.to_vec2());
-                match &mut s.primitive {
-                    egui::epaint::Primitive::Mesh(m) => m.translate(-origin.to_vec2()),
-                    egui::epaint::Primitive::Callback(c) => {
-                        c.rect = c.rect.translate(-origin.to_vec2())
-                    }
-                }
-            }
-        }
+        let out = frame(&self.ctx, raw, draw);
+        let shapes = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.painter.paint_and_update_textures(
             target,
             out.pixels_per_point,
             &shapes,
             &out.textures_delta,
         );
-        let uv = if scale > 1. {
-            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.))
-        } else {
-            Rect::from_min_max(
-                (region.min.to_vec2() / size).to_pos2(),
-                (region.max.to_vec2() / size).to_pos2(),
-            )
-        };
-        if !self.editor { show(outer, size, self.texture, uv); }
         Ok(())
     }
     pub fn size(&self) -> [f64; 2] { [self.logical.x as f64, self.logical.y as f64] }
@@ -260,25 +158,6 @@ impl Picture {
             self.gl.delete_framebuffer(self.target);
         }
     }
-}
-
-fn crop(size: Vec2, view: View) -> Rect {
-    Rect::from_center_size(
-        pos2(view.centre[0] as f32, view.centre[1] as f32),
-        size / view.scale as f32,
-    )
-}
-
-fn show(ctx: &egui::Context, size: Vec2, id: egui::TextureId, uv: Rect) {
-    let area = ctx.available_rect();
-    let rect = Rect::from_center_size(area.center(), size * (area.size() / size).min_elem());
-    let flipped = Rect {
-        min: pos2(uv.left(), 1. - uv.top()),
-        max: pos2(uv.right(), 1. - uv.bottom()),
-    };
-    ctx.layer_painter(egui::LayerId::background())
-        .with_clip_rect(area)
-        .image(id, rect, flipped, egui::Color32::WHITE);
 }
 
 struct State {

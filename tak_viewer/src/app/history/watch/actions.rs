@@ -121,6 +121,7 @@ pub(super) fn build(film:&mut Timeline, files:&BTreeMap<String,PathBuf>, edits:&
     let mut actions:Vec<Action> = vec![];
     let mut active = BTreeMap::new();
     let mut spans = Vec::new();
+    let mut playing = BTreeMap::new();
     let mut targets = BTreeMap::new();
     let mut scenes = BTreeMap::new();
     let mut cache = BTreeMap::new();
@@ -138,11 +139,17 @@ pub(super) fn build(film:&mut Timeline, files:&BTreeMap<String,PathBuf>, edits:&
         let kind = row["kind"].as_str().unwrap_or("");
         let stamp = *ms as f64;
         let gesture = d["gesture"].as_u64().unwrap_or(0);
+        // Playing time is no idle time, whoever started it.
+        match kind {
+            "playback_start" => { playing.insert(gesture,stamp); }
+            "playback_end" => if let Some(from)=playing.remove(&gesture) { spans.push((from,stamp)); },
+            _ => {}
+        }
         if let Some(base) = kind.strip_suffix("_end") {
             if let Some(i) = active.remove(&(base.to_owned(),gesture)) {
                 let a:&mut Action = &mut actions[i];
-                // Playback has its own spans. The key press is over at once.
-                if base=="playback" { spans.push((a.start,stamp)); } else { a.length = stamp-a.start; }
+                // The key press of a playback is over at once.
+                if base!="playback" { a.length = stamp-a.start; }
                 if base=="camera" { a.caption=camera(d).into(); }
             }
             continue;
@@ -187,9 +194,9 @@ pub(super) fn build(film:&mut Timeline, files:&BTreeMap<String,PathBuf>, edits:&
     }
     for ((base,_),i) in active {
         let a = &mut actions[i];
-        if base=="playback" { spans.push((a.start,film.duration as f64)); }
-        else { a.length = film.duration as f64-a.start; }
+        if base!="playback" { a.length = film.duration as f64-a.start; }
     }
+    spans.extend(playing.into_values().map(|from| (from,film.duration as f64)));
     film.project_old(&targets,&scenes);
     Studio::with_playback(actions,film.duration as f64,size,spans)
 }

@@ -1,486 +1,408 @@
+//! Keys, pointer and wheel of one frame, in the order they came.
 use super::*;
 use Request as R;
+
+/// A drag starts after this many points.
+const SLACK: f32 = 3.;
 impl Editor {
-    pub(super) fn time(&self, x: f32, s: &Studio) -> f64 {
-        let a = self.track.unwrap();
-        s.recorded_at(
-            s.output_len() * ((x - a.left() + self.scroll) / (a.width() * self.scale)) as f64,
-        )
-    }
-    pub(super) fn popup(&self, c: &mut Canvas, r: Rect, m: Menu, pos: Pos2, f: &Frame<'_>) {
-        let s = f.studio;
-        let mut items = vec![];
-        let mut speed = None;
-        match m {
-            Menu::Add => items.push(("Zoom at the playhead".into(), "Z", Hit::Add)),
-            Menu::View => {
-                for (i, n) in tracks::NAMES[..4].iter().enumerate() {
-                    items.push((
-                        n.to_string(),
-                        if self.hidden[i] { "" } else { "✓" },
-                        Hit::Row(i),
-                    ));
-                }
-            }
-            Menu::Context(Item::Clip(i), t) => {
-                speed = Some(i);
-                items.push(("Split here".into(), "C", Hit::Run(R::Cut(t))));
-                items.push(("Remove".into(), "Del", Hit::Delete));
-            }
-            Menu::Context(Item::Zoom(i), _) => {
-                let off = s.zooms()[i].disabled;
-                items.push((
-                    if off { "Enable" } else { "Disable" }.into(),
-                    "",
-                    Hit::Run(R::Disable(i, !off)),
-                ));
-                items.push(("Remove".into(), "Del", Hit::Delete));
-            }
-            Menu::Context(Item::Action(i), _) => {
-                let h = s.hidden(i);
-                let verb = if h { "Show" } else { "Hide" };
-                items.push((
-                    format!("{verb} this shortcut"),
-                    "",
-                    Hit::Run(R::Hide(i, false, !h)),
-                ));
-                items.push((
-                    format!("{verb} every {}", s.actions()[i].keys),
-                    "",
-                    Hit::Run(R::Hide(i, true, !h)),
-                ));
-            }
+    pub(super) fn input(&mut self, ui: &mut egui::Ui, c: &mut Canvas, r: Rect, f: &mut Frame<'_>, mut field: usize) {
+        use eframe::egui::Event::{Cut, Key as Press, MouseWheel, PointerButton, PointerMoved};
+        const PRIMARY: egui::PointerButton = egui::PointerButton::Primary;
+        let hits = std::mem::take(&mut c.hits);
+        let hit = |p| hits.iter().rev().find(|(a, _)| a.contains(p)).copied();
+        let (events, now, down, focused) = ui.input(|i| (i.events.clone(), i.modifiers, i.pointer.primary_down(), i.focused));
+        // The close came while the drag was running. A release behind it does not finish the drag.
+        if f.closing {
+            self.cancel(f);
         }
-        let h = 10. + 29. * items.len() as f32 + if speed.is_some() { 87. } else { 0. };
-        let x = pos.x.min(r.right() - 215.).max(r.left());
-        let mut y = pos.y.min(r.bottom() - h - 8.).max(r.top());
-        c.p.rect(rect(x, y, 207., h), 9., rgb(0x1a1a1d), (1., rgb(0x34343a)));
-        y += 5.;
-        if let Some(i) = speed {
-            label(
-                &c.p,
-                pos2(x + 12., y + 10.),
-                Align2::LEFT_CENTER,
-                "Set speed",
-                12.,
-                DIM,
-            );
-            y += 24.;
-            for (j, v) in [0.5, 1., 1.5, 2., 3., 4., 8., 16.].into_iter().enumerate() {
-                let b = rect(
-                    x + 5. + 49. * (j % 4) as f32,
-                    y + 29. * (j / 4) as f32,
-                    49.,
-                    29.,
-                );
-                if s.clips()[i].speed == v {
-                    c.p.rect_filled(b, 6., rgb(0x2563eb));
-                }
-                c.button(b, &format!("{v}×"), Hit::Run(R::Speed(i, v)), false);
-            }
-            y += 63.;
+        // The button went up without telling, for example outside the window: nothing after that moves the drag.
+        let first = events.iter().find_map(|e| if let PointerButton { button: PRIMARY, pressed, .. } = e { Some(*pressed) } else { None });
+        if focused && first.unwrap_or(!down) {
+            self.finish(f);
         }
-        for (t, k, h) in items {
-            let a = rect(x + 5., y, 197., 29.);
-            c.button(a, "", h, false);
-            label(
-                &c.p.with_clip_rect(a),
-                a.left_center() + vec2(8., 0.),
-                Align2::LEFT_CENTER,
-                t,
-                13.,
-                INK,
-            );
-            label(
-                &c.p,
-                a.right_center() - vec2(8., 0.),
-                Align2::RIGHT_CENTER,
-                k,
-                12.,
-                DIM,
-            );
-            y += 29.;
-        }
-    }
-    pub(super) fn input(&mut self, ui: &egui::Ui, c: &Canvas, f: &Frame<'_>) -> Vec<R> {
-        let mut out = vec![];
-        let s = f.studio;
-        let hit = |p| c.hits.iter().rev().find(|(a, _)| a.contains(p)).copied();
-        if let Some((a, h)) = c.mouse.and_then(hit) {
-            let icon = match h {
-                Hit::Track(_, _) if self.split => egui::CursorIcon::Crosshair,
-                Hit::Track(Some(Item::Clip(_) | Item::Zoom(_)), _)
-                    if edge(a, c.mouse.unwrap().x) != 0 =>
-                {
-                    egui::CursorIcon::ResizeHorizontal
-                }
-                Hit::Slide(Handle::Pad(_)) => egui::CursorIcon::Move,
-                _ => egui::CursorIcon::PointingHand,
-            };
-            ui.ctx().set_cursor_icon(icon);
-        }
-        let focused = ui.ctx().wants_keyboard_input() || ui.memory(|m| m.any_popup_open());
-        let events = ui.input(|i| i.events.clone());
-        for event in events {
-            use eframe::egui::Event::{Key, MouseWheel, PointerButton, PointerMoved};
+        let drawn = self.layout(f);
+        // As far as an event tells. A move before the first one that does is as old as that one.
+        let told = |e: &egui::Event| match e {
+            Press { modifiers, .. } | PointerButton { modifiers, .. } | MouseWheel { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        };
+        let mut mods = events.iter().find_map(told).unwrap_or(now);
+        for (n, event) in events.iter().enumerate() {
+            mods = told(event).unwrap_or(mods);
+            let typing = n < field;
             match event {
-                Key {
-                    key,
-                    pressed: true,
-                    modifiers, repeat,
-                    ..
-                } if !focused && !(repeat && key == egui::Key::Space) => {
-                    if key == egui::Key::Escape {
-                        self.menu = None;
-                        self.split = false;
-                        self.selected = None;
-                        self.watch = false;
-                        self.finish(&mut out);
+                Press { key, pressed: true, repeat, .. } if !typing => {
+                    if *key == Key::Escape {
+                        if !repeat {
+                            self.escape(f);
+                        }
+                    } else if self.menu.is_none() && self.drag.is_none() {
+                        if let Some(a) = Act::of(mods, *key).filter(|a| !repeat || a.repeats()) {
+                            self.act(a, f);
+                        }
+                    }
+                }
+                Press { pressed: false, .. } => self.old = None,
+                Cut if !typing && self.menu.is_none() && self.drag.is_none() => {
+                    if let Some(a) = cut_key(&events[n..], self.held, now, delete_down()) {
+                        self.act(a, f);
+                    }
+                }
+                // Another button during a drag means nothing.
+                PointerButton { button, pressed: true, .. } if self.drag.is_some() && *button != PRIMARY => {}
+                PointerButton { pos, button, pressed: true, .. } => {
+                    self.old = None;
+                    self.finish(f);
+                    // Hit areas are those of the last drawing. If something moved since, the press could mean the
+                    // wrong thing. Better none.
+                    if self.layout(f) != drawn {
                         continue;
                     }
-                    if self.menu.is_some() || self.drag.is_some() {
-                        continue;
+                    let menu = self.menu.take();
+                    let Some((a, h)) = hit(*pos) else { continue };
+                    if *button == egui::PointerButton::Secondary && menu.is_none() {
+                        self.context(h, *pos, f);
+                    } else if *button == PRIMARY {
+                        self.press(h, a, *pos, mods.shift, f);
                     }
-                    let ctrl = modifiers.ctrl || modifiers.command;
-                    let action = match (ctrl, key) {
-                        (true, egui::Key::Z) => {
-                            Hit::Run(if modifiers.shift { R::Redo } else { R::Undo })
-                        }
-                        (true, egui::Key::Y) => Hit::Run(R::Redo),
-                        (false, egui::Key::Space) => Hit::Play,
-                        (false, egui::Key::C) => Hit::Run(R::Cut(f.time)),
-                        (false, egui::Key::Z) => Hit::Add,
-                        (false, egui::Key::Delete | egui::Key::Backspace) => Hit::Delete,
-                        (false, egui::Key::ArrowLeft | egui::Key::ArrowRight) => {
-                            Hit::Step(key == egui::Key::ArrowRight)
-                        }
-                        _ => continue,
+                }
+                PointerMoved(p) => self.motion(*p, mods.shift, f),
+                PointerButton { button: PRIMARY, pressed: false, .. } => self.finish(f),
+                MouseWheel { unit, delta, .. } if self.menu.is_none() && self.dialog.is_none() && !self.watch => {
+                    let delta = *delta * match unit {
+                        egui::MouseWheelUnit::Point => 1.,
+                        egui::MouseWheelUnit::Line => 40.,
+                        egui::MouseWheelUnit::Page => 400.,
                     };
-                    self.command(action, Rect::NOTHING, f, &mut out);
-                }
-                PointerButton {
-                    pos,
-                    button,
-                    pressed: true,
-                    ..
-                } => {
-                    if self.menu.take().is_some() && hit(pos).is_none() {
-                        break;
-                    }
-                    let Some((a, h)) = hit(pos) else { continue };
-                    if button == egui::PointerButton::Secondary {
-                        if let Hit::Track(Some(item), _) = h {
-                            if let Item::Action(i) = item {
-                                if s.actions()[i].who != Who::Shortcut {
-                                    continue;
-                                }
-                            } else {
-                                self.select(item);
-                            }
-                            self.menu = Some((Menu::Context(item, self.time(pos.x, s)), pos));
-                        }
-                    } else if button == egui::PointerButton::Primary {
-                        match h {
-                            Hit::Slide(k) => {
-                                if matches!(k, Handle::Level(Some(_)) | Handle::Pad(_)) {
-                                    out.push(R::Begin);
-                                }
-                                self.drag = Some(Drag::Slide(k, a));
-                                self.motion(pos, f, &mut out);
-                            }
-                            Hit::Track(item, z) => self.press(item, z, a, pos, f, &mut out),
-                            _ => self.command(h, a, f, &mut out),
-                        }
-                    }
-                }
-                PointerMoved(p) => self.motion(p, f, &mut out),
-                PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => self.finish(&mut out),
-                MouseWheel { delta, .. } if self.menu.is_none() && !self.watch => {
                     if self.panel_area.is_some_and(|a| c.over(a)) {
                         self.panel = (self.panel - delta.y).clamp(0., self.extent);
-                    } else if let Some(a) = self.track.filter(|&a| c.over(a)) {
-                        self.scroll = (self.scroll - delta.x - delta.y)
-                            .clamp(0., a.width() * (self.scale - 1.));
+                    } else if let Some(x) = self.axis.filter(|x| c.over(x.area)) {
+                        self.scroll(self.from - (delta.x + delta.y) as f64 / x.scale, f.studio);
                     }
                 }
                 _ => {}
             }
+            // What comes after the close is not for this window any more.
+            if f.done.last() == Some(&R::Close) {
+                break;
+            }
+            if !typing && (self.dialog.is_some() || self.clock.is_some()) {
+                // The rest belongs to the new field, up to what closes it.
+                ui.input_mut(|i| i.events = events[n + 1..].to_vec());
+                let end = if self.dialog.is_some() { self.speed_dialog(ui, c, r, f) } else { self.clock_field(ui, f) };
+                field = end.map_or(usize::MAX, |k| n + 1 + k + 1);
+            }
+        }
+        self.held = now;
+        // Nor does a drag that began in this frame.
+        if f.closing {
+            self.cancel(f);
         }
         // PointerGone at the window edge does not end a drag. The button does.
-        if self.drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
-            self.finish(&mut out);
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.finish(f);
         }
-        if !out.is_empty() || ui.input(|i| !i.events.is_empty()) {
+        if !f.done.is_empty() || !events.is_empty() {
             ui.ctx().request_repaint();
         }
-        out
+        c.hits = hits;
     }
-    fn finish(&mut self, out: &mut Vec<R>) {
-        if matches!(
-            self.drag.take(),
-            Some(Drag::Part(..) | Drag::Slide(Handle::Level(Some(_)) | Handle::Pad(_), _))
-        ) {
-            out.push(R::End);
+    /// All that decides where things lie.
+    fn layout(&self, f: &Frame<'_>) -> impl PartialEq {
+        (f.changes, self.scale, self.from, self.panel, self.tab, self.watch, self.hidden, self.marks, self.menu,
+            self.dialog.is_some(), self.clock.is_some())
+    }
+    /// One step per press.
+    fn escape(&mut self, f: &mut Frame<'_>) {
+        if self.menu.take().is_some() || self.cancel(f) || self.selected.take().is_some() {
+        } else if self.tool != Tool::Select {
+            self.tool = Tool::Select;
+        } else {
+            self.watch = false;
         }
     }
-    fn select(&mut self, item: Item) {
-        self.selected = Some(item);
-        if matches!(item, Item::Zoom(_)) {
+    /// Undo the running drag. False if there is none.
+    fn cancel(&mut self, f: &mut Frame<'_>) -> bool {
+        self.snapped = false;
+        match self.drag.take() {
+            None => return false,
+            Some(Drag::Head(t)) => f.run(R::Seek(t)),
+            Some(Drag::Mark(b, t)) => self.marks[b as usize] = t,
+            Some(Drag::Edge(e)) => {
+                f.run(R::Cancel);
+                if f.rate == 0. {
+                    f.run(R::Seek(e.time));
+                }
+            }
+            Some(Drag::Slide(h, _, old)) => {
+                (self.scale, self.from, self.fitted, self.before_fit) = (old.scale, old.from, old.fitted, old.before_fit);
+                self.panel = old.panel;
+                match h {
+                    Handle::Size => f.run(R::Cursor(old.cursor)),
+                    Handle::Label => f.run(R::Label(old.label)),
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+    fn finish(&mut self, f: &mut Frame<'_>) {
+        self.snapped = false;
+        if let Some(Drag::Edge(e)) = self.drag.take() {
+            f.run(R::End);
+            if let Some(i) = e.event.filter(|_| !e.moved) {
+                self.visit(i, f);
+            }
+        }
+    }
+    /// A click on an action: go there. A shortcut opens its settings.
+    fn visit(&mut self, i: usize, f: &mut Frame<'_>) {
+        let v = &f.studio.actions()[i];
+        if v.who == Who::Shortcut {
             self.tab = 1;
             self.panel = 0.;
         }
+        self.stop = Some(i);
+        f.run(R::Seek(v.start));
     }
-    fn command(&mut self, h: Hit, a: Rect, f: &Frame<'_>, out: &mut Vec<R>) {
-        let s = f.studio;
+    fn context(&mut self, h: Hit, pos: Pos2, f: &Frame<'_>) {
+        let s = &*f.studio;
+        let Some(x) = self.axis.filter(|_| f.editable && matches!(h, Hit::Rows | Hit::Event(_))) else { return };
+        let menu = if let Some(i) = x.joint(pos, s) {
+            Menu::Cut(i)
+        } else if let Hit::Event(i) = h {
+            if s.actions()[i].who != Who::Shortcut {
+                return;
+            }
+            Menu::Event(i)
+        } else if let Some((i, _)) = x.clip(pos, s) {
+            self.selected = Some(i);
+            Menu::Clip(i)
+        } else {
+            return;
+        };
+        self.menu = Some((menu, pos));
+    }
+    fn press(&mut self, h: Hit, a: Rect, pos: Pos2, shift: bool, f: &mut Frame<'_>) {
+        let s = &*f.studio;
         match h {
-            Hit::Run(R::Cut(t)) => {
-                if s.clips()
-                    .get(s.clips().partition_point(|v| v.end <= t))
-                    .is_some_and(|v| v.start + 60. < t && v.end > t + 60.)
-                {
-                    out.push(R::Cut(t));
-                    self.selected = None;
-                }
-            }
             Hit::Run(q) => {
-                if matches!(q, R::Pin(_) | R::Clean | R::Undo | R::Redo) {
+                if matches!(q, R::Restore(_) | R::Join(_)) {
                     self.selected = None;
                 }
-                out.push(q);
+                f.run(q);
             }
+            Hit::Do(q) => self.act(q, f),
             Hit::Tab(i) => {
                 self.tab = i;
                 self.panel = 0.;
-                if i != 1 {
-                    self.selected = None;
-                }
             }
             Hit::Row(i) => self.hidden[i] = !self.hidden[i],
-            Hit::Watch => self.watch = !self.watch,
-            Hit::Play => {
-                if s.output_at(f.time) >= s.output_len() - 1. {
-                    out.push(R::Seek(s.recorded_at(0.)));
-                }
-                out.push(R::Play(!f.playing));
-            }
-            Hit::Step(next) => {
-                let acts = s.actions();
-                let t = if next {
-                    acts.get(acts.partition_point(|a| a.start <= f.time + 1.))
-                        .map_or(s.length(), |a| a.start)
-                } else {
-                    let n = acts.partition_point(|a| a.start < f.time - 300.);
-                    if n == 0 {
-                        0.
-                    } else {
-                        acts[n - 1].start
-                    }
-                };
-                out.push(R::Seek(s.recorded_at(s.output_at(t))));
-            }
-            Hit::Split => self.split = !self.split,
+            Hit::Bar => {}
             Hit::Open(m) => self.menu = Some((m, a.left_bottom() + vec2(0., 4.))),
-            Hit::Delete => match self.selected.take() {
-                Some(Item::Zoom(i)) => out.push(R::DropZoom(i)),
-                Some(Item::Clip(i)) if s.clips().len() > 1 => out.push(R::Remove(i)),
-                _ => {}
-            },
-            Hit::Add => self.add(f.time, s, out),
-            Hit::Reset => match self.tab {
-                0 => out.push(R::Cursor(Cursor::default())),
-                1 => {
-                    out.push(R::Zoom(true, Motion::Focused, 2.));
-                    if let Some(i) = self.selected_zoom(s) {
-                        out.extend([R::Begin, R::Level(i, None), R::Aim(i, None), R::End]);
+            Hit::Clock(bar) => self.clock = Some(dialog::Clock::new(bar, clock(s.output_at(f.time)))),
+            Hit::Close(ok) => self.close_speed(ok, f),
+            Hit::Slide(k) => {
+                let old = Look { scale: self.scale, from: self.from, fitted: self.fitted, before_fit: self.before_fit,
+                    panel: self.panel, cursor: s.cursor, label: s.label_size };
+                self.drag = Some(Drag::Slide(k, a, old));
+                self.motion(pos, false, f);
+            }
+            Hit::Mark(b) => self.drag = Some(Drag::Mark(b, self.marks[b as usize])),
+            Hit::Ruler => {
+                self.drag = Some(Drag::Head(f.time));
+                self.motion(pos, shift, f);
+            }
+            Hit::Rows | Hit::Event(_) => {
+                let Some(x) = self.axis else { return };
+                if self.tool == Tool::Razor {
+                    if x.clip(pos, s).is_some() {
+                        self.cut(self.place(&x, pos.x, !self.snap_off, f).0, f);
                     }
-                }
-                _ => out.extend([R::Visibility(true, true, true), R::Label(22.)]),
-            },
-            _ => {}
-        }
-    }
-    fn add(&mut self, t: f64, s: &Studio, out: &mut Vec<R>) {
-        if s.length() > 0. {
-            self.select(Item::Zoom(s.zooms().len()));
-            let a = t.min((s.length() - 600.).max(0.));
-            out.extend([R::Add(a), R::Seek((a + 700.).min(s.length()))]);
-        }
-    }
-    fn press(
-        &mut self,
-        item: Option<Item>,
-        zoom: bool,
-        a: Rect,
-        pos: Pos2,
-        f: &Frame<'_>,
-        out: &mut Vec<R>,
-    ) {
-        let s = f.studio;
-        let t = self.time(pos.x, s);
-        if self.split {
-            self.split = false;
-            return self.command(Hit::Run(R::Cut(t)), a, f, out);
-        }
-        self.selected = None;
-        let Some(item) = item else {
-            if zoom && s.visible_zooms(t, t + 150.).next().is_none() {
-                self.add(t, s, out);
-            } else {
-                self.drag = Some(Drag::Head);
-                out.push(R::Seek(t));
-            }
-            return;
-        };
-        let e = edge(a, pos.x);
-        let (start, end, rate) = match item {
-            Item::Action(i) => {
-                let v = &s.actions()[i];
-                if v.who == Who::Shortcut {
-                    self.tab = 2;
-                    self.panel = 0.;
-                }
-                out.push(R::Seek(s.recorded_at(s.output_at(v.start + 250.))));
-                return;
-            }
-            Item::Zoom(i) => {
-                let v = s.zooms()[i];
-                (v.start, v.end, 1.)
-            }
-            Item::Clip(i) => {
-                self.select(item);
-                if e == 0 {
-                    out.push(R::Seek(t));
                     return;
                 }
-                let v = s.clips()[i];
-                (v.start, v.end, v.speed)
+                let clip = x.clip(pos, s);
+                let event = if let Hit::Event(i) = h { Some(i) } else { None };
+                if let Some((i, side)) = clip.filter(|c| c.1 != 0 && f.editable) {
+                    if event.is_none() {
+                        self.selected = Some(i);
+                    }
+                    self.drag = Some(Drag::Edge(Edge {
+                        clip: i,
+                        right: side > 0,
+                        stretch: self.tool == Tool::Stretch,
+                        x: pos.x,
+                        from: s.clips()[i],
+                        time: f.time,
+                        moved: false,
+                        event,
+                    }));
+                    f.run(R::Begin);
+                } else if let Some(i) = event {
+                    self.visit(i, f);
+                } else {
+                    self.selected = clip.map(|c| c.0);
+                }
             }
-        };
-        self.select(item);
-        out.push(R::Begin);
-        self.drag = Some(Drag::Part(
-            item,
-            e,
-            pos.x,
-            start,
-            end,
-            rate * s.output_len() / (self.track.unwrap().width() * self.scale) as f64,
-        ));
+            Hit::Reset => match self.tab {
+                0 => f.run(R::Cursor(Cursor::default())),
+                _ => {
+                    f.run(R::Visibility(true, true, true));
+                    f.run(R::Label(22.));
+                }
+            },
+        }
     }
-    fn motion(&mut self, p: Pos2, f: &Frame<'_>, out: &mut Vec<R>) {
-        let s = f.studio;
+    fn motion(&mut self, p: Pos2, shift: bool, f: &mut Frame<'_>) {
+        let s = &*f.studio;
         match self.drag {
             None => {}
-            Some(Drag::Head) => out.push(R::Seek(self.time(p.x, s))),
-            Some(Drag::Slide(h, r)) => {
-                let d = ((p - r.min) / r.size()).clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.));
+            Some(Drag::Head(_)) => {
+                let Some(x) = self.axis else { return };
+                f.run(R::Seek(self.place(&x, p.x, shift, f).0));
+            }
+            Some(Drag::Mark(b, _)) => {
+                let Some(x) = self.axis else { return };
+                let (t, snapped) = self.place(&x, p.x, !self.snap_off, f);
+                // A handle stops at the other one.
+                let other = self.marks[!b as usize].map(|t| s.output_at(t));
+                let at = s.output_at(t);
+                if other.is_none_or(|o| if b { at > o } else { at < o }) {
+                    self.marks[b as usize] = Some(t);
+                    self.snapped = snapped;
+                }
+            }
+            Some(Drag::Slide(h, r, _)) => {
+                let d = ((p - r.min) / r.size()).clamp(Vec2::ZERO, Vec2::splat(1.));
                 let k = d.x;
                 match h {
-                    Handle::Scale => {
-                        self.scale = 1. + (k * 50.).round() / 10.;
-                        let w = self.track.unwrap().width();
-                        self.scroll = w
-                            * (self.scale * (s.output_at(f.time) / s.output_len().max(1.)) as f32
-                                - 0.5);
-                    }
-                    Handle::Size => out.push(R::Cursor(Cursor {
-                        size: 14. + (42. * k).round(),
-                        ..s.cursor
-                    })),
-                    Handle::Label => out.push(R::Label(12. + (28. * k).round())),
-                    Handle::Level(i) => {
-                        let v = (12. + (28. * k).round()) as f64 / 10.;
-                        let (on, m, _) = s.zoom_settings();
-                        out.push(if let Some(i) = i {
-                            R::Level(i, Some(v))
-                        } else {
-                            R::Zoom(on, m, v)
-                        });
-                    }
-                    Handle::Pad(i) => out.push(R::Aim(
-                        i,
-                        Some(std::array::from_fn(|j| s.size()[j] * d[j] as f64)),
-                    )),
+                    Handle::Scale => self.set_size(((p.x - r.left() - KNOB) / (r.width() - 2. * KNOB)).clamp(0., 1.), f),
+                    Handle::Size => f.run(R::Cursor(Cursor { size: 14. + (42. * k).round(), ..s.cursor })),
+                    Handle::Label => f.run(R::Label(12. + (28. * k).round())),
                     Handle::Scroll => {
-                        self.scroll = r.width() * (k * self.scale - 0.5).clamp(0., self.scale - 1.)
+                        let Some(x) = self.axis else { return };
+                        // The middle of the handle goes to the pointer.
+                        let (wide, free) = x.handle(s);
+                        self.scroll((x.extent(s) - x.shown()) * ((p.x - r.left() - wide / 2.) / free.max(1.)).clamp(0., 1.) as f64, s);
                     }
                     Handle::Panel => {
-                        self.panel = (d.y * (r.height() + self.extent) - r.height() / 2.)
-                            .clamp(0., self.extent)
+                        self.panel = (d.y * (r.height() + self.extent) - r.height() / 2.).clamp(0., self.extent)
                     }
                 }
             }
-            Some(Drag::Part(item, e, x, a, b, rate)) => {
-                if (p.x - x).abs() < 3.
-                    && match item {
-                        Item::Clip(i) => {
-                            s.clips().get(i).is_some_and(|v| v.start == a && v.end == b)
-                        }
-                        Item::Zoom(i) => {
-                            s.zooms().get(i).is_some_and(|v| v.start == a && v.end == b)
-                        }
-                        _ => true,
-                    }
-                {
+            Some(Drag::Edge(mut e)) => {
+                if !e.moved && (p.x - e.x).abs() < SLACK {
                     return;
                 }
-                let delta = (p.x - x) as f64 * rate;
-                let (lo, hi) = match item {
-                    Item::Clip(i) => {
-                        let v = s.clips();
-                        (
-                            if i == 0 { 0. } else { v[i - 1].end },
-                            v.get(i + 1).map_or(s.length(), |c| c.start),
-                        )
-                    }
-                    Item::Zoom(i) => {
-                        let mut lo: f64 = 0.;
-                        let mut hi = s.length();
-                        for (j, z) in s.zooms().iter().enumerate() {
-                            if i != j {
-                                if z.end <= a {
-                                    lo = lo.max(z.end);
-                                }
-                                if z.start >= b {
-                                    hi = hi.min(z.start);
-                                }
-                            }
-                        }
-                        (lo, hi)
-                    }
-                    _ => return,
-                };
-                let (start, end) = match e {
-                    -1 => ((a + delta).max(lo).min(b - 300.), b),
-                    1 => (a, (b + delta).min(hi).max(a + 300.)),
-                    _ => {
-                        let t = (a + delta).max(lo).min(hi - (b - a));
-                        (t, t + (b - a))
-                    }
-                };
-                if start < lo || end > hi {
-                    return;
+                e.moved = true;
+                self.selected = Some(e.clip);
+                self.drag = Some(Drag::Edge(e));
+                let Some(x) = self.axis else { return };
+                // Whole hundredths, so that the shown change is the real one.
+                let delta = grid((p.x - e.x) as f64 / x.scale);
+                let (q, snapped) = if e.stretch { self.stretch(e, delta, &x) } else { self.trim(e, delta, &x, f) };
+                self.snapped = snapped;
+                f.run(q);
+                // Hold the moment under the playhead while its clip changes.
+                if f.rate == 0. {
+                    f.run(R::Seek(e.time));
                 }
-                out.push(match item {
-                    Item::Clip(i) => R::Trim(i, start, end),
-                    Item::Zoom(i) => R::Resize(i, start, end),
-                    _ => return,
-                });
             }
         }
     }
-}
-fn edge(a: Rect, x: f32) -> i8 {
-    let w = 9f32.min(a.width() / 3.);
-    if x < a.left() + w {
-        -1
-    } else if x > a.right() - w {
-        1
-    } else {
-        0
+    /// The request of a drag this far, and if it snapped.
+    fn stretch(&self, e: Edge, delta: f64, x: &timeline::Axis) -> (R, bool) {
+        if delta == 0. {
+            return (R::Speed(e.clip, e.from.speed), false);
+        }
+        let recorded = e.from.end - e.from.start;
+        let mut length = e.from.duration() + if e.right { delta } else { -delta };
+        // Onto the recorded speed.
+        let snapped = !self.snap_off && (length - recorded).abs() * x.scale <= timeline::NEAR;
+        if snapped {
+            length = recorded;
+        }
+        let speed = if length > 0. { recorded / length } else { *SPEEDS.end() };
+        (R::Speed(e.clip, speed.clamp(*SPEEDS.start(), *SPEEDS.end())), snapped)
     }
+    fn trim(&self, e: Edge, delta: f64, x: &timeline::Axis, f: &Frame<'_>) -> (R, bool) {
+        let s = &*f.studio;
+        let (a, b) = (e.from.start, e.from.end);
+        if delta == 0. {
+            return (R::Trim(e.clip, a, b), false);
+        }
+        // Pulled inward an edge stays inside, also when something to snap to lies just outside.
+        // A part that is shorter already keeps its length.
+        let (lo, hi) = match (e.right, delta < 0.) {
+            (true, true) => ((a + MIN_PART).min(b), b),
+            (true, false) => (b, s.gap(e.clip + 1).1),
+            (false, true) => (s.gap(e.clip).0, a),
+            (false, false) => (a, (b - MIN_PART).max(a)),
+        };
+        let mut t = if e.right { b } else { a } + delta * e.from.speed;
+        let mut snapped = false;
+        if !self.snap_off {
+            // Onto something in the recording: an action, the playhead or a mark.
+            let near = |v: f64| (v - t).abs() / e.from.speed * x.scale;
+            let targets = around(s, t).chain([e.time]).chain(self.marks.into_iter().flatten());
+            if let Some(v) = targets.filter(|&v| near(v) <= timeline::NEAR && (lo..=hi).contains(&v))
+                .min_by(|a, b| near(*a).total_cmp(&near(*b))) {
+                (t, snapped) = (v, true);
+            }
+        }
+        // Not clamp: it panics if rounding ever turns the two around.
+        let t = t.max(lo).min(hi);
+        (if e.right { R::Trim(e.clip, a, t) } else { R::Trim(e.clip, t, b) }, snapped)
+    }
+    /// Recorded time under a point of the timeline. Hundredths, or the nearest target within reach and true.
+    pub(super) fn place(&self, x: &timeline::Axis, px: f32, snap: bool, f: &Frame<'_>) -> (f64, bool) {
+        let s = &*f.studio;
+        let at = x.at(px).clamp(0., s.output_len());
+        if snap {
+            let near = |t: &f64| (s.output_at(*t) - at).abs() * x.scale;
+            let cuts = s.cut_times();
+            let k = cuts.count(|t| t <= at);
+            let head = !matches!(self.drag, Some(Drag::Head(_)));
+            let marks = self.marks.into_iter().flatten().filter(|_| head && !matches!(self.drag, Some(Drag::Mark(..))));
+            let targets = [k.checked_sub(1), Some(k)].into_iter().flatten()
+                .filter_map(|k| cuts.get(k)).map(|t| s.recorded_at(t))
+                .chain(around(s, s.recorded_at(at)).filter(|&t| s.kept(t)))
+                .chain(head.then_some(f.time)).chain(marks);
+            if let Some(t) = targets.filter(|t| near(t) <= timeline::NEAR).min_by(|a, b| near(a).total_cmp(&near(b))) {
+                return (t, true);
+            }
+        }
+        (s.recorded_at(grid(at)), false)
+    }
+}
+/// egui-winit sends X with Ctrl or Cmd, and on Windows Delete with Shift, as Cut without a key. The key that goes up
+/// behind it tells which. No such key: it is still down. Shift or Ctrl can go up a moment earlier, so what was held
+/// in the frame before counts too. In doubt nothing.
+pub(super) fn cut_key(after: &[egui::Event], before: egui::Modifiers, now: egui::Modifiers, delete_down: bool) -> Option<Act> {
+    let up = after.iter().find_map(|e| match e {
+        egui::Event::Key { key: key @ (Key::X | Key::Delete), pressed: false, modifiers, .. } => Some((*key, *modifiers)),
+        _ => None,
+    });
+    let (key, mods) = up.unwrap_or((if delete_down { Key::Delete } else { Key::X }, now));
+    let mods = mods | before | if key == Key::Delete { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+    Act::of(mods, key).filter(|_| mods.any())
+}
+#[cfg(windows)]
+fn delete_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_DELETE};
+    // SAFETY: asks for the state of one key.
+    unsafe { GetKeyState(VK_DELETE.into()) < 0 }
+}
+/// Only Windows sends Delete as Cut.
+#[cfg(not(windows))]
+fn delete_down() -> bool {
+    false
+}
+/// Starts of the actions just before and after a recorded time, of every row.
+fn around(s: &Studio, t: f64) -> impl Iterator<Item = f64> + '_ {
+    (0..LANES.len()).flat_map(move |i| {
+        let row = s.lane(i);
+        let n = row.partition_point(|&k| s.actions()[k].start <= t);
+        [n.checked_sub(1), Some(n)].into_iter().flatten().filter_map(|k| row.get(k)).map(|&k| s.actions()[k].start)
+    })
 }

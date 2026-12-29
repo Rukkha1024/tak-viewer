@@ -222,6 +222,8 @@ mod joined;
 mod review_gl;
 mod review;
 mod flow;
+mod draft;
+mod edges;
 
 fn render(ctx: &egui::Context, textures: &mut soft_render::Textures, start: Instant,
           replay: bool, mut draw: impl FnMut(&egui::Context)) -> egui::ColorImage {
