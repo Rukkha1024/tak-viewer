@@ -34,7 +34,7 @@ use crate::comments;
 use crate::file_stamp;
 use crate::take_paths::file_size_mb as mb;
 use crate::tak::container::{sha256_hex, Container};
-use crate::tak::fast_read::read_exact_at;
+use crate::tak::fast_read::{open_local, read_count, read_exact_at};
 use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakError};
 
 pub mod actions;
@@ -307,12 +307,19 @@ pub(crate) fn summary_provenance(path: &Path) -> Result<(String, Result<()>)> {
 
 /// Physical immutable prefix length used by Comment labels, for either TAKM layout.
 pub fn fixed_len(path: &Path) -> Result<u64> {
-    let file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if v2::is_archive(&file, len)? {
-        return Ok(v2::Archive::open(&file, len)?.fixed_len());
-    }
-    Ok(read_index(&file, len)?.fixed_len)
+    read_count::scope(read_count::Tag::CommentLabel, || {
+        let file = open_local(path)?;
+        let len = file.metadata()?.len();
+        if v2::is_archive(&file, len)? {
+            return Ok(v2::Archive::open(&file, len)?.fixed_len());
+        }
+        Ok(read_index(&file, len)?.fixed_len)
+    })
+}
+
+/// Whether an open file starts with the layout-2 packed archive lead.
+pub fn is_packed_archive(file: &File, len: u64) -> Result<bool> {
+    v2::is_archive(file, len)
 }
 
 /// Full read: the same `Take` as `tak::read_take` of the source TAK (path and `file_size` are
@@ -350,7 +357,7 @@ pub(crate) fn with_open_streams<R>(file: &File, use_streams: impl FnOnce(usize, 
 
 pub(crate) mod v2_write;
 mod motion;
-pub use motion::{is_embedded_c3d, made_from, matches_source};
+pub use motion::{is_embedded_c3d, is_embedded_c3d_archive, made_from, matches_source};
 pub(crate) use motion::Motion;
 
 /// Write a layout 2 archive from a complete, sealed layout 1 take and its raw Comment tail.
@@ -863,7 +870,7 @@ pub fn read_comments(path: &Path) -> Result<comments::Parsed> {
 }
 
 pub(crate) fn read_comments_with_health(path: &Path) -> Result<(comments::Parsed, Option<&'static str>, usize)> {
-    let file = File::open(path)?;
+    let file = open_local(path)?;
     let len = file.metadata()?.len();
     if v2::is_archive(&file, len)? {
         let journal = v2::Archive::open(&file, len)?.journal()?;

@@ -8,6 +8,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::PoisonError;
 use tak_core::file_stamp::{self, TimedStamp};
 
+#[cfg(test)]
+fn open_tagged<T>(f: impl FnOnce() -> T) -> T {
+    tak_core::tak::fast_read::read_count::scope(tak_core::tak::fast_read::read_count::Tag::Open, f)
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn open_tagged<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 /// Messages from a background open. Initial forceplate samples wait for a 3D paint
 /// of the installed markers and for all current local marker reads to finish.
 pub enum LoadMsg {
@@ -258,16 +269,49 @@ impl View {
                 if checked.as_ref().is_some_and(|before| identity.as_ref().ok() != Some(before)) {
                     return Err("파일 경로 확인이 중단됐어요.".to_owned());
                 }
+                // Open the packed TAKM once: observation, C3D detection and the staged reader
+                // share this handle, parsed directory and first identity.
+                let mut packed_file: Option<std::fs::File> = None;
+                let mut packed_archive: Option<tak_core::takm::v2::Archive<'_>> = None;
+                if let Ok(identity) = &identity {
+                    if tak_core::takm::is_takm_path(&p) {
+                        if let Ok(file) = open_tagged(|| tak_core::tak::fast_read::open_local(identity)) {
+                            if let Ok(len) = file.metadata().map(|meta| meta.len()) {
+                                let packed = open_tagged(|| tak_core::takm::is_packed_archive(&file, len))
+                                    .map_err(|e| e.to_string())?;
+                                if packed {
+                                    packed_file = Some(file);
+                                    let archive = open_tagged(|| {
+                                        tak_core::takm::v2::Archive::open(
+                                            packed_file.as_ref().expect("packed file"), len,
+                                        )
+                                    })
+                                    .map_err(|e| e.to_string())?;
+                                    packed_archive = Some(archive);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Ok(identity) = identity {
                     if let Ok(meta) = std::fs::metadata(&identity) {
                         let (size, modified) = file_stamp::of(&meta);
-                        tak_core::takm::actions::observe(&identity, (size, modified));
+                        match (&packed_file, &packed_archive) {
+                            (Some(file), Some(archive)) => tak_core::takm::actions::observe_opened(
+                                &identity, (size, modified), file, archive,
+                            ),
+                            _ => tak_core::takm::actions::observe(&identity, (size, modified)),
+                        }
                         if let Ok(mut initial) = stamp.lock() {
                             *initial = Some((identity, size, modified));
                         }
                     }
                 }
-                if tak_core::c3d::uses_c3d(&p) {
+                let uses_c3d = match &packed_archive {
+                    Some(archive) => tak_core::c3d::uses_c3d_opened(&p, Some(archive)),
+                    None => tak_core::c3d::uses_c3d(&p),
+                };
+                if uses_c3d {
                     let opened = tak_core::c3d::open(&p).map_err(|e| e.to_string())?;
                     let read = ms_since(started);
                     let t = Instant::now();
@@ -277,7 +321,12 @@ impl View {
                     return Ok((data, vec![("C3D", read), ("view", ms_since(t))], None));
                 }
                 let fast = if let Some(tx) = early {
-                    local_first::read(&p, &ctx2, &cancel, tx)
+                    match (&packed_file, &packed_archive) {
+                        (Some(file), Some(archive)) => {
+                            local_first::read_opened(&p, file, archive, &ctx2, &cancel, tx)
+                        }
+                        _ => local_first::read(&p, &ctx2, &cancel, tx),
+                    }
                 } else {
                     tak_core::tak::fast_read::read_take_fast(&p, false)
                 }.map_err(|e| e.to_string())?;
@@ -439,11 +488,6 @@ impl View {
         }
         let stages = self.local_stages.as_ref()?;
         if sizing_pass { return None; }
-        let wait = self.open_started.map(local_first::pose_wait).unwrap_or_default();
-        if !wait.is_zero() {
-            ctx.request_repaint_after(wait);
-            return None;
-        }
         let stage = stages.try_recv().ok()?;
         match stage {
             local_first::Stage::First(data, comments) => {
@@ -874,5 +918,107 @@ mod tests {
         assert_eq!(starts.recv_timeout(Duration::from_secs(60)), Ok("waiting"));
         paint.defer_local_analog(move || started.send("later").unwrap());
         assert_eq!(starts.recv_timeout(Duration::from_secs(60)), Ok("later"));
+    }
+
+    /// One primary local packed open stays within the read budget until the still and until exact.
+    #[test]
+    fn local_packed_open_read_budget() {
+        use tak_core::tak::fast_read::read_count::{self, Mark};
+        let dir = tak_core::test_support::TempDir::new("local_read_budget");
+        let tak = dir.join("packed.tak");
+        std::fs::write(&tak, tak_core::sample_tak::reversed_plate_take(false)).unwrap();
+        let path = tak_core::takm::convert(&tak, None).unwrap().out;
+        let ctx = egui::Context::default();
+        let mut view = View::default();
+        let file = std::fs::File::open(&path).unwrap();
+        let trace = read_count::start(&file);
+        view.start_primary_load(&ctx, path.clone(), None, None);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let loaded = loop {
+            if let Some(loaded) = view.poll_markers() { break loaded; }
+            assert!(Instant::now() < deadline, "marker reader timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        // Let the Comment refresh after exact finish before stopping the trace.
+        if let Some(rx) = view.comments_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(60));
+        }
+        let still = trace.before(Mark::Still);
+        let exact = trace.before(Mark::Exact);
+        let still_tags = trace.tags_before(Mark::Still);
+        let exact_tags = trace.tags_before(Mark::Exact);
+        let full_tags = trace.tags();
+        read_count::stop(&trace);
+        assert!(loaded.result.is_ok(), "local open failed: {:?}", loaded.result.err());
+        eprintln!(
+            "local packed open reads: still {} {:?}; exact {} {:?}; full {:?}",
+            still.reads, still_tags, exact.reads, exact_tags, full_tags
+        );
+        assert!(
+            still.reads <= 25,
+            "still reads {} (limit 25): {:?}; exact {} {:?}; full {:?}",
+            still.reads, still_tags, exact.reads, exact_tags, full_tags
+        );
+        assert!(
+            exact.reads <= 45,
+            "exact reads {} (limit 45): {:?}; still {} {:?}; full {:?}",
+            exact.reads, exact_tags, still.reads, still_tags, full_tags
+        );
+    }
+
+    /// A good Comment appended while the local open runs must reach the view after exact motion.
+    #[test]
+    fn good_comment_appended_during_opening_is_not_lost() {
+        use tak_core::tak::fast_read::read_count::{self, Mark};
+        let dir = tak_core::test_support::TempDir::new("local_comment_during_open");
+        let tak = dir.join("small.tak");
+        std::fs::write(&tak, tak_core::sample_tak::sample_tak_for_label_assignments()).unwrap();
+        let path = tak_core::takm::convert(&tak, None).unwrap().out;
+        let fixed_len = tak_core::takm::fixed_len(&path).unwrap();
+        let label = tak_core::comments::file_label(&path, fixed_len);
+        let file = std::fs::File::open(&path).unwrap();
+        let hook_path = path.clone();
+        read_count::on_mark(&file, Mark::Still, move || {
+            let event = tak_core::comments::Event {
+                time: "2026-11-14T10:00:00+09:00".into(),
+                kind: tak_core::comments::Kind::Add,
+                id: 1,
+                markers: vec!["LKNE".into()],
+                start: 0,
+                end: 1,
+                comment_type: "Note".into(),
+                text: "appended during open".into(),
+                shown_a: "1".into(),
+                shown_b: String::new(),
+                file_a: label.clone(),
+                file_b: String::new(),
+                shown_c: String::new(),
+                file_c: String::new(),
+                operation: None,
+                expected: None,
+            };
+            tak_core::takm::append_events(&hook_path, &[event]).unwrap();
+        });
+        let ctx = egui::Context::default();
+        let mut view = View::default();
+        view.start_primary_load(&ctx, path.clone(), None, None);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let loaded = loop {
+            if let Some(loaded) = view.poll_markers() { break loaded; }
+            assert!(Instant::now() < deadline, "marker reader timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let (data, _) = loaded.result.expect("local open failed");
+        drop_later(view.show(data, loaded.rx, 1, 1.0, 0.0));
+        while view.comments_rx.is_some() {
+            view.poll_comments();
+            assert!(Instant::now() < deadline, "comment reader timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            view.comments.list.list().iter().any(|comment| comment.text == "appended during open"),
+            "the Comment appended after the still stage must reach the view: {:?}",
+            view.comments.list.list()
+        );
     }
 }

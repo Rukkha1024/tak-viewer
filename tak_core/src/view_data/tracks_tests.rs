@@ -4,6 +4,8 @@ use crate::edit::fill::{FillMethod, FillRequest, NumericalFill};
 use crate::edit::label::{LabelEditor, LabelRequest, LabelScope, UnlabelRequest, VerifiedCreation};
 use crate::edit::save::{read_creation_streams, FileVersion, SaveRequest, TakmSave};
 use crate::edit::{EditDocument, EditPatch, EditSelection, PreparedInput};
+use crate::tak::channels::{CHANNELS_HEADER, TRANSLATION};
+use std::path::Path;
 
 fn runs(data: &ViewData, uid: Uid) -> &SharedVec<(i64, i64)> {
     &data
@@ -230,4 +232,228 @@ fn a_recorded_sample_without_x_is_no_gap_but_is_not_shown() {
     assert_eq!((made.gaps, made.in_range), (vec![(3, 3)], 4));
     let shown: Vec<_> = made.dense.iter().map(display_sample_present).collect();
     assert_eq!(shown, [true, false, true, false, true]);
+}
+
+const STILL_FRAME: u32 = 4;
+const STILL_END: u32 = 9;
+const STILL_PARENT: Uid = [7; 16];
+
+struct StillCase {
+    name: &'static str,
+    samples: Vec<Vec<(u32, [f32; 3])>>,
+    frame_rate: Option<&'static str>,
+    expect_warning: bool,
+}
+
+fn still_cases() -> Vec<StillCase> {
+    let empty = vec![vec![]; 4];
+    let one = (0..4).map(|i| {
+        vec![(STILL_FRAME, [100.0 + i as f32 * 10.0, 1200.0 + i as f32, -50.0])]
+    }).collect();
+    let large = (0..300).map(|i| {
+        vec![(STILL_FRAME, [100.0 + i as f32 * 0.1, 1000.0 + i as f32, -50.0])]
+    }).collect();
+    vec![
+        StillCase { name: "empty", samples: empty, frame_rate: Some("100"), expect_warning: false },
+        // Omitting FrameRate gives a non-empty warning list for the comparison.
+        StillCase { name: "one-sample", samples: one, frame_rate: None, expect_warning: true },
+        StillCase { name: "large", samples: large, frame_rate: Some("100"), expect_warning: false },
+    ]
+}
+
+fn still_utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+fn still_meta(frame_rate: Option<&str>) -> Vec<u8> {
+    let mut xml = format!(
+        "<properties><property><name>StartFrame</name><value>0</value></property>\
+         <property><name>EndFrame</name><value>{}</value></property>",
+        STILL_END
+    );
+    if let Some(rate) = frame_rate {
+        xml.push_str(&format!("<property><name>FrameRate</name><value>{rate}</value></property>"));
+    }
+    xml.push_str("</properties>");
+    let mut meta = vec![0u8; 6];
+    meta.extend(still_utf16(&xml));
+    meta
+}
+
+fn still_uid(index: usize) -> Uid {
+    let mut uid = [0u8; 16];
+    uid[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+    uid[15] = 0xa5;
+    uid
+}
+
+fn still_marker_node(name: &str, uid: Uid, slot: u32) -> Vec<u8> {
+    let mut node = crate::sample_tak::marker_node(name, 0);
+    let uid_at = node.len() - 49;
+    node[uid_at..uid_at + 16].copy_from_slice(&uid);
+    let slot_at = node.len() - 4;
+    node[slot_at - 16..slot_at].copy_from_slice(&STILL_PARENT);
+    node[slot_at..].copy_from_slice(&slot.to_le_bytes());
+    node
+}
+
+/// Raw Nodes/Channels/MetaData streams for a still: each marker has its given samples (empty =
+/// absent). `frame_rate` None omits the property to produce a warning.
+fn still_streams(samples: &[Vec<(u32, [f32; 3])>], frame_rate: Option<&str>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut nodes = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut channels = CHANNELS_HEADER.to_vec();
+    channels.extend((samples.len() as u32).to_le_bytes());
+    for (index, marker_samples) in samples.iter().enumerate() {
+        let uid = still_uid(index);
+        nodes.extend(still_marker_node(&format!("M{index}"), uid, index as u32));
+        channels.extend(TRANSLATION);
+        channels.extend(uid);
+        channels.extend([0u8; 12]);
+        channels.extend((marker_samples.len() as u32).to_le_bytes());
+        for &(frame, xyz) in marker_samples {
+            channels.extend(frame.to_le_bytes());
+            for value in xyz {
+                channels.extend(value.to_le_bytes());
+            }
+        }
+    }
+    (nodes, channels, still_meta(frame_rate))
+}
+
+fn bounds_bits(bounds: Option<(Vec3, Vec3)>) -> Option<[u32; 6]> {
+    bounds.map(|(lo, hi)| [
+        lo.x.to_bits(), lo.y.to_bits(), lo.z.to_bits(),
+        hi.x.to_bits(), hi.y.to_bits(), hi.z.to_bits(),
+    ])
+}
+
+fn assert_same_view(a: &ViewData, b: &ViewData, label: &str) {
+    assert_eq!(a.unit_scale.to_bits(), b.unit_scale.to_bits(), "{label}: unit_scale");
+    assert_eq!(a.start_frame, b.start_frame, "{label}: start_frame");
+    assert_eq!(a.end_frame, b.end_frame, "{label}: end_frame");
+    assert_eq!(bounds_bits(a.bounds), bounds_bits(b.bounds), "{label}: bounds");
+    assert_eq!(a.take.warnings, b.take.warnings, "{label}: warnings");
+    assert_eq!(a.take.frame_rate.to_bits(), b.take.frame_rate.to_bits(), "{label}: frame_rate");
+    assert_eq!(a.preview_initial_frame(), b.preview_initial_frame(), "{label}: preview frame");
+    assert_eq!(a.is_first_pose(), b.is_first_pose(), "{label}: first pose");
+    assert_eq!(a.is_preview(), b.is_preview(), "{label}: preview");
+    for frame in [a.start_frame - 1, a.start_frame, i64::from(STILL_FRAME), a.end_frame, a.end_frame + 1] {
+        assert_eq!(a.display_frame(frame), b.display_frame(frame), "{label}: display_frame({frame})");
+    }
+    assert_eq!(a.markers.len(), b.markers.len(), "{label}: markers");
+    for (index, (x, y)) in a.markers.iter().zip(&b.markers).enumerate() {
+        assert_eq!(x.traj, y.traj, "{label}: marker {index} traj");
+        assert_eq!(x.uid, y.uid, "{label}: marker {index} uid");
+        assert_eq!(x.name, y.name, "{label}: marker {index} name");
+        assert_eq!(x.kind, y.kind, "{label}: marker {index} kind");
+        assert_eq!(x.slot, y.slot, "{label}: marker {index} slot");
+        assert_eq!(x.parent, y.parent, "{label}: marker {index} parent");
+        assert_eq!(x.color, y.color, "{label}: marker {index} color");
+        assert_eq!(x.group, y.group, "{label}: marker {index} group");
+        assert_eq!(x.span, y.span, "{label}: marker {index} span");
+        assert_eq!(bounds_bits(x.bounds), bounds_bits(y.bounds), "{label}: marker {index} bounds");
+        assert_eq!(x.in_range, y.in_range, "{label}: marker {index} in_range");
+        assert_eq!(x.preview_frames, y.preview_frames, "{label}: marker {index} preview_frames");
+        assert_eq!(x.n_samples, y.n_samples, "{label}: marker {index} n_samples");
+        assert_eq!(x.fill_pct.to_bits(), y.fill_pct.to_bits(), "{label}: marker {index} fill_pct");
+        assert_eq!(x.gaps, y.gaps, "{label}: marker {index} gaps");
+        assert_eq!(x.max_gap, y.max_gap, "{label}: marker {index} max_gap");
+        assert_eq!(x.segments, y.segments, "{label}: marker {index} segments");
+        assert_eq!(x.dense.len(), y.dense.len(), "{label}: marker {index} dense len");
+        assert!(
+            x.dense.iter().zip(&y.dense).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)),
+            "{label}: marker {index} dense bits"
+        );
+    }
+    assert_eq!(format!("{:?}", a.groups), format!("{:?}", b.groups), "{label}: groups");
+    assert_eq!(format!("{:?}", a.sticks), format!("{:?}", b.sticks), "{label}: sticks");
+    assert_eq!(format!("{:?}", a.plates), format!("{:?}", b.plates), "{label}: plates");
+    assert_eq!(format!("{:?}", a.devices), format!("{:?}", b.devices), "{label}: devices");
+    assert_eq!(a.occlusion.len(), b.occlusion.len(), "{label}: occlusion len");
+    assert!(
+        a.occlusion.iter().zip(&b.occlusion).all(|(x, y)| x.to_bits() == y.to_bits()),
+        "{label}: occlusion bits"
+    );
+}
+
+#[test]
+fn still_decode_rows_match_for_serial_and_parallel_workers() {
+    let threads = crate::par::threads();
+    for case in still_cases() {
+        let (nodes, channels, meta) = still_streams(&case.samples, case.frame_rate);
+        let serial = crate::tak::decode_markers_at_width(Path::new("still.tak"), 0, &nodes, &channels, &meta, true, 1).unwrap();
+        let parallel = crate::tak::decode_markers_at_width(Path::new("still.tak"), 0, &nodes, &channels, &meta, true, threads).unwrap();
+        assert_eq!(serial.start_frame, 0, "{}", case.name);
+        assert_eq!(serial.end_frame, i64::from(STILL_END), "{}", case.name);
+        assert_eq!(serial.frame_rate.to_bits(), parallel.frame_rate.to_bits(), "{}", case.name);
+        assert_eq!(serial.warnings, parallel.warnings, "{}", case.name);
+        assert_eq!(serial.warnings.is_empty(), !case.expect_warning, "{}", case.name);
+        assert_eq!(serial.label_groups_unread, parallel.label_groups_unread, "{}", case.name);
+        assert_eq!(serial.trajectories.len(), case.samples.len(), "{}", case.name);
+        assert_eq!(parallel.trajectories.len(), serial.trajectories.len(), "{}", case.name);
+        for (index, (a, b)) in serial.trajectories.iter().zip(&parallel.trajectories).enumerate() {
+            assert_eq!(a.name, format!("M{index}"), "{} marker {index} order", case.name);
+            assert_eq!(a.uid, b.uid, "{} marker {index} uid", case.name);
+            assert_eq!(a.name, b.name, "{} marker {index} name", case.name);
+            assert_eq!(a.parent_uid, b.parent_uid, "{} marker {index} parent", case.name);
+            assert_eq!(a.slot, b.slot, "{} marker {index} slot", case.name);
+            assert_eq!(a.kind, b.kind, "{} marker {index} kind", case.name);
+            assert_eq!(a.frames, b.frames, "{} marker {index} frames", case.name);
+            assert_eq!(a.xyz.len(), b.xyz.len(), "{} marker {index} xyz len", case.name);
+            assert!(
+                a.xyz.iter().zip(&b.xyz).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                "{} marker {index} xyz bits", case.name
+            );
+            assert_eq!(a.raw16_sha256, b.raw16_sha256, "{} marker {index} sha", case.name);
+            assert_eq!(
+                gaps(&a.frames, serial.start_frame, serial.end_frame),
+                gaps(&b.frames, parallel.start_frame, parallel.end_frame),
+                "{} marker {index} gaps", case.name
+            );
+        }
+        assert!(serial.assets.is_empty() && parallel.assets.is_empty(), "{}", case.name);
+        assert!(serial.label_groups.is_empty() && parallel.label_groups.is_empty(), "{}", case.name);
+        assert!(serial.plates.is_empty() && parallel.plates.is_empty(), "{}", case.name);
+    }
+}
+
+#[test]
+fn still_view_data_matches_for_serial_and_parallel_workers() {
+    let threads = crate::par::threads();
+    let requested = i64::from(STILL_FRAME);
+    for case in still_cases() {
+        let (nodes, channels, meta) = still_streams(&case.samples, case.frame_rate);
+        let take = crate::tak::decode_markers_at_width(Path::new("still.tak"), 0, &nodes, &channels, &meta, false, 1).unwrap();
+        let runs: Vec<Vec<(i64, i64)>> = take.trajectories.iter().map(|t| segments(&t.frames)).collect();
+        for (shape, with_preview) in [("local-still", true), ("ssh-first-pose", false)] {
+            let preview = || with_preview.then(|| crate::remote::PreviewMotion { requested, runs: runs.clone() });
+            let serial = ViewData::build_with_previous_markers_at_width(take.clone(), None, None, preview(), Some(requested), 1);
+            let parallel = ViewData::build_with_previous_markers_at_width(take.clone(), None, None, preview(), Some(requested), threads);
+            let label = format!("{} {shape}", case.name);
+            assert_same_view(&serial, &parallel, &label);
+            assert_eq!(serial.preview_initial_frame(), Some(requested), "{label}: preview frame");
+            assert_eq!((serial.is_first_pose(), serial.is_preview()), (true, true), "{label}: still stage");
+            assert_eq!(serial.display_frame(serial.end_frame + 5), requested, "{label}: display frame");
+            let expected_scale = if case.name == "empty" { 1.0f32 } else { 0.001 };
+            assert_eq!(serial.unit_scale.to_bits(), expected_scale.to_bits(), "{label}: unit_scale");
+            assert_eq!(serial.take.warnings.is_empty(), !case.expect_warning, "{label}: warnings");
+            assert_eq!(serial.markers.len(), case.samples.len(), "{label}: markers");
+            for (marker, samples) in serial.markers.iter().zip(&case.samples) {
+                assert_eq!(marker.n_samples, samples.len(), "{label}: n_samples");
+                assert_eq!(marker.span, samples.first().map(|&(f, _)| (i64::from(f), i64::from(f))), "{label}: span");
+            }
+        }
+    }
+}
+
+#[test]
+fn still_build_width_uses_caller_only_for_small_stills() {
+    let threads = crate::par::threads();
+    assert_eq!(track_map_width(true, 0), 1);
+    assert_eq!(track_map_width(true, 4), 1);
+    assert_eq!(track_map_width(true, 256), 1);
+    assert_eq!(track_map_width(true, 257), threads);
+    // Exact motion and stride previews stay parallel even when little work is ready.
+    assert_eq!(track_map_width(false, 0), threads);
+    assert_eq!(track_map_width(false, 4), threads);
 }

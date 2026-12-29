@@ -384,6 +384,32 @@ impl DeviceHeaders {
     }
 }
 
+/// A still has at most one 16-byte sample per marker. Up to 256 trajectories (4096 coordinate
+/// bytes) are cheaper on the caller than on helper threads; `view_data` uses the same still limit.
+pub(crate) const SMALL_STILL_MAX_TRACKS: usize = 256;
+
+fn decode_width(rows: &[channels::MarkerRow]) -> usize {
+    let still = rows.iter().all(|row| row.data_end - row.data_start <= 16);
+    if still && rows.len() <= SMALL_STILL_MAX_TRACKS { 1 } else { crate::par::threads() }
+}
+
+type DecodedRow = (Vec<u32>, Vec<[f32; 3]>, String);
+
+/// Decode samples for `rows`: width 1 maps on the caller, any other width on `par_map`'s threads.
+fn decode_rows(channels: &[u8], rows: &[channels::MarkerRow], sha: bool, width: usize) -> Vec<DecodedRow> {
+    if width == 1 {
+        crate::par::par_map_at_most(rows, 1, |row| decode_row(channels, row, sha))
+    } else {
+        crate::par::par_map(rows, |row| decode_row(channels, row, sha))
+    }
+}
+
+fn decode_row(channels: &[u8], row: &channels::MarkerRow, sha: bool) -> DecodedRow {
+    let raw16 = &channels[row.data_start..row.data_end];
+    let (frames, xyz) = channels::decode_samples(raw16);
+    (frames, xyz, if sha { container::sha256_hex(raw16) } else { String::new() })
+}
+
 /// Everything except the analog devices (`analog` empty). `channels` may hold only the
 /// non-analog records (`fast_read`). `sha`: fill `Trajectory::raw16_sha256` (for `--dump`).
 pub(crate) fn decode_markers(
@@ -394,17 +420,124 @@ pub(crate) fn decode_markers(
     meta: &[u8],
     sha: bool,
 ) -> Result<Take> {
-    let metadata_props = metadata::parse_properties(meta)?;
+    let parsed = parse_marker_metadata(nodes, meta, MetadataOrder::PropsFirst)?;
+    decode_markers_inner(path, file_size, nodes, channels, sha, None, &parsed)
+}
+
+/// Same result as `decode_markers` with metadata parsed once for the whole open.
+pub(crate) fn decode_markers_prepared(
+    path: &Path,
+    file_size: usize,
+    nodes: &[u8],
+    channels: &[u8],
+    sha: bool,
+    parsed: &MarkerMetadata,
+) -> Result<Take> {
+    decode_markers_inner(path, file_size, nodes, channels, sha, None, parsed)
+}
+
+/// Decode with an explicit worker width. Tests compare both ends on the same input.
+#[cfg(test)]
+pub(crate) fn decode_markers_at_width(
+    path: &Path,
+    file_size: usize,
+    nodes: &[u8],
+    channels: &[u8],
+    meta: &[u8],
+    sha: bool,
+    width: usize,
+) -> Result<Take> {
+    let parsed = parse_marker_metadata(nodes, meta, MetadataOrder::PropsFirst)?;
+    decode_markers_inner(path, file_size, nodes, channels, sha, Some(width), &parsed)
+}
+
+/// Parsed marker metadata reused within one open. `props` keeps MetaData file order; `assets`
+/// and `markers` are the strict node parse results. Raw node bytes stay with the caller.
+#[derive(Debug, Default)]
+pub(crate) struct MarkerMetadata {
+    pub(crate) props: Vec<(String, String)>,
+    pub(crate) assets: HashSet<Uid>,
+    pub(crate) markers: Vec<nodes::MarkerNode>,
+}
+
+/// Refusal precedence differs between the manifest reader (markers before properties) and
+/// `decode_markers` (properties before markers). Both orders share this parse code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataOrder {
+    PropsFirst,
+    MarkersFirst,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MARKER_METADATA_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEVICE_NODE_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_parse_counts() {
+    MARKER_METADATA_PARSE_CALLS.with(|calls| calls.set(0));
+    DEVICE_NODE_PARSE_CALLS.with(|calls| calls.set(0));
+}
+
+/// `(marker metadata parses, device node parses)` on this thread since reset.
+#[cfg(test)]
+pub(crate) fn parse_counts() -> (usize, usize) {
+    (
+        MARKER_METADATA_PARSE_CALLS.with(|calls| calls.get()),
+        DEVICE_NODE_PARSE_CALLS.with(|calls| calls.get()),
+    )
+}
+
+pub(crate) fn parse_marker_metadata(
+    nodes: &[u8],
+    meta: &[u8],
+    order: MetadataOrder,
+) -> Result<MarkerMetadata> {
+    #[cfg(test)]
+    MARKER_METADATA_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    match order {
+        MetadataOrder::PropsFirst => {
+            let props = metadata::parse_properties(meta)?;
+            let assets = nodes::skeleton_asset_set(nodes)?;
+            let markers = nodes::parse_marker_nodes(nodes, &assets)?;
+            Ok(MarkerMetadata { props, assets, markers })
+        }
+        MetadataOrder::MarkersFirst => {
+            let assets = nodes::skeleton_asset_set(nodes)?;
+            let markers = nodes::parse_marker_nodes(nodes, &assets)?;
+            let props = metadata::parse_properties(meta)?;
+            Ok(MarkerMetadata { props, assets, markers })
+        }
+    }
+}
+
+pub(crate) fn parse_device_nodes(nodes: &[u8]) -> Result<Vec<nodes::DeviceNode>> {
+    #[cfg(test)]
+    DEVICE_NODE_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    nodes::analog_device_nodes(nodes)
+}
+
+fn decode_markers_inner(
+    path: &Path,
+    file_size: usize,
+    nodes: &[u8],
+    channels: &[u8],
+    sha: bool,
+    forced_width: Option<usize>,
+    parsed: &MarkerMetadata,
+) -> Result<Take> {
+    let metadata_props = &parsed.props;
     let lookup = |key: &str| metadata_props.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-    let asset_set = nodes::skeleton_asset_set(nodes)?;
-    let markers = nodes::parse_marker_nodes(nodes, &asset_set)?;
+    let asset_set = &parsed.assets;
+    let markers = &parsed.markers;
     let frame = |key: &str| match lookup(key) {
         Some(v) => metadata::python_int(v),
         None => err(format!("Metadata {key} missing")),
     };
     let start_frame = frame("StartFrame")?;
     let end_frame = frame("EndFrame")?;
-    let rows = channels::read_marker_channels(channels, &markers, start_frame, end_frame, &asset_set)?;
+    let rows = channels::read_marker_channels(channels, markers, start_frame, end_frame, asset_set)?;
 
     let mut warnings = Vec::new();
     let frame_rate = match lookup("FrameRate").map(metadata::python_float) {
@@ -418,12 +551,8 @@ pub(crate) fn decode_markers(
             0.0
         }
     };
-    // Sample decoding per trajectory on several threads (same result as one loop).
-    let decoded = crate::par::par_map(&rows, |row| {
-        let raw16 = &channels[row.data_start..row.data_end];
-        let (frames, xyz) = channels::decode_samples(raw16);
-        (frames, xyz, if sha { container::sha256_hex(raw16) } else { String::new() })
-    });
+    let width = forced_width.unwrap_or_else(|| decode_width(&rows));
+    let decoded = decode_rows(channels, &rows, sha, width);
     let mut trajectories: Vec<Trajectory> = rows
         .into_iter()
         .zip(decoded)
@@ -445,7 +574,7 @@ pub(crate) fn decode_markers(
         })
         .collect();
     let assets = skeleton::read_assets(nodes, &trajectories, &mut warnings);
-    apply_lenient_memberships(nodes, &asset_set, &assets, &mut trajectories);
+    apply_lenient_memberships(nodes, asset_set, &assets, &mut trajectories);
     let (label_groups, label_groups_unread) = match nodes::label_groups(nodes) {
         Ok(groups) => (groups, false),
         Err(e) => {
@@ -466,7 +595,7 @@ pub(crate) fn decode_markers(
     Ok(Take {
         path: path.to_path_buf(),
         file_size: file_size as u64,
-        metadata: metadata_props,
+        metadata: parsed.props.clone(),
         frame_rate,
         start_frame,
         end_frame,
@@ -676,5 +805,127 @@ mod tests {
             assert_eq!(take.label_groups.len(), groups, "{name}");
             assert!(!take.label_groups_unread, "{name}");
         }
+    }
+
+    #[test]
+    fn still_decode_width_uses_caller_only_for_small_stills() {
+        let row = |samples: usize| channels::MarkerRow {
+            node: nodes::MarkerNode {
+                uid: [1; 16],
+                name: "M".into(),
+                parent: None,
+                slot_raw: None,
+                slot: None,
+                kind: MarkerKind::Unlabeled,
+                asset_uid: None,
+                descriptor_sha256: String::new(),
+            },
+            data_start: 0,
+            data_end: samples * 16,
+        };
+        let width = |tracks: usize, samples: usize| decode_width(&vec![row(samples); tracks]);
+        assert_eq!(width(0, 0), 1);
+        assert_eq!(width(4, 0), 1);
+        assert_eq!(width(4, 1), 1);
+        assert_eq!(width(256, 1), 1);
+        assert_eq!(width(257, 1), crate::par::threads());
+        assert_eq!(width(4, 2), crate::par::threads());
+    }
+
+    fn extract_streams(raw: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let container = container::Container::parse(raw).unwrap();
+        let list = container.read_named(&["Nodes.dat", "Channels.dat", "MetaData.dat"]).unwrap();
+        let get = |name: &str| list.iter().find(|(n, _)| n.as_str() == name).unwrap().1.clone();
+        (get("Nodes.dat"), get("Channels.dat"), get("MetaData.dat"))
+    }
+
+    fn replace_utf16(bytes: &mut Vec<u8>, old: &str, new: &str) {
+        let old = nodes::utf16(old);
+        let new = nodes::utf16(new);
+        assert_eq!(old.len(), new.len(), "same-length UTF-16 replacement");
+        let at = bytes.windows(old.len()).position(|w| w == old).expect("UTF-16 pattern");
+        bytes[at..at + old.len()].copy_from_slice(&new);
+    }
+
+    fn assert_prepared_equivalent(nodes: &[u8], channels: &[u8], meta: &[u8], context: &str) {
+        let path = Path::new("fixture.tak");
+        let ordinary = decode_markers(path, 0, nodes, channels, meta, true).unwrap();
+        reset_parse_counts();
+        let parsed = parse_marker_metadata(nodes, meta, MetadataOrder::PropsFirst).unwrap();
+        assert_eq!(parse_counts(), (1, 0), "{context}: metadata parsed once");
+        let prepared = decode_markers_prepared(path, 0, nodes, channels, true, &parsed).unwrap();
+        assert_eq!(parse_counts(), (1, 0), "{context}: prepared decode parses no metadata");
+        assert_eq!(prepared.metadata, ordinary.metadata, "{context}: metadata");
+        assert_eq!(prepared.frame_rate.to_bits(), ordinary.frame_rate.to_bits(), "{context}: frame_rate");
+        assert_eq!((prepared.start_frame, prepared.end_frame), (ordinary.start_frame, ordinary.end_frame), "{context}: frame range");
+        assert_eq!(prepared.warnings, ordinary.warnings, "{context}: warnings");
+        assert_eq!(prepared.label_groups_unread, ordinary.label_groups_unread, "{context}: label_groups_unread");
+        assert!(prepared.analog.is_empty() && prepared.device_names.is_empty() && prepared.device_sampling.is_empty());
+        assert_eq!(prepared.trajectories.len(), ordinary.trajectories.len(), "{context}: trajectory count");
+        for (a, b) in prepared.trajectories.iter().zip(&ordinary.trajectories) {
+            assert_eq!(
+                (a.uid, &a.name, a.parent_uid, a.slot_raw, a.slot, a.kind, a.asset_uid, a.lenient_membership),
+                (b.uid, &b.name, b.parent_uid, b.slot_raw, b.slot, b.kind, b.asset_uid, b.lenient_membership),
+                "{context}: trajectory identity"
+            );
+            assert_eq!(a.frames.as_slice(), b.frames.as_slice(), "{context}: frames {}", a.name);
+            let bits = |xyz: &crate::shared_vec::SharedVec<[f32; 3]>| xyz.iter()
+                .map(|v| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()])
+                .collect::<Vec<_>>();
+            assert_eq!(bits(&a.xyz), bits(&b.xyz), "{context}: xyz {}", a.name);
+            assert_eq!(a.raw16_sha256, b.raw16_sha256, "{context}: sha {}", a.name);
+        }
+        assert_eq!(format!("{:?}", prepared.assets), format!("{:?}", ordinary.assets), "{context}: assets");
+        assert_eq!(format!("{:?}", prepared.label_groups), format!("{:?}", ordinary.label_groups), "{context}: label_groups");
+        assert_eq!(format!("{:?}", prepared.plates), format!("{:?}", ordinary.plates), "{context}: plates");
+    }
+
+    #[test]
+    fn parse_marker_metadata_preserves_error_order_for_each_caller() {
+        let bad_nodes = vec![0u8; 8];
+        let bad_meta = b"nothing here".to_vec();
+        assert_eq!(nodes::parse_marker_nodes(&bad_nodes, &HashSet::new()).unwrap_err().0, "No Marker nodes found");
+        assert_eq!(metadata::parse_properties(&bad_meta).unwrap_err().0, "Metadata XML missing");
+        assert_eq!(
+            decode_markers(Path::new("bad.tak"), 0, &bad_nodes, &[], &bad_meta, false).unwrap_err().0,
+            "Metadata XML missing"
+        );
+        assert_eq!(parse_marker_metadata(&bad_nodes, &bad_meta, MetadataOrder::PropsFirst).unwrap_err().0, "Metadata XML missing");
+        assert_eq!(parse_marker_metadata(&bad_nodes, &bad_meta, MetadataOrder::MarkersFirst).unwrap_err().0, "No Marker nodes found");
+        let (valid_nodes, _, valid_meta) = extract_streams(&crate::sample_tak::sample_tak_for_label_assignments());
+        for order in [MetadataOrder::PropsFirst, MetadataOrder::MarkersFirst] {
+            assert_eq!(parse_marker_metadata(&valid_nodes, &bad_meta, order).unwrap_err().0, "Metadata XML missing");
+            assert_eq!(parse_marker_metadata(&bad_nodes, &valid_meta, order).unwrap_err().0, "No Marker nodes found");
+        }
+    }
+
+    #[test]
+    fn decode_markers_prepared_matches_decode_markers_warnings_and_refusals() {
+        let (nodes_b, channels_b, meta_b) = extract_streams(&crate::sample_tak::sample_tak_for_definitions());
+        assert_prepared_equivalent(&nodes_b, &channels_b, &meta_b, "definitions");
+        let (nodes_a, channels_a, meta_a) = extract_streams(&crate::sample_tak::sample_tak_for_label_assignments());
+        assert_prepared_equivalent(&nodes_a, &channels_a, &meta_a, "labels");
+        let mut missing_rate = meta_a.clone();
+        replace_utf16(&mut missing_rate, "<name>FrameRate</name>", "<name>FrameRatX</name>");
+        assert_prepared_equivalent(&nodes_a, &channels_a, &missing_rate, "missing rate");
+        let mut bad_rate = meta_a.clone();
+        replace_utf16(&mut bad_rate, "<name>FrameRate</name><value>100</value>", "<name>FrameRate</name><value>abc</value>");
+        assert_prepared_equivalent(&nodes_a, &channels_a, &bad_rate, "bad rate");
+        let (raw_groups, _) = malformed_label_groups_take();
+        let (nodes_g, channels_g, meta_g) = extract_streams(&raw_groups);
+        assert_prepared_equivalent(&nodes_g, &channels_g, &meta_g, "malformed label groups");
+        let plate_text = "{\n    \"properties\": [oops";
+        let mut framed = (plate_text.encode_utf16().count() as u16).to_le_bytes().to_vec();
+        framed.extend(nodes::utf16(plate_text));
+        let mut nodes_plate = nodes_a.clone();
+        nodes_plate.extend(framed);
+        assert_prepared_equivalent(&nodes_plate, &channels_a, &meta_a, "malformed plate json");
+        let mut bad_bounds = meta_a.clone();
+        replace_utf16(&mut bad_bounds, "<name>StartFrame</name>", "<name>StartFramX</name>");
+        let ordinary = decode_markers(Path::new("fixture.tak"), 0, &nodes_a, &channels_a, &bad_bounds, true).unwrap_err().to_string();
+        assert_eq!(ordinary, "Metadata StartFrame missing");
+        let parsed = parse_marker_metadata(&nodes_a, &bad_bounds, MetadataOrder::PropsFirst).unwrap();
+        let prepared = decode_markers_prepared(Path::new("fixture.tak"), 0, &nodes_a, &channels_a, true, &parsed).unwrap_err().to_string();
+        assert_eq!(prepared, ordinary);
     }
 }

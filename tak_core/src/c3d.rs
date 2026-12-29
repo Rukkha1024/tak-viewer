@@ -11,6 +11,14 @@ pub(crate) use import::{decode, imported};
 pub fn uses_c3d(path: &Path) -> bool {
     command::is_c3d(path) || crate::takm::is_embedded_c3d(path)
 }
+
+/// C3D extension or an embedded C3D packed archive already opened by the caller.
+pub fn uses_c3d_opened(path: &Path, archive: Option<&crate::takm::v2::Archive<'_>>) -> bool {
+    command::is_c3d(path) || match archive {
+        Some(archive) => crate::takm::is_embedded_c3d_archive(archive),
+        None => crate::takm::is_embedded_c3d(path),
+    }
+}
 pub use import::{definition_error, open, read, Opened, SaveChoice, SaveTarget};
 mod labels;
 mod place;

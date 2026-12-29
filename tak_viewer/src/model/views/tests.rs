@@ -25,12 +25,10 @@ fn local_stages_keep_state_until_exact_and_gate_initial_analog() {
         label: Some("stage.takm|512".into()),
     })).unwrap();
     let mut next = 10;
+    // A future start time must not hold the still back.
     view.open_started = Some(Instant::now() + Duration::from_secs(30));
     assert!(view.poll_local_open(&ctx, 1.0, &mut next).is_none());
-    assert!(view.data.is_none(), "reserve the head start for an exact-only open");
-    view.open_started = Some(Instant::now() - Duration::from_millis(300));
-    assert!(view.poll_local_open(&ctx, 1.0, &mut next).is_none());
-    assert!(view.is_first_pose());
+    assert!(view.is_first_pose(), "the queued still is shown on this poll");
     view.pb.set_frame(5, 0.0);
     assert_eq!(view.pb.frame, 3, "keep the saved cursor during the still");
     assert_eq!(view.primary, Some(0));
@@ -85,7 +83,8 @@ fn local_stages_prefer_ready_exact_and_discard_late_cancelled_results() {
     stage.send(first()).unwrap();
     view.held.as_ref().unwrap().send(LoadMsg::Markers(Ok((sample_data(path, &["A"]), vec![])))).unwrap();
     assert!(view.poll_local_open(&ctx, 1.0, &mut next).unwrap().1.is_ok());
-    assert!(!view.is_ssh_preview());
+    assert!(!view.is_ssh_preview() && !view.local_stage_shown, "exact motion wins when both are ready");
+    assert!(view.data.as_ref().unwrap().markers[0].position(5).is_some(), "exact data is installed");
 
     view.hold_load(path.into(), None);
     let old = view.held.clone().unwrap();
@@ -125,6 +124,165 @@ fn local_stage_failure_keeps_its_last_pose_unshareable() {
     assert!(view.loading.is_none() && view.shared_file().is_none());
     assert_eq!(view.preview_status(), Some("Preview · incomplete"));
     assert!(view.pending_first_paint().is_none());
+}
+
+/// A small local file goes still then exact with no preview view built or sent.
+#[test]
+fn small_local_file_skips_preview_view_and_returns_exact_motion() {
+    use super::local_first::Stage;
+    let dir = tak_core::test_support::TempDir::new("local_small_no_preview");
+    let tak = dir.join("small.tak");
+    // sample_tak() carries untyped analog channels and converts to opaque-v1; this fixture
+    // becomes a hybrid v2 archive that takes the staged local path.
+    std::fs::write(&tak, tak_core::sample_tak::sample_tak_for_label_assignments()).unwrap();
+    let path = tak_core::takm::convert(&tak, None).unwrap().out;
+    let ctx = egui::Context::default();
+    let (tx, rx) = channel();
+    let read = super::local_first::read(&path, &ctx, &AtomicBool::new(false), tx).unwrap();
+    let stages: Vec<&str> = rx.try_iter().map(|stage| match stage {
+        Stage::First(..) => "first",
+        Stage::Preview(_) => "preview",
+    }).collect();
+    assert_eq!(stages, ["first"], "a small local file sends only the still stage");
+    let exact = tak_core::tak::read_take(&path).unwrap();
+    assert_eq!(read.take.trajectories.len(), exact.trajectories.len());
+    for (got, want) in read.take.trajectories.iter().zip(&exact.trajectories) {
+        assert_eq!(got.uid, want.uid);
+        assert_eq!(got.frames.as_slice(), want.frames.as_slice());
+        assert_eq!(got.xyz.as_slice(), want.xyz.as_slice());
+    }
+}
+
+/// A small hybrid v2 `.takm` (no analog channels, so conversion keeps the staged layout).
+fn small_hybrid_v2_takm(dir: &tak_core::test_support::TempDir) -> PathBuf {
+    let tak = dir.join("small.tak");
+    std::fs::write(&tak, tak_core::sample_tak::sample_tak_for_label_assignments()).unwrap();
+    tak_core::takm::convert(&tak, None).unwrap().out
+}
+
+/// Deterministic pseudo-random marker positions so PCo cannot shrink the motion.
+fn pseudo_random_xyz(name: &str, frame: u32) -> [f32; 3] {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (u64::from(frame) + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    for byte in name.bytes() {
+        x = (x ^ u64::from(byte)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % 10_000) as f32 / 10_000.0
+    };
+    [next(), next(), next()]
+}
+
+#[test]
+fn preview_is_useful_uses_bytes_below_the_measurement_floor_and_50_ms_above_it() {
+    use std::time::Duration;
+    use tak_core::tak::fast_read::preview_is_useful;
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    // Too few bytes read: decide from bytes alone (4 MiB of exact motion).
+    assert!(!preview_is_useful(4 * MIB - 1, 64 * KIB - 1, Duration::from_secs(1)));
+    assert!(preview_is_useful(4 * MIB, 64 * KIB - 1, Duration::from_secs(1)));
+    // Too little time used: decide from bytes alone.
+    assert!(!preview_is_useful(4 * MIB - 1, 64 * KIB, Duration::from_micros(99)));
+    assert!(preview_is_useful(4 * MIB, 64 * KIB, Duration::from_micros(99)));
+    // Exactly 64 KiB read and 0.1 ms used are measured: rate = 655.36 MB/s.
+    // 4.3 MB expected = 4.3e6 / 655.36e6 + 4.3e6 / 100e6 = 49.56 ms < 50 ms.
+    assert!(!preview_is_useful(4_300_000, 64 * KIB, Duration::from_micros(100)));
+    // 4.4 MB expected = 50.71 ms >= 50 ms.
+    assert!(preview_is_useful(4_400_000, 64 * KIB, Duration::from_micros(100)));
+    // 100 MB/s read rate for 1 s: expected = left / 100 MB/s + left / 100 MB/s.
+    assert!(!preview_is_useful(2_499_999, 100_000_000, Duration::from_secs(1)));
+    assert!(preview_is_useful(2_500_000, 100_000_000, Duration::from_secs(1)));
+    assert!(preview_is_useful(2_500_001, 100_000_000, Duration::from_secs(1)));
+}
+
+#[test]
+fn preview_is_useful_for_slow_reads() {
+    use std::time::Duration;
+    use tak_core::tak::fast_read::preview_is_useful;
+    // 200 KB in 100 ms = 2 MB/s; 200 KB left takes 100 ms at that rate plus 2 ms at 100 MB/s.
+    assert!(preview_is_useful(200_000, 200_000, Duration::from_millis(100)));
+}
+
+#[test]
+fn large_local_file_still_sends_preview_view() {
+    use super::local_first::Stage;
+    let dir = tak_core::test_support::TempDir::new("local_large_preview");
+    let tak = dir.join("large.tak");
+    let raw = tak_core::sample_tak::sample_full_body_tak(10_000, |name, frame| Some(pseudo_random_xyz(name, frame)));
+    std::fs::write(&tak, raw).unwrap();
+    let path = tak_core::takm::convert(&tak, None).unwrap().out;
+    let ctx = egui::Context::default();
+    let (tx, rx) = channel();
+    let read = super::local_first::read(&path, &ctx, &AtomicBool::new(false), tx).unwrap();
+    let stages: Vec<&str> = rx.try_iter().map(|stage| match stage {
+        Stage::First(..) => "first",
+        Stage::Preview(_) => "preview",
+    }).collect();
+    assert_eq!(stages, ["first", "preview"], "a large local file keeps its preview view");
+    let exact = tak_core::tak::read_take(&tak).unwrap();
+    assert_eq!(read.take.trajectories.len(), exact.trajectories.len());
+    for (got, want) in read.take.trajectories.iter().zip(&exact.trajectories) {
+        assert_eq!(got.uid, want.uid);
+        assert_eq!(got.frames.as_slice(), want.frames.as_slice());
+        assert_eq!(got.xyz.as_slice(), want.xyz.as_slice());
+    }
+}
+
+#[test]
+fn failed_exact_read_after_skipped_preview_gives_the_same_error() {
+    use tak_core::tak::fast_read::{read_take_staged, read_take_staged_local, LocalStageKind};
+    let dir = tak_core::test_support::TempDir::new("local_damaged_exact");
+    let path = small_hybrid_v2_takm(&dir);
+    let digest = {
+        let file = std::fs::File::open(&path).unwrap();
+        let archive = tak_core::takm::v2::Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+        let catalog: serde_json::Value = serde_json::from_slice(archive.catalog_bytes()).unwrap();
+        catalog["parts"]["exact"][3].as_str().unwrap().to_owned()
+    };
+    assert_eq!(digest.len(), 64);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.windows(digest.len()).position(|window| window == digest.as_bytes()).unwrap();
+    bytes[at..at + digest.len()].fill(b'0');
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut public_stages = Vec::new();
+    let public_error = read_take_staged(&path, false, |stage| {
+        public_stages.push(stage.kind);
+        Ok(())
+    }).err().expect("the damaged exact member must fail");
+    let mut local_stages = Vec::new();
+    let local_error = read_take_staged_local(&path, false, |stage| {
+        local_stages.push(stage.kind);
+        Ok(())
+    }, || Ok(())).err().expect("the damaged exact member must fail locally too");
+    assert_eq!(public_stages, [LocalStageKind::FirstPose, LocalStageKind::Preview]);
+    assert_eq!(local_stages, [LocalStageKind::FirstPose]);
+    assert_eq!(local_error.0, public_error.0);
+}
+
+#[test]
+fn local_display_polls_cancellation_between_still_and_exact() {
+    use tak_core::tak::fast_read::{read_take_staged_local, LocalStageKind};
+    let dir = tak_core::test_support::TempDir::new("local_cancel_between");
+    let path = small_hybrid_v2_takm(&dir);
+    let cancel = AtomicBool::new(false);
+    let mut stages = Vec::new();
+    let result = read_take_staged_local(&path, false, |stage| {
+        stages.push(stage.kind);
+        if stage.kind == LocalStageKind::FirstPose {
+            cancel.store(true, Ordering::Release);
+        }
+        Ok(())
+    }, || if cancel.load(Ordering::Acquire) {
+        Err(tak_core::tak::TakError("파일 읽기를 멈췄어요.".into()))
+    } else {
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
 }
 use super::*;
 use super::selection::MAX_SPOTS;

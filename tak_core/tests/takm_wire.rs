@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tak_core::comments::{self, Event};
-use tak_core::sample_tak::{sample_tak_for_label_assignments, sample_tak_with_devices};
+use tak_core::sample_tak::{reversed_plate_take, sample_tak_for_label_assignments, sample_tak_with_devices};
 use tak_core::tak::{self, Take};
 use tak_core::takm::{self, verify::Verdict};
 use tak_core::test_support::TempDir;
@@ -58,6 +58,94 @@ fn assert_wire_sample(take: &Take) {
     assert_eq!(marker.name, "Test");
     assert_eq!(&marker.frames[..], &[1, 2, 8, 9]);
     assert_eq!(marker.raw16_sha256, wire_sample_sha());
+}
+
+fn f3_bits(v: &[f32; 3]) -> [u32; 3] {
+    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
+}
+
+fn assert_staged_matches_ordinary(name: &str, tak: &[u8]) {
+    let scratch = TempDir::new("takm_wire_staged");
+    let source = scratch.join(format!("{name}.tak"));
+    fs::write(&source, tak).unwrap();
+    let path = takm::convert(&source, None).unwrap().out;
+    let ordinary = tak::read_take(&path).unwrap();
+    let mut stages = Vec::new();
+    let mut read = tak::fast_read::read_take_staged(&path, true, |stage| {
+        stages.push((stage.kind, stage.take));
+        Ok(())
+    }).unwrap();
+    use tak::fast_read::LocalStageKind::{FirstPose, Preview};
+    assert_eq!(stages.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [FirstPose, Preview], "{name}: stages");
+    let plate_map = read.analog.as_ref().and_then(|job| job.plate_devices().map(<[usize]>::to_vec));
+    if let Some(job) = read.analog {
+        let (analog, warning) = job.run().unwrap();
+        read.take.analog = analog;
+        if let Some(warning) = warning { read.take.warnings.push(warning); }
+    }
+    let staged = read.take;
+    assert_eq!(staged.metadata, ordinary.metadata, "{name}: metadata");
+    assert_eq!(staged.frame_rate.to_bits(), ordinary.frame_rate.to_bits(), "{name}: rate");
+    assert_eq!((staged.start_frame, staged.end_frame), (ordinary.start_frame, ordinary.end_frame), "{name}: frames");
+    assert_eq!(staged.warnings, ordinary.warnings, "{name}: warnings");
+    assert_eq!(staged.device_names, ordinary.device_names, "{name}: device_names");
+    assert_eq!(staged.device_sampling, ordinary.device_sampling, "{name}: device_sampling");
+    assert_eq!(staged.trajectories.len(), ordinary.trajectories.len(), "{name}: trajectories");
+    for (a, b) in staged.trajectories.iter().zip(&ordinary.trajectories) {
+        assert_eq!(
+            (a.uid, &a.name, a.parent_uid, a.slot_raw, a.slot, a.kind, a.asset_uid, a.lenient_membership),
+            (b.uid, &b.name, b.parent_uid, b.slot_raw, b.slot, b.kind, b.asset_uid, b.lenient_membership),
+            "{name}: trajectory"
+        );
+        assert_eq!(a.frames.as_slice(), b.frames.as_slice(), "{name}: trajectory frames");
+        assert_eq!(
+            a.xyz.iter().map(|v| f3_bits(v)).collect::<Vec<_>>(),
+            b.xyz.iter().map(|v| f3_bits(v)).collect::<Vec<_>>(),
+            "{name}: trajectory xyz"
+        );
+        assert_eq!(a.raw16_sha256, b.raw16_sha256, "{name}: trajectory sha");
+    }
+    assert_eq!(staged.label_groups.len(), ordinary.label_groups.len(), "{name}: label_groups");
+    assert_eq!(staged.label_groups_unread, ordinary.label_groups_unread, "{name}: label_groups_unread");
+    assert_eq!(staged.plates.len(), ordinary.plates.len(), "{name}: plates");
+    for (a, b) in staged.plates.iter().zip(&ordinary.plates) {
+        assert_eq!(
+            (&a.name, a.corners.map(|c| f3_bits(&c)), a.device, a.can_draw_arrow),
+            (&b.name, b.corners.map(|c| f3_bits(&c)), b.device, b.can_draw_arrow),
+            "{name}: plate"
+        );
+    }
+    if let Some(map) = plate_map {
+        let want: Vec<usize> = ordinary.plates.iter().map(|p| p.device.unwrap_or(usize::MAX)).collect();
+        assert_eq!(map, want, "{name}: plate_devices");
+    }
+    assert_eq!(staged.analog.len(), ordinary.analog.len(), "{name}: analog");
+    for (a, b) in staged.analog.iter().zip(&ordinary.analog) {
+        assert_eq!(a.channels.len(), b.channels.len(), "{name}: analog channels");
+        for (a, b) in a.channels.iter().zip(&b.channels) {
+            assert_eq!((&a.name, &a.kind, a.dim, a.frames.as_slice()), (&b.name, &b.kind, b.dim, b.frames.as_slice()), "{name}: analog channel");
+            assert_eq!(
+                a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{name}: analog values"
+            );
+        }
+    }
+    for (_kind, stage) in &stages {
+        assert_eq!(stage.metadata, ordinary.metadata, "{name}: stage metadata");
+        assert_eq!(stage.warnings, ordinary.warnings, "{name}: stage warnings");
+        assert_eq!((stage.start_frame, stage.end_frame), (ordinary.start_frame, ordinary.end_frame), "{name}: stage frames");
+        assert_eq!(stage.trajectories.len(), ordinary.trajectories.len(), "{name}: stage trajectories");
+        for (a, b) in stage.trajectories.iter().zip(&ordinary.trajectories) {
+            assert_eq!(
+                (a.uid, &a.name, a.parent_uid, a.slot_raw, a.slot, a.kind, a.asset_uid, a.lenient_membership),
+                (b.uid, &b.name, b.parent_uid, b.slot_raw, b.slot, b.kind, b.asset_uid, b.lenient_membership),
+                "{name}: stage trajectory"
+            );
+            assert!(a.raw16_sha256.is_empty(), "{name}: stage sha");
+        }
+        assert!(stage.analog.is_empty() && stage.device_names.is_empty() && stage.device_sampling.is_empty(), "{name}: stage device fields");
+    }
 }
 
 fn assert_duplicate_ordinals(path: &Path) {
@@ -358,5 +446,53 @@ fn v2_recovers_torn_comment_member_and_retries_once() {
         takm::append_events(&target, std::slice::from_ref(&event)).unwrap();
         assert_eq!(fs::read(&target).unwrap(), repaired);
         takm::verify_fixed(&target).unwrap();
+    }
+}
+
+#[test]
+fn staged_v2_matches_ordinary_reader_for_hybrid_fixture() {
+    assert_staged_matches_ordinary("reversed", &reversed_plate_take(false));
+    assert_staged_matches_ordinary("labels", &sample_tak_for_label_assignments());
+}
+
+#[test]
+fn staged_v2_framerate_warning_matches_ordinary_reader() {
+    let utf16 = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    for (name, old, new, expected) in [
+        ("missing", "<name>FrameRate</name>", "<name>FrameRatX</name>", "FrameRate missing; frame_rate set to 0"),
+        (
+            "bad",
+            "<name>FrameRate</name><value>100</value>",
+            "<name>FrameRate</name><value>abc</value>",
+            "FrameRate unreadable (could not convert string to float: \"abc\"); frame_rate set to 0",
+        ),
+    ] {
+        let mut bytes = sample_tak_for_label_assignments();
+        let old = utf16(old);
+        let new = utf16(new);
+        assert_eq!(old.len(), new.len());
+        let at = bytes.windows(old.len()).position(|w| w == old).unwrap();
+        bytes[at..at + old.len()].copy_from_slice(&new);
+        let scratch = TempDir::new("takm_wire_staged_rate");
+        let source = scratch.join(format!("{name}.tak"));
+        fs::write(&source, &bytes).unwrap();
+        let path = takm::convert(&source, None).unwrap().out;
+        let ordinary = tak::read_take(&path).unwrap();
+        assert_eq!(ordinary.frame_rate.to_bits(), 0.0f64.to_bits(), "{name}");
+        assert_eq!(ordinary.warnings, vec![expected.to_string()], "{name}");
+        let mut stages = Vec::new();
+        let mut read = tak::fast_read::read_take_staged(&path, true, |stage| {
+            stages.push(stage.take);
+            Ok(())
+        }).unwrap();
+        if let Some(job) = read.analog {
+            let (analog, warning) = job.run().unwrap();
+            read.take.analog = analog;
+            if let Some(warning) = warning { read.take.warnings.push(warning); }
+        }
+        assert_eq!(read.take.warnings, ordinary.warnings, "{name}");
+        assert_eq!(read.take.frame_rate.to_bits(), 0.0f64.to_bits(), "{name}");
+        assert_eq!(stages.len(), 2, "{name}");
+        for stage in &stages { assert_eq!(stage.warnings, ordinary.warnings, "{name}: stage"); }
     }
 }

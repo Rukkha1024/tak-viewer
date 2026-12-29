@@ -638,6 +638,28 @@ pub fn same_name(data: &ViewData, mi: usize, other: &ViewData) -> Option<usize> 
     matches(other, &|p| other.groups[p.group].title == *title)
 }
 
+/// Small stills build on the caller; exact motion and stride previews stay on threads.
+fn track_map_width(still: bool, tracks: usize) -> usize {
+    if still && tracks <= crate::tak::SMALL_STILL_MAX_TRACKS { 1 } else { crate::par::threads() }
+}
+
+fn track_with_previous(t: &Trajectory, start: i64, end: i64, scale: f32,
+    previous_tracks: &HashMap<Uid, (&Trajectory, &MarkerView)>, previous: Option<&ViewData>) -> Track {
+    let old = previous_tracks.get(&t.uid)
+        .filter(|(old, _)| t.frames.shares_storage(&old.frames));
+    if let Some((_, marker)) = old.filter(|(old, _)| {
+        t.xyz.shares_storage(&old.xyz) && previous.is_some_and(|view| view.unit_scale == scale)
+    }) {
+        Track {
+            span: marker.span, dense: marker.dense.clone(), bounds: marker.bounds,
+            in_range: marker.in_range, gaps: marker.gaps.clone(), max_gap: marker.max_gap,
+            segments: marker.segments.clone(),
+        }
+    } else {
+        track(t, start, end, scale, old.map(|(_, marker)| &marker.segments), false)
+    }
+}
+
 impl ViewData {
     pub fn build(take: Take) -> ViewData {
         Self::build_with_plate_devices(take, None)
@@ -686,6 +708,14 @@ impl ViewData {
 
     fn build_with_previous_markers(take: Take, plate_devices: Option<Vec<usize>>, previous: Option<&Self>,
         preview: Option<crate::remote::PreviewMotion>, pose_frame: Option<i64>) -> ViewData {
+        let width = track_map_width(pose_frame.is_some(), take.trajectories.len());
+        Self::build_with_previous_markers_at_width(take, plate_devices, previous, preview, pose_frame, width)
+    }
+
+    /// Build with an explicit worker width for the per-trajectory tables. Production passes
+    /// `track_map_width(pose_frame.is_some(), take.trajectories.len())`.
+    fn build_with_previous_markers_at_width(take: Take, plate_devices: Option<Vec<usize>>, previous: Option<&Self>,
+        preview: Option<crate::remote::PreviewMotion>, pose_frame: Option<i64>, width: usize) -> ViewData {
         // Keep the same UID map through marker-first opening, edits and analog updates.
         // A missing device must not claim a neighbour's channels.
         let plate_devices = if take.plates.iter().any(|p| p.device.is_some()) {
@@ -733,7 +763,7 @@ impl ViewData {
         }
         let mut other_parent_groups: HashMap<Uid, usize> = HashMap::new();
 
-        // Per-trajectory tables on several threads; groups and colors below in file order.
+        // Per-trajectory tables on `width` workers; groups and colors below in file order.
         let previous_tracks: HashMap<_, _> = previous.filter(|data|
             !data.is_preview() && data.start_frame == start && data.end_frame == end
         ).into_iter().flat_map(|data|
@@ -742,23 +772,17 @@ impl ViewData {
         let preview_frame = pose_frame.or_else(|| preview.as_ref().map(|motion| motion.requested));
         let tracks = if let Some(motion) = preview {
             let inputs: Vec<_> = take.trajectories.iter().zip(motion.runs.into_iter().map(SharedVec::from)).collect();
-            crate::par::par_map(&inputs, |(t, runs)| track(t, start, end, scale, Some(runs), true))
+            if width == 1 {
+                crate::par::par_map_at_most(&inputs, 1, |(t, runs)| track(t, start, end, scale, Some(runs), true))
+            } else {
+                crate::par::par_map(&inputs, |(t, runs)| track(t, start, end, scale, Some(runs), true))
+            }
         } else {
-            crate::par::par_map(&take.trajectories, |t| {
-                let old = previous_tracks.get(&t.uid)
-                    .filter(|(old, _)| t.frames.shares_storage(&old.frames));
-                if let Some((_, marker)) = old.filter(|(old, _)| {
-                    t.xyz.shares_storage(&old.xyz) && previous.is_some_and(|view| view.unit_scale == scale)
-                }) {
-                    Track {
-                        span: marker.span, dense: marker.dense.clone(), bounds: marker.bounds,
-                        in_range: marker.in_range, gaps: marker.gaps.clone(), max_gap: marker.max_gap,
-                        segments: marker.segments.clone(),
-                    }
-                } else {
-                    track(t, start, end, scale, old.map(|(_, marker)| &marker.segments), false)
-                }
-            })
+            if width == 1 {
+                crate::par::par_map_at_most(&take.trajectories, 1, |t| track_with_previous(t, start, end, scale, &previous_tracks, previous))
+            } else {
+                crate::par::par_map(&take.trajectories, |t| track_with_previous(t, start, end, scale, &previous_tracks, previous))
+            }
         };
         let mut markers = Vec::with_capacity(take.trajectories.len());
         let mut bounds: Option<(Vec3, Vec3)> = None;

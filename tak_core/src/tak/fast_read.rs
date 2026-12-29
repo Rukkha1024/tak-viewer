@@ -25,7 +25,7 @@ use crate::takm::v2::{self, AnalogKind, Archive, Decoder};
 use super::channels::{decode_header, device_groups, Header, HeaderError, Numbering, CHANNELS_HEADER};
 use super::container::{follow, sparse_fat, u16_at, u32_at, words, Container, MAGIC};
 use super::nodes::{device_of_channels, shared_uid};
-use super::{decode_analog, decode_markers, err, AnalogChannel, AnalogDevice, Result, Take, Uid};
+use super::{decode_analog, decode_markers, decode_markers_prepared, err, AnalogChannel, AnalogDevice, Result, Take, Uid};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -55,6 +55,8 @@ pub struct LocalStage<'a> {
     pub take: Take,
     pub kind: LocalStageKind,
     pub first_frame: u32,
+    /// Physical immutable prefix length used by Comment labels for this open.
+    pub fixed_len: u64,
     pub decoder: &'a Decoder,
     pub comments: &'a crate::comments::Parsed,
 }
@@ -65,28 +67,101 @@ pub enum LocalStageKind {
     Preview,
 }
 
+/// Whether the local preview view will be seen before exact motion arrives.
+/// `bytes_left` = decoded exact motion bytes still to read; `bytes_read` = decoded first and
+/// preview motion bytes read so far; `elapsed` = reader time used for them.
+pub fn preview_is_useful(bytes_left: u64, bytes_read: u64, elapsed: std::time::Duration) -> bool {
+    const MIN_BYTES: u64 = 64 * 1024;
+    const MIN_TIME: std::time::Duration = std::time::Duration::from_micros(100);
+    const LARGE_BYTES: u64 = 4 * 1024 * 1024;
+    const MIN_PREVIEW_SECS: f64 = 0.050;
+    const FALLBACK_RATE: f64 = 100_000_000.0;
+    if bytes_read < MIN_BYTES || elapsed < MIN_TIME {
+        return bytes_left >= LARGE_BYTES;
+    }
+    let rate = bytes_read as f64 / elapsed.as_secs_f64();
+    let expected = bytes_left as f64 / rate + bytes_left as f64 / FALLBACK_RATE;
+    expected >= MIN_PREVIEW_SECS
+}
+
 /// Open a local TAKM2 in display order, then return exact markers and the deferred
 /// analog job. The publisher can return an error to cancel before the next read.
 /// Existing TAK, v1 and opaque-v1 use their normal exact open with no previews.
 pub fn read_take_staged(
     path: &Path,
     sha: bool,
-    mut publish: impl FnMut(LocalStage<'_>) -> Result<()>,
+    publish: impl FnMut(LocalStage<'_>) -> Result<()>,
+) -> Result<FastRead> {
+    read_take_staged_inner(path, sha, publish, false, || Ok(()))
+}
+
+/// Local display open: like `read_take_staged`, but the preview view is built and published
+/// only when `preview_is_useful` expects exact motion at least 50 ms away. Every preview byte
+/// is still checked and reused by exact motion. `poll` runs at the skipped preview boundary.
+pub fn read_take_staged_local(
+    path: &Path,
+    sha: bool,
+    publish: impl FnMut(LocalStage<'_>) -> Result<()>,
+    poll: impl FnMut() -> Result<()>,
+) -> Result<FastRead> {
+    read_take_staged_inner(path, sha, publish, true, poll)
+}
+
+/// Local display open using the file handle and parsed archive already open by the caller.
+/// The first identity is read fresh before any stage is published.
+pub fn read_take_staged_local_opened(
+    path: &Path,
+    file: &File,
+    archive: &Archive<'_>,
+    sha: bool,
+    publish: impl FnMut(LocalStage<'_>) -> Result<()>,
+    poll: impl FnMut() -> Result<()>,
+) -> Result<FastRead> {
+    if v2::is_opaque(archive.catalog_bytes())? {
+        return read_take_fast(path, sha);
+    }
+    let t0 = Instant::now();
+    let identity = read_count::scope(read_count::Tag::Open, || archive.fixed_identity())?;
+    read_take_staged_opened(path, file, archive, identity, sha, publish, true, poll, t0)
+}
+
+fn read_take_staged_inner(
+    path: &Path,
+    sha: bool,
+    publish: impl FnMut(LocalStage<'_>) -> Result<()>,
+    local: bool,
+    poll: impl FnMut() -> Result<()>,
 ) -> Result<FastRead> {
     if !crate::takm::is_takm_path(path) {
         return read_take_fast(path, sha);
     }
     let t0 = Instant::now();
-    let file = File::open(path)?;
+    let file = read_count::scope(read_count::Tag::Open, || open_local(path))?;
     let len = file.metadata()?.len();
-    if !v2::is_archive(&file, len)? {
+    if !read_count::scope(read_count::Tag::Open, || v2::is_archive(&file, len))? {
         return read_take_fast(path, sha);
     }
-    let archive = Archive::open(&file, len)?;
+    let archive = read_count::scope(read_count::Tag::Open, || Archive::open(&file, len))?;
     if v2::is_opaque(archive.catalog_bytes())? {
         return read_take_fast(path, sha);
     }
-    let identity = archive.fixed_identity()?;
+    let identity = read_count::scope(read_count::Tag::Open, || archive.fixed_identity())?;
+    read_take_staged_opened(path, &file, &archive, identity, sha, publish, local, poll, t0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_take_staged_opened(
+    path: &Path,
+    file: &File,
+    archive: &Archive<'_>,
+    identity: (u64, [u8; 32]),
+    sha: bool,
+    mut publish: impl FnMut(LocalStage<'_>) -> Result<()>,
+    local: bool,
+    mut poll: impl FnMut() -> Result<()>,
+    t0: Instant,
+) -> Result<FastRead> {
+    let len = file.metadata()?.len();
     let mut decoder = archive.decoder()?;
     let member = |name: &str| archive.member(name);
     let read_comments = || archive.journal().map(|j| crate::takm::parse_journal_comments(&j).0);
@@ -101,18 +176,74 @@ pub fn read_take_staged(
     } else {
         (decoder.first_take(path, len as usize, member)?, read_comments()?)
     };
-    check_packed_identity(path, identity)?;
+    check_packed_identity_opened(path, file, archive, identity)?;
+    let reader_elapsed = t0.elapsed();
+    let start_frame = u32::try_from(first.start_frame).ok();
     publish(LocalStage {
         take: first, kind: LocalStageKind::FirstPose, first_frame: decoder.first_frame(),
+        fixed_len: identity.0,
         decoder: &decoder, comments: &comments,
     })?;
-    let preview = decoder.preview_take(path, len as usize, member)?;
-    check_packed_identity(path, identity)?;
-    publish(LocalStage {
-        take: preview, kind: LocalStageKind::Preview, first_frame: decoder.first_frame(),
-        decoder: &decoder, comments: &comments,
-    })?;
-    finish_packed_markers(path, len, &archive, decoder, sha, t0)
+    read_count::mark(file, read_count::Mark::Still);
+    let preview_started = Instant::now();
+    let channels = decoder.preview_channels(member)?;
+    let preview_useful = if local {
+        match start_frame.and_then(|start| local_motion_bytes(&decoder, start)) {
+            Some((bytes_left, bytes_read)) => {
+                preview_is_useful(bytes_left, bytes_read, reader_elapsed + preview_started.elapsed())
+            }
+            None => true,
+        }
+    } else {
+        true
+    };
+    if preview_useful {
+        let preview = decode_markers_prepared(
+            path, len as usize, decoder.nodes(), &channels, false, decoder.marker_metadata(),
+        )?;
+        check_packed_identity_opened(path, file, archive, identity)?;
+        publish(LocalStage {
+            take: preview, kind: LocalStageKind::Preview, first_frame: decoder.first_frame(),
+            fixed_len: identity.0,
+            decoder: &decoder, comments: &comments,
+        })?;
+    } else {
+        check_packed_identity_opened(path, file, archive, identity)?;
+        poll()?;
+    }
+    let result = finish_packed_markers(
+        path, len, archive, decoder, sha, t0, identity,
+        || check_packed_identity_opened(path, file, archive, identity),
+    );
+    read_count::mark(file, read_count::Mark::Exact);
+    result
+}
+
+/// Decoded motion row bytes of first and preview samples already read, and of exact samples
+/// still to read. Uses the same split as `takm::v2::Motion::count`.
+fn local_motion_bytes(decoder: &Decoder, start_frame: u32) -> Option<(u64, u64)> {
+    const STRIDE: u32 = 8;
+    let first_frame = decoder.first_frame();
+    let (mut read, mut left) = (0u64, 0u64);
+    for (head, runs) in decoder.spatial_presence() {
+        let header = decode_header(head).ok()?;
+        let row = (header.dim as u64 + 1) * 4;
+        let total: u64 = runs.iter().map(|&(_, n)| u64::from(n)).sum();
+        let first = u64::from(runs.iter().any(|&(lo, n)| first_frame >= lo && first_frame - lo < n));
+        let stride_preview: u64 = runs
+            .iter()
+            .map(|&(lo, n)| {
+                let skip = (STRIDE + start_frame % STRIDE - lo % STRIDE) % STRIDE;
+                u64::from(n.saturating_sub(skip).div_ceil(STRIDE))
+            })
+            .sum();
+        let preview = stride_preview
+            .checked_sub(first * u64::from(first_frame % STRIDE == start_frame % STRIDE))?;
+        let exact = total.checked_sub(first)?.checked_sub(preview)?;
+        read = read.checked_add(first.checked_add(preview)?.checked_mul(row)?)?;
+        left = left.checked_add(exact.checked_mul(row)?)?;
+    }
+    Some((left, read))
 }
 
 /// Stage 2: the analog records of `Channels.dat`.
@@ -251,7 +382,12 @@ pub fn deferred_job_after_save(path: &Path) -> Result<Option<AnalogJob>> {
         if v2::is_opaque(archive.catalog_bytes())? {
             return Ok(None);
         }
-        let job = packed_job(path, &archive, archive.analog_decoder()?)?;
+        let decoder = archive.analog_decoder()?;
+        let typed = decoder.devices().to_vec();
+        let identity = archive.fixed_identity()?;
+        let job = packed_job(path, decoder, &typed, identity, || {
+            check_packed_identity(path, identity)
+        })?;
         return Ok(job.split().1);
     }
     let index = crate::takm::read_index(&file, len)?;
@@ -522,13 +658,19 @@ fn markers_first(path: &Path, sha: bool) -> Result<Option<FastRead>> {
 fn markers_first_takm(path: &Path, sha: bool) -> Result<Option<FastRead>> {
     let t0 = Instant::now();
     let len = std::fs::metadata(path)?.len();
-    let file = File::open(path)?;
+    let file = open_local(path)?;
     if v2::is_archive(&file, len)? {
         let archive = Archive::open(&file, len)?;
         if v2::is_opaque(archive.catalog_bytes())? {
             return Ok(None);
         }
-        return finish_packed_markers(path, len, &archive, archive.decoder()?, sha, t0).map(Some);
+        let identity = archive.fixed_identity()?;
+        let decoder = archive.decoder()?;
+        return finish_packed_markers(
+            path, len, &archive, decoder, sha, t0, identity,
+            || check_packed_identity_opened(path, &file, &archive, identity),
+        )
+        .map(Some);
     }
     let index = crate::takm::read_index(&file, len)?;
     let (Some(n), Some(m), Some(ch)) = (index.unique("Nodes.dat"), index.unique("MetaData.dat"), index.unique("Channels.dat"))
@@ -548,13 +690,18 @@ fn markers_first_takm(path: &Path, sha: bool) -> Result<Option<FastRead>> {
     markers_from(path, &file, ((index.tail_start(), None), true), len, &nodes, &meta, map, t_container, sha)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_packed_markers(
     path: &Path, len: u64, archive: &Archive<'_>, mut decoder: Decoder, sha: bool, start: Instant,
+    identity: (u64, [u8; 32]),
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<FastRead> {
     let channels = decoder.exact_channels(|name| archive.member(name))?;
-    let typed = super::nodes::analog_device_nodes(decoder.nodes())?;
-    let mut take = decode_markers(path, len as usize, decoder.nodes(), &channels, decoder.metadata(), sha)?;
-    let job = packed_job(path, archive, decoder)?;
+    let mut take = decode_markers_prepared(
+        path, len as usize, decoder.nodes(), &channels, sha, decoder.marker_metadata(),
+    )?;
+    let typed = decoder.devices().to_vec();
+    let job = packed_job(path, decoder, &typed, identity, check)?;
     fill_device_metadata(&mut take, &typed, &job.records, &job.device_records, true);
     take.analog = job.manifest.clone();
     Ok(FastRead {
@@ -659,8 +806,12 @@ fn fill_device_metadata(
     }
 }
 
-fn packed_job(path: &Path, archive: &Archive<'_>, mut decoder: Decoder) -> Result<AnalogJob> {
-    let typed = super::nodes::analog_device_nodes(decoder.nodes())?;
+fn packed_job(
+    path: &Path, mut decoder: Decoder,
+    typed: &[super::nodes::DeviceNode],
+    identity: (u64, [u8; 32]),
+    check: impl FnOnce() -> Result<()>,
+) -> Result<AnalogJob> {
     let device_uids = typed.iter().map(|device| device.uid).collect();
     let records = decoder.record_heads().filter_map(|(head, role)| role.map(|role| (head, role)))
         .map(|(head, role)| {
@@ -674,10 +825,10 @@ fn packed_job(path: &Path, archive: &Archive<'_>, mut decoder: Decoder) -> Resul
             Ok(record)
         }).collect::<Result<Vec<_>>>()?;
     let (manifest, device_records) = device_manifest(&records)?;
-    let plates = selective_layout_for_nodes(&typed, &records, &device_records)?;
-    let identity = archive.fixed_identity()?;
-    check_packed_identity(path, identity)?;
+    let plates = selective_layout_for_nodes(typed, &records, &device_records)?;
+    check()?;
     decoder.clear_motion();
+    decoder.clear_parsed_metadata();
     Ok(AnalogJob {
         path: path.to_path_buf(),
         packed: Some(Arc::new(PackedAnalog { identity, decoder })),
@@ -697,12 +848,37 @@ fn packed_job(path: &Path, archive: &Archive<'_>, mut decoder: Decoder) -> Resul
 }
 
 fn check_packed_identity(path: &Path, expected: (u64, [u8; 32])) -> Result<()> {
-    let file = File::open(path)?;
-    let archive = Archive::open(&file, file.metadata()?.len())?;
-    if archive.fixed_identity()? != expected {
-        return err("TAKM2 changed during staged read");
-    }
-    Ok(())
+    read_count::scope(read_count::Tag::Identity, || {
+        let file = open_local(path)?;
+        let archive = Archive::open(&file, file.metadata()?.len())?;
+        if archive.fixed_identity()? != expected {
+            return err("TAKM2 changed during staged read");
+        }
+        Ok(())
+    })
+}
+
+/// Fresh identity check on an open handle: the path must still name the same file and the
+/// seal bytes are read again from disk, never from the parsed directory.
+fn check_packed_identity_opened(
+    path: &Path,
+    file: &File,
+    archive: &Archive<'_>,
+    expected: (u64, [u8; 32]),
+) -> Result<()> {
+    read_count::scope(read_count::Tag::Identity, || {
+        let current = open_local(path)?;
+        if file_stamp::number(&current)? != file_stamp::number(file)? {
+            return err("TAKM2 changed during staged read");
+        }
+        let fixed = archive.fixed_len();
+        let mut seal = [0u8; 32];
+        read_exact_at(file, &mut seal, fixed + v2::BLOCK as u64)?;
+        if (fixed, seal) != expected {
+            return err("TAKM2 changed during staged read");
+        }
+        Ok(())
+    })
 }
 
 impl AnalogJob {
@@ -1108,6 +1284,7 @@ fn fill(file: &File, img: &mut [u8], ss: u64, sectors: &[u32]) -> Result<()> {
 pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut off: u64) -> Result<()> {
     #[cfg(test)]
     read_trace::record(file, off, buf.len());
+    read_count::record_read(file, off, buf.len());
     while !buf.is_empty() {
         #[cfg(windows)]
         let n = std::os::windows::fs::FileExt::seek_read(file, buf, off)?;
@@ -1120,6 +1297,13 @@ pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut off: u64) -> Re
         off += n as u64;
     }
     Ok(())
+}
+
+/// Open a file for reading. Test builds count this open with positional reads.
+pub fn open_local(path: &Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
+    read_count::record_open(&file);
+    Ok(file)
 }
 
 /// Read jobs on the caller plus available helpers; another file never makes this wait.
@@ -1154,6 +1338,271 @@ fn read_parallel(file: &File, jobs: Vec<(u64, &mut [u8])>) -> Result<()> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Test-only counter of positional reads and opens for one local open. Released builds use the
+/// no-op module below, so the counter and its calls cost nothing there.
+#[cfg(any(test, feature = "test-support"))]
+pub mod read_count {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Which part of the open a counted read or open belongs to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Tag {
+        Rest,
+        Observe,
+        C3d,
+        Open,
+        Identity,
+        CommentLabel,
+    }
+
+    /// Milestones in the staged local open.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mark {
+        Still,
+        Exact,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        Read(Tag, u64, u64),
+        Open(Tag),
+        Mark(Mark),
+    }
+
+    /// Positional reads and opens counted so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Counts {
+        pub reads: usize,
+        pub opens: usize,
+    }
+
+    impl Counts {
+        fn add(&mut self, event: Event) {
+            match event {
+                Event::Read(..) => self.reads += 1,
+                Event::Open(_) => self.opens += 1,
+                Event::Mark(_) => {}
+            }
+        }
+    }
+
+    type Key = (u64, u64);
+    type Log = Arc<Mutex<Vec<Event>>>;
+    static ACTIVE: Mutex<Vec<(Key, Log)>> = Mutex::new(Vec::new());
+    static ACTIVE_TRACES: AtomicUsize = AtomicUsize::new(0);
+    static HOOKS: Mutex<Vec<Option<(Key, Mark, Box<dyn FnOnce() + Send>)>>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        static CURRENT: Cell<Tag> = const { Cell::new(Tag::Rest) };
+    }
+
+    /// Run `f` with reads and opens counted under `tag`.
+    pub fn scope<T>(tag: Tag, f: impl FnOnce() -> T) -> T {
+        let old = CURRENT.with(|current| current.replace(tag));
+        let result = f();
+        CURRENT.with(|current| current.set(old));
+        result
+    }
+
+    fn current() -> Tag {
+        CURRENT.with(|current| current.get())
+    }
+
+    fn key(file: &File) -> Option<Key> {
+        file_stamp::number(file).ok()
+    }
+
+    fn push(key: Key, event: Event) {
+        let active = ACTIVE.lock().unwrap();
+        for (_, log) in active.iter().filter(|(k, _)| *k == key) {
+            log.lock().unwrap().push(event);
+        }
+    }
+
+    pub fn record_read(file: &File, off: u64, len: usize) {
+        if ACTIVE_TRACES.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(key) = key(file) {
+            push(key, Event::Read(current(), off, len as u64));
+        }
+    }
+
+    pub fn record_open(file: &File) {
+        if ACTIVE_TRACES.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(key) = key(file) {
+            push(key, Event::Open(current()));
+        }
+    }
+
+    /// Record a milestone for `file` and run hooks registered for it.
+    pub fn mark(file: &File, mark: Mark) {
+        let Some(key) = key(file) else { return };
+        if ACTIVE_TRACES.load(Ordering::Relaxed) > 0 {
+            push(key, Event::Mark(mark));
+        }
+        let mut taken = Vec::new();
+        {
+            let mut hooks = HOOKS.lock().unwrap();
+            for slot in hooks.iter_mut() {
+                if slot.as_ref().is_some_and(|(k, m, _)| *k == key && *m == mark) {
+                    if let Some((_, _, hook)) = slot.take() {
+                        taken.push(hook);
+                    }
+                }
+            }
+            hooks.retain(|slot| slot.is_some());
+        }
+        for hook in taken {
+            hook();
+        }
+    }
+
+    /// Run `f` when `mark` is reached for `file` (test hook for one open).
+    pub fn on_mark(file: &File, mark: Mark, f: impl FnOnce() + Send + 'static) {
+        if let Some(key) = key(file) {
+            HOOKS.lock().unwrap().push(Some((key, mark, Box::new(f))));
+        }
+    }
+
+    /// Counters for one file while a trace is active.
+    pub struct Trace {
+        key: Key,
+        log: Log,
+    }
+
+    pub fn start(file: &File) -> Trace {
+        let key = key(file).expect("trace file identity");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        ACTIVE.lock().unwrap().push((key, log.clone()));
+        ACTIVE_TRACES.fetch_add(1, Ordering::Relaxed);
+        Trace { key, log }
+    }
+
+    pub fn stop(trace: &Trace) {
+        let mut removed = 0usize;
+        ACTIVE.lock().unwrap().retain(|(k, log)| {
+            let drop = *k == trace.key && Arc::ptr_eq(log, &trace.log);
+            removed += usize::from(drop);
+            !drop
+        });
+        ACTIVE_TRACES.fetch_sub(removed, Ordering::Relaxed);
+    }
+
+    impl Trace {
+        fn events(&self) -> Vec<Event> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn before_events(&self, mark: Mark) -> Vec<Event> {
+            let events = self.events();
+            let end = events.iter().position(|event| *event == Event::Mark(mark))
+                .unwrap_or_else(|| panic!("mark {mark:?} was not reached"));
+            events[..end].to_vec()
+        }
+
+        /// Reads and opens before `mark` (the mark itself is not counted).
+        pub fn before(&self, mark: Mark) -> Counts {
+            let mut counts = Counts::default();
+            for event in self.before_events(mark) {
+                counts.add(event);
+            }
+            counts
+        }
+
+        pub fn tags_before(&self, mark: Mark) -> BTreeMap<Tag, Counts> {
+            let mut tags = BTreeMap::new();
+            for event in self.before_events(mark) {
+                let tag = match event {
+                    Event::Read(tag, ..) | Event::Open(tag) => tag,
+                    Event::Mark(_) => continue,
+                };
+                tags.entry(tag).or_insert_with(Counts::default).add(event);
+            }
+            tags
+        }
+
+        /// File ranges of positional reads before `mark`.
+        pub fn reads_before(&self, mark: Mark) -> Vec<(u64, u64)> {
+            self.before_events(mark)
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Read(_, off, len) => Some((off, off + len)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Reads and opens over the whole trace.
+        pub fn all(&self) -> Counts {
+            let mut counts = Counts::default();
+            for event in self.events() {
+                counts.add(event);
+            }
+            counts
+        }
+
+        pub fn tags(&self) -> BTreeMap<Tag, Counts> {
+            let mut tags = BTreeMap::new();
+            for event in self.events() {
+                let tag = match event {
+                    Event::Read(tag, ..) | Event::Open(tag) => tag,
+                    Event::Mark(_) => continue,
+                };
+                tags.entry(tag).or_insert_with(Counts::default).add(event);
+            }
+            tags
+        }
+
+        /// File ranges of all positional reads in the trace.
+        pub fn reads(&self) -> Vec<(u64, u64)> {
+            self.events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Read(_, off, len) => Some((off, off + len)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+}
+
+/// Released builds: no counter, no thread-local state, no cost.
+#[cfg(not(any(test, feature = "test-support")))]
+#[allow(dead_code)]
+pub(crate) mod read_count {
+    use super::*;
+    #[derive(Clone, Copy)]
+    pub(crate) enum Tag {
+        Rest,
+        Observe,
+        C3d,
+        Open,
+        Identity,
+        CommentLabel,
+    }
+    #[derive(Clone, Copy)]
+    pub(crate) enum Mark {
+        Still,
+        Exact,
+    }
+    #[inline(always)]
+    pub(crate) fn scope<T>(_tag: Tag, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn mark(_file: &File, _mark: Mark) {}
+    #[inline(always)]
+    pub(crate) fn record_read(_file: &File, _off: u64, _len: usize) {}
+    #[inline(always)]
+    pub(crate) fn record_open(_file: &File) {}
 }
 
 /// Test instrumentation records actual positional-read requests, including parallel reads.

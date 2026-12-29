@@ -1,14 +1,24 @@
 use super::*;
+use crate::tak::fast_read::{open_local, read_count};
 
 /// Worker-only probe. File extensions still control destination and Comment policy.
 pub fn is_embedded_c3d(path: &Path) -> bool {
-    if !is_takm_path(path) { return false; }
-    let probe = || -> Result<bool> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok(v2::is_archive(&file, len)? && v2::Archive::open(&file, len)?.motion_info()?.is_some())
-    };
-    probe().unwrap_or(false)
+    read_count::scope(read_count::Tag::C3d, || {
+        if !is_takm_path(path) { return false; }
+        let probe = || -> Result<bool> {
+            let file = open_local(path)?;
+            let len = file.metadata()?.len();
+            Ok(v2::is_archive(&file, len)? && v2::Archive::open(&file, len)?.motion_info()?.is_some())
+        };
+        probe().unwrap_or(false)
+    })
+}
+
+/// Embedded C3D detection for a packed archive already opened and parsed by the caller.
+pub fn is_embedded_c3d_archive(archive: &v2::Archive<'_>) -> bool {
+    read_count::scope(read_count::Tag::C3d, || {
+        archive.motion_info().map(|info| info.is_some()).unwrap_or(false)
+    })
 }
 
 pub fn matches_source(path: &Path, original: &Path) -> Result<bool> {
@@ -108,5 +118,44 @@ fn made_from_compares_all_bytes_and_stops() {
         let stop = || { asked.set(asked.get() + 1); asked.get() > last };
         assert_eq!(made_from(&takm, &renamed, &stop).unwrap(), None);
         assert_eq!(asked.get(), last + 1, "not one block more");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packed(dir: &crate::test_support::TempDir, name: &str, raw: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        let mut legacy = Vec::new();
+        super::super::write(&mut legacy, raw, "fixture.tak", "test").unwrap();
+        let mut packed = Vec::new();
+        super::super::write_v2_from_v1(&mut packed, &legacy).unwrap();
+        std::fs::write(&path, packed).unwrap();
+        path
+    }
+
+    #[test]
+    fn is_embedded_c3d_archive_matches_path_probe() {
+        let dir = crate::test_support::TempDir::new("embedded_c3d_archive");
+        let hybrid = packed(&dir, "hybrid.takm", &crate::sample_tak::reversed_plate_take(false));
+        let c3d = dir.join("motion.takm");
+        let source = Source {
+            name: "sample.c3d".into(),
+            size: 3,
+            sha256: crate::tak::container::sha256_hex(b"abc"),
+        };
+        let motion = Motion { source, progress: None, image: b"abc".to_vec(), tail: Vec::new() };
+        let mut bytes = Vec::new();
+        motion.encode(&mut bytes).unwrap();
+        std::fs::write(&c3d, bytes).unwrap();
+        for path in [&hybrid, &c3d] {
+            let file = File::open(path).unwrap();
+            let len = file.metadata().unwrap().len();
+            let archive = v2::Archive::open(&file, len).unwrap();
+            assert_eq!(is_embedded_c3d_archive(&archive), is_embedded_c3d(path), "{path:?}");
+        }
+        assert!(!is_embedded_c3d(&hybrid));
+        assert!(is_embedded_c3d(&c3d));
     }
 }

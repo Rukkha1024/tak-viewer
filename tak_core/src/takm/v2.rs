@@ -5,11 +5,12 @@ use serde::Deserialize;
 use std::{collections::HashSet, fs::File};
 
 use super::*;
-use crate::tak::{channels, metadata, nodes};
+use crate::tak::{channels, metadata};
 
 pub(crate) const BLOCK: usize = 512;
 const LIMIT: usize = 1 << 30;
 const CATALOG_LIMIT: usize = 16 << 10;
+const FRONT: usize = 64 << 10;
 const JOURNAL_LIMIT: usize = 64 << 20;
 const STRIDE: u32 = 8;
 const CATALOG: &str = "takm.json";
@@ -312,6 +313,8 @@ struct Manifest {
     header: [u8; 10],
     records: Vec<Record>,
     channel_size: usize,
+    marker_metadata: crate::tak::MarkerMetadata,
+    devices: Vec<crate::tak::nodes::DeviceNode>,
 }
 
 impl Manifest {
@@ -332,18 +335,19 @@ impl Manifest {
         }
         let (nodes, metadata) = (parts[1].to_vec(), parts[2].to_vec());
         let heads = blobs(parts[4], info.records.len())?;
-        let device_uids: HashSet<_> = nodes::analog_device_nodes(&nodes)?
-            .into_iter()
+        let devices = crate::tak::parse_device_nodes(&nodes)?;
+        let device_uids: HashSet<_> = devices
+            .iter()
             .map(|device| (device.uid, device.forceplate))
             .collect();
-        let assets = nodes::skeleton_asset_set(&nodes)?;
-        let marker_uids: HashSet<_> = nodes::parse_marker_nodes(&nodes, &assets)?
-            .into_iter()
-            .map(|marker| marker.uid)
-            .collect();
-        let props = metadata::parse_properties(&metadata)?;
+        let parsed = crate::tak::parse_marker_metadata(
+            &nodes,
+            &metadata,
+            crate::tak::MetadataOrder::MarkersFirst,
+        )?;
+        let marker_uids: HashSet<_> = parsed.markers.iter().map(|marker| marker.uid).collect();
         for (key, frame) in [("StartFrame", info.start), ("EndFrame", info.stop)] {
-            if props
+            if parsed.props
                 .iter()
                 .find(|(name, _)| name == key)
                 .and_then(|(_, value)| metadata::python_int(value).ok())
@@ -409,6 +413,8 @@ impl Manifest {
             header,
             records,
             channel_size,
+            marker_metadata: parsed,
+            devices,
         })
     }
 
@@ -597,6 +603,19 @@ impl Decoder {
     pub fn metadata(&self) -> &[u8] {
         &self.manifest.metadata
     }
+    pub(crate) fn marker_metadata(&self) -> &crate::tak::MarkerMetadata {
+        &self.manifest.marker_metadata
+    }
+    pub(crate) fn devices(&self) -> &[crate::tak::nodes::DeviceNode] {
+        &self.manifest.devices
+    }
+    /// Drop derived marker/device metadata before keeping the decoder for deferred analog work.
+    pub(crate) fn clear_parsed_metadata(&mut self) {
+        self.manifest.marker_metadata.props.clear();
+        self.manifest.marker_metadata.assets.clear();
+        self.manifest.marker_metadata.markers.clear();
+        self.manifest.devices.clear();
+    }
     pub fn first_frame(&self) -> u32 {
         self.manifest.info.first
     }
@@ -703,12 +722,18 @@ impl Decoder {
             .filter(|r| r.role == Role::Spatial)
             .enumerate()
         {
-            self.append_spatial(&mut output, r, index, through);
+            self.append_spatial(&mut output, r, index, through)?;
         }
         Ok(output)
     }
 
-    fn append_spatial(&self, out: &mut Vec<u8>, r: &Record, index: usize, through: Motion) {
+    fn append_spatial(
+        &self,
+        out: &mut Vec<u8>,
+        r: &Record,
+        index: usize,
+        through: Motion,
+    ) -> Result<()> {
         let width = r.width * 4;
         let records = self
             .motion
@@ -725,10 +750,33 @@ impl Decoder {
         out.reserve(size);
         if through == Motion::First {
             out.extend_from_slice(records[0]);
-            return;
+            return Ok(());
+        }
+        if through == Motion::Exact {
+            let mut rows = records.map(|bytes| bytes.chunks_exact(width));
+            if rows.iter().any(|rows| !rows.remainder().is_empty()) {
+                return err("Invalid TAKM2 motion row length");
+            }
+            for &(lo, n) in &r.runs {
+                for offset in 0..n {
+                    let frame = u32::try_from(u64::from(lo) + u64::from(offset))
+                        .map_err(|_| invalid("presence frame overflow"))?;
+                    let class = Motion::class(frame, &self.manifest.info) as usize;
+                    let row = rows[class]
+                        .next()
+                        .ok_or_else(|| {
+                            TakError("TAKM2 motion rows differ from presence runs".into())
+                        })?;
+                    out.extend_from_slice(row);
+                }
+            }
+            if rows.iter_mut().any(|rows| rows.next().is_some()) {
+                return err("TAKM2 motion rows differ from presence runs");
+            }
+            return Ok(());
         }
         let mut rows = records.map(|bytes| bytes.chunks_exact(width).peekable());
-        // Merge the sorted streams without walking the missing frames.
+        // Merge the sorted still and preview streams without walking the missing frames.
         while let Some(stage) = rows
             .iter_mut()
             .take(through as usize + 1)
@@ -739,6 +787,7 @@ impl Decoder {
         {
             out.extend_from_slice(rows[stage].next().expect("peeked channel row"));
         }
+        Ok(())
     }
 
     pub fn analog_channels(
@@ -831,7 +880,7 @@ impl Decoder {
         for r in &self.manifest.records {
             match r.role {
                 Role::Spatial => {
-                    self.append_spatial(&mut out, r, index, Motion::Exact);
+                    self.append_spatial(&mut out, r, index, Motion::Exact)?;
                     index += 1;
                 }
                 Role::Plates | Role::Analog => {
@@ -966,9 +1015,22 @@ fn tar_header(block: &[u8; BLOCK], offset: u64, len: u64) -> Result<(String, Ext
     ))
 }
 
-fn named_header(name: &str, pos: u64, len: u64, read: &mut ReadAt<'_>) -> Result<Extent> {
+fn cached_range(front: &[u8], start: u64, size: usize) -> Option<&[u8]> {
+    let start = usize::try_from(start).ok()?;
+    front.get(start..start.checked_add(size)?)
+}
+
+fn header_block(pos: u64, front: &[u8], read: &mut ReadAt<'_>) -> Result<[u8; BLOCK]> {
+    if let Some(bytes) = cached_range(front, pos, BLOCK) {
+        return Ok(bytes.try_into().expect("whole USTAR block"));
+    }
     let mut block = [0u8; BLOCK];
     read(&mut block, pos)?;
+    Ok(block)
+}
+
+fn named_header(name: &str, pos: u64, len: u64, front: &[u8], read: &mut ReadAt<'_>) -> Result<Extent> {
+    let block = header_block(pos, front, read)?;
     let (actual, extent) = tar_header(&block, pos, len)?;
     if actual != name {
         return err(format!("Unexpected TAKM2 member {actual}, expected {name}"));
@@ -978,10 +1040,13 @@ fn named_header(name: &str, pos: u64, len: u64, read: &mut ReadAt<'_>) -> Result
 
 type ReadAt<'a> = dyn FnMut(&mut [u8], u64) -> Result<()> + 'a;
 
-fn read_slice(start: u64, size: u64, limit: usize, read: &mut ReadAt<'_>) -> Result<Vec<u8>> {
+fn read_slice(start: u64, size: u64, limit: usize, front: &[u8], read: &mut ReadAt<'_>) -> Result<Vec<u8>> {
     let size = usize::try_from(size).map_err(invalid)?;
     if size > limit {
         return err("TAKM2 read exceeds byte limit");
+    }
+    if let Some(bytes) = cached_range(front, start, size) {
+        return Ok(bytes.to_vec());
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(invalid)?;
@@ -991,6 +1056,7 @@ fn read_slice(start: u64, size: u64, limit: usize, read: &mut ReadAt<'_>) -> Res
 }
 
 struct Directory {
+    front: Vec<u8>,
     catalog_extent: Extent,
     catalog: Vec<u8>,
     parts: [Option<Extent>; 8],
@@ -999,11 +1065,19 @@ struct Directory {
 
 impl Directory {
     fn read(len: u64, read: &mut ReadAt<'_>) -> Result<Self> {
-        let catalog_extent = named_header(CATALOG, 0, len, read)?;
+        let front_len = usize::try_from(len.min(FRONT as u64)).map_err(invalid)?;
+        let mut front = Vec::new();
+        if front_len > 0 {
+            front.try_reserve_exact(front_len).map_err(invalid)?;
+            front.resize(front_len, 0);
+            read(&mut front, 0)?;
+        }
+        let catalog_extent = named_header(CATALOG, 0, len, &front, read)?;
         let catalog = read_slice(
             catalog_extent.data(),
             catalog_extent.size,
             CATALOG_LIMIT,
+            &front,
             read,
         )?;
         let parsed = Catalog::parse(&catalog)?;
@@ -1011,7 +1085,7 @@ impl Directory {
         let mut parts = [None; 8];
         for (i, descriptor) in parsed.parts().into_iter().enumerate() {
             if let Some(Descriptor(name, _, expanded, _)) = descriptor {
-                let entry = named_header(name, pos, len, read)?;
+                let entry = named_header(name, pos, len, &front, read)?;
                 if entry.size > LIMIT as u64 || *expanded > LIMIT || entry.next > LIMIT as u64 {
                     return err("TAKM2 archive exceeds fixed-body byte limit");
                 }
@@ -1019,7 +1093,7 @@ impl Directory {
                 parts[i] = Some(entry);
             }
         }
-        let seal = named_header(SEAL, pos, len, read)?;
+        let seal = named_header(SEAL, pos, len, &front, read)?;
         if seal.size != SEAL_LEN {
             return err("Invalid TAKM2 seal size");
         }
@@ -1030,6 +1104,7 @@ impl Directory {
             }
         }
         Ok(Self {
+            front,
             catalog_extent,
             catalog,
             parts,
@@ -1037,13 +1112,17 @@ impl Directory {
         })
     }
 
-    fn member(&self, name: &str, limit: usize, read: &mut ReadAt<'_>) -> Result<Vec<u8>> {
+    fn extent(&self, name: &str) -> Result<Extent> {
         let index = if name == "motion.c3d" { 0 } else { PARTS
             .iter()
             .position(|p| p.1 == name)
             .ok_or_else(|| invalid("unknown packed member"))? };
-        let entry = self.parts[index].ok_or_else(|| invalid("missing packed member"))?;
-        read_slice(entry.data(), entry.size, limit, read)
+        self.parts[index].ok_or_else(|| invalid("missing packed member"))
+    }
+
+    fn member(&self, name: &str, limit: usize, read: &mut ReadAt<'_>) -> Result<Vec<u8>> {
+        let entry = self.extent(name)?;
+        read_slice(entry.data(), entry.size, limit, &self.front, read)
     }
 }
 
@@ -1084,14 +1163,20 @@ impl<'a> Archive<'a> {
         &self.directory.catalog
     }
     pub fn member(&self, name: &str) -> Result<Vec<u8>> {
-        self.directory.member(name, LIMIT, &mut |buf, at| {
-            if let Some(bytes) = &self.verified {
-                let start = at as usize;
-                buf.copy_from_slice(bytes.get(start..start + buf.len()).ok_or_else(|| invalid("member outside seal"))?);
-                return Ok(());
+        if let Some(bytes) = &self.verified {
+            let entry = self.directory.extent(name)?;
+            let size = usize::try_from(entry.size).map_err(invalid)?;
+            if size > LIMIT {
+                return err("TAKM2 read exceeds byte limit");
             }
-            read_exact_at(self.file, buf, at)
-        })
+            let start = usize::try_from(entry.data()).map_err(invalid)?;
+            let end = start.checked_add(size).ok_or_else(|| invalid("member outside seal"))?;
+            return bytes
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| invalid("member outside seal"));
+        }
+        self.directory.member(name, LIMIT, &mut |buf, at| read_exact_at(self.file, buf, at))
     }
 
     /// A local marker save leaves the two device members intact. Verify their
@@ -1213,7 +1298,7 @@ impl<'a> Archive<'a> {
 
     pub(crate) fn read_journal(&self, inspect: impl FnOnce(&[u8])) -> Result<Journal> {
         let start = self.directory.seal.next;
-        let data = read_slice(start, self.len - start, JOURNAL_LIMIT, &mut |buf, at| {
+        let data = read_slice(start, self.len - start, JOURNAL_LIMIT, &[], &mut |buf, at| {
             read_exact_at(self.file, buf, at)
         })?;
         inspect(&data);
@@ -1227,7 +1312,7 @@ impl<'a> Archive<'a> {
         if journal.cut { return Ok(None); }
         let end = 2 * BLOCK as u64;
         let Some(from) = size.checked_sub(end).filter(|&at| at > self.directory.seal.next) else { return Ok(None) };
-        let data = read_slice(from, self.len - from, JOURNAL_LIMIT, &mut |buf, at| read_exact_at(self.file, buf, at))?;
+        let data = read_slice(from, self.len - from, JOURNAL_LIMIT, &[], &mut |buf, at| read_exact_at(self.file, buf, at))?;
         let (mut bytes, mut pos) = (Vec::new(), 0);
         while let Ok((_, entry)) = event_at(&data, pos) {
             bytes.extend_from_slice(&data[entry.data() as usize..entry.end() as usize]);
@@ -1240,7 +1325,7 @@ impl<'a> Archive<'a> {
     /// The seal covers the size of the base Comments. It stays when only later members change.
     pub(crate) fn write_with_journal(&self, out: &mut impl Write, tail: &[u8], from: usize) -> Result<()> {
         let start = self.directory.seal.next;
-        let base = named_header(BASE, start, self.len, &mut |buf, at| read_exact_at(self.file, buf, at))?;
+        let base = named_header(BASE, start, self.len, &[], &mut |buf, at| read_exact_at(self.file, buf, at))?;
         if from as u64 >= base.size {
             let mut buf = vec![0; IO_CHUNK];
             let mut wrote = Ok(());
@@ -1309,13 +1394,13 @@ impl Decoder {
         member: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Take> {
         let channels = self.first_channels(member)?;
-        crate::tak::decode_markers(
+        crate::tak::decode_markers_prepared(
             path,
             file_len,
             self.nodes(),
             &channels,
-            self.metadata(),
             false,
+            self.marker_metadata(),
         )
     }
 
@@ -1327,13 +1412,13 @@ impl Decoder {
         member: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Take> {
         let channels = self.preview_channels(member)?;
-        crate::tak::decode_markers(
+        crate::tak::decode_markers_prepared(
             path,
             file_len,
             self.nodes(),
             &channels,
-            self.metadata(),
             false,
+            self.marker_metadata(),
         )
     }
 }
@@ -1616,6 +1701,7 @@ pub(crate) fn is_archive(file: &File, len: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tak::fast_read::read_trace;
 
     fn member(dst: &mut Vec<u8>, name: &str, data: &[u8]) {
         let mut header = tar::Header::new_ustar();
@@ -1721,5 +1807,904 @@ mod tests {
         );
         assert_eq!(index.last("opaque").unwrap().offset, 69);
         assert!(legacy_index(&logical(101)).is_err());
+    }
+
+    fn legacy(take: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        crate::takm::write(&mut raw, take, "sample.tak", "test").unwrap();
+        raw
+    }
+
+    const EDGE_BITS: [u32; 8] = [
+        0x0000_0000,
+        0x8000_0000,
+        0x7fc0_1234,
+        0xff80_0001,
+        0x0000_0001,
+        0x7f7f_ffff,
+        0x8000_0000,
+        0x7fc0_0000,
+    ];
+
+    fn lane_bits(lane: usize, frame: u32) -> u32 {
+        EDGE_BITS[(frame as usize).wrapping_add(lane * 3) % EDGE_BITS.len()]
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    fn test_catalog() -> Catalog {
+        let part = || Descriptor("part".into(), "zstd".into(), 0, "0".repeat(64));
+        Catalog {
+            takm: 2,
+            profile: Profile::Hybrid,
+            parts: Parts::Hybrid(Box::new(HybridParts {
+                manifest: part(),
+                presence: part(),
+                first: part(),
+                preview: part(),
+                exact: part(),
+                plates: part(),
+                analog: part(),
+                recovery: part(),
+            })),
+            source: None,
+            progress: None,
+            tar_comment_header: None,
+            tar_comment_size: None,
+        }
+    }
+
+    fn test_record(width: usize, marker: bool, runs: &[(u32, u32)]) -> Record {
+        let count = runs.iter().map(|&(_, n)| n as usize).sum();
+        let mut head = vec![0x5a; 12];
+        head[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+        Record {
+            width,
+            count,
+            role: Role::Spatial,
+            marker,
+            head,
+            runs: runs.to_vec(),
+        }
+    }
+
+    fn spatial_rows(r: &Record, stage: Motion, info: &Info) -> Vec<u8> {
+        let mut out = Vec::new();
+        for frame in stage.frames(r, info) {
+            out.extend_from_slice(&frame.to_le_bytes());
+            for lane in 0..r.width - 1 {
+                out.extend_from_slice(&lane_bits(lane, frame).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn test_decoder(start: u32, stop: u32, first: u32, records: Vec<Record>) -> Decoder {
+        let info = Info {
+            start,
+            stop,
+            first,
+            preview_stride: STRIDE,
+            records: records
+                .iter()
+                .map(|r| (r.width, r.count, r.role, r.marker))
+                .collect(),
+            stream_ids: [0, 1, 2],
+            streams: 3,
+        };
+        let motion = [Motion::First, Motion::Preview, Motion::Exact].map(|stage| {
+            Some(
+                records
+                    .iter()
+                    .map(|r| spatial_rows(r, stage, &info))
+                    .collect(),
+            )
+        });
+        let manifest = Manifest {
+            info,
+            nodes: Vec::new(),
+            metadata: Vec::new(),
+            header: [0x33; 10],
+            records,
+            channel_size: 0,
+            marker_metadata: crate::tak::MarkerMetadata::default(),
+            devices: Vec::new(),
+        };
+        Decoder {
+            catalog: test_catalog(),
+            limits: Limits::default(),
+            manifest,
+            motion,
+        }
+    }
+
+    fn append_spatial_reference(
+        decoder: &Decoder,
+        out: &mut Vec<u8>,
+        r: &Record,
+        index: usize,
+        through: Motion,
+    ) {
+        let width = r.width * 4;
+        let records = decoder
+            .motion
+            .each_ref()
+            .map(|rows| rows.as_ref().map_or(&[][..], |rows| rows[index].as_slice()));
+        let size = records
+            .iter()
+            .take(through as usize + 1)
+            .map(|r| r.len())
+            .sum::<usize>();
+        let count_at = r.head.len() - 4;
+        out.extend_from_slice(&r.head[..count_at]);
+        out.extend_from_slice(&((size / width) as u32).to_le_bytes());
+        out.reserve(size);
+        if through == Motion::First {
+            out.extend_from_slice(records[0]);
+            return;
+        }
+        let mut rows = records.map(|bytes| bytes.chunks_exact(width).peekable());
+        // The old merge: take the smallest frame among the active classes.
+        while let Some(stage) = rows
+            .iter_mut()
+            .take(through as usize + 1)
+            .enumerate()
+            .filter_map(|(i, it)| it.peek().map(|row| (i, u32_le(row, 0))))
+            .min_by_key(|&(_, frame)| frame)
+            .map(|(i, _)| i)
+        {
+            out.extend_from_slice(rows[stage].next().expect("peeked channel row"));
+        }
+    }
+
+    fn spatial_reference(decoder: &Decoder, through: Motion) -> Vec<u8> {
+        let count = decoder
+            .manifest
+            .records
+            .iter()
+            .filter(|r| r.role == Role::Spatial)
+            .count();
+        let mut output = make_header(decoder.manifest.header, count);
+        for (index, r) in decoder
+            .manifest
+            .records
+            .iter()
+            .filter(|r| r.role == Role::Spatial)
+            .enumerate()
+        {
+            append_spatial_reference(decoder, &mut output, r, index, through);
+        }
+        output
+    }
+
+    fn assert_spatial_matches_reference(decoder: &mut Decoder) {
+        let expected = spatial_reference(decoder, Motion::First);
+        let actual = decoder
+            .first_channels(&mut |_: &str| unreachable!("preloaded motion"))
+            .unwrap();
+        assert_eq!(actual, expected, "first channels");
+        let expected = spatial_reference(decoder, Motion::Preview);
+        let actual = decoder
+            .preview_channels(&mut |_: &str| unreachable!("preloaded motion"))
+            .unwrap();
+        assert_eq!(actual, expected, "preview channels");
+        let expected = spatial_reference(decoder, Motion::Exact);
+        let actual = decoder
+            .exact_channels(&mut |_: &str| unreachable!("preloaded motion"))
+            .unwrap();
+        assert_eq!(actual, expected, "exact channels");
+    }
+
+    fn channel_record(kind: &str, name: &str, uid: u8, rows: &[(u32, Vec<u32>)]) -> Vec<u8> {
+        let dim = channels::channel_dim(kind).unwrap();
+        assert!(rows.iter().all(|(_, lanes)| lanes.len() == dim));
+        let mut out = Vec::new();
+        out.extend_from_slice(&(kind.len() as u16).to_le_bytes());
+        out.extend_from_slice(kind.as_bytes());
+        out.push(4);
+        out.extend_from_slice(&(name.encode_utf16().count() as u16).to_le_bytes());
+        out.extend_from_slice(&utf16(name));
+        out.extend_from_slice(&[uid; 16]);
+        out.extend_from_slice(&vec![0u8; 4 * dim]);
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for (frame, lanes) in rows {
+            out.extend_from_slice(&frame.to_le_bytes());
+            for &bits in lanes {
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn edge_rows(frames: &[u32], lanes: usize) -> Vec<(u32, Vec<u32>)> {
+        frames
+            .iter()
+            .map(|&frame| {
+                (
+                    frame,
+                    (0..lanes).map(|lane| lane_bits(lane, frame)).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn edge_take(start: u32, stop: u32, marker_frames: &[u32]) -> Vec<u8> {
+        let mut nodes = vec![2];
+        nodes.extend(2u32.to_le_bytes());
+        nodes.extend(crate::sample_tak::marker_node("LKNE", 66));
+        nodes.extend(crate::sample_tak::marker_node("RKNE", 67));
+        let mut channels_bytes = channels::CHANNELS_HEADER.to_vec();
+        let records = [
+            channel_record(
+                "Vector3fChannel",
+                "Translation",
+                66,
+                &edge_rows(marker_frames, 3),
+            ),
+            channel_record("Vector3fChannel", "Translation", 67, &[]),
+            channel_record(
+                "FloatChannel",
+                "Other",
+                99,
+                &edge_rows(&[0, 1, 2, 3, u32::MAX - 1, u32::MAX], 1),
+            ),
+            channel_record("QuaternionChannel", "Quat", 98, &edge_rows(&[2, 3, 9, 10], 4)),
+            channel_record("FloatChannel", "Last", 97, &edge_rows(&[u32::MAX], 1)),
+        ];
+        channels_bytes.extend((records.len() as u32).to_le_bytes());
+        for record in records {
+            channels_bytes.extend_from_slice(&record);
+        }
+        let xml = format!(
+            "<properties><property><name>StartFrame</name><value>{start}</value></property>\
+             <property><name>EndFrame</name><value>{stop}</value></property>\
+             <property><name>FrameRate</name><value>100</value></property></properties>"
+        );
+        let mut meta = vec![0; 6];
+        meta.extend(utf16(&xml));
+        crate::sample_tak::cfb(&[
+            ("Nodes.dat", nodes),
+            ("Channels.dat", channels_bytes),
+            ("MetaData.dat", meta),
+        ])
+    }
+
+    #[test]
+    fn ordered_exact_merge_matches_reference_on_edge_runs() {
+        let mut decoders = vec![
+            // Off-grid first frame, nonzero start, gaps, adjacent runs, empty track,
+            // non-marker widths, and runs ending at u32::MAX.
+            test_decoder(
+                3,
+                20,
+                5,
+                vec![
+                    test_record(4, true, &[(5, 2), (7, 2), (11, 1), (13, 4), (19, 2)]),
+                    test_record(4, true, &[]),
+                    test_record(2, false, &[(0, 2), (2, 2), (u32::MAX - 1, 2)]),
+                    test_record(5, false, &[(2, 2), (9, 2)]),
+                    test_record(2, false, &[(u32::MAX, 1)]),
+                ],
+            ),
+            // First frame on the grid.
+            test_decoder(
+                3,
+                20,
+                11,
+                vec![
+                    test_record(4, true, &[(11, 2), (13, 3), (19, 1)]),
+                    test_record(2, false, &[(0, 1), (8, 1)]),
+                ],
+            ),
+            // Zero start with adjacent runs.
+            test_decoder(
+                0,
+                12,
+                0,
+                vec![
+                    test_record(4, true, &[(0, 2), (2, 2), (8, 1), (11, 1)]),
+                    test_record(5, false, &[(4, 2), (6, 2)]),
+                ],
+            ),
+            // Empty tracks only.
+            test_decoder(
+                0,
+                0,
+                0,
+                vec![test_record(4, true, &[]), test_record(2, false, &[])],
+            ),
+        ];
+        for decoder in &mut decoders {
+            assert_spatial_matches_reference(decoder);
+        }
+    }
+
+    #[test]
+    fn ordered_exact_merge_refuses_rows_that_do_not_match_presence() {
+        let make = || {
+            test_decoder(
+                0,
+                8,
+                0,
+                vec![
+                    test_record(4, true, &[(0, 3)]),
+                    test_record(2, false, &[(1, 2)]),
+                ],
+            )
+        };
+        // A missing row in one class.
+        let mut missing = make();
+        let rows = missing.motion[Motion::Exact as usize].as_mut().unwrap();
+        let width = missing.manifest.records[0].width * 4;
+        let len = rows[0].len();
+        rows[0].truncate(len - width);
+        assert!(missing
+            .exact_channels(&mut |_: &str| unreachable!("preloaded motion"))
+            .is_err());
+        // An extra row left over after the walk.
+        let mut extra = make();
+        let rows = extra.motion[Motion::Exact as usize].as_mut().unwrap();
+        rows[0].extend_from_slice(&[9u8; 16]);
+        assert!(extra
+            .exact_channels(&mut |_: &str| unreachable!("preloaded motion"))
+            .is_err());
+        // A row slice that is not a whole number of rows.
+        let mut partial = make();
+        let rows = partial.motion[Motion::Exact as usize].as_mut().unwrap();
+        let len = rows[0].len();
+        rows[0].truncate(len - 1);
+        assert!(partial
+            .exact_channels(&mut |_: &str| unreachable!("preloaded motion"))
+            .is_err());
+    }
+
+    #[test]
+    fn ordered_exact_merge_roundtrips_through_all_channels_and_restore() {
+        let dir = crate::test_support::TempDir::new("ordered_exact_merge");
+        let takes = [
+            (3u32, 20u32, vec![5, 6, 7, 8, 11, 13, 14, 15, 16, 19, 20]),
+            (3, 20, vec![11, 12, 13, 14, 15, 19]),
+        ];
+        for (n, (start, stop, marker_frames)) in takes.into_iter().enumerate() {
+            let raw = legacy(&edge_take(start, stop, &marker_frames));
+            let (fixed, _) = crate::takm::v2_input(&raw).unwrap();
+            let path = dir.join(format!("edge-{n}.takm"));
+            let mut out = std::fs::File::create(&path).unwrap();
+            crate::takm::write_v2_from_v1(&mut out, &raw).unwrap();
+            drop(out);
+            let file = std::fs::File::open(&path).unwrap();
+            let archive = Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+            let index = legacy_index(fixed).unwrap();
+            let row = index.unique("Channels.dat").unwrap();
+            let original_channels = &fixed[row.offset as usize..(row.offset + row.size) as usize];
+            let mut decoder = archive.decoder().unwrap();
+            let all = decoder
+                .all_channels(&mut |name: &str| archive.member(name))
+                .unwrap();
+            assert_eq!(all, original_channels, "take {n}");
+            let expected = spatial_reference(&decoder, Motion::Exact);
+            let exact = decoder
+                .exact_channels(|name: &str| archive.member(name))
+                .unwrap();
+            assert_eq!(exact, expected, "take {n}");
+            assert_eq!(exact, original_channels, "take {n}");
+            assert_eq!(archive.restore_logical().unwrap(), fixed, "take {n}");
+        }
+    }
+
+    fn encode_blobs(parts: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    fn encode_manifest(info: &[u8], nodes: &[u8], meta: &[u8], header: &[u8], heads: &[u8]) -> Vec<u8> {
+        encode_blobs(&[info, nodes, meta, header, heads])
+    }
+
+    fn manifest_error(result: Result<Manifest>) -> String {
+        match result {
+            Err(error) => error.0,
+            Ok(_) => panic!("expected manifest refusal"),
+        }
+    }
+
+    fn device_node_bytes(uid: [u8; 16], kind: u32, name: &str) -> Vec<u8> {
+        let text = utf16(&format!(
+            r#"{{"properties":[{{"name":"NodeName","value":"{name}"}},{{"name":"DeviceNode_DeviceType","value":"{kind}"}}]}}"#
+        ));
+        let kind_name = if kind == 2 { "ForcePlate" } else { "class MoCapCore::cDeviceNode<float,16>" };
+        let mut out = (kind_name.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind_name.as_bytes());
+        out.extend(((text.len() / 2) as u16).to_le_bytes());
+        out.extend(text);
+        out.extend([0u8; 19]);
+        out.extend(uid);
+        out.extend([0u8; 33]);
+        out
+    }
+
+    fn manifest_parts_from_tak(raw_tak: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let container = crate::tak::container::Container::parse(raw_tak).unwrap();
+        let list = container.read_named(&["Nodes.dat", "Channels.dat", "MetaData.dat"]).unwrap();
+        let get = |name: &str| list.iter().find(|(n, _)| n.as_str() == name).unwrap().1.clone();
+        let (nodes, channels, meta) = (get("Nodes.dat"), get("Channels.dat"), get("MetaData.dat"));
+        let props = crate::tak::metadata::parse_properties(&meta).unwrap();
+        let frame = |key: &str| crate::tak::metadata::python_int(
+            props.iter().find(|(k, _)| k == key).unwrap().1.as_str(),
+        ).unwrap() as u32;
+        let (start, stop) = (frame("StartFrame"), frame("EndFrame"));
+        let devices = crate::tak::parse_device_nodes(&nodes).unwrap();
+        let device_uids: HashSet<_> = devices.iter().map(|d| (d.uid, d.forceplate)).collect();
+        let assets = crate::tak::nodes::skeleton_asset_set(&nodes).unwrap();
+        let marker_uids: HashSet<_> = crate::tak::nodes::parse_marker_nodes(&nodes, &assets)
+            .unwrap().into_iter().map(|m| m.uid).collect();
+        let inventory = crate::tak::channels::iter_channel_inventory(&channels).unwrap();
+        let mut records = Vec::new();
+        let mut heads = Vec::new();
+        for row in &inventory {
+            let role = if device_uids.contains(&(row.uid, true)) {
+                "plates"
+            } else if device_uids.contains(&(row.uid, false)) || row.name.starts_with("AnalogChannel") {
+                "analog"
+            } else {
+                "spatial"
+            };
+            let marker = role == "spatial" && row.name == "Translation" && marker_uids.contains(&row.uid);
+            records.push(serde_json::json!([row.dim() + 1, row.n_samples, role, marker]));
+            heads.push(&channels[row.start..row.data_start]);
+        }
+        let header = channels[..10].to_vec();
+        let info = serde_json::to_vec(&serde_json::json!({
+            "start": start, "stop": stop, "first": start, "preview_stride": STRIDE,
+            "records": records, "stream_ids": [0, 1, 2], "streams": 3,
+        })).unwrap();
+        let heads_blob = encode_blobs(&heads);
+        (info, nodes, meta, header, heads_blob)
+    }
+
+    #[test]
+    fn manifest_read_preserves_error_precedence_and_raw_fields() {
+        let raw_tak = crate::sample_tak::reversed_plate_take(false);
+        let (info, nodes, meta, header, heads) = manifest_parts_from_tak(&raw_tak);
+        let valid = encode_manifest(&info, &nodes, &meta, &header, &heads);
+        let manifest = Manifest::read(&valid, 1 << 20).unwrap();
+        assert_eq!(manifest.nodes, nodes);
+        assert_eq!(manifest.metadata, meta);
+        assert_eq!(&manifest.header[..], header.as_slice());
+        assert_eq!(manifest.devices.len(), 2);
+        assert_eq!(manifest.marker_metadata.markers.len(), 1);
+        assert_eq!(
+            manifest.marker_metadata.props.iter().find(|(k, _)| k == "FrameRate").map(|(_, v)| v.as_str()),
+            Some("100")
+        );
+        let expected_heads = blobs(&heads, manifest.records.len()).unwrap();
+        assert_eq!(manifest.records.len(), expected_heads.len());
+        for (record, expected) in manifest.records.iter().zip(expected_heads) {
+            assert_eq!(record.head.as_slice(), expected);
+        }
+        let bad_device = encode_manifest(&info, &device_node_bytes([9; 16], 9, "bad"), b"nothing here", &header, &heads);
+        assert_eq!(manifest_error(Manifest::read(&bad_device, 1 << 20)), "unknown structural analog device type");
+        let bad_marker = encode_manifest(&info, &vec![0u8; 8], b"nothing here", &header, &heads);
+        assert_eq!(manifest_error(Manifest::read(&bad_marker, 1 << 20)), "No Marker nodes found");
+        let bad_props = encode_manifest(&info, &nodes, b"nothing here", &header, &heads);
+        assert_eq!(manifest_error(Manifest::read(&bad_props, 1 << 20)), "Metadata XML missing");
+        let mut bad_meta = meta.clone();
+        let old = utf16("<name>EndFrame</name>");
+        let new = utf16("<name>EndFramX</name>");
+        let at = bad_meta.windows(old.len()).position(|w| w == old).unwrap();
+        bad_meta[at..at + old.len()].copy_from_slice(&new);
+        let bad_bounds = encode_manifest(&info, &nodes, &bad_meta, &header, &heads);
+        assert_eq!(manifest_error(Manifest::read(&bad_bounds, 1 << 20)), "TAKM2 frame bounds disagree with metadata");
+        let mut bad_heads = heads.clone();
+        let first_head_len = u64::from_le_bytes(bad_heads[..8].try_into().unwrap()) as usize;
+        let count_at = 8 + first_head_len - 4;
+        bad_heads[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad_records = encode_manifest(&info, &nodes, &meta, &header, &bad_heads);
+        assert_eq!(manifest_error(Manifest::read(&bad_records, 1 << 20)), "TAKM2 channel header count mismatch");
+    }
+
+    const FRONT_PIECE: usize = 64 << 10;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct RawMember {
+        header: u64,
+        data: u64,
+        size: u64,
+    }
+
+    struct RawArchive {
+        bytes: Vec<u8>,
+        parts: [RawMember; 8],
+        seal: RawMember,
+    }
+
+    fn push_member(bytes: &mut Vec<u8>, name: &str, data: &[u8]) -> RawMember {
+        let header = bytes.len() as u64;
+        member(bytes, name, data);
+        RawMember {
+            header,
+            data: header + BLOCK as u64,
+            size: data.len() as u64,
+        }
+    }
+
+    fn raw_archive_with_seal(catalog: &[u8], parts: [&[u8]; 8], seal_data: &[u8]) -> RawArchive {
+        let mut bytes = Vec::new();
+        push_member(&mut bytes, CATALOG, catalog);
+        let parts = std::array::from_fn(|i| push_member(&mut bytes, PARTS[i].1, parts[i]));
+        let seal = push_member(&mut bytes, SEAL, seal_data);
+        RawArchive { bytes, parts, seal }
+    }
+
+    fn raw_archive(catalog: &[u8], parts: [&[u8]; 8]) -> RawArchive {
+        let mut bytes = Vec::new();
+        push_member(&mut bytes, CATALOG, catalog);
+        let part_ranges = std::array::from_fn(|i| push_member(&mut bytes, PARTS[i].1, parts[i]));
+        let seal_digest = Sha256::digest(&bytes);
+        let seal = push_member(&mut bytes, SEAL, &seal_digest);
+        RawArchive { bytes, parts: part_ranges, seal }
+    }
+
+    fn hybrid_catalog_json() -> Vec<u8> {
+        let part = |name: &str, codec: &str| json!([name, codec, 0, "0".repeat(64)]);
+        serde_json::to_vec(&json!({
+            "takm": 2,
+            "profile": "hybrid",
+            "parts": {
+                "manifest": part("manifest.bin.zst", "zstd"),
+                "presence": part("presence.bin.zst", "zstd"),
+                "first": part("first.pco.parts", "pco"),
+                "preview": part("preview.pco.parts", "pco"),
+                "exact": part("exact.pco.parts", "pco"),
+                "plates": part("plates.xor.zst", "xor-zstd"),
+                "analog": part("analog.pco.parts", "pco"),
+                "recovery": part("recovery.bin.zst", "zstd"),
+            }
+        }))
+        .unwrap()
+    }
+
+    fn small_parts() -> [Vec<u8>; 8] {
+        std::array::from_fn(|i| vec![i as u8 + 1; 64])
+    }
+
+    fn part_slices(parts: &[Vec<u8>; 8]) -> [&[u8]; 8] {
+        std::array::from_fn(|i| parts[i].as_slice())
+    }
+
+    fn small_archive() -> RawArchive {
+        let parts = small_parts();
+        raw_archive(&hybrid_catalog_json(), part_slices(&parts))
+    }
+
+    fn refusal_reads(
+        dir: &crate::test_support::TempDir,
+        name: &str,
+        bytes: &[u8],
+    ) -> (String, Vec<(u64, u64)>) {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let trace = read_trace::start(&file);
+        let result = Archive::open(&file, bytes.len() as u64);
+        let reads = trace.lock().unwrap().clone();
+        read_trace::stop(&trace);
+        match result {
+            Err(error) => (error.0, reads),
+            Ok(_) => panic!("expected refusal for {name}"),
+        }
+    }
+
+    #[test]
+    fn open_reads_one_bounded_front_and_far_headers_only() {
+        let catalog = hybrid_catalog_json();
+        let payload = |byte: u8, len: usize| vec![byte; len];
+        let manifest = payload(1, 512);
+        let presence = payload(2, 512);
+        let first = payload(3, 512);
+        let preview = payload(4, 512);
+        let exact = payload(5, 70 * 1024);
+        let plates = payload(6, 2048);
+        let analog = payload(7, 2048);
+        let recovery = payload(8, 1024);
+        let raw = raw_archive(
+            &catalog,
+            [&manifest, &presence, &first, &preview, &exact, &plates, &analog, &recovery],
+        );
+        let len = raw.bytes.len() as u64;
+        assert!(len > FRONT_PIECE as u64);
+        for i in 0..=4 {
+            assert!(raw.parts[i].header + BLOCK as u64 <= FRONT_PIECE as u64);
+        }
+        for i in 5..8 {
+            assert!(raw.parts[i].header >= FRONT_PIECE as u64);
+        }
+        assert!(raw.seal.header >= FRONT_PIECE as u64);
+        let dir = crate::test_support::TempDir::new("v2_front_far");
+        let path = dir.join("far.takm");
+        std::fs::write(&path, &raw.bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let trace = read_trace::start(&file);
+        let archive = Archive::open(&file, len).unwrap();
+        let open_reads = trace.lock().unwrap().clone();
+        trace.lock().unwrap().clear();
+        let manifest_bytes = archive.member("manifest.bin.zst").unwrap();
+        let presence_bytes = archive.member("presence.bin.zst").unwrap();
+        let front_member_reads = trace.lock().unwrap().clone();
+        trace.lock().unwrap().clear();
+        let plates_bytes = archive.member("plates.xor.zst").unwrap();
+        let plates_reads = trace.lock().unwrap().clone();
+        trace.lock().unwrap().clear();
+        let exact_bytes = archive.member("exact.pco.parts").unwrap();
+        let exact_reads = trace.lock().unwrap().clone();
+        trace.lock().unwrap().clear();
+        let identity = archive.fixed_identity().unwrap();
+        let identity_reads = trace.lock().unwrap().clone();
+        read_trace::stop(&trace);
+
+        let mut expected = vec![(0, FRONT_PIECE as u64)];
+        for i in 5..8 {
+            expected.push((raw.parts[i].header, raw.parts[i].header + BLOCK as u64));
+        }
+        expected.push((raw.seal.header, raw.seal.header + BLOCK as u64));
+        assert_eq!(open_reads, expected, "open reads");
+        let exact_end = raw.parts[4].data + raw.parts[4].size;
+        for &(lo, hi) in &open_reads {
+            for member in [raw.parts[5], raw.parts[6], raw.parts[7]] {
+                assert!(
+                    hi <= member.data || lo >= member.data + member.size,
+                    "read {lo}..{hi} overlaps deferred member"
+                );
+            }
+            if lo >= FRONT_PIECE as u64 {
+                assert_eq!(hi - lo, BLOCK as u64, "only far headers are read beyond the front");
+                assert!(
+                    hi <= raw.parts[4].data || lo >= exact_end,
+                    "read {lo}..{hi} continues into exact payload"
+                );
+            }
+        }
+        assert_eq!(manifest_bytes, manifest);
+        assert_eq!(presence_bytes, presence);
+        assert!(front_member_reads.is_empty(), "front member read from disk");
+        assert_eq!(plates_bytes, plates);
+        assert_eq!(
+            plates_reads,
+            vec![(raw.parts[5].data, raw.parts[5].data + raw.parts[5].size)]
+        );
+        assert_eq!(exact_bytes, exact);
+        assert_eq!(
+            exact_reads,
+            vec![(raw.parts[4].data, raw.parts[4].data + raw.parts[4].size)],
+            "a member crossing the front edge is read whole from disk"
+        );
+        let expected_seal: [u8; 32] = Sha256::digest(&raw.bytes[..raw.seal.header as usize]).into();
+        assert_eq!(identity, (raw.seal.header, expected_seal));
+        assert_eq!(
+            identity_reads,
+            vec![(raw.seal.data, raw.seal.data + SEAL_LEN)],
+            "seal is read fresh from disk"
+        );
+    }
+
+    #[test]
+    fn small_archive_open_reads_once_and_serves_members_from_front() {
+        let raw = small_archive();
+        let len = raw.bytes.len() as u64;
+        assert!(len < FRONT_PIECE as u64);
+        let dir = crate::test_support::TempDir::new("v2_front_small");
+        let path = dir.join("small.takm");
+        std::fs::write(&path, &raw.bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let trace = read_trace::start(&file);
+        let archive = Archive::open(&file, len).unwrap();
+        let open_reads = trace.lock().unwrap().clone();
+        let catalog = archive.catalog_bytes().to_vec();
+        let parts = small_parts();
+        let members: Vec<Vec<u8>> = PARTS
+            .iter()
+            .map(|(_, name, _)| archive.member(name).unwrap())
+            .collect();
+        let member_reads = trace.lock().unwrap().clone();
+        trace.lock().unwrap().clear();
+        let identity = archive.fixed_identity().unwrap();
+        let identity_reads = trace.lock().unwrap().clone();
+        read_trace::stop(&trace);
+
+        assert_eq!(open_reads, vec![(0, len)], "open reads the whole small file once");
+        assert_eq!(catalog, hybrid_catalog_json());
+        assert_eq!(members, parts);
+        assert_eq!(member_reads, vec![(0, len)], "members served from the front");
+        let expected_seal: [u8; 32] = Sha256::digest(&raw.bytes[..raw.seal.header as usize]).into();
+        assert_eq!(identity, (raw.seal.header, expected_seal));
+        assert_eq!(identity_reads, vec![(raw.seal.data, raw.seal.data + SEAL_LEN)]);
+    }
+
+    #[test]
+    fn damaged_catalog_and_headers_keep_exact_refusals() {
+        let dir = crate::test_support::TempDir::new("v2_front_refusals");
+        let catalog = hybrid_catalog_json();
+        let parts = small_parts();
+        let slices = part_slices(&parts);
+        let mut traces = Vec::new();
+        let refusal = |name: &str, bytes: &[u8], expected: &str| {
+            let (error, reads) = refusal_reads(&dir, name, bytes);
+            assert_eq!(error, expected, "{name}");
+            reads
+        };
+
+        let raw = raw_archive(b"{", slices);
+        let reads = refusal(
+            "bad_json.takm",
+            &raw.bytes,
+            "Invalid TAKM2 data: EOF while parsing an object at line 1 column 1",
+        );
+        traces.push(("bad_json", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let bad_version = String::from_utf8(catalog.clone())
+            .unwrap()
+            .replace("\"takm\":2", "\"takm\":3");
+        assert_ne!(bad_version.as_bytes(), catalog.as_slice());
+        let raw = raw_archive(bad_version.as_bytes(), slices);
+        let reads = refusal("bad_version.takm", &raw.bytes, "Invalid TAKM2 version or profile");
+        traces.push(("bad_version", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let bad_descriptor = String::from_utf8(catalog.clone())
+            .unwrap()
+            .replace("manifest.bin.zst", "manifest.bin.zsx");
+        let raw = raw_archive(bad_descriptor.as_bytes(), slices);
+        let reads = refusal("bad_descriptor.takm", &raw.bytes, "Invalid TAKM2 part descriptor");
+        traces.push(("bad_descriptor", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let big_catalog = vec![b' '; CATALOG_LIMIT + 1];
+        let raw = raw_archive(&big_catalog, slices);
+        let reads = refusal("big_catalog.takm", &raw.bytes, "TAKM2 read exceeds byte limit");
+        traces.push(("big_catalog", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let mut raw = raw_archive(&catalog, slices);
+        raw.bytes[0] ^= 0xff;
+        let reads = refusal(
+            "bad_catalog_header.takm",
+            &raw.bytes,
+            "TAKM2 USTAR header checksum mismatch",
+        );
+        traces.push(("bad_catalog_header", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let mut raw = raw_archive(&catalog, slices);
+        let at = raw.parts[0].header as usize;
+        raw.bytes[at] ^= 0xff;
+        let reads = refusal("bad_part_header.takm", &raw.bytes, "TAKM2 USTAR header checksum mismatch");
+        traces.push(("bad_part_header", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let mut raw = raw_archive(&catalog, slices);
+        raw.bytes.truncate(raw.parts[0].header as usize + 100);
+        let len = raw.bytes.len() as u64;
+        let reads = refusal(
+            "truncated_header.takm",
+            &raw.bytes,
+            "file is shorter than its container says",
+        );
+        traces.push((
+            "truncated_header",
+            reads,
+            vec![(0, len), (raw.parts[0].header, raw.parts[0].header + BLOCK as u64)],
+        ));
+
+        let mut raw = raw_archive(&catalog, slices);
+        raw.bytes.truncate(100);
+        let reads = refusal(
+            "truncated_catalog_header.takm",
+            &raw.bytes,
+            "file is shorter than its container says",
+        );
+        traces.push(("truncated_catalog_header", reads, vec![(0, 100), (0, BLOCK as u64)]));
+
+        let mut raw = raw_archive(&catalog, slices);
+        raw.bytes.truncate(raw.parts[0].data as usize + 10);
+        let len = raw.bytes.len() as u64;
+        let reads = refusal(
+            "truncated_member.takm",
+            &raw.bytes,
+            "Invalid TAKM2 data: truncated USTAR member",
+        );
+        traces.push(("truncated_member", reads, vec![(0, len)]));
+
+        let raw = raw_archive_with_seal(&catalog, slices, &[0u8; 31]);
+        let reads = refusal("bad_seal.takm", &raw.bytes, "Invalid TAKM2 seal size");
+        traces.push(("bad_seal", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        let mut value: Value = serde_json::from_slice(&catalog).unwrap();
+        value["tar_comment_header"] = json!("0");
+        let with_offset = serde_json::to_vec(&value).unwrap();
+        let raw = raw_archive(&with_offset, slices);
+        let reads = refusal(
+            "comment_offset.takm",
+            &raw.bytes,
+            "TAKM2 catalog Comment offset disagrees with USTAR headers",
+        );
+        traces.push(("comment_offset", reads, vec![(0, raw.bytes.len() as u64)]));
+
+        for (name, actual, expected) in traces {
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn metadata_at_reads_one_bounded_front_within_budget() {
+        let catalog = serde_json::to_vec(&json!({
+            "takm": 2,
+            "profile": "c3d-v1",
+            "parts": { "motion": ["motion.c3d", "raw", 6, "0".repeat(64)] },
+            "source": { "name": "sample.c3d", "size": 6, "sha256": "0".repeat(64) },
+            "progress": 4,
+        }))
+        .unwrap();
+        let mut bytes = Vec::new();
+        member(&mut bytes, CATALOG, &catalog);
+        member(&mut bytes, "motion.c3d", b"motion");
+        let seal = Sha256::digest(&bytes);
+        member(&mut bytes, SEAL, &seal);
+        let len = bytes.len() as u64;
+        let dir = crate::test_support::TempDir::new("v2_front_metadata");
+        let path = dir.join("motion.takm");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let trace = read_trace::start(&file);
+        let mut budget = (0usize, 0usize);
+        let result = metadata_at(
+            len,
+            Limits { packed: 1 << 20, expanded: 1 << 20 },
+            |buf, offset| {
+                budget.0 += buf.len();
+                budget.1 += 1;
+                assert!(budget.0 <= 1 << 20 && budget.1 <= 128, "metadata read budget");
+                assert!(offset + buf.len() as u64 <= len, "metadata read outside file");
+                read_exact_at(&file, buf, offset)
+            },
+        );
+        let reads = trace.lock().unwrap().clone();
+        read_trace::stop(&trace);
+        assert_eq!(
+            result.unwrap().as_slice(),
+            &b"<properties><property name=\"Progress\" value=\"4\"/></properties>"[..]
+        );
+        assert_eq!(reads, vec![(0, len)]);
+        assert_eq!(budget, (len as usize, 1));
+    }
+
+    #[test]
+    fn verified_members_take_priority_over_front_cache() {
+        use std::io::{Seek, SeekFrom, Write};
+        let raw = small_archive();
+        let dir = crate::test_support::TempDir::new("v2_front_verified");
+        let path = dir.join("verified.takm");
+        std::fs::write(&path, &raw.bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut archive = Archive::open(&file, raw.bytes.len() as u64).unwrap();
+        // Change a front member on disk and refresh the seal; the open archive's front is stale.
+        let mut changed = raw.bytes.clone();
+        let manifest = raw.parts[0];
+        changed[manifest.data as usize..(manifest.data + manifest.size) as usize].fill(0xee);
+        let seal_digest = Sha256::digest(&changed[..raw.seal.header as usize]);
+        changed[raw.seal.data as usize..(raw.seal.data + SEAL_LEN) as usize]
+            .copy_from_slice(seal_digest.as_slice());
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        writer.write_all(&changed).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        archive.verify_for_save().unwrap();
+        let trace = read_trace::start(&file);
+        let member = archive.member("manifest.bin.zst").unwrap();
+        let reads = trace.lock().unwrap().clone();
+        read_trace::stop(&trace);
+        assert_eq!(member, vec![0xee; manifest.size as usize]);
+        assert!(reads.is_empty(), "verified cache serves members without disk reads");
     }
 }

@@ -2,6 +2,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::BTreeMap, io::Read};
+use crate::tak::fast_read::{open_local, read_count};
 
 mod edits;
 mod in_use;
@@ -319,20 +320,50 @@ fn prefix(file: &File, size: u64, verify: bool) -> Result<Prefix> {
             if footer.iter().any(|&b| b != 0) { return err("TAKM2 footer"); }
         }
     }
+    prefix_from(file, end, fixed)
+}
+
+fn prefix_from(file: &File, end: u64, fixed: u64) -> Result<Prefix> {
     if end < fixed || end - fixed > (v2_write::MAX_JOURNAL + 4096) as u64 { return err(FULL); }
     let mut hash = Sha256::new();
     read_file_chunks(file, fixed, end, &mut [0; 16384], |bytes| hash.update(bytes))?;
     Ok((file_stamp::number(file)?, fixed, hash.finalize().into()))
 }
 
-pub fn observe(path: &Path, stamp: file_stamp::FileStamp) {
-    if !is_takm_path(path) { return; }
-    let Ok(file) = File::open(path) else { return };
-    let Ok(value) = prefix(&file, stamp.0, false) else { return };
-    if file.metadata().ok().map(|m| file_stamp::of(&m)) != Some(stamp) { return; }
+/// Prefix digest of an open packed archive: the footer is checked and the bytes before it are
+/// hashed from the open handle. The two zero terminator blocks stay out of the digest.
+fn prefix_opened(file: &File, size: u64, fixed: u64) -> Result<Prefix> {
+    let mut footer = [0; v2::BLOCK * 2];
+    let end = size.checked_sub(footer.len() as u64).ok_or_else(|| TakError(FULL.into()))?;
+    read_exact_at(file, &mut footer, end)?;
+    if footer.iter().any(|&b| b != 0) { return err("TAKM2 footer"); }
+    prefix_from(file, end, fixed)
+}
+
+fn remember(path: &Path, stamp: file_stamp::FileStamp, value: Prefix) {
     let mut known = OBSERVED.lock().unwrap();
     if known.len() >= 16384 { known.pop_first(); }
     known.entry((path.to_owned(), stamp)).or_insert(value);
+}
+
+pub fn observe(path: &Path, stamp: file_stamp::FileStamp) {
+    read_count::scope(read_count::Tag::Observe, || {
+        if !is_takm_path(path) { return; }
+        let Ok(file) = open_local(path) else { return };
+        let Ok(value) = prefix(&file, stamp.0, false) else { return };
+        if file.metadata().ok().map(|m| file_stamp::of(&m)) != Some(stamp) { return; }
+        remember(path, stamp, value);
+    });
+}
+
+/// Observe an already-open packed archive; the footer and prefix digest are read from `file`.
+pub fn observe_opened(path: &Path, stamp: file_stamp::FileStamp, file: &File, archive: &v2::Archive<'_>) {
+    read_count::scope(read_count::Tag::Observe, || {
+        if !is_takm_path(path) { return; }
+        let Ok(value) = prefix_opened(file, stamp.0, archive.fixed_len()) else { return; };
+        if file.metadata().ok().map(|m| file_stamp::of(&m)) != Some(stamp) { return; }
+        remember(path, stamp, value);
+    });
 }
 
 /// Check the original identity and bytes as well as the new rows under the writer lock.
@@ -602,5 +633,54 @@ impl Recording {
         self.previous = Some(before.time);
         self.checked = after;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hybrid_v2(dir: &crate::test_support::TempDir, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut legacy = Vec::new();
+        crate::takm::write(&mut legacy, &crate::sample_tak::reversed_plate_take(false), "fixture.tak", "test").unwrap();
+        let mut packed = Vec::new();
+        crate::takm::write_v2_from_v1(&mut packed, &legacy).unwrap();
+        std::fs::write(&path, packed).unwrap();
+        path
+    }
+
+    #[test]
+    fn observe_opened_matches_observe_and_keeps_footer_check() {
+        let dir = crate::test_support::TempDir::new("observe_opened");
+        let path = hybrid_v2(&dir, "observe.takm");
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = v2::Archive::open(&file, len).unwrap();
+        let stamp = file_stamp::of(&file.metadata().unwrap());
+        observe_opened(&path, stamp, &file, &archive);
+        let expected = prefix(&file, stamp.0, false).unwrap();
+        assert_eq!(OBSERVED.lock().unwrap().get(&(path.clone(), stamp)).copied(), Some(expected));
+        // A recording append keeps the observed prefix and the growth check valid.
+        let mut recording = Recording::open(&path).unwrap();
+        recording.append(0, 100, b"{}\n").unwrap();
+        recording.finish(1, 200, b"").unwrap();
+        assert!(recording_growth(&path, stamp));
+        // Non-zero footer bytes are refused by both the opened and the path prefix checks.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] = b'!';
+        let bad = dir.join("bad_footer.takm");
+        std::fs::write(&bad, &bytes).unwrap();
+        let bad_file = File::open(&bad).unwrap();
+        let bad_archive = v2::Archive::open(&bad_file, bytes.len() as u64).unwrap();
+        let bad_stamp = file_stamp::of(&bad_file.metadata().unwrap());
+        assert_eq!(
+            prefix_opened(&bad_file, bad_stamp.0, bad_archive.fixed_len()).unwrap_err().to_string(),
+            "TAKM2 footer"
+        );
+        assert_eq!(prefix(&bad_file, bad_stamp.0, false).unwrap_err().to_string(), "TAKM2 footer");
+        observe_opened(&bad, bad_stamp, &bad_file, &bad_archive);
+        assert!(OBSERVED.lock().unwrap().get(&(bad, bad_stamp)).is_none());
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use super::read_count;
 use crate::tak::channels::channel_dim;
 use crate::tak::container::{utf16le_strict, END};
 
@@ -793,6 +794,652 @@ fn structurally_known_device_with_renamed_channel_skips_samples_and_reports_fall
     }
 }
 
+fn hybrid_v2_from_tak(tak: &[u8]) -> Vec<u8> {
+    let mut legacy = Vec::new();
+    crate::takm::write(&mut legacy, tak, "fixture.tak", "test").unwrap();
+    let mut packed = Vec::new();
+    crate::takm::write_v2_from_v1(&mut packed, &legacy).unwrap();
+    packed
+}
+
+#[test]
+fn staged_open_parses_marker_metadata_and_devices_once() {
+    let _temp = crate::test_support::TempDir::new("tak_parse_once");
+    let path = _temp.join(format!("parse_once_{}.takm", std::process::id()));
+    std::fs::write(&path, hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false))).unwrap();
+    super::super::reset_parse_counts();
+    let _read = read_take_staged(&path, false, |_| Ok(())).unwrap();
+    assert_eq!(
+        super::super::parse_counts(),
+        (1, 1),
+        "a staged open parses marker metadata and device nodes once"
+    );
+    super::super::reset_parse_counts();
+    let _fast = read_take_fast(&path, false).unwrap();
+    assert_eq!(
+        super::super::parse_counts(),
+        (1, 1),
+        "a fast packed open parses marker metadata and device nodes once"
+    );
+    super::super::reset_parse_counts();
+    let _local = read_take_staged_local(&path, false, |_| Ok(()), || Ok(())).unwrap();
+    assert_eq!(
+        super::super::parse_counts(),
+        (1, 1),
+        "a local staged open parses marker metadata and device nodes once"
+    );
+}
+
+fn v2_path(temp: &crate::test_support::TempDir, name: &str, tak: &[u8]) -> PathBuf {
+    let path = temp.join(name);
+    std::fs::write(&path, hybrid_v2_from_tak(tak)).unwrap();
+    path
+}
+
+fn read_staged(path: &Path, sha: bool) -> (FastRead, Vec<(LocalStageKind, Take)>) {
+    let mut stages = Vec::new();
+    let read = read_take_staged(path, sha, |stage| {
+        stages.push((stage.kind, stage.take));
+        Ok(())
+    }).unwrap();
+    (read, stages)
+}
+
+fn complete_staged(mut read: FastRead) -> Take {
+    if let Some(job) = read.analog {
+        let (analog, warning) = job.run().unwrap();
+        read.take.analog = analog;
+        if let Some(warning) = warning {
+            read.take.warnings.push(warning);
+        }
+    }
+    read.take
+}
+
+fn staged_error(path: &Path, context: &str) -> String {
+    match read_take_staged(path, false, |_| panic!("{context}: unexpected stage")) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("{context}: expected refusal"),
+    }
+}
+
+fn fast_error(path: &Path, context: &str) -> String {
+    match read_take_fast(path, false) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("{context}: expected refusal"),
+    }
+}
+
+fn trajectory_for(take: &Take, uid: Uid) -> &crate::tak::Trajectory {
+    take.trajectories.iter().find(|t| t.uid == uid).unwrap()
+}
+
+fn f3_bits(v: &[f32; 3]) -> [u32; 3] {
+    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
+}
+
+fn assert_skeleton_model_eq(got: &Option<crate::tak::SkeletonModel>, want: &Option<crate::tak::SkeletonModel>, context: &str) {
+    match (got, want) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            assert_eq!(a.inventory, b.inventory, "{context}: skeleton inventory");
+            assert_eq!((a.serialization_version, a.template_code), (b.serialization_version, b.template_code), "{context}: skeleton profile");
+            assert_eq!(a.joints.len(), b.joints.len(), "{context}: skeleton joints");
+            for (x, y) in a.joints.iter().zip(&b.joints) {
+                assert_eq!((x.id, x.parent, f3_bits(&x.offset)), (y.id, y.parent, f3_bits(&y.offset)), "{context}: skeleton joint");
+            }
+            assert_eq!(a.constraints.len(), b.constraints.len(), "{context}: skeleton constraints");
+            for (x, y) in a.constraints.iter().zip(&b.constraints) {
+                assert_eq!(
+                    (x.joint_id, x.slot_raw, x.slot, &x.name, f3_bits(&x.local), x.enabled, x.primary),
+                    (y.joint_id, y.slot_raw, y.slot, &y.name, f3_bits(&y.local), y.enabled, y.primary),
+                    "{context}: skeleton constraint"
+                );
+            }
+        }
+        _ => panic!("{context}: skeleton model presence differs"),
+    }
+}
+
+fn assert_assets_eq(got: &[crate::tak::SkeletonAsset], want: &[crate::tak::SkeletonAsset], context: &str) {
+    assert_eq!(got.len(), want.len(), "{context}: asset count");
+    for (a, b) in got.iter().zip(want) {
+        assert_eq!((a.uid, &a.name, &a.markerset_name), (b.uid, &b.name, &b.markerset_name), "{context}: asset identity");
+        assert_skeleton_model_eq(&a.model, &b.model, context);
+        assert_skeleton_model_eq(&a.slot_comparison_model, &b.slot_comparison_model, context);
+        assert_eq!(a.sticks.len(), b.sticks.len(), "{context}: stick count");
+        for (x, y) in a.sticks.iter().zip(&b.sticks) {
+            assert_eq!((x.slot_a, x.slot_b, f3_bits(&x.rgb)), (y.slot_a, y.slot_b, f3_bits(&y.rgb)), "{context}: stick");
+        }
+        assert_eq!(a.marker_colors.len(), b.marker_colors.len(), "{context}: marker color count");
+        for ((sa, ca), (sb, cb)) in a.marker_colors.iter().zip(&b.marker_colors) {
+            assert_eq!((sa, f3_bits(ca)), (sb, f3_bits(cb)), "{context}: marker color");
+        }
+    }
+}
+
+fn assert_label_groups_eq(got: &[crate::tak::LabelGroup], want: &[crate::tak::LabelGroup], context: &str) {
+    assert_eq!(got.len(), want.len(), "{context}: label group count");
+    for (a, b) in got.iter().zip(want) {
+        assert_eq!((a.uid, &a.name, &a.labels), (b.uid, &b.name, &b.labels), "{context}: label group identity");
+        assert_eq!(a.member_rgb.len(), b.member_rgb.len(), "{context}: label group color count");
+        for ((sa, ca), (sb, cb)) in a.member_rgb.iter().zip(&b.member_rgb) {
+            assert_eq!((sa, f3_bits(ca)), (sb, f3_bits(cb)), "{context}: label group color");
+        }
+    }
+}
+
+fn assert_plates_geometry_eq(got: &[crate::tak::ForcePlate], want: &[crate::tak::ForcePlate], context: &str) {
+    assert_eq!(got.len(), want.len(), "{context}: plate count");
+    for (a, b) in got.iter().zip(want) {
+        assert_eq!(
+            (&a.name, a.order, a.arrow_size.map(f32::to_bits), a.minimum_force.map(f32::to_bits)),
+            (&b.name, b.order, b.arrow_size.map(f32::to_bits), b.minimum_force.map(f32::to_bits)),
+            "{context}: plate geometry"
+        );
+        assert_eq!(a.corners.map(|c| f3_bits(&c)), b.corners.map(|c| f3_bits(&c)), "{context}: plate corners");
+    }
+}
+
+fn assert_take_equal(got: &Take, want: &Take, context: &str) {
+    assert_eq!(got.path, want.path, "{context}: path");
+    assert_eq!(got.file_size, want.file_size, "{context}: file_size");
+    assert_eq!(got.metadata, want.metadata, "{context}: metadata");
+    assert_eq!(got.frame_rate.to_bits(), want.frame_rate.to_bits(), "{context}: frame_rate");
+    assert_eq!((got.start_frame, got.end_frame), (want.start_frame, want.end_frame), "{context}: frame range");
+    assert_eq!(got.trajectories.len(), want.trajectories.len(), "{context}: trajectory count");
+    for (a, b) in got.trajectories.iter().zip(&want.trajectories) {
+        assert_eq!(
+            (a.uid, &a.name, a.parent_uid, a.slot_raw, a.slot, a.kind, a.asset_uid, a.lenient_membership),
+            (b.uid, &b.name, b.parent_uid, b.slot_raw, b.slot, b.kind, b.asset_uid, b.lenient_membership),
+            "{context}: trajectory identity {}", a.name
+        );
+        assert_eq!(a.frames.as_slice(), b.frames.as_slice(), "{context}: trajectory frames {}", a.name);
+        assert_eq!(a.xyz.len(), b.xyz.len(), "{context}: trajectory xyz length {}", a.name);
+        for (x, y) in a.xyz.iter().zip(&b.xyz) {
+            assert_eq!(f3_bits(x), f3_bits(y), "{context}: trajectory xyz {}", a.name);
+        }
+        assert_eq!(a.raw16_sha256, b.raw16_sha256, "{context}: trajectory sha {}", a.name);
+    }
+    assert_assets_eq(&got.assets, &want.assets, context);
+    assert_label_groups_eq(&got.label_groups, &want.label_groups, context);
+    assert_eq!(got.label_groups_unread, want.label_groups_unread, "{context}: label_groups_unread");
+    assert_plates_geometry_eq(&got.plates, &want.plates, context);
+    for (a, b) in got.plates.iter().zip(&want.plates) {
+        assert_eq!((a.device, a.can_draw_arrow), (b.device, b.can_draw_arrow), "{context}: plate binding {}", a.name);
+    }
+    assert_eq!(got.analog.len(), want.analog.len(), "{context}: analog device count");
+    for (di, (a, b)) in got.analog.iter().zip(&want.analog).enumerate() {
+        assert_eq!(a.channels.len(), b.channels.len(), "{context}: analog device {di} channels");
+        for (x, y) in a.channels.iter().zip(&b.channels) {
+            assert_eq!((&x.name, &x.kind, x.dim, x.frames.as_slice()), (&y.name, &y.kind, y.dim, y.frames.as_slice()), "{context}: analog channel {}", x.name);
+            assert_eq!(x.values.len(), y.values.len(), "{context}: analog value count {}", x.name);
+            assert_eq!(
+                x.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                y.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{context}: analog values {}", x.name
+            );
+        }
+    }
+    assert_eq!(got.device_sampling, want.device_sampling, "{context}: device_sampling");
+    assert_eq!(got.device_names, want.device_names, "{context}: device_names");
+    assert_eq!(got.warnings, want.warnings, "{context}: warnings");
+}
+
+fn assert_stage_matches_ordinary(stage: &Take, ordinary: &Take, kind: LocalStageKind, context: &str) {
+    assert_eq!(stage.path, ordinary.path, "{context}: path");
+    assert_eq!(stage.file_size, ordinary.file_size, "{context}: file_size");
+    assert_eq!(stage.metadata, ordinary.metadata, "{context}: metadata");
+    assert_eq!(stage.frame_rate.to_bits(), ordinary.frame_rate.to_bits(), "{context}: frame_rate");
+    assert_eq!((stage.start_frame, stage.end_frame), (ordinary.start_frame, ordinary.end_frame), "{context}: frame range");
+    let first = ordinary.trajectories.iter().filter_map(|t| t.frames.first().copied()).min()
+        .unwrap_or(ordinary.start_frame as u32);
+    let start = ordinary.start_frame as u32;
+    assert_eq!(stage.trajectories.len(), ordinary.trajectories.len(), "{context}: trajectory count");
+    for (a, b) in stage.trajectories.iter().zip(&ordinary.trajectories) {
+        assert_eq!(
+            (a.uid, &a.name, a.parent_uid, a.slot_raw, a.slot, a.kind, a.asset_uid, a.lenient_membership),
+            (b.uid, &b.name, b.parent_uid, b.slot_raw, b.slot, b.kind, b.asset_uid, b.lenient_membership),
+            "{context}: trajectory identity {}", a.name
+        );
+        assert!(a.raw16_sha256.is_empty(), "{context}: stage sha must be empty");
+        let expected: Vec<u32> = b.frames.iter().copied().filter(|&f| match kind {
+            LocalStageKind::FirstPose => f == first,
+            LocalStageKind::Preview => f == first || f % 8 == start % 8,
+        }).collect();
+        assert_eq!(a.frames.as_slice(), expected.as_slice(), "{context}: stage frames {}", a.name);
+        let want: Vec<[f32; 3]> = expected.iter().map(|&f| b.xyz[b.frames.binary_search(&f).unwrap()]).collect();
+        assert_eq!(a.xyz.len(), want.len(), "{context}: stage xyz length {}", a.name);
+        for (x, y) in a.xyz.iter().zip(&want) {
+            assert_eq!(f3_bits(x), f3_bits(y), "{context}: stage xyz {}", a.name);
+        }
+    }
+    assert_assets_eq(&stage.assets, &ordinary.assets, context);
+    assert_label_groups_eq(&stage.label_groups, &ordinary.label_groups, context);
+    assert_eq!(stage.label_groups_unread, ordinary.label_groups_unread, "{context}: label_groups_unread");
+    assert_plates_geometry_eq(&stage.plates, &ordinary.plates, context);
+    for plate in &stage.plates {
+        assert_eq!((plate.device, plate.can_draw_arrow), (None, false), "{context}: stage plate binding must stay unset");
+    }
+    assert!(stage.analog.is_empty() && stage.device_names.is_empty() && stage.device_sampling.is_empty(), "{context}: stage device fields must stay empty");
+    assert_eq!(stage.warnings, ordinary.warnings, "{context}: warnings");
+}
+
+fn assert_staged_fixture_matches(tak: &[u8], name: &str, sha: bool) {
+    let temp = crate::test_support::TempDir::new("tak_staged_equiv");
+    let path = v2_path(&temp, name, tak);
+    let ordinary = super::super::read_take(&path).unwrap();
+    let (read, stages) = read_staged(&path, sha);
+    let plate_map = read.analog.as_ref().and_then(|job| job.plate_devices().map(<[usize]>::to_vec));
+    let staged = complete_staged(read);
+    assert_take_equal(&staged, &ordinary, &format!("{name}: exact"));
+    if let Some(map) = plate_map {
+        let want: Vec<usize> = ordinary.plates.iter().map(|p| p.device.unwrap_or(usize::MAX)).collect();
+        assert_eq!(map, want, "{name}: plate_devices mapping");
+    }
+    assert_eq!(stages.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [LocalStageKind::FirstPose, LocalStageKind::Preview], "{name}: stage order");
+    for (kind, stage) in &stages {
+        assert_stage_matches_ordinary(stage, &ordinary, *kind, &format!("{name}: {kind:?}"));
+    }
+}
+
+#[test]
+fn staged_exact_matches_ordinary_reader_on_fixtures() {
+    assert_staged_fixture_matches(&crate::sample_tak::reversed_plate_take(false), "reversed.takm", true);
+    assert_staged_fixture_matches(&crate::sample_tak::sample_tak_for_label_assignments(), "labels.takm", true);
+    assert_staged_fixture_matches(&crate::sample_tak::sample_tak_for_definitions(), "defs.takm", true);
+    // Untyped device fixture converts to opaque-v1 and uses the ordinary full-read fallback.
+    let temp = crate::test_support::TempDir::new("tak_staged_opaque");
+    let path = v2_path(&temp, "devices.takm", &crate::sample_tak::sample_tak_with_devices());
+    let ordinary = super::super::read_take(&path).unwrap();
+    let (read, stages) = read_staged(&path, true);
+    assert!(stages.is_empty(), "opaque-v1 publishes no preview stages");
+    assert!(read.analog.is_none());
+    assert_take_equal(&read.take, &ordinary, "devices.takm: fallback");
+}
+
+fn translation_for(uid: Uid, frames: &[u32], value_offset: f32) -> Vec<u8> {
+    let mut r = crate::tak::channels::TRANSLATION.to_vec();
+    r.extend(uid);
+    r.extend([0u8; 12]);
+    r.extend((frames.len() as u32).to_le_bytes());
+    for &f in frames {
+        r.extend(f.to_le_bytes());
+        for k in 0..3 {
+            r.extend((f as f32 * 0.001 + f32::from(uid[0]) * 0.1 + k as f32 + value_offset).to_le_bytes());
+        }
+    }
+    r
+}
+
+fn lenient_variant(name: &str, uid: Uid, parent: Uid, slot: u32) -> Vec<u8> {
+    let mut n = super::super::nodes::tests::node(
+        super::super::nodes::MARKER_SIGNATURES[0], name, uid, parent, slot,
+    );
+    let m = n.len() - 33;
+    n[m + 5..m + 9].copy_from_slice(&2u32.to_le_bytes());
+    n
+}
+
+fn synthetic_skeleton(asset: Uid, names: &[(&str, u32)]) -> Vec<u8> {
+    use crate::tak::{Constraint, Joint, SkeletonAsset, SkeletonModel};
+    let constraints: Vec<Constraint> = names.iter().map(|&(name, slot)| Constraint {
+        joint_id: 1,
+        slot_raw: slot,
+        slot: slot as i32,
+        name: name.to_string(),
+        local: [0.0; 3],
+        enabled: true,
+        primary: true,
+    }).collect();
+    let model = SkeletonModel {
+        inventory: names.iter().map(|&(_, slot)| slot as i32).collect(),
+        serialization_version: 123,
+        template_code: 2039,
+        joints: vec![Joint { id: 1, parent: 0, offset: [0.0; 3] }],
+        constraints,
+    };
+    let asset = SkeletonAsset {
+        uid: asset,
+        name: "Subject".into(),
+        markerset_name: Some(format!("Synthetic ({})", names.len())),
+        model: Some(model),
+        slot_comparison_model: None,
+        sticks: Vec::new(),
+        marker_colors: Vec::new(),
+    };
+    crate::sample_tak::skeleton_node(&asset)
+}
+
+fn made_up_take(label: &str, rate: Option<&str>, value_offset: f32) -> Vec<u8> {
+    use crate::tak::nodes::{tests::node, MARKER_SIGNATURES, SKELETON_SIGNATURES};
+    let asset: Uid = [4; 16];
+    let mut nodes = synthetic_skeleton(asset, &[("A", 1), ("B", 2), ("F", 3)]);
+    nodes.extend(node(SKELETON_SIGNATURES[0], &format!("NoModel {label}"), [5; 16], [0; 16], 0));
+    nodes.extend(device_node_with([10; 16], 2, &format!("Plate {label}"), &[
+        ("DeviceNode_ChannelCount", "2"), ("DeviceNode_Rate", "100"), ("DeviceNode_Multiple", "1"),
+    ]));
+    nodes.extend(device_node_with([11; 16], 1, &format!("EMG {label}"), &[
+        ("DeviceNode_ChannelCount", "2"), ("DeviceNode_Rate", "1000"), ("DeviceNode_Multiple", "1"),
+    ]));
+    let marker_uids: [Uid; 6] = [[21; 16], [22; 16], [23; 16], [24; 16], [25; 16], [26; 16]];
+    let marker_frames: [&[u32]; 6] = [
+        &[0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12],
+        &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &[1, 4, 8, 12],
+        &[0, 8, 12],
+        &[3, 7, 11],
+        &[4, 8, 12],
+    ];
+    nodes.extend(node(MARKER_SIGNATURES[0], &format!("A {label}"), marker_uids[0], asset, 1));
+    nodes.extend(node(MARKER_SIGNATURES[0], &format!("B {label}"), marker_uids[1], asset, 2));
+    nodes.extend(node(MARKER_SIGNATURES[0], &format!("C {label}"), marker_uids[2], asset, u32::MAX));
+    nodes.extend(node(MARKER_SIGNATURES[0], &format!("D {label}"), marker_uids[3], [0; 16], 0));
+    nodes.extend(node(MARKER_SIGNATURES[0], &format!("E {label}"), marker_uids[4], [99; 16], 5));
+    nodes.extend(lenient_variant(&format!("F {label}"), marker_uids[5], asset, 3));
+    nodes.extend(crate::sample_tak::definition_group(&[("Empty", 1), ("A", 2), ("F", 3)]));
+    let mut channels = CHANNELS_HEADER.to_vec();
+    let marker_records: Vec<Vec<u8>> = marker_uids.iter().zip(marker_frames)
+        .map(|(&uid, frames)| translation_for(uid, frames, value_offset))
+        .collect();
+    let analog_records = vec![
+        with_uid(record("FloatChannel", "AnalogChannel0", 1, 13), [10; 16]),
+        with_uid(record("FloatChannel", "AnalogChannel1", 1, 13), [10; 16]),
+        with_uid(record("FloatChannel", "AnalogChannel0", 1, 13), [11; 16]),
+        with_uid(record("FloatChannel", "AnalogChannel1", 1, 13), [11; 16]),
+    ];
+    channels.extend(((analog_records.len() + marker_records.len()) as u32).to_le_bytes());
+    for r in analog_records.into_iter().chain(marker_records) {
+        channels.extend(r);
+    }
+    let mut meta = vec![0u8; 6];
+    let rate_xml = match rate {
+        Some(rate) => format!("<property><name>FrameRate</name><value>{rate}</value></property>"),
+        None => String::new(),
+    };
+    let progress = if label == "A" { "001" } else { "002" };
+    let xml = format!(
+        "<properties><property><name>StartFrame</name><value>0</value></property>\
+         <property><name>EndFrame</name><value>12</value></property>\
+         <property><name>Progress</name><value>{progress}</value></property>{rate_xml}</properties>"
+    );
+    meta.extend(super::super::nodes::utf16(&xml));
+    crate::sample_tak::cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", meta)])
+}
+
+fn zstd_pack(raw: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut writer = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+    writer.include_checksum(true).unwrap();
+    writer.set_pledged_src_size(Some(raw.len() as u64)).unwrap();
+    writer.write_all(raw).unwrap();
+    writer.finish().unwrap()
+}
+
+fn manifest_blobs(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let len = u64::from_le_bytes(rest[..8].try_into().unwrap()) as usize;
+        out.push(rest[8..8 + len].to_vec());
+        rest = &rest[8 + len..];
+    }
+    out
+}
+
+fn encode_manifest_blobs(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn ustar_member(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_ustar();
+    header.set_path(name).unwrap();
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(data.len() as u64);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_cksum();
+    let mut out = header.as_bytes().to_vec();
+    out.extend_from_slice(data);
+    out.extend(std::iter::repeat_n(0u8, (512 - data.len() % 512) % 512));
+    out
+}
+
+fn read_ustar_members(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(bytes);
+    let mut out = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let name = String::from_utf8(entry.path_bytes().to_vec()).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        out.push((name, data));
+    }
+    out
+}
+
+fn rebuild_v2_manifest(base: &[u8], edit: impl FnOnce(&mut Vec<Vec<u8>>)) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let members = read_ustar_members(base);
+    let member = |name: &str| members.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone()).unwrap();
+    let mut catalog: serde_json::Value = serde_json::from_slice(&member("takm.json")).unwrap();
+    let expanded = catalog["parts"]["manifest"][2].as_u64().unwrap() as usize;
+    let packed_manifest = member("manifest.bin.zst");
+    let mut parts = manifest_blobs(
+        &crate::takm::v2::expand_frame(&packed_manifest, expanded).ok().expect("expanded manifest"),
+    );
+    edit(&mut parts);
+    let new_manifest = encode_manifest_blobs(&parts);
+    let new_packed = zstd_pack(&new_manifest);
+    catalog["parts"]["manifest"][2] = serde_json::json!(new_manifest.len());
+    catalog["parts"]["manifest"][3] = serde_json::json!(format!("{:x}", Sha256::digest(&new_packed)));
+    let object = catalog.as_object_mut().unwrap();
+    let _ = object.remove("tar_comment_header");
+    let _ = object.remove("tar_comment_size");
+    let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+    let mut before_seal = Vec::new();
+    let mut after_seal = Vec::new();
+    let mut sealed = false;
+    for (name, data) in &members {
+        match name.as_str() {
+            "takm.json" => before_seal.extend(ustar_member(name, &catalog_bytes)),
+            "manifest.bin.zst" => before_seal.extend(ustar_member(name, &new_packed)),
+            "seal.sha256" => {
+                sealed = true;
+                let seal = Sha256::digest(&before_seal).to_vec();
+                after_seal.extend(ustar_member(name, &seal));
+            }
+            _ if sealed => after_seal.extend(ustar_member(name, data)),
+            _ => before_seal.extend(ustar_member(name, data)),
+        }
+    }
+    let mut out = before_seal;
+    out.extend(after_seal);
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+fn replace_utf16(bytes: &mut Vec<u8>, old: &str, new: &str) {
+    let old = super::super::nodes::utf16(old);
+    let new = super::super::nodes::utf16(new);
+    assert_eq!(old.len(), new.len(), "same-length UTF-16 replacement");
+    let at = bytes.windows(old.len()).position(|w| w == old).expect("UTF-16 pattern");
+    bytes[at..at + old.len()].copy_from_slice(&new);
+}
+
+#[test]
+fn staged_made_up_take_matches_ordinary_reader() {
+    assert_staged_fixture_matches(&made_up_take("A", Some("120"), 0.0), "made_up.takm", true);
+}
+
+#[test]
+fn staged_damaged_framerate_matches_ordinary_reader() {
+    let temp = crate::test_support::TempDir::new("tak_staged_rate");
+    for (name, rate, expected) in [
+        ("missing", None, "FrameRate missing; frame_rate set to 0"),
+        ("bad", Some("abc"), "FrameRate unreadable (could not convert string to float: \"abc\"); frame_rate set to 0"),
+    ] {
+        let path = v2_path(&temp, &format!("{name}.takm"), &made_up_take("A", rate, 0.0));
+        let ordinary = super::super::read_take(&path).unwrap();
+        assert_eq!(ordinary.frame_rate.to_bits(), 0.0f64.to_bits(), "{name}");
+        assert!(ordinary.warnings.contains(&expected.to_string()), "{name}: {:?}", ordinary.warnings);
+        let (read, stages) = read_staged(&path, true);
+        let staged = complete_staged(read);
+        assert_take_equal(&staged, &ordinary, name);
+        for (kind, stage) in &stages {
+            assert_stage_matches_ordinary(stage, &ordinary, *kind, &format!("{name}: {kind:?}"));
+        }
+    }
+}
+
+#[test]
+fn staged_same_uid_files_opened_one_after_another_do_not_mix() {
+    let temp = crate::test_support::TempDir::new("tak_same_uid");
+    let path_a = v2_path(&temp, "same_a.takm", &made_up_take("A", Some("120"), 1.0));
+    let path_b = v2_path(&temp, "same_b.takm", &made_up_take("B", Some("60"), 100.0));
+    let ordinary_a = super::super::read_take(&path_a).unwrap();
+    let ordinary_b = super::super::read_take(&path_b).unwrap();
+    let (read_a, stages_a) = read_staged(&path_a, true);
+    let (read_b, stages_b) = read_staged(&path_b, true);
+    let staged_a = complete_staged(read_a);
+    let staged_b = complete_staged(read_b);
+    assert_take_equal(&staged_a, &ordinary_a, "same UID A");
+    assert_take_equal(&staged_b, &ordinary_b, "same UID B");
+    for (kind, stage) in &stages_a {
+        assert_stage_matches_ordinary(stage, &ordinary_a, *kind, "same UID A stage");
+    }
+    for (kind, stage) in &stages_b {
+        assert_stage_matches_ordinary(stage, &ordinary_b, *kind, "same UID B stage");
+    }
+    assert_eq!(trajectory_for(&staged_a, [21; 16]).name, "A A");
+    assert_eq!(trajectory_for(&staged_b, [21; 16]).name, "A B");
+    assert_eq!(staged_a.device_names, vec![Some("Plate A".to_string()), Some("EMG A".to_string())]);
+    assert_eq!(staged_b.device_names, vec![Some("Plate B".to_string()), Some("EMG B".to_string())]);
+    assert_eq!(staged_a.metadata, ordinary_a.metadata);
+    assert_eq!(staged_b.metadata, ordinary_b.metadata);
+    assert_ne!(staged_a.metadata, staged_b.metadata);
+    assert_ne!(
+        trajectory_for(&staged_a, [21; 16]).xyz[0][0].to_bits(),
+        trajectory_for(&staged_b, [21; 16]).xyz[0][0].to_bits()
+    );
+    assert!(staged_a.trajectories.iter().all(|t| !t.name.contains(" B")));
+    assert!(staged_b.trajectories.iter().all(|t| !t.name.contains(" A")));
+}
+
+#[test]
+fn staged_damaged_metadata_matches_ordinary_reader() {
+    fn remove_markers(parts: &mut Vec<Vec<u8>>) {
+        let sig = b"\x0a\x00ForcePlate";
+        let at = parts[1].windows(sig.len()).position(|w| w == sig).unwrap();
+        parts[1] = parts[1][at..].to_vec();
+    }
+    let temp = crate::test_support::TempDir::new("tak_staged_damaged");
+    let base = hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false));
+    for (name, old, new) in [
+        ("bad_start", "<name>StartFrame</name>", "<name>StartFramX</name>"),
+        ("bad_end", "<name>EndFrame</name>", "<name>EndFramX</name>"),
+    ] {
+        let bytes = rebuild_v2_manifest(&base, |parts| replace_utf16(&mut parts[2], old, new));
+        let path = temp.join(format!("{name}.takm"));
+        std::fs::write(&path, bytes).unwrap();
+        let ordinary = super::super::read_take(&path).unwrap_err().to_string();
+        assert_eq!(ordinary, "TAKM2 frame bounds disagree with metadata", "{name}");
+        let staged = staged_error(&path, &format!("{name}: damaged frame bounds"));
+        assert_eq!(staged, ordinary, "{name}");
+        let fast = fast_error(&path, &format!("{name}: damaged frame bounds"));
+        assert_eq!(fast, ordinary, "{name}: fast fallback refusal");
+    }
+    let path = temp.join("bad_marker.takm");
+    std::fs::write(&path, rebuild_v2_manifest(&base, remove_markers)).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap_err().to_string();
+    assert_eq!(ordinary, "No Marker nodes found");
+    let staged = staged_error(&path, "bad marker");
+    assert_eq!(staged, ordinary);
+    let path = temp.join("bad_device.takm");
+    std::fs::write(&path, rebuild_v2_manifest(&base, |parts| {
+        parts[1] = device_node_with([10; 16], 9, "bad", &[]);
+    })).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap_err().to_string();
+    assert_eq!(ordinary, "unknown structural analog device type");
+    let staged = staged_error(&path, "bad device");
+    assert_eq!(staged, ordinary);
+    let path = temp.join("dual_device.takm");
+    std::fs::write(&path, rebuild_v2_manifest(&base, |parts| {
+        parts[1] = device_node_with([10; 16], 9, "bad", &[]);
+        replace_utf16(&mut parts[2], "<name>EndFrame</name>", "<name>EndFramX</name>");
+    })).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap_err().to_string();
+    assert_eq!(ordinary, "unknown structural analog device type");
+    let staged = staged_error(&path, "dual device");
+    assert_eq!(staged, ordinary);
+    let path = temp.join("dual_marker.takm");
+    std::fs::write(&path, rebuild_v2_manifest(&base, |parts| {
+        remove_markers(parts);
+        replace_utf16(&mut parts[2], "<name>EndFrame</name>", "<name>EndFramX</name>");
+    })).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap_err().to_string();
+    assert_eq!(ordinary, "No Marker nodes found");
+    let staged = staged_error(&path, "dual marker");
+    assert_eq!(staged, ordinary);
+    let path = temp.join("bad_labels.takm");
+    std::fs::write(&path, rebuild_v2_manifest(&base, |parts| parts[1].extend_from_slice(b"\x0a\x00LabelGroup"))).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap();
+    let (read, stages) = read_staged(&path, true);
+    let staged = complete_staged(read);
+    assert_take_equal(&staged, &ordinary, "bad labels");
+    assert!(ordinary.warnings.iter().any(|w| w.starts_with("label groups not loaded: ")), "{:?}", ordinary.warnings);
+    for (kind, stage) in &stages {
+        assert_stage_matches_ordinary(stage, &ordinary, *kind, "bad labels stage");
+    }
+    let plate_text = "{\n    \"properties\": [oops";
+    let mut framed = (plate_text.encode_utf16().count() as u16).to_le_bytes().to_vec();
+    framed.extend(super::super::nodes::utf16(plate_text));
+    let path = temp.join("bad_plates.takm");
+    std::fs::write(&path, rebuild_v2_manifest(&base, |parts| parts[1].extend_from_slice(&framed))).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap();
+    let (read, stages) = read_staged(&path, true);
+    let staged = complete_staged(read);
+    assert_take_equal(&staged, &ordinary, "bad plates");
+    assert!(ordinary.warnings.iter().any(|w| w.starts_with("plates: node_json: ")), "{:?}", ordinary.warnings);
+    for (kind, stage) in &stages {
+        assert_stage_matches_ordinary(stage, &ordinary, *kind, "bad plates stage");
+    }
+}
+
+#[test]
+fn decoder_exposes_typed_metadata_and_clears_only_derived_cache() {
+    let temp = crate::test_support::TempDir::new("tak_decoder_cache");
+    let path = v2_path(&temp, "cache.takm", &crate::sample_tak::reversed_plate_take(false));
+    let file = File::open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let archive = Archive::open(&file, len).unwrap();
+    super::super::reset_parse_counts();
+    let mut decoder = archive.decoder().unwrap();
+    assert_eq!(super::super::parse_counts(), (1, 1));
+    assert_eq!(decoder.devices().len(), 2);
+    assert_eq!(decoder.marker_metadata().markers.len(), 1);
+    assert_eq!(
+        decoder.marker_metadata().props.iter().find(|(k, _)| k == "FrameRate").map(|(_, v)| v.as_str()),
+        Some("100")
+    );
+    assert!(!decoder.nodes().is_empty() && !decoder.metadata().is_empty());
+    let heads: Vec<Vec<u8>> = decoder.record_heads().map(|(h, _)| h.to_vec()).collect();
+    assert!(!heads.is_empty());
+    decoder.clear_parsed_metadata();
+    assert!(decoder.devices().is_empty());
+    assert!(decoder.marker_metadata().markers.is_empty() && decoder.marker_metadata().props.is_empty() && decoder.marker_metadata().assets.is_empty());
+    assert!(!decoder.nodes().is_empty() && !decoder.metadata().is_empty());
+    assert_eq!(decoder.record_heads().map(|(h, _)| h.to_vec()).collect::<Vec<_>>(), heads);
+}
+
 #[test]
 fn invalid_device_registry_aborts_before_channel_payload_reads() {
     let stream=two_device_stream();
@@ -989,3 +1636,334 @@ fn unsupported_or_too_short_record_layout_requests_explicit_fallback() {
     }
 }
 
+fn staged_comment_event(id: u64, text: &str, label: &str) -> crate::comments::Event {
+    crate::comments::Event {
+        time: "2026-11-14T10:00:00+09:00".into(),
+        kind: crate::comments::Kind::Add,
+        id,
+        markers: vec!["LKNE".into()],
+        start: 10,
+        end: 20,
+        comment_type: "Note".into(),
+        text: text.into(),
+        shown_a: "1".into(),
+        shown_b: String::new(),
+        file_a: label.into(),
+        file_b: String::new(),
+        shown_c: String::new(),
+        file_c: String::new(),
+        operation: None,
+        expected: None,
+    }
+}
+
+/// Two archives with the same fixed body and the same size, but different Comment text.
+fn same_size_comment_pair(dir: &crate::test_support::TempDir) -> (PathBuf, PathBuf) {
+    let base = hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false));
+    let (a, b) = (dir.join("first.takm"), dir.join("second.takm"));
+    std::fs::write(&a, &base).unwrap();
+    std::fs::write(&b, &base).unwrap();
+    let label = format!("pair.takm|{}", crate::takm::fixed_len(&a).unwrap());
+    crate::takm::append_events(&a, &[staged_comment_event(1, "note A", &label)]).unwrap();
+    crate::takm::append_events(&b, &[staged_comment_event(1, "note B", &label)]).unwrap();
+    assert_eq!(std::fs::metadata(&a).unwrap().len(), std::fs::metadata(&b).unwrap().len());
+    assert_ne!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let identity = |path: &Path| {
+        let file = File::open(path).unwrap();
+        Archive::open(&file, file.metadata().unwrap().len()).unwrap().fixed_identity().unwrap()
+    };
+    assert_eq!(identity(&a), identity(&b), "only the Comment tail differs");
+    (a, b)
+}
+
+#[test]
+fn staged_same_size_replacement_between_still_and_exact_is_noticed() {
+    let dir = crate::test_support::TempDir::new("staged_same_size_replace");
+    let (a, b) = same_size_comment_pair(&dir);
+    let file = File::open(&a).unwrap();
+    let hook_path = a.clone();
+    let replacement = b.clone();
+    read_count::on_mark(&file, read_count::Mark::Still, move || {
+        let tmp = hook_path.with_extension("replacement");
+        std::fs::copy(&replacement, &tmp).unwrap();
+        std::fs::rename(&tmp, &hook_path).unwrap();
+    });
+    let mut stages = Vec::new();
+    let error = read_take_staged_local(&a, false, |stage| { stages.push(stage.kind); Ok(()) }, || Ok(()))
+        .err()
+        .expect("a same-size replacement between still and exact must be noticed");
+    assert!(error.0.contains("TAKM2 changed during staged read"), "{error:?}");
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_replacement_through_a_changed_link_is_noticed() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::test_support::TempDir::new("staged_changed_link");
+    let (a, b) = same_size_comment_pair(&dir);
+    let link = dir.join("link.takm");
+    symlink(&a, &link).unwrap();
+    let file = File::open(&link).unwrap();
+    let hook_link = link.clone();
+    let replacement = b.clone();
+    read_count::on_mark(&file, read_count::Mark::Still, move || {
+        std::fs::remove_file(&hook_link).unwrap();
+        symlink(&replacement, &hook_link).unwrap();
+    });
+    let mut stages = Vec::new();
+    let error = read_take_staged_local(&link, false, |stage| { stages.push(stage.kind); Ok(()) }, || Ok(()))
+        .err()
+        .expect("a changed link between still and exact must be noticed");
+    assert!(error.0.contains("TAKM2 changed during staged read"), "{error:?}");
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
+}
+
+#[test]
+fn staged_takm_cut_file_keeps_refusal_text() {
+    let dir = crate::test_support::TempDir::new("staged_cut_refusal");
+    let base = hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false));
+    let path = dir.join("cut.takm");
+    std::fs::write(&path, &base).unwrap();
+    let fixed = crate::takm::fixed_len(&path).unwrap();
+    for cut in [5usize, 100, 600, (fixed / 2) as usize, (fixed + 100) as usize] {
+        let bytes = &base[..cut.min(base.len())];
+        std::fs::write(&path, bytes).unwrap();
+        let ordinary = super::super::read_take(&path).err().map(|e| e.to_string());
+        assert!(ordinary.is_some(), "cut {cut}: the ordinary reader must refuse");
+        let staged = read_take_staged(&path, false, |_| Ok(())).err().map(|e| e.to_string());
+        assert_eq!(staged, ordinary, "cut {cut}: staged refusal text");
+        if bytes.len() >= 8 {
+            let file = File::open(&path).unwrap();
+            let opened = Archive::open(&file, bytes.len() as u64).err().map(|e| e.0);
+            assert_eq!(opened, ordinary, "cut {cut}: opened refusal text");
+        }
+    }
+}
+
+#[test]
+fn staged_cut_between_still_and_exact_is_noticed() {
+    let dir = crate::test_support::TempDir::new("staged_cut_dynamic");
+    let base = hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false));
+    let path = dir.join("cut.takm");
+    std::fs::write(&path, &base).unwrap();
+    let fixed = crate::takm::fixed_len(&path).unwrap();
+    let file = File::open(&path).unwrap();
+    let hook_path = path.clone();
+    read_count::on_mark(&file, read_count::Mark::Still, move || {
+        std::fs::OpenOptions::new().write(true).open(&hook_path).unwrap().set_len(fixed / 2).unwrap();
+    });
+    let mut stages = Vec::new();
+    let error = read_take_staged_local(&path, false, |stage| { stages.push(stage.kind); Ok(()) }, || Ok(()))
+        .err()
+        .expect("a cut between still and exact must be noticed");
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
+    assert!(!error.0.is_empty());
+}
+
+fn noisy_comment_text(seed: u64, len: usize) -> String {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678_9abc_def0;
+    (0..len).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        char::from(b'a' + (x % 26) as u8)
+    }).collect()
+}
+
+#[test]
+fn staged_takm_long_and_torn_comments_keep_all_complete_rows() {
+    let dir = crate::test_support::TempDir::new("staged_long_torn_comments");
+    let path = dir.join("long.takm");
+    std::fs::write(&path, hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false))).unwrap();
+    let fixed = crate::takm::fixed_len(&path).unwrap();
+    let label = crate::comments::file_label(&path, fixed);
+    let mut id = 1u64;
+    for batch in 0..20u64 {
+        let events: Vec<_> = (0..20).map(|_| {
+            let event = staged_comment_event(id, &noisy_comment_text(batch * 100 + id, 1200), &label);
+            id += 1;
+            event
+        }).collect();
+        crate::takm::append_events(&path, &events).unwrap();
+    }
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() as u64 - fixed > 256 * 1024, "long journal takes the overlap branch");
+    bytes.truncate(bytes.len() - 1024 - 37);
+    std::fs::write(&path, &bytes).unwrap();
+    let ordinary = super::super::read_take(&path).unwrap();
+    let comments = crate::takm::read_comments(&path).unwrap();
+    assert!(comments.cut, "torn journal reports a cut");
+    assert!(comments.events.len() >= 380, "complete earlier rows remain: {}", comments.events.len());
+    let mut stage_comments = None;
+    let read = read_take_staged(&path, true, |stage| {
+        if stage.kind == LocalStageKind::FirstPose { stage_comments = Some(stage.comments.clone()); }
+        Ok(())
+    }).unwrap();
+    let staged = complete_staged(read);
+    assert_take_equal(&staged, &ordinary, "long torn comments");
+    let stage_comments = stage_comments.expect("first pose stage");
+    assert_eq!(stage_comments.events, comments.events);
+    assert_eq!(stage_comments.cut, comments.cut);
+}
+
+#[test]
+fn staged_takm_damaged_header_and_catalog_keep_refusal_text() {
+    let dir = crate::test_support::TempDir::new("staged_damaged_header_catalog");
+    let base = hybrid_v2_from_tak(&crate::sample_tak::reversed_plate_take(false));
+    let path = dir.join("damaged.takm");
+    let version_at = base.windows(8).position(|window| window == b"\"takm\":2").expect("catalog version");
+    let mut bad_version = base.clone();
+    bad_version[version_at + 7] = b'3';
+    let mut bad_json = base.clone();
+    bad_json[version_at] = b'}';
+    let mut bad_header = base.clone();
+    bad_header[200] ^= 0xff;
+    let mut bad_type = base.clone();
+    bad_type[156] = b'x';
+    for (name, bytes, expected) in [
+        ("bad_version", bad_version, "Invalid TAKM2 version or profile"),
+        ("bad_json", bad_json, "Invalid TAKM2 data:"),
+        ("bad_header", bad_header, "TAKM2 USTAR header checksum mismatch"),
+        ("bad_type", bad_type, "TAKM2 expected an ordinary USTAR member"),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        let ordinary = super::super::read_take(&path).unwrap_err().to_string();
+        assert!(ordinary.starts_with(expected), "{name}: ordinary {ordinary}");
+        let staged = staged_error(&path, name);
+        assert_eq!(staged, ordinary, "{name}: staged refusal text");
+        let file = File::open(&path).unwrap();
+        let opened = match Archive::open(&file, bytes.len() as u64) {
+            Err(error) => Some(error.0),
+            Ok(_) => None,
+        };
+        assert_eq!(opened.as_deref(), Some(ordinary.as_str()), "{name}: opened refusal text");
+    }
+}
+
+fn noisy_float(seed: &mut u64) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    f32::from_bits(0x3f00_0000 | (*seed as u32 & 0x007f_ffff))
+}
+
+fn noisy_translation(uid: Uid, frames: u32) -> Vec<u8> {
+    let mut record = crate::tak::channels::TRANSLATION.to_vec();
+    record.extend(uid);
+    record.extend([0u8; 12]);
+    record.extend(frames.to_le_bytes());
+    let mut seed = u64::from(uid[0]).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    for frame in 0..frames {
+        record.extend(frame.to_le_bytes());
+        for _ in 0..3 { record.extend(noisy_float(&mut seed).to_le_bytes()); }
+    }
+    record
+}
+
+/// A large hybrid take: one marker over many frames, a six-channel plate and a two-channel EMG.
+fn large_plate_take(frames: u32) -> Vec<u8> {
+    use crate::biomech::cop::{COMPONENTS, KNOWN_POLARITY};
+    let text = |buf: &mut Vec<u8>, value: &str| {
+        buf.extend((value.encode_utf16().count() as u16).to_le_bytes());
+        buf.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+    };
+    let mut nodes = crate::sample_tak::marker_node("LKNE", 66);
+    let props = [
+        ("NodeName", KNOWN_POLARITY[0]), ("DeviceNode_DeviceType", "2"),
+        ("DeviceNode_Order", "1"), ("DeviceNode_ChannelCount", "6"),
+        ("DeviceNode_Rate", "100"), ("DeviceNode_Multiple", "1"),
+        ("DeviceNode_UseWorldOrigin", "true"), ("DeviceNode_ElectricalOriginOffset", "0,0,0"),
+    ];
+    let mut rows: Vec<_> = props.into_iter().map(|(name, value)| serde_json::json!({"name": name, "value": value})).collect();
+    for (k, (dx, z)) in [(-0.2, 0.3), (-0.2, -0.3), (0.2, -0.3), (0.2, 0.3)].into_iter().enumerate() {
+        rows.push(serde_json::json!({"name": format!("DeviceNode_Corner {k}"), "value": format!("{},0,{z}", -0.4 + dx)}));
+    }
+    nodes.extend(b"\x0a\x00ForcePlate");
+    text(&mut nodes, &format!("{{\n    \"properties\": {}}}", serde_json::to_string(&rows).unwrap()));
+    nodes.extend(crate::tak::nodes::MARKER_PREFIX);
+    nodes.extend([10u8; 16]);
+    nodes.push(5);
+    nodes.extend(1u32.to_le_bytes());
+    nodes.extend(6u32.to_le_bytes());
+    for (k, (label, unit)) in COMPONENTS.into_iter().enumerate() {
+        nodes.extend((k as u32).to_le_bytes());
+        text(&mut nodes, label);
+        text(&mut nodes, unit);
+        nodes.extend([0; 20]);
+    }
+    nodes.extend(device_node_with([11; 16], 1, "EMG", &[
+        ("DeviceNode_ChannelCount", "2"), ("DeviceNode_Rate", "100"), ("DeviceNode_Multiple", "1"),
+    ]));
+    let mut channels = super::super::channels::CHANNELS_HEADER.to_vec();
+    channels.extend(9u32.to_le_bytes());
+    channels.extend(noisy_translation([66; 16], frames));
+    for k in 0..6 {
+        channels.extend(with_uid(record("FloatChannel", &format!("AnalogChannel{k}"), 1, frames as usize), [10; 16]));
+    }
+    for k in 0..2 {
+        channels.extend(with_uid(record("FloatChannel", &format!("AnalogChannel{k}"), 1, frames as usize), [11; 16]));
+    }
+    let xml = format!(
+        "<properties><property><name>StartFrame</name><value>0</value></property>\
+         <property><name>EndFrame</name><value>{}</value></property>\
+         <property><name>FrameRate</name><value>100</value></property></properties>",
+        frames - 1
+    );
+    let mut meta = vec![0; 6];
+    meta.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    crate::sample_tak::cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", meta)])
+}
+
+fn v2_member_payloads(bytes: &[u8]) -> Vec<(String, u64, u64)> {
+    let mut members = Vec::new();
+    let mut pos = 0usize;
+    while pos + 512 <= bytes.len() {
+        let header = &bytes[pos..pos + 512];
+        if header.iter().all(|&byte| byte == 0) { break; }
+        let name_end = header[..100].iter().position(|&byte| byte == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&header[..name_end]).into_owned();
+        let size = std::str::from_utf8(&header[124..136]).unwrap()
+            .trim_matches(|c: char| c == '\0' || c == ' ');
+        let size = u64::from_str_radix(size, 8).unwrap_or(0);
+        let data = (pos + 512) as u64;
+        members.push((name, data, data + size));
+        pos += 512 + (size as usize).div_ceil(512) * 512;
+    }
+    members
+}
+
+#[test]
+fn staged_takm_no_deferred_device_read_before_first_picture() {
+    let dir = crate::test_support::TempDir::new("staged_deferred_reads");
+    let path = dir.join("large.takm");
+    let packed = hybrid_v2_from_tak(&large_plate_take(20_000));
+    std::fs::write(&path, &packed).unwrap();
+    let members = v2_member_payloads(&packed);
+    let deferred: Vec<(u64, u64)> = ["plates.xor.zst", "analog.pco.parts", "recovery.bin.zst"]
+        .into_iter()
+        .map(|name| {
+            let (_, start, end) = members.iter().find(|(member, _, _)| member == name)
+                .unwrap_or_else(|| panic!("missing member {name}"));
+            assert!(*end > *start, "{name} payload must not be empty");
+            assert!(*start >= 64 * 1024, "{name} must lie beyond the front piece");
+            (*start, *end)
+        })
+        .collect();
+    let file = File::open(&path).unwrap();
+    let len = file.metadata().unwrap().len();
+    let archive = Archive::open(&file, len).unwrap();
+    let trace = read_count::start(&file);
+    let read = read_take_staged_local_opened(&path, &file, &archive, false, |_| Ok(()), || Ok(())).unwrap();
+    let still_reads = trace.reads_before(read_count::Mark::Still);
+    let exact_reads = trace.reads_before(read_count::Mark::Exact);
+    assert!(!still_reads.is_empty(), "the open must have read the front and headers");
+    assert_eq!(overlap(&still_reads, &deferred), 0, "deferred payload read before first picture: {still_reads:?}");
+    assert_eq!(overlap(&exact_reads, &deferred), 0, "deferred payload read before exact: {exact_reads:?}");
+    // The deferred device job reads the plates and analog payloads on demand afterwards.
+    let (_, _) = read.analog.expect("deferred analog job").run().unwrap();
+    let all_reads = trace.reads();
+    read_count::stop(&trace);
+    assert!(overlap(&all_reads, &deferred) > 0, "deferred payloads are read on demand");
+}

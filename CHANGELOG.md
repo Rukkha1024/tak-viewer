@@ -1,5 +1,10 @@
 # 변경 사항
 
+## v0.157.0 — 2026-12-29
+
+- A `.takm` file on this computer shows its first picture sooner. On the reference iMac it took 34 ms before and 7 ms now for a 3.6 MB take, 101 ms before and 17 ms now for a 23 MB take. All markers and force plates come a little sooner too.
+- The viewer no longer holds back a ready picture for up to 0.1 s, reads the file in a few large pieces and reads its details once. Files stay as they are.
+
 ## v0.156.0 — 2026-12-29
 
 - Edit a recording of your actions like in Premiere Pro. Shortcuts, Mouse and Agent are three rows of one clip. They are cut, trimmed and sped up together.

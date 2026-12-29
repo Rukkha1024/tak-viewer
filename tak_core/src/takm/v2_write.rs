@@ -821,4 +821,123 @@ mod tests {
         edit::save::save_progress(&path, Some(4), None, None, None).unwrap();
         assert_eq!(restore().0, before);
     }
+
+    const EDGE_BITS: [u32; 8] = [
+        0x0000_0000,
+        0x8000_0000,
+        0x7fc0_1234,
+        0xff80_0001,
+        0x0000_0001,
+        0x7f7f_ffff,
+        0x8000_0000,
+        0x7fc0_0000,
+    ];
+
+    fn lane_bits(lane: usize, frame: u32) -> u32 {
+        EDGE_BITS[(frame as usize).wrapping_add(lane * 3) % EDGE_BITS.len()]
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    fn edge_rows(frames: &[u32], lanes: usize) -> Vec<(u32, Vec<u32>)> {
+        frames
+            .iter()
+            .map(|&frame| {
+                (
+                    frame,
+                    (0..lanes).map(|lane| lane_bits(lane, frame)).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn edge_record(kind: &str, name: &str, uid: u8, rows: &[(u32, Vec<u32>)]) -> Vec<u8> {
+        let dim = channels::channel_dim(kind).unwrap();
+        assert!(rows.iter().all(|(_, lanes)| lanes.len() == dim));
+        let mut out = Vec::new();
+        out.extend_from_slice(&(kind.len() as u16).to_le_bytes());
+        out.extend_from_slice(kind.as_bytes());
+        out.push(4);
+        out.extend_from_slice(&(name.encode_utf16().count() as u16).to_le_bytes());
+        out.extend_from_slice(&utf16(name));
+        out.extend_from_slice(&[uid; 16]);
+        out.extend_from_slice(&vec![0u8; 4 * dim]);
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for (frame, lanes) in rows {
+            out.extend_from_slice(&frame.to_le_bytes());
+            for &bits in lanes {
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn edge_take(start: u32, stop: u32, marker_frames: &[u32]) -> Vec<u8> {
+        let mut nodes = vec![2];
+        nodes.extend(2u32.to_le_bytes());
+        nodes.extend(crate::sample_tak::marker_node("LKNE", 66));
+        nodes.extend(crate::sample_tak::marker_node("RKNE", 67));
+        let mut channels_bytes = channels::CHANNELS_HEADER.to_vec();
+        let records = [
+            edge_record(
+                "Vector3fChannel",
+                "Translation",
+                66,
+                &edge_rows(marker_frames, 3),
+            ),
+            edge_record("Vector3fChannel", "Translation", 67, &[]),
+            edge_record(
+                "FloatChannel",
+                "Other",
+                99,
+                &edge_rows(&[0, 1, 2, 3, u32::MAX - 1, u32::MAX], 1),
+            ),
+            edge_record("QuaternionChannel", "Quat", 98, &edge_rows(&[2, 3, 9, 10], 4)),
+            edge_record("FloatChannel", "Last", 97, &edge_rows(&[u32::MAX], 1)),
+        ];
+        channels_bytes.extend((records.len() as u32).to_le_bytes());
+        for record in records {
+            channels_bytes.extend_from_slice(&record);
+        }
+        let xml = format!(
+            "<properties><property><name>StartFrame</name><value>{start}</value></property>\
+             <property><name>EndFrame</name><value>{stop}</value></property>\
+             <property><name>FrameRate</name><value>100</value></property></properties>"
+        );
+        let mut meta = vec![0; 6];
+        meta.extend(utf16(&xml));
+        crate::sample_tak::cfb(&[
+            ("Nodes.dat", nodes),
+            ("Channels.dat", channels_bytes),
+            ("MetaData.dat", meta),
+        ])
+    }
+
+    #[test]
+    fn ordered_exact_merge_restores_edge_case_logical_channels() {
+        let dir = TempDir::new("takm2_ordered_exact");
+        let takes = [
+            (3u32, 20u32, vec![5, 6, 7, 8, 11, 13, 14, 15, 16, 19, 20]),
+            (3, 20, vec![11, 12, 13, 14, 15, 19]),
+        ];
+        for (n, (start, stop, marker_frames)) in takes.into_iter().enumerate() {
+            let raw = legacy(&edge_take(start, stop, &marker_frames));
+            let path = dir.join(format!("edge-{n}.takm"));
+            write_v2(&path, &raw);
+            let (fixed, _) = takm::v2_input(&raw).unwrap();
+            let file = fs::File::open(&path).unwrap();
+            let archive = v2::Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+            assert!(!v2::is_opaque(archive.catalog_bytes()).unwrap(), "take {n}");
+            let logical = Logical::parse(fixed).unwrap();
+            let channels = logical.stream(logical.index.unique("Channels.dat").unwrap());
+            let mut decoder = archive.decoder().unwrap();
+            let exact = decoder
+                .exact_channels(|name: &str| archive.member(name))
+                .unwrap();
+            assert_eq!(exact, channels, "take {n}");
+            assert_eq!(archive.restore_logical().unwrap(), fixed, "take {n}");
+        }
+    }
 }
