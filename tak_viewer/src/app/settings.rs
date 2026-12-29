@@ -729,6 +729,8 @@ impl Settings {
         }
         super::layout::panes::fit_graph_places(&mut self.graph_boxes, &mut self.plate_boxes, &mut self.plate_channels);
         self.graph_opacity = self.graph_opacity.min(100);
+        self.scene.arrow_size = self.scene.arrow_size.filter(|v| v.is_finite() && *v >= 0.0);
+        self.scene.minimum_force = self.scene.minimum_force.filter(|v| v.is_finite() && *v >= 0.0);
         if !crate::anatomy::panel::JOINT_SCALES.contains(&self.scene.anatomy_display.joint_scale) {
             self.scene.anatomy_display.joint_scale = 800;
         }
@@ -800,6 +802,27 @@ impl TakViewerApp {
         self.remember_open_views(open);
         self.sync_layout_settings();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn force_plates_keep_old_settings_and_round_trip_overrides() {
+    let mut old: Settings = ron::from_str("(scene:(grid:false,names:true),speed:0.5)").unwrap();
+    old.migrate();
+    assert!(old.scene.plates && !old.scene.plate_light && old.scene.force_arrow && old.scene.plate_numbers);
+    assert_eq!((old.scene.arrow_size, old.scene.minimum_force), (None, None));
+    assert!(!old.scene.grid && old.scene.names && old.speed == 0.5);
+    old.scene.arrow_size = Some(0.5);
+    old.scene.minimum_force = Some(0.0);
+    old.scene.plate_light = true;
+    old.scene.force_arrow = false;
+    old.scene.plate_numbers = false;
+    let mut next: Settings = ron::from_str(&ron::to_string(&old).unwrap()).unwrap();
+    next.migrate();
+    assert_eq!(next.scene, old.scene);
+    let mut hidden: Settings = ron::from_str("(scene:(plates:false,arrow_size:Some(-1.0)))").unwrap();
+    hidden.migrate();
+    assert!(!hidden.scene.plates && hidden.scene.arrow_size.is_none());
 }
 
 #[cfg(test)]

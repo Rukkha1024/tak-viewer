@@ -1,5 +1,12 @@
 # 변경 사항
 
+## v0.154.0 — 2026-12-29
+
+- Open View → Settings → Force plates. Show the plates, green light, force arrows and numbers separately. Light starts off. Click a plate to see its graph.
+- Enter an arrow size from 0 to 1000 and a minimum upward force for all plates and files. Clear either box to use each plate's saved value.
+- Arrows use complete samples and start at the center of pressure. A plate without measurements keeps its number. Other plates still show their arrows.
+- Use --plate-light on for green plates in pictures.
+
 ## v0.153.0 — 2026-12-29
 
 - The Anatomy panel now shows which static file it uses. Click the name to pick another one, also when the viewer found one by itself.

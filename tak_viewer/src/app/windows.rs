@@ -1,12 +1,94 @@
 //! The app's own small windows: errors, notices, Open by Path, Hotkey, Settings, Help, updates.
 use super::*;
-use crate::model::action_source::Via;
+use crate::model::action_source::{ActionSource, Via};
 use crate::model::activity;
 use crate::ui::action_queue::{widget_source, text_source};
 use crate::ui::channel_table;
 
 /// A device without a name in the file has a title made up from its place there.
 fn analog_caption(title: &str) -> String { title.replace("아날로그 장치", "Analog device") }
+
+/// A hint leaves the override empty, even if all plates happen to agree.
+fn plate_value(ui: &mut egui::Ui, label: &str, value: &mut Option<f32>, mut file: impl Iterator<Item = f32>,
+    loading: bool) -> Option<ActionSource> {
+    let left = ui.cursor().left();
+    ui.add_space(20.0);
+    ui.label(label);
+    ui.add_space((left + 147.0 - ui.cursor().left()).max(0.0));
+    let hint = match file.next() {
+        _ if loading => "–".into(),
+        Some(first) if file.all(|v| v == first) => first.to_string(),
+        _ => "Mixed".into(),
+    };
+    let id = ui.make_persistent_id(label);
+    let mut text = if loading { String::new() } else {
+        ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| value.map(|v| v.to_string()).unwrap_or_default())
+    };
+    let response = ui.add_sized([70.0, 22.0], egui::TextEdit::singleline(&mut text).id(id)
+        .hint_text(RichText::new(hint).color(theme::TEXT)));
+    let parsed = SceneOptions::parse_plate_value(&text, label == "Arrow size");
+    let mut changed = None;
+    if response.changed() && response.enabled() {
+        if let Ok(next) = &parsed {
+            if value != next {
+                *value = *next;
+                changed = Some(text_source(&response));
+            }
+        }
+    }
+    if response.has_focus() && response.enabled() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+        if parsed.is_err() {
+            ui.painter().rect_stroke(response.rect, 2.0, egui::Stroke::new(1.0_f32, theme::WARN));
+            response.on_hover_text("Enter zero or a positive number (size up to 1000), or clear to use the file.");
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+        response.on_hover_text("Clear to use each plate’s value from the file.");
+    }
+    changed
+}
+
+fn plate_settings(ui: &mut egui::Ui, scene: &mut SceneOptions, data: Option<&tak_core::view_data::ViewData>) -> Option<ActionSource> {
+    ui.separator();
+    ui.label(RichText::new("Force plates").color(theme::TEXT_DIM));
+    let loading = data.is_some_and(|d| d.analog_pending);
+    let plates = data.map(|d| d.plates.as_slice()).unwrap_or_default();
+    if plates.is_empty() && !loading {
+        ui.label(RichText::new("No force plates in this file").color(theme::TEXT_DIM));
+        return None;
+    }
+    let mut source = None;
+    let check = |ui: &mut egui::Ui, enabled, value: &mut bool, label: &str| {
+        let response = ui.add_enabled(enabled, egui::Checkbox::new(value, label));
+        response.changed().then(|| widget_source(&response, Via::Panel))
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().icon_width = 14.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for row in 0..3 {
+            ui.horizontal(|ui| {
+                ui.set_min_height(22.0);
+                let left = ui.cursor().left();
+                let forces = scene.plates && !loading;
+                source = match row {
+                    0 => check(ui, true, &mut scene.plates, "Show plates"),
+                    1 => check(ui, forces, &mut scene.plate_light, "Plate light"),
+                    _ => check(ui, scene.plates, &mut scene.plate_numbers, "Plate numbers"),
+                }.or(source);
+                ui.add_space((left + 250.0 - ui.cursor().left()).max(0.0));
+                source = ui.add_enabled_ui(scene.plates && !loading, |ui| match row {
+                    0 => check(ui, true, &mut scene.force_arrow, "Force arrow"),
+                    1 => plate_value(ui, "Arrow size", &mut scene.arrow_size, plates.iter().map(|p| p.arrow_size), loading),
+                    _ => plate_value(ui, "Minimum force", &mut scene.minimum_force, plates.iter().map(|p| p.minimum_force), loading),
+                }).inner.or(source);
+            });
+        }
+        if loading { ui.label(RichText::new("Loading force data…").color(theme::ACCENT)); }
+    });
+    ui.add_space(4.0);
+    source
+}
 
 impl TakViewerApp {
     /// The EMG channels for the Anatomy panel. Taken from the file on screen each time it is drawn, so no
@@ -226,7 +308,7 @@ impl TakViewerApp {
             let window = egui::Window::new("Settings").id(egui::Id::new("설정")).open(&mut open)
                 .fade_in(!order_preview)
                 .collapsible(false).resizable(false).default_width(channel_table::WIDTH).min_width(channel_table::WIDTH)
-                .default_pos(egui::pos2((area.center().x - channel_table::WIDTH / 2.0).max(area.left()), area.top() + 42.0))
+                .default_pos(egui::pos2(area.left() + 28.0, area.top() + 42.0))
                 // As high as its contents up to this, so sixteen channels show at once.
                 .min_height(height)
                 .show(ctx, |ui| egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
@@ -253,6 +335,10 @@ impl TakViewerApp {
                 if reset.clicked() {
                     self.log_action_from(widget_source(&reset, Via::Button), "graph_opacity", "Reset Graph Background", || serde_json::json!({"opacity":graph_float::DEFAULT_OPACITY}));
                     self.settings.graph_opacity = graph_float::DEFAULT_OPACITY;
+                }
+                if let Some(source) = plate_settings(ui, &mut self.settings.scene, self.views[self.active].data.as_deref()) {
+                    self.remember_app_source("options", source);
+                    ctx.request_repaint();
                 }
                 self.show_comment_type_settings(ui);
                 let table = channel_table::Table { devices, file, person, names: &mut self.settings.channel_names, bindings: &mut self.settings.emg_bindings };

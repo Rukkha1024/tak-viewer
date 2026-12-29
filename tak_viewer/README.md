@@ -283,6 +283,14 @@ Retry a whole cached list or send fresh IDs. Mixing a cached selection with a fr
 
 After the first row error, each later row reports that it did not run. An accepted job may still fail later. Send dependent changes only after checking its result and waiting for the window to be ready. Save preview checks destination and conflicts without writing. Disk errors can still occur during a write.
 
+### Force plates
+
+Open `View → Settings… → Force plates`. `Show plates` also changes `View → 3D View → Force plate`. Arrows and numbers start on. Turn on `Plate light` for green contact shading. Each arrow starts at the center of pressure. Missing or unsupported data can leave a plate without an arrow.
+
+Set `Arrow size` (0 to 1000) or `Minimum force` once for all plates and files. Clear a field to use each plate's value again. Display rules
+
+For a running window, use `--send PID --list-settings` and `--send PID --set plate-light=on`. The other switches are `plates`, `force-arrow` and `plate-numbers`. Use `--set arrow-size=0.5` or `--set minimum-force=20` to override one value. Use `file` or an empty value after `=` to clear it.
+
 ### Screenshot options
 
 ```text
@@ -307,6 +315,11 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | `--context-menu [workspace:|editors:|ssh:]ROW[,ROW…]` | Show the matching Explorer right-click menu in a headless screenshot. Use displayed names and list multiple file names for batch selection. Default section is WORKSPACE. Read only |
 | --select-visible | Select current visible markers as 3D Ctrl+A does. Use `--select A,B` for distance or `--select A,B,C` for angle, with B as vertex. |
 | --plate index/name | Zero-based plate, exact name preferred |
+| --plates on\|off | Show plates, default on. Also applies to capture |
+| --plate-light on\|off | Green shading, default off. Also applies to capture |
+| --force-arrow on\|off, --plate-numbers on\|off | Both default on. Also apply to capture |
+| --arrow-size N\|file, --minimum-force N\|file | Finite nonnegative values or file defaults (fallback 1 and 10). Size 0 hides arrows. Enter sizes up to 1000. Also apply to capture |
+| --plate-settings | Open Settings for a headless screenshot |
 | --scene-view perspective\|front\|back\|left\|right\|top\|bottom | Set direction in all screenshot views |
 | --scene-follow | Enable Follow Selected in all screenshot views |
 | --com | Show the Center of Mass ball and wait for the result or reason. Use with screenshot, capture or bench. Its graph: `--graph-cells 1x1:com` |

@@ -95,6 +95,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         ("Distance / Angle", "Show or hide distance between two points or angle between three. Pick the corner point second."),
         ("Right-click a 3D marker", "See its position in Marker Info. Label a free point or unlabel named points."),
         ("Click a force plate / 3D in the graph list", "Open the plate graph over 3D. Click again to close it."),
+        ("Settings → Force plates", "Show the plates, green light, arrows or numbers. Arrow size and Minimum force apply to every plate. Clear a box to use the value saved for each plate."),
     ]),
     ("Play and Move", &[
         ("Space / Reverse", "Play or stop / change play direction."),

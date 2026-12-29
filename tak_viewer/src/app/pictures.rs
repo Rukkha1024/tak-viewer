@@ -400,6 +400,7 @@ impl TakViewerApp {
             return;
         }
         let mut run = CaptureRun::new(CapturePlan {
+            plate_changes: vec![],
             tak: d.take.path.clone(),
             out: None,
             frames: FrameSpec::List(vec![self.view().pb.frame]),

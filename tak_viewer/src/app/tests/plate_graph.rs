@@ -2,6 +2,21 @@ use crate::app::*;
 use super::support::*;
 
 #[test]
+fn hidden_force_plates_do_not_catch_clicks() {
+    let ctx = egui::Context::default();
+    let mut app = views_with_plates(&ctx, 1);
+    let at = plate_middle(&app, 0, 0);
+    app.settings.scene.plates = false;
+    click_at(&ctx, &mut app, at);
+    assert_eq!(app.views[0].plate, None);
+    idle(&ctx, &mut app);
+    app.settings.scene.plates = true;
+    let at = plate_middle(&app, 0, 0);
+    click_at(&ctx, &mut app, at);
+    assert_eq!(app.views[0].plate, Some(0));
+}
+
+#[test]
 fn a_click_on_a_plate_chooses_it_keeps_the_markers_and_floats_its_fz_over_that_view_only() {
     // One force plate is chosen at a time, so its graph floats like the marker graph.
     let ctx = egui::Context::default();

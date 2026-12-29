@@ -197,6 +197,60 @@ fn analog(n: usize, frames: u32) -> Vec<u8> {
     r
 }
 
+/// Plate order A,B. Device order B,A. Only A is loaded.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reversed_plate_take(missing_b: bool) -> Vec<u8> {
+    use crate::biomech::cop::{COMPONENTS, KNOWN_POLARITY};
+    let mut nodes = marker_node("M", 66);
+    let mut channels = CHANNELS_HEADER.to_vec();
+    channels.extend((if missing_b { 7u32 } else { 13u32 }).to_le_bytes());
+    channels.extend(translation(66, 0..100));
+    let text = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.encode_utf16().count() as u16).to_le_bytes());
+        buf.extend(utf16(s));
+    };
+    for (i, x) in [-0.4f32, 0.4].into_iter().enumerate() {
+        let props = [
+            ("NodeName", KNOWN_POLARITY[i]), ("DeviceNode_DeviceType", "2"),
+            ("DeviceNode_Order", if i == 0 { "1" } else { "2" }),
+            ("DeviceNode_ChannelCount", "6"), ("DeviceNode_Rate", "100"),
+            ("DeviceNode_Multiple", "1"), ("DeviceNode_UseWorldOrigin", "true"),
+            ("DeviceNode_ElectricalOriginOffset", "0,0,0"),
+        ];
+        let mut rows: Vec<_> = props.into_iter().map(|(name,value)| serde_json::json!({ "name":name, "value":value })).collect();
+        for (k, (dx, z)) in [(-0.2,0.3),(-0.2,-0.3),(0.2,-0.3),(0.2,0.3)].into_iter().enumerate() {
+            rows.push(serde_json::json!({"name":format!("DeviceNode_Corner {k}"), "value":format!("{},0,{z}", x+dx)}));
+        }
+        nodes.extend(b"\x0a\x00ForcePlate");
+        text(&mut nodes, &format!("{{\n    \"properties\": {}}}", serde_json::to_string(&rows).unwrap()));
+        nodes.extend(MARKER_PREFIX);
+        nodes.extend([10 + i as u8; 16]);
+        nodes.push(5);
+        nodes.extend(1u32.to_le_bytes());
+        nodes.extend(6u32.to_le_bytes());
+        for (k, (label, unit)) in COMPONENTS.into_iter().enumerate() {
+            nodes.extend((k as u32).to_le_bytes());
+            text(&mut nodes, label);
+            text(&mut nodes, unit);
+            nodes.extend([0; 20]);
+        }
+    }
+    for id in [11, 10] {
+        if id == 11 && missing_b { continue; }
+        for k in 0..6 {
+            let mut record = analog(k, 100);
+            let first = record.len() - 800;
+            record[first - 24..first - 8].fill(id);
+            let value = if id == 10 && k == 2 { 200.0f32 } else { 0.0 };
+            for row in record[first..].chunks_exact_mut(8) {
+                row[4..].copy_from_slice(&value.to_le_bytes());
+            }
+            channels.extend(record);
+        }
+    }
+    cfb(&[("Nodes.dat", nodes), ("Channels.dat", channels), ("MetaData.dat", walk_meta(100))])
+}
+
 fn noise(n: usize, seed: u32) -> Vec<u8> {
     let mut x = seed;
     (0..n)

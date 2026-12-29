@@ -45,7 +45,7 @@ fn type2_tilted_plate_and_origin_polarity() {
     let force = [-10.0, 5.0, -100.0];
     for sign in [1.0, -1.0] {
         let geo = Geometry::new(corners, scale([0.01, -0.02, -0.04], sign)).unwrap();
-        let products = geo.type2(force, moment, transform(geo.rotation, force));
+        let products = geo.type2(force, moment, transform(geo.rotation, force), THRESHOLD_N);
         assert_close(
             products.force,
             [-10.0, 5.0 * cosine + 50.0, -100.0 * cosine + 2.5],
@@ -63,7 +63,7 @@ fn type2_rotated_skew_plate_keeps_raw_cross_magnitude() {
     let geo = Geometry::new(corners, [0.0; 3]).unwrap();
     let force = [0.0, 0.0, -100.0];
     let factor = 0.6 / 0.6f64.hypot(0.02);
-    let products = geo.type2(force, [0.0, 0.0, -10.0], transform(geo.rotation, force));
+    let products = geo.type2(force, [0.0, 0.0, -10.0], transform(geo.rotation, force), THRESHOLD_N);
     assert_close(products.force, [0.0, 0.0, -100.0 * factor]);
     assert_close(products.free_moment, [0.0, 0.0, -10.0 * factor]);
     assert_close(products.cop, [0.0, 0.005, 0.0]);
@@ -733,6 +733,21 @@ fn invalid_plate_returns_reasons_without_hiding_the_other_plate() {
         &[]
     )
     .is_err());
+}
+
+#[test]
+fn plate_arrow_requires_zero_origin_and_matching_units() {
+    let analog = device(&[[0.0; 6]; 10]);
+    let source = input(1, CORNERS, &analog).source;
+    let accepts = |unit, origin, offset| {
+        let bytes = node(source.uid, &source.name, "1", unit, origin, offset);
+        let records = nodes::biomech_device_nodes(&bytes).unwrap();
+        display_profile(&records[0])
+    };
+    assert!(accepts("N m", "true", "0,0,0"));
+    assert!(!accepts("N m", "true", "0,0,0.001"));
+    assert!(!accepts("N m", "false", "0,0,0"));
+    assert!(!accepts("N mm", "true", "0,0,0"));
 }
 
 fn write_text(raw: &mut Vec<u8>, text: &str) {

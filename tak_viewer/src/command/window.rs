@@ -27,6 +27,8 @@ tak_viewer --send PID [--id ID] --export-c3d OUT.c3d [OPTIONS] FILE
 tak_viewer --send PID [--id ID] --export-c3d-batch DIR [OPTIONS] FILE...
   Includes open edits. Use --lookup ID. Select by uid:HEX or name:TEXT.
 tak_viewer --send PID [--list-settings | --set NAME=VALUE] [--discard TOKEN]
+  --set plates=on|off, plate-light=on|off, force-arrow=on|off or plate-numbers=on|off (one per call)
+  --set arrow-size=NUMBER|file or minimum-force=NUMBER|file (size 0..1000, minimum >=0, empty restores file)
 tak_viewer --send PID --from actions.json";
 
 pub const NO_DESKTOP: &str =

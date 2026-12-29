@@ -97,6 +97,10 @@ fn option(cmd: &str, name: &str) -> Value {
         "--shot-c3d-sample" => ("enum","one|several|more|not-writable|not-readable|empty|hard|search|new-folder|start-list"),
         "--shot-help-size" => ("dimensions","WIDTHxHEIGHT[@SCALE]"),
         "--plate" => ("string","INDEX|NAME"),
+        "--plates" | "--plate-light" | "--force-arrow" | "--plate-numbers" => ("enum","on|off"),
+        "--arrow-size" => ("string","0..1000|file"),
+        "--minimum-force" => ("string","NUMBER>=0|file"),
+        "--plate-settings" => ("boolean","flag"),
         "--timeout" | "--bench-window" | "--bench-select" | "--inject" | "--inject-at"
         | "--max-gap" | "--at" => ("integer","N"),
         "--set-markers" => ("string","N|all"),
@@ -454,7 +458,11 @@ pub(crate) fn query(usage: &str, args: &[String]) -> Result<Value, String> {
         if matches!(name,"--screenshot"|"--bench") {
             extra("--device-bypass --device-cells --device-chain --device-drag --device-fill --device-grid --device-list --device-open --device-pane-size --channel-names");
         }
+        if matches!(name, "--screenshot" | "--capture") {
+            extra("--plates --plate-light --force-arrow --plate-numbers --arrow-size --minimum-force");
+        }
         if name=="--screenshot" {
+            extra("--plate-settings");
             extra("--anatomy --anatomy-about --anatomy-expand --anatomy-hide --anatomy-joint --anatomy-layers
                 --anatomy-panel --anatomy-pick --anatomy-search --anatomy-skeleton --anatomy-static --anatomy-stretch
                 --anatomy-view-menu --anatomy-xray --context-menu --crop --crop-only --crop-panel --drop-preview

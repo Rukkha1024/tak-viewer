@@ -385,11 +385,18 @@ pub(crate) struct DeviceNode {
     pub channel_count: Option<usize>,
     /// Geometry order in `extract_plates`, independent of channel/device order.
     pub plate: Option<usize>,
+    pub(super) arrow_corners: Option<[[f32; 3]; 4]>,
     /// Rate and valid slots explicitly declared in this node, independent of storage width.
     pub sampling: Option<super::DeviceSampling>,
 }
 
 impl DeviceNode {
+    pub(super) fn bind_plate(&self, plates: &mut [ForcePlate], index: usize) {
+        let Some(plate) = self.plate.and_then(|pi| plates.get_mut(pi)) else { return };
+        plate.device = Some(index);
+        plate.can_draw_arrow = self.arrow_corners == Some(plate.corners) && self.name.as_ref() == Some(&plate.name);
+    }
+
     /// Declared sampling, only when every channel is wide enough for the samples of one frame.
     pub(super) fn sampling_within(&self, mut widths: impl Iterator<Item = usize>) -> Option<super::DeviceSampling> {
         self.sampling.filter(|sampling| widths.all(|width| sampling.samples_per_frame <= width))
@@ -460,8 +467,8 @@ pub(crate) fn biomech_device_nodes(nodes: &[u8]) -> Result<Vec<PlateDeviceMetada
     device_nodes::<true>(nodes).map(|(_, plates)| plates)
 }
 
-fn device_order(record: &PropRecord) -> Option<u32> {
-    record.props.get("DeviceNode_Order")
+fn device_order(properties: &Props) -> Option<u32> {
+    properties.get("DeviceNode_Order")
         .and_then(|value| super::metadata::python_int(&py_str(value)).ok())
         .and_then(|value| u32::try_from(value).ok())
         .filter(|&value| value > 0)
@@ -512,17 +519,18 @@ fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode
                 || multiple < 1.0 || multiple.fract() != 0.0 || multiple > 16.0 { return None; }
             Some(super::DeviceSampling { rate_hz: rate, samples_per_frame: multiple as usize })
         })();
+        let mut arrow_corners = None;
         let geometry = if forceplate {
             let validated = plate_from_properties(&record.props, plate)?;
-            let name = if WITH_PLATES {
-                let limit = records.get(i + 1).map_or(nodes.len(), |next| next.start);
-                let tail = nodes.get(record.end..limit).unwrap_or_default();
-                let name = validated.name.clone();
-                plate_metadata.push(plate_device_metadata(record, tail, validated, sampling));
-                name
-            } else {
-                validated.name
-            };
+            let limit = records.get(i + 1).map_or(nodes.len(), |next| next.start);
+            let tail = nodes.get(record.end..limit).unwrap_or_default();
+            let meta = plate_device_metadata(record, tail, validated, sampling);
+            let name = meta.geometry.name.clone();
+            if WITH_PLATES {
+                plate_metadata.push(meta);
+            } else if crate::biomech::cop::display_profile(&meta) {
+                arrow_corners = Some(meta.geometry.corners);
+            }
             if !plate_names.insert(name) { return err("duplicate plate identities"); }
             let index = plate;
             plate += 1;
@@ -531,14 +539,14 @@ fn device_nodes<const WITH_PLATES: bool>(nodes: &[u8]) -> Result<(Vec<DeviceNode
             None
         };
         if !WITH_PLATES {
-            out.push(DeviceNode { uid: record.uid, name: record.props.get("NodeName").map(py_str).filter(|s| !s.trim().is_empty()), forceplate, channel_count, plate: geometry, sampling });
+            out.push(DeviceNode { uid: record.uid, name: record.props.get("NodeName").map(py_str).filter(|s| !s.trim().is_empty()), forceplate, channel_count, plate: geometry, sampling, arrow_corners });
         }
     }
     Ok((out, plate_metadata))
 }
 
 fn plate_device_metadata(record: &PropRecord, tail: &[u8], geometry: ForcePlate, sampling: Option<super::DeviceSampling>) -> PlateDeviceMetadata {
-    let order = device_order(record);
+    let order = geometry.order;
     let text = |key| record.props.get(key).and_then(Value::as_str);
     let electrical_origin = text("DeviceNode_ElectricalOriginOffset").and_then(|value| {
         let offsets = value.split(',').map(python_float).collect::<Result<Vec<_>>>().ok()?;
@@ -619,7 +627,15 @@ fn plate_from_properties(properties: &Props, index: usize) -> Result<ForcePlate>
         }
         *corner = [values[0] as f32, values[1] as f32, values[2] as f32];
     }
-    Ok(ForcePlate { name: plate_name, corners })
+    let number = |key: &str| properties.get(key)
+        .and_then(|v| py_str(v).trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    Ok(ForcePlate {
+        name: plate_name, corners, order: device_order(properties),
+        arrow_size: number("DeviceNode_ForceVectorDisplayScale"),
+        minimum_force: number("DeviceNode_ForceVectorThreshold"),
+        device: None, can_draw_arrow: false,
+    })
 }
 
 /// Returns plates plus non-fatal `node_json:` notes. Any recognized-but-invalid plate fails.
@@ -666,6 +682,23 @@ pub fn extract_plates(nodes: &[u8]) -> Result<(Vec<ForcePlate>, Vec<String>)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn plate_arrow_properties_accept_only_finite_nonnegative_values() {
+        let mut props = Props::new();
+        for i in 0..4 {
+            props.insert(format!("DeviceNode_Corner {i}"), Value::from("0,0,0"));
+        }
+        props.insert("DeviceNode_Order".into(), Value::from("9"));
+        props.insert("DeviceNode_ForceVectorDisplayScale".into(), Value::from("0"));
+        props.insert("DeviceNode_ForceVectorThreshold".into(), Value::from(12.5));
+        let plate = plate_from_properties(&props, 0).unwrap();
+        assert_eq!((plate.order, plate.arrow_size, plate.minimum_force), (Some(9), Some(0.0), Some(12.5)));
+        props.insert("DeviceNode_ForceVectorDisplayScale".into(), Value::from("-1"));
+        props.insert("DeviceNode_ForceVectorThreshold".into(), Value::from("NaN"));
+        let plate = plate_from_properties(&props, 0).unwrap();
+        assert_eq!((plate.arrow_size, plate.minimum_force), (None, None));
+    }
 
     #[test]
     fn unregistered_corner_only_geometry_cannot_bypass_device_coverage() {

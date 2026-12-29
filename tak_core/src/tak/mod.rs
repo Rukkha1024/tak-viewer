@@ -181,11 +181,18 @@ pub struct LabelGroup {
     pub member_rgb: Vec<(u32, [f32; 3])>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ForcePlate {
     pub name: String,
     /// `DeviceNode_Corner 0..3`, as stored.
     pub corners: [[f32; 3]; 4],
+    pub order: Option<u32>,
+    pub arrow_size: Option<f32>,
+    pub minimum_force: Option<f32>,
+    /// Device position proven by channel UIDs for all display paths.
+    pub device: Option<usize>,
+    /// This device also has trusted force units, orientation and origin.
+    pub can_draw_arrow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -322,24 +329,23 @@ pub(crate) fn decode_streams(path: &Path, file_size: usize, nodes: &[u8], channe
     let mut take = decode_markers(path, file_size, nodes, channels, meta, true)?;
     let (analog, warning) = decode_analog(channels);
     take.analog = analog;
-    if let Ok(devices) = DeviceHeaders::read(nodes, channels) {
-        take.device_sampling = devices.sampling().unwrap_or_default();
-        take.device_names = devices.names();
-    }
+    fill_device_headers(&mut take, nodes, channels);
     take.warnings.extend(warning);
     Ok(take)
 }
 
-/// Header-only display identity; values and marker/device classification unchanged.
-pub(crate) fn names_from_streams(nodes: &[u8], channels: &[u8]) -> Result<Vec<Option<String>>> {
-    Ok(DeviceHeaders::read(nodes, channels)?.names())
-}
-
-/// Header-only sampling lookup shared by full and SSH reads. Unknown, duplicated or
-/// inconsistent device identities leave the descriptor unproven; never inspect values to
-/// guess which of a Float16 row's sixteen slots happen to be meaningful.
-pub(crate) fn sampling_from_streams(nodes: &[u8], channels: &[u8]) -> Result<Vec<Option<DeviceSampling>>> {
-    DeviceHeaders::read(nodes, channels)?.sampling()
+/// Share UID proof across full reads and remote manifests. Never infer force
+/// direction from the position of a device in a list.
+pub(crate) fn fill_device_headers(take: &mut Take, nodes: &[u8], channels: &[u8]) {
+    let Ok(devices) = DeviceHeaders::read(nodes, channels) else { return };
+    take.device_names = devices.names();
+    let Ok(sampling) = devices.sampling() else { return };
+    take.device_sampling = sampling;
+    for (index, group) in devices.groups.iter().enumerate() {
+        if let Some(node) = devices.node(group) {
+            node.bind_plate(&mut take.plates, index);
+        }
+    }
 }
 
 /// Devices as channel headers and nodes describe them. No sample is read.

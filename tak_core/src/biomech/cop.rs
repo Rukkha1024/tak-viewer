@@ -17,7 +17,7 @@ const ANALOG_RATE_HZ: f64 = 1000.0;
 const STORAGE_WIDTH: usize = 16;
 const THRESHOLD_N: f64 = -10.0;
 const MISSING_FRAME_PREVIEW: usize = 5;
-const COMPONENTS: [(&str, &str); 6] = [
+pub(crate) const COMPONENTS: [(&str, &str); 6] = [
     ("Fx", "N"),
     ("Fy", "N"),
     ("Fz", "N"),
@@ -238,11 +238,22 @@ struct PreparedPlate<'a> {
     next_rows: [usize; 6],
 }
 
+pub(crate) const KNOWN_POLARITY: [&str; 3] = ["AMTI 12361R", "AMTI 10820M", "Bertec 0"];
+
+fn known_polarity(name: &str) -> bool {
+    KNOWN_POLARITY.contains(&name)
+}
+
+pub(crate) fn display_profile(meta: &nodes::PlateDeviceMetadata) -> bool {
+    let Ok((slots, channels)) = &meta.descriptors else { return false };
+    known_polarity(&meta.geometry.name)
+        && meta.use_world_origin && meta.electrical_origin == Some([0.0; 3])
+        && meta.sampling.is_some_and(|s| s.samples_per_frame == *slots)
+        && channels.iter().map(|(label, unit)| (label.as_str(), unit.as_str())).eq(COMPONENTS)
+}
+
 fn prepare<'a>(clock: Clock, input: &PlateInput<'a>) -> Result<PreparedPlate<'a>, String> {
-    if !matches!(
-        input.source.name.as_str(),
-        "AMTI 12361R" | "AMTI 10820M" | "Bertec 0"
-    ) {
+    if !known_polarity(&input.source.name) {
         return Err("Forceplate model is outside the validated polarity profile".into());
     }
     if input.descriptors != COMPONENTS {
@@ -276,17 +287,15 @@ fn prepare<'a>(clock: Clock, input: &PlateInput<'a>) -> Result<PreparedPlate<'a>
             return Err(format!("Forceplate {label} channel layout is invalid"));
         }
     }
-    let next_rows = channels
-        .each_ref()
-        .map(|channel| channel.frames.partition_point(|&frame| frame < clock.first));
-    Ok(PreparedPlate {
-        geometry,
-        channels,
-        next_rows,
-    })
+    Ok(PreparedPlate::new(geometry, channels, i64::from(clock.first)))
 }
 
 impl<'a> PreparedPlate<'a> {
+    fn new(geometry: Geometry, channels: &'a [AnalogChannel; 6], first: i64) -> Self {
+        let next_rows = channels.each_ref().map(|c| c.frames.partition_point(|&f| i64::from(f) < first));
+        Self { geometry, channels, next_rows }
+    }
+
     fn take_blocks(&mut self, frame: u32) -> Option<[&'a [f32]; 6]> {
         let mut blocks = [&[][..]; 6];
         let mut complete = true;
@@ -298,8 +307,8 @@ impl<'a> PreparedPlate<'a> {
             .zip(&mut blocks)
         {
             if channel.frames.get(*next) == Some(&frame) {
-                let offset = *next * STORAGE_WIDTH;
-                *block = &channel.values[offset..offset + STORAGE_WIDTH];
+                let offset = *next * channel.dim;
+                *block = &channel.values[offset..offset + channel.dim];
                 *next += 1;
             } else {
                 complete = false;
@@ -309,11 +318,7 @@ impl<'a> PreparedPlate<'a> {
     }
 
     fn sample(&self, blocks: [&[f32]; 6], subframe: usize) -> Products {
-        let [fx, fy, fz, mx, my, mz] = blocks.map(|block| -f64::from(block[subframe]));
-        let force = [fx, fy, fz];
-        let moment = [mx, my, mz];
-        let lab_force = transform(self.geometry.rotation, force);
-        self.geometry.type2(force, moment, lab_force)
+        self.geometry.reaction(blocks.map(|block| block[subframe]), THRESHOLD_N)
     }
 }
 
@@ -593,7 +598,7 @@ fn push_rates<const N: usize>(series: &mut RateSeries, values: [f32; N], point_s
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Geometry {
     corners: [Vector; 4],
     center: Vector,
@@ -635,12 +640,18 @@ impl Geometry {
         FloorFrame::enclosing(self.corners, self.rotation[0], self.center[2])
     }
 
-    fn type2(self, force: Vector, moment: Vector, lab_force: Vector) -> Products {
+    fn reaction(self, samples: [f32; 6], threshold: f64) -> Products {
+        let [fx, fy, fz, mx, my, mz] = samples.map(|v| -f64::from(v));
+        let force = [fx, fy, fz];
+        self.type2(force, [mx, my, mz], transform(self.rotation, force), threshold)
+    }
+
+    fn type2(self, force: Vector, moment: Vector, lab_force: Vector, threshold: f64) -> Products {
         let [fx, fy, fz] = force;
         if !lab_force.iter().chain(&moment).all(|v| v.is_finite()) {
             return Products::missing();
         }
-        if fz > THRESHOLD_N {
+        if fz > threshold {
             return Products::unloaded();
         }
         let [mx, my, mz] = moment;
@@ -653,6 +664,64 @@ impl Geometry {
             cop: add(self.lab_origin, transform(self.rotation, [x, y, depth])),
             free_moment: scale(self.rotation[2], f64::from(tz as f32)),
         }
+    }
+}
+
+/// Scene coordinates. Same Type-2 calculation, separate display threshold.
+#[derive(Clone, Copy, Debug)]
+pub struct ArrowGeometry(Geometry);
+
+impl ArrowGeometry {
+    pub(crate) fn new(corners: [crate::geom::Vec3; 4]) -> Option<Self> {
+        let corners = corners.map(|c| [c.x, c.y, c.z].map(f64::from));
+        let geometry = Geometry::new(corners, [0.0; 3]).ok()?;
+        let [a, b, c, d] = corners;
+        let mismatch = sub(add(a, c), add(b, d));
+        let normal = geometry.rotation[2];
+        // Reject crossed or badly distorted quadrilaterals and reversed normals.
+        if dot(mismatch, mismatch) > 0.0001 || dot(normal, normal) < 0.99 || normal[1] >= 0.0 {
+            return None;
+        }
+        // Every turn must follow the same winding, even for very narrow plates.
+        let edges = [sub(b, a), sub(c, b), sub(d, c), sub(a, d)];
+        if (0..4).any(|i| dot(cross(edges[i], edges[(i + 1) % 4]), normal) <= 0.0) {
+            return None;
+        }
+        Some(Self(geometry))
+    }
+
+    /// Only partially finite rows need new means. Missing rows already have a NaN.
+    pub(crate) fn partial_means<'a>(self, channels: &'a [AnalogChannel; 6], first: i64, frames: usize, width: usize)
+        -> impl Iterator<Item = (usize, [f32; 6])> + 'a
+    {
+        let mut plate = PreparedPlate::new(self.0, channels, first);
+        (0..frames).filter_map(move |i| {
+            let rows = plate.take_blocks(u32::try_from(first + i as i64).ok()?)?;
+            if rows.iter().all(|row| row[..width].iter().all(|v| v.is_finite())) { return None; }
+            let mut sum = [0.0; 6];
+            let mut n = 0;
+            for k in 0..width {
+                let sample = rows.map(|row| row[k]);
+                if sample.iter().all(|v| v.is_finite()) {
+                    for j in 0..6 { sum[j] += sample[j]; }
+                    n += 1;
+                }
+            }
+            Some((i, if n == 0 { [f32::NAN; 6] } else { sum.map(|v| v / n as f32) }))
+        })
+    }
+
+    pub(crate) fn arrow(self, samples: [f32; 6], size: f32, minimum: f32)
+        -> Option<(crate::geom::Vec3, crate::geom::Vec3)>
+    {
+        if !size.is_finite() || size <= 0.0 || !minimum.is_finite() || minimum < 0.0 { return None; }
+        // Guard division by the plate normal component, then gate on world up only.
+        let result = self.0.reaction(samples, -1e-6);
+        if result.force[1] <= 0.0 || result.force[1] < f64::from(minimum) { return None; }
+        let scene = |p: Vector| crate::geom::Vec3::from_arr(p.map(|v| v as f32));
+        let start = scene(result.cop);
+        let head = scene(add(result.cop, scale(result.force, 0.0025 * f64::from(size))));
+        (start.is_finite() && head.is_finite()).then_some((start, head))
     }
 }
 

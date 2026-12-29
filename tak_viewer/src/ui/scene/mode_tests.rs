@@ -2,6 +2,88 @@ use super::*;
 use crate::model::camera::Preset;
 
 #[test]
+fn plate_reader_order_paints_one_head_above_loaded_plate() {
+    let dir = tak_core::test_support::TempDir::new("plate_paint");
+    let path = dir.join("pair.tak");
+    std::fs::write(&path, tak_core::sample_tak::reversed_plate_take(false)).unwrap();
+    let data = ViewData::build(tak_core::tak::read_take(&path).unwrap());
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let view = Camera { preset: Preset::Front, distance: 3.0, ..Camera::default() }.view(rect);
+    let out = egui::Context::default().run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let opts = SceneOptions { plate_light: true, ..Default::default() };
+        plates(&painter, &view, &data, 0, Some(1), &opts);
+    });
+    let heads: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
+        Shape::Mesh(m) => m.vertices.first().filter(|v| v.color == Color32::from_rgb(248,64,63)).map(|v| v.pos),
+        _ => None,
+    }).collect();
+    assert_eq!(heads.len(), 1);
+    assert!(heads[0].distance(view.project(v3(-0.4,0.55,0.0)).unwrap().0) < 0.01);
+    let fills: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
+        Shape::Path(p) => Some(p.fill), _ => None,
+    }).collect();
+    assert_ne!(fills[0], theme::PLATE_FILL);
+    assert_eq!(fills[1], theme::PLATE_FILL);
+}
+
+#[test]
+fn force_plate_light_changes_only_loaded_fill_and_numbers_need_no_signal() {
+    let mut data = crate::model::views::sample_with_plates("in-memory", &["a"]);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let view = Camera { preset: Preset::Top, distance: 2.0, ..Camera::default() }.view(rect);
+    let draw = |data: &ViewData, frame, light, numbers| {
+        let opts = SceneOptions { plate_light: light, plate_numbers: numbers, ..Default::default() };
+        let out = egui::Context::default().run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            assert_eq!(plates(&painter, &view, data, frame, Some(0), &opts).len(), 2);
+        });
+        let mut fills = Vec::new();
+        let mut lines = Vec::new();
+        for item in out.shapes {
+            match item.shape {
+                Shape::Path(path) => fills.push(path.fill),
+                Shape::Mesh(mesh) => lines.push(mesh.vertices[0].color),
+                Shape::LineSegment { stroke, .. } => {
+                    if let egui::epaint::ColorMode::Solid(color) = stroke.color { lines.push(color); }
+                }
+                _ => {}
+            }
+        }
+        (fills, lines)
+    };
+    let (idle, edges) = draw(&data, 0, false, false);
+    assert_eq!(idle, [theme::PLATE_FILL; 2]);
+    assert_eq!(edges.iter().filter(|&&c| c == theme::PLATE_CHOSEN).count(), 4);
+    assert_eq!(edges.iter().filter(|&&c| c == theme::PLATE_EDGE).count(), 8);
+    let (lit, same_edges) = draw(&data, 0, true, false);
+    assert_ne!(lit[0], idle[0]);
+    assert_eq!(lit[1], idle[1]);
+    assert_eq!(same_edges, edges);
+    assert_eq!(draw(&data, 4, true, false).0, idle);
+    data.analog_pending = true;
+    data.plates.iter_mut().for_each(|plate| plate.fz = Default::default());
+    assert!(draw(&data, 0, false, true).1.len() > edges.len());
+}
+
+#[test]
+fn force_arrow_shaft_starts_at_pressure_center_and_cone_straddles_endpoint() {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let view = Camera { preset: Preset::Front, distance: 2.0, ..Camera::default() }.view(rect);
+    let start = v3(0.1, 0.4, 0.0);
+    let end = v3(0.1, 1.2, 0.0);
+    let out = egui::Context::default().run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+        force_arrow(&ctx.layer_painter(egui::LayerId::background()), &view, start, end);
+    });
+    let Shape::LineSegment { points, .. } = &out.shapes[0].shape else { panic!("missing shaft") };
+    let Shape::Mesh(mesh) = &out.shapes[1].shape else { panic!("missing cone") };
+    assert_eq!(points[0], view.project(start).unwrap().0);
+    let center = view.project(end).unwrap().0;
+    assert!(mesh.vertices[0].pos.y < center.y && center.y < points[1].y);
+    assert!(points[1].lerp(mesh.vertices[0].pos, 0.5).distance(center) < 0.001);
+}
+
+#[test]
 fn orthographic_picking_and_box_selection_use_projected_points_and_depth() {
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
     let mut cam = Camera { preset: Preset::Front, ..Camera::default() };

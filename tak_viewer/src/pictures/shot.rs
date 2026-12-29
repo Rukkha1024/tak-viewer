@@ -28,6 +28,50 @@ use crate::model::camera::Preset;
 use crate::ui::comment_list::Field;
 use tak_core::frame_ranges::parse_dashed;
 use tak_core::view_data::PlateView;
+use crate::ui::scene::SceneOptions;
+
+/// Explicit overrides only. Leave unspecified settings from a settings copy alone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PlateChange {
+    Show(bool), Light(bool), Arrow(bool), Numbers(bool),
+    Size(Option<f32>), Minimum(Option<f32>),
+}
+
+impl PlateChange {
+    pub(crate) const SWITCHES: [&'static str; 4] = ["plates", "plate-light", "force-arrow", "plate-numbers"];
+    pub(crate) fn matches(key: &str) -> bool {
+        Self::SWITCHES.contains(&key) || matches!(key, "arrow-size" | "minimum-force")
+    }
+
+    pub(crate) fn parse(key: &str, value: &str) -> Result<Self, String> {
+        let flag = || match value {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => Err(format!("{key}에는 on 또는 off를 써 주세요.")),
+        };
+        let number = || SceneOptions::parse_plate_value(if value == "file" { "" } else { value }, key == "arrow-size");
+        Ok(match key {
+            "plates" => Self::Show(flag()?),
+            "plate-light" => Self::Light(flag()?),
+            "force-arrow" => Self::Arrow(flag()?),
+            "plate-numbers" => Self::Numbers(flag()?),
+            "arrow-size" => Self::Size(number()?),
+            "minimum-force" => Self::Minimum(number()?),
+            _ => return Err(format!("알 수 없는 항목이에요. {key}")),
+        })
+    }
+
+    pub(crate) fn apply(self, scene: &mut SceneOptions) {
+        match self {
+            Self::Show(v) => scene.plates = v,
+            Self::Light(v) => scene.plate_light = v,
+            Self::Arrow(v) => scene.force_arrow = v,
+            Self::Numbers(v) => scene.plate_numbers = v,
+            Self::Size(v) => scene.arrow_size = v,
+            Self::Minimum(v) => scene.minimum_force = v,
+        }
+    }
+}
 
 /// `--edit-comment` value: `<id>` (markers) or `<id>:markers|frames|comment`.
 pub fn parse_edit(s: &str) -> Option<(u64, Field)> {
@@ -423,7 +467,11 @@ mod tests {
         let (s, rest) = parse(&a);
         assert_eq!(s.unwrap().plate.as_deref(), Some("2"));
         assert_eq!(rest, vec!["a.tak".to_string(), "b.tak".to_string()]);
-        let plate = |name: &str| PlateView { name: name.into(), corners: [tak_core::geom::v3(0.0, 0.0, 0.0); 4], fz: vec![].into(), fz_abs_max: 0.0, fz_signal: Default::default() };
+        let plate = |name: &str| {
+            let mut view = PlateView::default();
+            view.name = name.into();
+            view
+        };
         let plates = [plate("Force Plate 1"), plate("1"), plate("Force Plate 3")];
         assert_eq!(find_plate(&plates, "Force Plate 3"), Some(2), "by name");
         assert_eq!(find_plate(&plates, "1"), Some(1), "a name first");

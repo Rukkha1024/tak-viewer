@@ -30,6 +30,20 @@ const TRAIL_MARKER_LIMIT: usize = 8;
 /// Height of the strip along the bottom of the 3D where the HUD is (axis, frame, marker count).
 const HUD_BAND: f32 = 64.0;
 
+impl SceneOptions {
+    /// An empty box restores the value from each plate.
+    pub(crate) fn parse_plate_value(text: &str, size: bool) -> Result<Option<f32>, String> {
+        let text = text.trim();
+        if text.is_empty() { return Ok(None); }
+        let n = text.parse::<f64>().ok().filter(|n| (0.0..=f64::from(f32::MAX)).contains(n))
+            .ok_or_else(|| "0 이상의 유한한 숫자를 써 주세요.".to_owned())?;
+        if size && n > 1000.0 {
+            return Err("화살표 크기는 1000 이하로 입력해 주세요.".into());
+        }
+        Ok(Some(n as f32))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SceneOptions {
@@ -43,6 +57,11 @@ pub struct SceneOptions {
     /// Draw the standard sticks of the marker set when the file stores none.
     pub standard_sticks: bool,
     pub plates: bool,
+    pub plate_light: bool,
+    pub force_arrow: bool,
+    pub plate_numbers: bool,
+    pub arrow_size: Option<f32>,
+    pub minimum_force: Option<f32>,
     pub bones: bool,
     pub asset_names: bool,
     pub history: bool,
@@ -67,6 +86,11 @@ impl Default for SceneOptions {
             sticks: true,
             standard_sticks: true,
             plates: true,
+            plate_light: false,
+            force_arrow: true,
+            plate_numbers: true,
+            arrow_size: None,
+            minimum_force: None,
             bones: true,
             asset_names: true,
             history: true,
@@ -316,11 +340,193 @@ pub fn pick_plate(quads: &[PlateQuad], pointer: Pos2) -> Option<usize> {
     quads.iter().find(|q| inside(&q.corners)).map(|q| q.plate)
 }
 
-/// Force plates on the floor (fill brighter with |Fz|), the `chosen` one with a bright edge.
+#[cfg(test)]
+fn plate_digit_extent(number: u32) -> (f32, f32) {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let view = Camera { preset: Preset::Top, distance: 2.0, pivot: Vec3::default(), ..Camera::default() }.view(rect);
+    let corners = [v3(-0.2,0.0,-0.3), v3(0.2,0.0,-0.3), v3(0.2,0.0,0.3), v3(-0.2,0.0,0.3)];
+    let out = egui::Context::default().run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+        plate_number(&ctx.layer_painter(egui::LayerId::background()), &view, corners, number);
+    });
+    let mut bounds = Rect::NOTHING;
+    for item in out.shapes { bounds = bounds.union(item.shape.visual_bounding_rect()); }
+    let scale = view.project(v3(1.,0.,0.)).unwrap().0.x - rect.center().x;
+    ((bounds.left() - rect.center().x) / scale, (bounds.right() - rect.center().x) / scale)
+}
+
+#[test]
+fn plate_number_one_has_no_wide_foot() {
+    let (left, right) = plate_digit_extent(1);
+    assert!(left < 0.0 && right > 0.0 && right - left < 0.11, "{left} {right}");
+}
+
+#[test]
+fn plate_number_two_keeps_bend_close_to_center() {
+    let (left, right) = plate_digit_extent(2);
+    assert!(left < 0.0 && right > 0.0 && right < 0.08, "{left} {right}");
+}
+
+/// Project every point so digits stay on the plate.
+fn plate_number(painter: &egui::Painter, view: &View, c: [Vec3; 4], number: u32) {
+    // Each row joins the two edges of the stroke in the plate plane, in tenths
+    // of a grid step. Project both edges so a low camera foreshortens the ink.
+    const ONE: &[[i8; 4]] = &[
+        [-28,-43,-24,-31], [2,-75,2,-56], [14,-75,2,-56], [14,75,2,75],
+    ];
+    const TWO: &[[i8; 4]] = &[
+        [-34,-41,-22,-40], [-33,-55,-20,-51], [-28,-70,-16,-60],
+        [-19,-80,-9,-66], [-8,-85,-4,-69], [3,-85,3,-69],
+        [15,-82,11,-65], [24,-74,17,-60], [30,-63,20,-54],
+        [33,-52,21,-48], [33,-40,21,-40], [31,-26,17,-25],
+        [27,-14,12,-15], [19,0,1,0], [7,18,-12,18],
+        [-5,34,-23,34], [-14,46,-30,46], [-19,58,-34,58],
+        [-19,58,-34,75], [33,58,33,75],
+    ];
+    const DIGITS: [&[(u8, u8)]; 10] = [
+        &[(3,0),(5,1),(6,3),(6,7),(5,9),(3,10),(1,9),(0,7),(0,3),(1,1),(3,0)],
+        &[], &[], // ONE and TWO use paired edges.
+        &[(0,1),(3,0),(5,1),(6,2),(6,3),(5,4),(3,5),(5,6),(6,7),(6,8),(5,9),(3,10),(0,9)],
+        &[(5,10),(5,0),(0,7),(6,7)],
+        &[(6,0),(1,0),(0,5),(3,4),(5,5),(6,6),(6,8),(5,9),(3,10),(0,9)],
+        &[(5,0),(3,0),(1,2),(0,5),(0,8),(2,10),(4,10),(6,8),(6,6),(4,4),(2,4),(0,6)],
+        &[(0,0),(6,0),(2,10)],
+        &[(3,5),(1,4),(0,3),(0,2),(2,0),(4,0),(6,2),(6,3),(5,4),(3,5),(1,6),(0,7),(0,8),(2,10),(4,10),(6,8),(6,7),(5,6),(3,5)],
+        &[(1,10),(3,10),(5,8),(6,5),(6,2),(4,0),(2,0),(0,2),(0,4),(2,6),(4,6),(6,4)],
+    ];
+    let center = (c[0] + c[1] + c[2] + c[3]) * 0.25;
+    let Some((_, depth)) = view.project(center) else { return };
+    let mut across = c[2] - c[3];
+    let mut down = c[2] - c[1];
+    if across.x < 0.0 { across = across * -1.0; }
+    if across.cross(down).y > 0.0 { down = down * -1.0; }
+    let digits = number.to_string();
+    let width = 10.0 * digits.len() as f32 - 4.0;
+    let unit = (across.length() * 0.70 / width).min(down.length() * 0.40 / 10.0);
+    let thickness = view.radius_px(unit * 1.25, depth);
+    if !thickness.is_finite() || thickness < 0.5 { return; }
+    let dx = across.normalized() * unit;
+    let dy = down.normalized() * unit;
+    let stroke = Stroke::new(thickness, Color32::from_white_alpha(175));
+    for (i, ch) in digits.bytes().enumerate() {
+        let x0 = i as f32 * 10.0 - width * 0.5;
+        let point = |(x, y): (u8, u8)| center + dx * (x0 + x as f32) + dy * (y as f32 - 5.0);
+        if matches!(ch, b'1' | b'2') {
+            let rows = if ch == b'1' { ONE } else { TWO };
+            let mut mesh = egui::Mesh::default();
+            for &[x, y, u, v] in rows {
+                for (a, b) in [(x, y), (u, v)] {
+                    let p = center + dx * (x0 + 3.0 + a as f32 * 0.1) + dy * (b as f32 * 0.1);
+                    let Some((pos, _)) = view.project(p) else { return };
+                    if !pos.is_finite() { return; }
+                    let n = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(pos, stroke.color);
+                    if n >= 2 { mesh.add_triangle(n - 2, n - 1, n); }
+                }
+            }
+            painter.add(Shape::mesh(mesh));
+            continue;
+        }
+        for pair in DIGITS[(ch - b'0') as usize].windows(2) {
+            line3(painter, view, point(pair[0]), point(pair[1]), stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+fn check_long_force_arrow(camera: Camera, end: Vec3) {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+    let view = camera.view(rect);
+    let out = egui::Context::default().run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+        force_arrow(&ctx.layer_painter(egui::LayerId::background()), &view, camera.pivot, end);
+    });
+    let Some(Shape::LineSegment { points, .. }) = out.shapes.first().map(|s| &s.shape) else { panic!("missing shaft") };
+    assert!(points.iter().all(|&p| rect.contains(p)), "{points:?}");
+    assert!(points[1].y.abs() < 0.01, "shaft should reach upper edge");
+    assert_eq!(out.shapes.len(), 1, "cone outside view");
+}
+
+#[test]
+fn force_arrow_large_file_scale_reaches_view_edge() {
+    let camera = Camera { preset: crate::model::camera::Preset::Front, ..Camera::default() };
+    check_long_force_arrow(camera, v3(0.0, 1e20, 0.0));
+}
+
+#[test]
+fn force_arrow_crossing_eye_stays_finite_and_clipped() {
+    let camera = Camera { pivot: v3(0.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0, distance: 1.0, ..Camera::default() };
+    check_long_force_arrow(camera, v3(0.0, 1e8, 1e8));
+}
+
+/// Clip before dividing by depth. Keep both interpolation weights independent:
+/// for a very long shaft one weight rounds to 1 while the other still matters.
+fn arrow_shaft(view: &View, rect: Rect, start: Vec3, base: Vec3) -> Option<[Pos2; 2]> {
+    let focal = f64::from(view.focal_px);
+    let [mut a, mut b] = [start, base].map(|p| {
+        let c = view.to_camera(p);
+        [f64::from(c.x) * focal, -f64::from(c.y) * focal, f64::from(view.orthographic_distance().unwrap_or(c.z))]
+    });
+    if !rect.is_positive() || !a.iter().chain(&b).all(|v| v.is_finite()) { return None; }
+    let lo = rect.min - view.center;
+    let hi = rect.max - view.center;
+    let distances = |[x, y, z]: [f64; 3]| [
+        z - f64::from(crate::model::camera::NEAR),
+        x - f64::from(lo.x) * z, f64::from(hi.x) * z - x,
+        y - f64::from(lo.y) * z, f64::from(hi.y) * z - y,
+    ];
+    for plane in 0..5 {
+        let da = distances(a)[plane];
+        let db = distances(b)[plane];
+        if da < 0.0 && db < 0.0 { return None; }
+        if da >= 0.0 && db >= 0.0 { continue; }
+        let hit = std::array::from_fn(|i| (da * b[i] - db * a[i]) / (da - db));
+        if da < 0.0 { a = hit; } else { b = hit; }
+    }
+    Some([a, b].map(|[x, y, z]| {
+        let p = view.center + vec2((x / z) as f32, (y / z) as f32);
+        pos2(p.x.clamp(rect.left(), rect.right()), p.y.clamp(rect.top(), rect.bottom()))
+    }))
+}
+
+/// The force ends at the center of the cone. Shorten the cone for very small forces.
+fn force_arrow(painter: &egui::Painter, view: &View, start: Vec3, center: Vec3) {
+    let delta = center - start;
+    let length = f64::from(delta.x).hypot(f64::from(delta.y)).hypot(f64::from(delta.z));
+    if !length.is_finite() || length <= 0.0 { return; }
+    let axis = Vec3::from_arr([delta.x, delta.y, delta.z].map(|v| (f64::from(v) / length) as f32));
+    let half = (0.05_f64.min(length * 0.5)) as f32;
+    let base = center - axis * half;
+    let color = Color32::from_rgb(248, 64, 63);
+    let rect = painter.clip_rect();
+    if let Some(points) = arrow_shaft(view, rect, start, base) {
+        painter.line_segment(points, Stroke::new(1.6_f32, color));
+    }
+    let side = if axis.dot(view.right).abs() < 0.9 { view.right } else { view.up };
+    let u = axis.cross(side).normalized() * (half * 0.6);
+    let v = axis.cross(u);
+    let Some((tip, _)) = view.project(center + axis * half) else { return };
+    if !tip.is_finite() { return; }
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(tip, color);
+    const SIDES: u32 = 16;
+    for i in 0..SIDES {
+        let (s, c) = (std::f32::consts::TAU * i as f32 / SIDES as f32).sin_cos();
+        let Some((rim, _)) = view.project(base + u * c + v * s) else { return };
+        if !rim.is_finite() { return; }
+        mesh.colored_vertex(rim, color);
+        mesh.add_triangle(0, i + 1, (i + 1) % SIDES + 1);
+    }
+    if rect.intersects(mesh.calc_bounds()) {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Force plates on the floor (optional fill with |Fz|), the chosen one with a bright edge.
 /// Returns the plates as drawn (for clicks).
-fn plates(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, chosen: Option<usize>) -> Vec<PlateQuad> {
+fn plates(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, chosen: Option<usize>, opts: &SceneOptions) -> Vec<PlateQuad> {
     // One scale for all plates, so an idle plate's noise never looks like contact.
-    let global_max = data.plates.iter().map(|p| p.fz_abs_max).fold(0.0f32, f32::max);
+    let global_max = if opts.plate_light {
+        data.plates.iter().map(|p| p.fz_abs_max).fold(0.0f32, f32::max)
+    } else { 0.0 };
     let mut quads = Vec::new();
     for (pi, p) in data.plates.iter().enumerate() {
         let mut t = 0.0;
@@ -342,6 +548,9 @@ fn plates(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, cho
                 theme::PLATE_FILL
             };
             painter.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+            if opts.plate_numbers {
+                plate_number(painter, view, p.corners, p.number);
+            }
         }
         for k in 0..4 {
             line3(painter, view, p.corners[k], p.corners[(k + 1) % 4], Stroke::new(1.5_f32, theme::PLATE_EDGE));
@@ -351,6 +560,14 @@ fn plates(painter: &egui::Painter, view: &View, data: &ViewData, frame: i64, cho
     if let Some(p) = chosen.and_then(|c| data.plates.get(c)) {
         for k in 0..4 {
             line3(painter, view, p.corners[k], p.corners[(k + 1) % 4], Stroke::new(3.0_f32, theme::PLATE_CHOSEN));
+        }
+    }
+    if opts.force_arrow && !data.analog_pending && frame >= data.start_frame {
+        let idx = (frame - data.start_frame) as usize;
+        for p in &data.plates {
+            if let Some((start, center)) = p.arrow(idx, opts.arrow_size, opts.minimum_force) {
+                force_arrow(painter, view, start, center);
+            }
         }
     }
     quads
@@ -592,7 +809,7 @@ pub(crate) fn show_response(
     };
 
     // Plates hidden in the menu cannot be clicked either.
-    let plate_quads = if opts.plates { plates(&painter, &view, data, frame, plate) } else { Vec::new() };
+    let plate_quads = if opts.plates { plates(&painter, &view, data, frame, plate, opts) } else { Vec::new() };
     // This file's markers hidden (name tag 1 / key 1): nothing of them is drawn or clicked.
     let own = layers.own;
     let requested = layers.anatomy.filter(|a| own && a.frame.layer_visible.iter().any(|&visible| visible));

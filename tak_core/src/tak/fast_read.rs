@@ -608,12 +608,15 @@ fn markers_from(
 
     let analog = walked.records.iter().filter(|r| r.analog).map(|r| (r.start, r.end)).collect();
     let (manifest, device_records) = device_manifest(&walked.records).unwrap_or_default();
-    let (plate_devices, fallback) = match selective_layout_for_nodes(&typed, &walked.records, &device_records) {
+    let layout = matched_layout(&typed, &walked.records, &device_records);
+    // A silent plate needs a full analog job. The other devices have still
+    // passed the UID, channel count and grouping checks.
+    fill_device_metadata(&mut take, &typed, &walked.records, &device_records, layout.is_ok());
+    let (plate_devices, fallback) = match layout.and_then(complete_layout) {
         Ok(plates) => (Some(plates), None),
         Err(e) => (None, Some(e.0)),
     };
     // Headers alone are safe to publish; full `run` still reproduces the original decode.
-    fill_device_metadata(&mut take, &typed, &walked.records, &device_records, fallback.is_none());
     take.analog = manifest.clone();
     let indices = (0..manifest.len()).collect();
     let job = AnalogJob {
@@ -641,14 +644,19 @@ fn fill_device_metadata(
     typed: &[super::nodes::DeviceNode],
     records: &[Record],
     device_records: &[Vec<usize>],
-    selective: bool,
+    validated: bool,
 ) {
     let node = |rows: &[usize]| device_of_channels(typed, rows.iter().map(|&ri| records[ri].uid));
     // The selective layout has already checked declared counts and unique UIDs.
     take.device_sampling = device_records.iter().map(|rows| {
-        node(rows).filter(|_| selective)?.sampling_within(rows.iter().map(|&ri| records[ri].dim))
+        node(rows).filter(|_| validated)?.sampling_within(rows.iter().map(|&ri| records[ri].dim))
     }).collect();
     take.device_names = device_records.iter().map(|rows| node(rows)?.name.clone()).collect();
+    if validated {
+        for (index, rows) in device_records.iter().enumerate() {
+            if let Some(device) = node(rows) { device.bind_plate(&mut take.plates, index); }
+        }
+    }
 }
 
 fn packed_job(path: &Path, archive: &Archive<'_>, mut decoder: Decoder) -> Result<AnalogJob> {
@@ -771,6 +779,10 @@ fn selective_layout(nodes: &[u8], records: &[Record], devices: &[Vec<usize>]) ->
 }
 
 fn selective_layout_for_nodes(typed: &[super::nodes::DeviceNode], records: &[Record], devices: &[Vec<usize>]) -> Result<Vec<usize>> {
+    matched_layout(typed, records, devices).and_then(complete_layout)
+}
+
+fn matched_layout(typed: &[super::nodes::DeviceNode], records: &[Record], devices: &[Vec<usize>]) -> Result<Vec<usize>> {
     if records.iter().any(|r| typed.iter().any(|n| n.uid == r.uid) && !r.name.starts_with("AnalogChannel")) {
         return err("unsupported structural device channel property; full analog read required");
     }
@@ -793,6 +805,10 @@ fn selective_layout_for_nodes(typed: &[super::nodes::DeviceNode], records: &[Rec
             plate_devices[pi] = di;
         }
     }
+    Ok(plate_devices)
+}
+
+fn complete_layout(plate_devices: Vec<usize>) -> Result<Vec<usize>> {
     if plate_devices.contains(&usize::MAX) {
         return err("forceplate geometry has no analog channel device UID match");
     }

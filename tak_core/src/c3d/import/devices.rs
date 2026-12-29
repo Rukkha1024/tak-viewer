@@ -98,6 +98,7 @@ pub(super) fn decode(
             take.plates.push(ForcePlate {
                 name: name.clone(),
                 corners: points,
+                ..Default::default()
             });
             groups.push((name, channels, Some(points)));
         }

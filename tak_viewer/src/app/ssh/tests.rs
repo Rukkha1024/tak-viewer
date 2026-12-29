@@ -894,7 +894,7 @@ fn initial_remote_analog_error_or_cancel_finishes_wait_and_preserves_samples() {
                 name:format!("AnalogChannel{i}"), kind:"FloatChannel".into(), dim:1,
                 frames:vec![0, 1].into(), values:vec![i as f32 + 1.0, i as f32 + 2.0].into(),
             }).collect() }];
-            take.plates = vec![tak_core::tak::ForcePlate { name:"받은 힘판".into(), corners:[[0.0; 3]; 4] }];
+            take.plates = vec![tak_core::tak::ForcePlate { name: "받은 힘판".into(), ..Default::default() }];
             let mut data = ViewData::build(take);
             data.analog_pending = true;
             data.emg_pending = true;

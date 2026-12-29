@@ -1042,6 +1042,43 @@ mod fake_tests {
     }
 
     #[test]
+    fn plate_reply_with_reversed_device_ids_cannot_replace_initial_channels() {
+        let (mut open, mut reply, _, _) = selective_frames();
+        // Two devices with identical headers except for their owner. Only A has samples.
+        let pair = |bytes: &[u8], order: [u8; 2], with_samples: bool| {
+            let rows = crate::tak::channels::iter_channel_inventory(bytes).unwrap();
+            let mut out = crate::tak::channels::CHANNELS_HEADER.to_vec();
+            out.extend(12u32.to_le_bytes());
+            for uid in order {
+                for row in &rows[..6] {
+                    out.extend(&bytes[row.start..row.default_start - 16]);
+                    out.extend([uid; 16]);
+                    if with_samples && uid == 9 {
+                        out.extend(&bytes[row.default_start..row.end]);
+                    } else {
+                        out.extend(&bytes[row.default_start..row.data_start - 4]);
+                        out.extend(0u32.to_le_bytes());
+                    }
+                }
+            }
+            out
+        };
+        open.0["channel_order"].as_array_mut().unwrap().extend((0..4).map(|_| json!(true)));
+        open.1[4] = pair(&open.1[4], [9, 10], false);
+        reply.1[0] = pair(&reply.1[0], [10, 9], true);
+        for full in [false, true] {
+            let (mut session, _) = session(vec![Ok(open.clone()), Ok(reply.clone())]);
+            let cancel = CancelToken::default();
+            let mut loaded = session.open("/data/record.takm", &cancel).unwrap();
+            let result = if full { session.read_analog(&mut loaded, &cancel) }
+                else { session.read_initial_analog(&mut loaded, &cancel) };
+            assert!(result.unwrap_err().contains("device manifest"));
+            assert!(loaded.take.analog.iter().flat_map(|d| &d.channels).all(|c| c.frames.is_empty()));
+            assert!(loaded.initial_analog_pending());
+        }
+    }
+
+    #[test]
     fn selective_stages_request_emg_once_on_access_and_preserve_full_parity() {
         let (open, plate, emg, mut expected) = selective_frames();
         let (mut session, requests) = session(vec![Ok(open), Ok(plate), Ok(emg)]);

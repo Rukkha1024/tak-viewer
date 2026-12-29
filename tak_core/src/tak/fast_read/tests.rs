@@ -215,6 +215,49 @@ fn quick_and_full_reads_describe_devices_alike_unless_headers_are_damaged() {
     }
 }
 
+#[test]
+fn plate_reader_order_for_tak_and_both_takm_layouts() {
+    use crate::view_data::ViewData;
+    let dir = crate::test_support::TempDir::new("plate_reader");
+    let tak = crate::sample_tak::reversed_plate_take(false);
+    let mut legacy = vec![];
+    crate::takm::write(&mut legacy, &tak, "pair.tak", "test").unwrap();
+    let mut packed = vec![];
+    crate::takm::write_v2_from_v1(&mut packed, &legacy).unwrap();
+    let mut wrong = Vec::new();
+    for (name, bytes) in [("pair.tak",tak), ("old.takm",legacy), ("new.takm",packed)] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let full = ViewData::build(crate::tak::read_take(&path).unwrap());
+        let mut read = read_take_fast(&path, false).unwrap();
+        let job = read.analog.unwrap();
+        let map = job.plate_devices().map(<[usize]>::to_vec);
+        read.take.analog = job.run().unwrap().0;
+        let fast = ViewData::build_with_plate_devices(read.take, map);
+        for (route, view) in [("full",full), ("fast",fast)] {
+            let p = &view.plates;
+            assert_eq!((p[0].number, p[1].number), (1,2));
+            assert!(p[0].arrow(0,None,None).is_some() && p[1].arrow(0,None,None).is_none(), "{name} {route}");
+            if p[0].fz[0] != 200.0 || p[1].fz[0] != 0.0 || view.devices[1].plate != Some(0) || view.devices[0].plate != Some(1) {
+                wrong.push((name, route));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn plate_reader_missing_b_keeps_a() {
+    let dir = crate::test_support::TempDir::new("plate_reader_missing");
+    let path = dir.join("pair.tak");
+    std::fs::write(&path, crate::sample_tak::reversed_plate_take(true)).unwrap();
+    let mut read = read_take_fast(&path, false).unwrap();
+    read.take.analog = read.analog.unwrap().run().unwrap().0;
+    let view = crate::view_data::ViewData::build(read.take);
+    assert!(view.plates[0].arrow(0,None,None).is_some());
+    assert!(view.plates[1].arrow(0,None,None).is_none());
+}
+
 fn with_uid(mut bytes: Vec<u8>, uid: Uid) -> Vec<u8> {
     let kind = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
     let at = kind + 2;
@@ -883,7 +926,7 @@ fn inconsistent_count_proof_or_marker_suffix_is_rejected_explicitly() {
     let samples:Vec<_>=walked.records.iter().filter(|r|r.analog).map(|r|(r.data_start,r.end)).collect();
     assert_eq!(overlap(&reads,&samples),0);
     let (_,groups)=device_manifest(&walked.records).unwrap();
-    let typed=[super::super::nodes::DeviceNode {uid:[1;16],name:None,forceplate:false,channel_count:Some(1),plate:None,sampling:None}];
+    let typed=[super::super::nodes::DeviceNode {uid:[1;16],name:None,forceplate:false,channel_count:Some(1),plate:None,sampling:None,arrow_corners:None}];
     assert!(selective_layout_for_nodes(&typed,&walked.records,&groups).unwrap_err().0.contains("channel count"));
 }
 
@@ -892,7 +935,7 @@ fn duplicate_node_marker_uids_cannot_prove_a_bulk_suffix() {
     use super::super::nodes::{tests::node,MARKER_SIGNATURES};
     let mut nodes=node(MARKER_SIGNATURES[0],"a",[2;16],[0;16],0);
     nodes.extend(node(MARKER_SIGNATURES[0],"a",[2;16],[0;16],0));
-    let typed=[super::super::nodes::DeviceNode {uid:[1;16],name:None,forceplate:false,channel_count:Some(1),plate:None,sampling:None}];
+    let typed=[super::super::nodes::DeviceNode {uid:[1;16],name:None,forceplate:false,channel_count:Some(1),plate:None,sampling:None,arrow_corners:None}];
     let failure=marker_tail_plan(&nodes,&typed).err().unwrap();
     assert!(failure.0.contains("duplicate marker UID"));
 }

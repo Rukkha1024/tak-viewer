@@ -39,6 +39,8 @@ fn samples(flag: &str, opt: &Value) -> Vec<String> {
             (_, "id:ID") => "id:1", (_, "uid:HEX") => "uid:1", (_, "name:TEXT") => "name:LKNE",
             (_, "AXES") => "+X,-Z,+Y",
             (_, "positive"|"N"|"ID") => "1",
+            (_, "0..1000") => { out.extend(["0".into(), "1000".into()]); "0.25" },
+            (_, "NUMBER>=0") => { out.push("0".into()); "0.25" },
             (_, "FIRST LAST") => "1 2",
             (_, "role per file") => "raw,copy",
             (_, "x,y,w,h") => "0,0,10,10",

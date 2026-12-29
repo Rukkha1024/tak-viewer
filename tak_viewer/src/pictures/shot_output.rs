@@ -19,6 +19,9 @@ pub const USAGE: &str =
   --crop-only         전체 PNG 생략. 자른 그림은 OUT.crop.png
   --regions           영역 좌표를 OUT.regions.json에 저장
   --frame N   --select A,B   --select-visible   --plate INDEX|NAME   --range A-B
+  --plates on|off   --plate-light on|off (default off)   --force-arrow on|off   --plate-numbers on|off
+  --arrow-size NUMBER|file   --minimum-force NUMBER|file   (size 0..1000, minimum >=0, default per plate)
+  --plate-settings   show the Settings window
   --overlay FILE (repeat)   --hide 1|2|3   --hover NAME
   --comments   --pick-comment ID   --edit-comment ID[:markers|frames|comment|type]   --type-strip ID
   --edit-tools   --edit-pattern   --edit-split   --edit-bottom   --menu-capture
@@ -71,6 +74,8 @@ pub(crate) struct MarkerOrderPreview {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub(crate) plate_changes: Vec<super::shot::PlateChange>,
+    pub(crate) plate_settings: bool,
     settings_path: Option<std::path::PathBuf>,
     pub(crate) settings: Option<Box<crate::app::Settings>>,
     pub size: Option<[f32; 2]>,
@@ -87,6 +92,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             size: None,
+            plate_changes: vec![],
+            plate_settings: false,
             settings_path: None,
             settings: None,
             overlay_picks: false,
@@ -160,6 +167,10 @@ pub fn parse(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 continue;
             }
             "--shot-overlay-picks" => options.overlay_picks = true,
+            "--plate-settings" => options.plate_settings = true,
+            key if key.strip_prefix("--").is_some_and(super::shot::PlateChange::matches) => {
+                options.plate_changes.push(super::shot::PlateChange::parse(&key[2..], &value(arg, &mut input)?)?);
+            }
             "--size" => options.size = Some(capture::parse_size(&value(arg, &mut input)?)?),
             "--crop" | "--crop-panel" => {
                 if options.crop.is_some() {

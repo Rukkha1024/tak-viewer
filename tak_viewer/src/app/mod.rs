@@ -479,6 +479,10 @@ impl TakViewerApp {
             if let Some(display) = crate::anatomy::driver::display() { settings.scene.anatomy_display = display; }
         }
         settings.scene.center_of_mass |= crate::model::body::com::command_enabled();
+        for change in auto.iter().flat_map(|shot| &shot.output.plate_changes)
+            .chain(capture_plan.iter().flat_map(|plan| &plan.plate_changes)) {
+            change.apply(&mut settings.scene);
+        }
         if no_persist {
             // A settings copy supplies preferences, never additional input files.
             settings.emg_bindings = Default::default();
@@ -544,7 +548,7 @@ impl TakViewerApp {
             error: None,
             show_help: false,
             show_warnings: false,
-            show_settings: auto.as_ref().is_some_and(|shot| shot.comment_types),
+            show_settings: auto.as_ref().is_some_and(|shot| shot.comment_types || shot.output.plate_settings),
             hotkey_window: Default::default(),
             labeling_reorder: false,
             #[cfg(test)]

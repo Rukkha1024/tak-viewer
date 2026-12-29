@@ -1044,7 +1044,11 @@ pub(crate) fn sample_data(path: &str, names: &[&str]) -> ViewData {
 #[cfg(test)]
 pub(crate) fn sample_with_plates(path: &str, names: &[&str]) -> ViewData {
     use tak_core::tak::{AnalogChannel, AnalogDevice, ForcePlate};
-    let plate = |name: &str, x0: f32, x1: f32| ForcePlate { name: name.into(), corners: [[x0, 0.0, -0.25], [x1, 0.0, -0.25], [x1, 0.0, 0.25], [x0, 0.0, 0.25]] };
+    let plate = |name: &str, x0: f32, x1: f32| ForcePlate {
+        name: name.into(),
+        corners: [[x0, 0.0, -0.25], [x1, 0.0, -0.25], [x1, 0.0, 0.25], [x0, 0.0, 0.25]],
+        ..Default::default()
+    };
     let device = |n: u32, value: &dyn Fn(u32, u32) -> f32| AnalogDevice {
         channels: (0..n)
             .map(|k| AnalogChannel {

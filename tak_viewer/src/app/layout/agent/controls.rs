@@ -1,6 +1,7 @@
 //! Active-view commands. Only fixed-size state and current-frame lookups here.
 use crate::app::{dock, egui, graph, layout_tabs::TabAction, Pane, TakViewerApp};
 use crate::platform::control::Request;
+use crate::pictures::shot::PlateChange;
 use serde_json::{json, Value};
 mod display;
 #[cfg(test)]
@@ -27,7 +28,7 @@ macro_rules! switches {
  }
 }
 switches!("names"=>names,"grid"=>grid,"axes"=>axes,"sticks"=>sticks,"unlabeled"=>unlabeled,
- "standard-sticks"=>standard_sticks,"bones"=>bones,"asset-names"=>asset_names,"plates"=>plates,
+ "standard-sticks"=>standard_sticks,"bones"=>bones,"asset-names"=>asset_names,
  "measurements"=>measurements,"marker-colors"=>marker_colors,"com"=>center_of_mass,"history"=>history,
  "anatomy"=>anatomy,"xray"=>anatomy_display.xray,
  "stretch"=>anatomy_display.stretch,"gap-lines"=>anatomy_display.gap_lines);
@@ -68,6 +69,8 @@ const ACTIONS: &[(&str, &str)] = &[
     ("opacity", "0..100"),
     ("lines", "Fx,Fy,Fz,Mx,My,Mz (subset)"),
     ("plate", "N|off"),
+    ("arrow-size", "0..1000|file"),
+    ("minimum-force", "NUMBER>=0|file"),
     ("static", "FILE.takm|auto"),
     ("skeleton", "NAME"),
     ("layers", "4 bits (muscles,bones,connective,head)"),
@@ -80,11 +83,12 @@ const ACTIONS: &[(&str, &str)] = &[
 
 pub(super) fn setting_name(setting: &str) -> Option<&'static str> {
     let (name, _) = setting.split_once('=')?;
-    FLAGS.iter().copied().chain(ACTIONS.iter().map(|p| p.0)).find(|&key| key == name)
+    FLAGS.iter().copied().chain(PlateChange::SWITCHES).chain(ACTIONS.iter().map(|p| p.0)).find(|&key| key == name)
 }
 
 pub(crate) fn catalog() -> Value {
-    json!({"on_off":FLAGS,"values":ACTIONS.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),
+    let flags = FLAGS.iter().copied().chain(PlateChange::SWITCHES).collect::<Vec<_>>();
+    json!({"on_off":flags,"values":ACTIONS.iter().copied().collect::<std::collections::BTreeMap<_,_>>(),
  "panels":PANELS.iter().map(|p|p.0).collect::<Vec<_>>()})
 }
 fn flag(s: &str) -> Result<bool, String> {
@@ -144,6 +148,10 @@ impl TakViewerApp {
         let (k, s) = setting
             .split_once('=')
             .ok_or_else(|| format!("NAME=VALUE로 적어 주세요. {setting} {}", catalog()))?;
+        if PlateChange::matches(k) {
+            PlateChange::parse(k, s)?.apply(&mut self.settings.scene);
+            return Ok(());
+        }
         if FLAGS.contains(&k) {
             return switch(self, k, s);
         }

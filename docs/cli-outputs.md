@@ -134,6 +134,8 @@ Dry run reports edits with saved and verified false. A late source conflict retu
 
 ## Action log
 
+- Record plate display settings in `panels.scene` and restore them on replay. Older rows missing the new fields use light off, arrows and numbers on, and per-plate values.
+
 - Layout tabs stay below floating windows, including Settings. A click in the overlap goes to the window.
 
 - `--send PID --state` returns `state.recordings` for the active local take. Null while loading, unavailable or unreadable. Otherwise `count` and newest-first `items` with `number` (oldest = 1, [never changes](takm.md#recording-numbers)), `id`, Unix `start_ms`, `elapsed_ms` and `complete` (false for a cut recording). A missing sibling TAKM gives zero. TAK and C3D use the same sibling as Watch, zero when it was made from another file (name, size and SHA-256, on a worker, only when it has recordings). Excludes logs from other files and standalone logs. Check file size and modification time on a worker every second. Refresh after recording finishes.
@@ -412,6 +414,8 @@ Conversion stdout carries output path, source and output size, dropped camera by
 ## Live windows
 
 `--send PID --list-settings` locally returns `on_off`, `values` and `panels` in row state. `--set NAME=VALUE` returns live state. Read `working_range` for green endpoints, `range` for yellow, `speed` for multiplier, `reverse` for direction. Camera reports preset, follow, pivot, yaw, pitch, distance and vertical field of view (angles in radians). See `display` for scene switches, overlay slots, graph layout, panel visibility and anatomy status. Read `tab_discard_token` again after any edit before closing a dirty tab.
+
+Read `display.scene` for booleans `plates`, `plate_light`, `force_arrow`, `plate_numbers` and nullable numbers `arrow_size`, `minimum_force`. Entered sizes range from 0 through 1000. Null uses each plate's stored value or its fallback. The selected graph plate is independent.
 
 Camera pivot includes active follow. Display includes `pick_ids`, `hidden_ids` and `checks`. `pick` and `pick_side` (0 left, 1 right, 2 midline, null for the whole row) name the list row when the choice is exactly one row, else both are null. `checks` has one entry per Anatomy row with something chosen: `row`, `name` and `left`, `right`, `middle`, each `none`, `part` or `all`. Empty without a body. Unsaved items include `surviving_holders` for view removal. Read `overlay_tokens` by 2, 3 or all, and `close_tokens` by others or all. Saved-only close skips pending writes. Static choice returns a pending job, then state or error via lookup. `anatomy_lower_only`, `anatomy_notes`, `anatomy_error` and `anatomy_activity_error` tell what the window does not write.
 

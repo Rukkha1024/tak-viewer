@@ -135,6 +135,8 @@ pub struct RemoteTake {
     fallback_reason: Option<String>,
     initial_read: bool,
     channel_manifest: Vec<Vec<(String, String, usize)>>,
+    /// Channel order in the opening packet. Identical labels do not identify a device.
+    channel_owners: Vec<crate::tak::Uid>,
     pub marker_proof: Option<ChannelProof>,
     pub plate_proof: Option<ChannelProof>,
     archive: Option<std::sync::Arc<archive::Base>>,
@@ -150,7 +152,7 @@ impl RemoteTake {
             },
             fixed_len: 0, next_comment_id: 1, analog_pending: false,
             marker_channels: vec![], channel_order: vec![], plate_devices: None, device_types: None,
-            fallback_reason: None, initial_read: false, channel_manifest: vec![],
+            fallback_reason: None, initial_read: false, channel_manifest: vec![], channel_owners: vec![],
             marker_proof: None, plate_proof: None, archive: None,
         }
     }
@@ -519,8 +521,7 @@ impl RemoteSession {
         if !analog_pending {
             let (analog, warning) = crate::tak::decode_analog(&blocks[2]);
             if header["full_fallback"] == true {
-                take.device_sampling = crate::tak::sampling_from_streams(&blocks[0], &blocks[2]).unwrap_or_default();
-                take.device_names = crate::tak::names_from_streams(&blocks[0], &blocks[2]).unwrap_or_default();
+                crate::tak::fill_device_headers(&mut take, &blocks[0], &blocks[2]);
                 take.analog = analog;
             }
             take.warnings.extend(warning);
@@ -528,18 +529,19 @@ impl RemoteSession {
         let mut plate_devices = None;
         let mut device_types = None;
         let mut fallback_reason = header["analog_fallback"].as_str().map(str::to_owned);
+        let mut channel_owners = Vec::new();
         if blocks.len() == 5 {
             let inventory = crate::tak::channels::iter_channel_inventory(&blocks[4]).map_err(|e| e.to_string())?;
             if inventory.len() != channel_order.iter().filter(|is_analog| **is_analog).count()
                 || inventory.iter().any(|record| record.n_samples != 0) {
                 return Err("Invalid analog header manifest".into());
             }
+            channel_owners = inventory.iter().map(|r| r.uid).collect();
             let (manifest, warning) = crate::tak::decode_analog(&blocks[4]);
             if warning.is_some() && header["device_types"].is_array() {
                 return Err("Invalid analog header manifest".into());
             }
-            take.device_sampling = crate::tak::sampling_from_streams(&blocks[0], &blocks[4]).unwrap_or_default();
-            take.device_names = crate::tak::names_from_streams(&blocks[0], &blocks[4]).unwrap_or_default();
+            crate::tak::fill_device_headers(&mut take, &blocks[0], &blocks[4]);
             take.analog = manifest;
             match (header["device_types"].as_array(), header["plate_devices"].as_array()) {
                 (Some(kinds), Some(plates)) => {
@@ -610,6 +612,7 @@ impl RemoteSession {
             fallback_reason,
             initial_read: false,
             channel_manifest,
+            channel_owners,
             marker_proof,
             plate_proof: None,
             archive: None,
@@ -677,10 +680,14 @@ impl RemoteSession {
         } else {
             blocks
         };
-        let plate_proof = if self.read_observer.is_some() && selection != "non_forceplates" && !loaded.take.plates.is_empty() {
+        let observe = self.read_observer.is_some() && selection != "non_forceplates" && !loaded.take.plates.is_empty();
+        let plate_proof = if observe || !loaded.channel_owners.is_empty() {
             let rows = progressive::inventory(&blocks[0])?;
+            if !loaded.channel_owners.is_empty() && rows.iter().map(|r| &r.uid).ne(&loaded.channel_owners) {
+                return Err("Selective analog response does not match the initial device manifest".into());
+            }
             let sha = header.get("codec").and_then(|_| header["sha256"].as_str());
-            Some(ChannelProof::decoded(&blocks[0], &rows, sha))
+            observe.then(|| ChannelProof::decoded(&blocks[0], &rows, sha))
         } else {
             None
         };

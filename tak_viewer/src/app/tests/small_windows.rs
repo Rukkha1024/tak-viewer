@@ -98,6 +98,104 @@ fn settings_menu_draws_the_closing_hotkey_window_once_more() {
 }
 
 #[test]
+fn force_plate_settings_clicks_and_menu_share_one_switch() {
+    let ctx = egui::Context::default();
+    let mut app = single_pass_app(&ctx);
+    app.show_settings = true;
+    idle(&ctx, &mut app);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert_eq!(text_rects(&out, "No force plates in this file").len(), 1);
+    assert!(text_rects(&out, "Show plates").is_empty());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[0].show(views::sample_with_plates("b.tak", &["M"]), rx, 11, 1.0, 0.0);
+    idle(&ctx, &mut app);
+    for name in ["Plate light", "Force arrow", "Plate numbers", "Show plates"] {
+        click_text(&ctx, &mut app, name);
+    }
+    let off = app.settings.scene.clone();
+    assert!(off.plate_light && !off.force_arrow && !off.plate_numbers && !off.plates);
+    for name in ["Plate light", "Force arrow", "Plate numbers"] {
+        click_text(&ctx, &mut app, name);
+    }
+    type_plate_value(&ctx, &mut app, "Arrow size", "4");
+    assert_eq!(app.settings.scene, off);
+    app.show_settings = false;
+    idle(&ctx, &mut app);
+    click_text(&ctx, &mut app, "View");
+    click_text(&ctx, &mut app, "Force plate");
+    assert!(app.settings.scene.plates);
+    pass(&ctx, &mut app, press(Key::Escape, Modifiers::NONE));
+    app.show_settings = true;
+    idle(&ctx, &mut app);
+    click_text(&ctx, &mut app, "Show plates");
+    assert_eq!(app.settings.scene, off);
+}
+
+fn type_plate_value(ctx: &egui::Context, app: &mut TakViewerApp, label: &str, text: &str) {
+    let at = text_rects(&frame_with(ctx, app, vec![]), label)[0].left_center() + egui::vec2(150.0, 0.0);
+    click_point(ctx, app, at);
+    pass(ctx, app, press(Key::A, ctrl()));
+    if text.is_empty() {
+        pass(ctx, app, press(Key::Backspace, Modifiers::NONE));
+    } else {
+        pass(ctx, app, vec![egui::Event::Text(text.into())]);
+    }
+    pass(ctx, app, press(Key::Enter, Modifiers::NONE));
+}
+
+#[test]
+fn force_plate_boxes_use_file_values_until_typed_and_after_clear() {
+    let ctx = egui::Context::default();
+    let mut app = single_pass_app(&ctx);
+    let mut data = views::sample_with_plates("b.tak", &["M"]);
+    data.plates[0].arrow_size = 2.0;
+    for p in &mut data.plates { p.minimum_force = 13.25; }
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[0].show(data, rx, 11, 1.0, 0.0);
+    app.show_settings = true;
+    idle(&ctx, &mut app);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert!(!text_rects(&out, "Mixed").is_empty());
+    assert!(!text_rects(&out, "13.25").is_empty());
+    for name in ["Arrow size", "Minimum force"] {
+        let value = |app: &TakViewerApp| if name == "Arrow size" { app.settings.scene.arrow_size } else { app.settings.scene.minimum_force };
+        assert_eq!(value(&app), None);
+        type_plate_value(&ctx, &mut app, name, "0.25");
+        assert_eq!(value(&app), Some(0.25));
+        if name == "Arrow size" {
+            type_plate_value(&ctx, &mut app, name, "1000.5");
+            assert_eq!(value(&app), Some(0.25));
+        }
+        for bad in ["-1", "NaN", "inf", "wrong"] {
+            type_plate_value(&ctx, &mut app, name, bad);
+            assert_eq!(value(&app), Some(0.25));
+        }
+        type_plate_value(&ctx, &mut app, name, "");
+        assert_eq!(value(&app), None);
+    }
+}
+
+#[test]
+fn force_plate_loading_allows_numbers_and_visibility_only() {
+    let ctx = egui::Context::default();
+    let mut app = single_pass_app(&ctx);
+    let mut data = views::sample_with_plates("b.tak", &["M"]);
+    data.analog_pending = true;
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.views[0].show(data, rx, 11, 1.0, 0.0);
+    app.show_settings = true;
+    idle(&ctx, &mut app);
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert_eq!(text_rects(&out, "Loading force data…").len(), 1);
+    for name in ["Plate light", "Force arrow", "Plate numbers"] {
+        click_text(&ctx, &mut app, name);
+    }
+    type_plate_value(&ctx, &mut app, "Minimum force", "50");
+    let scene = &app.settings.scene;
+    assert!(!scene.plate_light && scene.force_arrow && !scene.plate_numbers && scene.minimum_force.is_none());
+}
+
+#[test]
 fn settings_shows_hotkey_only_in_the_next_frame() {
     let ctx = egui::Context::default();
     let mut app = single_pass_app(&ctx);

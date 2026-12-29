@@ -467,6 +467,7 @@ impl RemoteSession {
             initial_read: true,
             analog_pending: false,
             channel_manifest: Vec::new(),
+            channel_owners: Vec::new(),
             archive: None,
             marker_proof,
             plate_proof: None,

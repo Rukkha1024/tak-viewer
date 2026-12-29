@@ -89,16 +89,8 @@ pub struct StickView {
     pub standard: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct PlateView {
-    pub name: String,
-    pub corners: [Vec3; 4],
-    /// Per-frame Fz (mean of valid subsamples), NaN = missing. Units unverified.
-    pub fz: SharedVec<f32>,
-    pub fz_abs_max: f32,
-    /// Prepared on the reader, including the no-device display fallback.
-    pub fz_signal: Arc<SignalView>,
-}
+mod plate;
+pub use plate::PlateView;
 
 #[derive(Clone, Debug)]
 pub struct ChannelView {
@@ -511,7 +503,7 @@ fn finite_mean(row: &[f32]) -> Option<f32> {
 }
 
 /// Analog devices -> per-frame means, and force plates (corners in display units, Fz per frame
-/// from the device of the same index). Shared by `build` and `AnalogPart::prepare`.
+/// from the mapped device). Shared by `build` and `AnalogPart::prepare`.
 fn analog_views(analog: &[AnalogDevice], plates: &[ForcePlate], start: i64, end: i64, scale: f32, plate_devices: Option<&[usize]>, frame_rate: f64, device_sampling: &[Option<DeviceSampling>], device_names: &[Option<String>]) -> (Vec<DeviceView>, Vec<PlateView>) {
     let n = (end - start + 1) as usize;
     let mut devices = Vec::new();
@@ -576,16 +568,8 @@ fn analog_views(analog: &[AnalogDevice], plates: &[ForcePlate], start: i64, end:
         .iter()
         .enumerate()
         .map(|(pi, p)| {
-            let corners = p.corners.map(|c| Vec3::from_arr([c[0] * scale, c[1] * scale, c[2] * scale]));
             let device = plate_devices.map_or_else(|| (pi < devices.len()).then_some(pi), |map| map.get(pi).copied());
-            let fz = device
-                .and_then(|d| devices.get(d)).and_then(|d| d.channels.get(FZ_CHANNEL))
-                .map(|c| c.per_frame.clone())
-                .unwrap_or_default();
-            let fz_abs_max = fz.iter().filter(|v| v.is_finite()).fold(0.0f32, |m, v| m.max(v.abs()));
-            let fz_signal = device.and_then(|d| devices.get(d)).and_then(|d| d.channels.get(FZ_CHANNEL))
-                .map(|c| c.signal.clone()).unwrap_or_default();
-            PlateView { name: p.name.clone(), corners, fz, fz_abs_max, fz_signal }
+            PlateView::prepare(p, pi, scale, &devices, device, frame_rate, device_sampling, analog, start)
         })
         .collect();
     (devices, plates)
@@ -702,6 +686,13 @@ impl ViewData {
 
     fn build_with_previous_markers(take: Take, plate_devices: Option<Vec<usize>>, previous: Option<&Self>,
         preview: Option<crate::remote::PreviewMotion>, pose_frame: Option<i64>) -> ViewData {
+        // Keep the same UID map through marker-first opening, edits and analog updates.
+        // A missing device must not claim a neighbour's channels.
+        let plate_devices = if take.plates.iter().any(|p| p.device.is_some()) {
+            Some(take.plates.iter().map(|p| p.device.unwrap_or(usize::MAX)).collect())
+        } else {
+            plate_devices
+        };
         let start = take.start_frame;
         let end = take.end_frame.max(start);
         let frame_count = (end - start + 1) as f32;
@@ -1245,7 +1236,7 @@ mod tests {
             assets: vec![],
             label_groups: vec![],
             label_groups_unread: false,
-            plates: vec![ForcePlate { name: "P1".into(), corners: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]] }],
+            plates: vec![ForcePlate { name: "P1".into(), corners: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]], ..Default::default() }],
             analog: vec![device.clone(), device],
             device_sampling: vec![], device_names: vec![],
             warnings: vec![],
@@ -1291,7 +1282,7 @@ mod tests {
         let take = Take {
             path: "x.tak".into(), file_size: 0, metadata: vec![], frame_rate: 100.0,
             start_frame: 0, end_frame: 2, trajectories: vec![], assets: vec![], label_groups: vec![], label_groups_unread: false,
-            plates: vec![ForcePlate { name: "P1".into(), corners: [[0.0; 3]; 4] }],
+            plates: vec![ForcePlate { name: "P1".into(), corners: [[0.0; 3]; 4], ..Default::default() }],
             analog: manifest.clone(), device_sampling: vec![], device_names: vec![], warnings: vec![],
         };
         let mut view = ViewData::build_with_plate_devices(take, Some(vec![1]));

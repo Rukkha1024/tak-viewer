@@ -92,6 +92,8 @@ B41,Follow the selected marker (G),tak_viewer --send PID --set follow=on,full,""
 B42,Marker names on / off (L),tak_viewer --send PID --set names=on,full,"",Key.Show Marker Names|Menu.Marker Names
 B43,Marker trails,tak_viewer --send PID --set history=on,full,Live view uses a fixed 250-frame trail for up to eight selected markers.,Menu.Marker Trails
 B44,"Grid, axes, unlabeled, sticks, standard sticks, force plates, asset names, distance text, marker colours",tak_viewer --send PID --set grid=off,full,See --list-settings for individual switches.,Menu.Floor Grid|Menu.Origin Axes|Menu.Unlabeled Markers|Menu.Marker Sticks|Menu.Use Standard Sticks|Menu.Force plate|Menu.Asset Names|Menu.Distance / Angle|Menu.Marker Colors
+B44a,Force plate display,tak_viewer --send PID --set plate-light=on,full,"plates, plate-light, force-arrow and plate-numbers take on/off. arrow-size takes 0 to 1000 or file. minimum-force takes a nonnegative number or file. Same names with -- for screenshots and captures.",manual
+B44b,Show Force plates settings,tak_viewer --headless --screenshot out.png --plate-settings file.takm,full,,manual
 B45,Centre of mass ball,tak_viewer --send PID --set com=on,full,Use --numbers --display-com for coordinates.,Menu.Center of Mass
 B46,"Hide or show file 1, 2, 3 of an overlay","tak_viewer --send PID --set shown=2,off",full,"",EditorAction.ToggleShown|Key.Show or Hide Take|Key.Show or Hide File 2|Key.Show or Hide File 3
 B47,"Compare takes in numbers: moved points, label changes, slots",tak_viewer --check FILE FILE2 --out DIR,full,Command only. The GUI shows the difference as overlay rings and dashed curves.,manual

@@ -27,6 +27,8 @@ tak_viewer --capture <file.tak|file.takm|file.c3d> [options]      (WSL paths are
   --trail N            path of the selected markers over the previous N frames
   --fit frame|take|selected   what the camera frames (default frame = markers of that frame)
   --no-names           hide marker names (default: names of labeled markers are shown)
+  --plates on|off   --plate-light on|off (default off)   --force-arrow on|off   --plate-numbers on|off
+  --arrow-size NUMBER|file   --minimum-force NUMBER|file   (size 0..1000, minimum >=0, default per plate)
   --ui                 keep the side panels (default: 3D view only)
   --joint-bars         show joint bars (default full scale 800 degrees/s)
   --joint-bar-scale auto|100|200|400|800|1600   show bars with this scale
@@ -202,6 +204,7 @@ impl FrameSpec {
 
 #[derive(Clone, Debug)]
 pub struct CapturePlan {
+    pub(crate) plate_changes: Vec<super::shot::PlateChange>,
     pub tak: PathBuf,
     pub out: Option<PathBuf>,
     pub frames: FrameSpec,
@@ -253,6 +256,7 @@ pub fn parse(args: &[String]) -> Result<Option<CapturePlan>, String> {
         return Err(String::new());
     }
     let mut plan = CapturePlan {
+        plate_changes: vec![],
         tak: PathBuf::new(),
         out: None,
         frames: FrameSpec::Even(5),
@@ -300,6 +304,10 @@ pub fn parse(args: &[String]) -> Result<Option<CapturePlan>, String> {
                 i += 1;
             }
             "--no-names" => plan.names = false,
+            key if key.strip_prefix("--").is_some_and(super::shot::PlateChange::matches) => {
+                plan.plate_changes.push(super::shot::PlateChange::parse(&key[2..], &value(i, key)?)?);
+                i += 1;
+            }
             "--ui" => plan.full_ui = true,
             "--no-sheet" => plan.sheet = false,
             "--size" => {

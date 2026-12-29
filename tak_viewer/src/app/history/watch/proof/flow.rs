@@ -344,6 +344,11 @@ fn flow_embedded_screen() {
         run.app.comment_sort.key = comment_list::SortKey::Frames;
         run.app.comment_sort.desc = true;
         run.app.settings.scene.sticks = false; run.app.settings.scene.names = true; run.app.settings.scene.grid = false; run.app.settings.scene.plates = false;
+        run.app.settings.scene.plate_light = true;
+        run.app.settings.scene.force_arrow = false;
+        run.app.settings.scene.plate_numbers = false;
+        run.app.settings.scene.arrow_size = Some(0.25);
+        run.app.settings.scene.minimum_force = Some(27.0);
         let d = run.app.views[0].data.clone().unwrap();
         let mut layout = crate::model::graph_cells::Layout::channels();
         layout.fill_grid(&d, 0);
@@ -380,6 +385,10 @@ fn flow_embedded_screen() {
         note(&mut show);
         let app = &show.p.app;
         assert_eq!(app.settings.scene.anatomy_display, want.1.anatomy_display);
+        assert!(app.settings.scene.plate_light);
+        assert!(!app.settings.scene.force_arrow && !app.settings.scene.plate_numbers);
+        assert_eq!(app.settings.scene.arrow_size, Some(0.25));
+        assert_eq!(app.settings.scene.minimum_force, Some(27.0));
         assert_eq!(app.comment_sort.key, comment_list::SortKey::Frames);
         assert!(app.comment_sort.desc);
         let got = (stamp(app)[4].clone(), app.settings.scene.clone(), app.views[0].graph.layout.clone());
