@@ -6,7 +6,7 @@
 use super::*;
 use crate::platform::bench_timing::ms_since;
 mod multi;
-pub(super) mod budget;
+mod budget;
 mod shaders;
 use shaders::*;
 use eframe::egui::PaintCallbackInfo;
@@ -110,7 +110,6 @@ pub(super) struct Target {
     soft: Vec<glow::Texture>,
     picture: Option<Picture>,
     multi: Option<multi::Multi>,
-    spare: Option<multi::Multi>,
     limit: u8,
     motion: Motion,
     pub(super) depth: glow::Renderbuffer,
@@ -125,7 +124,6 @@ impl Target {
             soft: Vec::new(),
             picture: None,
             multi: None,
-            spare: None,
             limit: 0,
             motion: Motion::default(),
             depth: gl.create_renderbuffer()?,
@@ -136,7 +134,6 @@ impl Target {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
         if self.size != size {
             if let Some(old) = self.multi.take() { old.destroy(gl); }
-            if let Some(old) = self.spare.take() { old.destroy(gl); }
             self.picture = None;
             self.limit = 0;
             let [w, h] = size;
@@ -182,7 +179,6 @@ impl Target {
 
     pub unsafe fn destroy(self, gl: &glow::Context) {
         if let Some(multi) = self.multi { multi.destroy(gl); }
-        if let Some(spare) = self.spare { spare.destroy(gl); }
         for t in self.soft { gl.delete_texture(t); }
         gl.delete_framebuffer(self.fbo);
         gl.delete_texture(self.color);
@@ -232,7 +228,6 @@ struct Picture {
     level: usize,
     bounds: [i32; 4],
     passes: u8,
-    fade: Option<(Instant, u8, bool)>,
 }
 
 impl Picture {
@@ -335,204 +330,148 @@ impl Level {
 /// Floats kept per vertex by the skin pass: position, normal, contact shade, missing joints.
 const POSED: i32 = 8;
 
-/// The longest drawing that still goes into the window's own frame. The rest of the app takes
-/// 2 to 4 ms on a lab computer, so even then a frame stays within 16 ms and the body never trails
-/// the markers. A GTX 1050 takes 1 to 5 ms, slowest right after a rest.
-pub(super) const SAME_FRAME_MS: f64 = 8.;
-
-/// Time of one body picture from groups of equal drawings, None when it does not fit the frame.
-/// The middle time of the slowest group counts. One disturbed sample proves nothing.
-#[cfg(any(windows, test))]
-pub(super) fn frame_cost(groups: &[Vec<f64>]) -> Option<f64> {
-    let mut cost: f64 = 0.;
-    for group in groups {
-        let mut ms = group.clone();
-        ms.sort_by(f64::total_cmp);
-        cost = cost.max(*ms.get(ms.len() / 2).filter(|&&v| v > 0.)?);
-    }
-    (cost > 0. && cost <= SAME_FRAME_MS).then_some(cost)
-}
-
-/// A larger pane has more pixels to fill. Scale the measured time with the area.
-pub(super) fn fits_size(cost: f64, measured: [i32; 2], size: [i32; 2]) -> bool {
-    let area = |s: [i32; 2]| s[0] as f64 * s[1] as f64;
-    size.iter().all(|&v| v > 0) && cost * (area(size) / area(measured).max(1.)).max(1.) <= SAME_FRAME_MS
-}
-
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 type DeviceJob = Box<dyn FnOnce() + Send>;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 static DEVICE: std::sync::OnceLock<cpu::Latest<DeviceJob, ()>> = std::sync::OnceLock::new();
 
-#[cfg(windows)]
-pub(super) fn device_available() -> bool { DEVICE.get().is_some() }
-
-#[cfg(windows)]
-pub(crate) fn device_started() {
-    if crate::platform::cpu_graphics::chosen() { return; }
-    DEVICE.get_or_init(|| cpu::Latest::with_setup(offscreen::enter_driver, |job: DeviceJob| job()));
+/// OpenGL that draws with the processor, by its own name.
+#[cfg(any(windows, test))]
+pub(super) fn software(renderer: &str) -> bool {
+    let name = renderer.to_ascii_lowercase();
+    ["llvmpipe", "softpipe", "swiftshader", "gdi generic", "basic render"].iter().any(|part| name.contains(part))
 }
 
+/// Whether a graphics card paints the body in the frame of this context. Missing where nobody asked.
+#[cfg(windows)]
+const CARD: &str = "anatomy.card";
+
+/// Called for every egui context that shows a body, with the context of its window current.
+#[cfg(windows)]
+pub(crate) fn device_started(ctx: &egui::Context, gl: &glow::Context) {
+    // SAFETY: only asks for a name. The context is current.
+    let card = !software(&unsafe { gl.get_parameter_string(glow::RENDERER) });
+    if card { use_card(ctx); } else { ctx.data_mut(|d| d.insert_temp(egui::Id::new(CARD), false)); }
+}
+
+#[cfg(windows)]
+pub(super) fn use_card(ctx: &egui::Context) {
+    DEVICE.get_or_init(|| cpu::Latest::with_setup(offscreen::enter_driver, |job: DeviceJob| job()));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(CARD), true));
+}
+
+#[cfg(windows)]
+pub(super) fn on_card(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(CARD))).unwrap_or(false)
+        && DEVICE.get().is_some_and(|device| !device.stopped())
+}
+
+/// The way to the first direct picture. The worker opens an empty context, the window links it to its own,
+/// the worker builds everything in it.
 #[cfg(windows)]
 #[derive(Default)]
-pub(super) struct Trial {
-    timer: Option<glow::Query>,
-    connection: Option<offscreen::Connection>,
-    recording: bool,
-    started: bool,
-    /// A busy moment can hide a fast device. Try five times, a second apart, then three times more,
-    /// further and further apart.
-    tries: u8,
-    last: Option<Instant>,
+pub(super) enum Join {
+    #[default]
+    Open,
+    Linking(offscreen::Connection),
+    Building,
+    /// The driver refused. The other painter goes on alone and this asks again after a while.
+    Refused(Instant),
 }
 
-/// The wait before the next trial, None after the last one.
-#[cfg(any(windows, test))]
-pub(super) fn retry_after(tries: u8) -> Option<Duration> {
-    Some(Duration::from_secs(match tries { 0..5 => 1, 5 => 10, 6 => 20, 7 => 40, _ => return None }))
-}
+/// So long full pictures bridge to a card that may come, and so long a refusal stands before the next try.
+#[cfg(windows)]
+pub(super) const WAIT: Duration = Duration::from_secs(10);
 
 #[cfg(windows)]
-impl Trial {
-    // The two callbacks bracket the ordinary UI. Read only an already available
-    // result on a later frame. Software rendering can finish here without ever
-    // creating another device context.
-    pub fn measure(renderer: &Arc<Renderer>, ctx: &egui::Context, frame: &Frame, view: View, rect: Rect, start: Instant) {
-        let Some(device) = DEVICE.get() else { return };
-        if let Ok(slot) = renderer.gpu.try_lock() {
-            if let Some(g) = slot.as_ref() {
-                if g.admission.as_ref().is_some_and(|a| a.choice.get().is_none()) && g.prepared(
-                    [rect.width(),rect.height()].map(|v| (v*ctx.pixels_per_point()).round() as i32)) {
-                    budget::observe(renderer,ctx,rect,start);
-                }
-                return;
+impl Join {
+    /// The card may come any moment. After a refusal or a long wait the other painter works as without a card.
+    pub fn expected(renderer: &Renderer, ctx: &egui::Context) -> bool {
+        on_card(ctx) && !matches!(*lock(&renderer.join), Self::Refused(_))
+            && lock(&renderer.asked).is_none_or(|at| at.elapsed() < WAIT)
+    }
+
+    /// Every pass until the direct picture is there. Never waits for the worker.
+    pub fn go_on(renderer: &Arc<Renderer>, ctx: &egui::Context, frame: &Frame, view: View, rect: Rect) {
+        if !on_card(ctx) || !rect.is_positive() || lock(&renderer.gpu).is_some() { return; }
+        lock(&renderer.asked).get_or_insert_with(Instant::now);
+        match &mut *lock(&renderer.join) {
+            Self::Building => return,
+            Self::Refused(at) if at.elapsed() < WAIT => return,
+            join @ Self::Refused(_) => {
+                if let Self::Refused(at) = *join { *lock(&renderer.asked) = Some(at); }
+                *join = Self::Open;
             }
+            Self::Open | Self::Linking(_) => {}
         }
-        let Ok(mut t) = renderer.trial.try_lock() else { return };
-        if !rect.is_positive() {
-            return;
-        }
-        if t.started {
-            let Some(wait) = retry_after(t.tries) else { return };
-            if t.connection.is_some() || t.last.is_some_and(|at| at.elapsed() < wait)
-                || !renderer.gpu.try_lock().is_ok_and(|gpu| gpu.is_none())
-            {
-                return;
-            }
-            t.started = false;
-        }
-        if t.last.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-            t.tries += 1;
-            t.last = Some(Instant::now());
-        }
-        drop(t);
-        let choice = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::OnceLock<[u8; 2]>>>(
-            egui::Id::new("anatomy motion samples")).clone());
         let r = renderer.clone();
-        let sample = frame.clone();
+        let frame = frame.clone();
         let wake = ctx.clone();
-        ctx.layer_painter(egui::LayerId::background())
-            .add(egui::PaintCallback {
-                rect,
-                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                    let gl = painter.gl();
-                    let Ok(mut t) = r.trial.try_lock() else {
-                        return;
-                    };
-                    if t.started {
-                        return;
-                    }
-                    if let Some(link) = &t.connection {
-                        if link.poll() {
-                            t.connection = None;
-                            t.started = true;
-                        }
-                        return;
-                    }
-                    // SAFETY: the window paints with this context current. The query was made in it too.
-                    unsafe {
-                        if let Some(q) = t.timer {
-                            if gl.get_query_parameter_u32(q, glow::QUERY_RESULT_AVAILABLE) == 0 {
-                                return;
-                            }
-                            let ms = gl.get_query_parameter_u32(q, glow::QUERY_RESULT) as f64 / 1e6;
-                            gl.delete_query(q);
-                            t.timer = None;
-                            t.started = true;
-                            if !(ms > 0. && ms.is_finite()) {
-                                return;
-                            }
-                            let Some((link, share)) = offscreen::current(wake.clone()) else {
-                                return;
-                            };
-                            let vp = info.viewport_in_pixels();
-                            let size = [vp.width_px as usize, vp.height_px as usize];
-                            if size.contains(&0) {
-                                return;
-                            }
-                            let frame = sample.clone();
-                            let model = r.model.clone();
-                            let owner = gl.as_ref() as *const _ as usize;
-                            let weak = Arc::downgrade(&r);
-                            let choice = choice.clone();
-                            let ctx = wake.clone();
-                            t.connection = Some(link);
-                            t.started = false;
-                            device.offer(Box::new(move || {
-                                if weak.strong_count() == 0 {
-                                    return;
-                                }
-                                // Zoomed in, the body fills the pane.
-                                let close = View { focal_px: view.focal_px * 3., ..view };
-                                let views = [view, close].map(|v| Projection::new(&v, rect));
-                                let result = Gpu::prepare(share, owner, &model, frame, views, size, weak, choice);
-                                if let Err(e) = result {
-                                    eprintln!("Anatomy preparation: {e}");
-                                }
-                                ctx.request_repaint();
-                            }));
-                        } else if gl.version().major >= 4
-                            || gl.supported_extensions().contains("GL_ARB_timer_query")
-                        {
-                            let Ok(q) = gl.create_query() else {
-                                t.started = true;
-                                return;
-                            };
-                            gl.begin_query(glow::TIME_ELAPSED, q);
-                            t.timer = Some(q);
-                            t.recording = true;
-                        } else {
-                            t.started = true;
-                        }
-                    }
-                })),
-            });
-        let r = renderer.clone();
-        ctx.debug_painter().add(egui::PaintCallback {
+        ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback {
             rect,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| {
-                let mut t = r.trial.lock().unwrap();
-                if std::mem::take(&mut t.recording) {
-                    // SAFETY: same context and same picture as the query that began above.
-                    unsafe {
-                        painter.gl().end_query(glow::TIME_ELAPSED);
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                let mut join = lock(&r.join);
+                match &*join {
+                    Self::Linking(link) => {
+                        // The worker left before the link when another body took its turn. Ask again.
+                        match link.poll() {
+                            Some(true) => *join = Self::Building,
+                            Some(false) => { *join = Self::Open; wake.request_repaint(); }
+                            None => {}
+                        }
+                        return;
                     }
+                    Self::Building | Self::Refused(_) => return,
+                    Self::Open => {}
                 }
+                let vp = info.viewport_in_pixels();
+                let size = [vp.width_px, vp.height_px].map(|n| n.max(1) as usize);
+                let Some((link, share)) = offscreen::current(wake.clone()) else { return };
+                let (model, weak, wake) = (r.model.clone(), Arc::downgrade(&r), wake.clone());
+                let owner = painter.gl().as_ref() as *const _ as usize;
+                let projection = Projection::new(&view, rect);
+                let frame = frame.clone();
+                let job = move || {
+                    if weak.strong_count() == 0 { return; }
+                    // SAFETY: `prepare` makes its own context current on this thread and draws only there.
+                    let made = unsafe { Gpu::prepare(share, owner, &model, frame, projection, size) };
+                    match (weak.upgrade(), made) {
+                        (Some(renderer), Ok(gpu)) => *lock(&renderer.gpu) = Some(gpu),
+                        (None, Ok(gpu)) => retire(gpu),
+                        // Nobody looked at this body for a while. It asks again when it is back.
+                        (Some(renderer), Err(error)) if error == offscreen::LEFT => *lock(&renderer.join) = Self::Open,
+                        (Some(renderer), Err(error)) => {
+                            eprintln!("Anatomy preparation: {error}");
+                            *lock(&renderer.join) = Self::Refused(Instant::now());
+                        }
+                        (None, Err(_)) => {}
+                    }
+                    wake.request_repaint();
+                };
+                if DEVICE.get().is_some_and(|device| device.offer(Box::new(job))) { *join = Self::Linking(link); }
             })),
         });
     }
 }
 
 pub(super) struct Gpu {
-    #[cfg(any(windows, test))]
-    admission: Option<budget::Admission>,
-    motion_samples: [u8; 2],
-    pub(super) plain_xray: bool,
-    rest_cost: f64,
+    /// Samples a pixel while the body moves: 8 or 4, or 2 for the boundary filter. 0 leaves it to the other painter.
+    motion_samples: u8,
+    /// What the driver gave at first, the last step down from it, and whether the body stood in the last pass.
+    #[cfg(windows)]
+    given: u8,
+    #[cfg(windows)]
+    stepped: Option<Instant>,
+    #[cfg(windows)]
+    rested: bool,
+    /// The card's own clock for moving pictures, whether its answer is under way, and what the answers say.
+    clock: Option<glow::Query>,
+    timing: bool,
+    pace: budget::Pace,
+    /// The last picture was drawn anew.
+    fresh: bool,
     pub(super) presented: Option<u8>,
     shared: bool,
-    /// Measured time of one picture and the pane size it was measured at.
-    cost: (f64, [i32; 2]),
     needs_bind: bool,
     stage: Stage,
     boxes: Vec<JointBox>,
@@ -601,126 +540,97 @@ unsafe fn draw_layout(
 }
 
 impl Gpu {
-    pub(super) fn rest_samples(&self, mode: Mode) -> u8 {
-        samples(self.motion_samples[usize::from(mode == Mode::Xray)].max(4))
-    }
-
-    // Private preparation context only. Each bracket repeats identical inputs.
-    pub(super) unsafe fn calibrate(&mut self, gl: &glow::Context, model: &Model,
-        mut frame: Frame, views: [Projection; 2], size: [usize; 2],
-        cached: Option<[u8; 2]>, cancelled: impl Fn() -> bool) -> Option<([budget::Budget; 2], serde_json::Value)> {
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
-        let mut results = Vec::new();
-        let mut costs = [budget::Budget::default(), budget::Budget::default()];
-        frame.layer_visible = [true; 4];
-        for (m, mode) in [Mode::Solid, Mode::Xray].into_iter().enumerate() {
-            frame.mode = mode;
-            for (zoom, view) in views.into_iter().enumerate() {
-                for action in ["drag", "play", "both"] {
-                    let mut pairs = Vec::new();
-                    // Each method occupies each position equally often.
-                    for round in 0..20 {
-                        if cancelled() { return None; }
-                        let mut block = [f64::INFINITY; 4];
-                        // Balanced positions and preceding methods within each four rounds.
-                        for j in [0,1,3,2].map(|i| (i+round)%4) {
-                            let n = budget::METHODS[j];
-                            if cached.is_some_and(|c| c[m] != n && n != 4) { continue; }
-                            self.motion_samples = [n; 2];
-                            let mut elapsed = 0.;
-                            for step in 0..2 {
-                                if cancelled() { return None; }
-                                let mut projection = view;
-                                if action != "play" { projection.rows[0][3] += 0.001 * step as f32; }
-                                if action != "drag" { frame.pose = Arc::new((*frame.pose).clone()); }
-                                if let Some((_, t)) = self.targets.first_mut() {
-                                    t.picture = None;
-                                    t.motion = Motion::default();
-                                }
-                                let info = PaintCallbackInfo { viewport: rect, clip_rect: rect,
-                                    pixels_per_point: 1., screen_size_px: size.map(|n| n as u32) };
-                                let start = Instant::now();
-                                self.paint(gl, model, &frame, projection, info, false, None);
-                                gl.finish();
-                                elapsed += ms_since(start);
-                                if gl.get_error() != glow::NO_ERROR || self.presented != Some(n) {
-                                    elapsed = f64::INFINITY;
-                                    break;
-                                }
-                            }
-                            block[j] = elapsed / 2.;
-                        }
-                        if round >= 4 { pairs.push(block); }
-                    }
-                    let (times, extra) = costs[m].include(&pairs);
-                    results.push(serde_json::json!({"mode":format!("{mode:?}"), "zoom":(1+2*zoom),
-                        "action":action,"plain_ms":times[0],"filter_ms":times[1],"four_ms":times[2],
-                        "eight_ms":times[3],"filter_extra_ms":extra[1],"four_extra_ms":extra[2],"eight_extra_ms":extra[3]}));
-                }
-            }
-        }
-        let report = serde_json::json!({"size":size,"cases":results, "worst_ms":costs.each_ref().map(|c| c.worst),
-            "extra_ms":costs.each_ref().map(|c| c.extra), "device":gl.get_parameter_string(glow::RENDERER)});
-        Some((costs, report))
+    pub(super) fn rest_samples(&self) -> u8 {
+        samples(self.motion_samples.max(4))
     }
 
     #[cfg(windows)]
-    unsafe fn prepare(
-        share: offscreen::Share,
-        owner: usize,
-        model: &Model,
-        mut frame: Frame,
-        views: [Projection; 2],
-        size: [usize; 2],
-        weak: std::sync::Weak<Renderer>,
-        choice: Arc<std::sync::OnceLock<[u8; 2]>>,
-    ) -> Result<(), String> {
+    unsafe fn prepare(share: offscreen::Share, owner: usize, model: &Model, mut frame: Frame,
+        projection: Projection, size: [usize; 2]) -> Result<Self, String> {
         let device = offscreen::Context::sharing(size, Some(share))?;
         let gl = &device.gl;
         let mut gpu = Self::new(gl, model, Stage::Complete)?;
-        gpu.motion_samples = choice.get().copied().unwrap_or([1; 2]);
-        let Some(cost) = gpu.startup_cost(gl, model, &mut frame, views, size, || weak.strong_count() == 0) else {
-            gpu.destroy(gl);
-            return Ok(());
-        };
-        gpu.cost = (cost, size.map(|n| n as i32));
-        gpu.rest_cost = cost;
-        if choice.get().is_none() {
-            gpu.admission = Some(budget::Admission::new(choice, cost, frame, views, size));
+        gpu.motion_samples = 8;
+        // The driver finishes its programs with the first drawings. Keep them off the window's thread.
+        frame.layer_visible = [true; 4];
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+        for mode in [Mode::Solid, Mode::Xray] {
+            frame.mode = mode;
+            let info = PaintCallbackInfo { viewport: rect, clip_rect: rect,
+                pixels_per_point: 1., screen_size_px: size.map(|n| n as u32) };
+            gpu.paint(gl, model, &frame, projection, info, false, None);
         }
-        let Some(renderer) = weak.upgrade() else {
+        gl.finish();
+        let Some(given) = gpu.presented.filter(|_| gl.get_error() == glow::NO_ERROR) else {
             gpu.destroy(gl);
-            return Ok(());
+            return Err("No body picture from this driver".into());
         };
-        let Ok(mut slot) = renderer.gpu.try_lock() else {
-            gpu.destroy(gl);
-            return Ok(());
-        };
-        if slot.is_some() {
-            gpu.destroy(gl);
-            return Ok(());
-        }
+        (gpu.motion_samples, gpu.given) = (given, given);
         // Programs, buffers, textures and renderbuffers belong to the share group.
         // VAOs and FBO names are local and die with the preparation context.
         gpu.owner = owner;
         gpu.shared = true;
         gpu.needs_bind = true;
-        gpu.targets[0].1.picture = None;
         let target = &mut gpu.targets[0].1;
-        for m in target.multi.iter_mut().chain(target.spare.iter_mut()) {
-            if let Some(fbo) = m.fbo.take() { gl.delete_framebuffer(fbo); }
-        }
-        *slot = Some(gpu);
-        Ok(())
+        target.picture = None;
+        if let Some(fbo) = target.multi.as_mut().and_then(|m| m.fbo.take()) { gl.delete_framebuffer(fbo); }
+        Ok(gpu)
     }
 
     #[cfg(windows)]
-    pub fn ready_for(&self, size: [i32; 2], moving: bool) -> bool {
-        self.prepared(size) && (self.admission.is_some() || moving || fits_size(self.rest_cost, self.cost.1, size))
+    pub fn ready_for(&self, moving: bool) -> bool {
+        // Rest needs real samples. With the filter alone the other painter shows it.
+        self.shared && (self.motion_samples >= 4 || (moving && self.motion_samples == 2))
     }
 
-    pub fn prepared(&self, size: [i32; 2]) -> bool {
-        self.shared && !self.targets.is_empty() && fits_size(self.cost.0, self.cost.1, size)
+    /// The last paint gave no body, for lack of memory for example. The other painter has to take over.
+    #[cfg(windows)]
+    pub unsafe fn failed(&self, gl: &glow::Context, frame: &Frame) -> bool {
+        let failed = self.shared && self.presented.is_none() && self.can_draw(frame);
+        if failed { gl.get_error(); } // Of this picture, not of the next one.
+        failed
+    }
+
+    /// The card keeps its part of the moving picture.
+    #[cfg(windows)]
+    pub fn moves(&self) -> bool { self.motion_samples > 0 }
+
+    /// Every pass, whoever paints. What the clock said before a rest proves nothing for the next motion.
+    /// A standing window may not paint for long, so the first moving pass after a rest looks again.
+    #[cfg(windows)]
+    pub fn rest(&mut self, moving: bool) {
+        let rested = std::mem::replace(&mut self.rested, !moving);
+        if moving && !rested { return; }
+        self.pace = Default::default();
+        // Another program may have kept the card busy. A card that is slow itself steps down again.
+        if self.stepped.is_some_and(|at| at.elapsed() >= budget::AGAIN) {
+            (self.motion_samples, self.stepped) = (self.given, None);
+        }
+    }
+
+    /// Before a moving picture. The card times one after the other, itself. True when it times this one.
+    pub unsafe fn start_clock(&mut self, gl: &glow::Context) -> bool {
+        let Some(query) = self.clock else { return false };
+        if self.timing {
+            if gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) == 0 { return false; }
+            self.timing = false;
+            let ms = f64::from(gl.get_query_parameter_u32(query, glow::QUERY_RESULT)) / 1e6;
+            self.answered(ms);
+        }
+        gl.begin_query(glow::TIME_ELAPSED, query);
+        true
+    }
+
+    fn answered(&mut self, ms: f64) {
+        if !self.pace.too_slow(ms) { return; }
+        self.motion_samples = match self.motion_samples { 8 => 4, 4 => 2, _ => 0 };
+        #[cfg(windows)]
+        { self.stepped = Some(Instant::now()); }
+    }
+
+    pub unsafe fn stop_clock(&mut self, gl: &glow::Context) {
+        gl.end_query(glow::TIME_ELAPSED);
+        self.timing = self.fresh;
     }
 
     unsafe fn bind_shared(&mut self, gl: &glow::Context) -> Result<(), String> {
@@ -754,6 +664,9 @@ impl Gpu {
         target.fbo = fbo;
         self.skin_vao = skin;
         self.draw_vao = draw;
+        if gl.version().major >= 4 || gl.supported_extensions().contains("GL_ARB_timer_query") {
+            self.clock = gl.create_query().ok();
+        }
         self.needs_bind = false;
         Ok(())
     }
@@ -768,8 +681,10 @@ impl Gpu {
             &["position", "normal", "part", "joints", "weights"],
             &["s_position", "s_normal", "s_near_missing"],
         )?;
-        let draw = draw_programs(gl, stage == Stage::Flat, false)?;
-        let composite = program(gl, COMPOSITE_VERTEX, COMPOSITE_FRAGMENT, &[], &[])?;
+        // A program that fails takes the others with it. The next try makes all of them again.
+        let draw = draw_programs(gl, stage == Stage::Flat, false).inspect_err(|_| gl.delete_program(skin))?;
+        let composite = program(gl, COMPOSITE_VERTEX, COMPOSITE_FRAGMENT, &[], &[])
+            .inspect_err(|_| [skin, draw[0], draw[1]].into_iter().for_each(|p| gl.delete_program(p)))?;
         let [rest, look, index, posed] =
             [gl.create_buffer()?, gl.create_buffer()?, gl.create_buffer()?, gl.create_buffer()?];
         let lists: Vec<(f32, &[u32])> = std::iter::once((0., &model.indices[..]))
@@ -838,13 +753,18 @@ impl Gpu {
         gl.active_texture(active as u32);
         Ok(Self {
             shared: false,
-            motion_samples: [2; 2],
-            plain_xray: false,
-            #[cfg(any(windows, test))]
-            admission: None,
-            rest_cost: 0.,
+            motion_samples: 2,
+            #[cfg(windows)]
+            given: 2,
+            #[cfg(windows)]
+            stepped: None,
+            #[cfg(windows)]
+            rested: false,
+            clock: None,
+            timing: false,
+            pace: Default::default(),
+            fresh: false,
             presented: None,
-            cost: (0., [0; 2]),
             needs_bind: false,
             stage,
             boxes: joint_boxes(model),
@@ -999,18 +919,7 @@ impl Gpu {
         mut timing: Option<&mut Timing>,
     ) {
         self.presented = None;
-        #[cfg(windows)]
-        if let Some(n) = self.admission.as_ref().and_then(|a| a.settled(multisample)) {
-            let a = self.admission.take().unwrap();
-            if let Some((q, _)) = a.query { gl.delete_query(q); }
-            self.motion_samples = n;
-            self.cost.0 = budget::cost(&a.budget, n);
-            self.rest_cost = budget::cost(&a.budget, n.map(|v| v.max(4)));
-        }
-        #[cfg(windows)]
-        let (measuring, pending) = (self.admission.as_ref().is_some_and(|a| a.recording()), self.admission.is_some());
-        #[cfg(not(windows))]
-        let (measuring, pending) = (false, false);
+        self.fresh = false;
         let viewport = info.viewport_in_pixels();
         let clip = info.clip_rect_in_pixels();
         let size = [viewport.width_px, viewport.height_px];
@@ -1019,13 +928,14 @@ impl Gpu {
         }
         let target_start = timing.as_ref().map(|_| Instant::now());
         if self.shared {
-            if !self.prepared(size) || !self.belongs_to(gl) {
+            if !self.belongs_to(gl) {
                 return;
             }
             if self.needs_bind && self.bind_shared(gl).is_err() {
                 return;
             }
-            self.targets[0].0 = [viewport.left_px, viewport.from_bottom_px];
+            // Missing after a target that failed. Then a new one is made below.
+            if let Some(first) = self.targets.first_mut() { first.0 = [viewport.left_px, viewport.from_bottom_px]; }
         }
         // Nothing of the device has changed yet. Rather no body in this one picture than a wrong color.
         if !self.prepare_signals(gl, frame) { return; }
@@ -1076,14 +986,8 @@ impl Gpu {
             target.destroy(gl);
             return;
         }
-        if measuring {
-            target.picture = None;
-            self.last_pose = None;
-        }
-        let requested = if pending { 1 } else if inner == size && self.stage == Stage::Complete {
-            if multisample { self.rest_samples(frame.mode) }
-            else if self.plain_xray && frame.mode == Mode::Xray { samples(1) }
-            else { samples(self.motion_samples[usize::from(frame.mode == Mode::Xray)]) }
+        let requested = if inner == size && self.stage == Stage::Complete {
+            if multisample { self.rest_samples() } else { samples(self.motion_samples.max(2)) }
         } else {
             1
         };
@@ -1100,10 +1004,6 @@ impl Gpu {
         }
         let mut draw_start = timing.as_ref().map(|_| Instant::now());
         if !reused {
-            // Only transition between two versions of the very same pose.
-            let mut fade = target.picture.as_ref().filter(|p| self.shared && ms.is_some()
-                && !moving && p.same_style(frame) && Arc::ptr_eq(&p.paint, &frame.paint)
-                && p.samples < 4).map(|p| (now, p.passes, p.samples == 2));
             let upload_start = draw_start;
             // All panes showing the same frame share one upload. Arc identity is safe because
             // the retained Arc keeps the data immutable until the next upload.
@@ -1291,10 +1191,7 @@ impl Gpu {
             if ms.is_some() {
                 // Resolve the combined premultiplied colors once.
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target.fbo));
-                // Keep the old layer textures until the refinement is displayed.
-                if fade.is_some() && target.layer(gl, 4).is_err() { fade = None; }
-                let dest = if fade.is_some() { 4 } else { 0 };
-                gl.draw_buffer(glow::COLOR_ATTACHMENT0 + dest);
+                gl.draw_buffer(glow::COLOR_ATTACHMENT0);
                 let [x, y, right, top] = bounds;
                 if right > x && top > y {
                     gl.blit_framebuffer(x, y, right, top, x, y, right, top,
@@ -1308,7 +1205,7 @@ impl Gpu {
                     // Retry this frame without multisampling. Never cache stale color.
                     return self.paint(gl, model, frame, projection, info, multisample, timing);
                 }
-                mask = 1 << dest;
+                mask = 1;
             }
             target.picture = Some(Picture {
                 pose: frame.pose.clone(),
@@ -1321,7 +1218,6 @@ impl Gpu {
                 samples: count,
                 level,
                 passes: mask,
-                fade,
                 bounds,
             });
         }
@@ -1356,26 +1252,7 @@ impl Gpu {
                 v - sy * 0.5,
             );
             gl.uniform_1_i32(gl.get_uniform_location(self.composite, "image_tex").as_ref(), 0);
-            let uniform = |name| gl.get_uniform_location(self.composite, name);
-            let edge_mode = uniform("method");
-            let mut old_mask = 0;
-            if let Some((start, previous, filtered)) = picture.fade {
-                let t = start.elapsed().as_secs_f32() / REFINE.as_secs_f32();
-                if t < 1. {
-                    old_mask = previous;
-                    gl.uniform_1_f32(uniform("transition").as_ref(), t);
-                    gl.uniform_1_i32(uniform("prior_filter").as_ref(), filtered as i32);
-                    for (i, name) in ["before0", "before1", "before2", "before3"].iter().enumerate() {
-                        gl.active_texture(glow::TEXTURE1 + i as u32);
-                        let tex = if i == 0 { target.color } else { target.soft[i-1] };
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.uniform_1_i32(uniform(name).as_ref(), 1 + i as i32);
-                    }
-                    gl.active_texture(glow::TEXTURE0);
-                    self.refine = Some(now + Duration::from_millis(5));
-                }
-            }
-            gl.uniform_1_i32(uniform("prior_mask").as_ref(), old_mask as i32);
+            let edge_mode = gl.get_uniform_location(self.composite, "edge_mode");
             for (i, &color) in std::iter::once(&target.color).chain(&target.soft).enumerate() {
                 if picture.passes & (1 << i) == 0 {
                     continue;
@@ -1394,9 +1271,8 @@ impl Gpu {
             probe::paired::FRESH.store(!reused, Ordering::Relaxed);
             probe::paired::ISSUED.store(w > 0 && h > 0, Ordering::Relaxed);
         }
-        #[cfg(windows)]
-        if let Some(a) = self.admission.as_mut() { a.fresh = !reused && count == 1 && w > 0 && h > 0; }
         self.presented = Some(count);
+        self.fresh = !reused;
         if !reused && detail == 0 {
             target.motion.record(now.elapsed());
         }
@@ -1407,12 +1283,9 @@ impl Gpu {
     }
 
     pub unsafe fn destroy(self, gl: &glow::Context) {
-        #[cfg(windows)]
-        if let Some((q, _)) = self.admission.and_then(|a| a.query) { gl.delete_query(q); }
         for (_, target) in self.targets {
             if self.needs_bind {
                 if let Some(m) = target.multi { m.destroy(gl); }
-                if let Some(m) = target.spare { m.destroy(gl); }
                 for t in target.soft {
                     gl.delete_texture(t);
                 }
@@ -1436,5 +1309,6 @@ impl Gpu {
             gl.delete_program(program);
         }
         gl.delete_program(self.composite);
+        if let Some(query) = self.clock { gl.delete_query(query); }
     }
 }

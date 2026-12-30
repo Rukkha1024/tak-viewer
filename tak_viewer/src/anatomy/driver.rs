@@ -753,14 +753,14 @@ impl Driver {
         }
     }
     #[cfg(windows)]
-    pub(crate) fn prime_device(&self, view: &View, ctx: &egui::Context, start: Instant) {
+    pub(crate) fn prime_device(&self, view: &View, ctx: &egui::Context) {
         if super::probe::DIRECT.load(Ordering::Relaxed) { return; }
         let Some(w) = self.work.as_ref().filter(|w| w.key == Some(key(view)) && !w.cancel.load(Ordering::Acquire)) else { return };
         let Some((weak, frame)) = w.early.get() else { return };
         let Some(renderer) = weak.upgrade() else { return };
-        if renderer.gpu.try_lock().is_ok_and(|g| g.is_none()) {
+        if super::lock(&renderer.gpu).is_none() {
             let rect = view.scene_rect;
-            super::gpu::Trial::measure(&renderer, ctx, frame, view.cam.view(rect), rect, start);
+            super::gpu::Join::go_on(&renderer, ctx, frame, view.cam.view(rect), rect);
             if w.ready.try_lock().is_ok_and(|r| r.is_none()) {
                 ctx.request_repaint_after(Duration::from_millis(3));
             }
@@ -932,7 +932,7 @@ impl Driver {
             let renderer = reuse.map(|person| person.renderer.clone()).unwrap_or_else(|| {
                 Renderer::prepare(prepared.calibration.subject.model.clone(), None, |_renderer| {
                     #[cfg(windows)]
-                    if super::gpu::device_available() && !config.is_some_and(|c| c.capture) && !cancelled() {
+                    if super::gpu::on_card(&ctx) && !config.is_some_and(|c| c.capture) && !cancelled() {
                         let index = r.load(Ordering::Acquire);
                         if !(prepared.first..prepared.first + prepared.frames.len() as i64).contains(&index) { return; }
                         let at = Instant::now();

@@ -1,5 +1,12 @@
 # 변경 사항
 
+## v0.160.1 — 2026-12-31
+
+- The body is sharp and smooth from the first moment you play or turn, on Windows with a graphics card. Before, a viewer on a busy computer could show rough edges, or a blurred body with a much simpler shape, for seconds or until you closed the window.
+- The viewer no longer tests the speed of the graphics card before it draws the body well. It draws with fewer samples only when the card itself is slow for 60 pictures in a row, and goes back to the best picture at a pause a minute later.
+- The body no longer disappears for a moment when the graphics card hands the drawing over to the processor.
+- Computers without a usable graphics card, macOS and Linux draw as before.
+
 ## v0.160.0 — 2026-12-30
 
 - Add force plates up. Open the list in GRAPH (▶) and tick two or more plates under `Combine`. A new row such as `Combined 1+2` opens their force together in one graph. Click `Fx`, `Fy` or `Fz` for one line. The numbers are the ones on the floor.

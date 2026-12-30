@@ -9,17 +9,11 @@ fn matched_motion_frames() {
     assert_eq!(files.len(), 2);
     let output = args.last().unwrap();
     assert!(output.is_absolute());
-    for name in ["rule", "full"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tak_viewer"));
-        cmd.args(["--headless", "--anatomy-probe"]).arg(output.join(name))
-            .arg("paired").args(&files);
-        if name == "rule" { cmd.arg(name); }
-        assert!(cmd.status().unwrap().success());
-    }
-    for i in 1..=5 {
-        let file = output.join(format!("rule/start{i}/choice-1600-1.json"));
-        let row: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-        assert_eq!(row["cases"].as_array().unwrap().len(),12);
-        assert!(row["complete_ms"].as_f64().unwrap() > 0.);
-    }
+    let status = Command::new(env!("CARGO_BIN_EXE_tak_viewer"))
+        .args(["--headless", "--anatomy-probe"]).arg(output.join("full")).arg("paired").args(&files)
+        .status().unwrap();
+    assert!(status.success());
+    let file = output.join("full/1600-1-solid-play-4.json");
+    let row: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(row["pairs"].as_array().unwrap().len(), 16);
 }

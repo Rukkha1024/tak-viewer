@@ -62,18 +62,17 @@ impl Multi {
 
 impl Target {
     pub(super) unsafe fn attach_samples(&mut self, gl: &glow::Context) {
-        for slot in [&mut self.multi, &mut self.spare] {
-            if let Some(mut m) = slot.take() {
-                if m.attach(gl) {
-                    *slot = Some(m);
-                } else {
-                    self.limit = self.limit.min(m.count - 1);
-                    m.destroy(gl);
-                }
+        if let Some(mut m) = self.multi.take() {
+            if m.attach(gl) {
+                self.multi = Some(m);
+            } else {
+                self.limit = self.limit.min(m.count - 1);
+                m.destroy(gl);
             }
         }
     }
 
+    /// What this target can give: the samples asked for, else four, else the boundary filter.
     pub(super) unsafe fn sampling(&mut self, gl: &glow::Context, requested: u8) -> u8 {
         if requested < 4 {
             return requested;
@@ -85,27 +84,24 @@ impl Target {
             self.limit
         };
         if requested > count {
-            return 2;
+            return self.coarser(gl, requested);
         }
         if self.multi.as_ref().is_some_and(|m| m.count == requested) {
-            return requested;
-        }
-        // Never time framebuffer allocation when alternating four and eight samples.
-        if self.spare.as_ref().is_some_and(|m| m.count == requested) {
-            std::mem::swap(&mut self.multi, &mut self.spare);
             return requested;
         }
         let next = Multi::create(gl, self.size, requested);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
         if let Some(next) = next {
-            if let Some(old) = self.multi.replace(next) {
-                if let Some(stale) = self.spare.replace(old) { stale.destroy(gl); }
-            }
+            if let Some(old) = self.multi.replace(next) { old.destroy(gl); }
             requested
         } else {
             self.limit = requested - 1;
-            2
+            self.coarser(gl, requested)
         }
+    }
+
+    unsafe fn coarser(&mut self, gl: &glow::Context, refused: u8) -> u8 {
+        if refused > 4 { self.sampling(gl, 4) } else { 2 }
     }
 }
 
@@ -117,6 +113,7 @@ fn unsupported_sample_count_keeps_the_filter_target() {
     unsafe {
         let mut target = Target::new(&ctx.gl).unwrap();
         assert!(target.bind(&ctx.gl, [32, 32]));
+        target.limit = 3; // A driver without real samples.
         assert_eq!(target.sampling(&ctx.gl, 255), 2);
         assert!(target.multi.is_none());
         assert!(target.bind(&ctx.gl, [32, 32]));
@@ -183,50 +180,36 @@ fn v1_device_failed_copy_repaints_before_caching() {
 }
 
 #[test]
-fn eight_sample_motion_is_also_an_exact_rest_picture() {
+fn the_moving_body_never_has_one_sample_a_pixel() {
     let ctx = offscreen::Context::new([64,64]).unwrap();
-    let (renderer, _) = super::super::tests::crossing();
-    // SAFETY: create and release the program in the same private context.
-    unsafe {
-        let mut gpu = Gpu::new(&ctx.gl, &renderer.model, Stage::Complete).unwrap();
-        gpu.motion_samples = [8, 2];
-        assert_eq!(gpu.rest_samples(Mode::Solid), 8);
-        assert_eq!(gpu.rest_samples(Mode::Xray), 4);
-        gpu.plain_xray = true;
-        let (_, mut frame) = super::super::tests::crossing();
-        frame.mode = Mode::Xray;
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.,64.));
-        let projection = Projection::new(&crate::model::camera::Camera::default().view(rect),rect);
-        for (rest, expected) in [(false, 1), (true, 4)] {
-            let info = PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1., screen_size_px: [64,64] };
-            gpu.paint(&ctx.gl, &renderer.model, &frame, projection, info, rest, None);
-            assert_eq!(gpu.presented, Some(expected));
-        }
-        gpu.destroy(&ctx.gl);
-    }
-}
-
-#[test]
-fn v1_settle_blends_only_the_identical_pose() {
-    let ctx = offscreen::Context::new([64,64]).unwrap();
-    let (renderer, frame) = super::super::tests::crossing();
+    let (renderer, mut frame) = super::super::tests::crossing();
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.,64.));
     let projection = Projection::new(&crate::model::camera::Camera::default().view(rect),rect);
-    let info = || PaintCallbackInfo { viewport:rect, clip_rect:rect, pixels_per_point:1., screen_size_px:[64,64] };
-    // SAFETY: the target and its context stay together throughout the test.
+    let info = || PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1., screen_size_px: [64,64] };
+    // SAFETY: create and release the program in the same private context.
     unsafe {
         let gl = &ctx.gl;
         let mut gpu = Gpu::new(gl, &renderer.model, Stage::Complete).unwrap();
-        gpu.paint(gl,&renderer.model,&frame,projection,info(),false,None);
-        gpu.shared = true;
-        gpu.cost = (1., [64,64]);
-        gpu.paint(gl,&renderer.model,&frame,projection,info(),true,None);
-        assert!(gpu.targets[0].1.picture.as_ref().unwrap().fade.is_some());
-        let mut changed = frame.clone();
-        changed.pose = Arc::new((*frame.pose).clone());
-        gpu.paint(gl,&renderer.model,&changed,projection,info(),true,None);
-        assert!(gpu.targets[0].1.picture.as_ref().unwrap().fade.is_none());
-        assert_eq!(gl.get_error(),glow::NO_ERROR);
+        let most = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(1, 8) as u8;
+        gpu.paint(gl, &renderer.model, &frame, projection, info(), false, None);
+        gpu.shared = true; // As in a window.
+        for mode in [Mode::Solid, Mode::Xray] {
+            frame.mode = mode;
+            // The driver as it is, one that stops at four, one without real samples.
+            for (limit, given) in [(most, most), (4, 4), (1, 2)] {
+                for wanted in [8, 4, 2] {
+                    gpu.motion_samples = wanted;
+                    for rest in [false, true] {
+                        frame.pose = Arc::new((*frame.pose).clone());
+                        if let Some((_, t)) = gpu.targets.first_mut() { t.limit = limit; }
+                        gpu.paint(gl, &renderer.model, &frame, projection, info(), rest, None);
+                        let wanted = if rest { wanted.max(4) } else { wanted };
+                        let expected = if given >= 4 { wanted.min(given) } else { 2 };
+                        assert_eq!(gpu.presented, Some(expected), "{mode:?} {limit} {wanted} {rest}");
+                    }
+                }
+            }
+        }
         gpu.destroy(gl);
     }
 }

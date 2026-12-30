@@ -1,6 +1,6 @@
 # GRAPH cells
 
-Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Numeric processing → [device-filter.md](device-filter.md). Approved Figma `ihdCliNxdtoMucIjjcjR3w`, page `111:184`: cells `시안 3 보강`. Keep read-only. The older grid frame `378:882` no longer exists. Current samples: page `269:700`, section `394:462`.
+Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Numeric processing → [device-filter.md](device-filter.md). Approved Figma `ihdCliNxdtoMucIjjcjR3w`. The older cells draft `시안 3 보강` and grid frame `378:882` no longer exist. Current samples: page `269:700`, section `394:462`; combined force plates and center of pressure → [section `1882:2116`](https://www.figma.com/design/ihdCliNxdtoMucIjjcjR3w?node-id=1882-2116).
 
 ## Cells
 
@@ -33,7 +33,7 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 - `COP` cell: `Time | Floor` beside its name, `Time` first. Under 200 pt: short name `1+2 COP`, `▼` menu with `Time`, `Floor`, `Enlarge`. Under about 80 pt the name gives way to the menu. `Time` = X above Y in mm.
 - `Floor` = seen from above. X = X of the 3D view to the right, Y = opposite of its Z upward, mm, one scale. Only the plates the cell is about, with floor numbers. Path of the frames in view, ringed dot at the current frame, values top right. Fit = these plates and the COP of the whole take, so playback and zoom move nothing. A COP far off (hardly any force) grows the map by the size of the plates at most. No time axis: clicks and drags on the map do nothing.
 - Row height: a row with a `Floor` cell weighs 2, any other 1. Unit = (height − time strip − 3 pt × (units − 1)) / units. Double row = 2 units + 3 pt. Neighbours and empty cells of the row are as high. Enlarged cell = whole pane.
-- Approved pictures: Figma section `1854:2116`. 3D shows nothing new.
+- Approved pictures: draft section `1854:2116` on `111:184`; fixed sample [section `1882:2116`](https://www.figma.com/design/ihdCliNxdtoMucIjjcjR3w?node-id=1882-2116) on `269:700`. 3D shows nothing new.
 
 ## Shape menu, saved layouts, defaults
 

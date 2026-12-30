@@ -179,7 +179,7 @@ impl Drop for Context {
 }
 
 #[cfg(windows)]
-pub(super) use wgl::{current, Connection, Share};
+pub(super) use wgl::{current, Connection, Share, LEFT};
 #[cfg(windows)]
 pub(super) fn enter_driver() {
     // This is the first WGL call on this thread. Keep no window or context
@@ -198,10 +198,13 @@ mod wgl {
     fn sharing_never_waits_for_the_prepare_thread_or_for_shutdown() {
         let (link, worker) = connection(1, 1, egui::Context::default());
         for _ in 0..300 {
-            assert!(!link.poll());
+            assert!(link.poll().is_none());
         }
         drop(link);
         assert!(worker.done.recv().is_err());
+        let (link, worker) = connection(1, 1, egui::Context::default());
+        drop(worker);
+        assert_eq!(link.poll(), Some(false), "another body took the turn");
     }
     use windows_sys::Win32::{
         Graphics::Gdi::{GetDC, ReleaseDC},
@@ -233,6 +236,9 @@ mod wgl {
         fn SetPixelFormat(dc: isize, index: i32, format: *const PixelFormat) -> i32;
     }
 
+    /// The window did not answer in time.
+    pub(crate) const LEFT: &str = "View retired";
+
     pub(crate) struct Connection {
         context: isize,
         ready: Receiver<isize>,
@@ -255,17 +261,18 @@ mod wgl {
     impl Connection {
         // WGL refuses sharing from a thread other than the one owning the
         // current source. The worker retains the unused RC until our reply.
-        pub(crate) fn poll(&self) -> bool {
+        /// None while the worker's context is not there. False when it never comes. After true the worker goes on.
+        pub(crate) fn poll(&self) -> Option<bool> {
             match self.ready.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => false,
-                Err(mpsc::TryRecvError::Disconnected) => true,
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(false),
                 Ok(empty) => {
                     // SAFETY: plain handles. The worker keeps `empty` alive until the reply below.
                     let ok = unsafe {
                         wglGetCurrentContext() == self.context && wglShareLists(self.context, empty) != 0
                     };
                     let _ = self.done.send(ok);
-                    true
+                    Some(true)
                 }
             }
         }
@@ -372,10 +379,13 @@ mod wgl {
                 return Err(format!("No private WGL context: {}", std::io::Error::last_os_error()));
             }
             if let Some(link) = share {
-                link.ready.send(native.rc).map_err(|_| "View retired")?;
+                link.ready.send(native.rc).map_err(|_| LEFT)?;
                 link.wake.request_repaint();
-                if link.done.recv() != Ok(true) {
-                    return Err("View retired or WGL object sharing unavailable".into());
+                // A body that is no longer painted never answers. Others wait for this thread.
+                match link.done.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("WGL object sharing unavailable".into()),
+                    Err(_) => return Err(LEFT.into()),
                 }
             }
             if wglMakeCurrent(dc, native.rc) == 0 {

@@ -106,7 +106,7 @@ pub(crate) fn window(path: PathBuf, choice: Option<String>, links: BTreeMap<Stri
             ctx.request_repaint();
         });
         #[cfg(windows)]
-        if cc.gl.is_some() { crate::anatomy::device_started(); }
+        if let Some(gl) = &cc.gl { crate::anatomy::device_started(&cc.egui_ctx, gl); }
         Ok(Box::new(Window { rx, result: None, picture: None }))
     }))
 }

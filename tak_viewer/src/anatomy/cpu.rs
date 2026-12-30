@@ -684,7 +684,7 @@ pub(super) fn background_priority() {
 impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
     pub(super) fn start(mut paint: impl FnMut(I, bool) -> O + Send + 'static) -> Self
     where I: Clone {
-        Self::with_setup(|| {}, move |request: I| {
+        Self::with_setup(background_priority, move |request: I| {
             // A scoped helper panic propagates to this owner after all strips stop.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(request.clone(), false)))
                 .unwrap_or_else(|_| paint(request, true))
@@ -701,7 +701,6 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         let handle = std::thread::Builder::new()
             .name("anatomy paint".into())
             .spawn(move || {
-                background_priority();
                 setup();
                 while !cancelled.load(Ordering::Acquire) {
                     let next = shared.lock().unwrap().0.take();
@@ -723,7 +722,7 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
     }
 
     pub(super) fn offer(&self, request: I) -> bool {
-        if self.thread.is_finished() { return false; }
+        if self.stopped() { return false; }
         let Ok(mut slots) = self.slots.try_lock() else {
             return false;
         };
@@ -733,6 +732,8 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         drop(old);
         true
     }
+
+    pub(super) fn stopped(&self) -> bool { self.thread.is_finished() }
 
     pub(super) fn take(&self) -> Option<O> {
         self.slots.try_lock().ok()?.1.take()
@@ -795,6 +796,11 @@ impl Default for Preview {
     fn default() -> Self {
         Self { level: Detail::Light, replies: 0, peak: Duration::ZERO, recovering: false }
     }
+}
+
+impl Status {
+    /// The shown body is at most 100 ms behind. Lines of the present frame still fit it.
+    pub fn near(&self) -> bool { self.shown && self.age_ms <= 100. }
 }
 
 impl Preview {
@@ -1100,6 +1106,8 @@ pub(crate) struct Status {
     pub camera_steps: u64,
     pub deviation_px: f32,
     pub worker_ms: f64,
+    /// Samples a pixel of the shown picture, 2 for the boundary filter.
+    pub samples: u8,
     detail: Option<Detail>,
     pub bytes: usize,
 }
@@ -1121,8 +1129,8 @@ pub(super) struct Front {
     /// The pass of the window that `status` tells about.
     pass: u64,
     pub status: Status,
-    #[cfg(any(windows, test))]
-    native: Option<bool>,
+    /// The graphics card paints this body now or very soon. Until then only full pictures, up to half a second late.
+    pub bridging: bool,
 }
 
 impl Front {
@@ -1151,6 +1159,15 @@ impl Front {
 
     #[cfg(any(windows, target_os="macos", test))]
     pub fn direct(&mut self, pose: i64, current: i64, rate: f64, moving: bool) -> bool {
+        if !self.hold(pose, current, rate, moving) { return false; }
+        self.last_move = None;
+        self.pending = None;
+        true
+    }
+
+    /// The device paints this pass, and the picture that this painter works on still counts.
+    #[cfg(any(windows, target_os="macos", test))]
+    pub fn hold(&mut self, pose: i64, current: i64, rate: f64, moving: bool) -> bool {
         if pose != current && (!moving || !recent_pose(pose, current, rate)) {
             return false;
         }
@@ -1166,23 +1183,9 @@ impl Front {
             sequence: self.seq,
             ..Status::default()
         };
-        self.last_move = None;
-        self.pending = None;
         true
     }
-    #[cfg(any(windows, test))]
-    pub(super) fn use_native(&mut self, ready: bool, moving: bool) -> bool {
-        if !moving {
-            self.native = None;
-            return ready;
-        }
-        // A newly prepared device joins only at rest. Failure falls back immediately.
-        let active = self.native.get_or_insert(ready);
-        *active &= ready;
-        *active
-    }
-
-    pub(super) fn stopped(&self) -> bool { self.worker.thread.is_finished() }
+    pub(super) fn stopped(&self) -> bool { self.worker.stopped() }
 
     // Selection reads the last visible depth pass. Never reskin the atlas on a click.
     pub fn hit(&self, rect: Rect, at: Pos2, projection: Projection) -> Option<u16> {
@@ -1260,8 +1263,7 @@ impl Front {
             seq: 0,
             pass: 0,
             status: Status::default(),
-            #[cfg(any(windows, test))]
-            native: None,
+            bridging: false,
         }
     }
 
@@ -1321,12 +1323,14 @@ impl Front {
         let moving = self
             .last_move
             .is_some_and(|t| now.duration_since(t) < STILL);
-        let plain = LIGHT_CPU_MOTION && scene.renderer.four_views.load(Ordering::Relaxed);
+        let plain = LIGHT_CPU_MOTION && !self.bridging && scene.renderer.four_views.load(Ordering::Relaxed);
         if moving {
             wanted.samples = samples(if plain { 1 } else { 2 });
         } else {
             self.last_move = None;
         }
+        // A picture may be 100 ms late, 500 ms while it bridges. A blinking body is worse than a late one.
+        let reach = if self.bridging { rate * 5. } else { rate };
         if std::mem::take(&mut self.refining) {
             if let (Some(texture), Some(answer)) = (&mut self.texture, &self.ready) {
                 texture.set_partial([0, 0], answer.image.clone(), egui::TextureOptions::NEAREST);
@@ -1341,7 +1345,7 @@ impl Front {
             if req.same_scene(&wanted)
                 && (req.exact(&wanted)
                     || (moving
-                        && nearby(req.file, req.index, wanted.file, index, rate)
+                        && nearby(req.file, req.index, wanted.file, index, reach)
                         && (req.index != wanted.index
                             || (req.same_pose(&wanted)
                                 && Arc::ptr_eq(&req.frame.paint, &wanted.frame.paint)))))
@@ -1373,7 +1377,7 @@ impl Front {
         if self.pending.as_ref().is_some_and(|p| !p.same_scene(&wanted)) {
             self.motion = Preview::default();
         }
-        if moving { wanted.detail = if plain { Detail::Light } else { self.motion.level }; }
+        if moving && !self.bridging { wanted.detail = if plain { Detail::Light } else { self.motion.level }; }
         if !self
             .pending
             .as_ref()
@@ -1400,7 +1404,7 @@ impl Front {
         };
         let req = &answer.request;
         if !req.same_scene(&wanted)
-            || !nearby(req.file, req.index, wanted.file, index, rate)
+            || !nearby(req.file, req.index, wanted.file, index, reach)
             || (!moving && (req.index != index || !req.same_pose(&wanted)))
             || (req.index == wanted.index
                 && (!req.same_pose(&wanted) || !Arc::ptr_eq(&req.frame.paint, &wanted.frame.paint)))
@@ -1435,6 +1439,7 @@ impl Front {
             camera_steps: self.seq.saturating_sub(req.sequence),
             deviation_px: deviation,
             worker_ms: answer.elapsed.as_secs_f64() * 1000.,
+            samples: req.samples,
             detail: Some(req.detail),
             bytes: answer.image.pixels.len() * 4 + std::mem::size_of_val(&answer.hits[..]),
         };

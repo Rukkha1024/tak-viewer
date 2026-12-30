@@ -325,8 +325,6 @@ impl TakViewerApp {
     pub fn frame(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         crate::platform::work_queue::late::frame(ctx, || self.active_recordings().is_some_and(|r| !r.is_empty()));
-        #[cfg(windows)]
-        let anatomy_start = std::time::Instant::now();
         self.action_log.tab_source = None;
         self.log_frame_begin(ctx);
         if self.orbit_frame(ctx) {
@@ -533,10 +531,10 @@ impl TakViewerApp {
             if self.auto.is_none() && self.capture.is_none() && self.settings.scene.anatomy {
                 let v = self.view();
                 if let Some(scene) = &v.anatomy {
-                    scene.measure_device(ctx, v.cam.view(v.scene_rect), v.scene_rect, anatomy_start,
+                    scene.join_card(ctx, v.cam.view(v.scene_rect), v.scene_rect,
                         dock::visible_view_count(&self.dock) >= 4);
                 } else if let Some(driver) = &self.anatomy.driver {
-                    driver.prime_device(v, ctx, anatomy_start);
+                    driver.prime_device(v, ctx);
                 }
             }
         }

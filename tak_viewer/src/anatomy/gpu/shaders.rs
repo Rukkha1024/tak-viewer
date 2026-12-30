@@ -75,11 +75,7 @@ pub(super) const COMPOSITE_VERTEX: &str = "#version 150\nout vec2 uv;\nvoid main
 pub(super) const COMPOSITE_FRAGMENT: &str = "#version 150
 uniform sampler2D image_tex;
 uniform vec4 extent;
-uniform int method;
-uniform sampler2D before0, before1, before2, before3;
-uniform int prior_mask, prior_filter;
-uniform float transition;
-int edge_mode;
+uniform int edge_mode;
 in vec2 uv;
 out vec4 color;
 
@@ -92,39 +88,24 @@ vec4 delta(vec4 c, vec4 n, vec4 a, vec4 b, float da, float db) {
     float ends = (tag(a) == da ? 1.0 : 0.0) + (tag(b) == db ? 1.0 : 0.0);
     return (rgba(n) - rgba(c)) * (ends / 16.0);
 }
-void read_layer(sampler2D source, int which) {
-    edge_mode = which;
+void main() {
     if (edge_mode == 0) {
-        color = texture(source, min(uv * extent.xy, extent.zw));
+        color = texture(image_tex, min(uv * extent.xy, extent.zw));
         return;
     }
-    ivec2 size = textureSize(source, 0);
+    ivec2 size = textureSize(image_tex, 0);
     ivec2 p = ivec2(uv * vec2(size));
-    vec4 c = texelFetch(source, p, 0);
+    vec4 c = texelFetch(image_tex, p, 0);
     color = rgba(c);
     if (p.x <= 0 || p.y <= 0 || p.x >= size.x-1 || p.y >= size.y-1) return;
     ivec2 x = ivec2(1,0), y = ivec2(0,1);
-    vec4 l = texelFetch(source, p-x, 0), r = texelFetch(source, p+x, 0);
-    vec4 t = texelFetch(source, p+y, 0), b = texelFetch(source, p-y, 0);
+    vec4 l = texelFetch(image_tex, p-x, 0), r = texelFetch(image_tex, p+x, 0);
+    vec4 t = texelFetch(image_tex, p+y, 0), b = texelFetch(image_tex, p-y, 0);
     if (all(equal(vec4(tag(c)), vec4(tag(l),tag(r),tag(t),tag(b))))) return;
-    float lt = tag(texelFetch(source, p-x+y, 0)), rt = tag(texelFetch(source, p+x+y, 0));
-    float lb = tag(texelFetch(source, p-x-y, 0)), rb = tag(texelFetch(source, p+x-y, 0));
+    float lt = tag(texelFetch(image_tex, p-x+y, 0)), rt = tag(texelFetch(image_tex, p+x+y, 0));
+    float lb = tag(texelFetch(image_tex, p-x-y, 0)), rb = tag(texelFetch(image_tex, p+x-y, 0));
     color += delta(c,l,t,b,lt,lb) + delta(c,r,t,b,rt,rb)
            + delta(c,t,l,r,lt,rt) + delta(c,b,l,r,lb,rb);
-}
-void over(sampler2D source, int which, inout vec4 prior) {
-    read_layer(source, which);
-    prior = color + prior*(1.0-color.a);
-}
-void main() {
-    read_layer(image_tex, method);
-    if (prior_mask == 0) return;
-    vec4 next = color, prior = vec4(0);
-    if ((prior_mask & 1)!=0) over(before0, prior_filter, prior);
-    if ((prior_mask & 2)!=0) over(before1, prior_filter*2, prior);
-    if ((prior_mask & 4)!=0) over(before2, prior_filter*2, prior);
-    if ((prior_mask & 8)!=0) over(before3, prior_filter*2, prior);
-    color = mix(prior, next, transition);
 }";
 
 /// Programs that draw the moved vertices: all joints seen, and with joints missing. `signal` adds the own light

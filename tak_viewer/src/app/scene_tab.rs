@@ -48,13 +48,13 @@ impl OrbitFrame {
 }
 
 /// Lines from markers to the body surface. They belong to the turning scene, and stay away while
-/// the anatomy picture is not on screen.
+/// the anatomy picture is not on screen or far behind this frame.
 #[allow(clippy::too_many_arguments)]
-fn draw_marker_gaps(driver: Option<&crate::anatomy::driver::Driver>, v: &View, opts: &scene::SceneOptions,
+pub(super) fn draw_marker_gaps(driver: Option<&crate::anatomy::driver::Driver>, v: &View, opts: &scene::SceneOptions,
     frame: i64, follow: Option<tak_core::geom::Vec3>, rect: egui::Rect, export: bool, painter: &egui::Painter) {
     if !opts.anatomy || !opts.anatomy_display.gap_lines || !v.anatomy.as_ref().is_some_and(|scene| {
         scene.frame.layer_visible.iter().any(|&layer| layer) && scene.frame_index == frame
-            && (export || scene.status().shown)
+            && (export || scene.status().near())
     }) { return; }
     let Some(driver) = driver else { return };
     let mut camera = v.cam;

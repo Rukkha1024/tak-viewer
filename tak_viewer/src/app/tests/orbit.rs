@@ -88,6 +88,34 @@ fn marker_gap_lines_turn_with_the_view() {
 }
 
 #[test]
+fn marker_gap_lines_stay_away_from_a_body_far_behind() {
+    let ctx = egui::Context::default();
+    let mut app = two_views(&ctx);
+    app.settings.scene.anatomy = true;
+    for state in &mut app.marker_ui { state.pattern_painted_file = None; }
+    frame_with(&ctx, &mut app, vec![]);
+    let v = &mut app.views[0];
+    let (frame, rect) = (v.pb.frame, v.scene_rect);
+    let marker = v.data.as_ref().unwrap().markers[0].position(frame).unwrap();
+    let above = |m: f64| [marker.x as f64, marker.y as f64 + m, marker.z as f64];
+    let scene = crate::anatomy::SceneFrame::sample(v.file_id, frame);
+    app.anatomy.driver = Some(crate::anatomy::driver::Driver::with_lines(v, vec![tak_core::anatomy::gap::Line {
+        name: "M".into(), marker: above(0.), surface: above(0.2), usual_end: above(0.1),
+    }]));
+    v.anatomy = Some(scene);
+    let lines = [0., 100., 110., 500.].map(|age_ms| {
+        app.views[0].anatomy.as_ref().unwrap().show_late(age_ms);
+        let out = ctx.run(egui::RawInput { screen_rect: Some(ctx.screen_rect()), ..Default::default() }, |ctx| {
+            crate::app::scene_tab::draw_marker_gaps(app.anatomy.driver.as_ref(), &app.views[0], &app.settings.scene,
+                frame, None, rect, false, &ctx.layer_painter(egui::LayerId::background()));
+        });
+        out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. }
+            if stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(234, 163, 56)))).count()
+    });
+    assert_eq!(lines, [1, 1, 0, 0]);
+}
+
+#[test]
 fn playback_can_start_during_an_orbit() {
     let ctx = egui::Context::default();
     let mut app = two_views(&ctx);

@@ -519,6 +519,8 @@ mod bench {
         }
         let paths: Vec<_> = args.iter().map(|s| crate::storage::workspace::resolve_path(s)).collect();
         let ctx = egui::Context::default();
+        #[cfg(windows)]
+        device_started(&ctx, &gl.gl);
         let mut app = crate::app::TakViewerApp::build(&ctx, None, vec![], None, None);
         app.set_command_run();
         let clock = Instant::now();
@@ -602,6 +604,8 @@ mod bench {
         let zooms = matches!(action, "zoom" | "zoomplay");
         let window = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32) / scale);
         let ctx = egui::Context::default();
+        #[cfg(windows)]
+        device_started(&ctx, &gl.gl);
         let mut app = crate::app::TakViewerApp::build(&ctx, None, vec![], None, None);
         app.set_command_run();
         let clock = Instant::now();
@@ -655,7 +659,7 @@ mod bench {
             let (_,_,status) = app.bench_anatomy_frame()?;
             if enabled && (join || phase == "ready" || phase == "first") {
                 let now = ms_since(start);
-                visible.push((now, status.shown, status.direct, app.bench_frame_index()));
+                visible.push((now, status, app.bench_frame_index()));
                 if status.shown && shown.is_none() {
                     shown = Some(now);
                     if phase == "play-now" { app.bench_anatomy_play(true, clock.elapsed().as_secs_f64()); }
@@ -822,6 +826,8 @@ mod bench {
         use std::time::Duration;
         let window = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32) / scale);
         let ctx = egui::Context::default();
+        #[cfg(windows)]
+        device_started(&ctx, &gl.gl);
         let mut app = crate::app::TakViewerApp::build(&ctx, None, vec![], None, None);
         app.set_command_run();
         let clock = Instant::now();
@@ -980,10 +986,6 @@ mod bench {
         let app = matches!(args[0].as_str(), "app" | "stress" | "view" | "long" | "seek");
         let (size, scale) = window_size(std::env::var("TAK_ANATOMY_PROBE_SIZE").ok().filter(|_| app).as_deref())?;
         let mut gl = offscreen::Context::new(size)?;
-        #[cfg(windows)]
-        if app || args[0] == "drag" {
-            device_started();
-        }
         // SAFETY: `gl` was just made and is current.
         let device = unsafe { gl.gl.get_parameter_string(glow::RENDERER) };
         // SAFETY: as above.

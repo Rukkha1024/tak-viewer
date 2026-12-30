@@ -31,23 +31,10 @@ fn previous_and_current_methods_are_balanced_per_pass() {
 
 pub(super) fn run(out: &Path, args: &[String]) -> Result<(), String> {
     if !(2..=3).contains(&args.len()) {
-        return Err("paired STATIC TAKE [drag|play|both|rule]".into());
+        return Err("paired STATIC TAKE [drag|play|both]".into());
     }
     let actions = ["drag", "play", "both"];
-    if args.get(2).is_some_and(|v| v == "rule") {
-        // Independent GL contexts, startup caches and process clocks.
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        for n in 1..=5 {
-            let status = std::process::Command::new(&exe)
-                .args(["--headless", "--anatomy-probe"]).arg(out.join(format!("start{n}")))
-                .arg("paired").args(&args[..2]).arg("trial")
-                .status().map_err(|e| e.to_string())?;
-            if !status.success() { return Err(format!("start {n} failed ({status})")); }
-        }
-        return Ok(());
-    }
-    let quick = args.get(2).is_some_and(|v| v == "trial");
-    if !quick && args.get(2).is_some_and(|v| !actions.contains(&v.as_str())) {
+    if args.get(2).is_some_and(|v| !actions.contains(&v.as_str())) {
         return Err("Unknown motion".into());
     }
     let paths = args[..2]
@@ -57,13 +44,11 @@ pub(super) fn run(out: &Path, args: &[String]) -> Result<(), String> {
     #[cfg(any(windows, target_os = "macos"))]
     DIRECT.store(true, Ordering::Relaxed);
     for size in [[1600, 960], [3440, 1440]] {
-        if quick && size[0] != 1600 { continue; }
         let mut gl = offscreen::Context::new(size)?;
         let device = unsafe { gl.gl.get_parameter_string(glow::RENDERER) };
         println!("paired {device} {size:?}");
         let window = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32));
         for panes in [1, 4] {
-            if quick && panes != 1 { continue; }
             for mode in ["solid", "xray"] {
                 let ctx = egui::Context::default();
                 let mut app = paired_app(&ctx);
@@ -123,46 +108,6 @@ pub(super) fn run(out: &Path, args: &[String]) -> Result<(), String> {
                 }
                 let (rect, camera, _) = app.bench_anatomy_frame()?;
                 let from = rect.center();
-                // Same calibration as the live worker. Do not use the forced diagnostic arm.
-                if mode == "solid" && cfg!(any(windows, target_os="macos")) {
-                    let view = camera.view(rect);
-                    let close = View { focal_px: view.focal_px * 3., ..view };
-                    let projections = [view, close].map(|v| Projection::new(&v, rect));
-                    let pane = [rect.width(),rect.height()].map(|v|v.round() as usize);
-                    let scene = app.bench_body().ok_or("missing pose")?;
-                    let model = &scene.renderer.model;
-                    PROBE_SAMPLES.store(0, Ordering::Relaxed);
-                    // SAFETY: all trial objects are local to this private context.
-                    let (costs, mut result) = unsafe {
-                        let mut trial = gpu::Gpu::new(&gl.gl, model, gpu::Stage::Complete)?;
-                        let data = trial.calibrate(&gl.gl,model,scene.frame.clone(),projections,pane,None,||false);
-                        trial.destroy(&gl.gl);
-                        data.unwrap()
-                    };
-                    PROBE_SAMPLES.store(1, Ordering::Relaxed);
-                    // Exercise full redraws, even when the frame cursor has not advanced.
-                    let mut frames = Vec::new();
-                    for i in 0..(gpu::budget::FRAMES + 8) {
-                        time += 0.01;
-                        let mut cam = camera;
-                        cam.orbit((i%2) as f32 * 2.,0.);
-                        app.bench_camera(cam);
-                        FRESH.store(false, Ordering::Relaxed);
-                        let (ms, _) = draw(&mut gl, &mut app, vec![], time);
-                        if i>=8 {
-                            if !FRESH.load(Ordering::Relaxed) { return Err("cached plain frame".into()); }
-                            frames.push(ms);
-                        }
-                    }
-                    let complete = frames.iter().sum::<f64>() / frames.len() as f64;
-                    result["complete_ms"]=json!(complete);
-                    let plan = costs.each_ref().map(|b| b.choose(complete));
-                    result["choice"]=json!(plan);
-                    result["modes"]=json!(["Solid","Xray"]);
-                    println!("choice {} {} {plan:?} {complete:.3}",size[0],panes);
-                    std::fs::write(out.join(format!("choice-{}-{panes}.json",size[0])),result.to_string())
-                        .map_err(|e|e.to_string())?;
-                }
                 let button = |pos, pressed| Event::PointerButton {
                     pos,
                     pressed,
@@ -170,16 +115,15 @@ pub(super) fn run(out: &Path, args: &[String]) -> Result<(), String> {
                     modifiers: Default::default(),
                 };
                 for action in actions {
-                    if !quick && args.get(2).is_some_and(|s| s != action) {
+                    if args.get(2).is_some_and(|s| s != action) {
                         continue;
                     }
                     let turns = action != "play";
                     let plays = action != "drag";
                     for candidate in [2u8, 4, 8] {
-                        if quick && candidate == 8 { continue; }
                         let mut pairs = vec![];
                         let mut actual = candidate;
-                        for pair in 0..if quick {8} else {18} {
+                        for pair in 0..18 {
                             let mut blocks = vec![];
                             for count in if pair % 2 == 0 {
                                 [1, candidate]

@@ -177,10 +177,6 @@ impl TakViewerApp {
 
     pub(crate) fn bench_frame_index(&self) -> i64 { self.view().pb.frame }
 
-    pub(crate) fn bench_body(&self) -> Option<&crate::anatomy::SceneFrame> {
-        self.view().anatomy.as_ref()
-    }
-
     pub(crate) fn bench_camera(&mut self, cam: Camera) {
         self.views[self.active].cam = cam;
     }

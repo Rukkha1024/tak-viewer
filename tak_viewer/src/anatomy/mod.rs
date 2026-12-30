@@ -28,14 +28,9 @@ pub enum Mode {
     Xray,
 }
 
-// Keep the three Windows motion decisions independent. The isolated probe can
-// still request specific sample counts. Stationary pictures use rest_samples.
-#[cfg(windows)]
-const PLAYBACK_HANDOFF: bool = true;
-#[cfg(windows)]
-const PLAIN_FOUR_XRAY: bool = false;
 const LIGHT_CPU_MOTION: bool = cfg!(windows);
 
+/// The isolated probe can request a sample count. 0 leaves the normal ones.
 static PROBE_SAMPLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn samples(normal: u8) -> u8 {
     match PROBE_SAMPLES.load(Ordering::Relaxed) {
@@ -262,7 +257,10 @@ pub struct Renderer {
     picker: cpu::Picker,
     contacts: std::sync::OnceLock<Vec<Vec<usize>>>,
     #[cfg(windows)]
-    trial: Mutex<gpu::Trial>,
+    join: Mutex<gpu::Join>,
+    /// The first try to get the card, or the refusal before a later one.
+    #[cfg(windows)]
+    asked: Mutex<Option<std::time::Instant>>,
     // Only the UI touches the front. The worker never acquires this mutex.
     front: Mutex<Option<cpu::Front>>,
     four_views: AtomicBool,
@@ -316,11 +314,10 @@ impl SceneFrame {
     }
 
     #[cfg(windows)]
-    pub(crate) fn measure_device(&self, ctx: &egui::Context, view: View, rect: Rect, start: std::time::Instant,
-        four_views: bool) {
+    pub(crate) fn join_card(&self, ctx: &egui::Context, view: View, rect: Rect, four_views: bool) {
         if !probe::DIRECT.load(Ordering::Relaxed) {
             self.renderer.four_views.store(four_views, Ordering::Relaxed);
-            gpu::Trial::measure(&self.renderer,ctx,&self.frame,view,rect,start);
+            gpu::Join::go_on(&self.renderer, ctx, &self.frame, view, rect);
         }
     }
 
@@ -345,25 +342,34 @@ impl SceneFrame {
             return true;
         }
         #[cfg(windows)]
+        let mut hold = false;
+        #[cfg(windows)]
         if !export && !cpu_capture(painter.ctx()) {
-            let ppp = painter.ctx().pixels_per_point();
-            let size = [(rect.max.x*ppp).round() as i32 - (rect.min.x*ppp).round() as i32,
-                        (rect.max.y*ppp).round() as i32 - (rect.min.y*ppp).round() as i32];
-            let ready = self.renderer.gpu.try_lock().is_ok_and(|mut g| g.as_mut().is_some_and(|g| {
-                let ready = g.ready_for(size, moving) && g.can_draw(&self.frame);
-                g.plain_xray = PLAIN_FOUR_XRAY && self.renderer.four_views.load(Ordering::Relaxed);
-                g.interaction(moving || !ready);
-                ready
-            }));
-            let held = PLAYBACK_HANDOFF && moving && painter.ctx().input(|i| i.pointer.any_down());
-            if front.use_native(ready, moving && (!PLAYBACK_HANDOFF || held))
-                && front.direct(self.frame_index, frame, rate, moving) {
+            let (ready, card) = match &mut *lock(&self.renderer.gpu) {
+                Some(g) => {
+                    g.rest(moving);
+                    let able = g.can_draw(&self.frame);
+                    hold = able && front.status.direct && front.status.shown;
+                    (g.ready_for(moving) && able, g.moves() && able)
+                }
+                None => (false, gpu::Join::expected(&self.renderer, painter.ctx())),
+            };
+            if ready && front.direct(self.frame_index, frame, rate, moving) {
                 front.status.exact = false;
                 self.renderer.paint_layer(painter, &self.frame, view, rect, !moving);
                 return true;
             }
+            front.bridging = card;
         }
-        front.draw(self, painter, view, rect, frame, rate, revision, moving, export)
+        let drawn = front.draw(self, painter, view, rect, frame, rate, revision, moving, export);
+        // The card hands over. Its picture stays until the other painter has one.
+        #[cfg(windows)]
+        if !drawn && hold && front.hold(self.frame_index, frame, rate, moving) {
+            front.status.exact = false;
+            self.renderer.paint_layer(painter, &self.frame, view, rect, !moving);
+            return true;
+        }
+        drawn
     }
 
     pub(crate) fn painter_stopped(&self) -> bool {
@@ -380,13 +386,32 @@ impl SceneFrame {
         }
     }
 
+    /// As if a picture of an earlier pose were on screen.
+    #[cfg(test)]
+    pub(crate) fn show_late(&self, age_ms: f64) {
+        let mut slot = self.renderer.front.lock().unwrap();
+        let front = slot.get_or_insert_with(|| cpu::Front::new(self.renderer.model.clone()));
+        front.status = Status::default();
+        (front.status.shown, front.status.age_ms) = (true, age_ms);
+    }
+
     pub(crate) fn status(&self) -> Status {
         self.renderer.front.try_lock().ok().and_then(|f| f.as_ref().map(|p| p.status)).unwrap_or_default()
     }
 }
 
+/// A crash that poisoned a lock leaves whole objects behind.
+fn lock<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 static RETIRED: Mutex<Vec<gpu::Gpu>> = Mutex::new(Vec::new());
 static RETIRE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn retire(gpu: gpu::Gpu) {
+    lock(&RETIRED).push(gpu);
+    RETIRE_PENDING.store(true, Ordering::Release);
+}
 
 impl Drop for Renderer {
     /// This also runs while a crash takes the window down. A second panic would then end the program on the
@@ -394,8 +419,7 @@ impl Drop for Renderer {
     /// their contents are only handed on. The graphics objects still wait for their own context.
     fn drop(&mut self) {
         if let Some(gpu) = self.gpu.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
-            RETIRED.lock().unwrap_or_else(PoisonError::into_inner).push(gpu);
-            RETIRE_PENDING.store(true, Ordering::Release);
+            retire(gpu);
             if let Some(ctx) = self.repaint.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
                 ctx.request_repaint();
             }
@@ -474,7 +498,9 @@ impl Renderer {
             picker: cpu::Picker::new(&model),
             contacts: Default::default(),
             #[cfg(windows)]
-            trial: Mutex::new(gpu::Trial::default()),
+            join: Mutex::default(),
+            #[cfg(windows)]
+            asked: Mutex::default(),
             front: Mutex::new(None),
             four_views: AtomicBool::new(false),
             stage: gpu::Stage::Complete,
@@ -485,7 +511,7 @@ impl Renderer {
             repaint: Mutex::new(None),
             timings,
         });
-        // The plain GPU trial needs geometry and pose only. Scene publication
+        // The graphics card needs geometry and pose only. Scene publication
         // still waits here for the table used by hide and selection.
         start_device(&renderer);
         renderer.contacts.get_or_init(|| rest_contacts(&renderer.model));
@@ -559,18 +585,22 @@ impl Renderer {
             rect,
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
+                #[cfg(windows)]
+                let size = info.viewport_in_pixels();
                 // A crash inside `gpu.paint` leaves whole objects, at worst one target fewer.
                 let mut gpu = renderer.gpu.lock().unwrap_or_else(PoisonError::into_inner);
                 // The old names cannot be drawn or freed on another context.
                 // Let the next frame use the worker while the new context is tested.
                 if gpu.as_ref().is_some_and(|g| !g.belongs_to(gl)) {
-                    RETIRED.lock().unwrap_or_else(PoisonError::into_inner).push(gpu.take().unwrap());
-                    RETIRE_PENDING.store(true, Ordering::Release);
+                    retire(gpu.take().unwrap());
                     if let Ok(mut front) = renderer.front.try_lock() {
                         if let Some(f) = front.as_mut() { f.status = Status::default(); }
                     }
                     #[cfg(windows)]
-                    if let Ok(mut t) = renderer.trial.try_lock() { *t = gpu::Trial::default(); }
+                    {
+                        *lock(&renderer.join) = gpu::Join::default();
+                        *lock(&renderer.asked) = None;
+                    }
                     if let Some(ctx) = renderer.repaint.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                         ctx.request_repaint();
                     }
@@ -594,12 +624,18 @@ impl Renderer {
                 }
                 if let Some(gpu) = gpu.as_mut() {
                     // SAFETY: as above. All panes of a window share its one context.
-                    unsafe { gpu.paint(gl, &renderer.model, &frame, projection, info, multisample, timing.as_mut()) };
+                    unsafe {
+                        let timed = !multisample && gpu.start_clock(gl);
+                        gpu.paint(gl, &renderer.model, &frame, projection, info, multisample, timing.as_mut());
+                        if timed { gpu.stop_clock(gl); }
+                    }
                     if let Ok(mut slot) = renderer.front.try_lock() {
                         if let Some(front) = slot.as_mut().filter(|p| p.status.direct) {
                             front.status.shown = gpu.presented.is_some();
+                            front.status.samples = gpu.presented.unwrap_or(0);
+                            // Four where the driver gives no eight.
                             front.status.exact = multisample && front.status.age_frames == 0
-                                && gpu.presented == Some(gpu.rest_samples(frame.mode)) && gpu.refine_after().is_none();
+                                && gpu.presented >= Some(gpu.rest_samples().min(4)) && gpu.refine_after().is_none();
                         }
                     }
                     // The device just turned out to lack the program. The next picture comes from the processor.
@@ -609,6 +645,13 @@ impl Renderer {
                             ctx.request_repaint_after(delay);
                         }
                     }
+                }
+                // SAFETY: as above.
+                #[cfg(windows)]
+                if size.width_px > 0 && size.height_px > 0 && gpu.as_ref().is_some_and(|g| unsafe { g.failed(gl, &frame) }) {
+                    retire(gpu.take().unwrap());
+                    *lock(&renderer.join) = gpu::Join::Refused(std::time::Instant::now());
+                    if let Some(ctx) = lock(&renderer.repaint).as_ref() { ctx.request_repaint(); }
                 }
                 if let (Some(timings), Some(timing)) = (&renderer.timings, timing) {
                     timings.lock().unwrap().push(timing);

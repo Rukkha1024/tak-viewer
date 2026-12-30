@@ -1,360 +1,311 @@
-//! One set of paired body measurements, evaluated against complete plain frames.
+//! When a graphics card is lastingly too slow for the moving body. Only its own clock counts.
+#[cfg(all(test, windows))]
 use super::*;
 
-#[derive(Clone, Debug, Default)]
-pub(in crate::anatomy) struct Budget {
-    pub worst: [f64; 4],
-    pub extra: [f64; 4],
-}
+/// The longest card time of the body. The rest of the app needs 2 to 4 ms, so a frame stays within 16 ms.
+const BODY_MS: f64 = 8.;
+/// So many timed pictures in a row, all too long.
+const ROW: u8 = 60;
 
-pub(super) const METHODS: [u8; 4] = [1, 2, 4, 8];
-pub(in crate::anatomy) const FRAMES: usize = 96;
+/// After the last step down, before a rest gives the card its first samples back.
+#[cfg(windows)]
+pub(super) const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
-// Trim one tenth at each tail. For differences, trim *after* pairing.
-pub(super) fn robust(mut values: Vec<f64>) -> f64 {
-    if values.is_empty() || values.iter().any(|x| !x.is_finite()) { return f64::INFINITY; }
-    values.sort_by(f64::total_cmp);
-    let cut = values.len() / 10;
-    let inner = &values[cut..values.len()-cut];
-    inner.iter().sum::<f64>() / inner.len() as f64
-}
+/// The too long pictures in a row of one motion. A resting card runs slowly at first, so a rest starts anew.
+#[derive(Default)]
+pub(super) struct Pace(u8);
 
-impl Budget {
-    pub fn include(&mut self, blocks: &[[f64; 4]]) -> ([f64; 4], [f64; 4]) {
-        let means = std::array::from_fn(|j| robust(blocks.iter().map(|x| x[j]).collect()));
-        let extra = std::array::from_fn(|j| robust(blocks.iter().map(|x| x[j]-x[0]).collect()));
-        for i in 0..METHODS.len() {
-            self.worst[i] = self.worst[i].max(means[i]);
-            self.extra[i] = self.extra[i].max(extra[i]);
-        }
-        (means, extra)
-    }
-
-    pub fn choose(&self, complete: f64) -> u8 {
-        if !(self.worst[0] > 0. && self.worst[0] <= SAME_FRAME_MS) { return 0; }
-        for i in (0..METHODS.len()).rev() {
-            if self.worst[i] > 0. && self.worst[i] <= SAME_FRAME_MS && (i == 0 ||
-                (complete.is_finite() && self.extra[i] * 10. < complete)) {
-                return METHODS[i];
-            }
-        }
-        0
-    }
-}
-
-pub(super) fn cost(budgets: &[Budget; 2], plan: [u8; 2]) -> f64 {
-    budgets.iter().zip(plan).map(|(b, n)| {
-        METHODS.iter().position(|&m| m == n).map_or(f64::INFINITY, |i| b.worst[i])
-    }).fold(0., f64::max)
-}
-
-#[cfg(test)]
-pub(in crate::anatomy) fn same_frame(times: [f64;3]) -> u8 {
-    let mut b=Budget::default();
-    b.include(&[[times[0], times[1], times[2], f64::INFINITY]]);
-    b.choose(times[0])
-}
-
-#[test]
-fn paired_limit_uses_whole_frame_and_slowest_case() {
-    let mut b = Budget::default();
-    let mut v = vec![[1.,1.375,1.375, f64::INFINITY]; 36];
-    v[4][2] += 100.;
-    v[7][0] += 80.;
-    b.include(&v);
-    assert_eq!(b.choose(4.),4);
-    assert_eq!(b.choose(3.75),1);
-    assert_eq!(b.choose(3.7),1);
-    b.include(&[[1.,1.2,1.5,9.];24]);
-    assert_eq!(b.choose(4.),2);
-    assert_eq!(cost(&[b.clone(), b.clone()], [1, 2]), 1.375);
-    b.include(&[[2.,2.5,2.6,9.];24]);
-    assert_eq!(b.choose(4.),1);
-    b.include(&[[7.9,8.1,8.2,9.];24]);
-    assert_eq!(b.choose(12.),1);
-    b.include(&[[8.1,8.2,8.3,9.];24]);
-    assert_eq!(b.choose(12.),0);
-}
-
-#[test]
-fn prefer_real_samples_within_both_limits() {
-    let mut b = Budget::default();
-    b.include(&[[1., 1.01, 1.25, 1.375]]);
-    assert_eq!(b.choose(4.), 8);
-    assert_eq!(b.choose(3.75), 4);
-    assert_eq!(b.choose(2.5), 2);
-    assert_eq!(b.choose(f64::NAN), 1);
-    b.include(&[[7.9, 7.91, 8., 8.01]]);
-    assert_eq!(b.choose(5.), 4);
-}
-
-#[cfg(any(windows, test))]
-impl Gpu {
-    // Only this short trial stands between the first pose and direct painting.
-    // SAFETY: the caller owns the private, current preparation context.
-    pub(super) unsafe fn startup_cost(&mut self, gl: &glow::Context, model: &Model,
-        frame: &mut Frame, views: [Projection; 2], size: [usize; 2], cancelled: impl Fn() -> bool) -> Option<f64> {
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
-        let mut times = Vec::new();
-        frame.layer_visible = [true; 4];
-        for (i, mode) in [Mode::Solid, Mode::Xray].into_iter().enumerate() {
-            frame.mode = mode;
-            for view in views {
-                let mut group = Vec::new();
-                for pass in 0..4 {
-                    if cancelled() { return None; }
-                    frame.pose = Arc::new((*frame.pose).clone());
-                    if let Some((_, t)) = self.targets.first_mut() {
-                        t.picture = None;
-                        t.motion = Motion::default();
-                    }
-                    let info = PaintCallbackInfo { viewport: rect, clip_rect: rect,
-                        pixels_per_point: 1., screen_size_px: size.map(|n| n as u32) };
-                    let start = Instant::now();
-                    self.paint(gl, model, frame, view, info, false, None);
-                    gl.finish();
-                    if pass > 0 { group.push(ms_since(start)); }
-                    if gl.get_error() != glow::NO_ERROR || self.presented != Some(self.motion_samples[i]) {
-                        return None;
-                    }
-                }
-                times.push(group);
-            }
-        }
-        frame_cost(&times)
-    }
-
-    pub(in crate::anatomy) fn interaction(&mut self, moving: bool) {
-        if let Some(a) = &mut self.admission { a.interaction(moving); }
-    }
-}
-
-#[cfg(any(windows, test))]
-type Reply = Arc<std::sync::OnceLock<Option<[Budget; 2]>>>;
-
-#[cfg(any(windows, test))]
-pub(super) struct Admission {
-    pub choice: Arc<std::sync::OnceLock<[u8; 2]>>,
-    pub budget: [Budget; 2],
-    pub frames: Vec<f64>,
-    pub fresh: bool,
-    pub query: Option<(glow::Query, f64)>,
-    pub started: Instant,
-    pub attempts: usize,
-    input: Option<(Frame, [Projection; 2], [usize; 2])>,
-    moving: bool,
-    running: Option<Reply>,
-    trials: u8,
-}
-
-#[cfg(any(windows, test))]
-impl Admission {
-    pub(super) fn new(choice: Arc<std::sync::OnceLock<[u8; 2]>>, cost: f64, frame: Frame,
-                      views: [Projection; 2], size: [usize; 2]) -> Self {
-        let fallback = Budget { worst: [cost; 4], extra: [0.; 4] };
-        Self { choice, budget: [fallback.clone(), fallback], frames: Vec::with_capacity(FRAMES),
-            fresh: false, query: None, started: Instant::now(), attempts: 0,
-            input: Some((frame, views, size)), moving: false, running: None, trials: 0 }
-    }
-
-    pub(super) fn recording(&self) -> bool {
-        !self.moving && self.frames.len() < FRAMES && self.choice.get().is_none()
-    }
-
-    fn interaction(&mut self, moving: bool) {
-        if moving != self.moving {
-            self.moving = moving;
-            self.fresh = false;
-            self.running = None; // The worker checks ownership before each draw.
-            if !moving { self.started = Instant::now(); }
-        }
-    }
-
-    fn finish_at_rest(&mut self, renderer: &Arc<Renderer>, ctx: &egui::Context) {
-        if let Some(reply) = &self.running {
-            if let Some(result) = reply.get() {
-                if let Some(costs) = result {
-                    let full = self.frames.iter().sum::<f64>() / self.frames.len() as f64;
-                    let plan = costs.each_ref().map(|b| b.choose(full));
-                    if !plan.contains(&0) {
-                        self.budget = costs.clone();
-                        let _ = self.choice.set(plan);
-                    }
-                }
-                let _ = self.choice.set([1; 2]);
-            } else if self.started.elapsed() >= Duration::from_secs(2) {
-                self.running = None;
-                let _ = self.choice.set([1; 2]);
-            }
-            return;
-        }
-        if self.trials >= 2 {
-            let _ = self.choice.set([1; 2]);
-            return;
-        }
-        let Some((frame, views, size)) = self.input.clone() else { return };
-        self.trials += 1;
-        let start = Instant::now();
-        self.started = start;
-        let reply: Reply = Arc::default();
-        self.running = Some(reply.clone());
-        let model = renderer.model.clone();
-        let wake = ctx.clone();
-        let job = Box::new(move || {
-            let cancelled = || Arc::strong_count(&reply) == 1 || start.elapsed() >= Duration::from_secs(2);
-            let measure = || {
-                if cancelled() { return None; }
-                let device = offscreen::Context::new(size).ok()?;
-                let gl = &device.gl;
-                // SAFETY: separate programs, targets and private current context on the device thread.
-                unsafe {
-                    let mut trial = Gpu::new(gl, &model, Stage::Complete).ok()?;
-                    let result = trial.calibrate(gl, &model, frame, views, size, None, || {
-                        std::thread::yield_now();
-                        cancelled()
-                    });
-                    trial.destroy(gl);
-                    result.map(|v| v.0)
-                }
-            };
-            let _ = reply.set(measure());
-            wake.request_repaint();
-        });
-        if !DEVICE.get().is_some_and(|thread| thread.offer(job)) {
-            let _ = self.choice.set([1; 2]);
-        }
-        ctx.request_repaint_after(Duration::from_secs(2));
-    }
-
-    fn attempt(&mut self, now: Instant) -> bool {
-        if now.duration_since(self.started) >= Duration::from_secs(2) || self.attempts >= 2 * FRAMES {
-            let _ = self.choice.set([1; 2]);
-        }
-        self.attempts += 1;
-        self.choice.get().is_none()
-    }
-
-    pub(super) fn settled(&self, at_rest: bool) -> Option<[u8; 2]> {
-        if at_rest { self.choice.get().copied() } else { None }
+impl Pace {
+    /// One quick picture proves that the card can do it. The middle time does not: the card's clock also runs
+    /// while a busy processor is late with the next commands.
+    pub fn too_slow(&mut self, ms: f64) -> bool {
+        self.0 = if ms > BODY_MS { self.0 + 1 } else { 0 };
+        let slow = self.0 == ROW;
+        if slow { self.0 = 0; }
+        slow
     }
 }
 
 #[test]
-fn startup_measures_plain_before_asking_for_smoothing() {
-    let (renderer, mut frame) = super::super::tests::crossing();
-    let ctx = offscreen::Context::new([64,64]).unwrap();
-    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.,64.));
-    let view = Projection::new(&crate::model::camera::Camera::default().view(rect), rect);
-    let count = std::cell::Cell::new(0);
-    // SAFETY: a single private context owns the test objects through destruction.
-    unsafe {
-        let mut gpu = Gpu::new(&ctx.gl, &renderer.model, Stage::Complete).unwrap();
-        gpu.motion_samples = [1; 2];
-        let _ = gpu.startup_cost(&ctx.gl, &renderer.model, &mut frame, [view;2], [64;2], || {
-            count.set(count.get()+1);
-            false
-        });
-        assert_eq!(count.get(), 16);
-        assert_eq!(gpu.presented, Some(1));
-        assert!(gpu.targets[0].1.multi.is_none());
-        gpu.destroy(&ctx.gl);
-    }
-}
-
-#[test]
-fn bounded_even_without_a_fresh_paint_or_query_result() {
-    let start = Instant::now();
-    let trial = || Admission {
-        choice: Arc::default(), budget: Default::default(), frames: vec![],
-        query: None, fresh: false, started: start, attempts: 0,
-        input: None, moving: false, running: None, trials: 0,
+fn only_a_lastingly_slow_card_steps_down() {
+    let steps = |times: &mut dyn Iterator<Item = f64>| {
+        let mut pace = Pace::default();
+        times.filter(|&ms| pace.too_slow(ms)).count()
     };
-    let mut unavailable = trial();
-    for _ in 0..2 * FRAMES { assert!(unavailable.attempt(start)); }
-    assert!(!unavailable.attempt(start));
-    assert_eq!(unavailable.settled(true), Some([1, 1]));
-    let mut hidden = trial();
-    assert!(!hidden.attempt(start + Duration::from_secs(2)));
-    assert_eq!(hidden.settled(false), None);
-    assert_eq!(hidden.settled(true), Some([1, 1]));
-    let mut drag = trial();
-    drag.running = Some(Arc::default());
-    let worker = drag.running.as_ref().unwrap().clone();
-    drag.interaction(true);
-    assert!(!drag.recording());
-    assert_eq!(Arc::strong_count(&worker), 1);
-    drag.interaction(false);
-    assert!(drag.recording());
-    drag.choice.set([8, 4]).unwrap();
-    assert!(!drag.attempt(start));
-    assert_eq!(drag.settled(false), None);
-    assert_eq!(drag.settled(true), Some([8, 4]));
+    let row = usize::from(ROW);
+    // The first pictures after a rest, then the card is awake.
+    assert_eq!(steps(&mut std::iter::repeat_n(50., row - 1).chain(std::iter::repeat_n(1., row))), 0);
+    // A busy processor: most answers are late, some show what the card can do.
+    assert_eq!(steps(&mut (0..20 * row).map(|i| if i % 10 == 0 { 0.4 } else { 40. })), 0);
+    assert_eq!(steps(&mut std::iter::repeat_n(8., 20 * row)), 0);
+    // A slow card. One step a row, however slow.
+    assert_eq!(steps(&mut std::iter::repeat_n(8.1, 3 * row)), 3);
+    assert_eq!(steps(&mut std::iter::repeat_n(500., 3 * row)), 3);
 }
 
-// Callbacks surround the real window. Read a query only on a later paint.
-// The CPU prefix ends just before issuing the first draw commands.
-#[cfg(any(windows, test))]
-pub(super) fn observe(renderer: &Arc<Renderer>, ctx: &egui::Context, rect: Rect, start: Instant) {
-    let recording = Arc::new(AtomicBool::new(false));
-    let began = recording.clone();
-    let r = renderer.clone();
-    let wake = ctx.clone();
-    ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback {
-        rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| {
-            let Ok(mut slot) = r.gpu.try_lock() else { return };
-            let Some(gpu) = slot.as_mut().filter(|g| g.belongs_to(painter.gl())) else { return };
-            let Some(a) = gpu.admission.as_mut() else { return };
-            if a.moving { return; }
-            if a.frames.len() == FRAMES {
-                a.finish_at_rest(&r, &wake);
-                return;
-            }
-            let gl = painter.gl();
-            // SAFETY: both callbacks run with the window's context current.
-            unsafe {
-                if !a.attempt(Instant::now()) {
-                    if let Some((q, _)) = a.query.take() { gl.delete_query(q); }
-                    return;
-                }
-                if let Some((query, prefix)) = a.query {
-                    if gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) == 0 {
-                        wake.request_repaint();
-                        return;
-                    }
-                    let ns = gl.get_query_parameter_u32(query, glow::QUERY_RESULT);
-                    gl.delete_query(query);
-                    a.query = None;
-                    if ns == 0 {
-                        let _ = a.choice.set([1; 2]);
-                        wake.request_repaint();
-                        return;
-                    }
-                    if a.fresh { a.frames.push(prefix + f64::from(ns) / 1e6); }
-                }
-                if a.frames.len() == FRAMES {
-                    a.finish_at_rest(&r, &wake);
-                    return;
-                }
-                if let Ok(query) = gl.create_query() {
-                    a.fresh = false;
-                    a.query = Some((query, ms_since(start)));
-                    gl.begin_query(glow::TIME_ELAPSED, query);
-                    began.store(true, Ordering::Relaxed);
-                } else {
-                    let _ = a.choice.set([1; 2]);
-                }
-            }
-            wake.request_repaint();
-        })),
+/// A window with a body in it, painted as the app does.
+#[cfg(all(test, windows))]
+struct Window {
+    gl: offscreen::Context,
+    ctx: egui::Context,
+    scene: SceneFrame,
+    pane: egui::Vec2,
+    pass: usize,
+}
+
+#[cfg(all(test, windows))]
+impl Window {
+    fn new(size: usize, mode: Mode) -> Self {
+        let mut scene = SceneFrame::sample(1, 0);
+        scene.frame.mode = mode;
+        let ctx = egui::Context::default();
+        use_card(&ctx);
+        Self { gl: offscreen::Context::new([size; 2]).unwrap(), ctx, scene, pane: egui::Vec2::splat(size as f32), pass: 0 }
+    }
+
+    /// One pass. The camera turns a little when the body moves. `painted`: also give it to the card.
+    fn pass(&mut self, moving: bool, four_views: bool, painted: bool) -> Status {
+        let output = self.run(moving, four_views);
+        if painted { self.gl.draw(&self.ctx, output); }
+        std::thread::sleep(Duration::from_millis(1));
+        self.scene.status()
+    }
+
+    fn run(&mut self, moving: bool, four_views: bool) -> egui::FullOutput {
+        self.pass += usize::from(moving);
+        let rect = Rect::from_min_size(Pos2::ZERO, self.pane);
+        let mut camera = crate::model::camera::Camera::default();
+        camera.orbit((self.pass % 20) as f32, 0.);
+        let view = camera.view(rect);
+        let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+        let scene = &self.scene;
+        self.ctx.run(input, |ctx| {
+            scene.join_card(ctx, view, rect, four_views);
+            scene.paint_live(&ctx.layer_painter(egui::LayerId::background()), &view, rect, 0, 100., None, moving, false);
+            retire_gpu(ctx);
+        })
+    }
+
+    /// The mesh of the first picture from the other painter, in a window of four views.
+    fn painter_detail(&mut self, painted: bool) -> String {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed().as_secs() < 8, "no picture");
+            let status = self.pass(true, true, painted);
+            assert!(!status.direct);
+            if status.shown { return serde_json::to_value(status).unwrap()["detail"].as_str().unwrap().into(); }
+        }
+    }
+
+    fn join(&mut self) {
+        let start = Instant::now();
+        while !self.pass(true, false, true).direct {
+            assert!(start.elapsed().as_secs() < 60, "the direct picture was kept out");
+        }
+    }
+
+    /// The card's picture stays until the other painter has one. How soon depends on the test machine.
+    fn leave(&mut self, moving: bool) {
+        let start = Instant::now();
+        while self.pass(moving, false, true).direct {
+            assert!(start.elapsed().as_secs() < 60, "the other painter never took over");
+        }
+    }
+
+    fn gpu(&self, f: impl FnOnce(&mut Gpu)) { f(lock(&self.scene.renderer.gpu).as_mut().unwrap()); }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: the window's context is current.
+        if let Some(gpu) = lock(&self.scene.renderer.gpu).take() { unsafe { gpu.destroy(&self.gl.gl); } }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_slow_start_never_keeps_the_direct_picture_out_but_a_slow_card_steps_down() {
+    // The processor draws in tests, slowly in a pane of this size.
+    let mut window = Window::new(2400, Mode::Solid);
+    window.join();
+    let mut given = 0;
+    window.gpu(|g| given = g.motion_samples);
+    assert!(given >= 4);
+    // The clock answers. A quick answer empties the row, a slow one fills it. Which one depends on the test machine.
+    window.gpu(|g| g.pace = Pace(ROW - 1));
+    let (start, mut waiting) = (Instant::now(), true);
+    while waiting {
+        assert!(start.elapsed().as_secs() < 60, "no answer from the clock");
+        window.pass(true, false, true);
+        window.gpu(|g| waiting = g.pace.0 == ROW - 1);
+    }
+    // A rest starts the row again, also with the filter, where the other painter shows the rest.
+    for n in [2, given] {
+        window.gpu(|g| (g.motion_samples, g.pace) = (n, Pace(ROW - 1)));
+        window.pass(false, false, true);
+        window.gpu(|g| assert_eq!((g.pace.0, g.motion_samples), (0, n)));
+    }
+    // Lastingly slow: fewer samples, then the filter, then the other painter alone.
+    for next in [4, 2, 0].into_iter().filter(|&n| n < given) {
+        window.gpu(|g| {
+            (0..ROW).for_each(|_| g.answered(9.));
+            assert_eq!(g.motion_samples, next);
+        });
+        if next > 0 {
+            let status = window.pass(true, false, true);
+            assert!(status.direct && status.samples == next, "{status:?}");
+        }
+    }
+    window.leave(true);
+    window.leave(false);
+    // Another program may have kept the card busy. A rest gives the first samples back, a minute after the last step.
+    let stepped = |window: &Window, ago| window.gpu(|g| {
+        assert!(g.stepped.is_some());
+        g.stepped = Instant::now().checked_sub(ago);
     });
-    ctx.debug_painter().add(egui::PaintCallback {
-        rect,
-        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| {
-            if recording.swap(false, Ordering::Relaxed) {
-                // SAFETY: end the query begun on the same window above.
-                unsafe { painter.gl().end_query(glow::TIME_ELAPSED); }
-            }
-        })),
+    let now = |window: &Window| { let mut n = 0; window.gpu(|g| n = g.motion_samples); n };
+    window.pass(false, false, true);
+    window.leave(true);
+    stepped(&window, AGAIN);
+    assert!(!window.pass(true, false, true).direct, "not within a motion");
+    window.pass(false, false, true);
+    assert_eq!(now(&window), given, "a rest after the minute");
+    let status = window.pass(true, false, true);
+    assert!(status.direct && status.samples == given, "{status:?}");
+    // The window did not paint when the minute ended. The next motion starts with the first samples too.
+    window.gpu(|g| (g.motion_samples, g.stepped) = (0, Some(Instant::now())));
+    window.pass(false, false, true);
+    assert_eq!(now(&window), 0, "a rest within the minute");
+    stepped(&window, AGAIN);
+    let status = window.pass(true, false, true);
+    assert!(status.direct && status.samples == given, "{status:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_refusal_gives_the_body_to_the_other_painter_only_for_a_while() {
+    let mut window = Window::new(160, Mode::Solid);
+    let now = Instant::now();
+    *lock(&window.scene.renderer.join) = Join::Refused(now);
+    assert_eq!(window.painter_detail(true), "Light");
+    *lock(&window.scene.renderer.join) = Join::Refused(now.checked_sub(Duration::from_secs(20)).unwrap());
+    window.join();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lost_target_is_made_again() {
+    let mut window = Window::new(160, Mode::Solid);
+    window.join();
+    let mut given = 0;
+    window.gpu(|g| { g.targets.clear(); given = g.motion_samples; });
+    let status = window.pass(true, false, true);
+    assert!(status.direct && status.shown && status.samples == given, "{status:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_card_that_gives_no_picture_hands_over_and_comes_back() {
+    let mut window = Window::new(160, Mode::Solid);
+    window.join();
+    let mut given = 0;
+    // SAFETY: the window's context is current.
+    let empty = unsafe { Target::new(&window.gl.gl) }.unwrap();
+    window.gpu(|g| { given = g.motion_samples; g.targets = vec![([0; 2], empty)]; });
+    // No driver has a picture that wide.
+    let usual = std::mem::replace(&mut window.pane, egui::vec2(70_000., 8.));
+    let output = window.run(true, false);
+    let shapes = window.ctx.tessellate(output.shapes, 1.);
+    window.gl.painter.paint_and_update_textures([70_000, 8], 1., &shapes, &output.textures_delta);
+    assert!(!window.scene.status().shown);
+    window.pane = usual;
+    window.scene.file_id += 1; // What the painter made until now is of no use.
+    assert!(lock(&window.scene.renderer.gpu).is_none(), "the body would stay away for good");
+    assert_eq!(window.painter_detail(true), "Light");
+    *lock(&window.scene.renderer.join) = Join::Refused(Instant::now().checked_sub(WAIT).unwrap());
+    window.join();
+    assert_eq!(window.pass(true, false, true).samples, given);
+}
+
+#[cfg(windows)]
+#[test]
+fn full_pictures_end_when_no_card_comes() {
+    let long_ago = Instant::now().checked_sub(WAIT);
+    // The worker never answers.
+    let mut window = Window::new(160, Mode::Solid);
+    *lock(&window.scene.renderer.asked) = long_ago;
+    let never = window.painter_detail(false);
+    // It still may, and then the card paints.
+    window.join();
+    drop(window);
+    // The driver refused, and the next try runs.
+    let mut window = Window::new(160, Mode::Solid);
+    *lock(&window.scene.renderer.join) = Join::Refused(long_ago.unwrap());
+    let again = window.painter_detail(false);
+    assert!(matches!(*lock(&window.scene.renderer.join), Join::Open));
+    assert_eq!((never.as_str(), again.as_str()), ("Light", "Light"));
+}
+
+#[cfg(windows)]
+#[test]
+fn the_body_never_vanishes_when_the_card_hands_over() {
+    // At a rest of a card with the filter alone, and in motion after the last step down.
+    let blank = [(2, false), (0, true)].map(|(samples, moving)| {
+        let mut window = Window::new(400, Mode::Solid);
+        window.join();
+        window.scene.file_id += 1; // What the painter made until now is of no use.
+        window.gpu(|g| (g.motion_samples, g.given) = (2, 2));
+        assert!(window.pass(true, false, true).direct);
+        window.gpu(|g| g.motion_samples = samples);
+        let (start, mut blank) = (Instant::now(), 0);
+        loop {
+            assert!(start.elapsed().as_secs() < 30, "the other painter never took over");
+            let status = window.pass(moving, false, true);
+            blank += usize::from(!status.shown);
+            if status.shown && !status.direct { return blank; }
+        }
     });
+    assert_eq!(blank, [0, 0]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lost_turn_wakes_an_idle_window() {
+    let mut window = Window::new(160, Mode::Solid);
+    let start = Instant::now();
+    // Nothing is left to do for the other painter.
+    while !window.pass(false, false, false).exact { assert!(start.elapsed().as_secs() < 30); }
+    let awake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = awake.clone();
+    window.ctx.set_request_repaint_callback(move |_| seen.store(true, Ordering::Relaxed));
+    let mut woken = |lost: bool| {
+        let (link, share) = offscreen::current(window.ctx.clone()).unwrap();
+        let share = (!lost).then_some(share);
+        *lock(&window.scene.renderer.join) = Join::Linking(link);
+        awake.store(false, Ordering::Relaxed);
+        window.pass(false, false, true);
+        assert_eq!(matches!(*lock(&window.scene.renderer.join), Join::Open), lost);
+        drop(share);
+        awake.load(Ordering::Relaxed)
+    };
+    assert_eq!([woken(false), woken(true)], [false, true]);
+}
+
+#[cfg(windows)]
+#[test]
+fn before_the_direct_picture_a_card_shows_no_light_body() {
+    for four_views in [false, true] {
+        let mut window = Window::new(320, Mode::Solid);
+        let (start, mut seen) = (Instant::now(), 0);
+        while seen < 20 {
+            assert!(start.elapsed().as_secs() < 30);
+            // The passes are not painted, so the direct picture never comes.
+            let status = window.pass(true, four_views, false);
+            if !status.shown { continue; }
+            let row = serde_json::to_value(status).unwrap();
+            assert_eq!((row["detail"].as_str(), row["samples"].as_u64()), (Some("Full"), Some(2)), "four views {four_views}");
+            seen += 1;
+        }
+    }
 }

@@ -390,26 +390,6 @@ fn anatomy_wider_rest_surface_is_drawn_and_picked_in_both_panes() {
 }
 
 #[test]
-fn v1_no_tab_count_or_zero_delta_switch() {
-    let (r, _) = crossing();
-    let mut front = cpu::Front::new(r.model.clone());
-    assert!(!front.use_native(false, true));
-    assert!(!front.use_native(true, true)); // Held, no delta, device now ready.
-    assert!(front.use_native(true, false));
-    assert!(front.use_native(true, true));
-    assert!(!front.use_native(false, true));
-    assert!(!front.use_native(true, true));
-}
-
-#[test]
-fn v1_relative_cost_rejects_even_below_eight_ms() {
-    assert_eq!(gpu::budget::same_frame([3., 6., 6.]), 1);
-    assert_eq!(gpu::budget::same_frame([3., 3.1, 3.2]), 4);
-    assert_eq!(gpu::budget::same_frame([8., 8.1, 8.2]), 1);
-    assert_eq!(gpu::budget::same_frame([10., 11., 12.]), 0);
-}
-
-#[test]
 fn v1_worker_retries_after_panic() {
     let mut fail = true;
     let worker = cpu::Latest::start(move |n: usize, retry| {
@@ -423,13 +403,6 @@ fn v1_worker_retries_after_panic() {
         assert!(start.elapsed().as_secs() < 2, "lost pending picture");
         std::thread::yield_now();
     }
-}
-
-#[test]
-fn full_resolution_sampling_has_no_window_size_rule() {
-    assert_eq!(gpu::budget::same_frame([5., 5.5, 5.5]), 1);
-    assert_eq!(gpu::budget::same_frame([5., 5.4, 5.5]), 2);
-    assert_eq!(gpu::budget::same_frame([5., 5.4, f64::INFINITY]), 2);
 }
 
 #[test]
@@ -888,19 +861,44 @@ fn a_late_picture_needs_the_same_file_and_nearby_pose() {
 }
 
 #[test]
-fn a_device_draws_in_the_windows_frame_when_its_usual_time_fits() {
-    let cost = |groups: &[&[f64]]| gpu::frame_cost(&groups.iter().map(|g| g.to_vec()).collect::<Vec<_>>());
-    // A GTX 1050: whole body, then zoomed in. One sample was disturbed by other work.
-    assert_eq!(cost(&[&[1.4, 1.2, 1.3], &[2.5, 12., 2.7]]), Some(2.7));
-    assert_eq!(cost(&[&[1.4, 1.2, 1.3], &[8.5, 9., 8.8]]), None, "too slow when zoomed in");
-    assert_eq!(cost(&[]), None);
-    assert_eq!(cost(&[&[1.], &[]]), None);
-    assert_eq!(cost(&[&[0.]]), None);
-    let waits: Vec<_> = (1..10).map_while(gpu::retry_after).map(|t| t.as_secs()).collect();
-    assert_eq!(waits, [1, 1, 1, 1, 10, 20, 40]);
-    // The window grew after the measurement.
-    assert!(gpu::fits_size(3.4, [800, 800], [400, 300]) && gpu::fits_size(3.4, [800, 800], [1600, 800]));
-    assert!(!gpu::fits_size(3.4, [800, 800], [1600, 1600]) && !gpu::fits_size(1., [800, 800], [0, 800]));
+fn a_late_full_picture_stays_until_the_card_takes_over() {
+    let (renderer, frame) = crossing();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.));
+    let view = Camera::default().view(rect);
+    for (bridging, late, shown) in [(true, 10, true), (true, 50, true), (true, 51, false), (false, 10, true), (false, 11, false)] {
+        let mut front = cpu::Front::new(renderer.model.clone());
+        front.bridging = bridging;
+        let mut scene = SceneFrame { renderer: renderer.clone(), file_id: 1, frame_index: 0, original: frame.clone(),
+            frame: frame.clone(), activity: Default::default(), legs: Default::default(), decoration: None, pick_name: None };
+        let ctx = egui::Context::default();
+        let mut draw = |scene: &SceneFrame, index| {
+            let input = RawInput { screen_rect: Some(rect), ..Default::default() };
+            let mut drawn = false;
+            let _ = ctx.run(input, |ctx| drawn = front.draw(scene, &ctx.layer_painter(egui::LayerId::background()),
+                &view, rect, index, 100., None, true, false));
+            drawn
+        };
+        let start = std::time::Instant::now();
+        while !draw(&scene, 0) {
+            assert!(start.elapsed().as_secs() < 30, "no picture");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The next picture is not asked for before this pass. Only the old one is there.
+        scene.frame_index = late;
+        assert_eq!(draw(&scene, late), shown, "bridging {bridging}, {late} frames of 10 ms late");
+    }
+}
+
+#[test]
+fn only_a_processor_that_draws_is_told_from_a_card() {
+    for name in ["llvmpipe (LLVM 23.1.7, 256 bits)", "GDI Generic", "D3D12 (Microsoft Basic Render Driver)",
+        "Google SwiftShader", "softpipe"] {
+        assert!(gpu::software(name), "{name}");
+    }
+    for name in ["NVIDIA Quadro P400/PCIe/SSE2", "Intel(R) UHD Graphics 630", "AMD Radeon(TM) Graphics",
+        "D3D12 (NVIDIA GeForce GTX 1050)", ""] {
+        assert!(!gpu::software(name), "{name}");
+    }
 }
 
 #[test]

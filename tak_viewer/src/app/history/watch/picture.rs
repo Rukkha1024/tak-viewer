@@ -24,6 +24,19 @@ fn replay_refreshes_scene_every_frame() {
     }
 }
 
+/// The player draws the body in its private context. The card has to be known there.
+#[cfg(windows)]
+#[test]
+fn the_private_context_is_asked_for_a_card() {
+    let mut window = crate::anatomy::offscreen::Context::new([64, 64]).unwrap();
+    let outer = egui::Context::default();
+    let mut picture = Picture::new(&outer, window.gl.clone(), |t| window.painter.register_native_texture(t)).unwrap();
+    // The test machine draws with the processor, so the answer is no.
+    let card = picture.ctx.data(|d| d.get_temp::<bool>(egui::Id::new("anatomy.card")));
+    picture.destroy();
+    assert_eq!(card, Some(false));
+}
+
 pub(super) struct Picture {
     pub ctx: egui::Context,
     gl: Arc<glow::Context>,
@@ -47,6 +60,9 @@ impl Picture {
         let wake = outer.clone();
         ctx.set_request_repaint_callback(move |r| wake.request_repaint_after(r.delay));
         let _state = State::save(&gl);
+        // The player draws the body in this context, not in the one of the window.
+        #[cfg(windows)]
+        crate::anatomy::device_started(&ctx, &gl);
         let mut painter =
             egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| e.to_string())?;
         // SAFETY: created and painted on the window thread with its context current.

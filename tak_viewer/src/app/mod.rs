@@ -366,8 +366,8 @@ pub struct TakViewerApp {
 impl TakViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, auto: Option<AutoShot>, capture_plan: Option<CapturePlan>, startup: Option<Vec<StartupTab>>, checked: settings::SettingsCheck) -> Self {
         #[cfg(windows)]
-        if cc.gl.is_some() && auto.is_none() && capture_plan.is_none() {
-            crate::anatomy::device_started();
+        if let Some(gl) = cc.gl.as_ref().filter(|_| auto.is_none() && capture_plan.is_none()) {
+            crate::anatomy::device_started(&cc.egui_ctx, gl);
         }
         let interactive = auto.is_none() && capture_plan.is_none();
         let mut app = Self::build_checked(&cc.egui_ctx, cc.storage, initial, auto, capture_plan, startup, checked);

@@ -95,16 +95,6 @@ pub(super) fn run(out: &Path, args: &[String]) -> Result<(), String> {
     {
         use eframe::glow::{self, HasContext};
         let mut gl = offscreen::Context::new([w, h])?;
-        // SAFETY: the private context stays current for this diagnostic.
-        let decision = unsafe {
-            let mut trial = gpu::Gpu::new(&gl.gl, model, gpu::Stage::Complete)?;
-            let close = View { focal_px: view.focal_px * 3., ..view };
-            let result = trial.calibrate(&gl.gl, model, frame.clone(),
-                [proj, Projection::new(&close, pane)], [w,h], None, || false);
-            trial.destroy(&gl.gl);
-            result
-        };
-        std::fs::write(out.join("device-choice.json"), decision.unwrap().1.to_string()).map_err(|e| e.to_string())?;
         let ctx = egui::Context::default();
         for count in [1, 2, 4, 8] {
             PROBE_SAMPLES.store(count, Ordering::Relaxed);
