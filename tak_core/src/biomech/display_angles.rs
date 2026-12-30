@@ -11,6 +11,7 @@ use super::model::{ModelCalibration, TrackedModel, WalkingMarkers};
 use super::registry::ComputeKey;
 use super::turn_speed::{Collector, TurnSpeeds};
 use super::{angles, display_com};
+pub use angles::MissingMarkers;
 
 /// Why there are no angles. Each has one short text in the viewer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub struct Calibration {
 /// `[side][joint]`: left, right and hip, knee, ankle.
 pub struct DisplayAngles {
     pub joints: [[Result<Series, Unavailable>; 3]; 2],
+    /// Why a joint with angles has none on some frames. Empty for a joint that never has one.
+    pub missing: [[MissingMarkers; 3]; 2],
 }
 
 /// `scale` maps the stored walking coordinates to metres, as the viewer shows them.
@@ -134,16 +137,20 @@ fn track<T>(
         Err(_) => return Some(Err(Unavailable::Markers)),
     };
     let mut joints = [const { [const { Err(Unavailable::StaticMarkers) }; 3] }; 2];
+    let mut missing: [[MissingMarkers; 3]; 2] = Default::default();
     let (output, extra) = compute(&model)?;
     for variable in output.angles {
         let ComputeKey::Angle(side, joint) = variable.spec.compute else { continue };
         joints[side as usize][joint as usize] = match variable.series {
-            Ok(series) if series.public.valid.contains(&true) => Ok(series.public),
+            Ok(series) if series.public.valid.contains(&true) => {
+                missing[side as usize][joint as usize] = variable.missing;
+                Ok(series.public)
+            }
             Ok(_) => Err(Unavailable::NeverComplete),
             Err(_) => Err(Unavailable::StaticMarkers),
         };
     }
-    (!cancelled()).then_some(Ok((DisplayAngles { joints }, extra)))
+    (!cancelled()).then_some(Ok((DisplayAngles { joints, missing }, extra)))
 }
 
 #[cfg(test)]

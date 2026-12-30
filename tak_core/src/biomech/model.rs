@@ -740,12 +740,51 @@ pub struct TrackedModel<'a> {
     angle_frames: Vec<[Option<Pose>; SEGMENT_COUNT]>,
     /// Knee and ankle centers of the angle legs, by side.
     joints: Vec<[[Option<V>; 2]; 2]>,
+    angle_markers: AngleMarkers,
     extra_report: extras::ExtraReport,
     /// Shared buffers of the walking lateral markers used by typed-width fallbacks.
     typed_laterals: [[Option<Trajectory>; 2]; 2],
 }
 
+/// Which markers the angle frames were made from, and on which frames they were seen. One bit for
+/// each of `names`.
+struct AngleMarkers {
+    names: Vec<String>,
+    /// What each angle segment takes from markers itself.
+    used: [u64; SEGMENT_COUNT],
+    seen: Vec<u64>,
+}
+
+fn marker_bits(points: &[(MotionPoint, V)]) -> u64 {
+    points.iter().fold(0, |bits, (point, _)| match point {
+        MotionPoint::Marker(index) => bits | 1 << index,
+        MotionPoint::Landmark(..) => bits,
+    })
+}
+
 impl TrackedModel<'_> {
+    /// Markers whose absence on this frame leaves the segment without an angle pose, as bits for
+    /// `marker_names`. None of them when the pose is there or fails for another reason. A thigh
+    /// starts at the hip, which the pelvis carries. The side axis of a shank needs the pelvis or
+    /// the foot: the other segment of the knee or ankle names those.
+    pub(super) fn missing_markers(&self, segment: SegmentId, index: usize) -> u64 {
+        if self.angle_pose(segment, index).is_some() {
+            return 0;
+        }
+        let markers = &self.angle_markers;
+        let own = markers.used[segment as usize] & !markers.seen.get(index).copied().unwrap_or(!0);
+        match segment {
+            LeftThigh | RightThigh => own | self.missing_markers(Pelvis, index),
+            _ => own,
+        }
+    }
+
+    /// Track names of these markers, from the pelvis down.
+    pub(super) fn marker_names(&self, bits: u64) -> Vec<String> {
+        let names = self.angle_markers.names.iter().enumerate();
+        names.filter(|(index, _)| bits & 1 << index != 0).map(|(_, name)| name.clone()).collect()
+    }
+
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
@@ -937,6 +976,20 @@ fn track_bound<'a>(
             angle_points.push((side, bind(&calibrated.foot, false)?, laterals));
         }
     }
+    // Every role is bound once, so there are fewer cursors than bits.
+    let mut angle_markers = AngleMarkers {
+        names: cursors.iter().map(|cursor| cursor.track.name.clone()).collect(),
+        used: [0; SEGMENT_COUNT],
+        seen: Vec::new(),
+    };
+    angle_markers.used[Pelvis as usize] = marker_bits(&motion_points[Pelvis as usize]);
+    for (side, foot, laterals) in &angle_points {
+        let [knee, ankle] = laterals.map(|point| marker_bits(point.as_slice()));
+        let l = leg(*side);
+        angle_markers.used[l.thigh as usize] = knee;
+        angle_markers.used[l.shank as usize] = knee | ankle;
+        angle_markers.used[angle_legs::foot(*side) as usize] = marker_bits(foot);
+    }
     let typed_laterals = Side::ALL.map(|side| {
         Joint::ALL.map(|joint| {
             if calibration.medial_source(side, joint) == Ok(MedialSource::TypedWidth) {
@@ -955,6 +1008,10 @@ fn track_bound<'a>(
     joints
         .try_reserve_exact(count)
         .map_err(|_| "Cannot allocate walking joint centers.")?;
+    angle_markers
+        .seen
+        .try_reserve_exact(count)
+        .map_err(|_| "Cannot allocate walking marker frames.")?;
     let mut current = vec![None; cursors.len()];
     let mut local = Vec::with_capacity(4);
     let mut observed = Vec::with_capacity(4);
@@ -962,9 +1019,12 @@ fn track_bound<'a>(
         if cancelled() {
             return Err("Tracking was cancelled.".into());
         }
-        for (value, cursor) in current.iter_mut().zip(&mut cursors) {
+        let mut seen = 0;
+        for (index, (value, cursor)) in current.iter_mut().zip(&mut cursors).enumerate() {
             *value = cursor.at(frame);
+            seen |= u64::from(value.is_some()) << index;
         }
+        angle_markers.seen.push(seen);
         let mut poses: [Option<Pose>; SEGMENT_COUNT] = [None; SEGMENT_COUNT];
         for spec in PROFILE.into_iter().filter(fitted) {
             collect_tracking(
@@ -997,6 +1057,7 @@ fn track_bound<'a>(
         frames,
         angle_frames,
         joints,
+        angle_markers,
         extra_report: extras::ExtraReport::default(),
         typed_laterals,
     };

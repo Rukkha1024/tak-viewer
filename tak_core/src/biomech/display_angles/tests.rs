@@ -182,6 +182,57 @@ fn a_hidden_marker_leaves_a_gap_only_in_the_joints_that_need_it() {
     }
 }
 
+/// Names on each frame of a joint, from the frames where they change.
+#[test]
+fn a_frame_without_an_angle_names_the_markers_it_lacks() {
+    let dir = TempDir::new("display_angles_names");
+    let hidden = |frame: u32| (10..15).contains(&frame);
+    let none: [&[&str]; 3] = [&[]; 3];
+    // Hip, knee and ankle of the left leg, then of the right leg.
+    for (gone, lost) in [
+        (&["LKNE"][..], [[&["LKNE"][..]; 3], none]),
+        (&["LANK"], [[&[], &["LANK"], &["LANK"]], none]),
+        (&["LHEE", "LTOE"], [[&[], &[], &["LHEE", "LTOE"]], none]),
+        // Three pelvis markers are enough.
+        (&["LASI"], [none; 2]),
+        (&["LASI", "RPSI"], [[&["LASI", "RPSI"], &["LASI", "RPSI"], &[]]; 2]),
+        // The pelvis carries hip and knee, the foot the ankle. Each joint names its own.
+        (&["LASI", "RPSI", "LKNE", "LTOE"], [
+            [&["LASI", "RPSI", "LKNE"], &["LASI", "RPSI", "LKNE"], &["LKNE", "LTOE"]],
+            [&["LASI", "RPSI"], &["LASI", "RPSI"], &[]],
+        ]),
+        (&["LTHI", "LTIB", "LFHD"], [none; 2]),
+    ] {
+        let walk = walk(&dir, |name, frame| (!gone.contains(&name) || !hidden(frame)).then(|| bending(name, frame)));
+        let found = angles(&walk, &still(&dir));
+        for (side, joint) in JOINTS {
+            let (missing, valid) = (&found.missing[side][joint], &found.joints[side][joint].as_ref().unwrap().valid);
+            for frame in 0..FRAMES {
+                let expected = if hidden(frame) { lost[side][joint] } else { &[] };
+                assert_eq!(missing.at(frame.into()), expected, "{gone:?} hidden, {side} {joint}, frame {frame}");
+                assert_eq!(missing.at(frame.into()).is_empty(), valid[frame as usize], "{gone:?} hidden, {side} {joint}, frame {frame}");
+            }
+            assert!(missing.at(-1).is_empty() && missing.stretches.len() <= 2, "one entry for each change");
+        }
+    }
+    // Never an angle: the joint says why itself.
+    let toeless = walk(&dir, |name, frame| (name != "LTOE").then(|| bending(name, frame)));
+    let found = angles(&toeless, &still(&dir));
+    assert!(found.joints[0][2].is_err() && found.missing[0][2].stretches.is_empty());
+}
+
+/// Two markers change at different frames, and a renamed track keeps its new name.
+#[test]
+fn missing_markers_follow_each_frame_and_the_names_of_the_tracks() {
+    let dir = TempDir::new("display_angles_name_changes");
+    let gone = |name: &str, frame: u32| matches!((name, frame), ("LHEE", 5..=9) | ("LTOE", 8..=39));
+    let mut walk = walk(&dir, |name, frame| (!gone(name, frame)).then(|| bending(name, frame)));
+    walk.trajectories.iter_mut().find(|track| track.name == "LHEE").unwrap().name = "heel".into();
+    let ankle = &angles(&walk, &still(&dir)).missing[0][2];
+    let name = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    assert_eq!(ankle.stretches, [(5, name(&["heel"])), (8, name(&["heel", "LTOE"])), (10, name(&["LTOE"]))]);
+}
+
 #[test]
 fn head_and_trunk_markers_do_not_decide_whether_there_are_angles() {
     let dir = TempDir::new("display_angles_no_head");

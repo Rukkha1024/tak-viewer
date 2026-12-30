@@ -584,6 +584,7 @@ Use `tak_viewer.exe --biomech --help` or `tak_biomech --help` for syntax. The st
 - `--skeleton` picks one supported asset by exact name or hex UID. Omit it when only one asset matches. With several matches, the report lists `skeleton_candidates` and keeps the available plate output. Check `inputs.static_skeleton` for the static pairing rule.
 - Check `markers.extras` for suggestions. Repeat `--extra-segment "Custom thigh=left_thigh"` to include additional points in the center-of-mass tracking when the static gives a usable offset. Joint angles do not use them.
 - Joint angles need a static of the same person and day, and only the official markers in it: pelvis, KNE, ANK, HEE and TOE. Inner knee and ankle markers do not count. Read X (bend). Y and Z rest on an assumption about how the leg is turned.
+- A frame without a joint angle has `values: null` and names the markers it lacks in `missing_markers`, for example `["LHEE","LTOE"]`. The GRAPH list shows the same names on its amber joint buttons.
 - Stand with pelvis, knees and feet to the front in the static. A turned pelvis shifts hip and knee X of the whole day by some degrees.
 - `--biomech` center of mass uses all segments and takes knee and ankle widths from inner markers in the static, or typed.
 - A path after `--json` saves outside repo input/. Take paths are refused. The command opens no window and reads takes without changing them.

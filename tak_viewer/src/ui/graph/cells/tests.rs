@@ -15,6 +15,8 @@ struct Bench {
     /// `None` = still being computed.
     com: Option<Arc<Curves>>,
     angles: Option<Arc<Curves>>,
+    missing: Option<[[MissingMarkers; 3]; 2]>,
+    frame: i64,
     no_static: Option<&'static str>,
     /// Mouse buttons of the next frame.
     events: Vec<egui::Event>,
@@ -29,10 +31,10 @@ impl Bench {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let st = State { layout: Some(layout), ..Default::default() };
-        Self { ctx, data: Arc::new(model::tests::gait()), st, tracks: Default::default(), size, range: None, filters: Default::default(), pointer: None, enabled: true, flow: Default::default(), com: None, angles: None, no_static: None, events: vec![], asked: false, auto_dir: false }
+        Self { ctx, data: Arc::new(model::tests::gait()), st, tracks: Default::default(), size, range: None, filters: Default::default(), pointer: None, enabled: true, flow: Default::default(), com: None, angles: None, missing: None, frame: 3, no_static: None, events: vec![], asked: false, auto_dir: false }
     }
     fn draw(&mut self) -> egui::FullOutput {
-        let Self { ctx, data, st, tracks, size, range, filters, pointer, enabled, flow, com, angles, no_static, events, asked, auto_dir } = self;
+        let Self { ctx, data, st, tracks, size, range, filters, pointer, enabled, flow, com, angles, missing, frame, no_static, events, asked, auto_dir } = self;
         let events = pointer.map(egui::Event::PointerMoved).into_iter().chain(std::mem::take(events)).collect();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
         ctx.run(input, |ctx| {
@@ -40,12 +42,12 @@ impl Bench {
                 let room = Rect::from_min_size(ui.max_rect().min, *size);
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(room));
                 let out = show(&mut ui, st, Pane {
-                    slot: 0, file_id: 1, data, frame: 3, flow: *flow, selected: &BTreeSet::from([0]), primary: Some(0),
+                    slot: 0, file_id: 1, data, frame: *frame, flow: *flow, selected: &BTreeSet::from([0]), primary: Some(0),
                     graphed: (vec![0], 1), offered: vec![0], locked: false, overlays: [None; 2], shown: [true; 3],
                     comments: &Comments::default(), picked: None, range, tracks, chosen_plate: None, emg_failure: None,
                     com: com.as_ref().map_or(Source::Waiting, Source::Ready), auto_dir: *auto_dir,
                     joints: [[no_static.map_or(angles.as_ref().map_or(Source::Waiting, Source::Ready), Source::NoStatic); 3]; 2],
-                    focus_joints: false,
+                    missing: missing.as_ref(), focus_joints: false,
                     filters, names: &Default::default(), recording: false, enabled: *enabled,
                     start: &Layout::channels, presets: &Vec::new,
                 });
@@ -628,6 +630,80 @@ fn boxes(out: &egui::FullOutput, text: &str) -> Vec<(Rect, Color32)> {
     })).collect();
     found.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
     found
+}
+
+/// The `L` and `R` buttons of the list: place, fill, letter color and whether the edge is amber.
+fn side_buttons(out: &egui::FullOutput) -> Vec<(&'static str, Rect, Color32, Color32, bool)> {
+    let mut found: Vec<_> = ["L", "R"].into_iter().flat_map(|letter| boxes(out, letter).into_iter().map(move |(inner, fill)| {
+        let ink = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == letter && inner.contains(t.visual_bounding_rect().center()) => Some(t.fallback_color),
+            _ => None,
+        }).unwrap();
+        // The amber box lies under the fill and is the whole button.
+        let edge = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == theme::WARN && r.rect.contains_rect(inner) => Some(r.rect),
+            _ => None,
+        });
+        (letter, edge.unwrap_or(inner), fill, ink, edge.is_some())
+    })).collect();
+    found.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()).then(a.1.left().total_cmp(&b.1.left())));
+    found
+}
+
+#[test]
+fn a_joint_button_is_amber_only_while_its_markers_are_missing() {
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let mut missing: [[MissingMarkers; 3]; 2] = Default::default();
+    missing[0][2].stretches = vec![(3, names(&["LHEE", "LTOE"])), (5, vec![])];
+    missing[1][1].stretches = vec![(4, names(&["RKNE"])), (5, vec![])];
+    let knee = Cell::Joint { joint: Joint::Knee, side: Side::R };
+    let mut bench = Bench::new(vec2(560.0, 700.0), Layout::stacked(vec![knee]));
+    bench.st.list_open = true;
+    for _ in 0..3 { bench.draw(); }
+    // Rows from the top: hip, knee, ankle, each left then right. The right knee has a cell.
+    let plain = side_buttons(&bench.draw());
+    assert_eq!(plain.len(), 6);
+    assert!(plain.iter().all(|button| !button.4), "nothing calculated: as without the feature");
+    let (ankle, lit) = (4, 3);
+    assert_eq!((plain[lit].2, plain[lit].3), (theme::SIDE_COLORS[1], Color32::BLACK));
+
+    bench.missing = Some(missing);
+    for (frame, amber) in [(2, &[][..]), (3, &[ankle]), (4, &[lit, ankle]), (5, &[])] {
+        bench.frame = frame;
+        let now = side_buttons(&bench.draw());
+        assert_eq!(now.len(), plain.len());
+        for (at, (now, plain)) in now.iter().zip(&plain).enumerate() {
+            let warned = amber.contains(&at);
+            assert_eq!((now.0, now.1, now.2, now.4), (plain.0, plain.1, plain.2, warned), "same place, size and fill: {at}, frame {frame}");
+            // The letter of a lit button stays black on its side color.
+            assert_eq!(now.3, if warned && at != lit { theme::WARN } else { plain.3 }, "{at}, frame {frame}");
+        }
+    }
+    // Another reason than markers: the joints say it in their cells, the buttons stay.
+    bench.missing = None;
+    bench.no_static = Some("no static");
+    bench.frame = 4;
+    assert_eq!(side_buttons(&bench.draw()), plain);
+}
+
+#[test]
+fn pointing_at_an_amber_joint_button_names_the_frame_and_the_markers_first() {
+    let mut missing: [[MissingMarkers; 3]; 2] = Default::default();
+    missing[0][2].stretches = vec![(3, vec!["LHEE".into(), "LTOE".into()]), (4, vec!["LTOE".into()]), (5, vec![])];
+    let mut bench = Bench::new(vec2(560.0, 700.0), Layout::channels());
+    bench.st.list_open = true;
+    bench.missing = Some(missing);
+    bench.ctx.style_mut(|s| { s.interaction.tooltip_delay = 0.0; s.interaction.show_tooltips_only_when_still = false; });
+    for _ in 0..3 { bench.draw(); }
+    let ankle = side_buttons(&bench.draw())[4].1;
+    bench.pointer = Some(ankle.center());
+    let today = "Left foot relative to left shank · order X-Y-Z · deg\nAdd this cell";
+    for (frame, first) in [(3, "L Ankle · Frame 3 · Missing LHEE, LTOE\n"), (4, "L Ankle · Frame 4 · Missing LTOE\n"), (5, "")] {
+        bench.frame = frame;
+        for _ in 0..3 { bench.draw(); }
+        let shown = texts(&bench.draw());
+        assert!(shown.contains(&format!("{first}{today}")), "{frame}: {shown:?}");
+    }
 }
 
 #[test]

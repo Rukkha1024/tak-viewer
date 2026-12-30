@@ -115,6 +115,7 @@ B61,Choose a force plate and see its graph,tak_viewer --send PID --set plate=1,f
 B62,Force plate names and corner positions,tak_viewer --dump FILE OUT.json,full,"",manual
 B63,Centre of pressure,tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,Command only. Also bin tak_biomech.,manual
 B64,"Joint angle curves (hip, knee, ankle)",tak_viewer --biomech FILE --vars angles --json OUT,full,Same angle code. Equality with the drawn curve was not run.,manual
+B64a,Markers missing where a joint has no angle (amber joint buttons),tak_viewer --biomech FILE --vars angles --json OUT.json,full,missing_markers on the frames without values. Same calculation as the buttons.,manual
 B65,Centre of mass curve (eight markers),tak_viewer --numbers FILE --display-com,full,Eight-marker series used by the graph.,manual
 B66,COM directions follow walking (auto dir),tak_viewer --numbers FILE --display-com,full,Reports graph direction and axis. Missing pelvis direction returns null.,manual
 B67,Pick the static and the skeleton,tak_viewer --biomech FILE --static STATIC --skeleton NAME,full,Without --static it searches the folder and reports the candidates.,manual

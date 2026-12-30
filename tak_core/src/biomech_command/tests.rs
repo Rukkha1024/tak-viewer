@@ -1211,6 +1211,30 @@ fn angle_geometry_follows_side_specific_marker_gaps_and_input_reasons() {
 }
 
 #[test]
+fn an_empty_angle_sample_names_the_markers_that_are_missing_there() {
+    let scratch = TempDir::new("biomech_missing_markers");
+    let walking = "000000_tsta_walk.tak";
+    fs::write(scratch.join(walking), command_take_with_angle_gaps()).unwrap();
+    fs::write(scratch.join("000000_tsta_static.tak"), model_take(true)).unwrap();
+    let report = json_report(&scratch, &[walking, "--vars", GEOMETRY_VARS]);
+    let named = |id: &str| -> Vec<Value> {
+        get_series(&report, id, None)["reference"]["samples"].as_array().unwrap().iter()
+            .map(|sample| sample["missing_markers"].clone()).collect()
+    };
+    let none = Value::Null;
+    assert_eq!(named("joint.ankle.left")[..4], [none.clone(), json!(["LHEE", "LTOE"]), none.clone(), none.clone()]);
+    let pelvis = json!(["LASI", "RASI"]);
+    for id in ["joint.hip.left", "joint.knee.left", "joint.hip.right", "joint.knee.right"] {
+        assert_eq!(named(id)[..4], [none.clone(), none.clone(), pelvis.clone(), none.clone()], "{id}");
+    }
+    // Other rows and samples with values keep their fields.
+    let sample = &get_series(&report, "joint.ankle.left", None)["reference"]["samples"][0];
+    assert_eq!(sample.as_object().unwrap().keys().collect::<Vec<_>>(), ["frame", "subsample", "values"]);
+    let pose = get_series(&report, "model.segment.pose", Some(("segment", "left_foot")));
+    assert!(pose["reference"]["samples"][1].get("missing_markers").is_none());
+}
+
+#[test]
 fn synthetic_com_and_forceplate_series_match_legacy_values() {
     use std::collections::BTreeSet;
 

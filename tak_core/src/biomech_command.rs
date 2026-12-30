@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
 
+use crate::biomech::angles::MissingMarkers;
 use crate::biomech::inputs::{
     BiomechInputs, MissingPlateBlocks, RateSeries, Series, VariableOwner, VariableResult,
 };
@@ -349,11 +350,11 @@ struct Grid<'a, T> {
 }
 
 impl<'a, T> Grid<'a, T> {
-    fn new(series: &'a Series<T>, frames: FrameRange) -> Self {
+    fn new(series: &'a Series<T>, frames: FrameRange, missing: Option<&'a MissingMarkers>) -> Self {
         Self {
             rate_hz: series.clock.rate_hz,
             samples_per_point_frame: series.clock.samples_per_point_frame,
-            samples: Samples { series, frames },
+            samples: Samples { series, frames, missing },
         }
     }
 }
@@ -361,6 +362,7 @@ impl<'a, T> Grid<'a, T> {
 struct Samples<'a, T> {
     series: &'a Series<T>,
     frames: FrameRange,
+    missing: Option<&'a MissingMarkers>,
 }
 
 #[derive(Serialize)]
@@ -368,6 +370,9 @@ struct Sample<'a, T> {
     frame: i64,
     subsample: usize,
     values: Option<&'a [T]>,
+    /// Without these an angle row has no values here.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    missing_markers: &'a [String],
 }
 
 impl<T: Copy + Into<f64> + Serialize> Serialize for Samples<'_, T> {
@@ -397,6 +402,7 @@ impl<T: Copy + Into<f64> + Serialize> Serialize for Samples<'_, T> {
                 frame,
                 subsample,
                 values,
+                missing_markers: self.missing.map_or(&[], |missing| missing.at(frame)),
             })?;
         }
         rows.end()
@@ -409,6 +415,7 @@ impl<'a, T> OutputSeries<'a, T> {
         frames: FrameRange,
         rate: Rate,
         raw: Option<&'a Series>,
+        missing: Option<&'a MissingMarkers>,
     ) -> Self {
         let (owner, plate_order, segment, side, joint) = match result.owner {
             VariableOwner::Trial => ("trial", None, None, None, None),
@@ -432,8 +439,9 @@ impl<'a, T> OutputSeries<'a, T> {
                 name: &source.name,
             })
             .collect();
-        let grid =
-            |rates: &'a RateSeries<T>| rate.select(rates).map(|series| Grid::new(series, frames));
+        let grid = |rates: &'a RateSeries<T>| {
+            rate.select(rates).map(|series| Grid::new(series, frames, missing))
+        };
         let (reference, tak, missing_reason) = match &result.series {
             Err(reason) => (None, None, Some(reason.as_str())),
             Ok(series) => {
@@ -459,7 +467,7 @@ impl<'a, T> OutputSeries<'a, T> {
             tak,
             raw: raw
                 .filter(|_| matches!(rate, Rate::Point))
-                .map(|series| Grid::new(series, frames)),
+                .map(|series| Grid::new(series, frames, None)),
         }
     }
 }
@@ -543,6 +551,7 @@ fn report<'a>(
                         calculation.frames,
                         rate,
                         calculation.raw_angles.get(spec.id),
+                        calculation.missing_markers.get(spec.id),
                     )
                 })
                 .map(ReportSeries::Existing),
@@ -552,7 +561,7 @@ fn report<'a>(
                 .geometry
                 .iter()
                 .filter(|result| result.spec.id == spec.id)
-                .map(|result| OutputSeries::new(result, calculation.frames, rate, None))
+                .map(|result| OutputSeries::new(result, calculation.frames, rate, None, None))
                 .map(ReportSeries::Geometry),
         );
         let rows = &series[start..];

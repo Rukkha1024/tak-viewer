@@ -7,6 +7,7 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 - Cell kinds: `Selected` (follows selection), one named marker, `Combined`, `Tracks`, `Center of Mass`, one joint angle, one force plate, one device channel. Marker, `Center of Mass` and plate cells hold any lines of X/Y/Z or Fx…Mz, at least one. Body cells show values computed from the markers on a worker.
 - List (▶, 190 pt, closed at first): Markers (`Selected`, each selected or shown marker, `Combined`, `Tracks`), Body (`Center of Mass`, `Hip`, `Knee`, `Ankle` with `L` `R`), Force plates, EMG. EMG = every device without plate structure, never by name. One such device → its channels directly; several → one row each.
 - Click a name → one cell with all lines. Click a letter → one cell with that line. Click a channel → one cell. Click a lit one → its cell closes, same as ×. A whole cell lights the name, a one-line cell lights its letter, never both.
+- `L` `R` of a joint: amber while its markers are missing on this frame.
 - `Selected` row differs: letters show or hide lines of the one `Selected` cell. Last line off closes it. Point at a lit row → its cell gets an outline.
 - Shape not chosen: one column, up to four rows. Fifth cell opens a second column, filled top to bottom (4×2, 4×3, 4×4). Closing moves later cells up.
 - Shape chosen (squares, saved layout, `Fill grid`): fill empty cells from top left; × leaves an empty cell. Full → one more row to four, then one more column. 16 = most; status says so.

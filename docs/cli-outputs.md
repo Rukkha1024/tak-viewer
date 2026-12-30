@@ -305,7 +305,7 @@ XYZ order = requested names, source trajectory order within each name, ascending
 | `segment_to_joint` | Map from segment IDs to angle variable IDs. Each leg segment maps to its proximal angle. `pelvis` maps to both hip angles. Present when an angle or angle geometry is selected |
 | `reference`, `tak` | Nullable grid objects with `rate_hz`, `samples_per_point_frame` and `samples[]`. Reference coordinates follow the registered calculation. TAK coordinates appear when the calculation supplies them |
 | `raw` | Point grid on angle rows when available. Intrinsic XYZ degrees before applying public signs. `reference` carries the signed joint-local degrees |
-| `samples[]` | Absolute point `frame`, zero-based `subsample` and `values` in registry component order. Missing row → `values: null`. Order = frame, then subsample |
+| `samples[]` | Absolute point `frame`, zero-based `subsample` and `values` in registry component order. Missing row → `values: null`. Order = frame, then subsample. `reference` rows of a joint angle add `missing_markers` (track names, pelvis first) on frames without an angle because these markers are missing. Left out on every other row |
 | `warnings[]` | `code`, `message` and nullable `variable_id` |
 
 A variable is available when at least one owner supplies a grid at the requested rate. A grid can contain missing rows. Unavailable inputs or a missing rate can still yield a completed report. Missing grids and reasons stay visible. Point-only calculations have no analog grid. A file export leaves stdout empty.
@@ -336,6 +336,7 @@ Joint angles use the official Motive set only. No inner marker counts, in the st
 1. Same 70 and 50 mm along the side axis give knee and ankle center. Thigh Z = knee center to hip, shank Z = ankle to knee center, X = side axis made square to Z.
 1. Pelvis or foot hidden → side axis keeps its direction in the one that is seen, on a straight line from the last to the next frame with both, over any length. Before the first and after the last it stays. Never both → direction of the static. No step, no mark.
 1. Needs per frame: hip = pelvis, KNE. Knee = pelvis, KNE, ANK. Ankle = KNE, ANK, HEE, TOE. Static needs the four pelvis markers and KNE, ANK, HEE, TOE of the leg.
+1. `missing_markers` names what is missing on that frame among the markers of the failed fits: pelvis markers only when those left do not fix the pelvis (fewer than three), foot markers only for the ankle. A marker without any track in the take is not named. See its `walking_reason` in `markers.bindings`.
 
 Known in lab takes: ANK on the inner ankle. The ankle angle is useless there. Hip stays right, knee X is some degrees off, because the ankle center comes from ANK. A foot marker that is wrong by less than the 60° still pulls hip and knee along. A static with the pelvis turned from the knees shifts hip and knee X by a constant for that person and day. Measured on all takes
 

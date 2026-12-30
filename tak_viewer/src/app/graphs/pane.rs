@@ -21,6 +21,9 @@ impl TakViewerApp {
             Some(lock) => lock.shown(&data, &mut view.tracks, ui, view.file_id),
             None => selection,
         };
+        // Only the open list shows them.
+        let missing = Self::angle_input(view, &self.marker_ui[slot], false).filter(|_| view.graph.list_open)
+            .and_then(|input| self.angles.missing(slot, &input));
         let settings = &self.settings;
         let before_focus = view.graph.joint_focus;
         let auto_dir = settings.com_auto_dir || crate::model::body::com::command_auto_dir();
@@ -46,6 +49,7 @@ impl TakViewerApp {
             com: self.com.curves(slot, view.file_id, view.pb.frame, auto_dir),
             auto_dir,
             joints: self.angles.joints(slot, view.file_id),
+            missing,
             focus_joints: settings.scene.anatomy,
             filters: &view.filters,
             names: &settings.channel_names,

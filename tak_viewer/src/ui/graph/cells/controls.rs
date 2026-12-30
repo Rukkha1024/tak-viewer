@@ -256,11 +256,12 @@ impl Rows<'_, '_> {
 
     /// A small button at the right end of the row.
     fn button(&mut self, row: &mut Row, id: Id, text: &str, width: f32, on: Option<Color32>) -> egui::Response {
-        self.button_with(row, id, text, width, on.map(|fill| (fill, Color32::WHITE)))
+        self.button_with(row, id, text, width, on.map(|fill| (fill, Color32::WHITE)), false)
     }
 
-    /// `on`: fill and text color of a lit one.
-    fn button_with(&mut self, row: &mut Row, id: Id, text: &str, width: f32, on: Option<(Color32, Color32)>) -> egui::Response {
+    /// `on`: fill and text color of a lit one. `warn`: amber edge and letter. A lit one keeps its own
+    /// fill and letter inside the edge. Same size either way.
+    fn button_with(&mut self, row: &mut Row, id: Id, text: &str, width: f32, on: Option<(Color32, Color32)>, warn: bool) -> egui::Response {
         let rect = Rect::from_min_size(pos2(row.right - width, row.rect.center().y - 6.5), vec2(width, 13.0));
         row.right = rect.left() - 2.0;
         let response = self.ui.interact(rect, id, Sense::click());
@@ -269,21 +270,29 @@ impl Rows<'_, '_> {
             None if response.hovered() => (Color32::from_gray(70), theme::TEXT),
             None => (Color32::from_gray(48), theme::TEXT_DIM),
         };
-        self.ui.painter().rect_filled(rect, 2.0, fill);
+        if warn {
+            // Boxes inside each other: the edge is one sharp point. A dark line parts it from a bright fill.
+            self.ui.painter().rect_filled(rect, 2.0, theme::WARN);
+            if on.is_some() { self.ui.painter().rect_filled(rect.shrink(1.0), 1.0, theme::PANEL_BG); }
+            self.ui.painter().rect_filled(rect.shrink(if on.is_some() { 2.0 } else { 1.0 }), 1.0, fill);
+        } else {
+            self.ui.painter().rect_filled(rect, 2.0, fill);
+        }
+        let color = if warn && on.is_none() { theme::WARN } else { color };
         self.ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(9.5), color);
         response
     }
 
     /// Letter that adds or removes a one-line cell, or switches a line of `Selected`.
     fn letter(&mut self, row: &mut Row, id: Id, text: &str, width: f32, color: Color32, control: Cell) {
-        self.letter_about(row, id, text, width, (color, Color32::WHITE), control, "");
+        self.letter_about(row, id, text, width, (color, Color32::WHITE), control, "", false);
     }
 
-    /// `about`: what the letter stands for, said first.
+    /// `about`: what the letter stands for, said first. `warn` as in `button_with`.
     #[allow(clippy::too_many_arguments)]
-    fn letter_about(&mut self, row: &mut Row, id: Id, text: &str, width: f32, lit: (Color32, Color32), control: Cell, about: &str) {
+    fn letter_about(&mut self, row: &mut Row, id: Id, text: &str, width: f32, lit: (Color32, Color32), control: Cell, about: &str, warn: bool) {
         let on = self.layout.lit(&control).is_some();
-        let response = self.button_with(row, id, text, width, on.then_some(lit)).on_hover_text(match (&control, on) {
+        let response = self.button_with(row, id, text, width, on.then_some(lit), warn).on_hover_text(match (&control, on) {
             (Cell::Selected { .. }, _) => format!("Show or hide {text}"),
             (_, on) if !about.is_empty() => format!("{about}\n{} this cell", if on { "Close" } else { "Add" }),
             (_, true) => format!("Close the {text} cell"),
@@ -512,7 +521,7 @@ fn body_rows(rows: &mut Rows<'_, '_>, st: &mut State, p: &Pane<'_>, base: Id, ou
     let mut row = rows.row(id);
     for (letter, axis, about) in lanes.into_iter().rev() {
         let width = if front.is_some() { 19.0 } else { 17.0 };
-        rows.letter_about(&mut row, id.with(axis), letter, width, (AXES[axis].1, Color32::WHITE), Cell::com(Axes::only(axis), front), about);
+        rows.letter_about(&mut row, id.with(axis), letter, width, (AXES[axis].1, Color32::WHITE), Cell::com(Axes::only(axis), front), about, false);
     }
     let whole = Cell::com(Axes::default(), None);
     rows.name(&row, id, 16.0, model::COM, Some(whole.clone()), || vec![whole]);
@@ -521,8 +530,13 @@ fn body_rows(rows: &mut Rows<'_, '_>, st: &mut State, p: &Pane<'_>, base: Id, ou
         let mut row = rows.row(id);
         let sides = joint.sides();
         for (side, color) in Side::ALL.into_iter().zip(theme::SIDE_COLORS).rev() {
+            let missing = p.missing.map_or(&[][..], |missing| missing[side as usize][joint as usize].at(p.frame));
+            let mut about = model::joint_about(joint, side);
+            if !missing.is_empty() {
+                about = format!("{} · Frame {} · Missing {}\n{about}", model::joint_name(joint, side), p.frame, missing.join(", "));
+            }
             rows.letter_about(&mut row, id.with(side.letter()), side.letter(), 17.0, (color, Color32::BLACK),
-                Cell::Joint { joint, side }, &model::joint_about(joint, side));
+                Cell::Joint { joint, side }, &about, !missing.is_empty());
         }
         let both = sides.iter().all(|cell| rows.layout.lit(cell).is_some());
         let joint_name = rows.title(&row, id, 16.0, joint.name(), both, || sides.to_vec());

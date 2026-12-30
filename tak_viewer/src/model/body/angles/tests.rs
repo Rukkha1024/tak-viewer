@@ -114,6 +114,65 @@ fn an_edit_repeats_the_angles_and_not_the_static() {
     assert_eq!(lab.statics.reads, 2);
 }
 
+/// The list colors a joint button from an answer that is there. It never asks for one.
+#[test]
+fn missing_markers_come_from_the_answer_and_not_from_one_before_an_edit() {
+    let mut lab = Lab::new("angle_missing");
+    lab.write("000001_tsta_static.tak", sample_full_body_static());
+    let gap = |from: u32| sample_full_body_tak(60, move |marker, frame| (marker != "LHEE" || !(from..20).contains(&frame)).then(|| standing_marker(marker, 0.0)));
+    let walk = Arc::new(lab.edited("000001_tsta_walk.tak", gap(10)));
+    let edited = Arc::new(lab.edited("000001_tsta_walk.tak", gap(15)));
+    let alone = Arc::new(lab.walk("000002_tsta_walk.tak", "LHEE"));
+    let ctx = egui::Context::default();
+    let mut worker = Worker::default();
+    fn input(file: usize, data: &Arc<ViewData>) -> Input<'_> {
+        Input { bars: false, file, data, selected: None, remote: false }
+    }
+    let frame = |worker: &mut Worker, mut shown: Option<Input<'_>>| {
+        worker.update(&ctx, std::array::from_fn(|slot| shown.take_if(|_| slot == 0)), false);
+    };
+    let settle = |worker: &mut Worker, file: usize, data: &Arc<ViewData>| {
+        let watchdog = crate::platform::work_queue::TestWatchdog::new();
+        loop {
+            frame(worker, Some(input(file, data)));
+            if worker.ready(0, &input(file, data)) { break; }
+            watchdog.pause(|| "angles".into());
+        }
+    };
+    let ankle = |worker: &Worker, file: usize, data: &Arc<ViewData>, frame: i64| {
+        worker.missing(0, &input(file, data)).map(|missing| {
+            assert!(missing.iter().flatten().enumerate().all(|(at, joint)| at == 2 || joint.stretches.is_empty()));
+            missing[0][2].at(frame).join(" ")
+        })
+    };
+    assert_eq!(ankle(&worker, 1, &walk, 12), None);
+    assert!(worker.idle(), "asking for the names starts nothing");
+    settle(&mut worker, 1, &walk);
+    assert_eq!([9, 10, 19, 20].map(|at| ankle(&worker, 1, &walk, at).unwrap()), ["", "LHEE", "LHEE", ""]);
+    assert_eq!(ankle(&worker, 2, &walk, 12), None, "another file");
+    // The cell closed: the answer stays true until an edit.
+    frame(&mut worker, None);
+    assert_eq!(ankle(&worker, 1, &walk, 12).as_deref(), Some("LHEE"));
+    assert_eq!(ankle(&worker, 1, &edited, 12), None, "nothing renews it");
+    // A cell on screen: the earlier answer stays until the new one is there, so nothing flickers.
+    frame(&mut worker, Some(input(1, &edited)));
+    assert!(ankle(&worker, 1, &edited, 12).is_some());
+    settle(&mut worker, 1, &edited);
+    assert_eq!([12, 15].map(|at| ankle(&worker, 1, &edited, at).unwrap()), ["", "LHEE"]);
+    // The same view shows another file for a while. The answer to the first one still counts.
+    settle(&mut worker, 2, &walk);
+    frame(&mut worker, None);
+    assert_eq!(ankle(&worker, 1, &edited, 15).as_deref(), Some("LHEE"));
+    // Another static: the earlier names go at once.
+    settle(&mut worker, 1, &edited);
+    worker.choose_static(&edited.take.path, lab.dir.join("gone_static.tak"));
+    frame(&mut worker, Some(input(1, &edited)));
+    assert_eq!(ankle(&worker, 1, &edited, 15), None);
+    // No static of that day: no names, whatever is missing.
+    settle(&mut worker, 3, &alone);
+    assert_eq!(ankle(&worker, 3, &alone, 12), None);
+}
+
 /// Inner markers are extra ones of the user. The official set gives the angles without them.
 #[test]
 fn a_label_edit_of_an_inner_marker_keeps_every_picture() {

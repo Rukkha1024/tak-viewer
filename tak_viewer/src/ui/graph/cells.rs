@@ -39,7 +39,10 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use tak_core::{biomech::direction::Horizontal, comments::Comments, view_data::ViewData};
+use tak_core::{
+    biomech::{direction::Horizontal, display_angles::MissingMarkers},
+    comments::Comments, view_data::ViewData,
+};
 
 // For the tests below this module.
 #[cfg(test)]
@@ -243,6 +246,8 @@ pub struct Pane<'a> {
     /// AP and ML of `com` follow the walking direction.
     pub auto_dir: bool,
     pub joints: Joints<'a>,
+    /// Markers without which a joint has no angle, `[side][joint]`. `None`: nothing calculated them.
+    pub missing: Option<&'a [[MissingMarkers; 3]; 2]>,
     pub focus_joints: bool,
     pub filters: &'a SharedFilters,
     pub names: &'a ChannelNames,

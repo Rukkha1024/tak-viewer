@@ -18,6 +18,24 @@ type Degrees = [f64; 3];
 pub struct AngleVariable {
     pub spec: &'static VariableSpec,
     pub series: Result<AngleSeries, String>,
+    pub missing: MissingMarkers,
+}
+
+/// The markers without which a joint has no angle, frame by frame. The calculation fills it where
+/// it finds no angle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MissingMarkers {
+    /// First frame and track names of each stretch with the same missing markers, in frame order.
+    pub stretches: Vec<(i64, Vec<String>)>,
+}
+
+impl MissingMarkers {
+    /// Empty: the frame has an angle, or none for another reason. A binary search, so a long take
+    /// costs a drawn frame a few comparisons.
+    pub fn at(&self, frame: i64) -> &[String] {
+        let next = self.stretches.partition_point(|(first, _)| *first <= frame);
+        next.checked_sub(1).map_or(&[], |at| &self.stretches[at].1)
+    }
 }
 
 pub struct AngleSeries {
@@ -131,9 +149,10 @@ fn compute<const DISPLAY: bool>(
                     AngleSeries::new(clock, count)
                 })
                 .map_err(str::to_owned);
-            Some((AngleVariable { spec, series }, side, joint))
+            Some((AngleVariable { spec, series, missing: MissingMarkers::default() }, side, joint))
         })
         .collect();
+    let mut missing_before = vec![0; outputs.len()];
     let mut geometry = geometry::tracks(selected, clock, count, &outputs);
     for index in 0..count {
         if cancelled() {
@@ -143,7 +162,7 @@ fn compute<const DISPLAY: bool>(
         if let Some(collector) = speeds.as_deref_mut() {
             collector.upper(model, index);
         }
-        for (output, side, joint) in &mut outputs {
+        for ((output, side, joint), before) in outputs.iter_mut().zip(&mut missing_before) {
             if let Ok(series) = &mut output.series {
                 let (moving, reference) = joint.segments(*side);
                 let poses = model
@@ -154,6 +173,15 @@ fn compute<const DISPLAY: bool>(
                 });
                 if let Some(collector) = speeds.as_deref_mut() {
                     collector.push(index, *side, *joint, rotation);
+                }
+                let missing = match rotation {
+                    Some(_) => 0,
+                    None => model.missing_markers(reference, index) | model.missing_markers(moving, index),
+                };
+                if missing != *before {
+                    *before = missing;
+                    let frame = clock.first_frame + index as i64;
+                    output.missing.stretches.push((frame, model.marker_names(missing)));
                 }
                 let raw = rotation.map(degrees);
                 if DISPLAY {

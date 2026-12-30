@@ -1,6 +1,6 @@
 use crate::app::*;
 use super::support::*;
-use super::graph_cells::{cells_click, cells_edit, cells_filled, cells_layout, cells_plot, cells_press, cells_texts};
+use super::graph_cells::{cells_click, cells_edit, cells_filled, cells_layout, cells_pane, cells_plot, cells_press, cells_texts};
 use crate::model::graph_cells::{self as cell_model, Axes, Cell};
 
 #[test]
@@ -384,7 +384,11 @@ fn angle_app(ctx: &egui::Context, dir: &Path, with_static: bool) -> TakViewerApp
     if with_static {
         std::fs::write(dir.join("000002_tsta_static.tak"), tak_core::sample_tak::sample_full_body_static()).unwrap();
     }
-    let (mut app, _) = open_converted(ctx, dir, "000002_tsta_walk", bending_walk());
+    angle_app_with(ctx, dir, bending_walk())
+}
+
+fn angle_app_with(ctx: &egui::Context, dir: &Path, walk: Vec<u8>) -> TakViewerApp {
+    let (mut app, _) = open_converted(ctx, dir, "000002_tsta_walk", walk);
     app.set_graph_float(false);
     dock::hide(&mut app.dock, Pane::Graph);
     app.dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(), 0.30, vec![Pane::Graph]);
@@ -492,4 +496,56 @@ fn an_angle_cell_out_of_sight_asks_for_no_work_and_a_com_cell_asks_for_no_angles
     dock::hide(&mut app.dock, Pane::Graph);
     frame_with(&ctx, &mut app, vec![]);
     assert!(!app.views[0].graph.angles_shown, "GRAPH closed");
+}
+
+/// A person who stands still, the left heel hidden on frames 50..=59 and the left toe on 55..=69.
+fn walk_with_a_hidden_foot() -> Vec<u8> {
+    use tak_core::sample_tak::{sample_full_body_tak, standing_marker};
+    sample_full_body_tak(120, |name, frame| {
+        let hidden = matches!((name, frame), ("LHEE", 50..=59) | ("LTOE", 55..=69));
+        (!hidden).then(|| standing_marker(name, 0.0))
+    })
+}
+
+/// Letters of the list's amber buttons, top to bottom.
+fn amber(app: &TakViewerApp, out: &egui::FullOutput) -> Vec<(&'static str, egui::Rect)> {
+    let pane = cells_pane(app);
+    let mut found: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Rect(r) if r.fill == theme::WARN && pane.contains(r.rect.center()) => Some(r.rect),
+        _ => None,
+    }).map(|edge| {
+        let letter = ["L", "R"].into_iter().find(|letter| text_rects(out, letter).iter().any(|text| edge.contains(text.center())));
+        (letter.expect("a letter in the amber edge"), edge)
+    }).collect();
+    found.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+    found
+}
+
+#[test]
+fn a_joint_without_its_markers_turns_amber_and_names_them() {
+    use crate::model::graph_cells::{Joint, Side};
+    let dir = tak_core::test_support::TempDir::new("tak_viewer_angles_missing");
+    let ctx = egui::Context::default();
+    std::fs::write(dir.join("000002_tsta_static.tak"), tak_core::sample_tak::sample_full_body_static()).unwrap();
+    let mut app = angle_app_with(&ctx, &dir, walk_with_a_hidden_foot());
+    app.views[0].pb.frame = 57;
+    let out = frame_with(&ctx, &mut app, vec![]);
+    assert!(amber(&app, &out).is_empty() && app.angles.idle(), "the color alone starts no calculation");
+
+    cells_edit(&mut app, crate::ui::graph::cells::Edit::Click(Cell::Joint { joint: Joint::Knee, side: Side::R }));
+    let out = wait_angles(&ctx, &mut app);
+    let ankle = cells_texts(&app, &out, "Ankle")[0];
+    let [("L", button)] = amber(&app, &out)[..] else { panic!("the left ankle alone: {:?}", amber(&app, &out)) };
+    assert!((button.center().y - ankle.center().y).abs() < 2.0, "{button:?} {ankle:?}");
+
+    ctx.style_mut(|s| { s.interaction.tooltip_delay = 0.0; s.interaction.show_tooltips_only_when_still = false; });
+    let about = "Left foot relative to left shank · order X-Y-Z · deg\nAdd this cell";
+    for (frame, names) in [(45, None), (52, Some("LHEE")), (57, Some("LHEE, LTOE")), (65, Some("LTOE")), (70, None)] {
+        app.views[0].pb.frame = frame;
+        for _ in 0..3 { frame_with(&ctx, &mut app, vec![egui::Event::PointerMoved(button.center())]); }
+        let out = frame_with(&ctx, &mut app, vec![]);
+        assert_eq!(amber(&app, &out).iter().map(|(_, edge)| *edge).collect::<Vec<_>>(), names.map(|_| button).into_iter().collect::<Vec<_>>(), "{frame}");
+        let text = names.map_or(about.to_owned(), |names| format!("L Ankle · Frame {frame} · Missing {names}\n{about}"));
+        assert_eq!(text_rects(&out, &text).len(), 1, "{frame}: {text}");
+    }
 }

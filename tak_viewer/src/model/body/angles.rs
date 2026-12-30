@@ -11,7 +11,7 @@ use std::{
 use eframe::egui;
 use tak_core::{
     biomech::{
-        display_angles::{self, Calibration, Unavailable},
+        display_angles::{self, Calibration, MissingMarkers, Unavailable},
         static_find::{session_key, validate_capture_days, StaticLookup, StaticUnavailable},
     },
     edit::Revision,
@@ -119,6 +119,7 @@ struct Output {
     speeds: Option<crate::model::activity::Speeds>,
     generation: u64,
     joints: [[Result<Arc<Curves>, Reason>; 3]; 2],
+    missing: [[MissingMarkers; 3]; 2],
     elapsed: Duration,
 }
 
@@ -146,6 +147,8 @@ pub struct Input<'a> {
 
 pub struct Worker {
     work: BodyWorker<Request, Answer, Statics>,
+    /// What the views with angles on screen asked for last. An edit renews those.
+    asked: [Option<Request>; SLOTS],
     scales: BodyWorker<Request, Option<u16>, ()>,
     auto: bool,
     /// By `person`, so one pick serves all takes of a person and day in a folder.
@@ -160,6 +163,7 @@ impl Default for Worker {
     fn default() -> Self {
         Self {
             work: BodyWorker::new("viewer-angles", Err(Reason::Stopped)),
+            asked: Default::default(),
             scales: BodyWorker::new("viewer-joint-scale", None),
             auto: false,
             picked: BTreeMap::new(),
@@ -309,10 +313,29 @@ impl Worker {
         }
     }
 
+    /// The markers without which a joint of this file has no angle, `[side][joint]`. Never starts a
+    /// calculation. With angles on screen the answer from before an edit stays until the new one is
+    /// there, as their curves do. Off screen nothing renews it, so then only an exact one counts.
+    pub fn missing(&self, slot: usize, input: &Input<'_>) -> Option<&[[MissingMarkers; 3]; 2]> {
+        let answer = match self.asked[slot].as_ref().filter(|asked| asked.file == input.file) {
+            Some(asked) => {
+                let (key, answer) = self.work.accepted(slot)?;
+                let same = Request { bars: key.bars, revision: key.revision, ..asked.clone() } == *key;
+                same.then_some(answer)
+            }
+            None => {
+                let key = self.request(input);
+                self.work.known(slot, &key).or_else(|| self.work.known(slot, &Request { bars: true, ..key }))
+            }
+        }?;
+        answer.as_ref().ok().map(|output| &output.missing)
+    }
+
     /// `None` = no angle cell of that view is on screen.
     pub fn update(&mut self, ctx: &egui::Context, inputs: [Option<Input<'_>>; SLOTS], auto: bool) {
         self.auto = auto;
-        let requests = std::array::from_fn(|slot| inputs[slot].as_ref().map(|input| self.request(input)));
+        let requests: [_; SLOTS] = std::array::from_fn(|slot| inputs[slot].as_ref().map(|input| self.request(input)));
+        self.asked.clone_from(&requests);
         self.work.update(ctx, requests, |slot, request, results| {
             let data = inputs[slot].as_ref().expect("requested angle input").data.clone();
             let request = request.clone();
@@ -430,7 +453,7 @@ fn calculate(
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    (!cancelled()).then(|| Ok(Arc::new(Output { joints, speeds, generation, elapsed: start.elapsed() })))
+    (!cancelled()).then(|| Ok(Arc::new(Output { joints, missing: found.missing, speeds, generation, elapsed: start.elapsed() })))
 }
 
 #[cfg(test)]

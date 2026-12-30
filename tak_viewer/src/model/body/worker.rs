@@ -55,6 +55,11 @@ where
         self.accepted[slot].as_ref()
     }
 
+    /// Any earlier answer to exactly this key, also one that another file has replaced in its view.
+    pub fn known(&self, slot: usize, key: &K) -> Option<&V> {
+        self.accepted(slot).into_iter().chain(&self.results).find(|(old, _)| old == key).map(|(_, value)| value)
+    }
+
     pub fn ready(&self, slot: usize, key: &K) -> bool {
         self.accepted(slot).is_some_and(|(old, _)| old == key)
     }

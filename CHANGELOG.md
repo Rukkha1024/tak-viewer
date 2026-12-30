@@ -1,5 +1,11 @@
 # 변경 사항
 
+## v0.159.0 — 2026-12-30
+
+- In the GRAPH list, the L or R button of Hip, Knee or Ankle turns amber on a frame where the joint has no angle because markers are missing. Point at it to read which ones, for example `L Ankle · Frame 472 · Missing LHEE, LTOE`. A button whose graph is open keeps its own color inside the amber edge.
+- The colors come with the joint angles, so they show once you open a joint graph or turn on Joint Bars for that file. One open joint is enough for all six.
+- `--biomech` names the same markers as `missing_markers` on each frame without an angle.
+
 ## v0.158.0 — 2026-12-30
 
 - `Reconstruct` brings back the marker points a take had when its `.takm` was made. Open the menu of a file or press `Shift+R`. All names go away, Comments and Progress stay, `Ctrl+Z` undoes it. It works for local files that hold these points, also right after you saved a `.tak` as `.takm`.

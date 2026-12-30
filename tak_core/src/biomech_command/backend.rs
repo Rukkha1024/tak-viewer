@@ -143,6 +143,7 @@ pub(super) struct Calculation {
     pub results: BiomechResult,
     pub geometry: Vec<VariableResult<f64>>,
     pub raw_angles: HashMap<&'static str, Series>,
+    pub missing_markers: HashMap<&'static str, angles::MissingMarkers>,
     pub read_warnings: Vec<String>,
     plate_reason: Option<String>,
     model_reason: Option<String>,
@@ -234,6 +235,7 @@ pub(super) fn calculate(
         results: BiomechResult::default(),
         geometry: Vec::new(),
         raw_angles: HashMap::new(),
+        missing_markers: HashMap::new(),
         read_warnings,
         plate_reason: None,
         model_reason: markers.profile_reason().map(str::to_owned),
@@ -440,6 +442,7 @@ fn append_angles(
         if !selected_key(variable.spec.compute) {
             continue;
         }
+        calculation.missing_markers.insert(variable.spec.id, variable.missing);
         let series = variable.series.map(|angle| {
             calculation.raw_angles.insert(variable.spec.id, angle.raw);
             VariableSeries {
