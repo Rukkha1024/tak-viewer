@@ -9,8 +9,9 @@ use super::pattern::{is_wsl_share, open_pattern_source, PatternReadGuard};
 use tak_core::edit::fill::{FillRequest, NumericalFill};
 use tak_core::edit::label::LabelEditor;
 use tak_core::edit::smooth::{NumericalSmooth, SmoothRequest};
-use tak_core::edit::{edit_reason, EditPatch, EditSelection};
+use tak_core::edit::{edit_reason, EditPatch, EditSelection, ReconstructInput, ReconstructRefusal};
 pub(in crate::app) use tak_core::edit::SOURCE_CHANGED;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub(in crate::app) struct PreparedSession {
@@ -106,6 +107,56 @@ pub(super) enum MarkerJob {
         revision: Revision,
         rx: mpsc::Receiver<Result<tak_core::view_data::ViewData, String>>,
     },
+}
+
+/// Replacement marker points, or a worker closure that makes them from its source.
+pub(super) enum ReconstructSource {
+    Input(ReconstructInput),
+    Worker(Box<dyn FnOnce(&AtomicBool) -> Result<ReconstructInput, ReconstructRefusal> + Send>),
+}
+
+impl ReconstructSource {
+    pub(super) fn worker(
+        make: impl FnOnce(&AtomicBool) -> Result<ReconstructInput, ReconstructRefusal> + Send + 'static,
+    ) -> Self {
+        Self::Worker(Box::new(make))
+    }
+}
+
+impl From<ReconstructInput> for ReconstructSource {
+    fn from(input: ReconstructInput) -> Self { Self::Input(input) }
+}
+
+impl From<PathBuf> for ReconstructSource {
+    fn from(path: PathBuf) -> Self {
+        Self::worker(move |cancelled| tak_core::edit::read_reconstruct_input(&path, cancelled))
+    }
+}
+
+/// Replacement marker points from the saved file's first points: whether a source can make them, and how.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct ReconstructPoints {
+    /// Memory only; no file read and no copy of samples.
+    pub(in crate::app) available: fn(&ViewData) -> bool,
+    /// Run on a worker after the question is answered.
+    pub(in crate::app) load: fn(&EditDocument, &AtomicBool) -> Result<ReconstructInput, ReconstructRefusal>,
+}
+
+/// Replacement points from the compact first points kept by the open file.
+pub(in crate::app) fn reconstruct_points() -> ReconstructPoints {
+    ReconstructPoints { available: has_first_points, load: load_first_points }
+}
+
+fn has_first_points(data: &ViewData) -> bool { data.first_points.is_some() }
+
+fn load_first_points(document: &EditDocument, cancelled: &AtomicBool) -> Result<ReconstructInput, ReconstructRefusal> {
+    let path = document.save_path().unwrap_or(document.source_path());
+    match tak_core::takm::first_points(path, cancelled) {
+        Ok(Some((input, _))) => Ok(input),
+        Ok(None) => Err(ReconstructRefusal::UnsupportedOpen),
+        Err(_) if cancelled.load(Ordering::Acquire) => Err(ReconstructRefusal::Cancelled),
+        Err(error) => Err(ReconstructRefusal::RawRead(error.to_string())),
+    }
 }
 
 /// The words are in core, the same for a server file.
@@ -353,6 +404,29 @@ fn validate_initial_marker_source(
 }
 
 impl TakViewerApp {
+    /// Tests and pictures give Reconstruct a synthetic source.
+    #[cfg(test)]
+    pub(in crate::app) fn set_reconstruct_points(&mut self, points: ReconstructPoints) {
+        self.reconstruct_points = points;
+        for tab in self.layout_tabs.tabs() { self.editor_cache.borrow_mut().invalidate(tab.id); }
+    }
+
+    /// Whether this view's open document has replacement points and exact motion to edit.
+    /// Memory only.
+    pub(in crate::app) fn reconstruct_available_for_view(&self, view: &View) -> bool {
+        if view.remote.is_some() || view.edit_document.is_none() { return false; }
+        let Some(data) = view.data.as_ref() else { return false; };
+        // A still, stride preview or first pose has no exact motion yet; asking then would
+        // only be refused after the question is answered.
+        if data.c3d.is_some() || data.is_preview() || data.is_first_pose() { return false; }
+        (self.reconstruct_points.available)(data)
+    }
+
+    /// Whether the active view of `slot` has replacement points.
+    pub(in crate::app) fn reconstruct_available(&self, slot: usize) -> bool {
+        self.views.get(slot).is_some_and(|view| self.reconstruct_available_for_view(view))
+    }
+
     pub(super) fn marker_command_block(&self, slot: usize, allow_capture: bool) -> Option<&'static str> {
         if self.views[slot].path().is_some_and(|path| self.recording_file_busy(path)) { return Some(history::watch::delete::BUSY); }
         if self.views[slot].path().is_some_and(|path| self.progress_writing(path)) {
@@ -365,7 +439,7 @@ impl TakViewerApp {
         }
         if view.edit_refresh.is_some() { return Some(PATTERN_REFRESH); }
         if (self.no_persist && !(self.remote.write_probe && view.remote.is_some()) && !allow_capture)
-            || self.dirty_prompt.is_some()
+            || self.asking()
             || self.hold.is_some()
             || self.comment_edit.is_some()
             || view.remote_loading.is_some()
@@ -588,6 +662,81 @@ impl TakViewerApp {
         self.takm_note = Some(("Getting markers ready…".into(), now));
     }
 
+    /// Start the marker replacement on a worker. No menu or CLI command;
+    /// the caller supplies the replacement input or a worker closure that makes it.
+    pub(super) fn start_marker_reconstruct(&mut self, ctx: &egui::Context, slot: usize, source: impl Into<ReconstructSource>) {
+        let now = ctx.input(|i| i.time);
+        self.sync_marker_command_view(slot);
+        if let Some(reason) = self.marker_command_block(slot, false) {
+            self.takm_note = Some((reason.into(), now));
+            return;
+        }
+        let view = &self.views[slot];
+        if view.remote.is_some() || view.data.as_ref().is_some_and(|data| data.c3d.is_some()) {
+            self.takm_note = Some(("이 파일의 마커는 원본으로 되돌릴 수 없어요.".into(), now));
+            return;
+        }
+        let Some(document) = view.edit_document.clone() else { return; };
+        let Some(data) = view.data.clone() else { return; };
+        let stamp = view.source_stamp.clone();
+        let Ok(doc) = document.lock() else { return; };
+        let (id, loaded) = (doc.id(), doc.snapshot().is_loaded());
+        let path = doc.source_path().to_path_buf();
+        let worker_doc = doc.clone();
+        drop(doc);
+        let loaded_creation = if loaded {
+            let Some(session) = self.marker_sessions.get(&id) else {
+                self.takm_note = Some(("원본 편집 정보를 찾을 수 없어요. 다시 열어 주세요.".into(), now));
+                return;
+            };
+            Some(session.creation.clone())
+        } else {
+            None
+        };
+        let source = source.into();
+        let selection = self.views[slot].edit_selection_state();
+        let worker_selection = selection.clone();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.marker_ui[slot].detached_job_selection = false;
+        self.marker_ui[slot].reconstruct_cancel = Some(cancelled.clone());
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<EditDone, String> {
+                let (snapshot, creation, prepared) = match loaded_creation {
+                    Some(creation) => (worker_doc.snapshot(), creation, None),
+                    None => {
+                        let prepared = read_marker_input(&path, &data, None, stamp.as_ref(), false)?;
+                        let mut temp = worker_doc.clone();
+                        let expected = temp.revision();
+                        temp.install_prepared(expected, prepared.input).map_err(edit_error)?;
+                        let creation = prepared.session.creation.clone();
+                        (temp.snapshot(), creation, Some((temp, prepared.session)))
+                    }
+                };
+                let input = match source {
+                    ReconstructSource::Input(input) => input,
+                    ReconstructSource::Worker(make) => make(cancelled.as_ref()).map_err(|refusal| refusal.to_string())?,
+                };
+                let outcome = tak_core::edit::reconstruct::reconstruct_with_selection(
+                    &snapshot, &input, &creation, worker_selection, &cancelled,
+                ).map_err(|refusal| refusal.to_string())?;
+                let (patch, view, message) = if let Some(patch) = outcome.patch {
+                    let view = data.rebuild_marker_patch(&patch).map_err(edit_error)?;
+                    (Some(patch), Some(view), "Reconstructed · Ctrl+Z".to_owned())
+                } else {
+                    (None, None, outcome.result.message)
+                };
+                Ok(EditDone { patch, view, message, detail: String::new(),
+                    live: None, prepared, reuse_pattern: None, #[cfg(windows)] source_guard: None })
+            })();
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+        self.marker_ui[slot].job = Some(MarkerJob::Edit { document: id, selection, rx });
+        self.takm_note = Some(("원본 마커를 읽는 중이에요…".into(), now));
+    }
+
     fn start_prepared_command(
         &mut self,
         ctx: &egui::Context,
@@ -655,6 +804,7 @@ impl TakViewerApp {
                 drop_later(Some(old));
             }
             let Some(job) = self.marker_ui[slot].job.take() else {
+                self.marker_ui[slot].reconstruct_cancel = None;
                 self.start_marker_refresh(ctx, slot);
                 continue;
             };
@@ -870,6 +1020,7 @@ impl TakViewerApp {
                 },
             }
             if self.marker_ui[slot].job.is_none() {
+                self.marker_ui[slot].reconstruct_cancel = None;
                 self.marker_ui[slot].fail_edit(&self.action_log, "preparation or calculation failed");
             }
         }

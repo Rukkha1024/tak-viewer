@@ -313,6 +313,7 @@ const CORE: &[(&str, Key, u8, &str)] = &[
     ("Smooth Selected Markers", Key::X, 0, "Markers"),
     ("Smooth All in Range", Key::X, SHIFT, "Markers"),
     ("Smooth Full Take", Key::X, COMMAND | ALT, "Markers"),
+    ("Reconstruct", Key::R, SHIFT, "Markers"),
     ("Select All", Key::A, COMMAND, "Focused List or 3D"),
     ("Delete", Key::Delete, 0, "Focused Area"),
     ("Clear or Cancel", Key::Escape, 0, "Focused Area"),

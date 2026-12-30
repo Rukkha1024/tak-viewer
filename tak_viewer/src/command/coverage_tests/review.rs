@@ -85,6 +85,7 @@ fn copied_commands_have_expected_destinations() {
             "--overlay-numbers" => &["distances.jsonl"],
             "--capture"|"--check"|"--export-c3d-batch"|"--to-takm" => &["output"],
             "--edit" => &["NEW.takm"],
+            "--reconstruct" => &["NEW.takm"],
             "--export-c3d"|"--save-c3d" => &["OUT.c3d"],
             "--screenshot" => &["shot.png"],
             "--send" if words.contains(&"--picture") => &["OUT.png"],

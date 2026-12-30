@@ -192,6 +192,7 @@ impl TakViewerApp {
                     .or_else(|| view.overlays[index].as_ref().and_then(|o| o.owner().shared_target()))
             });
             let has_overlay = overlays.iter().any(Option::is_some);
+            let reconstruct = self.reconstruct_available_for_view(view);
             let entry = |path: &Path, index: usize| {
                 let remote = (index == 0).then(|| view.remote_loading.as_ref().map(|(_, location, _)| location)
                     .or(view.remote.as_ref()).filter(|location| location.memory_key() == path)).flatten();
@@ -235,6 +236,7 @@ impl TakViewerApp {
                     } else {
                         self.folder_outside_workspace(path)
                     },
+                    reconstruct: index == 0 && reconstruct,
                 }
             };
             let mut entries = vec![entry(&own, 0)];
@@ -263,7 +265,7 @@ impl TakViewerApp {
 
     /// What a click in OPEN EDITORS asked for (applied after drawing).
     pub(in crate::app) fn editor_action(&mut self, ctx: &egui::Context, a: EditorAction) {
-        if self.dirty_prompt.is_some() {
+        if self.asking() {
             return;
         }
         if let EditorAction::Command { command, row, selected } = a {
@@ -363,6 +365,11 @@ impl TakViewerApp {
             ExportC3d => {
                 let paths = selection().filter(|entry| entry.remote.is_none()).map(|entry| entry.path.clone()).collect();
                 self.open_c3d_export(ctx, paths);
+            }
+            Reconstruct if row.file_slot == 0 => {
+                if self.activate_editor_view(row.tab_id, row.slot) {
+                    self.request_reconstruct(ctx, row.slot);
+                }
             }
             ShowWorkspace => {
                 let path = if let Some(location) = &entry.remote { self.workspace.key_for_remote(location) }

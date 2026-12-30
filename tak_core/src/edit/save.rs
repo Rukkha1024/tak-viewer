@@ -1,6 +1,7 @@
 //! TAKM marker saves. Run all functions in this module on a worker thread.
 use super::{DocumentSnapshot, EditError, PreparedInput, Revision};
 use crate::{comments, tak, takm};
+use crate::tak::Uid;
 use crate::file_stamp;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod streaming;
@@ -26,6 +28,9 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 fn error(e: impl std::fmt::Display) -> EditError { EditError::Other(e.to_string()) }
 fn conflict() -> EditError { EditError::FileChangedOnDisk }
 fn journal_too_long() -> EditError { error("TAKM Comment journal exceeds the byte limit") }
+/// A compact save that cannot keep its first points leaves the file unchanged.
+pub(super) const FIRST_POINTS_UNSAVED: &str = "첫 마커 위치를 지킬 수 없어 저장하지 않았어요. 파일은 그대로예요.";
+pub(super) fn first_points_error() -> EditError { error(FIRST_POINTS_UNSAVED) }
 
 pub(super) fn journal_start(len: u64, fixed: u64) -> Result<u64, EditError> {
     let start = takm::v2_write::comment_header(fixed);
@@ -340,9 +345,10 @@ fn change_count(bytes: &mut [u8], at: usize, delta: i64) -> Result<(), EditError
 fn definition_parents(snapshot: &DocumentSnapshot, src: &[u8], dst: &[u8])
     -> Result<(HashSet<tak::Uid>, i64, i64), EditError>
 {
-    let base = &snapshot.input().ok_or(EditError::NotLoaded)?.nodes_prefix;
+    snapshot.input().ok_or(EditError::NotLoaded)?;
+    let base = snapshot.base_nodes_prefix();
     if dst.get(..5) != base.get(..5) { return Err(conflict()); }
-    if src.get(5..) == base.get(5..) && dst == base.as_ref() {
+    if src.get(5..) == base.get(5..) && dst == base {
         return Ok((HashSet::new(), 0, 0));
     }
     let tables = |b: &[u8]| tak::nodes::collect_groups(b, |g,r| (g.uid,r)).map_err(error);
@@ -378,14 +384,14 @@ fn definition_parents(snapshot: &DocumentSnapshot, src: &[u8], dst: &[u8])
     Ok((parents, (a.len() - original.len()) as i64, (b.len() - original.len()) as i64))
 }
 
-// Count from the immutable input, independent of deltas used to write the file.
-pub(super) fn verify_counts(input: &super::DocumentInput, nodes: &[u8], channels: &[u8],
-    tracks: usize, groups_added: i64) -> Result<(), EditError>
+// Count from the immutable active base, independent of deltas used to write the file.
+pub(super) fn verify_counts(base_nodes: &[u8], base_channels: &[u8], base_tracks: usize,
+    nodes: &[u8], channels: &[u8], tracks: usize, groups_added: i64) -> Result<(), EditError>
 {
-    let delta = tracks as i64 - input.tracks.len() as i64;
+    let delta = tracks as i64 - base_tracks as i64;
     for (base, actual, at, change) in [
-        (&input.nodes_prefix, nodes, 1, delta + groups_added),
-        (&input.channels_prefix, channels, 6, delta),
+        (base_nodes, nodes, 1, delta + groups_added),
+        (base_channels, channels, 6, delta),
     ] {
         let mut expected = base.get(..at + 4).ok_or_else(conflict)?.to_vec();
         change_count(&mut expected, at, change)?;
@@ -408,47 +414,198 @@ fn verify_definition_node(node: &tak::nodes::MarkerNode, raw: &[u8], target: &su
     Ok(())
 }
 
+struct BaseCandidate<'a> {
+    tracks: &'a [super::RawTrack],
+    active: bool,
+}
+
+fn marker_span(nodes: &[u8], prop: &tak::nodes::PropRecord) -> Result<(usize, usize), EditError> {
+    let end = prop.end.checked_add(68).ok_or(EditError::UnsupportedLayout)?;
+    if prop.start > end || end > nodes.len() { return Err(EditError::UnsupportedLayout); }
+    Ok((prop.start, end))
+}
+
+// A source marker set that is not the active base must belong to a base this document
+// registered. Superseded bases may carry saved definition-only node changes.
+fn source_matches_base(candidate: &BaseCandidate<'_>, parsed: &[tak::nodes::MarkerNode],
+    spans: &[(usize, usize)], nodes: &[u8], created: &HashSet<Uid>) -> bool
+{
+    let mut seen = HashSet::new();
+    for (node, &(start, end)) in parsed.iter().zip(spans) {
+        let raw = &nodes[start..end];
+        if let Some(base) = candidate.tracks.iter().find(|track| track.uid == node.uid) {
+            if !seen.insert(node.uid) { return false; }
+            if raw != base.records.node.as_ref() {
+                if candidate.active || !base.records.serialization_verified { return false; }
+                if verify_definition_node(node, raw, base).is_err() { return false; }
+            }
+        } else if !created.contains(&node.uid) {
+            return false;
+        }
+    }
+    seen.len() == candidate.tracks.len()
+}
+
+fn output_track_safe(track: &super::RawTrack, bases: &[BaseCandidate<'_>]) -> bool {
+    if super::label::strict_track(track).is_ok() { return true; }
+    bases.iter().any(|base| base.tracks.iter().any(|old| {
+        old.uid == track.uid && old.name == track.name && old.label == track.label
+            && old.records == track.records && old.samples == track.samples
+    }))
+}
+
+/// Whether a kept channel belongs to `uid` or names it. Samples are no names: the short id of a
+/// recorded marker occurs in device data by chance.
+fn used_by_channel<'a>(records: impl IntoIterator<Item = &'a tak::channels::ChannelRecord>, channels: &[u8], uid: &Uid) -> bool {
+    records.into_iter().any(|rec| rec.uid == *uid || channels[rec.start..rec.data_start].windows(16).any(|w| w == uid))
+}
+
 /// Rewrite verified declarations, linked nodes and marker Translation records.
 pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], channels: &[u8]) -> Result<(Vec<u8>, Vec<u8>), EditError> {
     let input = snapshot.input().ok_or(EditError::NotLoaded)?;
+    if nodes.len() < 5 || channels.len() < 10 { return Err(EditError::UnsupportedLayout); }
     let assets = tak::nodes::skeleton_asset_set(nodes).map_err(error)?;
     let parsed = tak::nodes::parse_marker_nodes(nodes, &assets).map_err(error)?;
     let props = tak::nodes::property_records(nodes, &tak::nodes::MARKER_SIGNATURES).map_err(error)?;
     if parsed.len() != props.len() || props.is_empty() { return Err(EditError::UnsupportedLayout); }
-    let original: HashMap<_, _> = input.tracks.iter().map(|t| (t.uid, t)).collect();
+    let base_tracks = snapshot.base_tracks();
+    let original: HashMap<_, _> = base_tracks.iter().map(|t| (t.uid, t)).collect();
+    if original.len() != base_tracks.len() { return Err(EditError::DuplicateUid); }
     let mut present = HashSet::new();
+    for node in &parsed { if !present.insert(node.uid) { return Err(EditError::DuplicateUid); } }
+    let prefix_end = props[0].start;
+    let prefix = snapshot.definition_prefix().unwrap_or(snapshot.base_nodes_prefix());
+    if prefix.len() < 5 { return Err(EditError::UnsupportedLayout); }
+    let (parents, old_sets, new_sets) = definition_parents(snapshot, &nodes[..prefix_end], prefix)?;
+    verify_counts(snapshot.base_nodes_prefix(), snapshot.base_channels_prefix(), base_tracks.len(),
+        nodes, channels, parsed.len(), old_sets)?;
+    let spans = props.iter().map(|prop| marker_span(nodes, prop)).collect::<Result<Vec<_>, _>>()?;
+    let mut previous_end = prefix_end;
+    for &(start, end) in &spans {
+        if start < previous_end { return Err(EditError::UnsupportedLayout); }
+        previous_end = end;
+    }
+    let source_uids: HashSet<Uid> = parsed.iter().map(|node| node.uid).collect();
+    // An ordinary document always keeps the original checks. Only a replaced marker base
+    // may rebuild the marker set from a source that matches a registered base.
+    let (base_missing, node_conflict, order_differs) = if snapshot.has_replaced_base() {
+        let base_order: Vec<Uid> = base_tracks.iter().map(|track| track.uid).collect();
+        let source_base_order: Vec<Uid> = parsed.iter().map(|node| node.uid)
+            .filter(|uid| original.contains_key(uid)).collect();
+        let base_missing = base_order.iter().any(|uid| !source_uids.contains(uid));
+        let mut node_conflict = false;
+        for (node, &(start, end)) in parsed.iter().zip(&spans) {
+            let Some(t) = original.get(&node.uid) else { continue };
+            let raw = &nodes[start..end];
+            if t.records.serialization_verified && raw != t.records.node.as_ref() {
+                let allowed = node.parent.is_some_and(|p| parents.contains(&p))
+                    || t.label.is_some_and(|k| parents.contains(&k.parent));
+                if !allowed { node_conflict = true; }
+            }
+        }
+        let order_differs = !base_missing && source_base_order != base_order;
+        (base_missing, node_conflict, order_differs)
+    } else {
+        (false, false, false)
+    };
+    if base_missing || node_conflict || order_differs {
+        let replaced = snapshot.replaced_bases();
+        let active_replaced = snapshot.active_marker_base();
+        let mut candidates = Vec::with_capacity(1 + replaced.len());
+        candidates.push(BaseCandidate { tracks: &input.tracks, active: active_replaced.is_none() });
+        for base in &replaced {
+            let active = active_replaced.as_ref().is_some_and(|active| Arc::ptr_eq(active, base));
+            candidates.push(BaseCandidate { tracks: base.tracks(), active });
+        }
+        let created = snapshot.created_uids();
+        if !candidates.iter().any(|candidate| source_matches_base(candidate, &parsed, &spans, nodes, &created)) {
+            return Err(conflict());
+        }
+        for uid in snapshot.track_order() {
+            let track = snapshot.track(uid).ok_or(EditError::UnsupportedLayout)?;
+            if !output_track_safe(track, &candidates) { return Err(EditError::UnsupportedLayout); }
+        }
+        let mut gaps = Vec::new();
+        let mut cursor = prefix_end;
+        for &(start, end) in &spans {
+            if start > cursor { gaps.extend_from_slice(&nodes[cursor..start]); }
+            cursor = end;
+        }
+        let tail = &nodes[cursor..];
+        let mut new_nodes = Vec::with_capacity(nodes.len());
+        new_nodes.extend_from_slice(&nodes[..5]);
+        new_nodes.extend_from_slice(&prefix[5..]);
+        for uid in snapshot.track_order() {
+            let track = snapshot.track(uid).ok_or(EditError::UnsupportedLayout)?;
+            new_nodes.extend_from_slice(&track.records.node);
+        }
+        new_nodes.extend_from_slice(&gaps);
+        new_nodes.extend_from_slice(tail);
+        let inventory = tak::channels::iter_channel_inventory(channels).map_err(error)?;
+        let mut rebuilt = channels[..10].to_vec();
+        let mut seen_source = HashSet::new();
+        for rec in &inventory {
+            if source_uids.contains(&rec.uid) {
+                if !seen_source.insert(rec.uid) || rec.kind != "Vector3fChannel" || rec.name != "Translation"
+                    || rec.default(channels) != [0u8; 12] {
+                    return Err(EditError::UnsupportedLayout);
+                }
+            } else {
+                rebuilt.extend_from_slice(&channels[rec.start..rec.end]);
+            }
+        }
+        if seen_source.len() != source_uids.len() { return Err(EditError::UnsupportedLayout); }
+        let kept: Vec<_> = inventory.iter().filter(|rec| !source_uids.contains(&rec.uid)).collect();
+        for uid in snapshot.track_order() {
+            let track = snapshot.track(uid).ok_or(EditError::UnsupportedLayout)?;
+            if track.uid == [0; 16] || track.records.node.is_empty() || track.records.translation_header.len() < 4
+                || prefix.windows(16).any(|w| w == track.uid)
+                || gaps.windows(16).any(|w| w == track.uid)
+                || tail.windows(16).any(|w| w == track.uid)
+                || used_by_channel(kept.iter().copied(), channels, &track.uid) {
+                return Err(EditError::UnsupportedLayout);
+            }
+        }
+        let track_count = snapshot.track_order().len() as i64;
+        let source_count = parsed.len() as i64;
+        for uid in snapshot.track_order() {
+            let track = snapshot.track(uid).ok_or(EditError::UnsupportedLayout)?;
+            let h = &track.records.translation_header;
+            rebuilt.extend_from_slice(&h[..h.len() - 4]);
+            rebuilt.extend_from_slice(&u32::try_from(track.samples.len()).map_err(error)?.to_le_bytes());
+            for s in track.samples.iter() { rebuilt.extend_from_slice(&s.0); }
+        }
+        change_count(&mut new_nodes, 1, track_count - source_count + new_sets - old_sets)?;
+        change_count(&mut rebuilt, 6, track_count - source_count)?;
+        return Ok((new_nodes, rebuilt));
+    }
     let mut removals = Vec::new();
     let mut replacements = Vec::new();
-    let prefix_end = props[0].start;
-    let prefix = snapshot.definition_prefix().unwrap_or(&input.nodes_prefix);
-    let (parents, old_sets, new_sets) = definition_parents(snapshot, &nodes[..prefix_end], prefix)?;
-    verify_counts(input, nodes, channels, parsed.len(), old_sets)?;
     let mut last_end = 0;
-    for (node, prop) in parsed.iter().zip(&props) {
-        if !present.insert(node.uid) { return Err(EditError::DuplicateUid); }
-        let end = prop.end.checked_add(68).ok_or(EditError::UnsupportedLayout)?;
-        if end > nodes.len() { return Err(EditError::UnsupportedLayout); }
+    for (i, node) in parsed.iter().enumerate() {
+        let (start, end) = spans[i];
         last_end = end;
         let Some(t) = snapshot.track(&node.uid) else {
             if original.contains_key(&node.uid) { return Err(EditError::UnsupportedLayout); }
             // This node was written during this editing session and has since been undone or
             // emptied. The source version is checked before serialization and replacement.
-            removals.push((prop.start, end));
+            removals.push((start, end));
             continue;
         };
-        let raw = &nodes[prop.start..end];
+        let raw = &nodes[start..end];
         if t.records.serialization_verified && raw != t.records.node.as_ref() {
             if !node.parent.is_some_and(|p| parents.contains(&p))
                 && !t.label.is_some_and(|k| parents.contains(&k.parent)) { return Err(conflict()); }
             verify_definition_node(node, raw, t)?;
-            replacements.push((prop.start,end,t.records.node.as_ref()));
+            replacements.push((start, end, t.records.node.as_ref()));
         }
     }
     if original.keys().any(|uid| !present.contains(uid)) { return Err(conflict()); }
+    let inventory = tak::channels::iter_channel_inventory(channels).map_err(error)?;
     let new_tracks: Vec<_> = snapshot.track_order().iter().filter_map(|uid| (!present.contains(uid)).then(|| snapshot.track(uid)).flatten()).collect();
     for t in &new_tracks {
         if !t.records.serialization_verified || t.uid == [0; 16] || t.records.node.is_empty()
-            || nodes.windows(16).any(|w| w == t.uid) || channels.windows(16).any(|w| w == t.uid) {
+            || nodes.windows(16).any(|w| w == t.uid) || used_by_channel(&inventory, channels, &t.uid) {
             return Err(EditError::UnsupportedLayout);
         }
     }
@@ -472,7 +629,6 @@ pub(crate) fn serialize_markers(snapshot: &DocumentSnapshot, nodes: &[u8], chann
     new_nodes.extend_from_slice(&nodes[last_end..]);
     change_count(&mut new_nodes, 1, new_tracks.len() as i64 - removals.len() as i64 + new_sets - old_sets)?;
 
-    let inventory = tak::channels::iter_channel_inventory(channels).map_err(error)?;
     let mut rebuilt = channels[..10].to_vec();
     let mut seen = HashSet::new();
     for rec in &inventory {
@@ -786,6 +942,121 @@ fn save_verified(request: SaveRequest, records: &Records<'_>, target: Option<&De
         return Err(sync_error);
     }
     Ok((SaveOutcome { destination, written_revision: request.snapshot.revision(), fixed_len, version }, recovery))
+}
+
+#[cfg(test)]
+mod compact_edge_tests {
+    use super::*;
+    use crate::edit::label::CreationStreams;
+    use crate::edit::reconstruct::fixture;
+    use crate::takm;
+    use crate::test_support::TempDir;
+
+    fn open_doc_full(path: &Path) -> (crate::edit::EditDocument, FileVersion, Arc<CreationStreams>) {
+        let (prepared, version, rescue, _) = PreparedInput::read_local_edit_with_check(
+            path, takm::canonical_target(path).unwrap(), false).unwrap();
+        let mut doc = crate::edit::EditDocument::unloaded(path.to_path_buf());
+        doc.install_prepared(doc.revision(), prepared).unwrap();
+        (doc, version, rescue.creation().clone())
+    }
+
+    fn open_doc(path: &Path) -> (crate::edit::EditDocument, FileVersion) {
+        let (doc, version, _creation) = open_doc_full(path);
+        (doc, version)
+    }
+
+    fn compact_named(dir: &TempDir, name: &str) -> PathBuf {
+        let tak = dir.join("named.tak");
+        let tracks = vec![
+            fixture::track("LASI", 100, Some(fixture::ASSET), 1, fixture::frames(0..=119, 10.0)),
+            fixture::track("OLD1", 101, Some(fixture::GROUP), 0, fixture::frames(0..=119, 20.0)),
+            fixture::track("Unlabeled 7", 102, None, 0, fixture::frames(0..=119, 30.0)),
+        ];
+        let raw = fixture::build_tak(100.0, 0, 119, true,
+            &[("OpenSet", fixture::GROUP, &[("OLD1", 1), ("OLD2", 2)])], &tracks, true);
+        std::fs::write(&tak, &raw).unwrap();
+        let path = dir.join(name);
+        let made = takm::convert(&tak, Some(dir)).unwrap().out;
+        std::fs::rename(&made, &path).unwrap();
+        assert!(takm::first_points(&path, &AtomicBool::new(false)).unwrap().is_some(), "compact");
+        path
+    }
+
+    #[test]
+    fn compact_marker_save_after_torn_comment_member_succeeds() {
+        let dir = TempDir::new("save_compact_torn");
+        let path = compact_named(&dir, "torn.takm");
+        let bytes = std::fs::read(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = takm::v2::Archive::open(&file, len).unwrap();
+        let journal = archive.journal().unwrap();
+        let torn_at = journal.append_offset as usize;
+        drop(archive);
+        let mut torn = bytes.clone();
+        torn.truncate(torn_at);
+        torn.extend_from_slice(&[0x41; 200]);
+        std::fs::write(&path, &torn).unwrap();
+        let (mut doc, version) = open_doc(&path);
+        crate::edit::shift_first_sample(&mut doc, 1.0);
+        let snapshot = doc.snapshot();
+        TakmSave.save_cancellable(SaveRequest {
+            snapshot, source: path.clone(), destination: path.clone(),
+            expected_source: version.clone(), expected_destination: version,
+        }, &Records::File(&[]), &AtomicBool::new(false)).unwrap();
+        assert!(takm::verify_fixed(&path).is_ok());
+    }
+
+    fn zero_marker_uid_tak(dir: &TempDir) -> PathBuf {
+        let tak = dir.join("zero.tak");
+        let tracks = vec![
+            fixture::track("Zero", 0, None, 0, fixture::frames(0..=119, 10.0)),
+            fixture::track("OLD1", 101, Some(fixture::GROUP), 0, fixture::frames(0..=119, 20.0)),
+            fixture::track("OLD2", 102, Some(fixture::GROUP), 1, fixture::frames(0..=119, 30.0)),
+        ];
+        let raw = fixture::build_tak(100.0, 0, 119, true,
+            &[("OpenSet", fixture::GROUP, &[("OLD1", 1), ("OLD2", 2)])], &tracks, true);
+        std::fs::write(&tak, &raw).unwrap();
+        tak
+    }
+
+    #[test]
+    fn zero_marker_uid_take_converts_to_ordinary_and_refuses_update() {
+        let dir = TempDir::new("save_zero_marker");
+        let tak = zero_marker_uid_tak(&dir);
+        let path = takm::convert(&tak, Some(&dir)).unwrap().out;
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = takm::v2::Archive::open(&file, len).unwrap();
+        assert!(!takm::v2::is_compact_catalog(archive.catalog_bytes()), "ordinary form");
+        assert!(takm::first_points(&path, &AtomicBool::new(false)).unwrap().is_none(), "not compact");
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(takm::update_form(&path, true, &AtomicBool::new(false), None),
+            takm::UpdateOutcome::Refused(takm::UpdateRefusal::ZeroMarker));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "dry run leaves the file");
+        assert_eq!(takm::update_form(&path, false, &AtomicBool::new(false), None),
+            takm::UpdateOutcome::Refused(takm::UpdateRefusal::ZeroMarker));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal leaves the file");
+    }
+
+    #[test]
+    fn zero_marker_uid_ordinary_file_takes_a_marker_edit_and_save() {
+        let dir = TempDir::new("save_zero_marker_edit");
+        let tak = zero_marker_uid_tak(&dir);
+        let path = takm::convert(&tak, Some(&dir)).unwrap().out;
+        let (mut doc, version, creation) = open_doc_full(&path);
+        crate::edit::batch::apply_rows(&mut doc, br#"[{"op":"rename","target":"OLD1","name":"LEFT"}]"#,
+            &creation, 1.0).unwrap();
+        let snapshot = doc.snapshot();
+        TakmSave.save_cancellable(SaveRequest {
+            snapshot, source: path.clone(), destination: path.clone(),
+            expected_source: version.clone(), expected_destination: version,
+        }, &Records::File(&[]), &AtomicBool::new(false)).unwrap();
+        assert!(takm::verify_fixed(&path).is_ok());
+        let take = crate::tak::read_take(&path).unwrap();
+        assert!(take.trajectories.iter().any(|t| t.name == "LEFT"), "renamed marker reads back");
+    }
+
 }
 
 #[cfg(test)]

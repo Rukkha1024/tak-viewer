@@ -10,7 +10,7 @@ use crate::ui::explorer::{ACTIVE_SEL_BG, FG, FG_DIM, SIDEBAR_BG};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
-    Open, Beside, NewTab, Overlay, Convert, ExportC3d, ShowWorkspace, ShowFiles, CopyPath, CopyName,
+    Open, Beside, NewTab, Overlay, Convert, ExportC3d, Reconstruct, ShowWorkspace, ShowFiles, CopyPath, CopyName,
     Cut, Copy, Paste, Rename, Delete, NewFolder, Find, ConvertFolder, RenameShown, ResetShown,
     RemoveRoot, AddRoot, Save, Close, RemoveAllOverlays, CloseOthers, CloseSaved, CloseAll, Progress(i64),
 }
@@ -19,7 +19,7 @@ pub enum Command {
 #[cfg(test)]
 const _: fn(Command) = |action| match action {
     Command::Open { .. } | Command::Beside { .. } | Command::NewTab { .. } | Command::Overlay { .. }
-    | Command::Convert { .. } | Command::ExportC3d { .. } | Command::ShowWorkspace { .. }
+    | Command::Convert { .. } | Command::ExportC3d { .. } | Command::Reconstruct { .. } | Command::ShowWorkspace { .. }
     | Command::ShowFiles { .. } | Command::CopyPath { .. } | Command::CopyName { .. } | Command::Cut { .. }
     | Command::Copy { .. } | Command::Paste { .. } | Command::Rename { .. } | Command::Delete { .. }
     | Command::NewFolder { .. } | Command::Find { .. } | Command::ConvertFolder { .. }
@@ -194,12 +194,13 @@ pub fn workspace_folder(root: bool, named: Option<&str>, available: bool, writab
 }
 
 pub fn editors_file(tak: bool, convertible: bool, dirty: bool, overlay: bool, in_workspace: bool,
-    local: bool, others: bool, saved: bool, host_has_overlays: bool) -> Menu {
+    local: bool, others: bool, saved: bool, host_has_overlays: bool, reconstruct: bool) -> Menu {
     use Command::*;
     let mut menu = Menu::new(258.0);
     if dirty { menu.item("Save", CMD[4], Save); }
     if tak && convertible { menu.item("Save as .takm", "", Convert); }
     if local { menu.item(EXPORT_C3D, "", ExportC3d); }
+    if reconstruct { menu.group(|m| m.item("Reconstruct", "Shift+R", Reconstruct)); }
     menu.group(|m| {
         if in_workspace { m.item("Show in WORKSPACE", "", ShowWorkspace); }
         if local { m.item("Show in File Explorer", "", ShowFiles); }
@@ -480,15 +481,30 @@ mod tests {
 
     #[test]
     fn open_editors_dirty_tak_saved_takm_and_overlay_menu_order() {
-        assert_eq!(labels(editors_file(true, true, true, false, true, true, true, true, false)), [
+        assert_eq!(labels(editors_file(true, true, true, false, true, true, true, true, false, false)), [
             "Save", "Save as .takm", "Export to C3D…", "—", "Show in WORKSPACE", "Show in File Explorer",
             "Copy Path", "Copy Name", "—", "Close", "Close Others", "Close Saved", "Close All",
         ]);
-        assert_eq!(labels(editors_file(false, true, false, true, false, true, true, true, false)), [
+        assert_eq!(labels(editors_file(false, true, false, true, false, true, true, true, false, false)), [
             "Export to C3D…", "—", "Show in File Explorer", "Copy Path", "Copy Name", "—", "Remove Overlay", "Close Others", "Close Saved", "Close All",
         ]);
-        assert_eq!(labels(editors_file(false, false, false, false, false, false, false, false, false)), [
+        assert_eq!(labels(editors_file(false, false, false, false, false, false, false, false, false, false)), [
             "Copy Path", "Copy Name", "—", "Close", "Close All",
+        ]);
+    }
+
+    #[test]
+    fn open_editors_reconstruct_row_after_export_c3d_without_moving_others() {
+        let menu = editors_file(true, true, true, false, true, true, true, true, false, true);
+        let keys: Vec<_> = menu.0.iter().filter_map(|item| match item {
+            Item::Action(word, key, Command::Reconstruct) => Some((word.as_str(), *key)),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, [("Reconstruct", "Shift+R")]);
+        assert_eq!(labels(menu), [
+            "Save", "Save as .takm", "Export to C3D…", "—", "Reconstruct", "—",
+            "Show in WORKSPACE", "Show in File Explorer", "Copy Path", "Copy Name", "—",
+            "Close", "Close Others", "Close Saved", "Close All",
         ]);
     }
 

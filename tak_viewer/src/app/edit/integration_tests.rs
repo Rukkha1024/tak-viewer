@@ -4,7 +4,7 @@ use super::actions::{increment_order, visible_labels};
 use super::pattern::{guard_pattern_source, is_wsl_share, PatternState};
 use super::run::EditDone;
 use super::save_jobs::{SaveFailure, SaveIntent, SaveMessage, Saved};
-use crate::app::tests::next_empty_tab;
+use crate::app::tests::{next_empty_tab, wait_for_exact_motion};
 mod timing_probe;
 #[cfg(all(test, feature = "private-tests"))]
 mod private_tests;
@@ -1032,7 +1032,8 @@ fn local_unlabel_ctrl_s_and_close_prompt_save_reach_disk() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.open_in(&ctx, 0, path.clone());
-    wait_for(&ctx, &mut app, |app| app.views[0].data.is_some() && !app.views[0].analog_work_pending());
+    wait_for_exact_motion(&ctx, &mut app, 0);
+    wait_for(&ctx, &mut app, settled);
     for round in 0..2 {
         let before = FileVersion::capture(&path).unwrap();
         app.active = 0;
@@ -1262,7 +1263,8 @@ fn dirty_shared_overlay_save_actual_file_and_source_stamp() {
     let ctx = egui::Context::default();
     let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
     app.open_in(&ctx, 0, source.clone());
-    wait_for(&ctx, &mut app, |app| app.views[0].data.is_some() && !app.views[0].analog_work_pending());
+    wait_for_exact_motion(&ctx, &mut app, 0);
+    wait_for(&ctx, &mut app, settled);
     let marker = app.views[0].data.as_ref().unwrap().markers.iter().position(|marker| marker.kind != MarkerKind::Unlabeled
         && marker.segments.iter().any(|&(first, last)| first <= 100 && last >= 120)).unwrap();
     let uid = app.views[0].data.as_ref().unwrap().markers[marker].uid;
@@ -2683,4 +2685,104 @@ fn delete_focus_ctrl_a_then_delete_in_one_frame_queues_the_expanded_named_select
 
 fn test_save_request() -> history::action_log::Request {
     history::action_log::Request::detached(crate::model::action_source::ActionSource::program())
+}
+
+#[test]
+fn reconstruct_worker_undo_redo_drawing_and_cancel() {
+    let dir = tak_core::test_support::TempDir::new("reconstruct_viewer");
+    let open_tak = dir.join("open.tak");
+    let raw_tak = dir.join("raw.tak");
+    std::fs::write(&open_tak, tak_core::sample_tak::sample_full_body_tak(20,
+        |name, _| Some(tak_core::sample_tak::standing_marker(name, 0.0)))).unwrap();
+    std::fs::write(&raw_tak, tak_core::sample_tak::sample_additional_sets(&["Set"])).unwrap();
+    let open_takm = tak_core::takm::convert(&open_tak, Some(&dir)).unwrap().out;
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.open_in(&ctx, 0, open_takm.clone());
+    wait_for_exact_motion(&ctx, &mut app, 0);
+    wait_for(&ctx, &mut app, settled);
+    let open_names: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert!(open_names.iter().any(|name| name == "LASI"), "{open_names:?}");
+    app.start_marker_reconstruct(&ctx, 0, raw_tak.clone());
+    wait_for(&ctx, &mut app, settled);
+    let note = app.takm_note.clone();
+    let raw_names: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert!(app.views[0].data.as_ref().unwrap().markers.iter().all(|m| m.kind == MarkerKind::Unlabeled), "note={note:?}");
+    assert!(raw_names.iter().any(|name| name == "Unlabeled 1"), "{raw_names:?}");
+    assert!(raw_names.iter().any(|name| name == "Unlabeled 5009"), "{raw_names:?}");
+    assert!(app.views[0].marker_dirty());
+    assert_eq!(app.history.undo.len(), 1);
+    app.undo_redo(&ctx, false);
+    wait_for(&ctx, &mut app, settled);
+    let undone: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(undone, open_names, "undo restores names and tracks");
+    app.undo_redo(&ctx, true);
+    wait_for(&ctx, &mut app, settled);
+    let redone: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(redone, raw_names, "redo repeats the raw state");
+    app.save_markers(&ctx, 0, false, false);
+    wait_for(&ctx, &mut app, |a| !a.marker_saving(0));
+    assert!(!app.views[0].marker_dirty());
+    let saved = tak_core::takm::read_take(&open_takm).unwrap();
+    assert_eq!(saved.trajectories.len(), raw_names.len());
+    assert!(saved.trajectories.iter().all(|t| t.kind == MarkerKind::Unlabeled));
+    // Cancel while the worker is busy leaves document, history and drawing unchanged.
+    app.undo_redo(&ctx, false);
+    wait_for(&ctx, &mut app, settled);
+    let before_cancel: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    let undo_len = app.history.undo.len();
+    app.start_marker_reconstruct(&ctx, 0, raw_tak);
+    app.cancel_pending_marker_job(0);
+    wait_for(&ctx, &mut app, settled);
+    let after_cancel: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(after_cancel, before_cancel);
+    assert_eq!(app.history.undo.len(), undo_len);
+}
+
+#[test]
+fn reconstruct_worker_takes_in_memory_input() {
+    use tak_core::edit::{ReconstructInput, ReconstructTrack};
+    let dir = tak_core::test_support::TempDir::new("reconstruct_memory");
+    let open_tak = dir.join("open.tak");
+    std::fs::write(&open_tak, tak_core::sample_tak::sample_full_body_tak(20,
+        |name, _| Some(tak_core::sample_tak::standing_marker(name, 0.0)))).unwrap();
+    let open_takm = tak_core::takm::convert(&open_tak, Some(&dir)).unwrap().out;
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.open_in(&ctx, 0, open_takm);
+    wait_for_exact_motion(&ctx, &mut app, 0);
+    wait_for(&ctx, &mut app, settled);
+    let open_names: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert!(open_names.iter().any(|name| name == "LASI"), "{open_names:?}");
+    let input = ReconstructInput {
+        first_frame: 0, last_frame: 19, frame_rate: Some(100.0),
+        tracks: vec![
+            ReconstructTrack { number: Some("5".into()), uid: Some([50; 16]),
+                frames: vec![2, 3, 4],
+                positions: vec![[1.0, 2.0, 3.0], [1.5, 2.5, 3.5], [2.0, 3.0, 4.0]] },
+            ReconstructTrack { number: None, uid: Some([51; 16]),
+                frames: vec![0, 1],
+                positions: vec![[4.0, 5.0, 6.0], [4.5, 5.5, 6.5]] },
+        ],
+    };
+    app.start_marker_reconstruct(&ctx, 0, input);
+    wait_for(&ctx, &mut app, settled);
+    let note = app.takm_note.clone();
+    let markers = &app.views[0].data.as_ref().unwrap().markers;
+    let raw_names: Vec<String> = markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(raw_names, ["Unlabeled 5", "Unlabeled 1"], "note={note:?}");
+    assert!(markers.iter().all(|m| m.kind == MarkerKind::Unlabeled), "note={note:?}");
+    assert_eq!(markers.iter().map(|m| m.uid).collect::<Vec<_>>(), [[50; 16], [51; 16]]);
+    assert!(markers[0].present(2) && markers[0].present(4) && !markers[0].present(0));
+    assert!(markers[1].present(0) && markers[1].present(1) && !markers[1].present(2));
+    assert!(app.views[0].marker_dirty());
+    assert_eq!(app.history.undo.len(), 1);
+    app.undo_redo(&ctx, false);
+    wait_for(&ctx, &mut app, settled);
+    let undone: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(undone, open_names, "undo restores names and tracks");
+    app.undo_redo(&ctx, true);
+    wait_for(&ctx, &mut app, settled);
+    let redone: Vec<String> = app.views[0].data.as_ref().unwrap().markers.iter().map(|m| m.name.clone()).collect();
+    assert_eq!(redone, raw_names, "redo repeats the in-memory state");
 }

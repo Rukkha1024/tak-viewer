@@ -43,8 +43,8 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--headless --screenshot … --anatomy` | Ordinary PNG, optional `anatomy pose` JSON line on stderr with requested frame, calibration and pose times, `lower_only` (no upper body markers), `notes` (Korean checks of the marker names, usually empty), model joint positions and pose matrices. Missing static → short Korean reason | Unversioned | Same as screenshot. 2 and no picture for an unknown name in `--anatomy-pick` or `--anatomy-hide` |
 | `--action-log-demo` | Action JSON Lines file, menu PNG and capture folder. Prints the log path | Unversioned | 0 finished, 1 load, edit, render or write failure, 2 arguments |
 | `checks/compare_png.py` | Text or `--json` object to stdout, optional diff PNG | Unversioned | 0 equal outside ignored regions, 1 size mismatch or differing pixels outside ignores, 2 invalid args/file |
-| `--to-takm` | Per-file line and TAKM output. `--verify` adds verdict to the line | — | 0 complete, 1 conversion or verification failure, 2 arguments |
-| `--verify-takm` | One object or array, optional envelope | 1 per object or envelope | 0 all fixed verdicts pass, 1 any failed verdict or write failure, 2 arguments |
+| `--to-takm` | Per-file line and TAKM output. TAK conversion writes `hybrid-compact-fp-v1` when the take fits the hybrid layout and the complete file is smaller, else ordinary layout 2. `--verify` adds verdict to the line | — | 0 complete, 1 conversion or verification failure, 2 arguments |
+| `--verify-takm` | One object or array, optional envelope. Reads layout 1 and layout 2 including both profiles | 1 per object or envelope | 0 all fixed verdicts pass, 1 any failed verdict or write failure, 2 arguments |
 | `--list-comment-types` | Ordered names and meanings, settings path and load status. Text or optional JSON export | 1 | 0 listed, 1 export error, 2 arguments or data directory error |
 | `--list-comments` | Legacy single object or batch array, optional envelope | 1 in envelope | 0 read, 1 any file or export failure, 2 option syntax |
 | `--add-comments` | One object for row-array input. Receipt array for file-to-rows input, optional envelope | 1 per success object or envelope | 0 done or dry-run, 1 refused or I/O failure, 2 option syntax |
@@ -62,7 +62,9 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--ssh-list`, `--ssh-open` | JSON stage lines to stdout. Open can save screenshot and `--ssh-dump` JSON | Unversioned stages. Dump 1 | 0 done, 1 failure, 2 arguments |
 | `--ssh-test-progress` | JSON stage lines to stdout for two test files and an optional saved mark | Unversioned | 0 done, 1 failure, 2 missing or invalid arguments before SSH |
 | `--ssh-workspace` | Restart screenshot PNG and JSON restart line | Unversioned | 0 saved, 1 failure, 2 missing/invalid required arguments |
-| `--edit` | [Marker edit receipt](#marker-edits) and optional new TAKM | 1 | 0 saved or previewed, 1 file or edit failure, 2 arguments |
+| `--edit` | [Marker edit receipt](#marker-edits) and optional new TAKM. Keeps the written form | 1 | 0 saved or previewed, 1 file or edit failure, 2 arguments |
+| `--update-takm` | One result line per file: `updated: PATH (BEFORE -> AFTER bytes)`, `would-update: ...` with `--dry-run`, `already-current: PATH`, `would-grow: PATH (BEFORE -> AFTER bytes)` or `refused: PATH: REASON`. [Details](#takm-form-update) | — | 0 all processed including already current and would grow, 1 any refused, 2 arguments |
+| `--reconstruct` | [Reconstruct receipt](#reconstruct-markers) and a new TAKM. Keeps compact form, first points, Comments and Progress; removes names | 1 | 0 saved or previewed, 1 failure or refusal, 2 arguments |
 
 Fields required unless marked optional. `null` means the field exists without a value. Frames use viewer numbering and inclusive endpoints. Marker kinds (where present) = `template`, `skeleton_extra`, `other_parent`, `unlabeled`, `unknown`. UIDs = hex strings. Paths use host syntax unless a WSL field is supplied.
 
@@ -85,7 +87,7 @@ One stdout object, schema 1. Same row fields as the local single-file command pl
 
 ## Marker edits
 
-`--edit FILE --from EDITS.json --out NEW.takm [--dry-run]` → stdout object, schema 1. C3D input requires NEW.c3d. Same receipt.
+`--edit FILE --from EDITS.json --out NEW.takm [--dry-run]` → stdout object, schema 1. C3D input requires NEW.c3d. Same receipt. Marker saves keep the written form: compact stays `hybrid-compact-fp-v1` and keeps its first points; ordinary layout 2 stays ordinary layout 2; layout 1 Save As writes ordinary layout 2; a `.tak` input follows conversion.
 Exit 0 success, 1 file or edit failure, 2 bad arguments. Use a nonempty JSON array.
 Rows run in order. Resolve exact, unique names or `{"uid":"32 hex digits"}` against current tracks each time.
 Ranges use inclusive source frame numbers. Any invalid row cancels the list. Row numbers start at 1.
@@ -131,6 +133,28 @@ changed_frames (union of inclusive ranges), skipped (uid, range, reason) and mes
 Definition changes can leave all sample bytes intact. Even without a track, `definition` gives
 `set`, `set_uid`, `before` and `after`. Each side gives `name` and zero-based `index`. Addition sets `before` to null. Deletion sets `after` to null.
 Dry run reports edits with saved and verified false. A late source conflict returns exit 1 without a success receipt.
+
+## TAKM form update
+
+`--update-takm FILE... [--dry-run]` rewrites each ordinary layout 1 or layout 2 TAKM to `hybrid-compact-fp-v1` with `tak_core::takm::update_form`. Files run in argument order and one line prints per file:
+
+| Line | Meaning |
+|---|---|
+| `updated: PATH (BEFORE -> AFTER bytes)` | Rewritten in place. |
+| `would-update: PATH (BEFORE -> AFTER bytes)` | `--dry-run` would rewrite it; nothing was written. |
+| `already-current: PATH` | Already compact; file unchanged. |
+| `would-grow: PATH (BEFORE -> AFTER bytes)` | Compact form would be larger; file unchanged. |
+| `refused: PATH: REASON` | Refused with the core Korean reason; file unchanged. |
+
+Exit 0 when every file is processed, including `already-current` and `would-grow`. Exit 1 if any file is refused. Exit 2 for bad arguments. `--dry-run` writes nothing. Compact conversion keeps the same markers, Progress, Comments and recorded actions and adds first points.
+
+## Reconstruct markers
+
+`--reconstruct FILE.takm --out NEW.takm [--dry-run]` writes a new compact TAKM whose marker tracks are the saved first points of FILE.takm. Every track is renamed to `Unlabeled N`, so names are removed. The first points are kept, and Comments and Progress stay unchanged. It uses the same core steps as the window command (`first_points`, `PreparedInput::read_from_path`, `CreationStreams::read_from_path`, `EditDocument`, `reconstruct_with_selection`, apply the patch and `TakmSave.save`).
+
+Refuses a file without first points, an existing `--out` path or symlink, server paths, `input/`, non-TAKM output and any path that `take_paths::check_output` refuses. A TAKM output is accepted only when both the typed and canonical targets are `.takm` and not `.tak` or `.c3d`. `--dry-run` writes nothing.
+
+Receipt is one JSON object, schema 1: `producer`, `source`, `out`, `dry_run`, `saved`, `verified`, `source_unchanged`, `changed`, `tracks`, `samples` and `message`. `changed` is false when the markers already match the first points. Exit 0 saved or previewed, 1 failure or refusal, 2 arguments.
 
 ## Action log
 
@@ -387,9 +411,9 @@ A size mismatch exits 1 even if the ignore union covers every changed pixel. Opt
 
 ## TAKM verification
 
-Conversion stdout carries output path, source and output size, dropped camera bytes and elapsed time per successful file. With a sibling CSV, it reports imported Comments and any skipped rows. With verification it also carries the verdict. A failed verdict leaves the new TAKM for inspection. Conversion writes no JSON receipt. Use the verifier to get one later.
+Conversion stdout carries output path, source and output size, dropped camera bytes and elapsed time per successful file. The fields are the same whichever layout 2 form is written. With a sibling CSV, it reports imported Comments and any skipped rows. With verification it also carries the verdict. A failed verdict leaves the new TAKM for inspection. Conversion writes no JSON receipt. Use the verifier to get one later.
 
-`--to-takm` writes layout 2 to a new destination. `--verify-takm` reads both layouts. For TAK-derived layout 2, the fixed verdict includes the archive seal and recovered layout 1 seal. Source checks compare logical streams by original ordinal, including duplicate paths. Report an incomplete final Comment member separately from fixed integrity.
+`--to-takm` writes layout 2 to a new destination. TAK conversion writes `hybrid-compact-fp-v1` when the take fits the hybrid layout and the complete file is smaller than the ordinary archive, otherwise ordinary layout 2. `--verify-takm` reads layout 1 and layout 2 including both profiles. For TAK-derived layout 2, the fixed verdict includes the archive seal and recovered layout 1 seal. Source checks compare logical streams by original ordinal, including duplicate paths. Report an incomplete final Comment member separately from fixed integrity.
 
 | Field | Meaning |
 |---|---|

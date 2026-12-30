@@ -295,12 +295,19 @@ fn v2_append_checks_packed_sha_before_writing_and_keeps_healthy_prefix() {
     let target = takm::convert(&source, None).unwrap().out;
     let healthy = fs::read(&target).unwrap();
     let mut tar = tar::Archive::new(healthy.as_slice());
-    let mut preview = None;
+    let mut catalog = None;
+    let mut compact = None;
     let mut seal = None;
     for entry in tar.entries().unwrap() {
-        let entry = entry.unwrap();
-        match entry.path_bytes().as_ref() {
-            b"preview.pco.parts" => preview = Some(entry.raw_file_position() as usize),
+        let mut entry = entry.unwrap();
+        let path = entry.path_bytes().into_owned();
+        match path.as_slice() {
+            b"takm.json" => {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                catalog = Some(bytes);
+            }
+            b"compact.bin" => compact = Some(entry.raw_file_position() as usize),
             b"seal.sha256" => {
                 seal = Some((
                     entry.raw_header_position() as usize,
@@ -310,9 +317,13 @@ fn v2_append_checks_packed_sha_before_writing_and_keeps_healthy_prefix() {
             _ => {}
         }
     }
+    let catalog: serde_json::Value = serde_json::from_slice(&catalog.unwrap()).unwrap();
+    let packed = |key: &str| catalog["parts"][key][1].as_u64().unwrap() as usize;
+    let preview = compact.unwrap() + packed("manifest") + packed("presence") + packed("first");
+    assert!(packed("preview") > 5, "compact preview slice is too short");
     let (seal_header, seal_payload) = seal.unwrap();
     let mut damaged = healthy.clone();
-    damaged[preview.unwrap() + 5] ^= 0x40;
+    damaged[preview + 5] ^= 0x40;
     let digest = Sha256::digest(&damaged[..seal_header]);
     damaged[seal_payload..seal_payload + 32].copy_from_slice(&digest);
     fs::write(&target, &damaged).unwrap();
@@ -325,7 +336,7 @@ fn v2_append_checks_packed_sha_before_writing_and_keeps_healthy_prefix() {
     let event = retry_event();
     let error = takm::append_events(&target, std::slice::from_ref(&event)).unwrap_err();
     assert!(
-        error.to_string().contains("packed SHA-256 mismatch (preview.pco.parts)"),
+        error.to_string().contains("packed SHA-256 mismatch (preview)"),
         "{error}"
     );
     assert_eq!(fs::read(&target).unwrap(), damaged);

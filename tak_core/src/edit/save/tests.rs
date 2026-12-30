@@ -1,10 +1,12 @@
 //! Save and recovery regressions shared with the synthetic crash tests.
 use super::*;
 mod action_store;
+mod compact;
 mod recording_edits;
 mod recording_numbers;
 mod recording_remove;
 mod final_store;
+mod reconstruct;
 use crate::edit::{AffectedFrames, EditDocument, EditPatch, EditResult, EditSelection, TrackChange};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -1393,4 +1395,48 @@ fn excessive_comment_journal_keeps_its_save_reason() {
     let max = takm::v2_write::comment_header(512) + takm::v2_write::MAX_JOURNAL as u64;
     assert!(journal_start(max, 512).is_ok());
     assert_eq!(source_error(journal_start(max + 1, 512).unwrap_err()).to_string(), "Comment가 너무 많아 저장할 수 없어요.");
+}
+
+fn compact_with_recording(dir: &crate::test_support::TempDir) -> Vec<u8> {
+    let hpath = dir.join("hybrid_recording.takm");
+    std::fs::write(&hpath, crate::takm::v2::compact_pair_hybrid(30)).unwrap();
+    let action = "@AR1,action,0000019abc1234560123456789abcdef0123456789abcdef,0,5000,end,zstd,3,45ced8db35428120508657ee4f080dbf14bba0f42d0ea27505e56f2bdab22534,KLUv/SADGQAAe30K,,";
+    takm::append_lines(&hpath, &[action.to_string()]).unwrap();
+    let hybrid = std::fs::read(&hpath).unwrap();
+    crate::takm::v2::compact_from_hybrid(&hybrid, crate::takm::FirstPointsOrigin::Recorded).unwrap()
+}
+
+#[test]
+fn compact_files_accept_comment_progress_and_recording_writes() {
+    let dir = crate::test_support::TempDir::new("compact_writes");
+    let bytes = compact_with_recording(&dir);
+    let path = dir.join("compact.takm");
+    std::fs::write(&path, &bytes).unwrap();
+    let prefix = || {
+        let fixed = takm::fixed_len(&path).unwrap() as usize;
+        std::fs::read(&path).unwrap()[..fixed].to_vec()
+    };
+    let before = prefix();
+    takm::append_lines(&path, &["2026-01-01T00:00:00+00:00,add,1,M,0,1,,x,1,,a,".into()]).unwrap();
+    assert_eq!(prefix(), before, "comment line changes only the end");
+    takm::append_events(&path, &[event(5, "x".into())]).unwrap();
+    assert_eq!(prefix(), before, "comment event changes only the end");
+    save_progress(&path, Some(7), Some(4), None, None).unwrap();
+    let fixed = takm::fixed_len(&path).unwrap();
+    let before = prefix();
+    let actions = takm::actions::list(&path).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(takm::actions::write_edits(&path, &actions[0].id, 1, b"x").unwrap(), 1);
+    assert_eq!(prefix(), before, "recording edit changes only the end");
+    let mut rec = takm::actions::Recording::open(&path).unwrap();
+    rec.append(0, 100, b"{}\n").unwrap();
+    rec.finish(1, 200, b"{\"stop\":true}\n").unwrap();
+    assert_eq!(prefix(), before, "recorded actions change only the end");
+    let actions = takm::actions::list(&path).unwrap();
+    assert_eq!(actions.len(), 2);
+    let done = remove_recordings(&path, &[actions[0].id.clone()], None, false).unwrap();
+    assert_eq!(done.recordings.len(), 1);
+    assert_eq!(takm::read_comments(&path).unwrap().events.iter().filter(|e| e.id == 5).count(), 1);
+    assert_eq!(takm::actions::list(&path).unwrap().len(), 1);
+    assert_eq!(takm::fixed_len(&path).unwrap(), fixed);
 }

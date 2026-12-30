@@ -79,6 +79,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | C / Shift+C | Cubic / Pattern Based fill |
 | Ctrl+Shift+C | Model Based unavailable. Requires an asset solver |
 | X / Shift+X / Ctrl+Alt+X | Smooth selected-range / all-markers-range / all-markers-full-take |
+| Shift+R | Reconstruct: replace all points and remove all names. Ctrl+Z brings them back |
 | Z / Shift+Z | Select the whole next or previous gap. Stop at the earlier middle frame. |
 | V / B | Set yellow edit range start / end at this frame |
 | Shift+B / Shift+V | Clear edit range / use the whole file |
@@ -468,6 +469,17 @@ Without `range`, move the whole track. Within `range`, use `frame`, `backward` a
 ```
 
 Check the JSON receipt on stdout. Omit `--dry-run` to save once. Use a new name outside repo input. A bad row stops the whole list before save. [Operations, track names and IDs, receipt and exits](../docs/cli-outputs.md#marker-edits)
+
+### Update TAKM form and reconstruct markers
+
+```text
+tak_viewer.exe --update-takm FILE... [--dry-run]
+tak_viewer.exe --reconstruct FILE.takm --out NEW.takm [--dry-run]
+```
+
+`--update-takm` rewrites ordinary layout 1 or layout 2 TAKM files to the compact form in place. It prints one result line per file: `updated`, `would-update`, `already-current`, `would-grow` or `refused`. Exit 0 when every file is processed, 1 if any file is refused, 2 for bad arguments. `--dry-run` checks sizes without writing. [Lines and exits](../docs/cli-outputs.md#takm-form-update)
+
+`--reconstruct` writes a new compact TAKM where every marker is replaced by the compact first points of FILE.takm. All names are removed. Comments and Progress stay unchanged and the first points are kept. It refuses a file without first points, an existing `--out` path, server paths, `input/` and non-TAKM output. Exit 0 saved or previewed, 1 failure or refusal, 2 arguments. `--dry-run` writes nothing. [Receipt and checks](../docs/cli-outputs.md#reconstruct-markers)
 
 ### Save Motive C3D
 

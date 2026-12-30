@@ -38,6 +38,7 @@ pub(super) trait Connection: Send {
 
     fn received_bytes(&self) -> u64 { 0 }
     fn received_counter(&self) -> Option<Arc<AtomicU64>> { None }
+    fn sent_bytes(&self) -> u64 { 0 }
 
     fn is_alive(&mut self) -> bool {
         true
@@ -72,6 +73,7 @@ pub(super) struct Transport {
     rest: Option<PayloadLimit>,
     closed: bool,
     received: Arc<AtomicU64>,
+    sent: Arc<AtomicU64>,
     #[cfg(test)]
     response_poll: Option<ResponsePoll>,
 }
@@ -165,12 +167,17 @@ impl Transport {
         let mut stderr_pipe = child.stderr.take().unwrap();
         let (writes, pending) = mpsc::sync_channel::<Vec<u8>>(1);
         let (write_result, written) = mpsc::sync_channel(1);
+        let sent = Arc::new(AtomicU64::new(0));
+        let sent_counter = sent.clone();
         thread::spawn(move || {
             while let Ok(bytes) = pending.recv() {
                 let result = stdin
                     .write_all(&bytes)
                     .and_then(|()| stdin.flush())
                     .map_err(|e| format!("Write SSH request: {e}"));
+                if result.is_ok() {
+                    sent_counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                }
                 let failed = result.is_err();
                 if write_result.send(result).is_err() || failed {
                     break;
@@ -231,6 +238,7 @@ impl Transport {
             rest: None,
             closed: false,
             received,
+            sent,
             #[cfg(test)]
             response_poll: None,
         };
@@ -358,6 +366,7 @@ impl Connection for Transport {
     fn first_byte(&self) -> Option<Instant> { self.first_byte }
     fn received_bytes(&self) -> u64 { self.received.load(Ordering::Relaxed) }
     fn received_counter(&self) -> Option<Arc<AtomicU64>> { Some(self.received.clone()) }
+    fn sent_bytes(&self) -> u64 { self.sent.load(Ordering::Relaxed) }
     fn request(&mut self, request: Value, cancel: &CancelToken) -> Result<Frame, String> {
         Transport::request(self, request, cancel)
     }

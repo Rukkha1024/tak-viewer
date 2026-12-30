@@ -158,4 +158,27 @@ mod tests {
         assert!(!is_embedded_c3d(&hybrid));
         assert!(is_embedded_c3d(&c3d));
     }
+
+    #[test]
+    fn compact_archive_source_check_and_c3d_probe() {
+        let dir = crate::test_support::TempDir::new("compact_motion");
+        let raw = crate::takm::v2::compact_pair_take(30);
+        let source = dir.join("sample.tak");
+        std::fs::write(&source, &raw).unwrap();
+        let compact = dir.join("sample.takm");
+        std::fs::write(&compact, crate::takm::v2::compact_pair_archive(30)).unwrap();
+        assert!(!is_embedded_c3d(&compact));
+        assert!(matches_source(&compact, &source).unwrap());
+        assert_eq!(made_from(&compact, &source, &|| false).unwrap(), Some(true));
+        let renamed = dir.join("other name.tak");
+        std::fs::rename(&source, &renamed).unwrap();
+        assert!(!matches_source(&compact, &renamed).unwrap());
+        assert_eq!(made_from(&compact, &renamed, &|| false).unwrap(), Some(true));
+        let mut other = raw;
+        other[0] ^= 1;
+        let changed = dir.join("changed.tak");
+        std::fs::write(&changed, &other).unwrap();
+        assert_eq!(made_from(&compact, &changed, &|| false).unwrap(), Some(false));
+    }
+
 }

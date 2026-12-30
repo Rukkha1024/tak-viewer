@@ -4,6 +4,7 @@ use super::{
     RemoteSource, RemoteStage, RemoteTake, Result,
 };
 use crate::tak::{self, channels::CHANNELS_HEADER, TakError};
+use crate::takm::compact;
 use crate::takm::v2::{restore_opaque, AnalogKind, Decoder, Limits};
 use serde_json::{json, Value};
 use std::{
@@ -35,6 +36,8 @@ impl Base {
         match name {
             MANIFEST => Ok(self.manifest.clone()),
             PRESENCE => Ok(self.presence.clone()),
+            "manifest" => Ok(self.manifest.clone()),
+            "presence" => Ok(self.presence.clone()),
             _ => Err(TakError(format!("Missing SSH TAKM v2 part: {name}"))),
         }
     }
@@ -49,6 +52,9 @@ impl Base {
             |name| self.member(name),
         )
         .map_err(|e| e.to_string())
+    }
+    fn is_compact(&self) -> bool {
+        crate::takm::v2::is_compact_catalog(&self.catalog)
     }
 }
 
@@ -117,7 +123,8 @@ struct Layout {
 
 impl Layout {
     fn read(decoder: &Decoder) -> Result<Self> {
-        let typed = tak::nodes::analog_device_nodes(decoder.nodes()).map_err(|e| e.to_string())?;
+        // The decoder already parsed and validated device nodes once; reuse that result.
+        let typed = decoder.devices();
         let mut device_headers = CHANNELS_HEADER.to_vec();
         device_headers.extend_from_slice(&[0; 4]);
         let mut spatial_headers = device_headers.clone();
@@ -244,6 +251,15 @@ impl RemoteSession {
         cancel: &CancelToken,
         mut publish: Option<&mut dyn FnMut(RemoteStage)>,
     ) -> Result<RemoteTake> {
+        let compact_facts = match blocks.first() {
+            Some(catalog) if crate::takm::v2::is_compact_catalog(catalog) => {
+                let parsed = compact::parse_catalog(catalog).map_err(|e| e.to_string())?;
+                let origin = crate::takm::FirstPointsOrigin::from_byte(parsed.origin)
+                    .ok_or("Invalid compact origin")?;
+                Some(crate::takm::FirstPoints { origin, bytes: parsed.parts.first_points.1 })
+            }
+            _ => None,
+        };
         let stamp = Stamp::read(&header, self.config.maximum_payload_bytes)?;
         let stage = header["archive_stage"]
             .as_str()
@@ -282,7 +298,12 @@ impl RemoteSession {
             packed_limit: stamp.packed_limit,
         };
         let tail = blocks.next().unwrap();
-        let mut members: HashMap<_, _> = [FIRST, PREVIEW, EXACT].into_iter().zip(blocks).collect();
+        let member_names: [&str; 3] = if compact_facts.is_some() {
+            [compact::KEYS[2], compact::KEYS[3], compact::KEYS[4]]
+        } else {
+            [FIRST, PREVIEW, EXACT]
+        };
+        let mut members: HashMap<_, _> = member_names.into_iter().zip(blocks).collect();
         let mut decoder = base.decoder()?;
         let layout = Layout::read(&decoder)?;
         let open_header = json!({"identity":stamp.identity,"file_size":stamp.size,"fixed_len":stamp.fixed_len,
@@ -313,7 +334,8 @@ impl RemoteSession {
             let first = decoder
                 .first_channels(&mut provide)
                 .map_err(|e| e.to_string())?;
-            let pose = decode(self, &decoder, first, false)?;
+            let mut pose = decode(self, &decoder, first, false)?;
+            pose.first_points = compact_facts;
             let at = i64::from(decoder.first_frame());
             validate_range(&pose.take, Some(at))?;
             let motion = layout.motion(&pose.take, at);
@@ -323,7 +345,7 @@ impl RemoteSession {
             let (header, mut blocks) = self.transport.followup(stamp.size as u64, cancel)?;
             stamp.check(&header, &blocks, "preview", 1)?;
             self.record_packet(ReadMoment::FirstPacket, &header, &blocks);
-            members.insert(PREVIEW, blocks.pop().unwrap());
+            members.insert(member_names[1], blocks.pop().unwrap());
             let preview = decoder
                 .preview_channels(|name| {
                     members
@@ -331,7 +353,8 @@ impl RemoteSession {
                         .ok_or_else(|| TakError(format!("Missing SSH TAKM v2 part: {name}")))
                 })
                 .map_err(|e| e.to_string())?;
-            let pose = decode(self, &decoder, preview, false)?;
+            let mut pose = decode(self, &decoder, preview, false)?;
+            pose.first_points = compact_facts;
             let motion = layout.motion(&pose.take, at);
             publish(RemoteStage::Preview(pose, motion));
             checked(cancel)?;
@@ -339,7 +362,7 @@ impl RemoteSession {
             let (header, mut blocks) = self.transport.followup(stamp.size as u64, cancel)?;
             stamp.check(&header, &blocks, "exact", 1)?;
             self.record_packet(ReadMoment::Remainder, &header, &blocks);
-            members.insert(EXACT, blocks.pop().unwrap());
+            members.insert(member_names[2], blocks.pop().unwrap());
         }
         let channels = decoder
             .exact_channels(|name| {
@@ -349,12 +372,19 @@ impl RemoteSession {
             })
             .map_err(|e| e.to_string())?;
         let mut loaded = decode(self, &decoder, channels, true)?;
+        loaded.first_points = compact_facts;
         validate_range(&loaded.take, None)?;
+        let compact_catalog = compact_facts.is_some().then(|| base.catalog.clone());
         if loaded.analog_pending {
             if loaded.device_types.is_none() {
                 return Err("TAKM v2 device manifest and geometry disagree".into());
             }
             loaded.archive = Some(Arc::new(base));
+        }
+        if let Some(catalog) = compact_catalog {
+            loaded.source.compact = Some(Arc::new(super::compact::CompactContext::new(
+                catalog, loaded.edit_streams.channels.clone(), stamp.fixed_len,
+            )));
         }
         loaded.marker_channels = Vec::new();
         loaded.channel_order = Vec::new();
@@ -454,11 +484,13 @@ impl RemoteSession {
                 host: self.host.clone(),
                 path: path.into(),
                 identity: stamp.identity,
+                compact: None,
             },
             next_comment_id: next_comment_id(&comments),
             comments,
             edit_streams,
             fixed_len: stamp.fixed_len,
+            first_points: None,
             marker_channels: Vec::new(),
             channel_order: Vec::new(),
             plate_devices: None,
@@ -484,13 +516,14 @@ impl RemoteSession {
             .archive
             .as_deref()
             .ok_or("Missing SSH TAKM v2 analog context")?;
+        let compact = base.is_compact();
         let (kind, names, role): (_, &[_], _) = match selection {
-            "forceplates" => (AnalogKind::Plates, &[PLATES], 2),
-            "non_forceplates" => (AnalogKind::Other, &[ANALOG], 1),
-            "all" => (AnalogKind::All, &[PLATES, ANALOG], 0),
+            "forceplates" => (AnalogKind::Plates, if compact { &[compact::KEYS[5]] } else { &[PLATES] }, 2),
+            "non_forceplates" => (AnalogKind::Other, if compact { &[compact::KEYS[6]] } else { &[ANALOG] }, 1),
+            "all" => (AnalogKind::All, if compact { &[compact::KEYS[5], compact::KEYS[6]] } else { &[PLATES, ANALOG] }, 0),
             _ => return Err("Invalid TAKM v2 SSH analog selection".into()),
         };
-        let mut request = json!({"op":"analog","archive_ranges":2,"selection":selection,"path":loaded.source.path,
+        let mut request = json!({"op":"analog","archive_ranges":self.archive_ranges,"selection":selection,"path":loaded.source.path,
             "expected_identity":loaded.source.identity,"max_bytes":base.packed_limit,"probe_bytes":self.config.probe_bytes});
         if self.read_observer.is_some() {
             request["telemetry"] = json!(true);

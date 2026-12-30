@@ -45,7 +45,8 @@ impl PreparedInput {
         let channel_bytes = &source.unique("Channels.dat")?.bytes;
         let meta_bytes = &source.unique("MetaData.dat")?.bytes;
         let streams = source.streams.iter().map(|s| StreamRef {index:s.index,name:s.name.clone()}).collect::<Vec<_>>();
-        Self::read_from_streams(path, source.len as usize, nodes_bytes, channel_bytes, meta_bytes, streams)
+        let (prepared, take) = Self::read_from_streams(path, source.len as usize, nodes_bytes, channel_bytes, meta_bytes, streams)?;
+        Ok((prepared.with_first_points(source.first_points), take))
     }
 
     /// Prepare an SSH document from memory. Device samples can remain absent: the server

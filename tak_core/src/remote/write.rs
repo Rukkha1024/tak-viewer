@@ -73,7 +73,8 @@ impl RemoteSession {
                 Some(n) => Some(n.as_i64().ok_or("Invalid progress value")?),
                 None => return Err("Missing progress value".into()),
             };
-            let source = RemoteSource { host: self.host.clone(), path: path.clone(), identity: source_identity(row)? };
+            let compact = row["compact"] == true;
+            let source = RemoteSource { host: self.host.clone(), path: path.clone(), identity: source_identity(row)?, compact: compact.then(|| Arc::new(super::compact::CompactContext::flag_only())) };
             Ok(Some(RemoteProgress { source, value }))
         }).collect()
     }
@@ -83,6 +84,9 @@ impl RemoteSession {
         self.check_write_host(source)?;
         if !crate::takm::is_takm_path(Path::new(&source.path)) {
             return Err("진행 상태는 TAKM에서만 바꿀 수 있어요.".into());
+        }
+        if source.is_compact() {
+            return self.compact_progress(source, before, after, cancel);
         }
         let outcome = self.request_write(json!({"op":"takm_progress", "path":source.path,
             "expected_identity":source.identity, "before":before, "after":after,
@@ -98,7 +102,8 @@ impl RemoteSession {
             "listing":listing, "import_comments":adding, "max_bytes":self.config.maximum_payload_bytes}), cancel)?;
         let field = |key: &str| header[key].as_str().filter(|s| !s.is_empty())
             .map(str::to_owned).ok_or_else(|| format!("Invalid remote {key}"));
-        let source = RemoteSource { host:self.host.clone(), path:field("path")?, identity:source_identity(&header)? };
+        let compact = header["compact"] == true;
+        let source = RemoteSource { host:self.host.clone(), path:field("path")?, identity:source_identity(&header)?, compact: compact.then(|| Arc::new(super::compact::CompactContext::flag_only())) };
         let destination = field("destination")?;
         let existing = header["existing"].as_bool().ok_or("Missing sibling status")?;
         let imported = if adding && !existing && destination != source.path {
@@ -112,7 +117,7 @@ impl RemoteSession {
     pub fn stat(&mut self, path: &str, cancel: &CancelToken) -> Result<RemoteSource> {
         let (header, blocks) = self.transport.request(json!({"op":"stat", "path":path,"max_bytes":self.config.maximum_payload_bytes}), cancel)?;
         if !blocks.is_empty() { return Err("Invalid remote stat response".into()); }
-        Ok(RemoteSource { host:self.host.clone(), path:path.into(), identity:source_identity(&header)? })
+        Ok(RemoteSource { host:self.host.clone(), path:path.into(), identity:source_identity(&header)?, compact: None })
     }
     /// Request after publishing markers. Legacy Comment sidecar scanning must never
     /// delay the initial marker response; keep Comment creation gated until this returns.
@@ -131,16 +136,35 @@ impl RemoteSession {
     }
     pub fn save_patch(&mut self, source: &RemoteSource, snapshot: &edit::DocumentSnapshot, streams: &RemoteEditStreams,
         events: &[comments::Event], cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
+        if source.is_compact() {
+            let _ = streams;
+            return self.compact_save_patch(source, Some(snapshot), None, events, None, false, cancel)?;
+        }
         let (nodes, channels) = streams.serialize(snapshot)?;
         self.save_patch_parts(source, &nodes, &channels, events, cancel)
     }
     pub fn save_patch_parts(&mut self, source: &RemoteSource, nodes: &[u8], channels: &[u8], events: &[comments::Event], cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
+        if source.is_compact() {
+            return self.compact_save_patch(source, None, Some((nodes, channels)), events, None, false, cancel)?;
+        }
         self.send_patch(source, Some((nodes, channels)), events, false, cancel)?
+    }
+    /// Save a compact server file under another name in the same folder.
+    pub fn save_patch_as(&mut self, source: &RemoteSource, snapshot: &edit::DocumentSnapshot,
+        streams: &RemoteEditStreams, events: &[comments::Event], destination: &str, cancel: &CancelToken) -> Result<RemoteWriteOutcome> {
+        if !source.is_compact() {
+            return Err("이 파일은 다른 이름으로 서버에 저장할 수 없어요.".into());
+        }
+        let _ = streams;
+        self.compact_save_patch(source, Some(snapshot), None, events, Some(destination), false, cancel)?
     }
     /// Outer error: upload stopped before publication was requested. Inner result:
     /// the final reply may be lost after replacement. None selects journal append.
     pub fn submit_patch(&mut self, source: &RemoteSource, streams: Option<(&[u8], &[u8])>,
         events: &[comments::Event], cancel: &CancelToken) -> Result<Result<RemoteWriteOutcome>> {
+        if source.is_compact() {
+            return self.compact_save_patch(source, None, streams, events, None, true, cancel);
+        }
         self.send_patch(source, streams, events, true, cancel)
     }
     fn send_patch(&mut self, source: &RemoteSource, streams: Option<(&[u8], &[u8])>,
@@ -190,7 +214,8 @@ impl RemoteSession {
         if !blocks.is_empty() || header["verified"] != true { return Err("Remote write was not verified".into()); }
         let number = |key: &str| header[key].as_u64().ok_or_else(||format!("Invalid remote write {key}"));
         let path = header["path"].as_str().ok_or("Invalid remote write path")?.to_owned();
-        let remote_source = RemoteSource { host:self.host.clone(), path:path.clone(), identity:source_identity(&header)? };
+        let compact = header["compact"] == true;
+        let remote_source = RemoteSource { host:self.host.clone(), path:path.clone(), identity:source_identity(&header)?, compact: compact.then(|| Arc::new(super::compact::CompactContext::flag_only())) };
         Ok(RemoteWriteOutcome { source:remote_source, path, source_bytes:number("source_bytes")?,output_bytes:number("output_bytes")?,fixed_len:number("fixed_len")?,
             existing:header["existing"].as_bool().ok_or("Invalid remote existing status")?,imported_comments:header["imported_comments"].as_u64().unwrap_or(0) })
     }

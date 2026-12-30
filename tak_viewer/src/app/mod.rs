@@ -193,6 +193,10 @@ pub struct TakViewerApp {
     marker_click: Option<(usize, tak_core::tak::Uid)>,
     scene_marker_menu: scene_marker_menu::Menu,
     dirty_prompt: Option<marker_edit::DirtyPrompt>,
+    /// The question before `Reconstruct` replaces every marker track.
+    reconstruct_prompt: Option<marker_edit::ReconstructPrompt>,
+    /// Replacement points from the saved file's compact first points.
+    reconstruct_points: marker_edit::ReconstructPoints,
     updater: crate::platform::update::Updater,
     overlay_dirty: Option<overlay_dirty::OverlayDirty>,
     overlay_marker_ui: std::collections::HashMap<tak_core::edit::DocumentId, marker_edit::MarkerUi>,
@@ -529,6 +533,8 @@ impl TakViewerApp {
             marker_click: None,
             scene_marker_menu: scene_marker_menu::Menu::default(),
             dirty_prompt: None,
+            reconstruct_prompt: None,
+            reconstruct_points: marker_edit::reconstruct_points(),
             updater: Default::default(),
             overlay_dirty: None,
             overlay_marker_ui: Default::default(),

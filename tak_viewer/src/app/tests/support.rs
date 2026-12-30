@@ -177,6 +177,30 @@ pub(super) fn frame_with(ctx: &egui::Context, app: &mut TakViewerApp, events: Ve
     ctx.run(raw, |ctx| app.frame(ctx))
 }
 
+/// View `slot` shows the exact motion (not a still or sparse preview) and its devices are in.
+fn exact_motion_ready(app: &TakViewerApp, slot: usize) -> bool {
+    let view = &app.views[slot];
+    view.loading.is_none()
+        && view.analog_rx.is_none()
+        && view.data.as_ref().is_some_and(|data| !data.is_preview() && !data.analog_pending)
+}
+
+/// Frames until view `slot` shows the exact motion and its devices.
+pub(in crate::app) fn wait_for_exact_motion(ctx: &egui::Context, app: &mut TakViewerApp, slot: usize) {
+    let watchdog = crate::platform::work_queue::TestWatchdog::new();
+    while !exact_motion_ready(app, slot) {
+        frame_with(ctx, app, vec![]);
+        if exact_motion_ready(app, slot) { return; }
+        watchdog.pause(|| format!("view {slot} exact motion: data={}, preview={:?}, loading={}, analog_rx={}, analog_pending={:?}, note={:?}",
+            app.views[slot].data.is_some(),
+            app.views[slot].data.as_ref().map(|data| data.is_preview()),
+            app.views[slot].loading.is_some(),
+            app.views[slot].analog_rx.is_some(),
+            app.views[slot].data.as_ref().map(|data| data.analog_pending),
+            app.takm_note));
+    }
+}
+
 /// The whole 1600 × 960 window as a PNG at `path`.
 pub(super) fn save_window_picture(ctx: &egui::Context, app: &mut TakViewerApp, path: &Path) {
     // A fresh font atlas, so this frame's texture delta holds every glyph.

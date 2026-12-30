@@ -90,7 +90,7 @@ impl TakViewerApp {
 
     /// Keys act on the active view.
     pub(in crate::app) fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
-        if self.typing(ctx) || self.dirty_prompt.is_some() || self.scene_marker_menu.is_open()
+        if self.typing(ctx) || self.asking() || self.scene_marker_menu.is_open()
             || crate::ui::explorer::menu::is_open(ctx) || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
@@ -117,13 +117,16 @@ impl TakViewerApp {
         if self.view().data.is_none() || key_focus::control_has_keys(ctx) {
             return;
         }
+        let edit_keys_allowed = self.hold.is_none() && self.comment_edit.is_none();
+        if let Some(stroke) = edit_keys_allowed.then(|| exact_key(ctx, Key::R, false, true, false)).flatten() {
+            self.with_source(stroke.source(), |app| app.request_reconstruct(ctx, app.active));
+        }
         self.marker_keys(ctx);
         // `T`: the selected comment's next type. A real press only (an auto-repeat
         // of a held T is used up and does nothing more).
         if let Some(stroke) = plain_key_once(ctx, Key::T) {
             self.with_source(stroke.source(), |app| app.cycle_type(ctx));
         }
-        let edit_keys_allowed = self.hold.is_none() && self.comment_edit.is_none();
         if let Some(stroke) = (edit_keys_allowed && !key_focus::keys_blocked(ctx)).then(|| plain_key_once(ctx, Key::L)).flatten() {
             self.settings.scene.names = !self.settings.scene.names;
             self.remember_app_source("options", stroke.source());

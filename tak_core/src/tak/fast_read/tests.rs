@@ -1967,3 +1967,1195 @@ fn staged_takm_no_deferred_device_read_before_first_picture() {
     read_count::stop(&trace);
     assert!(overlap(&all_reads, &deferred) > 0, "deferred payloads are read on demand");
 }
+
+fn compact_slice_ranges(bytes: &[u8]) -> Vec<(String, usize, usize)> {
+    let members = v2_member_payloads(bytes);
+    let cat_member = members.iter().find(|m| m.0 == "takm.json").expect("catalog member");
+    let catalog: serde_json::Value =
+        serde_json::from_slice(&bytes[cat_member.1 as usize..cat_member.2 as usize]).unwrap();
+    let body = members.iter().find(|m| m.0 == "compact.bin").expect("bundle member");
+    let keys = ["manifest", "presence", "first", "preview", "exact", "plates", "analog", "recovery", "first_points"];
+    let mut at = body.1 as usize;
+    keys.iter()
+        .map(|key| {
+            let len = catalog["parts"][key][1].as_u64().unwrap() as usize;
+            let start = at;
+            at += len;
+            (key.to_string(), start, at)
+        })
+        .collect()
+}
+
+fn compact_pair_with_tail(dir: &crate::test_support::TempDir, tag: &str) -> (PathBuf, PathBuf) {
+    let ordinary = dir.join(format!("{tag}_ordinary.takm"));
+    std::fs::write(&ordinary, crate::takm::v2::compact_pair_hybrid(30)).unwrap();
+    let fixed = crate::takm::fixed_len(&ordinary).unwrap();
+    let label = crate::comments::file_label(&ordinary, fixed);
+    crate::takm::append_events(&ordinary, &[staged_comment_event(1, "compact pair note", &label)]).unwrap();
+    let action = "@AR1,action,0000019abc1234560123456789abcdef0123456789abcdef,0,5000,end,zstd,3,45ced8db35428120508657ee4f080dbf14bba0f42d0ea27505e56f2bdab22534,KLUv/SADGQAAe30K,,";
+    crate::takm::append_lines(&ordinary, &[action.to_string()]).unwrap();
+    let hybrid = std::fs::read(&ordinary).unwrap();
+    let compact = crate::takm::v2::compact_from_hybrid(&hybrid, crate::takm::FirstPointsOrigin::Recorded).unwrap();
+    let new = dir.join(format!("{tag}_new.takm"));
+    std::fs::write(&new, compact).unwrap();
+    (ordinary, new)
+}
+
+fn assert_take_data_equal(got: &Take, want: &Take, context: &str) {
+    let got = got.clone();
+    let mut want = want.clone();
+    want.path = got.path.clone();
+    want.file_size = got.file_size;
+    assert_take_equal(&got, &want, context);
+}
+
+fn assert_stage_matches_ordinary_norm(stage: &Take, ordinary: &Take, kind: LocalStageKind, context: &str) {
+    let mut stage = stage.clone();
+    let ordinary = ordinary.clone();
+    stage.path = ordinary.path.clone();
+    stage.file_size = ordinary.file_size;
+    assert_stage_matches_ordinary(&stage, &ordinary, kind, context);
+}
+
+fn vbits(v: crate::geom::Vec3) -> [u32; 3] {
+    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+}
+
+fn assert_view_data_equal(a: &crate::view_data::ViewData, b: &crate::view_data::ViewData, context: &str) {
+    assert_eq!((a.start_frame, a.end_frame), (b.start_frame, b.end_frame), "{context}: frame range");
+    assert_eq!(a.unit_scale.to_bits(), b.unit_scale.to_bits(), "{context}: unit scale");
+    assert_eq!(
+        a.bounds.map(|(lo, hi)| (vbits(lo), vbits(hi))),
+        b.bounds.map(|(lo, hi)| (vbits(lo), vbits(hi))),
+        "{context}: bounds"
+    );
+    assert_eq!(a.markers.len(), b.markers.len(), "{context}: marker count");
+    for (x, y) in a.markers.iter().zip(&b.markers) {
+        assert_eq!(x.uid, y.uid, "{context}: marker uid");
+        assert_eq!(x.name, y.name, "{context}: marker name");
+        assert_eq!(
+            (x.traj, x.kind, x.slot, x.parent, x.color, x.group, x.span, x.n_samples, x.fill_pct.to_bits()),
+            (y.traj, y.kind, y.slot, y.parent, y.color, y.group, y.span, y.n_samples, y.fill_pct.to_bits()),
+            "{context}: marker {}",
+            x.name
+        );
+        assert_eq!(x.gaps, y.gaps, "{context}: marker {} gaps", x.name);
+        assert_eq!(&x.segments[..], &y.segments[..], "{context}: marker {} segments", x.name);
+        for frame in a.start_frame..=a.end_frame {
+            assert_eq!(
+                x.position(frame).map(vbits),
+                y.position(frame).map(vbits),
+                "{context}: marker {} frame {frame}",
+                x.name
+            );
+        }
+    }
+    assert_eq!(a.groups.len(), b.groups.len(), "{context}: groups");
+    for (x, y) in a.groups.iter().zip(&b.groups) {
+        assert_eq!((&x.title, x.kind, x.color, &x.members, x.asset), (&y.title, y.kind, y.color, &y.members, y.asset), "{context}: group");
+    }
+    assert_eq!(a.sticks.len(), b.sticks.len(), "{context}: sticks");
+    for (x, y) in a.sticks.iter().zip(&b.sticks) {
+        assert_eq!((&x.a, &x.b, x.color, x.standard), (&y.a, &y.b, y.color, y.standard), "{context}: stick");
+    }
+    assert_eq!(a.plates.len(), b.plates.len(), "{context}: plates");
+    for (x, y) in a.plates.iter().zip(&b.plates) {
+        assert_eq!(x.name, y.name, "{context}: plate name");
+        assert_eq!(x.corners.map(vbits), y.corners.map(vbits), "{context}: plate corners");
+        assert_eq!((x.number, x.arrow_size.to_bits(), x.minimum_force.to_bits()), (y.number, y.arrow_size.to_bits(), y.minimum_force.to_bits()), "{context}: plate display");
+        assert_eq!(x.fz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), y.fz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{context}: plate fz");
+        assert_eq!(x.vector.is_some(), y.vector.is_some(), "{context}: plate vector");
+    }
+    assert_eq!(a.devices.len(), b.devices.len(), "{context}: devices");
+    for (x, y) in a.devices.iter().zip(&b.devices) {
+        assert_eq!((&x.title, x.plate, x.channels.len()), (&y.title, y.plate, y.channels.len()), "{context}: device");
+        for (cx, cy) in x.channels.iter().zip(&y.channels) {
+            assert_eq!((&cx.name, cx.dim, cx.sample_rate_hz.map(f64::to_bits), cx.samples_per_frame), (&cy.name, cy.dim, cy.sample_rate_hz.map(f64::to_bits), cy.samples_per_frame), "{context}: channel");
+            assert_eq!(cx.per_frame.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), cy.per_frame.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{context}: channel samples");
+        }
+    }
+    assert_eq!(a.occlusion.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.occlusion.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{context}: occlusion");
+}
+
+#[test]
+fn compact_and_ordinary_made_up_take_match_in_every_stage() {
+    let dir = crate::test_support::TempDir::new("compact_equiv");
+    let (ordinary, compact) = compact_pair_with_tail(&dir, "equiv");
+    let ordinary_full = crate::tak::read_take(&ordinary).unwrap();
+    let compact_full = crate::tak::read_take(&compact).unwrap();
+    assert_take_data_equal(&compact_full, &ordinary_full, "full read");
+    assert_eq!(compact_full.meta("Progress"), Some("7"));
+    let compact_fixed = crate::takm::fixed_len(&compact).unwrap();
+    let compact_file = File::open(&compact).unwrap();
+    let compact_len = compact_file.metadata().unwrap().len();
+    assert_eq!(compact_fixed, Archive::open(&compact_file, compact_len).unwrap().fixed_len());
+    assert!(compact_fixed > 0 && compact_fixed < compact_len, "compact fixed length inside the file");
+    assert!(crate::comments::file_label(&compact, compact_fixed).ends_with(&format!("|{compact_fixed}")));
+    assert_eq!(crate::tak::progress::read(&compact_file, compact_len, || true).unwrap().0, Some(7));
+    let comments_old = crate::takm::read_comments(&ordinary).unwrap();
+    let comments_new = crate::takm::read_comments(&compact).unwrap();
+    assert_eq!(comments_new.events, comments_old.events, "comments");
+    assert_eq!(comments_new.cut, comments_old.cut, "comment tail cut");
+    let actions_old = crate::takm::actions::list(&ordinary).unwrap();
+    let actions_new = crate::takm::actions::list(&compact).unwrap();
+    assert_eq!(actions_new, actions_old, "recorded actions");
+    assert!(!actions_old.is_empty(), "fixture has a recorded action");
+    for action in &actions_old {
+        assert_eq!(
+            crate::takm::actions::read(&compact, &action.id).unwrap(),
+            crate::takm::actions::read(&ordinary, &action.id).unwrap(),
+            "action {}",
+            action.id
+        );
+    }
+    let (read_old, stages_old) = read_staged(&ordinary, true);
+    let (read_new, stages_new) = read_staged(&compact, true);
+    let compact_facts = read_new.first_points;
+    assert!(compact_facts.is_some(), "compact open keeps first-points facts");
+    assert!(read_old.first_points.is_none(), "ordinary open has no first-points facts");
+    assert_eq!(
+        stages_new.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        stages_old.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        "stage kinds"
+    );
+    for ((kind_new, take_new), (kind_old, _take_old)) in stages_new.iter().zip(&stages_old) {
+        assert_eq!(kind_new, kind_old);
+        assert_stage_matches_ordinary_norm(take_new, &ordinary_full, *kind_new, "stage");
+        assert_eq!(take_new.meta("Progress"), Some("7"));
+    }
+    assert_take_data_equal(&read_new.take, &read_old.take, "exact take");
+    assert_eq!(read_new.first_points, compact_facts);
+    let view_old = crate::view_data::ViewData::build(read_old.take);
+    let view_new = crate::view_data::ViewData::build(read_new.take).with_first_points(compact_facts);
+    assert_view_data_equal(&view_new, &view_old, "view data");
+    assert_eq!(view_new.first_points, compact_facts, "view data facts");
+    assert!(view_old.first_points.is_none(), "ordinary view data has no facts");
+}
+
+#[test]
+fn compact_first_points_facts_stay_in_document_and_view_data() {
+    let dir = crate::test_support::TempDir::new("compact_facts");
+    let path = dir.join("facts.takm");
+    std::fs::write(&path, crate::takm::v2::compact_pair_archive(30)).unwrap();
+    let (prepared, take) = crate::edit::PreparedInput::read_from_path(&path).unwrap();
+    let expected = prepared.first_points().expect("prepared compact facts");
+    assert_eq!(expected.origin, crate::takm::FirstPointsOrigin::Recorded);
+    let mut document = crate::edit::EditDocument::unloaded(path.clone());
+    document.install_prepared(document.revision(), prepared).unwrap();
+    assert_eq!(document.first_points(), Some(expected), "document facts");
+    assert_eq!(document.snapshot().first_points(), Some(expected), "snapshot facts");
+    let view = crate::view_data::ViewData::build(take.clone()).with_first_points(document.first_points());
+    assert_eq!(view.first_points, Some(expected), "view data facts");
+    let rebuilt = view.rebuild_markers(&document.snapshot()).unwrap();
+    assert_eq!(rebuilt.first_points, Some(expected), "rebuilt view data keeps facts");
+    let ordinary = dir.join("ordinary.takm");
+    std::fs::write(&ordinary, crate::takm::v2::compact_pair_hybrid(30)).unwrap();
+    let (prepared, take) = crate::edit::PreparedInput::read_from_path(&ordinary).unwrap();
+    assert!(prepared.first_points().is_none(), "ordinary prepared has no facts");
+    let old_view = crate::view_data::ViewData::build(take).with_first_points(prepared.first_points());
+    assert!(old_view.first_points.is_none(), "old view data has no facts");
+}
+
+fn compact_same_size_pair(dir: &crate::test_support::TempDir) -> (PathBuf, PathBuf) {
+    let base = crate::takm::v2::compact_pair_hybrid(30);
+    let (a, b) = (dir.join("first_hybrid.takm"), dir.join("second_hybrid.takm"));
+    std::fs::write(&a, &base).unwrap();
+    std::fs::write(&b, &base).unwrap();
+    let label = format!("pair.takm|{}", crate::takm::fixed_len(&a).unwrap());
+    crate::takm::append_events(&a, &[staged_comment_event(1, "note A", &label)]).unwrap();
+    crate::takm::append_events(&b, &[staged_comment_event(1, "note B", &label)]).unwrap();
+    let ha = std::fs::read(&a).unwrap();
+    let hb = std::fs::read(&b).unwrap();
+    assert_eq!(ha.len(), hb.len());
+    let ca = crate::takm::v2::compact_from_hybrid(&ha, crate::takm::FirstPointsOrigin::Recorded).unwrap();
+    let cb = crate::takm::v2::compact_from_hybrid(&hb, crate::takm::FirstPointsOrigin::Recorded).unwrap();
+    assert_eq!(ca.len(), cb.len(), "compact tails have the same length");
+    assert_ne!(ca, cb);
+    let (a, b) = (dir.join("first_compact.takm"), dir.join("second_compact.takm"));
+    std::fs::write(&a, ca).unwrap();
+    std::fs::write(&b, cb).unwrap();
+    let identity = |path: &Path| {
+        let file = File::open(path).unwrap();
+        Archive::open(&file, file.metadata().unwrap().len()).unwrap().fixed_identity().unwrap()
+    };
+    assert_eq!(identity(&a), identity(&b), "only the Comment tail differs");
+    (a, b)
+}
+
+#[test]
+fn compact_damaged_front_parts_and_seal_cuts_are_refused() {
+    let dir = crate::test_support::TempDir::new("compact_damage");
+    let base = crate::takm::v2::compact_pair_archive(30);
+    let ranges = compact_slice_ranges(&base);
+    let members = v2_member_payloads(&base);
+    let catalog = members.iter().find(|m| m.0 == "takm.json").unwrap();
+    let bundle = members.iter().find(|m| m.0 == "compact.bin").unwrap();
+    for (label, at) in [
+        ("catalog", catalog.1 as usize + 20),
+        ("bundle header", bundle.1 as usize - 512 + 10),
+    ] {
+        let mut damaged = base.clone();
+        damaged[at] ^= 1;
+        let path = dir.join(format!("{label}.takm"));
+        std::fs::write(&path, &damaged).unwrap();
+        let ordinary = crate::tak::read_take(&path).unwrap_err().to_string();
+        let mut stages = Vec::new();
+        let staged = read_take_staged(&path, false, |stage| { stages.push(stage.kind); Ok(()) })
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected refusal"))
+            .to_string();
+        assert_eq!(staged, ordinary, "{label}: refusal text");
+        assert!(stages.is_empty(), "{label}: no stage before catalog or header error");
+    }
+    for (key, start, end) in &ranges {
+        if end == start { continue; }
+        let mut damaged = base.clone();
+        damaged[start + (end - start) / 2] ^= 1;
+        let path = dir.join(format!("slice_{key}.takm"));
+        std::fs::write(&path, &damaged).unwrap();
+        match key.as_str() {
+            "manifest" | "presence" | "first" | "preview" | "exact" => {
+                let ordinary = crate::tak::read_take(&path).unwrap_err().to_string();
+                let mut stages = Vec::new();
+                let staged = read_take_staged(&path, false, |stage| { stages.push(stage.kind); Ok(()) })
+                    .err()
+                    .unwrap_or_else(|| panic!("{key}: expected refusal"))
+                    .to_string();
+                assert_eq!(staged, ordinary, "{key}: refusal text");
+                match key.as_str() {
+                    "manifest" | "presence" | "first" => assert!(stages.is_empty(), "{key}: no stage"),
+                    "preview" => assert_eq!(stages, [LocalStageKind::FirstPose], "{key}: still only"),
+                    "exact" => assert_eq!(stages, [LocalStageKind::FirstPose, LocalStageKind::Preview], "{key}: still and preview"),
+                    _ => {}
+                }
+            }
+            "plates" | "analog" => {
+                let ordinary = crate::tak::read_take(&path).unwrap_err().to_string();
+                let read = read_take_staged(&path, false, |_| Ok(()))
+                    .unwrap_or_else(|e| panic!("{key}: open should not read devices yet: {e:?}"));
+                let error = read.analog.expect("deferred analog job").run().unwrap_err().to_string();
+                assert_eq!(error, ordinary, "{key}: analog refusal text");
+            }
+            "recovery" => {
+                assert!(crate::takm::verify_fixed(&path).is_err(), "recovery: verify_fixed refuses");
+                assert!(crate::takm::first_points(&path, &std::sync::atomic::AtomicBool::new(false)).is_err(), "recovery: first_points refuses");
+            }
+            "first_points" => {
+                assert!(read_take_staged(&path, false, |_| Ok(())).is_ok(), "first_points: open must not read the member");
+                assert!(crate::takm::first_points(&path, &std::sync::atomic::AtomicBool::new(false)).is_err(), "first_points: command refuses");
+            }
+            _ => panic!("unexpected slice {key}"),
+        }
+    }
+    let seal = members.iter().find(|m| m.0 == "seal.sha256").unwrap();
+    for cut in [
+        seal.1 as usize - 100,
+        seal.1 as usize + 16,
+        seal.2 as usize - 1,
+        seal.2 as usize + 10,
+    ] {
+        let path = dir.join(format!("cut_{cut}.takm"));
+        std::fs::write(&path, &base[..cut]).unwrap();
+        let ordinary = crate::tak::read_take(&path).unwrap_err().to_string();
+        let staged = read_take_staged(&path, false, |_| Ok(()))
+            .err()
+            .unwrap_or_else(|| panic!("cut {cut}: expected refusal"))
+            .to_string();
+        assert_eq!(staged, ordinary, "seal cut {cut}: refusal text");
+    }
+}
+
+#[test]
+fn compact_changed_between_still_and_exact_is_noticed() {
+    let dir = crate::test_support::TempDir::new("compact_change");
+    let base = crate::takm::v2::compact_pair_archive(30);
+    let path = dir.join("cut.takm");
+    std::fs::write(&path, &base).unwrap();
+    let file = File::open(&path).unwrap();
+    let hook_path = path.clone();
+    let cut = (base.len() / 2) as u64;
+    read_count::on_mark(&file, read_count::Mark::Still, move || {
+        std::fs::OpenOptions::new().write(true).open(&hook_path).unwrap().set_len(cut).unwrap();
+    });
+    let mut stages = Vec::new();
+    let error = read_take_staged_local(&path, false, |stage| { stages.push(stage.kind); Ok(()) }, || Ok(()))
+        .err()
+        .expect("cut between still and exact must be noticed");
+    assert!(!error.0.is_empty());
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
+    let (a, b) = compact_same_size_pair(&dir);
+    let file = File::open(&a).unwrap();
+    let hook_path = a.clone();
+    let replacement = b.clone();
+    read_count::on_mark(&file, read_count::Mark::Still, move || {
+        let tmp = hook_path.with_extension("replacement");
+        std::fs::copy(&replacement, &tmp).unwrap();
+        std::fs::rename(&tmp, &hook_path).unwrap();
+    });
+    let mut stages = Vec::new();
+    let error = read_take_staged_local(&a, false, |stage| { stages.push(stage.kind); Ok(()) }, || Ok(()))
+        .err()
+        .expect("same-size replacement between still and exact must be noticed");
+    assert!(error.0.contains("TAKM2 changed during staged read"), "{error:?}");
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+}
+
+fn staged_with_first(path: &Path) -> (std::result::Result<FastRead, String>, Option<Take>, Vec<LocalStageKind>) {
+    let mut stages = Vec::new();
+    let mut first = None;
+    let result = read_take_staged(path, false, |stage| {
+        if stage.kind == LocalStageKind::FirstPose {
+            first = Some(stage.take);
+        }
+        stages.push(stage.kind);
+        Ok(())
+    })
+    .map_err(|error| error.to_string());
+    (result, first, stages)
+}
+
+fn assert_same_first_picture(got: &Take, want: &Take, context: &str) {
+    assert_eq!(got.metadata, want.metadata, "{context}: metadata");
+    assert_eq!(got.frame_rate.to_bits(), want.frame_rate.to_bits(), "{context}: frame rate");
+    assert_eq!((got.start_frame, got.end_frame), (want.start_frame, want.end_frame), "{context}: frame range");
+    assert_eq!(got.trajectories.len(), want.trajectories.len(), "{context}: marker count");
+    for (a, b) in got.trajectories.iter().zip(&want.trajectories) {
+        assert_eq!(a.uid, b.uid, "{context}: marker uid");
+        assert_eq!(a.frames.as_slice(), b.frames.as_slice(), "{context}: marker frames");
+        assert_eq!(a.xyz.len(), b.xyz.len(), "{context}: marker row count");
+        for (x, y) in a.xyz.iter().zip(&b.xyz) {
+            assert!(x.iter().all(|v| v.is_finite()), "{context}: first picture coordinate is not finite");
+            assert_eq!(f3_bits(x), f3_bits(y), "{context}: first picture coordinate");
+        }
+    }
+    assert_assets_eq(&got.assets, &want.assets, context);
+    assert_label_groups_eq(&got.label_groups, &want.label_groups, context);
+    assert_plates_geometry_eq(&got.plates, &want.plates, context);
+}
+
+fn compact_first_picture_fixture() -> (crate::test_support::TempDir, Vec<u8>, PathBuf, Take) {
+    let dir = crate::test_support::TempDir::new("compact_first_clean");
+    let base = crate::takm::v2::compact_pair_archive(30);
+    let clean = dir.join("clean.takm");
+    std::fs::write(&clean, &base).unwrap();
+    let (result, first, _) = staged_with_first(&clean);
+    result.expect("clean compact open");
+    let first = first.expect("clean first picture");
+    (dir, base, clean, first)
+}
+
+fn compact_damaged_path(
+    dir: &crate::test_support::TempDir,
+    base: &[u8],
+    key: &str,
+) -> Option<(PathBuf, Vec<LocalStageKind>, Option<Take>, std::result::Result<FastRead, String>)> {
+    let ranges = compact_slice_ranges(base);
+    let (_, start, end) = ranges.iter().find(|(name, _, _)| name == key).expect("compact slice");
+    if end == start {
+        return None;
+    }
+    let mut damaged = base.to_vec();
+    damaged[start + (end - start) / 2] ^= 1;
+    let path = dir.join(format!("damaged_{key}.takm"));
+    std::fs::write(&path, &damaged).unwrap();
+    let (result, first, stages) = staged_with_first(&path);
+    Some((path, stages, first, result))
+}
+
+#[test]
+fn compact_preview_damage_is_refused_before_exact_with_clean_first_picture() {
+    let (dir, base, _clean, clean_first) = compact_first_picture_fixture();
+    let Some((_, stages, first, result)) = compact_damaged_path(&dir, &base, "preview") else { return };
+    assert_eq!(stages, [LocalStageKind::FirstPose], "preview damage: only first picture published");
+    assert!(result.is_err(), "preview damage: must refuse before exact motion");
+    assert_same_first_picture(&first.expect("first picture"), &clean_first, "preview damage");
+}
+
+#[test]
+fn compact_exact_damage_is_refused_before_exact_with_clean_first_picture() {
+    let (dir, base, _clean, clean_first) = compact_first_picture_fixture();
+    let Some((_, stages, first, result)) = compact_damaged_path(&dir, &base, "exact") else { return };
+    assert_eq!(stages, [LocalStageKind::FirstPose, LocalStageKind::Preview], "exact damage: first and preview only");
+    assert!(result.is_err(), "exact damage: must refuse before exact motion");
+    assert_same_first_picture(&first.expect("first picture"), &clean_first, "exact damage");
+}
+
+#[test]
+fn compact_device_and_recovery_damage_keep_first_picture_clean() {
+    let (dir, base, _clean, clean_first) = compact_first_picture_fixture();
+    for key in ["plates", "analog"] {
+        let Some((_, _, first, result)) = compact_damaged_path(&dir, &base, key) else { continue };
+        let read = result.unwrap_or_else(|error| panic!("{key}: open must defer devices: {error}"));
+        assert_same_first_picture(&first.expect("first picture"), &clean_first, key);
+        assert!(read.analog.expect("deferred analog job").run().is_err(), "{key}: device read must refuse");
+    }
+    for key in ["recovery", "first_points"] {
+        let Some((path, _, first, result)) = compact_damaged_path(&dir, &base, key) else { continue };
+        result.unwrap_or_else(|error| panic!("{key}: open must not read {key}: {error}"));
+        assert_same_first_picture(&first.expect("first picture"), &clean_first, key);
+        assert!(crate::takm::first_points(&path, &std::sync::atomic::AtomicBool::new(false)).is_err(), "{key}: first_points must refuse");
+        if key == "recovery" {
+            assert!(crate::takm::verify_fixed(&path).is_err(), "recovery: verify_fixed must refuse");
+        }
+    }
+}
+
+#[test]
+fn compact_open_parses_marker_metadata_and_devices_once() {
+    let dir = crate::test_support::TempDir::new("compact_parse_once");
+    let path = dir.join("compact_parse_once.takm");
+    std::fs::write(&path, crate::takm::v2::compact_pair_archive(30)).unwrap();
+    super::super::reset_parse_counts();
+    let _read = read_take_staged(&path, false, |_| Ok(())).unwrap();
+    assert_eq!(super::super::parse_counts(), (1, 1), "compact staged open parses marker metadata and devices once");
+    super::super::reset_parse_counts();
+    let _local = read_take_staged_local(&path, false, |_| Ok(()), || Ok(())).unwrap();
+    assert_eq!(super::super::parse_counts(), (1, 1), "compact local open parses marker metadata and devices once");
+}
+
+#[test]
+fn compact_local_open_read_budget_and_deferred_first_points() {
+    let dir = crate::test_support::TempDir::new("compact_budget");
+    let path = dir.join("budget.takm");
+    let bytes = crate::takm::v2::compact_pair_archive(4000);
+    std::fs::write(&path, &bytes).unwrap();
+    let ranges = compact_slice_ranges(&bytes);
+    let (_, fp_start, fp_end) = ranges.iter().find(|(key, _, _)| key == "first_points").expect("first_points slice");
+    assert!(*fp_start as u64 >= 64 * 1024, "first_points slice starts beyond the front piece");
+    let file = File::open(&path).unwrap();
+    let trace = read_count::start(&file);
+    let read = read_take_staged_local(&path, false, |_| Ok(()), || Ok(())).unwrap();
+    let still = trace.reads_before(read_count::Mark::Still).len();
+    let exact = trace.reads_before(read_count::Mark::Exact).len();
+    let open_reads = trace.reads();
+    eprintln!("compact local open reads: still {still}, exact {exact}");
+    let fp_range = [(*fp_start as u64, *fp_end as u64)];
+    assert_eq!(overlap(&open_reads, &fp_range), 0, "open reads first points: {open_reads:?}");
+    assert!(still <= 6, "still reads {still} (limit 6)");
+    assert!(exact <= 9, "exact reads {exact} (limit 9)");
+    assert!(read.first_points.is_some(), "compact open keeps first-points facts");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (input, origin) = crate::takm::first_points(&path, &cancel).unwrap().expect("first points command");
+    assert_eq!(origin, crate::takm::FirstPointsOrigin::Recorded);
+    assert_eq!(input.tracks.len(), read.take.trajectories.len());
+    let after = trace.reads();
+    read_count::stop(&trace);
+    assert!(overlap(&after, &fp_range) > 0, "first points read when the command asks");
+    let file = File::open(&path).unwrap();
+    let archive = Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+    let trace = read_count::start(&file);
+    let shared = read_take_staged_local_opened(&path, &file, &archive, false, |_| Ok(()), || Ok(())).unwrap();
+    let shared_still = trace.reads_before(read_count::Mark::Still).len();
+    let shared_exact = trace.reads_before(read_count::Mark::Exact).len();
+    let shared_reads = trace.reads();
+    read_count::stop(&trace);
+    assert_eq!(overlap(&shared_reads, &fp_range), 0, "shared open reads first points");
+    assert!(shared_still <= 6, "shared still reads {shared_still} (limit 6)");
+    assert!(shared_exact <= 9, "shared exact reads {shared_exact} (limit 9)");
+    assert_eq!(shared.first_points, read.first_points);
+}
+
+#[test]
+fn compact_first_points_command_matches_present_state_and_refuses_damage() {
+    let dir = crate::test_support::TempDir::new("compact_fp_cmd");
+    let bytes = crate::takm::v2::compact_pair_archive(30);
+    let path = dir.join("fp.takm");
+    std::fs::write(&path, &bytes).unwrap();
+    let take = crate::tak::read_take(&path).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (input, origin) = crate::takm::first_points(&path, &cancel).unwrap().expect("first points");
+    assert_eq!(origin, crate::takm::FirstPointsOrigin::Recorded);
+    assert_eq!(input.first_frame, take.start_frame as u32);
+    assert_eq!(input.last_frame, take.end_frame as u32);
+    assert_eq!(input.frame_rate.map(f64::to_bits), Some(take.frame_rate.to_bits()));
+    assert_eq!(input.tracks.len(), take.trajectories.len());
+    for track in &input.tracks {
+        let trajectory = take.trajectories.iter().find(|t| Some(t.uid) == track.uid).expect("track uid");
+        assert_eq!(track.frames, trajectory.frames);
+        assert_eq!(
+            track.positions.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+            trajectory.xyz.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>()
+        );
+    }
+    let hybrid = crate::takm::v2::compact_pair_hybrid(30);
+    let hpath = dir.join("fp_hybrid.takm");
+    std::fs::write(&hpath, &hybrid).unwrap();
+    assert!(crate::takm::first_points(&hpath, &cancel).unwrap().is_none(), "hybrid has no compact first points");
+    let imported = crate::takm::v2::compact_from_hybrid(&hybrid, crate::takm::FirstPointsOrigin::Imported).unwrap();
+    let ipath = dir.join("fp_imported.takm");
+    std::fs::write(&ipath, &imported).unwrap();
+    let (_, imported_origin) = crate::takm::first_points(&ipath, &cancel).unwrap().expect("imported first points");
+    assert_eq!(imported_origin, crate::takm::FirstPointsOrigin::Imported);
+    for (key, start, end) in compact_slice_ranges(&bytes) {
+        if end == start { continue; }
+        let mut damaged = bytes.clone();
+        damaged[start + (end - start) / 2] ^= 1;
+        let dpath = dir.join(format!("fp_damaged_{key}.takm"));
+        std::fs::write(&dpath, &damaged).unwrap();
+        assert!(crate::takm::first_points(&dpath, &cancel).is_err(), "{key}: damaged first points must be refused");
+    }
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    assert!(crate::takm::first_points(&path, &cancelled).is_err(), "cancelled first points must be refused");
+}
+
+#[test]
+fn compact_deferred_job_after_save_refreshes_emg_devices() {
+    let dir = crate::test_support::TempDir::new("compact_save_followup");
+    let path = dir.join("sample.takm");
+    std::fs::write(&path, crate::takm::v2::compact_pair_archive(30)).unwrap();
+    let job = deferred_job_after_save(&path).unwrap().expect("non-plate device job");
+    let (devices, warning) = job.run().unwrap();
+    assert_eq!(warning, None);
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[1].channels.len(), 2);
+    assert_eq!(devices[1].channels[0].values.len(), 30);
+}
+
+fn compare_compact_pair(ordinary: &Path, compact: &Path) {
+    let (read_old, stages_old) = read_staged(ordinary, true);
+    let (read_new, stages_new) = read_staged(compact, true);
+    assert_eq!(
+        stages_new.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        stages_old.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        "pair stage kinds"
+    );
+    let old_full = crate::tak::read_take(ordinary).unwrap();
+    for (kind, take) in &stages_new {
+        assert_stage_matches_ordinary_norm(take, &old_full, *kind, "pair stage");
+    }
+    assert_take_data_equal(&read_new.take, &read_old.take, "pair exact take");
+    let facts = read_new.first_points.expect("compact pair facts");
+    assert!(read_old.first_points.is_none(), "ordinary pair has no facts");
+    let new_view = crate::view_data::ViewData::build(read_new.take).with_first_points(Some(facts));
+    let old_view = crate::view_data::ViewData::build(read_old.take);
+    assert_view_data_equal(&new_view, &old_view, "pair view data");
+    assert_eq!(new_view.first_points, Some(facts));
+    assert!(old_view.first_points.is_none());
+    assert_eq!(
+        crate::takm::read_comments(compact).unwrap().events,
+        crate::takm::read_comments(ordinary).unwrap().events,
+        "pair comments"
+    );
+    assert_eq!(crate::takm::actions::list(compact).unwrap(), crate::takm::actions::list(ordinary).unwrap(), "pair actions");
+}
+
+#[test]
+fn compact_pair_comparison_helper_matches_our_pair() {
+    let dir = crate::test_support::TempDir::new("compact_pair_helper");
+    let (ordinary, compact) = compact_pair_with_tail(&dir, "pair");
+    compare_compact_pair(&ordinary, &compact);
+}
+
+#[test]
+#[ignore = "requires TAKM_COMPACT_PAIRS folder with NAME.old.takm and NAME.new.takm"]
+fn takm_compact_pairs_match() {
+    let folder = std::env::var("TAKM_COMPACT_PAIRS").expect("TAKM_COMPACT_PAIRS folder");
+    let mut pairs: Vec<(String, PathBuf)> = std::fs::read_dir(&folder)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?.to_string();
+            let base = name.strip_suffix(".new.takm")?.to_string();
+            Some((base, path))
+        })
+        .collect();
+    pairs.sort();
+    assert!(!pairs.is_empty(), "no NAME.new.takm pairs in {folder}");
+    for (index, (base, new)) in pairs.iter().enumerate() {
+        let old = Path::new(&folder).join(format!("{base}.old.takm"));
+        assert!(old.is_file(), "missing {}", old.display());
+        compare_compact_pair(&old, new);
+        println!("pair {}: ok", index + 1);
+    }
+}
+
+// ───────────────────────── Compact open timing ──────────────────────────
+
+const COMPACT_OPEN_TIMING_VERSION: &str = "v2";
+const COMPACT_OPEN_TIMING_ROUNDS: usize = 15;
+const COMPACT_OPEN_TIMING_SIZES: [u32; 2] = [4_504, 32_000];
+const COMPACT_OPEN_TIMING_MARKERS: usize = 47;
+const COMPACT_OPEN_TIMING_PLATES: usize = 5;
+const COMPACT_OPEN_TIMING_PLATE_CHANNELS: usize = 6;
+const COMPACT_OPEN_TIMING_ANALOG_CHANNELS: usize = 4;
+const COMPACT_OPEN_TIMING_SAMPLES_PER_FRAME: u32 = 10;
+const COMPACT_OPEN_TIMING_DEVICES: usize = COMPACT_OPEN_TIMING_PLATES + 1;
+const COMPACT_OPEN_TIMING_DEVICE_CHANNELS: usize =
+    COMPACT_OPEN_TIMING_PLATES * COMPACT_OPEN_TIMING_PLATE_CHANNELS + COMPACT_OPEN_TIMING_ANALOG_CHANNELS;
+
+#[derive(Clone, Copy)]
+struct CompactOpenSample {
+    catalog_manifest_ms: f64,
+    first_picture_ms: f64,
+    exact_motion_ms: f64,
+    devices_ms: f64,
+    trajectories: usize,
+    devices: usize,
+    device_channels: usize,
+    start_frame: i64,
+    end_frame: i64,
+    has_first_points: bool,
+    warnings: usize,
+}
+
+fn compact_open_median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+/// Stable per-user cache directory for the generated timing fixtures. Bump the version tag
+/// above whenever the fixture shape changes.
+fn compact_open_fixture_dir() -> PathBuf {
+    std::env::temp_dir().join("tak_viewer_compact_open_timing")
+}
+
+fn compact_open_fixture_paths(frames: u32) -> (PathBuf, PathBuf) {
+    let dir = compact_open_fixture_dir();
+    let base = format!("compact_open_timing_{}_{frames}", COMPACT_OPEN_TIMING_VERSION);
+    (dir.join(format!("{base}_ordinary.takm")), dir.join(format!("{base}_compact.takm")))
+}
+
+/// Write through a same-directory temporary file so another reader never sees a partial
+/// fixture. A concurrent generator that wins the rename is kept.
+fn compact_open_write_atomic(path: &Path, bytes: &[u8]) {
+    let dir = path.parent().expect("fixture path has a parent");
+    std::fs::create_dir_all(dir).unwrap();
+    let name = path.file_name().unwrap().to_string_lossy();
+    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes).unwrap();
+    match std::fs::rename(&temp, path) {
+        Ok(()) => {}
+        Err(_) if path.is_file() => {
+            let _ = std::fs::remove_file(&temp);
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            panic!("fixture rename failed for {}: {error}", path.display());
+        }
+    }
+}
+
+fn compact_open_fixtures(frames: u32) -> (PathBuf, PathBuf) {
+    let (ordinary, compact) = compact_open_fixture_paths(frames);
+    if ordinary.is_file() && compact.is_file() {
+        return (ordinary, compact);
+    }
+    let ordinary_bytes = if ordinary.is_file() {
+        std::fs::read(&ordinary).unwrap()
+    } else {
+        let legacy = compact_open_legacy_takm(frames);
+        let mut bytes = Vec::new();
+        crate::takm::write_v2_from_v1(&mut bytes, &legacy).unwrap();
+        drop(legacy);
+        compact_open_write_atomic(&ordinary, &bytes);
+        bytes
+    };
+    if !compact.is_file() {
+        let bytes = crate::takm::v2::compact_from_hybrid(&ordinary_bytes, crate::takm::FirstPointsOrigin::Recorded).unwrap();
+        compact_open_write_atomic(&compact, &bytes);
+    }
+    (ordinary, compact)
+}
+
+/// Build the layout-1 stream table directly from Nodes.dat, MetaData.dat and Channels.dat
+/// instead of wrapping the fixture in a large compound file.
+fn compact_open_legacy_takm(frames: u32) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let frame_count = frames as usize;
+    let estimated_channels = COMPACT_OPEN_TIMING_MARKERS * (frame_count * 16 + 128)
+        + COMPACT_OPEN_TIMING_DEVICE_CHANNELS
+            * (frame_count * COMPACT_OPEN_TIMING_SAMPLES_PER_FRAME as usize * 8 + 128);
+    let mut body = Vec::with_capacity(
+        crate::takm::HEADER_LEN as usize
+            + estimated_channels
+            + 600_000
+            + 4096
+            + crate::takm::SEAL_LEN as usize
+            + crate::comments::header_line().len(),
+    );
+    body.resize(crate::takm::HEADER_LEN as usize, 0);
+    let nodes_at = body.len() as u64;
+    compact_open_push_nodes(&mut body);
+    let nodes_len = body.len() as u64 - nodes_at;
+    let meta_at = body.len() as u64;
+    compact_open_push_meta(&mut body, frames);
+    let meta_len = body.len() as u64 - meta_at;
+    let channels_at = body.len() as u64;
+    compact_open_push_channels(&mut body, frames);
+    let channels_len = body.len() as u64 - channels_at;
+    let table = serde_json::to_vec(&serde_json::json!({
+        "format": "takm",
+        "layout": crate::takm::LAYOUT,
+        "made_by": format!("tak_viewer {}", env!("CARGO_PKG_VERSION")),
+        "made_at": "test",
+        "source": {
+            "name": "compact_open_timing.tak",
+            "size": nodes_len + meta_len + channels_len + 2048,
+            "sha256": "0".repeat(64),
+        },
+        "streams": [
+            {"name": "Nodes.dat", "index": 0, "offset": nodes_at, "size": nodes_len},
+            {"name": "MetaData.dat", "index": 1, "offset": meta_at, "size": meta_len},
+            {"name": "Channels.dat", "index": 2, "offset": channels_at, "size": channels_len},
+        ],
+        "dropped": [],
+    })).unwrap();
+    let table_at = body.len() as u64;
+    body.extend_from_slice(&table);
+    let fixed = body.len() as u64;
+    body[..8].copy_from_slice(&crate::takm::MAGIC);
+    body[8..12].copy_from_slice(&crate::takm::LAYOUT.to_le_bytes());
+    body[16..24].copy_from_slice(&table_at.to_le_bytes());
+    body[24..32].copy_from_slice(&(table.len() as u64).to_le_bytes());
+    body[32..40].copy_from_slice(&fixed.to_le_bytes());
+    let seal = Sha256::digest(&body);
+    body.extend_from_slice(&seal);
+    body.extend_from_slice(crate::comments::header_line().as_bytes());
+    body
+}
+
+fn compact_open_marker_uid(marker: usize) -> Uid {
+    [marker as u8 + 1; 16]
+}
+
+fn compact_open_device_uid(device: usize) -> Uid {
+    [0x80 + device as u8; 16]
+}
+
+/// About 4,900 bytes of realistic marker properties per node, as in a long Motive node record.
+fn compact_open_marker_json(name: &str) -> String {
+    let mut props = vec![
+        serde_json::json!({"name": "NodeName", "value": name}),
+        serde_json::json!({"name": "NodeType", "value": "Marker"}),
+        serde_json::json!({"name": "NodeDescription", "value": "Passive retroreflective optical marker tracked by the capture array"}),
+        serde_json::json!({"name": "NodeVisible", "value": "true"}),
+        serde_json::json!({"name": "NodeSelected", "value": "false"}),
+        serde_json::json!({"name": "NodeLocked", "value": "false"}),
+        serde_json::json!({"name": "NodeColor", "value": "0.900000, 0.200000, 0.200000, 1.000000"}),
+        serde_json::json!({"name": "NodeLabeled", "value": "true"}),
+        serde_json::json!({"name": "NodeActive", "value": "true"}),
+        serde_json::json!({"name": "MarkerSize", "value": "0.012000"}),
+        serde_json::json!({"name": "MarkerSizeUnits", "value": "meters"}),
+        serde_json::json!({"name": "MarkerSizeTolerance", "value": "0.000100"}),
+        serde_json::json!({"name": "MarkerColorRGB", "value": "229, 51, 51"}),
+        serde_json::json!({"name": "MarkerColorSource", "value": "Motive palette"}),
+        serde_json::json!({"name": "MarkerLabelMode", "value": "Automatic"}),
+        serde_json::json!({"name": "MarkerTrajectoryMode", "value": "Continuous"}),
+        serde_json::json!({"name": "MarkerTrajectoryRevision", "value": "1"}),
+        serde_json::json!({"name": "MarkerTrajectoryStatus", "value": "Tracked"}),
+        serde_json::json!({"name": "MarkerPredictionEnabled", "value": "false"}),
+        serde_json::json!({"name": "MarkerSmoothingEnabled", "value": "false"}),
+        serde_json::json!({"name": "MarkerFilterEnabled", "value": "false"}),
+        serde_json::json!({"name": "MarkerResidual", "value": "0.000000"}),
+        serde_json::json!({"name": "MarkerConfidence", "value": "0.999000"}),
+        serde_json::json!({"name": "MarkerContributionCount", "value": "6"}),
+        serde_json::json!({"name": "MarkerCameraMask", "value": "0000000000000000"}),
+        serde_json::json!({"name": "MarkerExposure", "value": "0.002000"}),
+        serde_json::json!({"name": "MarkerThreshold", "value": "0.050000"}),
+        serde_json::json!({"name": "MarkerGain", "value": "1.000000"}),
+        serde_json::json!({"name": "MarkerCalibrationName", "value": "Capture Volume A"}),
+        serde_json::json!({"name": "MarkerCalibrationRevision", "value": "4"}),
+        serde_json::json!({"name": "MarkerCalibrationUnits", "value": "meters"}),
+        serde_json::json!({"name": "MarkerCalibrationCoordinateSystem", "value": "Y-up, right-handed"}),
+        serde_json::json!({"name": "MarkerTrackingVolume", "value": "Full volume"}),
+        serde_json::json!({"name": "MarkerTrackingRate", "value": "100.000000"}),
+        serde_json::json!({"name": "MarkerTrackingTimestamp", "value": "0.000000"}),
+        serde_json::json!({"name": "MarkerTrackingFrame", "value": "0"}),
+        serde_json::json!({"name": "MarkerTrackingSource", "value": "Optical"}),
+        serde_json::json!({"name": "MarkerTrackingQuality", "value": "High"}),
+        serde_json::json!({"name": "MarkerTrackingLatency", "value": "0.000000"}),
+        serde_json::json!({"name": "MarkerGroupName", "value": "Unlabeled"}),
+        serde_json::json!({"name": "MarkerGroupIndex", "value": "0"}),
+        serde_json::json!({"name": "MarkerAssetName", "value": "None"}),
+        serde_json::json!({"name": "MarkerAssetRevision", "value": "0"}),
+        serde_json::json!({"name": "MarkerSkeletonName", "value": "None"}),
+        serde_json::json!({"name": "MarkerSkeletonSlot", "value": "0"}),
+        serde_json::json!({"name": "MarkerSkeletonParent", "value": "00000000000000000000000000000000"}),
+        serde_json::json!({"name": "MarkerSkeletonJoint", "value": "0"}),
+        serde_json::json!({"name": "MarkerSkeletonTemplate", "value": "0"}),
+        serde_json::json!({"name": "MarkerSkeletonVersion", "value": "0"}),
+        serde_json::json!({"name": "MarkerHardwareModel", "value": "Flex 13"}),
+        serde_json::json!({"name": "MarkerHardwareSerial", "value": "FL13-000000"}),
+        serde_json::json!({"name": "MarkerHardwareFirmware", "value": "3.1.0"}),
+        serde_json::json!({"name": "MarkerSoftwareName", "value": "Motive"}),
+        serde_json::json!({"name": "MarkerSoftwareVersion", "value": "3.1.0"}),
+        serde_json::json!({"name": "MarkerFileVersion", "value": "2"}),
+        serde_json::json!({"name": "MarkerFileRevision", "value": "1"}),
+        serde_json::json!({"name": "MarkerFileDescription", "value": "Recorded optical marker node descriptor"}),
+        serde_json::json!({"name": "MarkerMetadataRevision", "value": "1"}),
+        serde_json::json!({"name": "MarkerMetadataStatus", "value": "Complete"}),
+        serde_json::json!({"name": "MarkerMetadataChecksum", "value": "00000000000000000000000000000000"}),
+    ];
+    for index in 0..13 {
+        props.push(serde_json::json!({
+            "name": format!("MarkerCameraContribution {index:02}"),
+            "value": format!("camera={index:02}; rays=6; residual=0.000000; status=tracked"),
+        }));
+    }
+    for index in 0..6 {
+        props.push(serde_json::json!({
+            "name": format!("MarkerRayIntersection {index}"),
+            "value": "x=0.000000; y=0.000000; z=0.000000; error=0.000000",
+        }));
+    }
+    serde_json::to_string(&serde_json::json!({"properties": props})).unwrap()
+}
+
+fn compact_open_push_marker_node(out: &mut Vec<u8>, marker: usize) {
+    let text = compact_open_marker_json(&format!("Marker {:02}", marker + 1));
+    let units: Vec<u16> = text.encode_utf16().collect();
+    out.extend_from_slice(b"\x06\x00Marker");
+    out.extend((units.len() as u16).to_le_bytes());
+    for unit in units {
+        out.extend(unit.to_le_bytes());
+    }
+    out.extend_from_slice(&crate::tak::nodes::MARKER_PREFIX);
+    out.extend(compact_open_marker_uid(marker));
+    out.extend_from_slice(&crate::tak::nodes::MARKER_MIDDLE);
+    out.extend([0u8; 16]);
+    out.extend(0u32.to_le_bytes());
+}
+
+fn compact_open_push_plate_node(out: &mut Vec<u8>, plate: usize) {
+    use crate::biomech::cop::COMPONENTS;
+    let names = ["AMTI 12361R", "AMTI 10820M", "Bertec 0", "Force Plate 4", "Force Plate 5"];
+    let name = names[plate.min(names.len() - 1)];
+    let center_x = -0.8 + plate as f32 * 0.4;
+    let corners = [(-0.2, 0.3), (-0.2, -0.3), (0.2, -0.3), (0.2, 0.3)];
+    let mut props = vec![
+        serde_json::json!({"name": "NodeName", "value": name}),
+        serde_json::json!({"name": "DeviceNode_DeviceType", "value": "2"}),
+        serde_json::json!({"name": "DeviceNode_Order", "value": (plate + 1).to_string()}),
+        serde_json::json!({"name": "DeviceNode_ChannelCount", "value": "6"}),
+        serde_json::json!({"name": "DeviceNode_Rate", "value": "1000"}),
+        serde_json::json!({"name": "DeviceNode_Multiple", "value": "10"}),
+        serde_json::json!({"name": "DeviceNode_UseWorldOrigin", "value": "true"}),
+        serde_json::json!({"name": "DeviceNode_ElectricalOriginOffset", "value": "0,0,0"}),
+        serde_json::json!({"name": "DeviceNode_ForceVectorDisplayScale", "value": "0.001"}),
+        serde_json::json!({"name": "DeviceNode_ForceVectorThreshold", "value": "10"}),
+    ];
+    for (index, (dx, z)) in corners.into_iter().enumerate() {
+        props.push(serde_json::json!({
+            "name": format!("DeviceNode_Corner {index}"),
+            "value": format!("{:.3},0.000,{:.3}", center_x + dx, z),
+        }));
+    }
+    let text = format!("{{\n    \"properties\": {}\n}}", serde_json::to_string(&props).unwrap());
+    let units: Vec<u16> = text.encode_utf16().collect();
+    out.extend_from_slice(b"\x0a\x00ForcePlate");
+    out.extend((units.len() as u16).to_le_bytes());
+    for unit in units {
+        out.extend(unit.to_le_bytes());
+    }
+    out.extend_from_slice(&crate::tak::nodes::MARKER_PREFIX);
+    out.extend(compact_open_device_uid(plate));
+    out.push(5);
+    out.extend(COMPACT_OPEN_TIMING_SAMPLES_PER_FRAME.to_le_bytes());
+    out.extend((COMPACT_OPEN_TIMING_PLATE_CHANNELS as u32).to_le_bytes());
+    for (index, (label, unit)) in COMPONENTS.into_iter().enumerate() {
+        out.extend((index as u32).to_le_bytes());
+        for value in [label, unit] {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            out.extend((units.len() as u16).to_le_bytes());
+            for word in units {
+                out.extend(word.to_le_bytes());
+            }
+        }
+        out.extend([0u8; 20]);
+    }
+}
+
+fn compact_open_push_nodes(out: &mut Vec<u8>) {
+    for marker in 0..COMPACT_OPEN_TIMING_MARKERS {
+        compact_open_push_marker_node(out, marker);
+    }
+    for plate in 0..COMPACT_OPEN_TIMING_PLATES {
+        compact_open_push_plate_node(out, plate);
+    }
+    out.extend(device_node_with(
+        compact_open_device_uid(COMPACT_OPEN_TIMING_PLATES),
+        1,
+        "Analog Device 1",
+        &[
+            ("DeviceNode_ChannelCount", "4"),
+            ("DeviceNode_Rate", "1000"),
+            ("DeviceNode_Multiple", "10"),
+        ],
+    ));
+}
+
+fn compact_open_push_meta(out: &mut Vec<u8>, frames: u32) {
+    let xml = format!(
+        "<properties><property><name>StartFrame</name><value>0</value></property>\
+         <property><name>EndFrame</name><value>{}</value></property>\
+         <property><name>FrameRate</name><value>100</value></property>\
+         <property><name>Progress</name><value>7</value></property></properties>",
+        frames - 1
+    );
+    out.extend([0u8; 6]);
+    for unit in xml.encode_utf16() {
+        out.extend(unit.to_le_bytes());
+    }
+}
+
+fn compact_open_marker_present(marker: usize, frame: u32) -> bool {
+    frame == 0 || ((frame as usize + marker * 7) % 997) >= 3
+}
+
+fn compact_open_noisy(seed: &mut u64, value: f32) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    f32::from_bits(value.to_bits() ^ ((*seed as u32) & 0x7))
+}
+
+fn compact_open_push_marker_channel(out: &mut Vec<u8>, marker: usize, frames: u32) {
+    let present = |frame: u32| compact_open_marker_present(marker, frame);
+    let count = (0..frames).filter(|&frame| present(frame)).count() as u32;
+    out.extend_from_slice(crate::tak::channels::TRANSLATION);
+    out.extend(compact_open_marker_uid(marker));
+    out.extend([0u8; 12]);
+    out.extend(count.to_le_bytes());
+    let mut seed = ((marker as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
+    let base = [
+        0.10 * (marker as f32 % 10.0) - 0.45,
+        0.95 + 0.02 * (marker as f32 % 7.0),
+        0.08 * (marker as f32 % 9.0) - 0.32,
+    ];
+    for frame in 0..frames {
+        if !present(frame) {
+            continue;
+        }
+        out.extend(frame.to_le_bytes());
+        let t = frame as f32 * 0.01 + marker as f32 * 0.31;
+        let xyz = [
+            base[0] + 0.04 * t.sin(),
+            base[1] + 0.03 * (t * 1.3).cos(),
+            base[2] + 0.05 * (t * 0.7).sin(),
+        ];
+        for value in xyz {
+            out.extend(compact_open_noisy(&mut seed, value).to_le_bytes());
+        }
+    }
+}
+
+fn compact_open_push_analog_channel(
+    out: &mut Vec<u8>,
+    name: &str,
+    uid: Uid,
+    frames: u32,
+    device: usize,
+    channel: usize,
+) {
+    out.extend(14u16.to_le_bytes());
+    out.extend_from_slice(b"Float16Channel");
+    out.push(4);
+    let units: Vec<u16> = name.encode_utf16().collect();
+    out.extend((units.len() as u16).to_le_bytes());
+    for unit in units {
+        out.extend(unit.to_le_bytes());
+    }
+    out.extend(uid);
+    out.extend([0u8; 64]);
+    out.extend(frames.to_le_bytes());
+    let mut seed = (((device as u64 + 1) * 0x100 + channel as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
+    let (base, amplitude) = if device < COMPACT_OPEN_TIMING_PLATES {
+        let bases = [12.0f32, -8.0, 680.0, 2.0, -1.5, 0.7];
+        let amplitudes = [18.0f32, 14.0, 35.0, 3.0, 2.5, 1.2];
+        let scale = 1.0 + device as f32 * 0.03;
+        (bases[channel] * scale, amplitudes[channel])
+    } else {
+        (0.5 + channel as f32 * 0.3, 0.2 + channel as f32 * 0.05)
+    };
+    let rate = 0.0015 + channel as f32 * 0.0002;
+    // Motive stores multi-sample devices as 16-slot rows: the first ten slots carry the
+    // samples of this frame; the remaining six stay constant.
+    for frame in 0..frames {
+        out.extend(frame.to_le_bytes());
+        for slot in 0..16 {
+            if slot < COMPACT_OPEN_TIMING_SAMPLES_PER_FRAME as usize {
+                let t = frame as f32 * rate + (device * 6 + channel) as f32 * 0.17 + slot as f32 * 0.05;
+                let value = base + amplitude * t.sin();
+                out.extend(compact_open_noisy(&mut seed, value).to_le_bytes());
+            } else {
+                out.extend(0.0f32.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn compact_open_push_channels(out: &mut Vec<u8>, frames: u32) {
+    out.extend_from_slice(&crate::tak::channels::CHANNELS_HEADER);
+    let count = COMPACT_OPEN_TIMING_MARKERS + COMPACT_OPEN_TIMING_DEVICE_CHANNELS;
+    out.extend((count as u32).to_le_bytes());
+    // Recorded takes hold one marker, then the devices, then the other markers.
+    compact_open_push_marker_channel(out, 0, frames);
+    for plate in 0..COMPACT_OPEN_TIMING_PLATES {
+        let uid = compact_open_device_uid(plate);
+        for channel in 0..COMPACT_OPEN_TIMING_PLATE_CHANNELS {
+            compact_open_push_analog_channel(
+                out,
+                &format!("AnalogChannel{channel}"),
+                uid,
+                frames,
+                plate,
+                channel,
+            );
+        }
+    }
+    let analog_uid = compact_open_device_uid(COMPACT_OPEN_TIMING_PLATES);
+    for channel in 0..COMPACT_OPEN_TIMING_ANALOG_CHANNELS {
+        compact_open_push_analog_channel(
+            out,
+            &format!("AnalogChannel{channel}"),
+            analog_uid,
+            frames,
+            COMPACT_OPEN_TIMING_PLATES,
+            channel,
+        );
+    }
+    for marker in 1..COMPACT_OPEN_TIMING_MARKERS {
+        compact_open_push_marker_channel(out, marker, frames);
+    }
+}
+
+fn compact_open_time(path: &Path) -> CompactOpenSample {
+    let catalog_manifest_ms = {
+        let started = std::time::Instant::now();
+        let file = File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = Archive::open(&file, len).unwrap();
+        let _decoder = archive.decoder().unwrap();
+        started.elapsed().as_secs_f64() * 1000.0
+    };
+    let opening_start = std::time::Instant::now();
+    let mut first_picture_ms = None;
+    let read = read_take_staged_local(
+        path,
+        false,
+        |stage| {
+            if stage.kind == LocalStageKind::FirstPose {
+                first_picture_ms = Some(opening_start.elapsed().as_secs_f64() * 1000.0);
+            }
+            Ok(())
+        },
+        || Ok(()),
+    ).unwrap();
+    let exact_motion_ms = opening_start.elapsed().as_secs_f64() * 1000.0;
+    let first_picture_ms = first_picture_ms.expect("first pose published");
+    let trajectories = read.take.trajectories.len();
+    let start_frame = read.take.start_frame;
+    let end_frame = read.take.end_frame;
+    let has_first_points = read.first_points.is_some();
+    let (startup, lazy) = read.analog.expect("deferred analog job").split();
+    let (devices, warning) = startup.run().unwrap();
+    let lazy = lazy.expect("deferred non-plate analog job");
+    let (loaded, lazy_warning) = lazy.run().unwrap();
+    let devices_ms = opening_start.elapsed().as_secs_f64() * 1000.0;
+    let device_channels = devices
+        .iter()
+        .chain(loaded.iter())
+        .flat_map(|device| &device.channels)
+        .filter(|channel| !channel.values.is_empty())
+        .count();
+    CompactOpenSample {
+        catalog_manifest_ms,
+        first_picture_ms,
+        exact_motion_ms,
+        devices_ms,
+        trajectories,
+        devices: devices.len(),
+        device_channels,
+        start_frame,
+        end_frame,
+        has_first_points,
+        warnings: usize::from(warning.is_some()) + usize::from(lazy_warning.is_some()),
+    }
+}
+
+fn compact_open_check(sample: &CompactOpenSample, frames: u32, form: &str) {
+    let context = format!("{form} {frames} frames");
+    assert_eq!(sample.trajectories, COMPACT_OPEN_TIMING_MARKERS, "{context}: marker count");
+    assert_eq!(sample.devices, COMPACT_OPEN_TIMING_DEVICES, "{context}: device count");
+    assert_eq!(sample.device_channels, COMPACT_OPEN_TIMING_DEVICE_CHANNELS, "{context}: loaded device channels");
+    assert_eq!((sample.start_frame, sample.end_frame), (0, i64::from(frames) - 1), "{context}: frame range");
+    assert_eq!(sample.has_first_points, form == "compact", "{context}: first-points facts");
+    assert_eq!(sample.warnings, 0, "{context}: unexpected warnings");
+}
+
+/// Open one made-up take in both packed forms and print median timings in milliseconds.
+/// Fixtures are cached in the system temporary directory and reused across runs.
+#[test]
+#[ignore = "long timing run; generates cached fixtures and opens each form 15 times"]
+fn compact_open_timing() {
+    let mut rows = Vec::new();
+    for &frames in &COMPACT_OPEN_TIMING_SIZES {
+        let (ordinary, compact) = compact_open_fixtures(frames);
+        for (form, path) in [("ordinary", ordinary), ("compact", compact)] {
+            let warmup = compact_open_time(&path);
+            compact_open_check(&warmup, frames, form);
+            let mut samples = Vec::with_capacity(COMPACT_OPEN_TIMING_ROUNDS);
+            for _ in 0..COMPACT_OPEN_TIMING_ROUNDS {
+                samples.push(compact_open_time(&path));
+            }
+            let medians = [
+                compact_open_median(samples.iter().map(|sample| sample.catalog_manifest_ms).collect()),
+                compact_open_median(samples.iter().map(|sample| sample.first_picture_ms).collect()),
+                compact_open_median(samples.iter().map(|sample| sample.exact_motion_ms).collect()),
+                compact_open_median(samples.iter().map(|sample| sample.devices_ms).collect()),
+            ];
+            rows.push((frames, form, medians));
+        }
+    }
+    eprintln!("compact open timing: median of {} openings (ms)", COMPACT_OPEN_TIMING_ROUNDS);
+    eprintln!("ordinary = hybrid layout 2, compact = hybrid-compact-fp-v1");
+    eprintln!("{:<8} {:<9} {:>17} {:>14} {:>13} {:>9}", "frames", "form", "catalog+manifest", "first picture", "exact motion", "devices");
+    for (frames, form, medians) in rows {
+        eprintln!("{:<8} {:<9} {:>17.2} {:>14.2} {:>13.2} {:>9.2}", frames, form, medians[0], medians[1], medians[2], medians[3]);
+    }
+}
+
+#[test]
+fn compact_cut_inside_seal_member_between_stages_is_noticed() {
+    let dir = crate::test_support::TempDir::new("compact_cut_seal");
+    let base = crate::takm::v2::compact_pair_archive(30);
+    let path = dir.join("cut.takm");
+    std::fs::write(&path, &base).unwrap();
+    let fixed = crate::takm::fixed_len(&path).unwrap();
+    let file = File::open(&path).unwrap();
+    let hook_path = path.clone();
+    read_count::on_mark(&file, read_count::Mark::Still, move || {
+        std::fs::OpenOptions::new().write(true).open(&hook_path).unwrap()
+            .set_len(fixed + crate::takm::v2::BLOCK as u64 + 32).unwrap();
+    });
+    let mut stages = Vec::new();
+    let error = read_take_staged_local(&path, false, |stage| { stages.push(stage.kind); Ok(()) }, || Ok(()))
+        .err()
+        .expect("a cut inside the seal member between still and exact must be noticed");
+    assert!(error.0.contains("TAKM2 changed during staged read"), "{error:?}");
+    assert_eq!(stages, [LocalStageKind::FirstPose]);
+}
+
+#[test]
+fn verify_checks_compact_first_points_digest() {
+    use sha2::{Digest, Sha256};
+    let dir = crate::test_support::TempDir::new("compact_verify_fp");
+    let source = dir.join("sample.tak");
+    std::fs::write(&source, crate::takm::v2::compact_pair_take(30)).unwrap();
+    let takm = dir.join("sample.takm");
+    let base = crate::takm::v2::compact_pair_archive(30);
+    std::fs::write(&takm, &base).unwrap();
+    assert_eq!(crate::takm::verify::verify(&takm, None).verdict, crate::takm::verify::Verdict::Identical);
+    let fixed = crate::takm::fixed_len(&takm).unwrap() as usize;
+    let ranges = compact_slice_ranges(&base);
+    let (_, start, end) = ranges.iter().find(|(key, _, _)| key == "first_points").unwrap();
+    let mut damaged = base.clone();
+    damaged[start + (end - start) / 2] ^= 1;
+    let seal = Sha256::digest(&damaged[..fixed]);
+    damaged[fixed + 512..fixed + 544].copy_from_slice(&seal);
+    std::fs::write(&takm, &damaged).unwrap();
+    let auto = crate::takm::verify::verify(&takm, None);
+    assert_eq!(auto.verdict, crate::takm::verify::Verdict::Failed,
+        "a first_points slice whose catalog digest does not match must fail verification");
+}

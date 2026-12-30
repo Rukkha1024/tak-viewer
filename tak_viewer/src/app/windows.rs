@@ -139,7 +139,7 @@ impl TakViewerApp {
         if let Some(mut text) = self.path_input.take() {
             let mut open = true;
             let mut submit = None;
-            let locked = self.dirty_prompt.is_some();
+        let locked = self.asking();
             let (focus, name) = (&mut self.path_focus, &mut self.path_name);
             egui::Window::new("Open by Path").id(egui::Id::new("경로로 열기")).open(&mut open).collapsible(false).default_width(620.0).show(ctx, |ui| {
                 if locked { ui.disable(); }
@@ -260,7 +260,7 @@ impl TakViewerApp {
             }
         }
         if hotkey_open {
-            let locked = self.dirty_prompt.is_some();
+            let locked = self.asking();
             let can_edit = eframe::App::persist_egui_memory(self);
             let before = self.action_log.on().then(|| self.settings.comment_hotkeys.clone());
             self.show_settings |= self.hotkey_window.show(
@@ -312,7 +312,7 @@ impl TakViewerApp {
                 // As high as its contents up to this, so sixteen channels show at once.
                 .min_height(height)
                 .show(ctx, |ui| egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
-                if self.dirty_prompt.is_some() { ui.disable(); }
+                if self.asking() { ui.disable(); }
                 crate::ui::key_focus::own_keys(ui);
                 ui.horizontal_wrapped(|ui| {
                     let button = ui.button("Hotkey…");
@@ -383,7 +383,7 @@ impl TakViewerApp {
         }
         if self.anatomy.show_about { self.anatomy_about(ctx); }
         let update_preview = self.update_preview();
-        let can_restart = self.dirty_prompt.is_none() && self.progress_job.is_none() && !self.recording_job();
+        let can_restart = !self.asking() && self.progress_job.is_none() && !self.recording_job();
         self.updater.show(ctx, self.window.others_open, can_restart, update_preview)
     }
 }

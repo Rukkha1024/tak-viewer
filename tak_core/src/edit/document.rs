@@ -72,6 +72,23 @@ pub struct DocumentInput {
     pub last_frame: u32,
 }
 
+/// Marker tracks and declaration prefixes that replace the original input's marker base.
+/// The original input stays for frame bounds, declarations, source streams and creation proofs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerBase {
+    tracks: Vec<RawTrack>,
+    nodes_prefix: Arc<[u8]>,
+    channels_prefix: Arc<[u8]>,
+}
+impl MarkerBase {
+    pub fn new(tracks: Vec<RawTrack>, nodes_prefix: Arc<[u8]>, channels_prefix: Arc<[u8]>) -> Self {
+        Self { tracks, nodes_prefix, channels_prefix }
+    }
+    pub fn tracks(&self) -> &[RawTrack] { &self.tracks }
+    pub fn nodes_prefix(&self) -> &[u8] { &self.nodes_prefix }
+    pub fn channels_prefix(&self) -> &[u8] { &self.channels_prefix }
+}
+
 #[derive(Debug)]
 pub(super) struct PatternSource {
     pub(super) fps: f64,
@@ -126,12 +143,14 @@ pub struct PreparedInput {
     label_tracks: HashMap<LabelKey, Vec<Uid>>,
     order: Arc<[Uid]>,
     pattern_source: Option<Arc<PatternSource>>,
+    first_points: Option<crate::takm::FirstPoints>,
 }
 impl PreparedInput {
+    pub(crate) fn document_input(&self) -> &DocumentInput { &self.input }
     /// Reparse the proposed output before replacing a file or sending a remote patch.
     pub(crate) fn verify_saved_markers(&self, snapshot: &DocumentSnapshot) -> Result<(), EditError> {
         let input = snapshot.input().ok_or(EditError::NotLoaded)?;
-        let prefix = snapshot.definition_prefix().unwrap_or(&input.nodes_prefix);
+        let prefix = snapshot.definition_prefix().unwrap_or(snapshot.base_nodes_prefix());
         if self.input.nodes_prefix.get(5..) != prefix.get(5..) || self.labels != snapshot.state.labels {
             return Err(EditError::UnsupportedLayout);
         }
@@ -140,7 +159,9 @@ impl PreparedInput {
                 .map(|rows| rows.len() as i64).map_err(|_| EditError::UnsupportedLayout);
             count(prefix)? - count(&input.nodes_prefix)?
         } else { 0 };
-        super::save::verify_counts(input, &self.input.nodes_prefix, &self.input.channels_prefix, self.tracks.len(), added)?;
+        super::save::verify_counts(snapshot.base_nodes_prefix(), snapshot.base_channels_prefix(),
+            snapshot.base_tracks().len(), &self.input.nodes_prefix, &self.input.channels_prefix,
+            self.tracks.len(), added)?;
         if self.tracks.len() != snapshot.state.tracks.len() {
             return Err(EditError::UnsupportedLayout);
         }
@@ -168,9 +189,14 @@ impl PreparedInput {
         }
         let label_tracks = index_label_tracks(&tracks);
         let order = input.tracks.iter().map(|t| t.uid).collect::<Vec<_>>().into();
-        Ok(Self { source_path: None, input: Arc::new(input), tracks, labels, label_tracks, order, pattern_source: None })
+        Ok(Self { source_path: None, input: Arc::new(input), tracks, labels, label_tracks, order, pattern_source: None, first_points: None })
     }
     pub(crate) fn for_source(mut self, path: PathBuf) -> Self { self.source_path = Some(path); self }
+    pub(crate) fn with_first_points(mut self, first_points: Option<crate::takm::FirstPoints>) -> Self {
+        self.first_points = first_points;
+        self
+    }
+    pub fn first_points(&self) -> Option<crate::takm::FirstPoints> { self.first_points }
 
     /// Bind the coordinates to their native rate and structural Skeleton parents.
     #[doc(hidden)]
@@ -317,6 +343,8 @@ pub enum EditError {
 
 // Save after undo may need to remove a group absent from the current revision.
 type CreatedGroups = Arc<std::sync::Mutex<HashMap<Uid, Arc<[u8]>>>>;
+// First points belong to the saved file, not to one edit revision: every snapshot shares them.
+type FirstPointsCell = Arc<std::sync::Mutex<Option<crate::takm::FirstPoints>>>;
 
 #[derive(Clone, Debug)]
 struct State {
@@ -324,6 +352,7 @@ struct State {
     // Sparse C3D lineage travels with the immutable undo state. No map for TAK/TAKM.
     origins: Option<Arc<HashMap<(Uid, u32), Uid>>>,
     definition_prefix: Option<Arc<[u8]>>,
+    first_points: FirstPointsCell,
     revision: Revision,
     input: Option<Arc<DocumentInput>>,
     tracks: HashMap<Uid, Arc<RawTrack>>,
@@ -331,6 +360,9 @@ struct State {
     label_tracks: HashMap<LabelKey, Vec<Uid>>,
     order: Arc<[Uid]>,
     pattern_source: Option<Arc<PatternSource>>,
+    marker_base: Option<Arc<MarkerBase>>,
+    marker_bases: Arc<std::sync::Mutex<Vec<Arc<MarkerBase>>>>,
+    created_uids: Arc<std::sync::Mutex<HashSet<Uid>>>,
 }
 /// Cheap immutable input for an operation; shares unchanged records and sample arrays.
 #[derive(Clone, Debug)]
@@ -363,6 +395,38 @@ impl DocumentSnapshot {
     pub fn labels(&self) -> impl Iterator<Item = &DeclaredLabel> { self.state.labels.values() }
     /// More than one UID means the label is ambiguous and an edit must reject it.
     pub fn track_uids_for_label(&self, key: &LabelKey) -> &[Uid] { self.state.label_tracks.get(key).map_or(&[], Vec::as_slice) }
+    /// Tracks that count as original for validation and creation: the active marker base.
+    pub(crate) fn base_tracks(&self) -> &[RawTrack] {
+        match &self.state.marker_base {
+            Some(base) => base.tracks(),
+            None => self.state.input.as_ref().map_or(&[], |input| &input.tracks),
+        }
+    }
+    pub(crate) fn base_nodes_prefix(&self) -> &[u8] {
+        match &self.state.marker_base {
+            Some(base) => base.nodes_prefix(),
+            None => self.state.input.as_ref().map_or(&[], |input| &input.nodes_prefix),
+        }
+    }
+    pub(crate) fn base_channels_prefix(&self) -> &[u8] {
+        match &self.state.marker_base {
+            Some(base) => base.channels_prefix(),
+            None => self.state.input.as_ref().map_or(&[], |input| &input.channels_prefix),
+        }
+    }
+    pub(crate) fn active_marker_base(&self) -> Option<Arc<MarkerBase>> { self.state.marker_base.clone() }
+    pub(crate) fn replaced_bases(&self) -> Vec<Arc<MarkerBase>> {
+        self.state.marker_bases.lock().map(|bases| bases.clone()).unwrap_or_default()
+    }
+    pub(crate) fn has_replaced_base(&self) -> bool { !self.replaced_bases().is_empty() }
+    pub(crate) fn created_uids(&self) -> HashSet<Uid> {
+        self.state.created_uids.lock().map(|uids| uids.clone()).unwrap_or_default()
+    }
+    pub(crate) fn is_c3d_lineage(&self) -> bool { self.state.origins.is_some() }
+    pub(crate) fn frame_rate(&self) -> Option<f64> { self.state.pattern_source.as_ref().map(|source| source.fps) }
+    pub fn first_points(&self) -> Option<crate::takm::FirstPoints> {
+        self.state.first_points.lock().ok().and_then(|points| *points)
+    }
 }
 
 /// An open document, independent of `ViewData` and its analog attachment. Cloning is O(1).
@@ -379,7 +443,7 @@ pub struct EditDocument {
 impl EditDocument {
     /// Does not read or copy a file. Install verified records later on a worker.
     pub fn unloaded(source_path: PathBuf) -> Self {
-        let state = Arc::new(State { created_groups: Default::default(), origins: None, definition_prefix: None, revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None });
+        let state = Arc::new(State { created_groups: Default::default(), origins: None, definition_prefix: None, first_points: Default::default(), revision: next_revision(), input: None, tracks: HashMap::new(), labels: HashMap::new(), label_tracks: HashMap::new(), order: Arc::from([]), pattern_source: None, marker_base: None, marker_bases: Default::default(), created_uids: Default::default() });
         Self { c3d: None, id: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)), source_path, save_path: None, current: state.clone(), saved: state }
     }
     pub fn id(&self) -> DocumentId { self.id }
@@ -390,6 +454,9 @@ impl EditDocument {
     pub fn is_dirty(&self) -> bool { self.current.revision != self.saved.revision }
     pub fn snapshot(&self) -> DocumentSnapshot { DocumentSnapshot { id: self.id, state: self.current.clone() } }
     pub fn saved_snapshot(&self) -> DocumentSnapshot { DocumentSnapshot { id: self.id, state: self.saved.clone() } }
+    pub fn first_points(&self) -> Option<crate::takm::FirstPoints> {
+        self.current.first_points.lock().ok().and_then(|points| *points)
+    }
 
     /// Convenience for worker-side setup. Do not scan input on the drawing thread.
     pub fn install_input(&mut self, expected: Revision, input: DocumentInput) -> Result<(), EditError> {
@@ -400,7 +467,7 @@ impl EditDocument {
         if self.revision() != expected { return Err(EditError::StaleRevision); }
         if self.current.input.is_some() { return Err(EditError::AlreadyLoaded); }
         if prepared.source_path.as_ref().is_some_and(|path| path != &self.source_path) { return Err(EditError::WrongDocument); }
-        let state = Arc::new(State { created_groups: Default::default(), origins: (self.c3d.is_some() || crate::c3d::command::is_c3d(&self.source_path)).then(Default::default), definition_prefix: None, revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source });
+        let state = Arc::new(State { created_groups: Default::default(), origins: (self.c3d.is_some() || crate::c3d::command::is_c3d(&self.source_path)).then(Default::default), definition_prefix: None, first_points: Arc::new(std::sync::Mutex::new(prepared.first_points)), revision: expected, input: Some(prepared.input), tracks: prepared.tracks, labels: prepared.labels, label_tracks: prepared.label_tracks, order: prepared.order, pattern_source: prepared.pattern_source, marker_base: None, marker_bases: Default::default(), created_uids: Default::default() });
         self.current = state.clone();
         self.saved = state;
         Ok(())
@@ -410,6 +477,17 @@ impl EditDocument {
         if self.id != patch.id { return Err(EditError::WrongDocument); }
         let (from, to) = if redo { (&patch.before, &patch.after) } else { (&patch.after, &patch.before) };
         if self.revision() != from.revision { return Err(EditError::StaleRevision); }
+        if redo {
+            let after = DocumentSnapshot { id: self.id, state: to.clone() };
+            if let Ok(mut uids) = to.created_uids.lock() {
+                for change in patch.changes.iter() {
+                    if change.before.is_none() && change.after.is_some()
+                        && !after.base_tracks().iter().any(|track| track.uid == change.uid) {
+                        uids.insert(change.uid);
+                    }
+                }
+            }
+        }
         self.current = to.clone();
         Ok(())
     }
@@ -424,6 +502,12 @@ impl EditDocument {
         self.saved = written.state.clone();
         self.save_path = Some(path);
         Ok(())
+    }
+    /// Record the first points of the file now on disk; all snapshots of this document share them.
+    pub fn set_first_points(&mut self, first_points: Option<crate::takm::FirstPoints>) {
+        for state in [&self.current, &self.saved] {
+            if let Ok(mut points) = state.first_points.lock() { *points = first_points; }
+        }
     }
     /// Discard unsaved changes. The caller must also remove this document's discarded history.
     pub fn discard_unsaved(&mut self) { self.current = self.saved.clone(); }
@@ -533,7 +617,7 @@ impl EditPatch {
                     if tracks.values().any(|track| track.label == Some(key)) { return Err(EditError::AmbiguousLabel); }
                 }
             }
-            if change.before.is_some() && change.after.is_none() && input.tracks.iter().any(|t| t.uid == change.uid) {
+            if change.before.is_some() && change.after.is_none() && snapshot.base_tracks().iter().any(|t| t.uid == change.uid) {
                 return Err(EditError::UnsupportedLayout);
             }
             if !changes_fit_range(change.before.as_deref(), change.after.as_deref(), affected) { return Err(EditError::InvalidRange); }
@@ -553,8 +637,57 @@ impl EditPatch {
                 tracks.get(uid).and_then(sample).is_some_and(|s| snapshot.track(uid).and_then(sample) == Some(s))
             });
         }
-        let after = Arc::new(State { created_groups: snapshot.state.created_groups.clone(), origins: origins, definition_prefix: snapshot.state.definition_prefix.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone() });
+        let after = Arc::new(State { created_groups: snapshot.state.created_groups.clone(), origins: origins, definition_prefix: snapshot.state.definition_prefix.clone(), first_points: snapshot.state.first_points.clone(), revision: next_revision(), input: snapshot.state.input.clone(), tracks, labels: snapshot.state.labels.clone(), label_tracks, order: order.into(), pattern_source: snapshot.state.pattern_source.clone(), marker_base: snapshot.state.marker_base.clone(), marker_bases: snapshot.state.marker_bases.clone(), created_uids: snapshot.state.created_uids.clone() });
         Ok(Self { id: snapshot.id, before: snapshot.state.clone(), after, changes: changes.into(), selection_before, selection_after, affected, result })
+    }
+    /// Install a new marker base as one undo state, sharing unchanged document records.
+    pub(super) fn with_marker_base(
+        snapshot: &DocumentSnapshot,
+        tracks: Vec<RawTrack>,
+        base: MarkerBase,
+        definition_prefix: Option<Arc<[u8]>>,
+        selection_before: EditSelection,
+        selection_after: EditSelection,
+        affected: AffectedFrames,
+        result: EditResult,
+    ) -> Result<Self, EditError> {
+        let mut track_map = HashMap::with_capacity(tracks.len());
+        let mut order = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            if track_map.insert(track.uid, Arc::new(track.clone())).is_some() { return Err(EditError::DuplicateUid); }
+            order.push(track.uid);
+        }
+        let label_tracks = index_label_tracks(&track_map);
+        let base = Arc::new(base);
+        if let Ok(mut bases) = snapshot.state.marker_bases.lock() {
+            if !bases.iter().any(|known| known == &base) { bases.push(base.clone()); }
+        }
+        let after = Arc::new(State {
+            created_groups: snapshot.state.created_groups.clone(),
+            origins: snapshot.state.origins.clone(),
+            definition_prefix,
+            first_points: snapshot.state.first_points.clone(),
+            revision: next_revision(),
+            input: snapshot.state.input.clone(),
+            tracks: track_map,
+            labels: snapshot.state.labels.clone(),
+            label_tracks,
+            order: order.clone().into(),
+            pattern_source: snapshot.state.pattern_source.clone(),
+            marker_base: Some(base),
+            marker_bases: snapshot.state.marker_bases.clone(),
+            created_uids: snapshot.state.created_uids.clone(),
+        });
+        let mut changes = Vec::new();
+        let mut seen = HashSet::new();
+        for uid in snapshot.state.order.iter().copied().chain(order.iter().copied()) {
+            if !seen.insert(uid) { continue; }
+            let before = snapshot.state.tracks.get(&uid).cloned();
+            let after_track = after.tracks.get(&uid).cloned();
+            if before != after_track { changes.push(TrackChange { uid, before, after: after_track }); }
+        }
+        Ok(Self { id: snapshot.id, before: snapshot.state.clone(), after, changes: changes.into(),
+            selection_before, selection_after, affected, result })
     }
     pub fn document_id(&self) -> DocumentId { self.id }
     pub fn before_revision(&self) -> Revision { self.before.revision }
@@ -698,6 +831,31 @@ mod tests {
         assert!(matches!(prepare(&d.snapshot(), duplicate), Err(EditError::AmbiguousLabel)));
         d.apply(&p, false).unwrap();
         assert_eq!(d.snapshot().track_order(), &[uid(1), uid(2)]);
+    }
+    #[test]
+    fn created_uids_are_recorded_only_when_applied() {
+        let mut d = document();
+        let initial = d.snapshot();
+        let mut created = track(3, &[2]);
+        created.label = Some(LabelKey { parent: uid(7), slot: -2 });
+        let prepare = |snapshot: &DocumentSnapshot, t: RawTrack| EditPatch::prepare(snapshot,
+            vec![TrackChange { uid: t.uid, before: None, after: Some(Arc::new(t)) }],
+            EditSelection::default(), EditSelection::default(),
+            AffectedFrames { first: 0, last: 10 }, EditResult::default()).unwrap();
+        let p = prepare(&initial, created.clone());
+        assert!(!initial.created_uids().contains(&uid(3)));
+        let q = patch(&initial, uid(1), &[1, 2, 3]);
+        d.apply(&q, true).unwrap();
+        assert_eq!(d.apply(&p, true).unwrap_err(), EditError::StaleRevision);
+        assert!(!d.snapshot().created_uids().contains(&uid(3)));
+        let mut other = document();
+        let p2 = prepare(&other.snapshot(), created);
+        other.apply(&p2, true).unwrap();
+        assert!(other.snapshot().created_uids().contains(&uid(3)));
+        other.apply(&p2, false).unwrap();
+        assert!(other.snapshot().created_uids().contains(&uid(3)));
+        other.apply(&p2, true).unwrap();
+        assert!(other.snapshot().created_uids().contains(&uid(3)));
     }
 }
 

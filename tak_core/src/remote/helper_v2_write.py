@@ -551,6 +551,8 @@ def v2_replace_streams(raw, offset, fixed, table, rows, order, replacements, tai
 
 
 def rewrite_v2(source, output, maximum, nodes=None, channels=None, events=b"", progress=None):
+    if source.archive is not None and source.archive.profile == V2_COMPACT_PROFILE:
+        raise Failure("invalid_request", "Compact TAKM must use the compact save route")
     logical = restore_v2(source.archive, maximum)
     tail, _, _ = source.archive.journal(min(maximum, INDEX_LIMIT))
     raw, offset, fixed, table, rows, order = v2_legacy(logical, maximum)
@@ -607,3 +609,414 @@ def append_v2(source, expected, events, maximum):
         if written.fixed_len != archive.fixed_len or written.journal(limit)[0] != combined:
             raise Failure("verification_failed", "Appended TAKM v2 Comment journal differs")
     return archive.fixed_len
+
+
+FIRST_POINTS_ERROR = "첫 마커 위치를 지킬 수 없어 저장하지 않았어요. 파일은 그대로예요."
+
+
+def compact_ranges(request):
+    ranges = request.get("archive_ranges")
+    if ranges == 3:
+        return
+    if ranges == 2:
+        raise Failure("unsupported_format", V2_COMPACT_OLD_CLIENT)
+    raise Failure("unsupported_format", "Client must support TAKM v2 archive ranges")
+
+
+def compact_descriptor(key, row):
+    if not isinstance(row, (list, tuple)) or len(row) != 5 or row[0] != key:
+        raise Failure("invalid_request", "Invalid compact part descriptor")
+    _, length, codec, expanded, digest = row
+    index = V2_COMPACT_KEYS.index(key)
+    if (not v2_compact_tag_ok(index, codec)
+            or type(length) is not int or not 0 <= length <= V2_LOGICAL_LIMIT
+            or type(expanded) is not int or not 0 <= expanded <= V2_LOGICAL_LIMIT
+            or (codec != "zstd" and expanded != 0)
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        raise Failure("invalid_request", "Invalid compact part descriptor")
+    return length, codec, expanded, digest
+
+
+def compact_tail(raw):
+    if len(raw) > INDEX_LIMIT:
+        raise Failure("payload_too_large", "TAKM Comment journal exceeds limit")
+    output = io.BytesIO()
+    v2_write_member(output, "comments.csv", raw)
+    output.write(bytes(1024))
+    tail = output.getvalue()
+    if len(tail) > INDEX_LIMIT:
+        raise Failure("payload_too_large", "TAKM Comment journal exceeds limit")
+    return tail
+
+
+def compact_write_paths(request, path):
+    if not path.lower().endswith(".takm") or os.path.islink(path):
+        raise Failure("invalid_request", "Write source must be a regular TAKM, not a symbolic link")
+    folder = os.path.realpath(os.path.dirname(path))
+    for parent in (os.path.dirname(path), folder):
+        if any((part.rstrip(" .") if os.name == "nt" else part).casefold() == "input"
+               for part in parent.split(os.sep)):
+            raise Failure("invalid_request", "Cannot write under input/")
+    if os.name == "nt" and ":" in os.path.splitdrive(path)[1]:
+        raise Failure("invalid_request", "Cannot write to a Windows alternate stream")
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise Failure("invalid_request", "Write source must be a regular TAKM, not a symbolic link")
+    explicit = request.get("destination")
+    if explicit is None:
+        destination = path
+    else:
+        if (not isinstance(explicit, str) or not explicit or "\0" in explicit or len(explicit) > 32768
+                or not explicit.lower().endswith(".takm")):
+            raise Failure("invalid_request", "Destination must be a TAKM in the source folder")
+        if os.name == "nt" and ":" in os.path.splitdrive(explicit)[1]:
+            raise Failure("invalid_request", "Cannot write to a Windows alternate stream")
+        destination = os.path.abspath(explicit)
+        if (os.path.islink(destination)
+                or os.path.normcase(os.path.realpath(os.path.dirname(destination))) != os.path.normcase(folder)):
+            raise Failure("invalid_request", "Destination is outside source folder or is a symbolic link")
+        if os.path.normcase(destination) == os.path.normcase(path):
+            destination = path
+    if info.st_nlink != 1:
+        # Old converters used link + unlink. A matching .part name alone cannot
+        # prove ownership. Never remove someone else's alias.
+        message = "TAKM with hard-link aliases cannot be written"
+        prefix = "." + os.path.basename(path) + "."
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if (entry.name.startswith(prefix) and entry.name.endswith(".part")
+                            and not entry.is_symlink() and os.path.samefile(entry.path, path)):
+                        message += (f". Check for {prefix}*.part left by an interrupted conversion. "
+                                    "Remove a temporary link only after confirming its origin and file identity.")
+                        break
+        except OSError:
+            pass
+        raise Failure("invalid_request", message)
+    return destination
+
+
+def compact_open_source(path, expected):
+    source = Source(path, 2, progress_only=True)
+    try:
+        source.check(expected)
+        if source.archive is None or source.archive.profile != V2_COMPACT_PROFILE:
+            raise Failure("invalid_request", "Compact operation requires a compact TAKM")
+        return source
+    except BaseException:
+        source.file.close()
+        raise
+
+
+def compact_parts(server, request):
+    compact_ranges(request)
+    path = path_arg(request)
+    expected = expected_identity(request)
+    maximum = integer(request, "max_bytes", 1, 2 << 30)
+    kinds = request.get("kinds")
+    if (not isinstance(kinds, list)
+            or any(not isinstance(kind, str) or kind not in V2_COMPACT_KEYS for kind in kinds)
+            or len(set(kinds)) != len(kinds)):
+        raise Failure("invalid_request", "Invalid compact part keys")
+    source = compact_open_source(path, expected)
+    try:
+        archive = source.archive
+        archive.verify_fixed(verify_packed=True)
+        source.check(expected)
+        budget([len(archive.catalog)] + [archive.ranges[kind][1] for kind in kinds], maximum)
+        blocks = [archive.catalog, *archive.parts_bytes(kinds, maximum)]
+        source.check(expected)
+    finally:
+        source.file.close()
+    return dict(ok=True, lengths=[len(block) for block in blocks], identity=source.identity,
+                file_size=source.reader.size, fixed_len=archive.fixed_len, compact=True), blocks
+
+
+def compact_begin(server, request):
+    compact_ranges(request)
+    path = path_arg(request)
+    expected = expected_identity(request)
+    maximum = integer(request, "max_bytes", 1, 2 << 30)
+    destination = compact_write_paths(request, path)
+    events_length = request.get("events_length", 0)
+    if type(events_length) is not int or not 0 <= events_length <= min(maximum, INDEX_LIMIT):
+        raise Failure("invalid_request", "Invalid compact event length")
+    raw_parts = request.get("parts")
+    if not isinstance(raw_parts, list):
+        raise Failure("invalid_request", "Invalid compact part list")
+    seen, parts = set(), []
+    for row in raw_parts:
+        if not isinstance(row, (list, tuple)) or len(row) != 5:
+            raise Failure("invalid_request", "Invalid compact part descriptor")
+        key = row[0]
+        if not isinstance(key, str) or key not in V2_COMPACT_KEYS or key in seen:
+            raise Failure("invalid_request", "Invalid compact part keys")
+        seen.add(key)
+        length, codec, expanded, digest = compact_descriptor(key, row)
+        parts.append(dict(key=key, length=length, codec=codec, expanded=expanded, digest=digest))
+    if sum(part["length"] for part in parts) + events_length > maximum:
+        raise Failure("invalid_request", "Invalid compact part lengths")
+    source = compact_open_source(path, expected)
+    source.file.close()
+    lengths = [part["length"] for part in parts] + ([events_length] if events_length else [])
+    server.patch = dict(kind="compact", path=path, identity=expected, destination=destination,
+                        maximum=maximum, parts=parts, events_length=events_length,
+                        lengths=lengths, buffers=[bytearray() for _ in lengths])
+    return dict(ok=True, lengths=[]), []
+
+
+def compact_chunk(server, request):
+    compact_ranges(request)
+    path = path_arg(request)
+    expected = expected_identity(request)
+    patch = server.patch
+    if (not patch or patch.get("kind") != "compact" or patch["path"] != path
+            or patch["identity"] != expected):
+        raise Failure("invalid_request", "No matching bounded compact patch")
+    count = len(patch["lengths"])
+    if count == 0:
+        raise Failure("invalid_request", "No matching bounded compact patch")
+    part = integer(request, "part", 0, count - 1)
+    offset = integer(request, "offset", 0, patch["maximum"])
+    raw = request.get("hex")
+    if not isinstance(raw, str) or len(raw) > 524288:
+        raise Failure("invalid_request", "No matching bounded compact patch")
+    block = bytes.fromhex(raw)
+    if len(patch["buffers"][part]) != offset or offset + len(block) > patch["lengths"][part]:
+        raise Failure("invalid_request", "Patch chunk exceeds declared range")
+    patch["buffers"][part].extend(block)
+    return dict(ok=True, lengths=[]), []
+
+
+def compact_save(server, request):
+    compact_ranges(request)
+    path = path_arg(request)
+    expected = expected_identity(request)
+    maximum = integer(request, "max_bytes", 1, 2 << 30)
+    limit = min(maximum, INDEX_LIMIT)
+    patch, server.patch = server.patch, None
+    if (not patch or patch.get("kind") != "compact" or patch["path"] != path
+            or patch["identity"] != expected
+            or any(len(buf) != n for buf, n in zip(patch["buffers"], patch["lengths"]))):
+        raise Failure("invalid_request", "Missing or incomplete compact patch")
+    dest_request = request if request.get("destination") is not None else {"destination": patch["destination"]}
+    destination = compact_write_paths(dest_request, path)
+    verify_marker = request.get("verify_published") is True
+    lock_path = destination + ".tak-viewer-lock"
+    lock_fd = open_write_lock(lock_path)
+    temporary = None
+    try:
+        with open(path, "rb") as file:
+            if identity(file, path) != expected:
+                raise Failure("source_changed", "Source changed since open")
+        if destination != path and os.path.lexists(destination):
+            with open(destination, "rb") as file:
+                version = identity(file, destination)
+                existing = Source(destination, 2, progress_only=True)
+                try:
+                    if existing.format != "takm":
+                        raise Failure("invalid_file", "Existing sibling is not TAKM")
+                    if existing.archive is not None:
+                        existing.archive.verify_fixed(verify_packed=True)
+                        existing.archive.journal(limit)
+                        fixed = existing.archive.fixed_len
+                        compact_existing = existing.archive.profile == V2_COMPACT_PROFILE
+                    else:
+                        source_seal(existing)
+                        fixed = existing.tail - 32
+                        compact_existing = False
+                    existing.check(version)
+                finally:
+                    existing.file.close()
+            return dict(ok=True, lengths=[], path=destination, identity=version,
+                        source_bytes=expected[2], output_bytes=version[2], fixed_len=fixed,
+                        existing=True, verified=True, compact=compact_existing), []
+        source = Source(path, 2, progress_only=True)
+        try:
+            source.check(expected)
+            archive = source.archive
+            if archive is None or archive.profile != V2_COMPACT_PROFILE:
+                raise Failure("invalid_request", "Compact operation requires a compact TAKM")
+            if destination == path and verify_marker:
+                mode = stat.S_IMODE(os.fstat(source.file.fileno()).st_mode) & 0o777
+                if not mode & 0o222 or not os.access(path, os.W_OK):
+                    raise Failure("invalid_request", "TAKM target is read-only")
+            archive.verify_fixed(verify_packed=True)
+            old_csv, _, _ = archive.journal(limit)
+            events = event_tail(bytes(patch["buffers"][-1])) if patch["events_length"] else b""
+            if events:
+                combined = safe_append_tail(old_csv, events)
+                budget([len(combined)], limit)
+                new_csv = combined
+                new_tail = compact_tail(combined)
+                budget([len(new_tail)], limit)
+                new_base_size = len(combined)
+            else:
+                old_tail = source.reader.read(archive.comments_at,
+                                              source.reader.size - archive.comments_at)
+                budget([len(old_tail)], limit)
+                new_csv, new_tail, new_base_size = old_csv, old_tail, archive.base_size
+            old_fp_at, old_fp_size = archive.ranges["first_points"]
+            if old_fp_size < 104:
+                raise Failure("invalid_file", FIRST_POINTS_ERROR)
+            old_header = source.reader.read(old_fp_at, 104)
+            old_origin_byte, old_fingerprint = old_header[10], old_header[72:104]
+            if old_origin_byte != archive.origin or old_origin_byte != archive.first_points_origin:
+                raise Failure("invalid_file", FIRST_POINTS_ERROR)
+            rows_by_key = {row["key"]: row for row in patch["parts"]}
+            uploads = {}
+            for row, buf in zip(patch["parts"], patch["buffers"]):
+                data = bytes(buf)
+                if hashlib.sha256(data).hexdigest() != row["digest"]:
+                    raise Failure("invalid_file", f"TAKM v2 packed SHA-256 mismatch ({row['key']})")
+                uploads[row["key"]] = data
+            if "first_points" in uploads:
+                new_fp = uploads["first_points"]
+                if len(new_fp) < 104:
+                    raise Failure("invalid_file", FIRST_POINTS_ERROR)
+                new_origin_byte, new_fingerprint = new_fp[10], new_fp[72:104]
+            else:
+                new_origin_byte, new_fingerprint = old_origin_byte, old_fingerprint
+            if new_origin_byte != old_origin_byte or new_fingerprint != old_fingerprint:
+                raise Failure("invalid_file", FIRST_POINTS_ERROR)
+            slices = []
+            for key in V2_COMPACT_KEYS:
+                if key in uploads:
+                    row = rows_by_key[key]
+                    slices.append((key, uploads[key], [row["codec"], row["length"], row["expanded"], row["digest"]]))
+                else:
+                    old = archive.parts[key]
+                    slices.append((key, None, [old[0], old[1], old[2], old[3]]))
+            bundle_size = sum(desc[1] for _, _, desc in slices)
+            if bundle_size > V2_LOGICAL_LIMIT:
+                raise Failure("payload_too_large", "TAKM compact archive exceeds limit")
+            def build_catalog(header):
+                catalog = {
+                    "takm": 2,
+                    "profile": V2_COMPACT_PROFILE,
+                    "origin": archive.origin,
+                    "first_points_origin": archive.first_points_origin,
+                    "parts": {key: desc for key, _, desc in slices},
+                    "tar_comment_header": header,
+                    "tar_comment_size": new_base_size,
+                }
+                return encoded(catalog).rstrip(b"\n")
+            placeholder = build_catalog("000000000000")
+            if len(placeholder) > V2_CATALOG_LIMIT:
+                raise ValueError("TAKM compact catalog is too large")
+            fixed = v2_span(len(placeholder)) + v2_span(bundle_size)
+            if fixed > V2_LOGICAL_LIMIT:
+                raise Failure("payload_too_large", "TAKM compact archive exceeds limit")
+            comments_at = fixed + 1024
+            catalog = build_catalog(f"{comments_at:012d}")
+            if len(catalog) != len(placeholder):
+                raise ValueError("TAKM compact catalog header size changed")
+            fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(destination) + ".",
+                                             suffix=".part", dir=os.path.dirname(destination))
+            if destination == path and os.name != "nt":
+                os.chmod(temporary, stat.S_IMODE(os.fstat(source.file.fileno()).st_mode))
+            with os.fdopen(fd, "w+b") as output:
+                outer = hashlib.sha256()
+                v2_write_member(output, "takm.json", catalog, outer)
+                bundle_header = v2_tar_header("compact.bin", bundle_size)
+                output.write(bundle_header)
+                outer.update(bundle_header)
+                for key, data, desc in slices:
+                    if data is not None:
+                        output.write(data)
+                        outer.update(data)
+                    else:
+                        offset, size = archive.ranges[key]
+                        digest = hashlib.sha256()
+                        for block in stream_slice_chunks(source.reader, offset, size):
+                            output.write(block)
+                            outer.update(block)
+                            digest.update(block)
+                        if digest.hexdigest() != desc[3]:
+                            raise Failure("invalid_file", f"TAKM v2 packed SHA-256 mismatch ({key})")
+                padding = bytes(-bundle_size % V2_BLOCK)
+                output.write(padding)
+                outer.update(padding)
+                if output.tell() != fixed:
+                    raise Failure("verification_failed", "TAKM compact fixed body length differs")
+                v2_write_member(output, "seal.sha256", outer.digest())
+                if output.tell() != comments_at:
+                    raise Failure("verification_failed", "TAKM compact Comment offset differs")
+                output.write(new_tail)
+                output.flush()
+                os.fsync(output.fileno())
+                fingerprint = marker_fingerprint(output) if verify_marker else None
+            with open(temporary, "rb") as check_file:
+                size = os.fstat(check_file.fileno()).st_size
+                written = V2Archive(Reader(check_file, size))
+                if (written.profile != V2_COMPACT_PROFILE or written.fixed_len != fixed
+                        or written.catalog != catalog or written.origin != archive.origin
+                        or written.first_points_origin != archive.first_points_origin
+                        or written.base_size != new_base_size):
+                    raise Failure("verification_failed", "Written compact archive differs")
+                written.verify_fixed(verify_packed=True)
+                check_csv, _, _ = written.journal(limit)
+                if check_csv != new_csv or size - written.comments_at != len(new_tail):
+                    raise Failure("verification_failed", "Written compact Comment journal differs")
+                for offset in range(0, len(new_tail), COPY_CHUNK):
+                    if written.reader.read(written.comments_at + offset,
+                                           min(COPY_CHUNK, len(new_tail) - offset)) != new_tail[offset:offset + COPY_CHUNK]:
+                        raise Failure("verification_failed", "Written compact Comment tail differs")
+                fp_at, fp_size = written.ranges["first_points"]
+                if (fp_size < 104 or written.reader.read(fp_at + 10, 1) != bytes([old_origin_byte])
+                        or written.reader.read(fp_at + 72, 32) != old_fingerprint):
+                    raise Failure("verification_failed", "Written compact first points differ")
+            source.check(expected)
+            source.file.close()
+            server.close()
+            if fingerprint is not None:
+                check_marker_target(path, expected)
+            if destination == path:
+                os.replace(temporary, destination)
+                temporary = None
+            else:
+                publish_conversion(temporary, destination)
+                temporary = None
+            if os.name != "nt":
+                directory = os.open(os.path.dirname(destination), os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        finally:
+            source.file.close()
+        server.close()
+        try:
+            with open(destination, "rb") as file:
+                version = identity(file, destination)
+                if fingerprint is not None:
+                    if marker_fingerprint(file) != fingerprint or identity(file, destination) != version:
+                        raise Failure("save_unknown", "Published marker output differs")
+        except (Failure, OSError, ValueError) as error:
+            if fingerprint is None:
+                raise
+            raise Failure("save_unknown", "Destination changed or unreadable after publication") from error
+        return dict(ok=True, lengths=[], path=destination, identity=version,
+                    source_bytes=expected[2], output_bytes=version[2], fixed_len=fixed,
+                    existing=False, verified=True, imported_comments=0, streams=[], compact=True), []
+    finally:
+        try:
+            if temporary is not None:
+                os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(lock_fd)
+
+
+def compact_dispatch(server, request):
+    op = request.get("op")
+    if op == "compact_parts":
+        return compact_parts(server, request)
+    if op == "compact_begin":
+        return compact_begin(server, request)
+    if op == "compact_chunk":
+        return compact_chunk(server, request)
+    if op == "compact_save":
+        return compact_save(server, request)
+    raise Failure("invalid_request", "Unknown operation")

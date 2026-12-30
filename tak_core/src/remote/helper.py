@@ -782,7 +782,7 @@ class Server:
             raise Failure("invalid_request", "Request must be an object")
         op = request.get("op")
         if op == "hello":
-            return dict(ok=True, lengths=[], protocol="tak-ssh-1", progressive_open=1, first_pose=1, motion_codecs=1, archive_ranges=2, python_major=sys.version_info.major), []
+            return dict(ok=True, lengths=[], protocol="tak-ssh-1", progressive_open=1, first_pose=1, motion_codecs=1, archive_ranges=3, python_major=sys.version_info.major), []
         if op == "close":
             self.close()
             return dict(ok=True, lengths=[]), []
@@ -797,6 +797,8 @@ class Server:
                 raise
         if op == "edit_target":
             return edit_target(self, request)
+        if op in ("compact_parts", "compact_begin", "compact_chunk", "compact_save"):
+            return compact_dispatch(self, request)
         if op in ("stat", "comment_ids", "takm_convert", "takm_append", "takm_save_patch", "patch_begin", "patch_chunk"):
             return write_dispatch(self, request)
         if op not in ("list", "open", "analog"):
@@ -1004,7 +1006,13 @@ def progress_batch(request):
                 version = identity(file, path)
                 reader = ProgressReader(file, version[2])
                 if has_v2(reader):
-                    metadata = metadata_v2(V2Archive(reader), INDEX_LIMIT)
+                    archive = V2Archive(reader)
+                    if archive.profile == V2_COMPACT_PROFILE:
+                        if version == identity(file, path):
+                            result = dict(value=None, identity=version, compact=True)
+                        rows.append(result)
+                        continue
+                    metadata = metadata_v2(archive, INDEX_LIMIT)
                     if len(metadata) > 256 << 10:
                         raise ValueError("Metadata exceeds progress budget")
                 else:
@@ -1332,8 +1340,9 @@ def edit_target(server, request):
             floor = comment_floor(tail)
             server.planned_import = (path, source.identity, hashlib.sha256(tail).digest())
         source.check()
+        compact = source.archive is not None and source.archive.profile == V2_COMPACT_PROFILE
         return dict(ok=True, lengths=list(map(len, blocks)), identity=source.identity, path=path,
-                    destination=destination, existing=existing, next_comment_id=floor), blocks
+                    destination=destination, existing=existing, next_comment_id=floor, compact=compact), blocks
     finally:
         source.file.close()
 
@@ -1690,7 +1699,10 @@ def write_dispatch(server, request):
                     if source.format != "takm":
                         raise Failure("invalid_file", "Existing sibling is not TAKM")
                     if source.archive is not None:
-                        restore_v2(source.archive, maximum)
+                        if source.archive.profile == V2_COMPACT_PROFILE:
+                            source.archive.verify_fixed(verify_packed=True)
+                        else:
+                            restore_v2(source.archive, maximum)
                         source.archive.journal(min(maximum, INDEX_LIMIT))
                         fixed = source.archive.fixed_len
                     else:
@@ -1716,14 +1728,17 @@ def write_dispatch(server, request):
                     fixed = append_v2(source, expected, events, maximum)
                 else:
                     fixed = append_v1(source, expected, events)
+                compact = source.archive is not None and source.archive.profile == V2_COMPACT_PROFILE
                 source.file.close()
                 server.close()
                 with open(destination, "rb") as file:
                     version = identity(file, destination)
                 return dict(ok=True, lengths=[], path=destination, identity=version, source_bytes=expected[2],
                             output_bytes=version[2], fixed_len=fixed, existing=False, verified=True,
-                            imported_comments=0, streams=[]), []
+                            imported_comments=0, streams=[], compact=compact), []
             fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(destination) + ".", suffix=".part", dir=os.path.dirname(destination))
+            if destination == path and os.name != "nt":
+                os.chmod(temporary, stat.S_IMODE(os.fstat(source.file.fileno()).st_mode))
             with os.fdopen(fd, "w+b") as output:
                 if op == "takm_progress":
                     mode = stat.S_IMODE(os.fstat(source.file.fileno()).st_mode)

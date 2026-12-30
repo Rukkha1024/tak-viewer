@@ -152,7 +152,7 @@ pub fn skipped_tracks_text(input: &DocumentSnapshot, skipped: &[SkippedTrack]) -
 fn other(message: &str) -> EditError {
     EditError::Other(message.into())
 }
-fn strict_track(track: &RawTrack) -> Result<(), EditError> {
+pub(super) fn strict_track(track: &RawTrack) -> Result<(), EditError> {
     if !track.records.serialization_verified || track.uid == [0; 16] {
         return Err(EditError::UnsupportedLayout);
     }
@@ -308,11 +308,11 @@ impl<'a> VerifiedCreation<'a> {
         if input.document_id() != self.document_id {
             return Err(EditError::WrongDocument);
         }
-        let original = input.input().ok_or(EditError::NotLoaded)?;
+        input.input().ok_or(EditError::NotLoaded)?;
         let created = input
             .track_order()
             .len()
-            .checked_sub(original.tracks.len())
+            .checked_sub(input.base_tracks().len())
             .ok_or(EditError::UnsupportedLayout)?;
         let count = created
             .checked_add(additional)
@@ -332,7 +332,7 @@ impl<'a> VerifiedCreation<'a> {
 }
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-fn new_uid(
+pub(super) fn new_uid(
     proof: &VerifiedCreation<'_>,
     snapshot: &DocumentSnapshot,
     pending: &HashSet<Uid>,
@@ -527,7 +527,7 @@ pub(super) fn renamed_node(
     out.extend_from_slice(&tail);
     Ok(out.into())
 }
-fn new_track(
+pub(super) fn new_track(
     donor: &RawTrack,
     uid: Uid,
     name: String,
@@ -749,7 +749,7 @@ fn source_change(input: &DocumentSnapshot, source: Arc<RawTrack>, retained: Vec<
     after.samples = retained.into();
     // Original records must survive saving. A new empty Unlabeled track can be removed.
     let remove = after.samples.is_empty() && source.label.is_none()
-        && input.input().is_some_and(|original| !original.tracks.iter().any(|t| t.uid == source.uid));
+        && !input.base_tracks().iter().any(|t| t.uid == source.uid);
     TrackChange {
         uid: source.uid,
         before: Some(source),

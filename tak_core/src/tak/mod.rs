@@ -458,6 +458,8 @@ pub(crate) struct MarkerMetadata {
     pub(crate) props: Vec<(String, String)>,
     pub(crate) assets: HashSet<Uid>,
     pub(crate) markers: Vec<nodes::MarkerNode>,
+    /// Per-marker compact number validation in marker record order.
+    pub(crate) marker_numbers: Vec<nodes::MarkerNumber>,
 }
 
 /// Refusal precedence differs between the manifest reader (markers before properties) and
@@ -500,14 +502,14 @@ pub(crate) fn parse_marker_metadata(
         MetadataOrder::PropsFirst => {
             let props = metadata::parse_properties(meta)?;
             let assets = nodes::skeleton_asset_set(nodes)?;
-            let markers = nodes::parse_marker_nodes(nodes, &assets)?;
-            Ok(MarkerMetadata { props, assets, markers })
+            let parsed = nodes::parse_marker_nodes_with_numbers(nodes, &assets)?;
+            Ok(MarkerMetadata { props, assets, markers: parsed.nodes, marker_numbers: parsed.numbers })
         }
         MetadataOrder::MarkersFirst => {
             let assets = nodes::skeleton_asset_set(nodes)?;
-            let markers = nodes::parse_marker_nodes(nodes, &assets)?;
+            let parsed = nodes::parse_marker_nodes_with_numbers(nodes, &assets)?;
             let props = metadata::parse_properties(meta)?;
-            Ok(MarkerMetadata { props, assets, markers })
+            Ok(MarkerMetadata { props, assets, markers: parsed.nodes, marker_numbers: parsed.numbers })
         }
     }
 }

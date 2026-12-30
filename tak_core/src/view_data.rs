@@ -11,6 +11,8 @@ use crate::tak::{uid_hex, AnalogChannel, AnalogDevice, DeviceSampling, ForcePlat
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+mod rebuild;
+
 /// Where a marker / group / stick color comes from. The viewer (`ui/theme.rs`) picks the
 /// actual screen color, so the core never depends on the GUI.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -235,6 +237,8 @@ pub struct ViewData {
     analog_generation: u64,
     /// Marker revision used to build this view; None for the initial read-only display.
     pub edit_revision: Option<Revision>,
+    /// Compact first-points facts from the catalog; None for old files.
+    pub first_points: Option<crate::takm::FirstPoints>,
     preview_frame: Option<i64>,
     first_pose: bool,
     marker_order: Arc<OnceLock<MarkerOrder>>,
@@ -1017,6 +1021,7 @@ impl ViewData {
             plate_devices,
             analog_generation: 0,
             edit_revision: None,
+            first_points: None,
             preview_frame,
             first_pose: pose_frame.is_some(),
             marker_order: Arc::new(OnceLock::new()),
@@ -1026,117 +1031,15 @@ impl ViewData {
     /// Clones and analog attachment share the lazy index. Marker rebuilds start a new index.
     pub fn marker_order_handle(&self) -> &Arc<OnceLock<MarkerOrder>> { &self.marker_order }
 
+    /// Attach the compact first-points facts kept by the open reader.
+    pub fn with_first_points(mut self, first_points: Option<crate::takm::FirstPoints>) -> Self {
+        self.first_points = first_points;
+        self
+    }
+
     /// First initialization scans marker metadata. Call on a worker.
     pub fn prepare_marker_order(&self) { self.marker_order.get_or_init(|| MarkerOrder::build(self)); }
 
-    /// Rebuild marker-derived display data from an immutable document snapshot. Run on a worker
-    /// with an owned Take whose analog stage is complete. Publication must check the revision.
-    /// The initial fast open does not call this and does not copy an editable document.
-    pub fn rebuild_edited(take: Take, snapshot: &DocumentSnapshot) -> Result<ViewData, EditError> {
-        Self::rebuild_edited_with_layout(take, snapshot, None, None, None, None)
-    }
-
-    /// Run on a worker: retain currently loaded analog stages during marker edit / undo / save.
-    pub fn rebuild_markers(&self, snapshot: &DocumentSnapshot) -> Result<ViewData, EditError> {
-        self.rebuild_markers_from(snapshot, None, None)
-    }
-
-    pub fn rebuild_marker_patch(&self, patch: &EditPatch) -> Result<ViewData, EditError> {
-        let before = patch.before_snapshot();
-        self.rebuild_markers_from(&patch.after_snapshot(), Some(&before), None)
-    }
-
-    /// The caller verified every shown sample against the patch's input before any benchmark hides.
-    pub fn rebuild_verified_marker_patch(&self, patch: &EditPatch, hides: &[(Uid, u32, u32)]) -> Result<ViewData, EditError> {
-        let before = patch.before_snapshot();
-        self.rebuild_markers_from(&patch.after_snapshot(), Some(&before), Some(hides))
-    }
-
-    fn rebuild_markers_from(&self, snapshot: &DocumentSnapshot, before: Option<&DocumentSnapshot>,
-        verified_hides: Option<&[(Uid, u32, u32)]>,
-    ) -> Result<ViewData, EditError> {
-        let mut view = Self::rebuild_edited_with_layout(
-            self.take.clone(), snapshot, self.plate_devices.clone(), Some(self), before, verified_hides,
-        )?;
-        view.c3d = self.c3d.clone();
-        view.analog_pending = self.analog_pending;
-        view.emg_pending = self.emg_pending;
-        view.analog_generation = self.analog_generation;
-        Ok(view)
-    }
-
-    fn rebuild_edited_with_layout(mut take: Take, snapshot: &DocumentSnapshot, plate_devices: Option<Vec<usize>>,
-        previous: Option<&Self>, before: Option<&DocumentSnapshot>, verified_hides: Option<&[(Uid, u32, u32)]>,
-    ) -> Result<ViewData, EditError> {
-        let input = snapshot.input().ok_or(EditError::NotLoaded)?;
-        // Empty declarations have no TrackChange. Undo may return to the original prefix.
-        if !take.label_groups.is_empty() || snapshot.definition_prefix().is_some() {
-            take.label_groups = snapshot.definition_groups()?;
-        }
-        let mut existing = HashMap::new();
-        for track in std::mem::take(&mut take.trajectories) {
-            if existing.insert(track.uid, track).is_some() { return Err(EditError::DuplicateUid); }
-        }
-        let order = snapshot.track_order();
-        let original: std::collections::HashSet<Uid> = input.tracks.iter().map(|t| t.uid).collect();
-        let mut tracks = Vec::with_capacity(order.len());
-        for &uid in order {
-            let Some(raw) = snapshot.track(&uid) else { continue };
-            let mut trajectory = match existing.remove(&uid) {
-                Some(t) => t,
-                None if original.contains(&uid) => return Err(EditError::UnsupportedLayout),
-                None => {
-                    let (parent_uid, slot, kind, asset_uid) = match raw.label {
-                        None => (Some([0; 16]), Some(0), MarkerKind::Unlabeled, None),
-                        Some(label) => {
-                            let asset = take.assets.iter().any(|a| a.uid == label.parent);
-                            let kind = if asset && label.slot > 0 { MarkerKind::Template } else if asset { MarkerKind::SkeletonExtra } else { MarkerKind::OtherParent };
-                            (Some(label.parent), Some(label.slot), kind, asset.then_some(label.parent))
-                        }
-                    };
-                    Trajectory { uid, name: raw.name.clone(), parent_uid, slot_raw: slot.map(|s| s as u32), slot, kind, asset_uid, frames: Vec::new().into(), xyz: Vec::new().into(), raw16_sha256: String::new(), lenient_membership: false }
-                }
-            };
-            // A definition edit can leave all samples identical, including on undo.
-            let in_group = |parent| take.label_groups.iter().any(|g| g.uid == parent);
-            if trajectory.parent_uid.is_some_and(in_group) || raw.label.is_some_and(|k| in_group(k.parent)) {
-                let (parent, slot, kind) = raw.label.map_or(([0; 16], 0, MarkerKind::Unlabeled),
-                    |key| (key.parent, key.slot, MarkerKind::OtherParent));
-                trajectory.name.clone_from(&raw.name);
-                trajectory.parent_uid = Some(parent);
-                trajectory.slot_raw = Some(slot as u32);
-                trajectory.slot = Some(slot);
-                trajectory.kind = kind;
-            }
-            let known_unchanged = before.is_some_and(|before| {
-                let verified_read = verified_hides.is_some_and(|hides| !hides.iter().any(|hide| hide.0 == uid));
-                (verified_read || previous.is_some_and(|view| view.edit_revision == Some(before.revision())))
-                    && before.track(&uid).is_some_and(|old| Arc::ptr_eq(old, raw))
-            });
-            let same_samples = known_unchanged || (previous.is_some()
-                && trajectory.frames.len() == raw.samples.len()
-                && trajectory.xyz.len() == raw.samples.len()
-                && raw.samples.iter().zip(trajectory.frames.iter().zip(&trajectory.xyz))
-                    .all(|(sample, (&frame, xyz))| sample.frame() == frame
-                        && sample.xyz().map(f32::to_bits) == xyz.map(f32::to_bits)));
-            if !same_samples {
-                let mut same_frames = previous.is_some() && trajectory.frames.len() == raw.samples.len();
-                trajectory.xyz = raw.samples.iter().enumerate().map(|(i, sample)| {
-                    same_frames = same_frames && trajectory.frames[i] == sample.frame();
-                    sample.xyz()
-                }).collect();
-                if !same_frames {
-                    trajectory.frames = raw.samples.iter().map(|s| s.frame()).collect();
-                }
-            }
-            trajectory.raw16_sha256.clear();
-            tracks.push(trajectory);
-        }
-        take.trajectories = tracks;
-        let mut view = ViewData::build_with_previous_markers(take, plate_devices, previous, None, None);
-        view.edit_revision = Some(snapshot.revision());
-        Ok(view)
-    }
 
     /// What `AnalogPart::prepare` needs from this view data (small: plate corners and the
     /// frame range), so stage 2 can be prepared on another thread.
@@ -1232,6 +1135,13 @@ impl ViewData {
             .filter(|m| kind.map_or(true, |k| m.kind == k) && m.present(frame))
             .count()
     }
+}
+
+/// First-points facts of a saved `.takm` from its catalog alone; no member read.
+pub fn first_points_facts(path: &std::path::Path) -> Option<crate::takm::FirstPoints> {
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    crate::takm::v2::Archive::open(&file, len).ok()?.first_points_facts().ok().flatten()
 }
 
 #[cfg(test)]

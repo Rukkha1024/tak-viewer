@@ -4,7 +4,7 @@ use crate::tak::{channels, metadata, nodes, Uid};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
 const BLOCK: usize = 512;
 pub(crate) const MAX_LOGICAL: usize = 1 << 30;
@@ -67,7 +67,7 @@ fn zstd(kind: &'static str, name: &'static str, codec: &'static str, raw: &[u8])
     })
 }
 
-fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+pub(super) fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let size = 8 + bytes.len();
     if out.len().saturating_add(size) > MAX_LOGICAL {
         return err("TAKM expanded member exceeds the size limit");
@@ -128,6 +128,24 @@ struct Hybrid<'a> {
     meta: &'a [u8],
     channels: &'a [u8],
     records: Vec<Record<'a>>,
+}
+
+/// Expanded compact-profile ingredients built from the logical body.
+pub(crate) struct CompactParts {
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) presence: Vec<u8>,
+    pub(crate) recovery: Vec<u8>,
+    pub(crate) channels: Vec<Vec<u32>>,
+}
+
+impl CompactParts {
+    pub(crate) fn layout(&self) -> Result<super::compact::Layout> {
+        super::compact::Layout::parse(&self.manifest, &self.presence)
+    }
+
+    pub(crate) fn present(&self) -> Result<super::compact::State> {
+        self.layout()?.present(&self.channels)
+    }
 }
 
 impl<'a> Hybrid<'a> {
@@ -243,7 +261,7 @@ impl<'a> Hybrid<'a> {
         })
     }
 
-    fn encode(&self, logical: &Logical<'a>, devices: Option<DeviceParts>) -> Result<Vec<Member>> {
+    fn compact_parts(&self, logical: &Logical<'a>) -> Result<CompactParts> {
         let info = serde_json::to_vec(&json!({
             "start": self.start, "stop": self.stop, "first": self.first, "preview_stride": PREVIEW_STRIDE,
             "records": self.records.iter().map(|r| json!([r.width, r.count, r.role.name(), r.marker])).collect::<Vec<_>>(),
@@ -257,9 +275,8 @@ impl<'a> Hybrid<'a> {
             &self.channels[..10],
             &headers,
         ])?;
-        let spatial = || self.records.iter().filter(|r| r.role == Role::Spatial);
         let mut presence = Vec::new();
-        for record in spatial() {
+        for record in self.records.iter().filter(|r| r.role == Role::Spatial) {
             let mut runs = Vec::new();
             let mut start = 0u32;
             let mut count = 0u32;
@@ -281,14 +298,54 @@ impl<'a> Hybrid<'a> {
             put_run(&mut runs, start, count);
             put_blob(&mut presence, &runs)?;
         }
+        let channels = self
+            .records
+            .iter()
+            .map(|r| {
+                r.raw
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect::<Vec<u32>>()
+            })
+            .collect();
+        let mut ordered: Vec<_> = logical.index.streams.iter().collect();
+        ordered.sort_by_key(|s| s.offset);
+        let mut cursor = HEADER_LEN as usize;
+        let mut gaps = Vec::new();
+        for stream in ordered {
+            let gap = logical
+                .raw
+                .get(cursor..stream.offset as usize)
+                .ok_or_else(|| TakError("Overlapping logical TAKM streams".into()))?;
+            put_blob(&mut gaps, gap)?;
+            cursor = (stream.offset + stream.size) as usize;
+        }
+        put_blob(&mut gaps, &logical.raw[cursor..logical.table_at])?;
+        let mut recovery = blobs([
+            &logical.raw[..HEADER_LEN as usize],
+            &logical.raw[logical.table_at..logical.table_end],
+            &logical.raw[logical.table_end..],
+            gaps.as_slice(),
+        ])?;
+        for (i, stream) in logical.index.streams.iter().enumerate() {
+            if !self.stream_ids.contains(&i) {
+                put_blob(&mut recovery, logical.stream(stream))?;
+            }
+        }
+        Ok(CompactParts { manifest, presence, recovery, channels })
+    }
+
+    fn encode(&self, logical: &Logical<'a>, devices: Option<DeviceParts>) -> Result<Vec<Member>> {
+        let parts = self.compact_parts(logical)?;
+        let spatial = || self.records.iter().filter(|r| r.role == Role::Spatial);
         let first_frame = self.first as u32;
         let is_first = |frame| frame == first_frame;
         let is_preview = |frame| {
             !is_first(frame) && frame % PREVIEW_STRIDE == self.start as u32 % PREVIEW_STRIDE
         };
         let mut members = vec![
-            zstd("manifest", "manifest.bin.zst", "zstd", &manifest)?,
-            zstd("presence", "presence.bin.zst", "zstd", &presence)?,
+            zstd("manifest", "manifest.bin.zst", "zstd", &parts.manifest)?,
+            zstd("presence", "presence.bin.zst", "zstd", &parts.presence)?,
         ];
         for (kind, name, select) in [
             (
@@ -314,33 +371,92 @@ impl<'a> Hybrid<'a> {
             members.push(pco("analog", "analog.pco.parts",
                 self.records.iter().filter(|r| r.role == Role::Analog), |_| true, true)?);
         }
-        let mut ordered: Vec<_> = logical.index.streams.iter().collect();
-        ordered.sort_by_key(|s| s.offset);
-        let mut cursor = HEADER_LEN as usize;
-        let mut gaps = Vec::new();
-        for stream in ordered {
-            let gap = logical
-                .raw
-                .get(cursor..stream.offset as usize)
-                .ok_or_else(|| TakError("Overlapping logical TAKM streams".into()))?;
-            put_blob(&mut gaps, gap)?;
-            cursor = (stream.offset + stream.size) as usize;
-        }
-        put_blob(&mut gaps, &logical.raw[cursor..logical.table_at])?;
-        let mut recovery = blobs([
-            &logical.raw[..HEADER_LEN as usize],
-            &logical.raw[logical.table_at..logical.table_end],
-            &logical.raw[logical.table_end..],
-            gaps.as_slice(),
-        ])?;
-        for (i, stream) in logical.index.streams.iter().enumerate() {
-            if !self.stream_ids.contains(&i) {
-                put_blob(&mut recovery, logical.stream(stream))?;
-            }
-        }
-        members.push(zstd("recovery", "recovery.bin.zst", "zstd", &recovery)?);
+        members.push(zstd("recovery", "recovery.bin.zst", "zstd", &parts.recovery)?);
         Ok(members)
     }
+}
+
+pub(crate) fn compact_parts(fixed: &[u8]) -> Result<CompactParts> {
+    let logical = Logical::parse(fixed)?;
+    let hybrid = Hybrid::parse(&logical)?;
+    hybrid.compact_parts(&logical)
+}
+
+/// Physical compact tail: the base comments member and the two end blocks.
+pub(crate) fn compact_tail(tail: &[u8]) -> Result<Vec<u8>> {
+    check_append_size(0, tail.len())?;
+    let mut out = Vec::new();
+    member(&mut out, "comments.csv", tail)?;
+    out.extend_from_slice(&END);
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    Ordinary,
+    Compact,
+}
+
+pub(crate) struct Converted {
+    pub(crate) written: Written,
+    pub(crate) form: Form,
+}
+
+/// Conversion writes the compact profile only when the take fits the hybrid
+/// layout, has no zero-UID marker, and the complete file is smaller than the
+/// ordinary archive. A compact file that fails the reader's own check is
+/// replaced by the ordinary archive.
+pub(crate) fn write_conversion(out: &mut std::fs::File, fixed: &[u8], tail: &[u8]) -> Result<Converted> {
+    write_conversion_with(out, fixed, tail, |file, len| {
+        super::validate_v2_write(file, len, fixed, tail)?;
+        super::validate_compact_conversion(file, len, fixed)
+    })
+}
+
+fn write_conversion_with(
+    out: &mut std::fs::File,
+    fixed: &[u8],
+    tail: &[u8],
+    check: impl Fn(&std::fs::File, u64) -> Result<()>,
+) -> Result<Converted> {
+    let ordinary = archive(out, fixed, tail)?;
+    let compact = (|| -> Result<Option<super::compact::Encoded>> {
+        let parts = compact_parts(fixed)?;
+        if parts.layout()?.storage_only() {
+            return Ok(None);
+        }
+        let first = parts.present()?;
+        let tail = compact_tail(tail)?;
+        let doc = super::compact::Document {
+            manifest: parts.manifest,
+            presence: parts.presence,
+            recovery: parts.recovery,
+            channels: parts.channels,
+            tail,
+            first,
+            origin: super::compact::Origin::Imported,
+        };
+        super::compact::encode_with(&doc, &super::compact::Reuse::default()).map(Some)
+    })();
+    if let Ok(Some(encoded)) = compact {
+        if (encoded.bytes.len() as u64) < ordinary.size {
+            let size = encoded.bytes.len() as u64;
+            out.set_len(0)?;
+            out.seek(SeekFrom::Start(0))?;
+            out.write_all(&encoded.bytes)?;
+            if check(&*out, size).is_ok() {
+                return Ok(Converted {
+                    written: Written { size, fixed_identity: encoded.fixed_identity },
+                    form: Form::Compact,
+                });
+            }
+            out.set_len(0)?;
+            out.seek(SeekFrom::Start(0))?;
+            let ordinary = archive(out, fixed, tail)?;
+            return Ok(Converted { written: ordinary, form: Form::Ordinary });
+        }
+    }
+    Ok(Converted { written: ordinary, form: Form::Ordinary })
 }
 
 fn word(row: &[u8], lane: usize) -> u32 {
@@ -415,11 +531,11 @@ fn padded(size: usize) -> usize {
     size.next_multiple_of(BLOCK)
 }
 
-fn span(size: usize) -> usize {
+pub(super) fn span(size: usize) -> usize {
     BLOCK + padded(size)
 }
 
-fn member(out: &mut impl Write, name: &str, data: &[u8]) -> Result<()> {
+pub(super) fn member(out: &mut impl Write, name: &str, data: &[u8]) -> Result<()> {
     let mut header = tar::Header::new_ustar();
     header.set_path(name)?;
     header.set_mode(0o644);
@@ -939,5 +1055,31 @@ mod tests {
             assert_eq!(exact, channels, "take {n}");
             assert_eq!(archive.restore_logical().unwrap(), fixed, "take {n}");
         }
+    }
+
+    #[test]
+    fn conversion_falls_back_to_ordinary_when_compact_check_fails() {
+        let dir = TempDir::new("takm2_conversion_fallback");
+        let raw = legacy(&v2::compact_pair_take(30));
+        let (fixed, tail) = takm::v2_input(&raw).unwrap();
+        let create = |path: &Path| {
+            fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).unwrap()
+        };
+        let compact_path = dir.join("compact.takm");
+        let mut compact_out = create(&compact_path);
+        let compact = write_conversion(&mut compact_out, fixed, tail).unwrap();
+        assert_eq!(compact.form, Form::Compact);
+        let path = dir.join("fallback.takm");
+        let mut out = create(&path);
+        let converted = write_conversion_with(&mut out, fixed, tail, |_, _| err("injected check failure")).unwrap();
+        assert_eq!(converted.form, Form::Ordinary);
+        assert_eq!(converted.written.size, fs::metadata(&path).unwrap().len());
+        let file = fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = v2::Archive::open(&file, len).unwrap();
+        assert!(!v2::is_compact_catalog(archive.catalog_bytes()), "ordinary form");
+        takm::validate_v2_write(&file, len, fixed, tail).unwrap();
+        assert_eq!(archive.restore().unwrap(), fixed);
+        assert_eq!(archive.journal().unwrap().bytes, tail);
     }
 }

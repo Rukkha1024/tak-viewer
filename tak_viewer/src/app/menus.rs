@@ -82,7 +82,7 @@ impl TakViewerApp {
     pub(super) fn menu_bar(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::side_top_panel(&ctx.style()).fill(theme::MENU_BG);
         egui::TopBottomPanel::top("menu").frame(frame).show(ctx, |ui| {
-            if self.dirty_prompt.is_some() { ui.disable(); }
+            if self.asking() { ui.disable(); }
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     crate::model::action_source::PanelDraw::menu(ctx, "File");
@@ -373,7 +373,7 @@ impl TakViewerApp {
         let mut show_warnings = false;
         let mut open_comments = None;
         let footer = egui::TopBottomPanel::bottom("status").exact_height(STATUS_H).frame(frame).show(ctx, |ui| {
-            if self.dirty_prompt.is_some() { ui.disable(); }
+            if self.asking() { ui.disable(); }
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 let text = |s: String| RichText::new(s).size(12.0).color(theme::STATUS_TEXT);

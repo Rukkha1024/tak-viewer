@@ -23,7 +23,7 @@ pub const OUTPUT_PATH: crate::cli_args::OutputPath = crate::cli_args::OutputPath
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -39,11 +39,14 @@ use crate::tak::{err, in_repo_input, is_take_path, repo_root, Result, Take, TakE
 
 pub mod actions;
 pub mod convert_folder;
+pub mod update;
 pub mod v2;
 
 pub mod verify;
+pub use update::{update_form, UpdateOutcome, UpdateRefusal};
 
 pub(crate) mod progress;
+pub(crate) mod compact;
 
 /// First 8 bytes. The first `.takm` (markers only, removed in v0.4.0) began `TAKM\r\n\x1a\n`.
 pub const MAGIC: [u8; 8] = *b"TAKM-2\r\n";
@@ -97,6 +100,31 @@ pub struct Source {
     pub name: String,
     pub size: u64,
     pub sha256: String,
+}
+
+/// Origin stored in a compact first-points member and catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FirstPointsOrigin {
+    Recorded = 1,
+    Imported = 2,
+}
+
+impl FirstPointsOrigin {
+    pub fn from_byte(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Recorded),
+            2 => Some(Self::Imported),
+            _ => None,
+        }
+    }
+}
+
+/// First-points facts read from the compact catalog without reading the member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstPoints {
+    pub origin: FirstPointsOrigin,
+    pub bytes: usize,
 }
 
 /// Header + stream table of a `.takm`.
@@ -322,6 +350,47 @@ pub fn is_packed_archive(file: &File, len: u64) -> Result<bool> {
     v2::is_archive(file, len)
 }
 
+/// Read and fully verify compact first points as reconstruct input with their origin.
+pub fn first_points(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<(crate::edit::ReconstructInput, FirstPointsOrigin)>> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return err("first points read cancelled");
+    }
+    if !is_takm_path(path) {
+        return Ok(None);
+    }
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if !v2::is_archive(&file, len)? {
+        return Ok(None);
+    }
+    let archive = v2::Archive::open(&file, len)?;
+    let Some((first, origin)) = archive.compact_first_points(cancel)? else {
+        return Ok(None);
+    };
+    let tracks = first
+        .tracks
+        .into_iter()
+        .map(|track| crate::edit::ReconstructTrack {
+            number: track.number.map(|number| number.to_string()),
+            uid: track.uid,
+            frames: track.frames,
+            positions: track.xyz,
+        })
+        .collect();
+    Ok(Some((
+        crate::edit::ReconstructInput {
+            first_frame: first.start,
+            last_frame: first.stop,
+            frame_rate: Some(first.rate),
+            tracks,
+        },
+        origin,
+    )))
+}
+
 /// Full read: the same `Take` as `tak::read_take` of the source TAK (path and `file_size` are
 /// the `.takm`'s). Later streams of the same name win, as in the TAK read.
 pub fn read_take(path: &Path) -> Result<Take> {
@@ -383,6 +452,30 @@ pub(crate) fn validate_v2_write(file: &File, len: u64, fixed: &[u8], tail: &[u8]
     let (got_fixed, got_tail, _) = restore_for_write(file, len)?;
     if got_fixed != fixed || got_tail != tail {
         return err("TAKM archive cannot reproduce its logical bytes");
+    }
+    let archive = v2::Archive::open(file, len)?;
+    if let Some((data, _origin)) = archive.compact_first_points_packed()? {
+        let present = v2_write::compact_parts(fixed)?.present()?;
+        compact::decode_first(&data, &present)?;
+    }
+    Ok(())
+}
+
+/// Conversion first points are the identity of the saved state, imported.
+fn validate_compact_conversion(file: &File, len: u64, fixed: &[u8]) -> Result<()> {
+    let archive = v2::Archive::open(file, len)?;
+    let Some((data, origin)) = archive.compact_first_points_packed()? else {
+        return err("expected compact archive");
+    };
+    if origin != FirstPointsOrigin::Imported {
+        return err("conversion first points origin");
+    }
+    let present = v2_write::compact_parts(fixed)?.present()?;
+    let first = compact::decode_first(&data, &present)?;
+    if data.get(72..104) != data.get(104..136)
+        || compact::fingerprint(&first)? != compact::fingerprint(&present)?
+    {
+        return err("conversion first points not identity");
     }
     Ok(())
 }
@@ -670,7 +763,7 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
         let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         comments::iso_time(comments::civil_from_unix(secs), 0)
     };
-    let file = OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)
         .map_err(|e| format!("임시 파일을 만들지 못했어요: {e}"))?;
     let written = (|| -> std::result::Result<u64, String> {
         if c3d {
@@ -678,8 +771,7 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
             if sha256_hex(&image) != source.sha256 { return Err("읽는 동안 C3D가 바뀌었어요.".into()); }
             crate::c3d::decode(tak, image.clone()).map_err(|e| e.to_string())?;
             let motion = Motion { source, image, progress: None, tail: comments::header_line().as_bytes().to_vec() };
-            let mut out_file = file;
-            let written = motion.write_checked(&mut out_file).map_err(|e| e.to_string())?;
+            let written = motion.write_checked(&mut file).map_err(|e| e.to_string())?;
             if file_stamp::at(tak).ok() != Some(before) { return Err("읽는 동안 C3D가 바뀌었어요.".into()); }
             return Ok(written.size);
         }
@@ -691,12 +783,14 @@ pub fn convert(tak: &Path, out_dir: Option<&Path>) -> std::result::Result<Conver
             logical.extend_from_slice(comments::encode(e).as_bytes());
         }
         let (fixed, tail) = v2_input(&logical).map_err(|e| e.to_string())?;
-        let mut w = BufWriter::with_capacity(4 << 20, file);
-        let size = v2_write::archive(&mut w, fixed, tail)
-            .map_err(|e| format!("TAKM을 만들지 못했어요: {e}"))?.size;
-        let file = w.into_inner().map_err(|e| format!("쓰지 못했어요: {e}"))?;
+        let converted = v2_write::write_conversion(&mut file, fixed, tail)
+            .map_err(|e| format!("TAKM을 만들지 못했어요: {e}"))?;
+        let size = converted.written.size;
         file.sync_all().map_err(|e| format!("쓰지 못했어요: {e}"))?;
         validate_v2_write(&file, size, fixed, tail).map_err(|e| e.to_string())?;
+        if converted.form == v2_write::Form::Compact {
+            validate_compact_conversion(&file, size, fixed).map_err(|e| e.to_string())?;
+        }
         if file_stamp::at(tak).ok() != Some(before) {
             return Err("읽는 동안 TAK가 바뀌었어요".into());
         }
@@ -1700,5 +1794,37 @@ mod tests {
         });
         println!("asked {asked}, odd {odd:?}");
         assert!(odd.is_empty(), "{odd:?}");
+    }
+
+    #[test]
+    fn compact_comment_append_failure_keeps_fixed_prefix_and_retry_repairs() {
+        let dir = TempDir::new("compact_append_failure");
+        let path = dir.0.join("compact.takm");
+        std::fs::write(&path, crate::takm::v2::compact_pair_archive(30)).unwrap();
+        let fixed = fixed_len(&path).unwrap() as usize;
+        let before = std::fs::read(&path).unwrap()[..fixed].to_vec();
+        let mut item = event(21, "compact, \"retry\"");
+        item.operation = Some("compact-retry".into());
+        EDIT_FAILURE.set(1);
+        assert!(append_events(&path, std::slice::from_ref(&item)).is_err());
+        EDIT_FAILURE.set(0);
+        assert_eq!(std::fs::read(&path).unwrap()[..fixed], before);
+        assert!(read_comments(&path).unwrap().events.is_empty());
+        append_events(&path, std::slice::from_ref(&item)).unwrap();
+        append_events(&path, std::slice::from_ref(&item)).unwrap();
+        assert_eq!(read_comments(&path).unwrap().events, [item]);
+        assert_eq!(std::fs::read(&path).unwrap()[..fixed], before);
+        verify_fixed(&path).unwrap();
+        // A failure before sync leaves the complete member; retry deduplicates it.
+        let mut item = event(22, "before sync");
+        item.operation = Some("compact-sync".into());
+        EDIT_FAILURE.set(2);
+        let _ = append_events(&path, std::slice::from_ref(&item));
+        EDIT_FAILURE.set(0);
+        assert_eq!(std::fs::read(&path).unwrap()[..fixed], before);
+        append_events(&path, std::slice::from_ref(&item)).unwrap();
+        assert_eq!(read_comments(&path).unwrap().events.iter().filter(|e| e.id == 22).count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap()[..fixed], before);
+        verify_fixed(&path).unwrap();
     }
 }

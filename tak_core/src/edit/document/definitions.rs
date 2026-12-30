@@ -71,8 +71,8 @@ impl DocumentSnapshot {
     /// same table writer as existing groups. Serialization owns both stream counts.
     pub(crate) fn with_empty_group(&self, uid: Uid, name: &str) -> Result<(Self, Arc<[u8]>), EditError> {
         validate_additional_set_name(&self.definition_groups()?, name)?;
-        let input = self.input().ok_or(EditError::NotLoaded)?;
-        let prefix = self.definition_prefix().unwrap_or(&input.nodes_prefix);
+        self.input().ok_or(EditError::NotLoaded)?;
+        let prefix = self.definition_prefix().unwrap_or(self.base_nodes_prefix());
         let mut bytes = prefix.to_vec();
         bytes.extend(b"\x0a\x00LabelGroup");
         let properties = serde_json::json!({"properties":[{"name":"NodeName","value":name}]}).to_string();
@@ -103,14 +103,14 @@ impl DocumentSnapshot {
 
     /// Worker only. Original input stays intact for creation proofs and undo.
     pub fn definition_groups(&self) -> Result<Vec<LabelGroup>, EditError> {
-        let input = self.input().ok_or(EditError::NotLoaded)?;
-        nodes::label_groups(self.definition_prefix().unwrap_or(&input.nodes_prefix))
+        self.input().ok_or(EditError::NotLoaded)?;
+        nodes::label_groups(self.definition_prefix().unwrap_or(self.base_nodes_prefix()))
             .map_err(|_| EditError::UnsupportedLayout)
     }
 
     fn definition_table(&self, parent: Uid) -> Result<(&[u8], LabelGroup, std::ops::Range<usize>), EditError> {
-        let input = self.input().ok_or(EditError::NotLoaded)?;
-        let prefix = self.definition_prefix().unwrap_or(&input.nodes_prefix);
+        self.input().ok_or(EditError::NotLoaded)?;
+        let prefix = self.definition_prefix().unwrap_or(self.base_nodes_prefix());
         let invalid = EditError::UnsupportedLayout;
         if nodes::skeleton_asset_set(prefix)
             .map_err(|_| invalid.clone())?

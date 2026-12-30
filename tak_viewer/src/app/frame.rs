@@ -79,7 +79,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
             Pane::Selected => "선택 마커",
             _ => tab.title(),
         },Some(if let Pane::View(k)=*tab{usize::from(k)}else{app.active}));
-        if app.dirty_prompt.is_some() { ui.disable(); }
+        if app.asking() { ui.disable(); }
         let key_target = match *tab {
             Pane::View(slot) => key_focus::Target::Markers(usize::from(slot)),
             Pane::Graph => key_focus::Target::GraphTools(app.active),
@@ -372,10 +372,10 @@ impl TakViewerApp {
             _ => key_focus::Target::Blocked,
         };
         let hotkey_open = self.hotkey_window.open;
-        if hotkey_open && self.dirty_prompt.is_none() {
+        if hotkey_open && !self.asking() {
             self.hotkey_window.read_keys(ctx);
         }
-        key_focus::begin_frame(ctx, hotkey_open || self.capture.is_some() || self.dirty_prompt.is_some()
+        key_focus::begin_frame(ctx, hotkey_open || self.capture.is_some() || self.asking()
             || self.hold.is_some() || self.comment_edit.is_some() || self.typing(ctx) || self.layout_strip.is_renaming()
             || self.c3d_window.is_some() || self.scene_marker_menu.is_open(), initial_focus);
         if ctx.input(|i| i.pointer.any_pressed()) {
@@ -398,7 +398,7 @@ impl TakViewerApp {
             || !self.desktop_hover.paths.is_empty() || self.desktop_hover.position.is_some() {
             self.with_source(ActionSource::user(By::Mouse, Some(Via::FileDrop)), |app| app.read_desktop_drop(ctx));
         }
-        let global_keys = !hotkey_open && !self.typing(ctx) && self.dirty_prompt.is_none() && self.hold.is_none() && self.comment_edit.is_none()
+        let global_keys = !hotkey_open && !self.typing(ctx) && !self.asking() && self.hold.is_none() && self.comment_edit.is_none()
             && self.capture.is_none() && !self.scene_marker_menu.is_open()
             && !crate::ui::explorer::menu::is_open(ctx)
             && !ctx.input(|input| input.key_down(Key::M)) && !ctx.memory(|m| m.any_popup_open());
@@ -545,6 +545,7 @@ impl TakViewerApp {
         self.settle_cell_focus(ctx, false);
         self.refresh_graph_start();
         self.dirty_dialog(ctx);
+        self.reconstruct_dialog(ctx);
 
         self.give_escape(ctx);
         self.menu_bar(ctx);
@@ -585,7 +586,7 @@ impl TakViewerApp {
         let dock_before = strip_drop.and(self.dock_drag).map(|pane| (pane, self.dock.clone()));
         let mut dock_state = self.dock.clone();
         let style = dock::style(&ctx.style());
-        let dock_enabled = self.dirty_prompt.is_none();
+        let dock_enabled = !self.asking();
         let shown = dock::shown_tabs(&dock_state);
         let mut tabs = Tabs { title_family: theme::title_family(ctx), app: self, ssh_actions: Vec::new(), action: None, ws_action: None, pressed_view: None, closed_view: None, open, lone, tags: Default::default(), shown, order, ed_action: None, anatomy: None };
         let area = egui::CentralPanel::default()
@@ -666,7 +667,7 @@ impl TakViewerApp {
                     key_focus::region(ui, rect, key_focus::Target::Blocked);
                     let rename_shortcut = key_focus::target(ctx) != key_focus::Target::Workspace
                         && !ctx.input(|i| i.pointer.any_pressed()) && !crate::ui::explorer::menu::is_open(ctx);
-                    ui.add_enabled_ui(self.dirty_prompt.is_none(), |ui|
+                    ui.add_enabled_ui(!self.asking(), |ui|
                         self.layout_strip.show_sourced(ui, &self.layout_tabs, rename_shortcut)).inner
                 }).inner;
             for (action, source) in actions { self.with_source(source, |app| app.layout_strip_action(ctx, action)); }
@@ -675,7 +676,7 @@ impl TakViewerApp {
         }
         // A click on a view's tab or inside a view makes it the active one.
         let focused = self.dock.find_active_focused().map(|(_, t)| *t);
-        if self.dirty_prompt.is_none() && focused != self.focused_tab {
+        if !self.asking() && focused != self.focused_tab {
             self.focused_tab = focused;
             if let Some(Pane::View(k)) = focused {
                 let source = self.action_log.tab_source.filter(|(view, _)| *view == k).map(|(_, source)| source)
@@ -684,7 +685,7 @@ impl TakViewerApp {
                 self.with_source(source, |app| app.activate(usize::from(k)));
             }
         }
-        if let Some(k) = pressed_view.filter(|_| self.dirty_prompt.is_none()) {
+        if let Some(k) = pressed_view.filter(|_| !self.asking()) {
             if k != self.active {
                 self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)).scene(ctx, true), |app| app.activate(k));
             }
@@ -713,14 +714,14 @@ impl TakViewerApp {
         if self.type_strip.as_ref().and_then(|s| s.note.as_ref()).is_some_and(|n| n.store) {
             self.finish_strip_note(ctx);
         }
-        let deck_action = self.deck_action.take().filter(|_| self.dirty_prompt.is_none());
+        let deck_action = self.deck_action.take().filter(|_| !self.asking());
         match deck_action {
             Some((slot, DeckAction::MakeComment, source)) => self.with_source(source, |app| app.make_comment(ctx, slot)),
             Some((slot, DeckAction::DeleteComment(id), source)) => self.with_source(source, |app| app.delete_comment(ctx, slot, id)),
             Some((_, DeckAction::GotoComment(_), _)) | None => {}
         }
         self.apply(action, now);
-        if let Some((slot, uid)) = self.marker_click.take().filter(|_| self.dirty_prompt.is_none()) { self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)).scene(ctx, false), |app| app.label_sample(ctx, slot, uid)); }
+        if let Some((slot, uid)) = self.marker_click.take().filter(|_| !self.asking()) { self.with_source(ActionSource::user(By::Mouse, Some(Via::Scene)).scene(ctx, false), |app| app.label_sample(ctx, slot, uid)); }
         self.apply_scene_marker_menu(ctx);
         if let Some((source, a)) = ws_action {
             self.with_source(source, |app| app.explorer_action(ctx, a));
@@ -791,7 +792,7 @@ impl TakViewerApp {
         self.log_frame_end(ctx);
         // Record Restart on the clicked tab before exit checks can reveal a hidden edit.
         if let Some(button) = restart {
-            if self.dirty_prompt.is_some() {
+            if self.asking() {
                 self.updater.cancel_restart();
             } else {
                 self.with_source(widget_source(&button, Via::Button), |app| app.request_exit(ctx));

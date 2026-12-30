@@ -13,16 +13,21 @@ pub mod fill;
 pub mod label;
 #[doc(hidden)]
 pub mod pattern;
+pub mod reconstruct;
 pub mod save;
 pub mod smooth;
 
 pub use document::{
     validate_additional_name, validate_additional_set_name, validate_new_marker_name,
     AffectedFrames, DeclaredLabel, DefinitionEdit, DocumentId, DocumentInput, DocumentSnapshot, EditDocument,
-    EditError, EditPatch, EditResult, EditSelection, LabelKey, PreparedInput, RawSample, RawTrack, RecordBytes,
+    EditError, EditPatch, EditResult, EditSelection, LabelKey, MarkerBase, PreparedInput, RawSample, RawTrack, RecordBytes,
     Revision, StreamRef, TrackChange, LeftOut, left_out_text,
 };
 pub(crate) use document::changed_text;
+pub use reconstruct::{
+    read_reconstruct_input, reconstruct, reconstruct_with_selection, ReconstructInput, ReconstructOutcome,
+    ReconstructRefusal, ReconstructTrack,
+};
 pub use source_check::NativeContentCheck;
 pub use words::{edit_reason, SOURCE_CHANGED};
 

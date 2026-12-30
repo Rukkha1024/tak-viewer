@@ -49,6 +49,8 @@ enum Profile {
     #[default]
     Hybrid,
     OpaqueV1,
+    #[serde(rename = "hybrid-compact-fp-v1")]
+    HybridCompactFpV1,
     #[serde(rename = "c3d-v1")]
     C3d,
 }
@@ -84,7 +86,7 @@ enum Parts {
 struct Descriptor(String, String, usize, String);
 
 #[derive(Deserialize)]
-struct Catalog {
+struct LegacyCatalog {
     takm: u32,
     #[serde(default)]
     profile: Profile,
@@ -95,7 +97,7 @@ struct Catalog {
     tar_comment_size: Option<u64>,
 }
 
-impl Catalog {
+impl LegacyCatalog {
     fn parse(raw: &[u8]) -> Result<Self> {
         if raw.len() > CATALOG_LIMIT {
             return err("TAKM2 catalog is too large");
@@ -144,26 +146,143 @@ impl Catalog {
         }
     }
 
+}
+
+pub(crate) type MemberInput<'a> = dyn FnMut(&str) -> Result<Vec<u8>> + 'a;
+
+/// Descriptor facts shared by legacy and compact catalogs.
+#[derive(Clone, Copy)]
+struct PartInfo<'a> {
+    name: &'a str,
+    expanded: usize,
+    packed: Option<usize>,
+    digest: &'a str,
+}
+
+struct Catalog {
+    profile: Profile,
+    legacy: Option<LegacyCatalog>,
+    compact: Option<compact::Catalog>,
+}
+
+impl Catalog {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        if raw.len() > CATALOG_LIMIT {
+            return err("TAKM2 catalog is too large");
+        }
+        match LegacyCatalog::parse(raw) {
+            Ok(legacy) => Ok(Self {
+                profile: legacy.profile,
+                legacy: Some(legacy),
+                compact: None,
+            }),
+            Err(legacy_error) => {
+                let named = raw
+                    .windows(compact::PROFILE.len())
+                    .any(|window| window == compact::PROFILE.as_bytes());
+                if !named {
+                    return Err(legacy_error);
+                }
+                let compact = compact::parse_catalog(raw)?;
+                Ok(Self {
+                    profile: Profile::HybridCompactFpV1,
+                    legacy: None,
+                    compact: Some(compact),
+                })
+            }
+        }
+    }
+
+    fn is_compact(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    fn source(&self) -> Option<&super::Source> {
+        self.legacy.as_ref().and_then(|legacy| legacy.source.as_ref())
+    }
+
+    fn progress(&self) -> Option<i64> {
+        self.legacy.as_ref().and_then(|legacy| legacy.progress)
+    }
+
+    fn tar_comment_header(&self) -> Option<&str> {
+        match (&self.legacy, &self.compact) {
+            (Some(legacy), _) => legacy.tar_comment_header.as_deref(),
+            (_, Some(compact)) => Some(compact.tar_comment_header.as_str()),
+            _ => None,
+        }
+    }
+
+    fn tar_comment_size(&self) -> Option<u64> {
+        match (&self.legacy, &self.compact) {
+            (Some(legacy), _) => legacy.tar_comment_size,
+            (_, Some(compact)) => Some(compact.tar_comment_size as u64),
+            _ => None,
+        }
+    }
+
+    fn first_points(&self) -> Option<(u8, usize)> {
+        self.compact.as_ref().map(|compact| {
+            (compact.first_points_origin, compact.parts.first_points.1)
+        })
+    }
+
+    fn parts(&self) -> [Option<PartInfo<'_>>; 9] {
+        if let Some(compact) = &self.compact {
+            let p = &compact.parts;
+            [
+                Some(PartInfo { name: compact::KEYS[0], expanded: p.manifest.2, packed: Some(p.manifest.1), digest: &p.manifest.3 }),
+                Some(PartInfo { name: compact::KEYS[1], expanded: p.presence.2, packed: Some(p.presence.1), digest: &p.presence.3 }),
+                Some(PartInfo { name: compact::KEYS[2], expanded: p.first.2, packed: Some(p.first.1), digest: &p.first.3 }),
+                Some(PartInfo { name: compact::KEYS[3], expanded: p.preview.2, packed: Some(p.preview.1), digest: &p.preview.3 }),
+                Some(PartInfo { name: compact::KEYS[4], expanded: p.exact.2, packed: Some(p.exact.1), digest: &p.exact.3 }),
+                Some(PartInfo { name: compact::KEYS[5], expanded: p.plates.2, packed: Some(p.plates.1), digest: &p.plates.3 }),
+                Some(PartInfo { name: compact::KEYS[6], expanded: p.analog.2, packed: Some(p.analog.1), digest: &p.analog.3 }),
+                Some(PartInfo { name: compact::KEYS[7], expanded: p.recovery.2, packed: Some(p.recovery.1), digest: &p.recovery.3 }),
+                Some(PartInfo { name: compact::KEYS[8], expanded: p.first_points.2, packed: Some(p.first_points.1), digest: &p.first_points.3 }),
+            ]
+        } else {
+            let legacy = self.legacy.as_ref().expect("catalog kind");
+            let mut out = [None; 9];
+            for (i, part) in legacy.parts().into_iter().enumerate() {
+                if let Some(d) = part {
+                    out[i] = Some(PartInfo {
+                        name: &d.0,
+                        expanded: d.2,
+                        packed: None,
+                        digest: &d.3,
+                    });
+                }
+            }
+            out
+        }
+    }
+
     fn part(
         &self,
         index: usize,
         limits: Limits,
         member: &mut MemberInput<'_>,
     ) -> Result<(Vec<u8>, usize)> {
-        let Some(Descriptor(name, _, expanded, digest)) = self.parts()[index] else {
+        let Some(info) = self.parts()[index] else {
             return err("Missing TAKM2 part");
         };
-        if *expanded > limits.expanded {
+        if info.expanded > limits.expanded {
             return err("TAKM2 member exceeds expanded byte limit");
         }
-        let data = member(name)?;
+        let data = member(info.name)?;
         if data.len() > limits.packed {
             return err("TAKM2 member exceeds packed byte limit");
         }
-        if sha256_hex(&data) != *digest {
-            return err(format!("TAKM2 packed SHA-256 mismatch ({name})"));
+        if let Some(packed) = info.packed {
+            if data.len() != packed {
+                return err("Wrong packed TAKM2 member length");
+            }
         }
-        Ok((data, *expanded))
+        if sha256_hex(&data) != info.digest {
+            return err(format!("TAKM2 packed SHA-256 mismatch ({})", info.name));
+        }
+        Ok((data, info.expanded))
     }
 
     fn expanded(
@@ -176,8 +295,6 @@ impl Catalog {
         expand_zstd(&data, size)
     }
 }
-
-type MemberInput<'a> = dyn FnMut(&str) -> Result<Vec<u8>> + 'a;
 
 fn invalid(error: impl std::fmt::Display) -> TakError {
     TakError(format!("Invalid TAKM2 data: {error}"))
@@ -219,7 +336,7 @@ fn expand_zstd(packed: &[u8], size: usize) -> Result<Vec<u8>> {
     })
 }
 
-fn decode_pco<T: pco::data_types::Number + Default + Clone>(
+pub(super) fn decode_pco<T: pco::data_types::Number + Default + Clone>(
     src: &[u8],
     count: usize,
 ) -> Result<Vec<T>> {
@@ -256,7 +373,7 @@ fn decode_pco<T: pco::data_types::Number + Default + Clone>(
     }
 }
 
-fn blobs(mut raw: &[u8], count: usize) -> Result<Vec<&[u8]>> {
+pub(super) fn blobs(mut raw: &[u8], count: usize) -> Result<Vec<&[u8]>> {
     if count > raw.len() / 8 {
         return err("Truncated TAKM2 blob list");
     }
@@ -467,6 +584,58 @@ impl Manifest {
     }
 }
 
+fn manifest_from_layout(layout: &mut compact::Layout) -> Result<Manifest> {
+    let mut descriptors = Vec::with_capacity(layout.record_count());
+    for index in 0..layout.record_count() {
+        let (width, count) = layout.specs[index];
+        let role = match layout.roles[index].as_str() {
+            "spatial" => Role::Spatial,
+            "plates" => Role::Plates,
+            "analog" => Role::Analog,
+            _ => return err("unknown channel role"),
+        };
+        descriptors.push((width, count, role, layout.record_is_marker(index)));
+    }
+    let mut records = Vec::with_capacity(descriptors.len());
+    for (index, &(width, count, role, marker)) in descriptors.iter().enumerate() {
+        let runs = if role == Role::Spatial {
+            layout.runs[index].clone()
+        } else {
+            Vec::new()
+        };
+        records.push(Record {
+            width,
+            count,
+            role,
+            marker,
+            head: layout.record_head(index).to_vec(),
+            runs,
+        });
+    }
+    let nodes = layout.take_nodes();
+    let metadata = layout.take_metadata();
+    let devices = layout.take_devices();
+    let marker_metadata = layout.take_marker_metadata();
+    Ok(Manifest {
+        info: Info {
+            start: layout.start,
+            stop: layout.stop,
+            first: layout.first,
+            preview_stride: STRIDE,
+            records: descriptors,
+            stream_ids: layout.stream_ids(),
+            streams: layout.streams(),
+        },
+        nodes,
+        metadata,
+        header: layout.prefix(),
+        records,
+        channel_size: layout.channel_bytes(),
+        marker_metadata,
+        devices,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Motion {
     First = 0,
@@ -546,6 +715,16 @@ pub struct Decoder {
     limits: Limits,
     manifest: Manifest,
     motion: [Option<Vec<Vec<u8>>>; 3],
+    compact: Option<CompactState>,
+}
+
+struct CompactState {
+    layout: compact::Layout,
+    plan: compact::Plan,
+    first_rows: Option<Vec<Vec<u8>>>,
+    preview_rows: Option<Vec<Vec<u8>>>,
+    preview_tag: String,
+    exact_tag: String,
 }
 
 impl Decoder {
@@ -556,6 +735,9 @@ impl Decoder {
         mut member: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let mut decoder = Self::read_manifest(catalog, limits, &mut member)?;
+        if decoder.compact.is_some() {
+            return Ok(decoder);
+        }
         let presence_cap = decoder
             .manifest
             .records
@@ -581,17 +763,72 @@ impl Decoder {
         if catalog.profile == Profile::OpaqueV1 {
             return err("TAKM2 opaque-v1 uses the full-read path");
         }
+        if catalog.is_compact() {
+            return Self::read_compact_manifest(catalog, limits, member);
+        }
         let manifest = Manifest::read(&catalog.expanded(0, limits, member)?, limits.expanded)?;
         Ok(Self {
             catalog,
             limits,
             manifest,
             motion: [None, None, None],
+            compact: None,
+        })
+    }
+
+    fn read_compact_manifest(
+        catalog: Catalog,
+        limits: Limits,
+        member: &mut MemberInput<'_>,
+    ) -> Result<Self> {
+        let manifest_bytes = catalog.expanded(0, limits, member)?;
+        let presence_cap = {
+            let parts = blobs(&manifest_bytes, 5)?;
+            let info: Info = serde_json::from_slice(parts[0]).map_err(invalid)?;
+            info.records
+                .iter()
+                .filter(|(_, _, role, _)| *role == Role::Spatial)
+                .fold(0usize, |total, (_, count, _, _)| {
+                    total.saturating_add(count.saturating_add(1).saturating_mul(8))
+                })
+        };
+        let presence = catalog.expanded(
+            1,
+            Limits { expanded: limits.expanded.min(presence_cap), ..limits },
+            member,
+        )?;
+        let mut layout = compact::Layout::parse_reader(&manifest_bytes, &presence)?;
+        let manifest = manifest_from_layout(&mut layout)?;
+        let plan = compact::Plan::new(&layout)?;
+        let (preview_tag, exact_tag) = {
+            let compact = catalog
+                .compact
+                .as_ref()
+                .ok_or_else(|| invalid("missing compact catalog"))?;
+            (compact.parts.preview.0.clone(), compact.parts.exact.0.clone())
+        };
+        Ok(Self {
+            catalog,
+            limits,
+            manifest,
+            motion: [None, None, None],
+            compact: Some(CompactState {
+                layout,
+                plan,
+                first_rows: None,
+                preview_rows: None,
+                preview_tag,
+                exact_tag,
+            }),
         })
     }
 
     pub(crate) fn clear_motion(&mut self) {
         self.motion = [None, None, None];
+        if let Some(compact) = &mut self.compact {
+            compact.first_rows = None;
+            compact.preview_rows = None;
+        }
         for record in &mut self.manifest.records {
             record.runs = Vec::new();
         }
@@ -614,6 +851,7 @@ impl Decoder {
         self.manifest.marker_metadata.props.clear();
         self.manifest.marker_metadata.assets.clear();
         self.manifest.marker_metadata.markers.clear();
+        self.manifest.marker_metadata.marker_numbers.clear();
         self.manifest.devices.clear();
     }
     pub fn first_frame(&self) -> u32 {
@@ -696,6 +934,58 @@ impl Decoder {
         Ok(())
     }
 
+    /// Build a compact motion stream directly from packed members without full channel arrays.
+    fn compact_spatial(&mut self, through: Motion, member: &mut MemberInput<'_>) -> Result<Vec<u8>> {
+        if self.compact.as_ref().is_none_or(|compact| compact.first_rows.is_none()) {
+            let (packed, _) = self.catalog.part(2, self.limits, member)?;
+            let compact = self.compact.as_mut().ok_or_else(|| invalid("missing compact layout"))?;
+            let rows = compact::first_rows(&compact.layout, &compact.plan, &packed)?;
+            compact.first_rows = Some(rows);
+        }
+        if through == Motion::First {
+            let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+            let first = compact.first_rows.as_ref().ok_or_else(|| invalid("missing first rows"))?;
+            return compact::output_rows(&compact.layout, &compact.plan, first, &[], Motion::First as usize);
+        }
+        if self.compact.as_ref().is_none_or(|compact| compact.preview_rows.is_none()) {
+            let tag = {
+                let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+                compact.preview_tag.clone()
+            };
+            let by_axis = match tag.as_str() {
+                "pco" => false,
+                "axis" => true,
+                _ => return err("unsupported preview codec"),
+            };
+            let (packed, _) = self.catalog.part(3, self.limits, member)?;
+            let compact = self.compact.as_mut().ok_or_else(|| invalid("missing compact layout"))?;
+            let rows = compact::preview_rows(&compact.layout, &compact.plan, by_axis, &packed)?;
+            compact.preview_rows = Some(rows);
+        }
+        if through == Motion::Preview {
+            let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+            let first = compact.first_rows.as_ref().ok_or_else(|| invalid("missing first rows"))?;
+            let preview = compact.preview_rows.as_ref().ok_or_else(|| invalid("missing preview rows"))?;
+            return compact::output_rows(&compact.layout, &compact.plan, first, preview, Motion::Preview as usize);
+        }
+        let tag = {
+            let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+            compact.exact_tag.clone()
+        };
+        let (packed, _) = self.catalog.part(4, self.limits, member)?;
+        let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+        let first = compact.first_rows.as_ref().ok_or_else(|| invalid("missing first rows"))?;
+        let preview = compact.preview_rows.as_ref().ok_or_else(|| invalid("missing preview rows"))?;
+        let (mut out, bases) = compact::exact_rows(&compact.layout, &compact.plan, first, preview)?;
+        compact::fill_exact_rows(&compact.layout, &compact.plan, &mut out, &bases, &tag, &packed)?;
+        Ok(out)
+    }
+
+    fn compact_present_bytes(&self, channels: &[u8]) -> Result<compact::State> {
+        let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+        compact.layout.present_bytes(channels)
+    }
+
     fn load_spatial(&mut self, through: Motion, member: &mut MemberInput<'_>) -> Result<()> {
         for stage in [Motion::First, Motion::Preview, Motion::Exact]
             .into_iter()
@@ -707,6 +997,9 @@ impl Decoder {
     }
 
     fn spatial(&mut self, through: Motion, member: &mut MemberInput<'_>) -> Result<Vec<u8>> {
+        if self.compact.is_some() {
+            return self.compact_spatial(through, member);
+        }
         self.load_spatial(through, member)?;
         let count = self
             .manifest
@@ -795,6 +1088,9 @@ impl Decoder {
         kind: AnalogKind,
         mut member: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        if self.compact.is_some() {
+            return self.compact_analog_channels(kind, &mut member);
+        }
         let mut plates = if kind != AnalogKind::Other {
             self.analog_rows(Role::Plates, &mut member)?
         } else {
@@ -818,6 +1114,73 @@ impl Decoder {
                 out.extend_from_slice(&r.head);
                 out.extend_from_slice(&bytes);
             }
+        }
+        Ok(out)
+    }
+
+    fn compact_role_values(&self, role: Role, member: &mut MemberInput<'_>) -> Result<Vec<u32>> {
+        let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+        let role_name = match role {
+            Role::Plates => "plates",
+            Role::Analog => "analog",
+            Role::Spatial => return err("spatial channel is not a device"),
+        };
+        let ids = compact.layout.role_indices(role_name);
+        let specs: Vec<(usize, usize)> = ids.iter().map(|&index| compact.layout.specs[index]).collect();
+        let index = if role == Role::Plates { 5 } else { 6 };
+        let (packed, _) = self.catalog.part(index, self.limits, member)?;
+        compact::decode_devices(role_name, &specs, &packed, crate::par::threads())
+    }
+
+    fn compact_analog_channels(
+        &self,
+        kind: AnalogKind,
+        member: &mut MemberInput<'_>,
+    ) -> Result<Vec<u8>> {
+        let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+        let plates = if kind != AnalogKind::Other {
+            self.compact_role_values(Role::Plates, member)?
+        } else {
+            Vec::new()
+        };
+        let analog = if kind != AnalogKind::Plates {
+            self.compact_role_values(Role::Analog, member)?
+        } else {
+            Vec::new()
+        };
+        let selected = self
+            .manifest
+            .records
+            .iter()
+            .filter(|r| match kind {
+                AnalogKind::Plates => r.role == Role::Plates,
+                AnalogKind::Other => r.role == Role::Analog,
+                AnalogKind::All => matches!(r.role, Role::Plates | Role::Analog),
+            })
+            .count();
+        let mut out = make_header(self.manifest.header, selected);
+        let (mut plates_at, mut analog_at) = (0usize, 0usize);
+        for (index, record) in self.manifest.records.iter().enumerate() {
+            let values = match record.role {
+                Role::Plates if kind != AnalogKind::Other => (&plates, &mut plates_at),
+                Role::Analog if kind != AnalogKind::Plates => (&analog, &mut analog_at),
+                _ => continue,
+            };
+            let (words, at) = values;
+            let (width, rows) = compact.layout.specs[index];
+            let n = width
+                .checked_mul(rows)
+                .ok_or_else(|| invalid("device size overflow"))?;
+            let end = at
+                .checked_add(n)
+                .filter(|&end| end <= words.len())
+                .ok_or_else(|| invalid("device words shorter than manifest"))?;
+            out.extend_from_slice(&record.head);
+            append_words(&mut out, &words[*at..end]);
+            *at = end;
+        }
+        if plates_at != plates.len() || analog_at != analog.len() {
+            return err("trailing device words");
         }
         Ok(out)
     }
@@ -870,7 +1233,10 @@ impl Decoder {
             .collect()
     }
 
-    fn all_channels(&mut self, member: &mut MemberInput<'_>) -> Result<Vec<u8>> {
+    pub(crate) fn all_channels(&mut self, member: &mut MemberInput<'_>) -> Result<Vec<u8>> {
+        if self.compact.is_some() {
+            return self.compact_all_channels(member);
+        }
         self.load_spatial(Motion::Exact, member)?;
         let mut plates = self.analog_rows(Role::Plates, member)?.into_iter();
         let mut analog = self.analog_rows(Role::Analog, member)?.into_iter();
@@ -900,6 +1266,78 @@ impl Decoder {
             return err("Rebuilt TAKM2 channel length mismatch");
         }
         Ok(out)
+    }
+
+    /// Rebuild the whole channel stream from direct row output and device rows.
+    fn compact_all_channels(&mut self, member: &mut MemberInput<'_>) -> Result<Vec<u8>> {
+        let spatial = self.compact_spatial(Motion::Exact, member)?;
+        let plates = self.compact_role_values(Role::Plates, member)?;
+        let analog = self.compact_role_values(Role::Analog, member)?;
+        let compact = self.compact.as_ref().ok_or_else(|| invalid("missing compact layout"))?;
+        let layout = &compact.layout;
+        let (mut plates_at, mut analog_at) = (0usize, 0usize);
+        let mut out = Vec::with_capacity(self.manifest.channel_size);
+        out.extend_from_slice(&make_header(self.manifest.header, self.manifest.records.len()));
+        let mut spatial_at = 10usize;
+        for (index, record) in self.manifest.records.iter().enumerate() {
+            match record.role {
+                Role::Spatial => {
+                    let head = layout.record_head(index);
+                    let (width, rows) = layout.specs[index];
+                    let bytes = rows
+                        .checked_mul(width * 4)
+                        .ok_or_else(|| invalid("spatial row count overflow"))?;
+                    let end = spatial_at
+                        .checked_add(head.len())
+                        .and_then(|at| at.checked_add(bytes))
+                        .filter(|&end| end <= spatial.len())
+                        .ok_or_else(|| invalid("Rebuilt TAKM2 channel length mismatch"))?;
+                    out.extend_from_slice(&spatial[spatial_at..end]);
+                    spatial_at = end;
+                }
+                Role::Plates => {
+                    let (width, rows) = layout.specs[index];
+                    let n = width
+                        .checked_mul(rows)
+                        .ok_or_else(|| invalid("device size overflow"))?;
+                    let end = plates_at
+                        .checked_add(n)
+                        .filter(|&end| end <= plates.len())
+                        .ok_or_else(|| invalid("device words shorter than manifest"))?;
+                    out.extend_from_slice(&record.head);
+                    append_words(&mut out, &plates[plates_at..end]);
+                    plates_at = end;
+                }
+                Role::Analog => {
+                    let (width, rows) = layout.specs[index];
+                    let n = width
+                        .checked_mul(rows)
+                        .ok_or_else(|| invalid("device size overflow"))?;
+                    let end = analog_at
+                        .checked_add(n)
+                        .filter(|&end| end <= analog.len())
+                        .ok_or_else(|| invalid("device words shorter than manifest"))?;
+                    out.extend_from_slice(&record.head);
+                    append_words(&mut out, &analog[analog_at..end]);
+                    analog_at = end;
+                }
+            }
+        }
+        if spatial_at != spatial.len()
+            || plates_at != plates.len()
+            || analog_at != analog.len()
+            || out.len() != self.manifest.channel_size
+        {
+            return err("Rebuilt TAKM2 channel length mismatch");
+        }
+        Ok(out)
+    }
+}
+
+fn append_words(out: &mut Vec<u8>, words: &[u32]) {
+    out.reserve(words.len() * 4);
+    for &word in words {
+        out.extend_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -952,10 +1390,10 @@ pub fn is_opaque(catalog: &[u8]) -> Result<bool> {
 }
 
 #[derive(Clone, Copy)]
-struct Extent {
-    header: u64,
-    size: u64,
-    next: u64,
+pub(super) struct Extent {
+    pub(super) header: u64,
+    pub(super) size: u64,
+    pub(super) next: u64,
 }
 
 impl Extent {
@@ -967,7 +1405,7 @@ impl Extent {
     }
 }
 
-fn tar_header(block: &[u8; BLOCK], offset: u64, len: u64) -> Result<(String, Extent)> {
+pub(super) fn tar_header(block: &[u8; BLOCK], offset: u64, len: u64) -> Result<(String, Extent)> {
     let header = tar::Header::from_byte_slice(block);
     if header.as_ustar().is_none()
         || !header.entry_type().is_file()
@@ -1059,8 +1497,10 @@ struct Directory {
     front: Vec<u8>,
     catalog_extent: Extent,
     catalog: Vec<u8>,
-    parts: [Option<Extent>; 8],
+    parts: [Option<Extent>; 9],
+    bundle: Option<Extent>,
     seal: Extent,
+    first_points: Option<super::FirstPoints>,
 }
 
 impl Directory {
@@ -1081,42 +1521,86 @@ impl Directory {
             read,
         )?;
         let parsed = Catalog::parse(&catalog)?;
-        let mut pos = catalog_extent.next;
-        let mut parts = [None; 8];
-        for (i, descriptor) in parsed.parts().into_iter().enumerate() {
-            if let Some(Descriptor(name, _, expanded, _)) = descriptor {
-                let entry = named_header(name, pos, len, &front, read)?;
-                if entry.size > LIMIT as u64 || *expanded > LIMIT || entry.next > LIMIT as u64 {
+        let first_points = parsed.first_points().and_then(|(origin, bytes)| {
+            super::FirstPointsOrigin::from_byte(origin)
+                .map(|origin| super::FirstPoints { origin, bytes })
+        });
+        let (parts, bundle, pos) = if parsed.is_compact() {
+            let bundle = named_header("compact.bin", catalog_extent.next, len, &front, read)?;
+            if bundle.size > LIMIT as u64 || bundle.next > LIMIT as u64 {
+                return err("TAKM2 archive exceeds fixed-body byte limit");
+            }
+            let mut parts = [None; 9];
+            let mut at = bundle.data();
+            for (i, info) in parsed.parts().into_iter().enumerate() {
+                let info = info.ok_or_else(|| invalid("missing packed member"))?;
+                let packed = info.packed.ok_or_else(|| invalid("missing packed size"))? as u64;
+                if packed > LIMIT as u64 {
                     return err("TAKM2 archive exceeds fixed-body byte limit");
                 }
-                pos = entry.next;
-                parts[i] = Some(entry);
+                let end = at
+                    .checked_add(packed)
+                    .filter(|&end| end <= bundle.end())
+                    .ok_or_else(|| invalid("compact bundle length mismatch"))?;
+                let header = at
+                    .checked_sub(BLOCK as u64)
+                    .ok_or_else(|| invalid("USTAR offset overflow"))?;
+                parts[i] = Some(Extent { header, size: packed, next: end });
+                at = end;
             }
-        }
+            if at != bundle.end() {
+                return err("TAKM2 compact bundle length mismatch");
+            }
+            (parts, Some(bundle), bundle.next)
+        } else {
+            let mut pos = catalog_extent.next;
+            let mut parts = [None; 9];
+            for (i, info) in parsed.parts().into_iter().enumerate() {
+                if let Some(info) = info {
+                    let entry = named_header(info.name, pos, len, &front, read)?;
+                    if entry.size > LIMIT as u64 || info.expanded > LIMIT || entry.next > LIMIT as u64 {
+                        return err("TAKM2 archive exceeds fixed-body byte limit");
+                    }
+                    pos = entry.next;
+                    parts[i] = Some(entry);
+                }
+            }
+            (parts, None, pos)
+        };
         let seal = named_header(SEAL, pos, len, &front, read)?;
         if seal.size != SEAL_LEN {
             return err("Invalid TAKM2 seal size");
         }
         // The measured catalog may label the base Comment header with a decimal offset.
-        if let Some(offset) = parsed.tar_comment_header {
-            if offset.parse::<u64>().ok() != Some(seal.next) {
-                return err("TAKM2 catalog Comment offset disagrees with USTAR headers");
-            }
+        let comment_ok = match parsed.tar_comment_header() {
+            Some(offset) if parsed.is_compact() => offset == format!("{:012}", seal.next),
+            Some(offset) => offset.parse::<u64>().ok() == Some(seal.next),
+            None => !parsed.is_compact(),
+        };
+        if !comment_ok {
+            return err("TAKM2 catalog Comment offset disagrees with USTAR headers");
         }
         Ok(Self {
             front,
             catalog_extent,
             catalog,
             parts,
+            bundle,
             seal,
+            first_points,
         })
     }
 
     fn extent(&self, name: &str) -> Result<Extent> {
-        let index = if name == "motion.c3d" { 0 } else { PARTS
-            .iter()
-            .position(|p| p.1 == name)
-            .ok_or_else(|| invalid("unknown packed member"))? };
+        let index = if name == "motion.c3d" {
+            0
+        } else if let Some(i) = PARTS.iter().position(|p| p.1 == name) {
+            i
+        } else if let Some(i) = compact::KEYS.iter().position(|key| *key == name) {
+            i
+        } else {
+            return Err(invalid("unknown packed member"));
+        };
         self.parts[index].ok_or_else(|| invalid("missing packed member"))
     }
 
@@ -1124,6 +1608,29 @@ impl Directory {
         let entry = self.extent(name)?;
         read_slice(entry.data(), entry.size, limit, &self.front, read)
     }
+}
+
+/// Packed compact parts kept for a later marker save.
+pub(crate) struct CompactSourceParts {
+    pub(crate) first_points: Vec<u8>,
+    pub(crate) first_points_valid: bool,
+    pub(crate) origin: Option<super::FirstPointsOrigin>,
+    pub(crate) plates: Vec<u8>,
+    pub(crate) analog: Vec<u8>,
+}
+
+/// Packed compact slices a logical rewrite reuses, with their catalog tags.
+pub(crate) struct PackedCompactReuse {
+    pub(crate) presence: Vec<u8>,
+    pub(crate) first: Vec<u8>,
+    pub(crate) preview_tag: String,
+    pub(crate) preview: Vec<u8>,
+    pub(crate) exact_tag: String,
+    pub(crate) exact: Vec<u8>,
+    pub(crate) plates: Vec<u8>,
+    pub(crate) analog: Vec<u8>,
+    pub(crate) first_points: Vec<u8>,
+    pub(crate) origin: super::FirstPointsOrigin,
 }
 
 /// A seekable layout-2 archive. Opening scans only the catalog and fixed member headers.
@@ -1147,7 +1654,7 @@ impl<'a> Archive<'a> {
 
     pub(crate) fn motion_info(&self) -> Result<Option<(super::Source, Option<i64>)>> {
         let c = Catalog::parse(self.catalog_bytes())?;
-        Ok(if c.profile == Profile::C3d { c.source.map(|s| (s, c.progress)) } else { None })
+        Ok(if c.profile == Profile::C3d { c.source().cloned().map(|s| (s, c.progress())) } else { None })
     }
 
     pub(crate) fn motion(&self) -> Result<Vec<u8>> {
@@ -1184,7 +1691,7 @@ impl<'a> Archive<'a> {
     pub(crate) fn device_parts(&self, expected: [u8; 32]) -> Result<Option<super::v2_write::DeviceParts>> {
         if self.fixed_identity()?.1 != expected { return err("TAKM2 immutable SHA-256 mismatch"); }
         let catalog = Catalog::parse(self.catalog_bytes())?;
-        if catalog.profile == Profile::OpaqueV1 { return Ok(None); }
+        if matches!(catalog.profile, Profile::OpaqueV1 | Profile::HybridCompactFpV1) { return Ok(None); }
         let part = |index| catalog.part(index, Limits::default(), &mut |name| self.member(name));
         let (plates, expanded) = part(5)?;
         let (analog, _) = part(6)?;
@@ -1212,6 +1719,153 @@ impl<'a> Archive<'a> {
         let mut seal = [0; 32];
         read_exact_at(self.file, &mut seal, self.directory.seal.data())?;
         Ok((self.fixed_len(), seal))
+    }
+
+    /// First-points facts from the catalog without reading the member.
+    pub(crate) fn first_points_facts(&self) -> Result<Option<super::FirstPoints>> {
+        Ok(self.directory.first_points)
+    }
+
+    /// Fully verify a compact archive and decode its first-points state.
+    pub(crate) fn compact_first_points(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<(compact::State, super::FirstPointsOrigin)>> {
+        let catalog = Catalog::parse(self.catalog_bytes())?;
+        if !catalog.is_compact() {
+            return Ok(None);
+        }
+        let compact = catalog
+            .compact
+            .as_ref()
+            .ok_or_else(|| invalid("missing compact catalog"))?;
+        let cancelled = || err("first points read cancelled");
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return cancelled();
+        }
+        self.verify_seal()?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return cancelled();
+        }
+        let recovery = catalog.expanded(7, Limits::default(), &mut |name| self.member(name))?;
+        let mut decoder = self.decoder()?;
+        let channels = decoder.all_channels(&mut |name| self.member(name))?;
+        rebuild(&decoder.manifest, &channels, &recovery)?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return cancelled();
+        }
+        let present = decoder.compact_present_bytes(&channels)?;
+        let (data, _) = catalog.part(8, Limits::default(), &mut |name| self.member(name))?;
+        let origin_byte = data
+            .get(10)
+            .copied()
+            .ok_or_else(|| invalid("short first-points header"))?;
+        let origin = super::FirstPointsOrigin::from_byte(origin_byte)
+            .ok_or_else(|| invalid("unknown first-points origin"))?;
+        if origin_byte != compact.first_points_origin || origin_byte != compact.origin {
+            return err("compact catalog origin mismatch");
+        }
+        let first = compact::decode_first(&data, &present)?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return cancelled();
+        }
+        Ok(Some((first, origin)))
+    }
+
+    /// Strictly read and verify the packed first-points member and its origin.
+    pub(crate) fn compact_first_points_packed(
+        &self,
+    ) -> Result<Option<(Vec<u8>, super::FirstPointsOrigin)>> {
+        let catalog = Catalog::parse(self.catalog_bytes())?;
+        if !catalog.is_compact() {
+            return Ok(None);
+        }
+        let compact = catalog
+            .compact
+            .as_ref()
+            .ok_or_else(|| invalid("missing compact catalog"))?;
+        let (data, _) = catalog.part(8, Limits::default(), &mut |name| self.member(name))?;
+        let origin_byte = data
+            .get(10)
+            .copied()
+            .ok_or_else(|| invalid("short first-points header"))?;
+        let origin = super::FirstPointsOrigin::from_byte(origin_byte)
+            .ok_or_else(|| invalid("unknown first-points origin"))?;
+        if origin_byte != compact.first_points_origin || origin_byte != compact.origin {
+            return err("compact catalog origin mismatch");
+        }
+        Ok(Some((data, origin)))
+    }
+
+    /// Packed device slices and first-points member for a marker save. A damaged
+    /// first-points member is reported through the flag so the save can refuse
+    /// with a plain reason instead of a conflict.
+    pub(crate) fn compact_source_parts(&self) -> Result<Option<CompactSourceParts>> {
+        let catalog = Catalog::parse(self.catalog_bytes())?;
+        if !catalog.is_compact() {
+            return Ok(None);
+        }
+        let compact = catalog
+            .compact
+            .as_ref()
+            .ok_or_else(|| invalid("missing compact catalog"))?;
+        let part = |index| catalog.part(index, Limits::default(), &mut |name| self.member(name));
+        let (plates, _) = part(5)?;
+        let (analog, _) = part(6)?;
+        let first_points = self.member(compact::KEYS[8])?;
+        let digest_ok =
+            format!("{:x}", Sha256::digest(&first_points)) == compact.parts.first_points.3;
+        let origin_byte = first_points.get(10).copied();
+        let origin = origin_byte.and_then(super::FirstPointsOrigin::from_byte);
+        let origin_ok = origin_byte == Some(compact.origin)
+            && origin_byte == Some(compact.first_points_origin);
+        Ok(Some(CompactSourceParts {
+            first_points,
+            first_points_valid: digest_ok && origin_ok && origin.is_some(),
+            origin,
+            plates,
+            analog,
+        }))
+    }
+
+    /// Read the packed compact slices reused by a logical rewrite, checking their digests.
+    pub(crate) fn compact_reuse_parts(&self) -> Result<Option<PackedCompactReuse>> {
+        let catalog = Catalog::parse(self.catalog_bytes())?;
+        if !catalog.is_compact() {
+            return Ok(None);
+        }
+        let compact = catalog
+            .compact
+            .as_ref()
+            .ok_or_else(|| invalid("missing compact catalog"))?;
+        let mut parts = Vec::with_capacity(7);
+        for index in [1usize, 2, 3, 4, 5, 6, 8] {
+            let (data, _) = catalog.part(index, Limits::default(), &mut |name| self.member(name))?;
+            parts.push(data);
+        }
+        let origin_byte = parts[6]
+            .get(10)
+            .copied()
+            .ok_or_else(|| invalid("short first-points header"))?;
+        let origin = super::FirstPointsOrigin::from_byte(origin_byte)
+            .ok_or_else(|| invalid("unknown first-points origin"))?;
+        if origin_byte != compact.origin || origin_byte != compact.first_points_origin {
+            return err("compact catalog origin mismatch");
+        }
+        let mut parts = parts.into_iter();
+        let mut next = || parts.next().ok_or_else(|| invalid("missing compact part"));
+        Ok(Some(PackedCompactReuse {
+            presence: next()?,
+            first: next()?,
+            preview_tag: compact.parts.preview.0.clone(),
+            preview: next()?,
+            exact_tag: compact.parts.exact.0.clone(),
+            exact: next()?,
+            plates: next()?,
+            analog: next()?,
+            first_points: next()?,
+            origin,
+        }))
     }
 
     /// Validate the immutable USTAR prefix. Logical recovery separately validates the v1 seal.
@@ -1256,13 +1910,12 @@ impl<'a> Archive<'a> {
         let mut mismatch = None;
         if let Some(catalog) = catalog {
             for (descriptor, extent) in catalog.parts().into_iter().zip(self.directory.parts) {
-                if let (Some(Descriptor(name, _, _, expected)), Some(extent)) = (descriptor, extent)
-                {
+                if let (Some(info), Some(extent)) = (descriptor, extent) {
                     hash_through(extent.data(), None)?;
                     let mut packed = Sha256::new();
                     hash_through(extent.end(), Some(&mut packed))?;
-                    if format!("{:x}", packed.finalize()) != *expected && mismatch.is_none() {
-                        mismatch = Some(name);
+                    if format!("{:x}", packed.finalize()) != info.digest && mismatch.is_none() {
+                        mismatch = Some(info.name.to_owned());
                     }
                 }
             }
@@ -1272,12 +1925,16 @@ impl<'a> Archive<'a> {
             return err("TAKM2 immutable SHA-256 mismatch");
         }
         let extents = std::iter::once(self.directory.catalog_extent)
+            .chain(self.directory.bundle)
             .chain(self.directory.parts.into_iter().flatten())
             .chain(std::iter::once(self.directory.seal));
         let zeros = [0; BLOCK];
         let mut padding = [0; BLOCK];
         for extent in extents {
             let n = (extent.next - extent.end()) as usize;
+            if n == 0 {
+                continue;
+            }
             read_exact_at(self.file, &mut padding[..n], extent.end())?;
             if padding[..n] != zeros[..n] {
                 return err("Invalid TAKM2 USTAR padding");
@@ -1297,13 +1954,17 @@ impl<'a> Archive<'a> {
     }
 
     pub(crate) fn read_journal(&self, inspect: impl FnOnce(&[u8])) -> Result<Journal> {
+        self.read_journal_raw(inspect).map(|(journal, _)| journal)
+    }
+
+    pub(crate) fn read_journal_raw(&self, inspect: impl FnOnce(&[u8])) -> Result<(Journal, Vec<u8>)> {
         let start = self.directory.seal.next;
         let data = read_slice(start, self.len - start, JOURNAL_LIMIT, &[], &mut |buf, at| {
             read_exact_at(self.file, buf, at)
         })?;
         inspect(&data);
-        let expected_base = Catalog::parse(self.catalog_bytes())?.tar_comment_size;
-        parse_journal(&data, start, expected_base)
+        let expected_base = Catalog::parse(self.catalog_bytes())?.tar_comment_size();
+        Ok((parse_journal(&data, start, expected_base)?, data))
     }
 
     /// Journal text of the members appended since the archive had `size` bytes. None unless it ended there.
@@ -1335,10 +1996,52 @@ impl<'a> Archive<'a> {
             wrote?;
             return super::v2_write::append_member(out, 1, &tail[base.size as usize..]);
         }
+        if Catalog::parse(self.catalog_bytes())?.is_compact() {
+            return self.write_compact_with_journal(out, tail);
+        }
         let mut catalog: Value = serde_json::from_slice(self.catalog_bytes()).map_err(invalid)?;
         let parts = Catalog::parse(self.catalog_bytes())?.parts().into_iter().flatten()
-            .map(|part| Ok((part.0.clone(), self.member(&part.0)?))).collect::<Result<Vec<_>>>()?;
+            .map(|part| Ok((part.name.to_owned(), self.member(part.name)?))).collect::<Result<Vec<_>>>()?;
         super::v2_write::with_journal(out, &mut catalog, tail, &parts)
+    }
+
+    /// Reseal a compact archive with a new base Comment journal. The bundle bytes stay as they are.
+    fn write_compact_with_journal(&self, out: &mut impl Write, tail: &[u8]) -> Result<()> {
+        super::v2_write::check_append_size(0, tail.len())?;
+        let bundle_start = self.directory.catalog_extent.next;
+        let bundle_end = self.directory.seal.header;
+        let bundle_len = usize::try_from(
+            bundle_end
+                .checked_sub(bundle_start)
+                .ok_or_else(|| invalid("compact bundle before catalog"))?,
+        )
+        .map_err(invalid)?;
+        let mut bundle = vec![0u8; bundle_len];
+        read_exact_at(self.file, &mut bundle, bundle_start)?;
+        let mut value: Value = serde_json::from_slice(self.catalog_bytes()).map_err(invalid)?;
+        value["tar_comment_size"] = json!(tail.len());
+        value["tar_comment_header"] = json!("000000000000");
+        let placeholder = serde_json::to_vec(&value).map_err(|e| TakError(e.to_string()))?;
+        let fixed = super::v2_write::span(placeholder.len())
+            .checked_add(bundle_len)
+            .filter(|&size| size <= LIMIT)
+            .ok_or_else(|| invalid("oversize compact profile"))?;
+        value["tar_comment_header"] = json!(format!("{:012}", fixed + 1024));
+        let catalog = serde_json::to_vec(&value).map_err(|e| TakError(e.to_string()))?;
+        if catalog.len() != placeholder.len() {
+            return err("unstable compact header");
+        }
+        let mut prefix = Vec::new();
+        super::v2_write::member(&mut prefix, "takm.json", &catalog)?;
+        prefix.extend_from_slice(&bundle);
+        if prefix.len() != fixed {
+            return err("unstable compact header");
+        }
+        let seal = Sha256::digest(&prefix);
+        super::v2_write::member(&mut prefix, "seal.sha256", &seal)?;
+        out.write_all(&prefix)?;
+        super::v2_write::member(out, BASE, tail)?;
+        super::v2_write::append_member(out, 0, &[])
     }
 
     /// Whether both archives hold the same packed members and the same facts about the take.
@@ -1669,7 +2372,7 @@ pub(crate) fn metadata_at(
     let archive = Directory::read(len, &mut read)?;
     let catalog = Catalog::parse(&archive.catalog)?;
     if catalog.profile == Profile::C3d {
-        return Ok(catalog.progress.map_or_else(Vec::new, |p|
+        return Ok(catalog.progress().map_or_else(Vec::new, |p|
             format!(r#"<properties><property name="Progress" value="{p}"/></properties>"#).into_bytes()));
     }
     let mut member = |name: &str| archive.member(name, limits.packed, &mut read);
@@ -1696,6 +2399,255 @@ pub(crate) fn is_archive(file: &File, len: u64) -> Result<bool> {
     let mut magic = [0; 8];
     read_exact_at(file, &mut magic, 0)?;
     Ok(has_magic(&magic))
+}
+
+/// Whether catalog bytes name the compact profile.
+pub(crate) fn is_compact_catalog(catalog: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Peek {
+        #[serde(default)]
+        profile: Option<String>,
+    }
+    serde_json::from_slice::<Peek>(catalog)
+        .ok()
+        .and_then(|peek| peek.profile)
+        .is_some_and(|profile| profile == compact::PROFILE)
+}
+
+/// Test-only conversion of a hybrid archive into the compact profile.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn compact_from_hybrid(
+    bytes: &[u8],
+    origin: super::FirstPointsOrigin,
+) -> Result<Vec<u8>> {
+    let len = bytes.len() as u64;
+    let mut read = |buf: &mut [u8], at: u64| -> Result<()> {
+        let start = usize::try_from(at).map_err(invalid)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| invalid("read overflow"))?;
+        let slice = bytes
+            .get(start..end)
+            .ok_or_else(|| invalid("read outside bytes"))?;
+        buf.copy_from_slice(slice);
+        Ok(())
+    };
+    let dir = Directory::read(len, &mut read)?;
+    let catalog = Catalog::parse(&dir.catalog)?;
+    if catalog.profile != Profile::Hybrid {
+        return err("compact conversion requires a hybrid archive");
+    }
+    let member = |name: &str| -> Result<Vec<u8>> {
+        let entry = dir.extent(name)?;
+        let start = usize::try_from(entry.data()).map_err(invalid)?;
+        let end = usize::try_from(entry.end()).map_err(invalid)?;
+        bytes
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| invalid("member outside bytes"))
+    };
+    let manifest = catalog.expanded(0, Limits::default(), &mut |name| member(name))?;
+    let presence = catalog.expanded(1, Limits::default(), &mut |name| member(name))?;
+    let recovery = catalog.expanded(7, Limits::default(), &mut |name| member(name))?;
+    let mut decoder = Decoder::read(&dir.catalog, Limits::default(), |name| member(name))?;
+    let channel_bytes = decoder.all_channels(&mut |name| member(name))?;
+    let layout = compact::Layout::parse(&manifest, &presence)?;
+    let mut at = 10usize;
+    let mut channels = Vec::with_capacity(decoder.manifest.records.len());
+    for record in &decoder.manifest.records {
+        at = at
+            .checked_add(record.head.len())
+            .ok_or_else(|| invalid("channel offset overflow"))?;
+        let n = record
+            .width
+            .checked_mul(record.count)
+            .ok_or_else(|| invalid("channel size overflow"))?;
+        let end = at
+            .checked_add(n.checked_mul(4).ok_or_else(|| invalid("channel size overflow"))?)
+            .ok_or_else(|| invalid("channel size overflow"))?;
+        let raw = channel_bytes
+            .get(at..end)
+            .ok_or_else(|| invalid("channel bytes shorter than records"))?;
+        let words = raw
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        channels.push(words);
+        at = end;
+    }
+    if at != channel_bytes.len() {
+        return err("channel bytes length differs from records");
+    }
+    let present = layout.present(&channels)?;
+    let first = present.clone();
+    let origin = if layout.storage_only() {
+        compact::Origin::Imported
+    } else {
+        match origin {
+            super::FirstPointsOrigin::Recorded => compact::Origin::Recorded,
+            super::FirstPointsOrigin::Imported => compact::Origin::Imported,
+        }
+    };
+    let tail_start = usize::try_from(dir.seal.next).map_err(invalid)?;
+    let tail = bytes
+        .get(tail_start..)
+        .ok_or_else(|| invalid("tail outside bytes"))?
+        .to_vec();
+    let doc = compact::Document {
+        manifest,
+        presence,
+        recovery,
+        channels,
+        tail,
+        first,
+        origin,
+    };
+    compact::encode(&doc)
+}
+
+/// Test-only take with two markers (gaps), a six-channel plate, a two-channel EMG and Progress.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn compact_pair_take(frames: u32) -> Vec<u8> {
+    use crate::biomech::cop::{COMPONENTS, KNOWN_POLARITY};
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let text = |buf: &mut Vec<u8>, value: &str| {
+        buf.extend((value.encode_utf16().count() as u16).to_le_bytes());
+        buf.extend(utf16(value));
+    };
+    let mut nodes = crate::sample_tak::marker_node("Unlabeled 5", 66);
+    nodes.extend(crate::sample_tak::marker_node("Unlabeled 6", 67));
+    let props = [
+        ("NodeName", KNOWN_POLARITY[0]),
+        ("DeviceNode_DeviceType", "2"),
+        ("DeviceNode_Order", "1"),
+        ("DeviceNode_ChannelCount", "6"),
+        ("DeviceNode_Rate", "100"),
+        ("DeviceNode_Multiple", "1"),
+        ("DeviceNode_UseWorldOrigin", "true"),
+        ("DeviceNode_ElectricalOriginOffset", "0,0,0"),
+    ];
+    let mut rows: Vec<_> = props
+        .into_iter()
+        .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+        .collect();
+    for (k, (dx, z)) in [(-0.2, 0.3), (-0.2, -0.3), (0.2, -0.3), (0.2, 0.3)]
+        .into_iter()
+        .enumerate()
+    {
+        rows.push(serde_json::json!({"name": format!("DeviceNode_Corner {k}"), "value": format!(" {},0,{z}", -0.4 + dx)}));
+    }
+    nodes.extend(b"\x0a\x00ForcePlate");
+    text(&mut nodes, &format!("{{\n    \"properties\": {}}}", serde_json::to_string(&rows).unwrap()));
+    nodes.extend(crate::tak::nodes::MARKER_PREFIX);
+    nodes.extend([10u8; 16]);
+    nodes.push(5);
+    nodes.extend(1u32.to_le_bytes());
+    nodes.extend(6u32.to_le_bytes());
+    for (k, (label, unit)) in COMPONENTS.into_iter().enumerate() {
+        nodes.extend((k as u32).to_le_bytes());
+        text(&mut nodes, label);
+        text(&mut nodes, unit);
+        nodes.extend([0; 20]);
+    }
+    let emg = [
+        ("NodeName", "EMG"),
+        ("DeviceNode_DeviceType", "1"),
+        ("DeviceNode_ChannelCount", "2"),
+        ("DeviceNode_Rate", "100"),
+        ("DeviceNode_Multiple", "1"),
+    ];
+    let emg_rows: Vec<_> = emg
+        .into_iter()
+        .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+        .collect();
+    let class = b"class MoCapCore::cDeviceNode<float,16>";
+    nodes.extend((class.len() as u16).to_le_bytes());
+    nodes.extend(class);
+    text(&mut nodes, &format!("{{\n    \"properties\": {}\n}}", serde_json::to_string(&emg_rows).unwrap()));
+    nodes.extend([0u8; 19]);
+    nodes.extend([11u8; 16]);
+    nodes.extend([0u8; 33]);
+    let mut channels = crate::tak::channels::CHANNELS_HEADER.to_vec();
+    channels.extend(10u32.to_le_bytes());
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut marker = |uid: u8, skip: [u32; 3]| -> Vec<u8> {
+        let frames: Vec<u32> = (0..frames)
+            .filter(|frame| !skip.contains(frame))
+            .collect();
+        let mut out = crate::tak::channels::TRANSLATION.to_vec();
+        out.extend([uid; 16]);
+        out.extend([0u8; 12]);
+        out.extend((frames.len() as u32).to_le_bytes());
+        for frame in frames {
+            out.extend(frame.to_le_bytes());
+            for _ in 0..3 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                out.extend((f32::from_bits(0x3f00_0000 | (seed as u32 & 0x007f_ffff))).to_le_bytes());
+            }
+        }
+        out
+    };
+    // Recorded takes hold one marker, then the devices, then the other markers.
+    channels.extend(marker(66, [4, 5, 17]));
+    let analog = |name: &str, uid: crate::tak::Uid, lane: f32| -> Vec<u8> {
+        let mut r = 12u16.to_le_bytes().to_vec();
+        r.extend(b"FloatChannel");
+        r.push(4);
+        let units: Vec<u16> = name.encode_utf16().collect();
+        r.extend((units.len() as u16).to_le_bytes());
+        for unit in units {
+            r.extend(unit.to_le_bytes());
+        }
+        r.extend(uid);
+        r.extend([0u8; 4]);
+        r.extend(frames.to_le_bytes());
+        for frame in 0..frames {
+            r.extend(frame.to_le_bytes());
+            r.extend((frame as f32 * 0.5 + lane).to_le_bytes());
+        }
+        r
+    };
+    for k in 0..6 {
+        channels.extend(analog(&format!("AnalogChannel{k}"), [10; 16], k as f32));
+    }
+    for k in 0..2 {
+        channels.extend(analog(&format!("AnalogChannel{k}"), [11; 16], 10.0 + k as f32));
+    }
+    channels.extend(marker(67, [1, 9, 23]));
+    let mut meta = vec![0x61, 0x0c, 0xc9, 0x70, 5];
+    let xml = format!(
+        "<properties><property><name>StartFrame</name><value>0</value></property>\
+         <property><name>EndFrame</name><value>{}</value></property>\
+         <property><name>FrameRate</name><value>100</value></property>\
+         <property><name>Progress</name><value>7</value></property></properties>",
+        frames - 1
+    );
+    meta.extend((xml.encode_utf16().count() as u16).to_le_bytes());
+    meta.extend(utf16(&xml));
+    crate::sample_tak::cfb(&[
+        ("Nodes.dat", nodes),
+        ("DeviceData/Track 0.trk", vec![7u8; 2048]),
+        ("Channels.dat", channels),
+        ("MetaData.dat", meta),
+    ])
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn compact_pair_hybrid(frames: u32) -> Vec<u8> {
+    let tak = compact_pair_take(frames);
+    let mut legacy = Vec::new();
+    super::write(&mut legacy, &tak, "sample.tak", "test").unwrap();
+    let mut hybrid = Vec::new();
+    super::write_v2_from_v1(&mut hybrid, &legacy).unwrap();
+    hybrid
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn compact_pair_archive(frames: u32) -> Vec<u8> {
+    let hybrid = compact_pair_hybrid(frames);
+    compact_from_hybrid(&hybrid, super::FirstPointsOrigin::Recorded).unwrap()
 }
 
 #[cfg(test)]
@@ -1837,22 +2789,26 @@ mod tests {
     fn test_catalog() -> Catalog {
         let part = || Descriptor("part".into(), "zstd".into(), 0, "0".repeat(64));
         Catalog {
-            takm: 2,
             profile: Profile::Hybrid,
-            parts: Parts::Hybrid(Box::new(HybridParts {
-                manifest: part(),
-                presence: part(),
-                first: part(),
-                preview: part(),
-                exact: part(),
-                plates: part(),
-                analog: part(),
-                recovery: part(),
-            })),
-            source: None,
-            progress: None,
-            tar_comment_header: None,
-            tar_comment_size: None,
+            legacy: Some(LegacyCatalog {
+                takm: 2,
+                profile: Profile::Hybrid,
+                parts: Parts::Hybrid(Box::new(HybridParts {
+                    manifest: part(),
+                    presence: part(),
+                    first: part(),
+                    preview: part(),
+                    exact: part(),
+                    plates: part(),
+                    analog: part(),
+                    recovery: part(),
+                })),
+                source: None,
+                progress: None,
+                tar_comment_header: None,
+                tar_comment_size: None,
+            }),
+            compact: None,
         }
     }
 
@@ -1917,6 +2873,7 @@ mod tests {
             limits: Limits::default(),
             manifest,
             motion,
+            compact: None,
         }
     }
 
@@ -2381,6 +3338,44 @@ mod tests {
     fn small_archive() -> RawArchive {
         let parts = small_parts();
         raw_archive(&hybrid_catalog_json(), part_slices(&parts))
+    }
+
+    #[test]
+    fn compact_profile_matches_hybrid_logical_body_and_facts() {
+        let hybrid = compact_pair_hybrid(30);
+        let compact = compact_from_hybrid(&hybrid, crate::takm::FirstPointsOrigin::Recorded).unwrap();
+        let dir = crate::test_support::TempDir::new("v2_compact_pair");
+        let hpath = dir.join("h.takm");
+        let cpath = dir.join("c.takm");
+        std::fs::write(&hpath, &hybrid).unwrap();
+        std::fs::write(&cpath, &compact).unwrap();
+        let hfile = File::open(&hpath).unwrap();
+        let cfile = File::open(&cpath).unwrap();
+        let ha = Archive::open(&hfile, hybrid.len() as u64).unwrap();
+        let ca = Archive::open(&cfile, compact.len() as u64).unwrap();
+        assert!(ha.first_points_facts().unwrap().is_none());
+        let facts = ca.first_points_facts().unwrap().expect("compact facts");
+        assert_eq!(facts.origin, crate::takm::FirstPointsOrigin::Recorded);
+        let directory = Directory::read(compact.len() as u64, &mut |buf, at| {
+            let start = at as usize;
+            buf.copy_from_slice(&compact[start..start + buf.len()]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(facts.bytes as u64, directory.parts[8].unwrap().size);
+        assert_eq!(ca.restore_logical().unwrap(), ha.restore_logical().unwrap());
+        ca.verify_seal().unwrap();
+        ha.verify_seal().unwrap();
+        let streams = |archive: &Archive<'_>| {
+            let (mut nodes, mut channels, mut meta) = (Vec::new(), Vec::new(), Vec::new());
+            archive.with_streams(|_, n, c, m| {
+                nodes = n.to_vec();
+                channels = c.to_vec();
+                meta = m.to_vec();
+                Ok(())
+            }).unwrap();
+            (nodes, channels, meta)
+        };
+        assert_eq!(streams(&ca), streams(&ha));
     }
 
     fn refusal_reads(

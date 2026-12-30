@@ -40,6 +40,7 @@ mod tests {
             first_pose: false,
             motion_codecs: false,
             archive_writes: false,
+            archive_ranges: 3,
             read_observer: None,
             transport: Box::new(
                 transport::Transport::local_python(
@@ -259,6 +260,7 @@ mod tests {
                 first_pose: false,
                 motion_codecs: false,
                 archive_writes: false,
+            archive_ranges: 3,
                 read_observer: None,
                 python_command: test_python().into(),
                 host: "local-test".into(),
@@ -280,7 +282,11 @@ mod tests {
         let write = |name: &str, bytes: &[u8]| { let path = dir.join(name); std::fs::write(&path, bytes).unwrap(); path };
         let take = crate::sample_tak::sample_tak_for_label_assignments();
         let good = write("good.tak", &take);
-        let packed = crate::takm::convert(&good, None).unwrap().out;
+        // Ordinary layout 2, not compact: compact files are read-only on servers.
+        let mut legacy = Vec::new();
+        crate::takm::write(&mut legacy, &take, "good.tak", "test").unwrap();
+        let packed = dir.join("good.takm");
+        crate::takm::write_v2_from_v1(&mut std::fs::File::create(&packed).unwrap(), &legacy).unwrap();
         let whole = std::fs::read(&packed).unwrap();
         // One byte in the middle of each part of layout 2. The server sends the parts unread.
         let part = |member: &str| {
@@ -836,6 +842,678 @@ os.scandir = scan
         }
     }
 
+    fn with_progress(tak: Vec<u8>, value: i64) -> Vec<u8> {
+        let container = crate::tak::container::Container::parse(&tak).unwrap();
+        let mut streams = Vec::new();
+        for (name, entry) in container.streams().unwrap() {
+            let mut bytes = container.read_stream(entry).unwrap();
+            if name == "MetaData.dat" {
+                bytes = crate::tak::metadata::patch_progress(&bytes, None, Some(value)).unwrap();
+            }
+            streams.push((name, bytes));
+        }
+        let refs: Vec<(&str, Vec<u8>)> = streams.iter().map(|(name, bytes)| (name.as_str(), bytes.clone())).collect();
+        crate::sample_tak::cfb(&refs)
+    }
+
+    fn to_compact(raw: &[u8]) -> Vec<u8> {
+        let mut legacy = Vec::new();
+        crate::takm::write(&mut legacy, raw, "sample.tak", "test").unwrap();
+        let mut hybrid = Vec::new();
+        crate::takm::write_v2_from_v1(&mut hybrid, &legacy).unwrap();
+        crate::takm::v2::compact_from_hybrid(&hybrid, crate::takm::FirstPointsOrigin::Recorded).unwrap()
+    }
+
+    fn editable_compact_archive() -> Vec<u8> {
+        to_compact(&with_progress(long_tak(30), 7))
+    }
+
+    fn device_compact_archive() -> Vec<u8> {
+        let pair = crate::takm::v2::compact_pair_take(30);
+        let donor = with_progress(long_tak(30), 7);
+        let meta = {
+            let container = crate::tak::container::Container::parse(&donor).unwrap();
+            let entry = container.streams().unwrap().into_iter()
+                .find(|(name, _)| name == "MetaData.dat").unwrap().1;
+            container.read_stream(entry).unwrap()
+        };
+        let container = crate::tak::container::Container::parse(&pair).unwrap();
+        let mut streams = Vec::new();
+        for (name, entry) in container.streams().unwrap() {
+            let bytes = if name == "MetaData.dat" { meta.clone() } else { container.read_stream(entry).unwrap() };
+            streams.push((name, bytes));
+        }
+        let refs: Vec<(&str, Vec<u8>)> = streams.iter().map(|(name, bytes)| (name.as_str(), bytes.clone())).collect();
+        to_compact(&crate::sample_tak::cfb(&refs))
+    }
+
+    fn compact_fixture() -> (Fixture, String) {
+        let fixture = Fixture::new(true);
+        std::fs::write(&fixture.0, editable_compact_archive()).unwrap();
+        let path = fixture.0.to_str().unwrap().to_string();
+        (fixture, path)
+    }
+
+    fn device_fixture() -> (Fixture, String) {
+        let fixture = Fixture::new(true);
+        std::fs::write(&fixture.0, device_compact_archive()).unwrap();
+        let path = fixture.0.to_str().unwrap().to_string();
+        (fixture, path)
+    }
+
+    fn session_with_ranges(ranges: u8) -> RemoteSession {
+        let config = RemoteConfig::default();
+        RemoteSession {
+            host: "test".into(),
+            python_command: "python3".into(),
+            progressive: false,
+            first_pose: false,
+            motion_codecs: false,
+            archive_writes: false,
+            archive_ranges: ranges,
+            read_observer: None,
+            transport: Box::new(
+                transport::Transport::local_python(
+                    test_python(), HELPER, Duration::from_secs(30), config.maximum_payload_bytes,
+                ).unwrap(),
+            ),
+            config,
+        }
+    }
+
+    fn session_with_setup(setup: &str) -> RemoteSession {
+        let config = RemoteConfig::default();
+        RemoteSession {
+            host: "test".into(),
+            python_command: "python3".into(),
+            progressive: false,
+            first_pose: false,
+            motion_codecs: false,
+            archive_writes: false,
+            archive_ranges: 3,
+            read_observer: None,
+            transport: Box::new(
+                transport::Transport::local_python(
+                    test_python(), &test_helper(setup), Duration::from_secs(30), config.maximum_payload_bytes,
+                ).unwrap(),
+            ),
+            config,
+        }
+    }
+
+    fn compact_parts_at(path: &std::path::Path) -> (Vec<u8>, bool, Option<crate::takm::FirstPointsOrigin>, Vec<u8>, Vec<u8>) {
+        let file = std::fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = crate::takm::v2::Archive::open(&file, len).unwrap();
+        let parts = archive.compact_source_parts().unwrap().unwrap();
+        (parts.first_points, parts.first_points_valid, parts.origin, parts.plates, parts.analog)
+    }
+
+    fn compact_first_header(path: &std::path::Path) -> (u8, Vec<u8>, Vec<u8>) {
+        let file = std::fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = crate::takm::v2::Archive::open(&file, len).unwrap();
+        let (packed, origin) = archive.compact_first_points_packed().unwrap().unwrap();
+        (origin as u8, packed.get(72..104).unwrap().to_vec(), packed)
+    }
+
+    fn local_facts(path: &std::path::Path) -> Option<crate::takm::FirstPoints> {
+        let file = std::fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        crate::takm::v2::Archive::open(&file, len).unwrap().first_points_facts().unwrap()
+    }
+
+    type FirstBits = (u32, u32, Option<u64>, Vec<(Option<String>, Option<[u8; 16]>, Vec<u32>, Vec<[u32; 3]>)>, crate::takm::FirstPointsOrigin);
+
+    fn first_snapshot(path: &std::path::Path) -> FirstBits {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (input, origin) = crate::takm::first_points(path, &cancel).unwrap().unwrap();
+        let tracks = input.tracks.into_iter().map(|track| (
+            track.number, track.uid, track.frames,
+            track.positions.into_iter().map(|p| p.map(f32::to_bits)).collect(),
+        )).collect();
+        (input.first_frame, input.last_frame, input.frame_rate.map(f64::to_bits), tracks, origin)
+    }
+
+    fn compact_doc(path: &std::path::Path, loaded: &RemoteTake) -> crate::edit::EditDocument {
+        let (prepared, _) = loaded.edit_streams.prepare(path, loaded.take.file_size as usize).unwrap();
+        let mut doc = crate::edit::EditDocument::unloaded(path.to_path_buf());
+        doc.install_prepared(doc.revision(), prepared).unwrap();
+        doc
+    }
+
+    fn assert_no_parts(dir: &std::path::Path, context: &str) {
+        let leftovers: Vec<String> = std::fs::read_dir(dir).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part") || name.contains(".part."))
+            .collect();
+        assert!(leftovers.is_empty(), "{context}: part leftovers {leftovers:?}");
+    }
+
+    #[test]
+    fn compact_server_staged_open_matches_local_open_and_devices() {
+        let (fixture, path) = device_fixture();
+        let cancel = CancelToken::default();
+        let mut local_full = crate::tak::read_take(&fixture.0).unwrap();
+        let mut local_stages = Vec::new();
+        let local_fast = crate::tak::fast_read::read_take_staged(&fixture.0, false, |stage| {
+            local_stages.push((matches!(stage.kind, crate::tak::fast_read::LocalStageKind::FirstPose), stage.take.clone()));
+            Ok(())
+        }).unwrap();
+        assert_eq!(local_stages.len(), 2);
+        let mut remote = RemoteSession::local_for_test("");
+        let mut remote_stages = Vec::new();
+        let mut loaded = remote.open_staged(&path, None, &cancel, |stage| match stage {
+            RemoteStage::ArchiveFirstPose(take, _) => remote_stages.push((true, take.take.clone())),
+            RemoteStage::Preview(take, _) => remote_stages.push((false, take.take.clone())),
+            _ => panic!("unexpected compact open stage"),
+        }).unwrap();
+        assert_eq!(remote_stages.len(), 2);
+        for (index, ((local_first, local), (remote_first, remote))) in local_stages.iter().zip(&remote_stages).enumerate() {
+            assert_eq!(local_first, remote_first, "stage {index}");
+            assert_eq!(verification_data(local)["marker_samples"], verification_data(remote)["marker_samples"], "stage {index}");
+        }
+        assert_eq!(loaded.first_points, local_fast.first_points);
+        assert_eq!(loaded.first_points, local_facts(&fixture.0));
+        assert!(loaded.source.is_compact());
+        assert!(loaded.analog_pending());
+        assert_eq!(loaded.comments, crate::comments::header_line().as_bytes());
+        remote.read_initial_analog(&mut loaded, &cancel).unwrap();
+        assert!(!loaded.take.plates.is_empty());
+        assert!(loaded.lazy_analog_pending());
+        remote.read_lazy_analog(&mut loaded, &cancel).unwrap();
+        local_full.path = loaded.take.path.clone();
+        assert_eq!(verification_data(&loaded.take), verification_data(&local_full));
+    }
+
+    #[test]
+    fn compact_server_archive_ranges_three_and_old_client_refusal() {
+        let (fixture, path) = compact_fixture();
+        let cancel = CancelToken::default();
+        let error = session_with_ranges(2).open(&path, &cancel).err().expect("old client must be refused");
+        assert!(error.contains("이 파일은 새 형식이에요"), "{error}");
+        let compact = session_with_ranges(3).open(&path, &cancel).unwrap();
+        assert!(compact.source.is_compact());
+        assert_eq!(compact.first_points, local_facts(&fixture.0));
+        let dir = crate::test_support::TempDir::new("compact_ordinary_ranges");
+        let ordinary = dir.join("ordinary.takm");
+        std::fs::write(&ordinary, crate::takm::v2::compact_pair_hybrid(30)).unwrap();
+        let two = session_with_ranges(2).open(ordinary.to_str().unwrap(), &cancel).unwrap();
+        let three = session_with_ranges(3).open(ordinary.to_str().unwrap(), &cancel).unwrap();
+        assert!(two.first_points.is_none() && three.first_points.is_none());
+        assert!(!two.source.is_compact() && !three.source.is_compact());
+        assert_eq!(verification_data(&two.take), verification_data(&three.take));
+    }
+
+    #[test]
+    fn compact_server_first_points_fetch_matches_local_reconstruct_input() {
+        let (fixture, path) = compact_fixture();
+        let cancel = CancelToken::default();
+        let mut remote = session_with_ranges(3);
+        let loaded = remote.open(&path, &cancel).unwrap();
+        let (input, origin) = remote.first_points(&loaded.source, &cancel).unwrap().unwrap();
+        let local = crate::takm::first_points(&fixture.0, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap().unwrap();
+        assert_eq!(origin, local.1);
+        assert_eq!(input, local.0);
+        let dir = crate::test_support::TempDir::new("compact_first_points_ordinary");
+        let ordinary = dir.join("ordinary.takm");
+        std::fs::write(&ordinary, crate::takm::v2::compact_pair_hybrid(30)).unwrap();
+        let plain = session_with_ranges(3).open(ordinary.to_str().unwrap(), &cancel).unwrap();
+        assert_eq!(remote.first_points(&plain.source, &cancel).unwrap(), None);
+    }
+
+    #[test]
+    fn compact_server_comments_progress_keep_first_points_and_devices() {
+        let (fixture, path) = device_fixture();
+        let cancel = CancelToken::default();
+        let mut remote = session_with_ranges(3);
+        let loaded = remote.open(&path, &cancel).unwrap();
+        let raw_before = std::fs::read(&fixture.0).unwrap();
+        let fixed_len = {
+            let file = std::fs::File::open(&fixture.0).unwrap();
+            let len = file.metadata().unwrap().len();
+            crate::takm::v2::Archive::open(&file, len).unwrap().fixed_len() as usize
+        };
+        let before_parts = compact_parts_at(&fixture.0);
+        let before_first = first_snapshot(&fixture.0);
+        let before_take = crate::tak::read_take(&fixture.0).unwrap();
+        let appended = remote.append(&loaded.source, &[write_event(1)], &cancel).unwrap();
+        assert!(!appended.existing);
+        let raw_after = std::fs::read(&fixture.0).unwrap();
+        assert_eq!(&raw_after[..fixed_len], &raw_before[..fixed_len], "append keeps fixed body");
+        assert!(raw_after.len() > raw_before.len());
+        assert_eq!(compact_parts_at(&fixture.0).0, before_parts.0, "append keeps first points");
+        let reopened = session_with_ranges(3).open(&path, &cancel).unwrap();
+        assert_eq!(crate::comments::parse(std::str::from_utf8(&reopened.comments).unwrap()).events.len(), 1);
+        assert_eq!(remote.comment_id_floor(&reopened.source, &cancel).unwrap(), 2);
+        assert_eq!(crate::tak::read_take(&fixture.0).unwrap().meta("Progress"), Some("7"));
+        {
+            let file = std::fs::File::open(&fixture.0).unwrap();
+            let archive = crate::takm::v2::Archive::open(&file, file.metadata().unwrap().len()).unwrap();
+            let fixed = archive.restore().unwrap();
+            let logical = crate::takm::v2_write::Logical::parse(&fixed).unwrap();
+            let row = logical.index.streams.iter().find(|row| row.name == "MetaData.dat").unwrap();
+            let meta = logical.stream(row);
+            crate::tak::metadata::parse_properties(meta).unwrap();
+            let patched = crate::tak::metadata::patch_progress(meta, Some(7), Some(18)).unwrap();
+            crate::tak::metadata::parse_properties(&patched).unwrap();
+        }
+        let outcome = remote.write_progress(&reopened.source, Some(7), Some(18), &cancel).unwrap();
+        assert!(!outcome.existing);
+        let after_take = crate::tak::read_take(&fixture.0).unwrap();
+        assert_eq!(after_take.meta("Progress"), Some("18"));
+        let after_parts = compact_parts_at(&fixture.0);
+        assert!(after_parts.1);
+        assert_eq!(after_parts.2, before_parts.2);
+        assert_eq!(after_parts.0, before_parts.0, "progress keeps first-points member");
+        assert_eq!(after_parts.3, before_parts.3, "progress keeps plates");
+        assert_eq!(after_parts.4, before_parts.4, "progress keeps analog");
+        assert_eq!(first_snapshot(&fixture.0), before_first);
+        assert_eq!(verification_data(&after_take)["marker_samples"], verification_data(&before_take)["marker_samples"]);
+        assert_eq!(verification_data(&after_take)["analog_samples"], verification_data(&before_take)["analog_samples"]);
+        let stale = session_with_ranges(3).open(&path, &cancel).unwrap();
+        let raw = std::fs::read(&fixture.0).unwrap();
+        let error = remote.write_progress(&stale.source, Some(7), Some(20), &cancel).unwrap_err();
+        assert!(error.contains("source_changed"), "{error}");
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), raw);
+        let rows = remote.progress_batch(std::slice::from_ref(&path), &cancel).unwrap();
+        let row = rows[0].as_ref().unwrap();
+        assert_eq!(row.value, None);
+        assert!(row.source.is_compact());
+        assert_no_parts(&fixture.1, "comments/progress");
+    }
+
+    #[test]
+    fn compact_server_marker_save_save_as_and_conflict_keep_first_points() {
+        let (fixture, path) = compact_fixture();
+        let cancel = CancelToken::default();
+        let mut remote = session_with_ranges(3);
+        let loaded = remote.open(&path, &cancel).unwrap();
+        let before_parts = compact_parts_at(&fixture.0);
+        let before_first = first_snapshot(&fixture.0);
+        let before_header = compact_first_header(&fixture.0);
+        let before_take = crate::tak::read_take(&fixture.0).unwrap();
+        let mut doc = compact_doc(&fixture.0, &loaded);
+        crate::edit::shift_first_sample(&mut doc, 0.125);
+        let state = doc.snapshot();
+        let saved = remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[write_event(1)], &cancel).unwrap();
+        assert!(!saved.existing && saved.path == path);
+        let after_parts = compact_parts_at(&fixture.0);
+        assert!(after_parts.1);
+        assert_eq!(after_parts.2, before_parts.2, "origin stays");
+        assert_eq!(after_parts.3, before_parts.3, "marker save keeps plates bytes");
+        assert_eq!(after_parts.4, before_parts.4, "marker save keeps analog bytes");
+        let after_header = compact_first_header(&fixture.0);
+        assert_eq!(after_header.0, before_header.0, "first-point origin byte stays");
+        assert_eq!(after_header.1, before_header.1, "F fingerprint stays");
+        assert_ne!(after_header.2, before_header.2, "P fingerprint changes");
+        assert_eq!(first_snapshot(&fixture.0), before_first, "first points bits stay");
+        let after_take = crate::tak::read_take(&fixture.0).unwrap();
+        assert_eq!(verification_data(&after_take)["analog_samples"], verification_data(&before_take)["analog_samples"]);
+        let reopened = session_with_ranges(3).open(&path, &cancel).unwrap();
+        let comments = crate::comments::parse(std::str::from_utf8(&reopened.comments).unwrap());
+        assert_eq!(comments.events.len(), 1);
+        let mut reopened_doc = compact_doc(&fixture.0, &reopened);
+        let uid = state.track_order()[0];
+        assert_eq!(reopened_doc.snapshot().track(&uid).unwrap().samples, state.track(&uid).unwrap().samples);
+        crate::edit::shift_first_sample(&mut reopened_doc, 0.25);
+        let state2 = reopened_doc.snapshot();
+        let (nodes, channels) = reopened.edit_streams.serialize(&state2).unwrap();
+        let saved2 = remote.save_patch_parts(&reopened.source, &nodes, &channels, &[], &cancel).unwrap();
+        assert!(!saved2.existing);
+        assert_eq!(first_snapshot(&fixture.0), before_first);
+        assert_eq!(compact_parts_at(&fixture.0).3, before_parts.3);
+        let current = session_with_ranges(3).open(&path, &cancel).unwrap();
+        let mut copy_doc = compact_doc(&fixture.0, &current);
+        crate::edit::shift_first_sample(&mut copy_doc, 0.5);
+        let copy_state = copy_doc.snapshot();
+        let source_raw = std::fs::read(&fixture.0).unwrap();
+        let copy = fixture.1.join("copy.takm");
+        let copied = remote.save_patch_as(&current.source, &copy_state, &current.edit_streams, &[write_event(2)], copy.to_str().unwrap(), &cancel).unwrap();
+        assert!(!copied.existing);
+        assert_eq!(copied.path, copy.to_str().unwrap());
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), source_raw, "Save As leaves source unchanged");
+        let copy_parts = compact_parts_at(&copy);
+        assert!(copy_parts.1);
+        assert_eq!(copy_parts.2, before_parts.2);
+        assert_eq!(copy_parts.3, before_parts.3);
+        assert_eq!(copy_parts.4, before_parts.4);
+        assert_eq!(first_snapshot(&copy), before_first);
+        let copy_open = session_with_ranges(3).open(copy.to_str().unwrap(), &cancel).unwrap();
+        assert_eq!(crate::comments::parse(std::str::from_utf8(&copy_open.comments).unwrap()).events.len(), 2);
+        let copy_before = std::fs::read(&copy).unwrap();
+        let again = remote.save_patch_as(&current.source, &copy_state, &current.edit_streams, &[], copy.to_str().unwrap(), &cancel).unwrap();
+        assert!(again.existing);
+        assert_eq!(std::fs::read(&copy).unwrap(), copy_before);
+        let stale = session_with_ranges(3).open(&path, &cancel).unwrap();
+        let mut stale_doc = compact_doc(&fixture.0, &stale);
+        crate::edit::shift_first_sample(&mut stale_doc, 0.75);
+        let stale_state = stale_doc.snapshot();
+        std::fs::OpenOptions::new().append(true).open(&fixture.0).unwrap().write_all(b"changed").unwrap();
+        let changed = std::fs::read(&fixture.0).unwrap();
+        let error = remote.save_patch(&stale.source, &stale_state, &stale.edit_streams, &[], &cancel).unwrap_err();
+        assert!(error.contains("source_changed"), "{error}");
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), changed);
+        assert_no_parts(&fixture.1, "marker save");
+    }
+
+    #[test]
+    fn compact_server_unopened_progress_and_edit_target_use_compact_route() {
+        let (fixture, path) = device_fixture();
+        let cancel = CancelToken::default();
+        let mut remote = session_with_ranges(3);
+        let plan = remote.edit_target(&path, false, false, &cancel).unwrap();
+        assert!(plan.source.is_compact());
+        let rows = remote.progress_batch(std::slice::from_ref(&path), &cancel).unwrap();
+        let source = rows[0].as_ref().unwrap().source.clone();
+        assert!(source.is_compact());
+        let before = compact_parts_at(&fixture.0);
+        let outcome = remote.write_progress(&source, Some(7), Some(21), &cancel).unwrap();
+        assert!(!outcome.existing);
+        assert_eq!(crate::tak::read_take(&fixture.0).unwrap().meta("Progress"), Some("21"));
+        let after = compact_parts_at(&fixture.0);
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.3, before.3);
+        assert_eq!(after.4, before.4);
+        assert_no_parts(&fixture.1, "unopened progress");
+    }
+
+    #[test]
+    fn compact_server_wrong_slice_and_broken_connection_are_refused() {
+        let cancel = CancelToken::default();
+        let open_damage = concat!(
+            "_original_dispatch = Server.dispatch\n",
+            "def _damage(self, request, send_first=None):\n",
+            "    header, blocks = _original_dispatch(self, request, send_first)\n",
+            "    if request.get('op') == 'open' and blocks:\n",
+            "        blocks = list(blocks)\n",
+            "        blocks[1] = bytes([blocks[1][0] ^ 1]) + blocks[1][1:]\n",
+            "    return header, blocks\n",
+            "Server.dispatch = _damage\n"
+        );
+        {
+            let (fixture, path) = compact_fixture();
+            let before = std::fs::read(&fixture.0).unwrap();
+            let mut remote = session_with_setup(open_damage);
+            let error = remote.open(&path, &cancel).err().expect("damaged slice must be refused");
+            assert!(error.contains("SHA-256") || error.contains("Invalid"), "{error}");
+            assert_eq!(std::fs::read(&fixture.0).unwrap(), before);
+        }
+        let parts_damage = concat!(
+            "_original_dispatch = Server.dispatch\n",
+            "def _damage(self, request, send_first=None):\n",
+            "    header, blocks = _original_dispatch(self, request, send_first)\n",
+            "    if request.get('op') == 'compact_parts' and len(blocks) > 1:\n",
+            "        blocks = list(blocks)\n",
+            "        blocks[1] = bytes([blocks[1][0] ^ 1]) + blocks[1][1:]\n",
+            "    return header, blocks\n",
+            "Server.dispatch = _damage\n"
+        );
+        {
+            let (fixture, path) = compact_fixture();
+            let before = std::fs::read(&fixture.0).unwrap();
+            let mut remote = session_with_setup(parts_damage);
+            let loaded = remote.open(&path, &cancel).unwrap();
+            let mut doc = compact_doc(&fixture.0, &loaded);
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            let error = remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[], &cancel).unwrap_err();
+            assert!(error.contains("Invalid compact slice from server") || error.contains("SHA-256"), "{error}");
+            assert_eq!(std::fs::read(&fixture.0).unwrap(), before);
+            assert_no_parts(&fixture.1, "wrong slice save");
+        }
+        for (step, code) in [
+            ("compact_parts", "raise BrokenPipeError('lost at parts')"),
+            ("compact_begin", "raise BrokenPipeError('lost at begin')"),
+            ("compact_chunk", "raise BrokenPipeError('lost at chunk')"),
+            ("compact_save", "raise BrokenPipeError('lost at save')"),
+        ] {
+            let setup = format!(
+                "_original_dispatch = Server.dispatch\ndef _fail(self, request, send_first=None):\n    if request.get('op') == '{step}':\n        {code}\n    return _original_dispatch(self, request, send_first)\nServer.dispatch = _fail\n"
+            );
+            let (fixture, path) = compact_fixture();
+            let before = std::fs::read(&fixture.0).unwrap();
+            let mut remote = session_with_setup(&setup);
+            let loaded = remote.open(&path, &cancel).unwrap();
+            let mut doc = compact_doc(&fixture.0, &loaded);
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            let error = remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[], &cancel).unwrap_err();
+            assert!(!error.is_empty(), "{step}");
+            assert_eq!(std::fs::read(&fixture.0).unwrap(), before, "{step} must leave file unchanged");
+            assert_no_parts(&fixture.1, step);
+        }
+        let lost = "_original_dispatch = Server.dispatch\ndef _drop(self, request, send_first=None):\n    header, blocks = _original_dispatch(self, request, send_first)\n    if request.get('op') == 'compact_save':\n        os._exit(0)\n    return header, blocks\nServer.dispatch = _drop\n";
+        let (fixture, path) = compact_fixture();
+        let before = std::fs::read(&fixture.0).unwrap();
+        let before_first = first_snapshot(&fixture.0);
+        let mut remote = session_with_setup(lost);
+        let loaded = remote.open(&path, &cancel).unwrap();
+        let mut doc = compact_doc(&fixture.0, &loaded);
+        crate::edit::shift_first_sample(&mut doc, 0.125);
+        let state = doc.snapshot();
+        let (nodes, channels) = loaded.edit_streams.serialize(&state).unwrap();
+        match remote.submit_patch(&loaded.source, Some((&nodes, &channels)), &[], &cancel) {
+            Ok(Err(error)) => assert!(!error.is_empty()),
+            other => panic!("expected lost reply after publication, got {other:?}"),
+        }
+        assert_ne!(std::fs::read(&fixture.0).unwrap(), before);
+        assert_eq!(first_snapshot(&fixture.0), before_first);
+        assert_no_parts(&fixture.1, "lost reply");
+    }
+
+    fn long_tak(frames: u32) -> Vec<u8> {
+        use crate::edit::reconstruct::fixture;
+        let tracks = vec![
+            fixture::track("LASI", 100, Some(fixture::ASSET), 1, fixture::frames(0..=frames - 1, 10.0)),
+            fixture::track("OLD1", 101, Some(fixture::GROUP), 0, fixture::frames(0..=frames - 1, 20.0)),
+            fixture::track("Unlabeled 7", 102, None, 0, fixture::frames(0..=frames - 1, 30.0)),
+        ];
+        fixture::build_tak(100.0, 0, frames - 1, true,
+            &[("OpenSet", fixture::GROUP, &[("OLD1", 1), ("OLD2", 2)])], &tracks, true)
+    }
+
+    #[test]
+    fn compact_server_6000_frame_bytes_old_and_new() {
+        let dir = crate::test_support::TempDir::new("compact_bytes_6000");
+        let raw = long_tak(6000);
+        let mut legacy = Vec::new();
+        crate::takm::write(&mut legacy, &raw, "long.tak", "test").unwrap();
+        let ordinary = dir.join("ordinary.takm");
+        let mut file = std::fs::File::create(&ordinary).unwrap();
+        crate::takm::write_v2_from_v1(&mut file, &legacy).unwrap();
+        drop(file);
+        let compact = dir.join("compact.takm");
+        let compact_bytes = crate::takm::v2::compact_from_hybrid(
+            &std::fs::read(&ordinary).unwrap(), crate::takm::FirstPointsOrigin::Imported,
+        ).unwrap();
+        std::fs::write(&compact, compact_bytes).unwrap();
+        let mut measures = [0u64; 4];
+        for (index, path) in [&ordinary, &compact].into_iter().enumerate() {
+            let cancel = CancelToken::default();
+            let mut session = RemoteSession::local_for_test("");
+            let before_open = session.received_bytes();
+            let mut loaded = session.open_staged(path.to_str().unwrap(), None, &cancel, |_| {}).unwrap();
+            session.read_initial_analog(&mut loaded, &cancel).unwrap();
+            session.read_lazy_analog(&mut loaded, &cancel).unwrap();
+            measures[index * 2] = session.received_bytes() - before_open;
+            let (prepared, _) = loaded.edit_streams.prepare(path, loaded.take.file_size as usize).unwrap();
+            let mut doc = crate::edit::EditDocument::unloaded(path.clone());
+            doc.install_prepared(doc.revision(), prepared).unwrap();
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            let before_save = session.sent_bytes();
+            let saved = session.save_patch(&loaded.source, &state, &loaded.edit_streams, &[], &cancel);
+            measures[index * 2 + 1] = session.sent_bytes() - before_save;
+            if index == 1 {
+                saved.unwrap();
+            } else if let Err(error) = saved {
+                eprintln!("6000-frame ordinary save stopped after upload: {error}");
+            }
+        }
+        eprintln!("6000-frame bytes sent: ordinary open={} save={}; compact open={} save={}",
+            measures[0], measures[1], measures[2], measures[3]);
+    }
+
+    #[test]
+    fn compact_server_marker_save_keeps_torn_tail() {
+        let (fixture, path) = compact_fixture();
+        let cancel = CancelToken::default();
+        let raw = std::fs::read(&fixture.0).unwrap();
+        let file = std::fs::File::open(&fixture.0).unwrap();
+        let archive = crate::takm::v2::Archive::open(&file, raw.len() as u64).unwrap();
+        let append_at = archive.journal().unwrap().append_offset as usize;
+        let comments_at = archive.fixed_len() as usize + 1024;
+        drop(file);
+        crate::takm::append_events(&fixture.0, &[write_event(1)]).unwrap();
+        let appended = std::fs::read(&fixture.0).unwrap();
+        assert!(appended.len() > append_at + 512 + 10);
+        let torn = appended[append_at..append_at + 522].to_vec();
+        std::fs::write(&fixture.0, &appended[..append_at + 512 + 10]).unwrap();
+        let mut remote = session_with_ranges(3);
+        let loaded = remote.open(&path, &cancel).unwrap();
+        let mut doc = compact_doc(&fixture.0, &loaded);
+        crate::edit::shift_first_sample(&mut doc, 0.125);
+        let state = doc.snapshot();
+        let saved = remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[], &cancel);
+        assert!(saved.is_ok(), "server compact marker save must keep a torn Comment tail like local save: {saved:?}");
+        crate::takm::verify_fixed(&fixture.0).unwrap();
+        let bytes = std::fs::read(&fixture.0).unwrap();
+        let file = std::fs::File::open(&fixture.0).unwrap();
+        let archive = crate::takm::v2::Archive::open(&file, bytes.len() as u64).unwrap();
+        let new_append_at = archive.journal().unwrap().append_offset as usize;
+        let new_comments_at = archive.fixed_len() as usize + 1024;
+        assert_eq!(&bytes[new_comments_at..new_append_at], &appended[comments_at..append_at], "base Comment member stays");
+        assert_eq!(&bytes[new_append_at..], &torn, "torn suffix stays byte for byte");
+        let reopened = session_with_ranges(3).open(&path, &cancel).unwrap();
+        let reopened_doc = compact_doc(&fixture.0, &reopened);
+        let uid = state.track_order()[0];
+        assert_eq!(reopened_doc.snapshot().track(&uid).unwrap().samples, state.track(&uid).unwrap().samples);
+
+        let (fixture, path) = compact_fixture();
+        let raw = std::fs::read(&fixture.0).unwrap();
+        let file = std::fs::File::open(&fixture.0).unwrap();
+        let archive = crate::takm::v2::Archive::open(&file, raw.len() as u64).unwrap();
+        let append_at = archive.journal().unwrap().append_offset as usize;
+        drop(file);
+        crate::takm::append_events(&fixture.0, &[write_event(1)]).unwrap();
+        let appended = std::fs::read(&fixture.0).unwrap();
+        std::fs::write(&fixture.0, &appended[..append_at + 512 + 10]).unwrap();
+        let mut remote = session_with_ranges(3);
+        let loaded = remote.open(&path, &cancel).unwrap();
+        let mut doc = compact_doc(&fixture.0, &loaded);
+        crate::edit::shift_first_sample(&mut doc, 0.125);
+        let state = doc.snapshot();
+        let saved = remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[write_event(2)], &cancel);
+        assert!(saved.is_ok(), "compact marker save with Comment events replaces a torn tail: {saved:?}");
+        crate::takm::verify_fixed(&fixture.0).unwrap();
+        let bytes = std::fs::read(&fixture.0).unwrap();
+        let file = std::fs::File::open(&fixture.0).unwrap();
+        let archive = crate::takm::v2::Archive::open(&file, bytes.len() as u64).unwrap();
+        assert!(!archive.journal().unwrap().cut, "events write a complete Comment tail");
+        let reopened = session_with_ranges(3).open(&path, &cancel).unwrap();
+        assert_eq!(crate::comments::parse(std::str::from_utf8(&reopened.comments).unwrap()).events.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_saves_keep_file_rights() {
+        use std::os::unix::fs::PermissionsExt;
+        let cancel = CancelToken::default();
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set = |path: &std::path::Path, bits: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        {
+            let (fixture, path) = compact_fixture();
+            set(&fixture.0, 0o640);
+            let mut remote = session_with_ranges(3);
+            let loaded = remote.open(&path, &cancel).unwrap();
+            let mut doc = compact_doc(&fixture.0, &loaded);
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[], &cancel).unwrap();
+            assert_eq!(mode(&fixture.0), 0o640, "compact marker save keeps file rights");
+        }
+        {
+            let (fixture, path) = compact_fixture();
+            set(&fixture.0, 0o640);
+            let mut recording = crate::takm::actions::Recording::open(&fixture.0).unwrap();
+            recording.finish(0, 5, b"{}\n").unwrap();
+            let recording_id = recording.id().to_owned();
+            drop(recording);
+            assert_eq!(mode(&fixture.0), 0o640, "recording save keeps file rights");
+            let mut remote = session_with_ranges(3);
+            let loaded = remote.open(&path, &cancel).unwrap();
+            let mut doc = compact_doc(&fixture.0, &loaded);
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[write_event(1)], &cancel).unwrap();
+            assert_eq!(mode(&fixture.0), 0o640, "compact Comment and recording save keeps file rights");
+            assert_eq!(crate::takm::actions::read(&fixture.0, &recording_id).unwrap(), b"{}\n");
+        }
+        {
+            let fixture = Fixture::new(true);
+            set(&fixture.0, 0o640);
+            let mut remote = session();
+            let loaded = remote.open(fixture.0.to_str().unwrap(), &cancel).unwrap();
+            let (prepared, _) = loaded.edit_streams.prepare(&fixture.0, loaded.take.file_size as usize).unwrap();
+            let mut doc = crate::edit::EditDocument::unloaded(fixture.0.clone());
+            doc.install_prepared(doc.revision(), prepared).unwrap();
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[], &cancel).unwrap();
+            assert_eq!(mode(&fixture.0), 0o640, "ordinary marker save keeps file rights");
+        }
+        {
+            let fixture = Fixture::new(true);
+            set(&fixture.0, 0o640);
+            let mut remote = session();
+            let loaded = remote.open(fixture.0.to_str().unwrap(), &cancel).unwrap();
+            let (prepared, _) = loaded.edit_streams.prepare(&fixture.0, loaded.take.file_size as usize).unwrap();
+            let mut doc = crate::edit::EditDocument::unloaded(fixture.0.clone());
+            doc.install_prepared(doc.revision(), prepared).unwrap();
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            remote.save_patch(&loaded.source, &state, &loaded.edit_streams, &[write_event(1)], &cancel).unwrap();
+            assert_eq!(mode(&fixture.0), 0o640, "ordinary save with Comments keeps file rights");
+        }
+        {
+            let fixture = Fixture::new(false);
+            set(&fixture.0, 0o640);
+            let mut remote = session();
+            let loaded = remote.open(fixture.0.to_str().unwrap(), &cancel).unwrap();
+            let outcome = remote.convert(&loaded.source, &cancel).unwrap();
+            assert_eq!(mode(std::path::Path::new(&outcome.path)), 0o600, "conversion keeps ordinary new-file rights");
+        }
+    }
+
+    #[test]
+    fn compact_server_append_returns_compact_source() {
+        let cancel = CancelToken::default();
+        {
+            let (fixture, path) = compact_fixture();
+            let mut remote = session_with_ranges(3);
+            let loaded = remote.open(&path, &cancel).unwrap();
+            let appended = remote.append(&loaded.source, &[write_event(1)], &cancel).unwrap();
+            let progress = remote.write_progress(&appended.source, Some(7), Some(18), &cancel);
+            assert!(progress.is_ok(), "progress after append uses the compact route: {progress:?}");
+            assert!(appended.source.is_compact(), "append response keeps compact source facts");
+            assert_eq!(crate::tak::read_take(&fixture.0).unwrap().meta("Progress"), Some("18"));
+        }
+        {
+            let (fixture, path) = compact_fixture();
+            let mut remote = session_with_ranges(3);
+            let loaded = remote.open(&path, &cancel).unwrap();
+            let mut doc = compact_doc(&fixture.0, &loaded);
+            crate::edit::shift_first_sample(&mut doc, 0.125);
+            let state = doc.snapshot();
+            let appended = remote.append(&loaded.source, &[write_event(1)], &cancel).unwrap();
+            let saved = remote.save_patch(&appended.source, &state, &loaded.edit_streams, &[], &cancel);
+            assert!(saved.is_ok(), "marker save after append uses the compact route: {saved:?}");
+        }
+    }
 }
 
 /// These tests exercise session decoding and failures without running SSH or Python.
@@ -869,6 +1547,7 @@ mod fake_tests {
                 first_pose: false,
                 motion_codecs: false,
                 archive_writes: false,
+            archive_ranges: 3,
                 read_observer: None,
                 config: RemoteConfig::default(),
                 transport: Box::new(FakeConnection {
@@ -1229,4 +1908,39 @@ mod fake_tests {
                 .is_err());
         }
     }
+
+    #[test]
+    fn compact_archive_stage_refuses_damaged_slice_before_publishing() {
+        let dir = crate::test_support::TempDir::new("remote_compact_stage");
+        let path = dir.join("compact.takm");
+        std::fs::write(&path, crate::takm::v2::compact_pair_archive(30)).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let archive = crate::takm::v2::Archive::open(&file, size).unwrap();
+        let catalog = archive.catalog_bytes().to_vec();
+        let mut manifest = archive.member("manifest").unwrap();
+        manifest[0] ^= 1;
+        let presence = archive.member("presence").unwrap();
+        let first = archive.member("first").unwrap();
+        let tail = archive.journal().unwrap().bytes;
+        let fixed_len = archive.fixed_len();
+        let identity = json!([1, 2, size, 4, 5, 1, 2, size, 4, 5]);
+        let header = json!({"archive_stage":"first", "identity":identity,
+            "file_size":size, "fixed_len":fixed_len});
+        let (mut remote, requests) = session(vec![]);
+        let cancel = CancelToken::default();
+        let mut shown = 0usize;
+        let error = match remote.finish_archive_open(
+            "/compact.takm", header,
+            vec![catalog, manifest, presence, tail, first],
+            &cancel, Some(&mut |_| shown += 1),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("damaged compact slice must be refused"),
+        };
+        assert!(error.contains("SHA-256") || error.contains("Invalid"), "{error}");
+        assert_eq!(shown, 0, "no stage may be published");
+        assert!(requests.lock().unwrap().is_empty(), "no remote request after the local refusal");
+    }
+
 }

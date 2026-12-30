@@ -335,7 +335,8 @@ impl View {
                 let fallback = fast.analog.as_ref().and_then(|j| j.fallback_reason()).map(str::to_owned)
                     .or_else(|| fast.fallback.is_some().then(|| "파일 구조를 안전하게 나누어 읽을 수 없어요".to_owned()));
                 let (initial, lazy) = fast.analog.map(|job| { let (first, lazy) = job.split(); (Some(first), lazy) }).unwrap_or((None, None));
-                let mut data = ViewData::build_with_plate_devices(fast.take, mapping);
+                let mut data = ViewData::build_with_plate_devices(fast.take, mapping)
+                    .with_first_points(fast.first_points);
                 data.analog_pending = initial.is_some();
                 data.emg_pending = lazy.is_some();
                 if let Some(reason) = &fallback { data.take.warnings.push(format!("장치를 확실히 나누지 못해 아날로그를 모두 읽어요: {reason}")); }

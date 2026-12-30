@@ -112,7 +112,7 @@ fn selection_count_is_visible_even_while_folded() {
 fn entry(path: &str, mark: Option<usize>, outside: bool) -> Entry {
     let path = PathBuf::from(path);
     let add_folder = outside.then(|| path.parent().unwrap().to_path_buf());
-    Entry { path, host: None, mark, hidden: false, loading: false, progress: None, remote: None, remote_windows: false, connected: true, dirty: false, add_folder }
+    Entry { path, host: None, mark, hidden: false, loading: false, progress: None, remote: None, remote_windows: false, connected: true, dirty: false, add_folder, reconstruct: false }
 }
 
 /// Two views: view 0 (active) with b laid over it, view 2 with c from outside WORKSPACE.

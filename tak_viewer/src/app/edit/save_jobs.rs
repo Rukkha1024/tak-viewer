@@ -705,6 +705,7 @@ impl TakViewerApp {
                             let meta = std::fs::metadata(&outcome.destination)
                                 .map_err(|error| SaveFailure::Other(error.to_string()))?;
                             updated.take.file_size = meta.len();
+                            updated.first_points = tak_core::view_data::first_points_facts(&outcome.destination);
                             let source_stamp = (outcome.version.path().to_path_buf(), meta.len(), meta.modified().ok());
                             tak_core::takm::actions::observe(&source_stamp.0, (source_stamp.1, source_stamp.2));
                             let comments = views::CommentsLoad {
@@ -846,6 +847,7 @@ impl TakViewerApp {
                                     let mut view = (*shown).clone();
                                     view.take.path = destination;
                                     view.take.file_size = saved.source_stamp.1;
+                                    view.first_points = saved.view.first_points;
                                     saved.view = view;
                                     let _ = tx.send(SaveMessage::Done(Ok(saved)));
                                     wake.request_repaint();
@@ -860,6 +862,7 @@ impl TakViewerApp {
                         if saved.view.c3d.is_some() {
                             push_recent(&mut self.settings.recent, destination.to_string_lossy().into_owned());
                         }
+                        let first_points = saved.view.first_points;
                         let marked = self.views[slot].edit_document.as_ref().is_some_and(|session| {
                             session.lock().is_ok_and(|mut doc| {
                                 let prior = doc.saved_snapshot();
@@ -869,6 +872,7 @@ impl TakViewerApp {
                                     &prior
                                 } else { &saved.snapshot };
                                 let ok = doc.mark_saved(written, destination.clone()).is_ok();
+                                if ok { doc.set_first_points(first_points); }
                                 drop_later(Some(prior));
                                 ok
                             })

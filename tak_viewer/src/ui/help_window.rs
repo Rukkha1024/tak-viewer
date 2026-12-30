@@ -166,6 +166,7 @@ const SECTIONS: &[(&str, Rows)] = &[
         (concat!(command_key!(), "+Shift+C"), "Model Based is unavailable."),
         ("Merge Up / Merge Down in Tracks", "Keep the upper / lower name. With one free row, Up keeps the name."),
         (concat!("X / Shift+X / ", command_key!(), "+Alt+X"), "Smooth your picks in the range / all markers in the range / all markers in the file."),
+        ("Shift+R", "Reconstruct: replace all points and remove all names. Ctrl+Z brings them back."),
         (concat!(command_key!(), "+S"), "Save your edits."),
     ]),
     ("Comment", &[

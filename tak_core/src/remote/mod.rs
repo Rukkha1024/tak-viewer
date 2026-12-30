@@ -6,6 +6,7 @@ pub use progressive::PreviewMotion;
 mod command;
 mod write;
 mod archive;
+pub(crate) mod compact;
 pub use write::{RemoteEditStreams, RemoteEditTarget, RemoteProgress, RemoteWriteOutcome};
 pub use command::{python_tokens, PYTHON_NOT_FOUND};
 use crate::tak::Take;
@@ -111,11 +112,21 @@ impl RemoteConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct RemoteSource {
     pub host: String,
     pub path: String,
     identity: Value,
+    compact: Option<std::sync::Arc<compact::CompactContext>>,
+}
+impl PartialEq for RemoteSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.host == other.host && self.path == other.path && self.identity == other.identity
+    }
+}
+impl RemoteSource {
+    pub(crate) fn is_compact(&self) -> bool { self.compact.is_some() }
+    pub(crate) fn compact_context(&self) -> Option<&std::sync::Arc<compact::CompactContext>> { self.compact.as_ref() }
 }
 /// Remote memory snapshot. Never pass `take.path` to local save/comment APIs.
 #[derive(Clone)]
@@ -127,6 +138,8 @@ pub struct RemoteTake {
     pub edit_streams: RemoteEditStreams,
     pub fixed_len: u64,
     pub next_comment_id: u64,
+    /// Compact first-points facts from the catalog; None for old files.
+    pub first_points: Option<crate::takm::FirstPoints>,
     analog_pending: bool,
     marker_channels: Vec<u8>,
     channel_order: Vec<bool>,
@@ -146,11 +159,11 @@ impl RemoteTake {
     #[cfg(feature = "test-support")]
     pub fn synthetic(take: Take, host: String, path: String) -> Self {
         Self {
-            take, source: RemoteSource { host, path, identity: Value::Null },
+            take, source: RemoteSource { host, path, identity: Value::Null, compact: None },
             comments: vec![], edit_streams: RemoteEditStreams {
                 nodes: Default::default(), channels: Default::default(), metadata: Default::default(),
             },
-            fixed_len: 0, next_comment_id: 1, analog_pending: false,
+            fixed_len: 0, next_comment_id: 1, first_points: None, analog_pending: false,
             marker_channels: vec![], channel_order: vec![], plate_devices: None, device_types: None,
             fallback_reason: None, initial_read: false, channel_manifest: vec![], channel_owners: vec![],
             marker_proof: None, plate_proof: None, archive: None,
@@ -232,6 +245,7 @@ pub struct RemoteSession {
     first_pose: bool,
     motion_codecs: bool,
     archive_writes: bool,
+    archive_ranges: u8,
     read_observer: Option<ReadObserver>,
 }
 impl RemoteSession {
@@ -264,7 +278,7 @@ impl RemoteSession {
             "windows" => &config.windows_python,
             _ => return Err("remote platform must be linux or windows".into()),
         };
-        let (python_command, (transport, progressive, first_pose, motion_codecs, archive_writes)) = command::discover(command::candidates(platform, python, remembered)?, cancel, |python| {
+        let (python_command, (transport, progressive, first_pose, motion_codecs, archive_writes, archive_ranges)) = command::discover(command::candidates(platform, python, remembered)?, cancel, |python| {
             let mut transport = transport::Transport::connect_cancellable(
                 host, platform, python,
                 Duration::from_secs(config.connect_timeout_seconds),
@@ -274,9 +288,13 @@ impl RemoteSession {
             if hello["protocol"] != "tak-ssh-1" || hello["python_major"] != 3 || !blocks.is_empty() {
                 return Err("Invalid Python 3 helper handshake".into());
             }
-            Ok((transport, hello["progressive_open"] == 1, hello["first_pose"] == 1, hello["motion_codecs"] == 1, hello["archive_ranges"] == 2))
+            let ranges = match hello["archive_ranges"].as_u64() {
+                Some(n) if n >= 2 => n.min(3) as u8,
+                _ => 2,
+            };
+            Ok((transport, hello["progressive_open"] == 1, hello["first_pose"] == 1, hello["motion_codecs"] == 1, ranges >= 2, ranges))
         })?;
-        Ok(Self { host: host.into(), config, transport: Box::new(transport), python_command, progressive, first_pose, motion_codecs, archive_writes, read_observer: None })
+        Ok(Self { host: host.into(), config, transport: Box::new(transport), python_command, progressive, first_pose, motion_codecs, archive_writes, archive_ranges, read_observer: None })
     }
 
     /// The real helper on this computer in place of a server, for tests. It opens in stages like
@@ -287,7 +305,7 @@ impl RemoteSession {
         let transport = transport::Transport::local_python(test_python(), &test_helper(setup),
             Duration::from_secs(30), config.maximum_payload_bytes).unwrap();
         Self { host: "lab".into(), config, transport: Box::new(transport), python_command: test_python().into(),
-            progressive: true, first_pose: true, motion_codecs: true, archive_writes: false, read_observer: None }
+            progressive: true, first_pose: true, motion_codecs: true, archive_writes: false, archive_ranges: 3, read_observer: None }
     }
 
     pub fn observe_reads(&mut self, observer: ReadObserver) {
@@ -319,6 +337,7 @@ impl RemoteSession {
 
     pub fn python_command(&self) -> &str { &self.python_command }
     pub fn received_bytes(&self) -> u64 { self.transport.received_bytes() }
+    pub fn sent_bytes(&self) -> u64 { self.transport.sent_bytes() }
     pub fn received_counter(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> { self.transport.received_counter() }
 
     /// Check process liveness without sending a request. Call only from the SSH
@@ -343,7 +362,7 @@ impl RemoteSession {
     }
 
     fn open_request(&self, path: &str) -> Value {
-        let mut request = json!({"op":"open","archive_ranges":2,"path":path,"max_bytes":self.config.maximum_payload_bytes,"probe_bytes":self.config.probe_bytes});
+        let mut request = json!({"op":"open","archive_ranges":self.archive_ranges,"path":path,"max_bytes":self.config.maximum_payload_bytes,"probe_bytes":self.config.probe_bytes});
         if self.read_observer.is_some() { request["telemetry"] = json!(true); }
         request
     }
@@ -597,6 +616,7 @@ impl RemoteSession {
         let channel_manifest = take.analog.iter().map(|d| d.channels.iter().map(|c| (c.name.clone(), c.kind.clone(), c.dim)).collect()).collect();
         Ok(RemoteTake {
             edit_streams, fixed_len, next_comment_id,
+            first_points: None,
             marker_channels,
             channel_order,
             take,
@@ -604,6 +624,7 @@ impl RemoteSession {
                 host: self.host.clone(),
                 path: path.into(),
                 identity,
+                compact: None,
             },
             comments,
             analog_pending,

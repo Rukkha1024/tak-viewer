@@ -48,6 +48,8 @@ pub(in crate::app) struct Escape {
     /// egui drops text focus on Esc before the app sees the key, so the last frame's is kept.
     text: Option<egui::Id>,
     pub(in crate::app) cancel_dirty: Option<crate::model::action_source::ActionSource>,
+    /// Esc in the Reconstruct question (= Cancel).
+    pub(in crate::app) cancel_reconstruct: Option<crate::model::action_source::ActionSource>,
     /// Windows in the order they appeared, for when egui's top layer is not one of them.
     shown: Vec<AppWindow>,
 }
@@ -117,6 +119,7 @@ impl TakViewerApp {
     pub(in crate::app) fn route_escape(&mut self, ctx: &egui::Context) {
         self.escape.kept.clear();
         self.escape.popup = false;
+        self.escape.cancel_reconstruct = None;
         let presses: Vec<bool> = ctx.input(|i| i.events.iter().filter(|e| is_escape(e))
             .map(|e| matches!(e, egui::Event::Key { repeat: true, .. })).collect());
         if presses.is_empty() { return; }
@@ -131,7 +134,7 @@ impl TakViewerApp {
 
     fn dispatch_escape(&mut self, ctx: &egui::Context) {
         self.escape.spent = false;
-        let asking = self.dirty_prompt.is_some() || self.overlay_prompt().is_some();
+        let asking = self.asking() || self.overlay_prompt().is_some();
         // A capture, a held M and a key being recorded keep their own Esc.
         if self.capture.is_some() || self.hold.is_some() || (!asking && self.hotkey_window.records_keys()) { return; }
         if self.action_log.recordings.list.open {
@@ -146,7 +149,11 @@ impl TakViewerApp {
             self.close_window(window);
         } else if asking {
             take(ctx);
-            self.escape.cancel_dirty = Some(self.action_source());
+            if self.reconstruct_prompt.is_some() {
+                self.escape.cancel_reconstruct = Some(self.action_source());
+            } else {
+                self.escape.cancel_dirty = Some(self.action_source());
+            }
         } else if self.strip_writing() {
             // The text field of a new Comment: its Comment stays without text.
             take(ctx);

@@ -650,6 +650,46 @@ mod tests {
         path
     }
 
+    fn compact_v2(dir: &crate::test_support::TempDir) -> PathBuf {
+        let path = dir.join("sample.takm");
+        std::fs::write(&path, v2::compact_pair_archive(30)).unwrap();
+        std::fs::write(dir.join("sample.tak"), v2::compact_pair_take(30)).unwrap();
+        path
+    }
+
+    #[test]
+    fn recording_appends_only_tail_on_compact_archive() {
+        let dir = crate::test_support::TempDir::new("compact_actions");
+        let path = compact_v2(&dir);
+        crate::takm::append_lines(&path, &["2026-01-01T00:00:00+00:00,add,5,M,1,2,,hello,1,,x,".into()]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let fixed_end = {
+            let file = File::open(&path).unwrap();
+            v2::Archive::open(&file, before.len() as u64).unwrap().journal().unwrap().append_offset as usize
+        };
+        let events = crate::takm::read_comments(&path).unwrap().events;
+        assert!(!events.is_empty());
+        let mut recording = Recording::open(&path).unwrap();
+        let id = recording.id().to_owned();
+        recording.append(0, 100, b"{\"kind\":\"a\"}\n").unwrap();
+        recording.append_split(200, &[b"{\"kind\":\"b\"}\n".to_vec(), b"{\"kind\":\"c\"}\n".to_vec()]).unwrap();
+        recording.finish(3, 300, b"{\"kind\":\"stop\"}\n").unwrap();
+        drop(recording);
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(&before[..fixed_end], &after[..fixed_end], "fixed bytes and existing tail prefix");
+        assert!(after.len() > before.len());
+        let list = list(&path).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        assert_eq!((list[0].parts, list[0].complete, list[0].elapsed_ms), (4, true, 300));
+        assert_eq!(read(&path, &id).unwrap(), b"{\"kind\":\"a\"}\n{\"kind\":\"b\"}\n{\"kind\":\"c\"}\n{\"kind\":\"stop\"}\n");
+        assert_eq!(crate::takm::read_comments(&path).unwrap().events, events);
+        crate::takm::verify_fixed(&path).unwrap();
+        let source = dir.join("sample.tak");
+        assert_eq!(crate::takm::verify::verify(&path, Some(&source)).verdict, crate::takm::verify::Verdict::Identical);
+        assert_eq!(crate::takm::read_take(&path).unwrap().trajectories.len(), 2);
+    }
+
     #[test]
     fn observe_opened_matches_observe_and_keeps_footer_check() {
         let dir = crate::test_support::TempDir::new("observe_opened");

@@ -70,6 +70,8 @@ pub struct Entry {
     pub dirty: bool,
     /// The file's folder, when it is inside no WORKSPACE folder (`폴더 추가` adds it).
     pub add_folder: Option<PathBuf>,
+    /// The open document has replacement points for Reconstruct.
+    pub reconstruct: bool,
 }
 
 /// One view with a file: its own file first, then the file laid over it.
@@ -318,7 +320,8 @@ fn editor_menu(groups: &[Group], entry: &Entry, row: &EditorRowId, selected: &Ed
     menu::editors_file(menu::take(entry_path(entry)), entry.connected && !entry.loading && menu::may_write(entry_path(entry)),
         entry.dirty && entry.connected && !entry.loading, row.file_slot > 0, entry.add_folder.is_none(),
         entry.remote.is_none(), groups.len() > 1, groups.iter().any(|g| g.entries.iter().all(|entry| !entry.dirty)),
-        row.file_slot == 0 && groups.iter().any(|g| g.tab_id == row.tab_id && g.slot == row.slot && g.entries.len() > 1))
+        row.file_slot == 0 && groups.iter().any(|g| g.tab_id == row.tab_id && g.slot == row.slot && g.entries.len() > 1),
+        entry.reconstruct)
 }
 
 fn row(ui: &mut Ui, g: &Group, j: usize, e: &Entry, ws_full: bool, selection: &EditorSelection, groups: &[Group]) -> Option<(ActionSource, EditorAction)> {

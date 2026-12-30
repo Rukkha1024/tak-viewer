@@ -392,3 +392,42 @@ fn recording_append_failures() {
         }
     }
 }
+
+#[test]
+fn edits_append_only_tail_on_compact_archive() {
+    let dir = crate::test_support::TempDir::new("compact_edits");
+    let path = dir.join("sample.takm");
+    std::fs::write(&path, v2::compact_pair_archive(30)).unwrap();
+    let source = dir.join("sample.tak");
+    std::fs::write(&source, v2::compact_pair_take(30)).unwrap();
+    crate::takm::append_lines(&path, &["2026-01-01T00:00:00+00:00,add,5,M,1,2,,hello,1,,x,".into()]).unwrap();
+    let events = crate::takm::read_comments(&path).unwrap().events;
+    assert!(!events.is_empty());
+    assert!(can_write_edits(&path));
+    let mut recording = Recording::open(&path).unwrap();
+    recording.finish(0, 3000, b"{}\n").unwrap();
+    let id = recording.id().to_owned();
+    drop(recording);
+    let before = std::fs::read(&path).unwrap();
+    let fixed_end = {
+        let file = File::open(&path).unwrap();
+        v2::Archive::open(&file, before.len() as u64).unwrap().journal().unwrap().append_offset as usize
+    };
+    let mut token = String::new();
+    let (revision, block) = read_edits_checked(&path, &id, 1, Some(&mut token)).unwrap();
+    assert_eq!((revision, block), (0, EditBlock::None));
+    assert_eq!(write_edits_checked(&path, &id, 1, b"edit-one", Some(0), Some(&mut token)).unwrap(), 1);
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(&before[..fixed_end], &after[..fixed_end], "fixed bytes and existing tail prefix");
+    assert!(after.len() > before.len());
+    let mut reopened = String::new();
+    let (revision, block) = read_edits_checked(&path, &id, 1, Some(&mut reopened)).unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(block, EditBlock::Readable { revision: 1, version: 1, bytes: b"edit-one".to_vec() });
+    assert_eq!(reopened, token);
+    assert_eq!(read(&path, &id).unwrap(), b"{}\n");
+    assert_eq!(crate::takm::read_comments(&path).unwrap().events, events);
+    assert!(can_write_edits(&path));
+    crate::takm::verify_fixed(&path).unwrap();
+    assert_eq!(crate::takm::verify::verify(&path, Some(&source)).verdict, crate::takm::verify::Verdict::Identical);
+}

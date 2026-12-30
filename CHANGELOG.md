@@ -1,5 +1,14 @@
 # 변경 사항
 
+## v0.158.0 — 2026-12-30
+
+- `Reconstruct` brings back the marker points a take had when its `.takm` was made. Open the menu of a file or press `Shift+R`. All names go away, Comments and Progress stay, `Ctrl+Z` undoes it. It works for local files that hold these points, also right after you saved a `.tak` as `.takm`.
+- New `.takm` files are smaller, mostly by a third to a half, and hold these first points. They open as fast as before. Viewers up to v0.157.0 cannot open them: update every computer that reads your files (`Help → Check for Updates…`). Files you already have open and save as before.
+- Editing, Comments, Progress, recordings and files on servers work with the new form. Every save keeps the first points, or tells you why it could not save.
+- New commands: `--update-takm FILE…` brings old files to the new form, `--reconstruct FILE.takm --out NEW.takm` writes a restored copy.
+- Fixed: saving a file on a Linux or Mac server took away the right to read it from everybody else. It keeps its rights now.
+- Fixed: a save could be refused after bringing back a deleted marker when the short id of the marker also occurred by chance in device data.
+
 ## v0.157.0 — 2026-12-29
 
 - A `.takm` file on this computer shows its first picture sooner. On the reference iMac it took 34 ms before and 7 ms now for a 3.6 MB take, 101 ms before and 17 ms now for a 23 MB take. All markers and force plates come a little sooner too.

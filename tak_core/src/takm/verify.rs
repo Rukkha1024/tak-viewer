@@ -337,7 +337,14 @@ impl Verification {
         self.checks.fixed_seal = Check::from_result(
             archive.verify_seal().map(|_| ()), "TAKM2 고정 부분의 SHA-256이 맞아요.",
         );
-        match archive.restore_logical().and_then(|raw| Ok((v2::legacy_index(&raw)?, raw))) {
+        let checked = archive.verify_append_body().and_then(|()| {
+            archive.restore_logical().and_then(|raw| {
+                let index = v2::legacy_index(&raw)?;
+                let _ = archive.compact_first_points(&std::sync::atomic::AtomicBool::new(false))?;
+                Ok((index, raw))
+            })
+        });
+        match checked {
             Ok((index, raw)) => {
                 self.checks.header_table = Check::new(true, "복원한 TAKM 머리, 표, 보관된 스트림과 SHA-256이 맞아요.");
                 (Some(index), Some(raw))

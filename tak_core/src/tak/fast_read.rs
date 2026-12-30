@@ -48,6 +48,8 @@ pub struct FastRead {
     pub fallback: Option<String>,
     /// Stage timings in ms (for `--bench`).
     pub times: Vec<(&'static str, f64)>,
+    /// Compact first-points facts from the catalog; None for old files.
+    pub first_points: Option<crate::takm::FirstPoints>,
 }
 
 /// Data available before exact motion in a local hybrid TAKM2.
@@ -57,6 +59,8 @@ pub struct LocalStage<'a> {
     pub first_frame: u32,
     /// Physical immutable prefix length used by Comment labels for this open.
     pub fixed_len: u64,
+    /// Compact first-points facts from the catalog; None for old files.
+    pub first_points: Option<crate::takm::FirstPoints>,
     pub decoder: &'a Decoder,
     pub comments: &'a crate::comments::Parsed,
 }
@@ -163,6 +167,7 @@ fn read_take_staged_opened(
 ) -> Result<FastRead> {
     let len = file.metadata()?.len();
     let mut decoder = archive.decoder()?;
+    let first_points = archive.first_points_facts()?;
     let member = |name: &str| archive.member(name);
     let read_comments = || archive.journal().map(|j| crate::takm::parse_journal_comments(&j).0);
     // Overlap journal authentication with the first pose. Publish both together.
@@ -181,7 +186,7 @@ fn read_take_staged_opened(
     let start_frame = u32::try_from(first.start_frame).ok();
     publish(LocalStage {
         take: first, kind: LocalStageKind::FirstPose, first_frame: decoder.first_frame(),
-        fixed_len: identity.0,
+        fixed_len: identity.0, first_points,
         decoder: &decoder, comments: &comments,
     })?;
     read_count::mark(file, read_count::Mark::Still);
@@ -204,7 +209,7 @@ fn read_take_staged_opened(
         check_packed_identity_opened(path, file, archive, identity)?;
         publish(LocalStage {
             take: preview, kind: LocalStageKind::Preview, first_frame: decoder.first_frame(),
-            fixed_len: identity.0,
+            fixed_len: identity.0, first_points,
             decoder: &decoder, comments: &comments,
         })?;
     } else {
@@ -306,7 +311,7 @@ pub(crate) fn read_take_fast_with_fallback(
 ) -> Result<FastRead> {
     let t0 = Instant::now();
     if crate::c3d::uses_c3d(path) {
-        return Ok(FastRead { take: crate::c3d::read(path)?, analog: None, fallback: None, times: vec![("C3D", ms(t0))] });
+        return Ok(FastRead { take: crate::c3d::read(path)?, analog: None, fallback: None, times: vec![("C3D", ms(t0))], first_points: None });
     }
     let first = if crate::takm::is_takm_path(path) { markers_first_takm(path, sha) } else { markers_first(path, sha) };
     match first {
@@ -323,6 +328,7 @@ pub(crate) fn read_take_fast_with_fallback(
                 analog: None,
                 fallback: Some(reason),
                 times: vec![("full read (fallback)", ms(t0))],
+                first_points: None,
             })
         }
     }
@@ -697,6 +703,7 @@ fn finish_packed_markers(
     check: impl FnOnce() -> Result<()>,
 ) -> Result<FastRead> {
     let channels = decoder.exact_channels(|name| archive.member(name))?;
+    let first_points = archive.first_points_facts()?;
     let mut take = decode_markers_prepared(
         path, len as usize, decoder.nodes(), &channels, sha, decoder.marker_metadata(),
     )?;
@@ -706,6 +713,7 @@ fn finish_packed_markers(
     take.analog = job.manifest.clone();
     Ok(FastRead {
         take, analog: Some(job), fallback: None, times: vec![("TAKM2 exact markers", ms(start))],
+        first_points,
     })
 }
 
@@ -783,6 +791,7 @@ fn markers_from(
         analog: Some(job),
         fallback: None,
         times,
+        first_points: None,
     }))
 }
 
@@ -858,8 +867,9 @@ fn check_packed_identity(path: &Path, expected: (u64, [u8; 32])) -> Result<()> {
     })
 }
 
-/// Fresh identity check on an open handle: the path must still name the same file and the
-/// seal bytes are read again from disk, never from the parsed directory.
+/// Fresh identity check on an open handle: the path must still name the same file, the file
+/// must still reach the end of the seal member, and the seal bytes are read again from disk,
+/// never from the parsed directory.
 fn check_packed_identity_opened(
     path: &Path,
     file: &File,
@@ -872,6 +882,9 @@ fn check_packed_identity_opened(
             return err("TAKM2 changed during staged read");
         }
         let fixed = archive.fixed_len();
+        if file.metadata()?.len() < crate::takm::v2_write::comment_header(fixed) {
+            return err("TAKM2 changed during staged read");
+        }
         let mut seal = [0u8; 32];
         read_exact_at(file, &mut seal, fixed + v2::BLOCK as u64)?;
         if (fixed, seal) != expected {

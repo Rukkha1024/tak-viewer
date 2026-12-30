@@ -12,6 +12,7 @@ pub(super) struct Data {
     pub(super) tail: Vec<u8>,
     output_table: Option<Value>,
     output_seal: Option<[u8;32]>,
+    output_form: Option<takm::v2_write::Form>,
 }
 pub(super) fn now()->String{
     let secs=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_secs() as i64);
@@ -42,7 +43,7 @@ impl Data {
                 "source":{"name":path.file_name().unwrap_or_default().to_string_lossy(),"size":source.len,"sha256":"0".repeat(64)},
                 "streams":[],"dropped":dropped})
         };
-        Ok(Self{source,file:Some(file),streams,table,tail,output_table:None,output_seal:None})
+        Ok(Self{source,file:Some(file),streams,table,tail,output_table:None,output_seal:None,output_form:None})
     }
 
     /// The same document with nothing read from disk: the opened file is gone or not it anymore.
@@ -66,7 +67,7 @@ impl Data {
             }
         }
         let source=Source{streams:original,table:old.table.clone(),header:old.header.clone(),table_bytes:old.table_bytes.clone(),
-            seal:old.seal,archive_digest:old.archive_digest,tail_start:old.tail_start,v2_tail:None,journal_guard:None,len:old.len};
+            seal:old.seal,archive_digest:old.archive_digest,tail_start:old.tail_start,v2_tail:None,journal_guard:None,len:old.len,first_points:old.first_points,compact:old.compact.clone()};
         let mut streams=Self::kept(&source);
         Self::put_markers(&mut streams,snapshot)?;
         let now=now();
@@ -77,7 +78,7 @@ impl Data {
                 "dropped":filled.dropped.iter().map(|(name,index,size,sha)|json!({"name":name,"index":index,"size":size,"sha256":sha})).collect::<Vec<_>>()}),
             (None,None)=>return Err(EditError::UnsupportedLayout),
         };
-        Ok(Self{tail:rescue.comment_tail(rescue.tail.clone(),list,&now),source,file:None,streams,table,output_table:None,output_seal:None})
+        Ok(Self{tail:rescue.comment_tail(rescue.tail.clone(),list,&now),source,file:None,streams,table,output_table:None,output_seal:None,output_form:None})
     }
 
     pub fn add_comments(&mut self,events:&[comments::Event]){
@@ -124,6 +125,21 @@ impl Data {
         let mut image = std::io::Cursor::new(Vec::new());
         self.write_logical(&mut image, true, inject)?;
         let logical = image.into_inner();
+        if self.source.compact.is_some() {
+            let written = self.write_compact_save(file, &logical)?;
+            if file.metadata().map_err(error)?.len() != written.size { return Err(EditError::UnsupportedLayout); }
+            inject("before_sync")?;
+            file.sync_all().map_err(error)?;
+            return Ok(written.fixed_identity);
+        }
+        if self.source.table.is_none() && self.source.archive_digest.is_none() && self.source.seal.is_none() {
+            let converted = takm::v2_write::write_conversion(file, &logical, &self.tail).map_err(error)?;
+            if file.metadata().map_err(error)?.len() != converted.written.size { return Err(EditError::UnsupportedLayout); }
+            self.output_form = Some(converted.form);
+            inject("before_sync")?;
+            file.sync_all().map_err(error)?;
+            return Ok(converted.written.fixed_identity);
+        }
         let devices = match (&self.file, self.source.archive_digest) {
             (Some(input), Some(digest)) if self.source.len <= SAVE_READ_LIMIT => {
                 let len = input.metadata().map_err(error)?.len();
@@ -134,9 +150,59 @@ impl Data {
         };
         let written = takm::v2_write::archive_with_devices(file, &logical, &self.tail, devices).map_err(error)?;
         if file.metadata().map_err(error)?.len() != written.size { return Err(EditError::UnsupportedLayout); }
+        self.output_form = Some(takm::v2_write::Form::Ordinary);
         inject("before_sync")?;
         file.sync_all().map_err(error)?;
         Ok(written.fixed_identity)
+    }
+
+    fn write_compact_save(
+        &mut self, file: &mut File, logical: &[u8],
+    ) -> Result<takm::v2_write::Written, EditError> {
+        let old = self.source.compact.as_ref().ok_or(EditError::UnsupportedLayout)?;
+        if !old.first_points_valid { return Err(first_points_error()); }
+        let old_origin = old.origin.ok_or_else(first_points_error)?;
+        let old_fixed = self.source.logical_fixed()?;
+        let old_present = takm::v2_write::compact_parts(&old_fixed)
+            .map_err(|_| first_points_error())?
+            .present().map_err(|_| first_points_error())?;
+        let new_parts = takm::v2_write::compact_parts(logical).map_err(|_| first_points_error())?;
+        let new_present = new_parts.present().map_err(|_| first_points_error())?;
+        let (first, first_points) = takm::compact::rebase_with_first(&old.first_points, &old_present, &new_present)
+            .map_err(|_| first_points_error())?;
+        let origin = match old_origin {
+            takm::FirstPointsOrigin::Recorded => takm::compact::Origin::Recorded,
+            takm::FirstPointsOrigin::Imported => takm::compact::Origin::Imported,
+        };
+        let tail = if self.tail == old.logical_tail {
+            old.physical_tail.clone()
+        } else {
+            takm::v2_write::compact_tail(&self.tail).map_err(error)?
+        };
+        let doc = takm::compact::Document {
+            manifest: new_parts.manifest,
+            presence: new_parts.presence,
+            recovery: new_parts.recovery,
+            channels: new_parts.channels,
+            tail,
+            first,
+            origin,
+        };
+        let reuse = takm::compact::Reuse {
+            first_points: Some(&first_points),
+            plates: Some(&old.plates),
+            analog: Some(&old.analog),
+            ..Default::default()
+        };
+        let encoded = takm::compact::encode_with(&doc, &reuse).map_err(|_| first_points_error())?;
+        file.set_len(0).map_err(error)?;
+        file.seek(SeekFrom::Start(0)).map_err(error)?;
+        file.write_all(&encoded.bytes).map_err(error)?;
+        self.output_form = Some(takm::v2_write::Form::Compact);
+        Ok(takm::v2_write::Written {
+            size: encoded.bytes.len() as u64,
+            fixed_identity: encoded.fixed_identity,
+        })
     }
 
     fn write_logical(
@@ -307,6 +373,52 @@ impl Data {
         }
         let tail = actual.comment_bytes(path, None)?;
         if tail!=self.tail{return Err(EditError::UnsupportedLayout);}
+        let compact_output = self.output_form == Some(takm::v2_write::Form::Compact);
+        if compact_output != actual.compact.is_some() { return Err(EditError::UnsupportedLayout); }
+        if compact_output {
+            let now = actual.compact.as_ref().ok_or(EditError::UnsupportedLayout)?;
+            if !now.first_points_valid { return Err(first_points_error()); }
+            let now_origin = now.origin.ok_or_else(first_points_error)?;
+            let new_fixed = actual.logical_fixed()?;
+            let new_present = takm::v2_write::compact_parts(&new_fixed)
+                .map_err(|_| first_points_error())?
+                .present().map_err(|_| first_points_error())?;
+            let first = takm::compact::decode_first(&now.first_points, &new_present)
+                .map_err(|_| first_points_error())?;
+            match &self.source.compact {
+                Some(old) => {
+                    let old_origin = old.origin.ok_or_else(first_points_error)?;
+                    if now_origin != old_origin { return Err(first_points_error()); }
+                    if now.first_points.get(72..104) != old.first_points.get(72..104) {
+                        return Err(first_points_error());
+                    }
+                    if now.plates != old.plates || now.analog != old.analog {
+                        return Err(EditError::UnsupportedLayout);
+                    }
+                    let expected_tail = if self.tail == old.logical_tail {
+                        old.physical_tail.clone()
+                    } else {
+                        takm::v2_write::compact_tail(&self.tail).map_err(error)?
+                    };
+                    if now.physical_tail != expected_tail {
+                        return Err(EditError::UnsupportedLayout);
+                    }
+                }
+                None => {
+                    if now_origin != takm::FirstPointsOrigin::Imported { return Err(first_points_error()); }
+                    if now.first_points.get(72..104) != now.first_points.get(104..136) {
+                        return Err(first_points_error());
+                    }
+                    let expected_tail = takm::v2_write::compact_tail(&self.tail).map_err(error)?;
+                    if now.physical_tail != expected_tail { return Err(EditError::UnsupportedLayout); }
+                    if takm::compact::fingerprint(&first).map_err(|_| first_points_error())?
+                        != takm::compact::fingerprint(&new_present).map_err(|_| first_points_error())?
+                    {
+                        return Err(first_points_error());
+                    }
+                }
+            }
+        }
         let samples = Rescue::validated_samples(&mut actual)?;
         let (prepared,_)=PreparedInput::from_source(path, &actual)?;
         prepared.verify_saved_markers(snapshot)?;

@@ -268,7 +268,7 @@ fn allowed(id: &str, class: &str, reason: &str) -> bool {
     !detail.trim().is_empty() && match code {
         "user" => matches!(id, "A32" | "A33" | "A41" | "A44") && matches!(class,"excluded"|"gap"),
         "pointer" => class=="gesture" && matches!(id,"B07"|"B81"|"C07"),
-        "screen" => matches!(class,"gap"|"partial") && matches!(id,"B56"|"C01"|"C05"|"C08"),
+        "screen" => matches!(class,"gap"|"partial") && matches!(id,"B56"|"B96"|"C01"|"C05"|"C08"),
         "automatic" => id=="C09" && class=="excluded",
         "pending" => PENDING.iter().any(|(name,_)| *name==id),
         _ => false,

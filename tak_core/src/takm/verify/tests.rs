@@ -146,7 +146,7 @@ fn legacy_lettered_and_sparse_ordinals_survive_wrapping_without_source_equivalen
 fn verifies_identical_conversion_and_reports_source_selection() {
     let (_dir, source, path) = converted("verify_identical");
     let auto = verify(&path, None);
-    assert_eq!(auto.verdict, Verdict::Identical);
+    assert_eq!(auto.verdict, Verdict::Identical, "{}", auto.failure_details());
     assert_eq!(auto.source_selection, "sibling");
     assert_eq!(auto.source.as_deref(), Some(source.as_path()));
     assert_eq!(auto.source_unchanged, Some(true));
@@ -523,4 +523,25 @@ fn source_directory_refuses_non_basename_names_in_the_takm_table() {
     assert_eq!(result.verdict, Verdict::Failed);
     assert!(result.source.is_none());
     assert_eq!(result.checks.source_name.pass, Some(false));
+}
+
+#[test]
+fn compact_archive_verifies_against_its_source_and_refuses_damage() {
+    let dir = TempDir::new("verify_compact");
+    let source = dir.join("sample.tak");
+    std::fs::write(&source, crate::takm::v2::compact_pair_take(30)).unwrap();
+    let compact = dir.join("sample.takm");
+    let bytes = crate::takm::v2::compact_pair_archive(30);
+    std::fs::write(&compact, &bytes).unwrap();
+    let auto = verify(&compact, None);
+    assert_eq!(auto.verdict, Verdict::Identical, "{}", auto.failure_details());
+    assert_eq!(auto.source_selection, "sibling");
+    assert_eq!(auto.source.as_deref(), Some(source.as_path()));
+    assert_eq!(auto.source_unchanged, Some(true));
+    assert!(auto.required_checks().iter().all(|check| check.pass == Some(true)));
+    let mut damaged = bytes.clone();
+    damaged[bytes.len() / 3] ^= 1;
+    let broken = dir.join("broken.takm");
+    std::fs::write(&broken, &damaged).unwrap();
+    assert_eq!(verify(&broken, None).verdict, Verdict::Failed);
 }

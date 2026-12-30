@@ -18,6 +18,11 @@ V2_PARTS = {
 }
 V2_JOURNAL_NAME = re.compile(rb"comments/([0-9]{16})-([0-9a-f]{64})\.csv\Z")
 V2_BLOCK = 512
+V2_COMPACT_PROFILE = "hybrid-compact-fp-v1"
+V2_COMPACT_KEYS = ("manifest", "presence", "first", "preview", "exact",
+                   "plates", "analog", "recovery", "first_points")
+V2_COMPACT_TAGS = ("zstd", "zstd", "pco", "pco", "pco", "dev6", "dev6", "zstd", "fp2")
+V2_COMPACT_OLD_CLIENT = "이 파일은 새 형식이에요. 뷰어를 새 버전으로 올려 주세요."
 
 
 def has_v2(reader):
@@ -44,6 +49,39 @@ def v2_aligned(size):
     return (size + V2_BLOCK - 1) // V2_BLOCK * V2_BLOCK
 
 
+def v2_span(size):
+    return V2_BLOCK + v2_aligned(size)
+
+
+def v2_compact_tag_ok(index, tag):
+    if type(tag) is not str:
+        return False
+    if tag == V2_COMPACT_TAGS[index]:
+        return True
+    if index == 3 and tag == "axis":
+        return True
+    return index == 4 and len(tag) == 2 and tag[0] in ("d", "g") and tag[1] in "123456"
+
+
+def v2_compact_descriptor(index, desc):
+    if (type(desc) is not list or len(desc) != 4
+            or not v2_compact_tag_ok(index, desc[0])
+            or type(desc[1]) is not int or not 0 <= desc[1] <= V2_LOGICAL_LIMIT
+            or type(desc[2]) is not int or not 0 <= desc[2] <= V2_LOGICAL_LIMIT
+            or (desc[0] != "zstd" and desc[2] != 0)
+            or not isinstance(desc[3], str) or not re.fullmatch("[0-9a-f]{64}", desc[3])):
+        raise ValueError("Invalid TAKM v2 compact part descriptor")
+
+
+def v2_unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate TAKM v2 catalog key")
+        result[key] = value
+    return result
+
+
 class V2Archive:
     def __init__(self, reader):
         self.reader = reader
@@ -57,6 +95,9 @@ class V2Archive:
         self.profile = info.get("profile", "hybrid")
         if self.profile == "c3d-v1":
             raise ValueError("C3D를 담은 TAKM은 이 컴퓨터로 복사해서 열어 주세요.")
+        if self.profile == V2_COMPACT_PROFILE:
+            self.compact_init(cursor)
+            return
         if self.profile not in ("hybrid", "opaque-v1"):
             raise ValueError("Unknown TAKM v2 profile")
         parts = info.get("parts")
@@ -75,6 +116,9 @@ class V2Archive:
             if name != desc[0].encode("ascii") or cursor > V2_LOGICAL_LIMIT:
                 raise ValueError("Unexpected TAKM v2 fixed member")
             self.ranges[kind] = data, size
+        self.names = {kind: parts[kind][0] for kind in keys}
+        self.compact = False
+        self.origin = self.first_points_origin = None
         self.fixed_len = cursor
         name, size, self.seal_at, self.comments_at = self.member_at(cursor)
         if name != b"seal.sha256" or size != 32:
@@ -86,6 +130,59 @@ class V2Archive:
         self.base_size = info.get("tar_comment_size")
         if self.base_size is not None and (type(self.base_size) is not int or self.base_size < 0):
             raise ValueError("Invalid TAKM v2 catalog Comment size")
+
+    def compact_init(self, cursor):
+        info = json.loads(self.catalog, object_pairs_hook=v2_unique_object)
+        if type(info) is not dict:
+            raise ValueError("Invalid TAKM v2 compact catalog")
+        if info.get("first_points_origin") is None:
+            raise ValueError("TAKM2 compact catalog lacks first_points_origin")
+        keys = {"takm", "profile", "origin", "first_points_origin", "parts",
+                "tar_comment_header", "tar_comment_size"}
+        if set(info) != keys or info.get("profile") != V2_COMPACT_PROFILE:
+            raise ValueError("Invalid TAKM v2 compact catalog")
+        origin, first_origin = info.get("origin"), info.get("first_points_origin")
+        if type(origin) is not int or origin not in (1, 2) or type(first_origin) is not int or first_origin not in (1, 2):
+            raise ValueError("Invalid TAKM v2 compact origin")
+        if first_origin != origin:
+            raise ValueError("TAKM v2 compact catalog origin mismatch")
+        parts = info.get("parts")
+        if type(parts) is not dict or set(parts) != set(V2_COMPACT_KEYS):
+            raise ValueError("Invalid TAKM v2 compact part list")
+        self.parts = {}
+        for index, key in enumerate(V2_COMPACT_KEYS):
+            v2_compact_descriptor(index, parts[key])
+            self.parts[key] = parts[key]
+        offset = info.get("tar_comment_header")
+        if (not isinstance(offset, str) or len(offset) != 12 or not offset.isascii()
+                or not offset.isdecimal()):
+            raise ValueError("TAKM v2 catalog Comment offset differs")
+        base_size = info.get("tar_comment_size")
+        if type(base_size) is not int or not 0 <= base_size < (1 << 64):
+            raise ValueError("Invalid TAKM v2 catalog Comment size")
+        name, size, data, next_cursor = self.member_at(cursor)
+        if name != b"compact.bin" or size > V2_LOGICAL_LIMIT or next_cursor > V2_LOGICAL_LIMIT:
+            raise ValueError("Invalid TAKM v2 compact bundle member")
+        self.ranges = {}
+        at = 0
+        for key in V2_COMPACT_KEYS:
+            packed = self.parts[key][1]
+            if at + packed > size:
+                raise ValueError("TAKM v2 compact bundle length differs")
+            self.ranges[key] = data + at, packed
+            at += packed
+        if at != size:
+            raise ValueError("TAKM v2 compact bundle length differs")
+        self.fixed_len = next_cursor
+        name, size, self.seal_at, self.comments_at = self.member_at(self.fixed_len)
+        if name != b"seal.sha256" or size != 32:
+            raise ValueError("Invalid TAKM v2 seal member")
+        if offset != f"{self.comments_at:012d}":
+            raise ValueError("TAKM v2 catalog Comment offset differs")
+        self.origin, self.first_points_origin = origin, first_origin
+        self.base_size = base_size
+        self.compact = True
+        self.names = {key: key for key in V2_COMPACT_KEYS}
 
     def member_at(self, offset):
         name, size = v2_header(self.reader.read(offset, V2_BLOCK))
@@ -127,7 +224,7 @@ class V2Archive:
                     outer.update(block)
                     packed.update(block)
                 if packed.hexdigest() != self.parts[kind][3] and mismatch is None:
-                    mismatch = self.parts[kind][0]
+                    mismatch = self.names[kind]
                 cursor = offset + size
             for block in stream_slice_chunks(self.reader, cursor, self.fixed_len - cursor):
                 outer.update(block)
@@ -146,8 +243,8 @@ class V2Archive:
         raw = self.reader.read(self.comments_at, size)
         name, base = v2_header(raw[:V2_BLOCK])
         offset = V2_BLOCK + v2_aligned(base)
-        if (name != b"comments.csv" or offset > size or any(raw[V2_BLOCK + base:offset])
-                or self.base_size not in (None, base)):
+        base_ok = self.base_size == base if self.compact else self.base_size in (None, base)
+        if name != b"comments.csv" or offset > size or any(raw[V2_BLOCK + base:offset]) or not base_ok:
             raise ValueError("Invalid TAKM v2 Comment base")
         blocks = [raw[V2_BLOCK:V2_BLOCK + base]]
         ordinal = 1
@@ -202,13 +299,19 @@ def v2_packet(source, stage, blocks, maximum, expected=None):
 def open_v2(source, op, request, maximum, send, expected):
     archive = source.archive
     maximum = min(maximum, source.reader.size)
-    if request.get("archive_ranges") != 2:
+    ranges = request.get("archive_ranges")
+    if archive.profile == V2_COMPACT_PROFILE:
+        if ranges == 2:
+            raise Failure("unsupported_format", V2_COMPACT_OLD_CLIENT)
+        if ranges != 3:
+            raise Failure("unsupported_format", "Client must support TAKM v2 archive ranges")
+    elif ranges not in (2, 3):
         raise Failure("unsupported_format", "Client must support TAKM v2 archive ranges")
     if op == "analog":
         selection = request.get("selection")
         kinds = {"forceplates": ("plates",), "non_forceplates": ("analog",),
                  "all": ("plates", "analog")}.get(selection)
-        if kinds is None or archive.profile != "hybrid":
+        if kinds is None or archive.profile not in ("hybrid", V2_COMPACT_PROFILE):
             raise Failure("invalid_request", "Invalid TAKM v2 analog selection")
         return v2_packet(source, selection, archive.parts_bytes(kinds, maximum), maximum, expected)
 

@@ -15,10 +15,10 @@ mod save_jobs;
 mod save_state;
 pub(crate) mod scene_menu;
 
-pub(super) use self::dirty::{DirtyPrompt, PendingTransition};
+pub(super) use self::dirty::{DirtyPrompt, PendingTransition, ReconstructPrompt};
 pub(super) use self::panes::PanelSetting;
 pub(super) use self::pattern::PatternCache;
-pub(super) use self::run::{trace_timing, PreparedSession, SOURCE_CHANGED};
+pub(super) use self::run::{reconstruct_points, ReconstructPoints, trace_timing, PreparedSession, SOURCE_CHANGED};
 
 // Shared by the parts through `use super::*`. A name with one user is imported there.
 use super::*;
@@ -42,7 +42,7 @@ use tak_core::edit::rescue::Rescue;
 use tak_core::edit::save::{FileVersion, SaveRequest, TakmSave};
 use tak_core::edit::smooth::SmoothScope as CoreSmoothScope;
 use tak_core::edit::{
-    DefinitionEdit, DocumentId, DocumentSnapshot, EditError, LabelKey, NativeContentCheck, PreparedInput, Revision,
+    DefinitionEdit, DocumentId, DocumentSnapshot, EditDocument, EditError, LabelKey, NativeContentCheck, PreparedInput, Revision,
 };
 use tak_core::tak::{MarkerKind, Uid};
 use tak_core::view_data::{GroupKind, MarkerView, ViewData};
@@ -63,6 +63,7 @@ pub(super) struct MarkerUi {
     pub(super) save_ticket: Option<crate::platform::control::Ticket>,
     save_started: Option<Instant>,
     detached_job_selection: bool,
+    reconstruct_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl MarkerUi {
@@ -94,6 +95,7 @@ impl MarkerUi {
     }
     pub(super) fn bind_file(&mut self, file_id: usize) { self.file_id = file_id; }
     fn discard_work(&mut self, log: &history::action_log::ActionLog) {
+        if let Some(cancelled) = self.reconstruct_cancel.take() { cancelled.store(true, std::sync::atomic::Ordering::Release); }
         self.fail_edit(log, "discarded");
         drop_later(self.job.take());
         if let Some(SaveJob::Running { cancelled, .. }) = &self.save {
@@ -123,6 +125,7 @@ impl MarkerUi {
         target.file_id = target_file_id;
         if self.job.is_some() {
             target.job = self.job.take();
+            target.reconstruct_cancel = self.reconstruct_cancel.take();
             target.edit_ticket = self.edit_ticket.take();
             target.detached_job_selection = true;
         }

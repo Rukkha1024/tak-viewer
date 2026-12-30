@@ -76,7 +76,8 @@ fn send_stage(
     let first_frame = i64::from(stage.first_frame);
     let runs = exact_runs(stage.decoder, stage.take.trajectories.iter().map(|t| t.uid))?;
     let first = matches!(stage.kind, LocalStageKind::FirstPose);
-    let data = ViewData::build_local_preview(stage.take, first_frame, runs, first);
+    let data = ViewData::build_local_preview(stage.take, first_frame, runs, first)
+        .with_first_points(stage.first_points);
     let msg = match stage.kind {
         LocalStageKind::FirstPose => {
             let comments = CommentsLoad {

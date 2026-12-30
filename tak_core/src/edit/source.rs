@@ -33,6 +33,20 @@ pub(super) struct Source {
     pub v2_tail: Option<Vec<u8>>,
     pub journal_guard: Option<[u8;32]>,
     pub len: u64,
+    pub first_points: Option<crate::takm::FirstPoints>,
+    pub(super) compact: Option<CompactSource>,
+}
+
+/// Packed compact payloads and journal that a marker save must keep.
+#[derive(Clone)]
+pub(super) struct CompactSource {
+    pub(super) first_points: Vec<u8>,
+    pub(super) first_points_valid: bool,
+    pub(super) origin: Option<crate::takm::FirstPointsOrigin>,
+    pub(super) plates: Vec<u8>,
+    pub(super) analog: Vec<u8>,
+    pub(super) logical_tail: Vec<u8>,
+    pub(super) physical_tail: Vec<u8>,
 }
 fn fill(file: &File, img: &mut [u8], unit: u64, sectors: &[u32]) -> Result<(),EditError> {
     for &sector in sectors {
@@ -44,6 +58,20 @@ fn fill(file: &File, img: &mut [u8], unit: u64, sectors: &[u32]) -> Result<(),Ed
     Ok(())
 }
 impl Source {
+    /// Rebuild the logical layout-1 body from the decoded streams.
+    pub(super) fn logical_fixed(&self) -> Result<Vec<u8>, EditError> {
+        let mut fixed = Vec::new();
+        fixed.extend_from_slice(&self.header);
+        for stream in &self.streams {
+            fixed.extend_from_slice(&stream.bytes);
+        }
+        fixed.extend_from_slice(&self.table_bytes);
+        if let Some(seal) = &self.seal {
+            fixed.extend_from_slice(seal);
+        }
+        Ok(fixed)
+    }
+
     /// Keep the captured archive journal or read the entire legacy tail, even a torn suffix.
     pub(super) fn comment_bytes(&self, path: &Path, input: Option<&File>) -> Result<Vec<u8>, EditError> {
         use std::io::{Read, Seek, SeekFrom};
@@ -116,6 +144,8 @@ impl Source {
         let mut magic = [0;8]; read_exact_at(&file,&mut magic,0).map_err(error)?;
         if takm::v2::is_archive(&file, len).map_err(error)? {
             let mut archive = takm::v2::Archive::open(&file, len).map_err(error)?;
+            let first_points = archive.first_points_facts().map_err(error)?;
+            let compact_profile = takm::v2::is_compact_catalog(archive.catalog_bytes());
             let (identity, archive_digest) = if save && prepared.is_none() {
                 archive.verify_for_save()
             } else {
@@ -130,10 +160,26 @@ impl Source {
             } else {
                 Self::decode_archive(&archive)?
             };
+            // A prepared archive body (cloned from its rescue) already carries the
+            // packed device and first-points slices for the verified fixed body.
+            let reused_compact = if compact_profile { source.compact.take() } else { None };
+            let parts = if compact_profile && reused_compact.is_none() {
+                archive.compact_source_parts().map_err(error)?
+            } else {
+                None
+            };
             let mut journal_guard = None;
-            let tail = archive.read_journal(|bytes| {
-                if save { journal_guard = Some(Sha256::new().chain_update(archive_digest).chain_update(bytes).finalize().into()); }
-            }).map_err(error)?.bytes;
+            let (tail, physical_tail) = if compact_profile {
+                let (journal, raw) = archive.read_journal_raw(|bytes| {
+                    if save { journal_guard = Some(Sha256::new().chain_update(archive_digest).chain_update(bytes).finalize().into()); }
+                }).map_err(error)?;
+                (journal.bytes, Some(raw))
+            } else {
+                let journal = archive.read_journal(|bytes| {
+                    if save { journal_guard = Some(Sha256::new().chain_update(archive_digest).chain_update(bytes).finalize().into()); }
+                }).map_err(error)?;
+                (journal.bytes, None)
+            };
             let after = file.metadata().map_err(error)?;
             if stamp != (after.len(), after.modified().ok()) { return Err(EditError::FileChangedOnDisk); }
             source.archive_digest = Some(archive_digest);
@@ -141,6 +187,26 @@ impl Source {
             source.v2_tail = Some(tail);
             source.journal_guard = journal_guard;
             source.len = len;
+            source.first_points = first_points;
+            let logical_tail = source.v2_tail.clone().unwrap_or_default();
+            let physical_tail = physical_tail.unwrap_or_default();
+            source.compact = match (reused_compact, parts) {
+                (Some(mut compact), _) => {
+                    compact.logical_tail = logical_tail;
+                    compact.physical_tail = physical_tail;
+                    Some(compact)
+                }
+                (None, Some(parts)) => Some(CompactSource {
+                    first_points: parts.first_points,
+                    first_points_valid: parts.first_points_valid,
+                    origin: parts.origin,
+                    plates: parts.plates,
+                    analog: parts.analog,
+                    logical_tail,
+                    physical_tail,
+                }),
+                (None, None) => None,
+            };
             return Ok(source);
         }
         if prepared.is_some() { return Err(EditError::FileChangedOnDisk); }
@@ -215,7 +281,7 @@ impl Source {
         }
         let after=file.metadata().map_err(error)?;
         if stamp!=(after.len(),after.modified().ok()){return Err(EditError::FileChangedOnDisk);}
-        Ok(Self {streams,table,header,table_bytes,seal,archive_digest:None,tail_start,v2_tail:None,journal_guard:None,len})
+        Ok(Self {streams,table,header,table_bytes,seal,archive_digest:None,tail_start,v2_tail:None,journal_guard:None,len,first_points:None,compact:None})
     }
     fn decode_archive(archive: &takm::v2::Archive<'_>) -> Result<Self, EditError> {
         let fixed = archive.restore_logical().map_err(error)?;
@@ -228,6 +294,7 @@ impl Source {
             table_bytes: fixed[logical.table_at..logical.table_end].to_vec(),
             seal: Some(fixed[logical.table_end..].try_into().map_err(error)?),
             archive_digest: None, tail_start: 0, v2_tail: None, journal_guard: None, len: 0,
+            first_points: None, compact: None,
         })
     }
     fn unique_at(streams: &[Stream], name: &str) -> Result<usize, EditError> {

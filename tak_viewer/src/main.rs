@@ -173,6 +173,8 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
         Some("--edit") => std::process::exit(command::edit::run(&args[first + 1..])),
+        Some("--update-takm") => std::process::exit(command::update_takm::run(&args[first + 1..])),
+        Some("--reconstruct") => std::process::exit(command::reconstruct::run(&args[first + 1..])),
         _ => {}
     }
     if args.get(1).map(String::as_str) == Some("--headless") && args.get(2).map(String::as_str) == Some("--anatomy-probe") {
@@ -536,6 +538,8 @@ fn usage() -> String {
         command::takes::USAGE,
         summary_command::USAGE,
         command::edit::USAGE,
+        command::update_takm::USAGE,
+        command::reconstruct::USAGE,
         command::ssh_edit::USAGE,
         biomech_command::USAGE,
         tak_core::takm::USAGE,

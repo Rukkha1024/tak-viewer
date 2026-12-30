@@ -19,6 +19,9 @@ pub(crate) fn write(
             motion.progress = next;
             return Ok(motion.write_checked(out)?.fixed_identity);
         }
+        if let Some(packed) = archive.compact_reuse_parts()? {
+            return write_compact(&*source, out, len, &archive, &packed, expected, next);
+        }
         let (fixed, tail, _) = restore_for_write(source, len)?;
         let mut logical = Vec::new();
         let fixed_len = fixed.len() as u64;
@@ -37,6 +40,65 @@ pub(crate) fn write(
     let fixed = patch_logical(source, out, len, expected, next)?;
     out.sync_all()?;
     Ok(fixed)
+}
+
+/// Keep the compact form: only manifest and recovery change, all other packed slices are reused.
+fn write_compact(
+    source: &File,
+    out: &mut File,
+    len: u64,
+    archive: &v2::Archive<'_>,
+    packed: &v2::PackedCompactReuse,
+    expected: Option<i64>,
+    next: Option<i64>,
+) -> Result<u64> {
+    const FIRST_POINTS_UNSAVED: &str = "첫 마커 위치를 지킬 수 없어 저장하지 않았어요. 파일은 그대로예요.";
+    let (fixed, tail, _) = restore_for_write(source, len)?;
+    let tail_start = v2_write::comment_header(archive.fixed_len());
+    let tail_size = usize::try_from(len.checked_sub(tail_start).ok_or_else(|| TakError("TAKM tail is shorter than its fixed part".into()))?)
+        .map_err(|_| TakError("TAKM tail is too large".into()))?;
+    let mut physical_tail = vec![0u8; tail_size];
+    crate::tak::fast_read::read_exact_at(source, &mut physical_tail, tail_start)?;
+    let mut combined = fixed.clone();
+    combined.extend_from_slice(&tail);
+    let combined_len = combined.len() as u64;
+    let mut logical = Vec::new();
+    let new_fixed_len = patch_logical(&mut Cursor::new(combined), &mut logical, combined_len, expected, next)?;
+    let seal_end = usize::try_from(new_fixed_len + SEAL_LEN).map_err(|_| TakError("TAKM fixed length overflow".into()))?;
+    let (new_fixed, new_tail) = logical.split_at_checked(seal_end).ok_or_else(|| TakError("TAKM fixed length mismatch".into()))?;
+    let old_parts = v2_write::compact_parts(&fixed)?;
+    let old_present = old_parts.present()?;
+    let new_parts = v2_write::compact_parts(new_fixed)?;
+    let first = compact::decode_first(&packed.first_points, &old_present).map_err(|_| TakError(FIRST_POINTS_UNSAVED.into()))?;
+    let origin = match packed.origin {
+        FirstPointsOrigin::Recorded => compact::Origin::Recorded,
+        FirstPointsOrigin::Imported => compact::Origin::Imported,
+    };
+    let doc = compact::Document {
+        manifest: new_parts.manifest,
+        presence: old_parts.presence,
+        recovery: new_parts.recovery,
+        channels: new_parts.channels,
+        tail: physical_tail,
+        first,
+        origin,
+    };
+    let reuse = compact::Reuse {
+        first_points: Some(&packed.first_points),
+        plates: Some(&packed.plates),
+        analog: Some(&packed.analog),
+        presence: Some(&packed.presence),
+        first: Some(&packed.first),
+        preview: Some((&packed.preview_tag, &packed.preview)),
+        exact: Some((&packed.exact_tag, &packed.exact)),
+    };
+    let encoded = compact::encode_with(&doc, &reuse).map_err(|_| TakError(FIRST_POINTS_UNSAVED.into()))?;
+    out.set_len(0)?;
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&encoded.bytes)?;
+    out.sync_all()?;
+    validate_v2_write(out, encoded.bytes.len() as u64, new_fixed, new_tail)?;
+    Ok(encoded.fixed_identity)
 }
 
 fn patch_logical(
@@ -252,5 +314,31 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"bad file");
         }
         assert_eq!(std::fs::read_dir(dir.to_path_buf()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn compact_progress_save_after_torn_comment_member_succeeds() {
+        let dir = crate::test_support::TempDir::new("progress-compact-torn");
+        let path = dir.join("torn.takm");
+        let bytes = crate::takm::v2::compact_pair_archive(30);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let archive = crate::takm::v2::Archive::open(&file, len).unwrap();
+        let journal = archive.journal().unwrap();
+        assert!(!journal.cut);
+        let torn_at = journal.append_offset as usize;
+        drop(archive);
+        // A crash while writing a Comment member leaves a torn suffix after the base journal.
+        let mut torn = bytes.clone();
+        torn.truncate(torn_at);
+        torn.extend_from_slice(&[0x41; 200]);
+        std::fs::write(&path, &torn).unwrap();
+        let file = File::open(&path).unwrap();
+        let journal = crate::takm::v2::Archive::open(&file, torn.len() as u64).unwrap().journal().unwrap();
+        assert!(journal.cut, "torn suffix reads as a cut journal");
+        save_progress(&path, Some(7), Some(4), None, None).unwrap();
+        assert_eq!(crate::tak::read_take(&path).unwrap().meta("Progress"), Some("4"));
+        assert!(crate::takm::verify_fixed(&path).is_ok());
     }
 }

@@ -40,6 +40,7 @@ fn option(cmd: &str, name: &str) -> Value {
         "--activity-numbers" => Some(super::activity::OUTPUT_PATH),
         "--body-numbers" | "--overlay-numbers" => Some(super::frames::OUTPUT_PATH),
         "--edit" => Some(super::edit::OUTPUT_PATH),
+        "--reconstruct" => Some(super::reconstruct::OUTPUT_PATH),
         "--send" => [super::send::OUTPUT_PATH, super::send::EXPORT, super::send::BATCH,
             super::send::PICTURE, super::send::PICTURE_VIEW]
             .into_iter().find(|p| p.flag == name),
@@ -311,6 +312,8 @@ fn purpose<'a>(name: &str, action: &'a str) -> &'a str {
         "--send" => "Inspect or control an open window. Only --list-settings runs offline",
         "--settings" => "Read or change personal settings",
         "--edit" => "Apply marker edits to a new file",
+        "--update-takm" => "Update ordinary TAKM files to the compact form",
+        "--reconstruct" => "Replace markers with saved compact first points",
         "--summary" => "Summarize takes, markers and devices",
         "--dump" => "Export take data to JSON",
         "--numbers" => "Measure marker gaps and motion",

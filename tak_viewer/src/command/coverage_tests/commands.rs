@@ -129,6 +129,8 @@ pub(super) fn parse_example(command: &str) -> Result<(),String> {
         "--send" => send::parse(a).map(|_|()),
         "--only" | "--list-windows" => require(window::parse(all)?.is_some()),
         "--edit" => edit::validate_args(a),
+        "--update-takm" => update_takm::validate_args(a),
+        "--reconstruct" => reconstruct::validate_args(a),
         "--read-actions" => read_actions::validate_args(a),
         "--remove-recording" => remove_recording::validate_args(a),
         "--watch-actions" | "--edit-recording" => recording::parse(a,head=="--edit-recording").map(|_|()),

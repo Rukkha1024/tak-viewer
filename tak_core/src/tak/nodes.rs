@@ -48,20 +48,29 @@ fn property_items(value: Option<&Value>, missing_ok: bool) -> Result<&[Value]> {
 
 /// `{p['name']: p.get('value') for p in obj['properties']}` (string names only can be looked up).
 pub(crate) fn props_of(obj: &Value, missing_ok: bool) -> Result<Props> {
+    Ok(props_of_with_duplicates(obj, missing_ok)?.0)
+}
+
+/// `props_of` plus whether `NodeName` occurred more than once.
+pub(crate) fn props_of_with_duplicates(obj: &Value, missing_ok: bool) -> Result<(Props, bool)> {
     let Value::Object(map) = obj else { return err("node JSON: top level is not an object") };
     let mut props = Props::new();
+    let mut duplicate_node_name = false;
     for p in property_items(map.get("properties"), missing_ok)? {
         let Value::Object(p) = p else { return err("node JSON: property is not an object") };
         match p.get("name") {
             None => return err("node JSON: property without 'name'"),
             Some(Value::String(name)) => {
-                props.insert(name.clone(), p.get("value").cloned().unwrap_or(Value::Null));
+                let duplicate = props
+                    .insert(name.clone(), p.get("value").cloned().unwrap_or(Value::Null))
+                    .is_some();
+                duplicate_node_name |= duplicate && name == "NodeName";
             }
             Some(Value::Array(_)) | Some(Value::Object(_)) => return err("node JSON: unhashable property name"),
             Some(_) => {}
         }
     }
-    Ok(props)
+    Ok((props, duplicate_node_name))
 }
 
 /// Python `repr(float)`.
@@ -124,6 +133,8 @@ pub(crate) struct PropRecord {
     /// End of the JSON text (start of the 68-byte-observed trailer).
     pub end: usize,
     pub props: Props,
+    /// Whether `NodeName` appeared more than once in this record.
+    pub duplicate_node_name: bool,
     /// `raw[end + 19:end + 35]`.
     pub uid: Uid,
 }
@@ -149,8 +160,8 @@ pub(crate) fn property_records(raw: &[u8], signatures: &[&[u8]]) -> Result<Vec<P
             return err(format!("Truncated node properties/UID at {start}"));
         }
         let text = utf16le_strict(&raw[pos + 2..end])?;
-        let props = props_of(&parse_json(&text)?, false)?;
-        out.push(PropRecord { start, sig_len: pos - start, end, props, uid: uid_from(&raw[end + 19..end + 35]) });
+        let (props, duplicate_node_name) = props_of_with_duplicates(&parse_json(&text)?, false)?;
+        out.push(PropRecord { start, sig_len: pos - start, end, props, duplicate_node_name, uid: uid_from(&raw[end + 19..end + 35]) });
     }
     Ok(out)
 }
@@ -232,8 +243,51 @@ pub fn lenient_memberships(nodes: &[u8]) -> Result<HashMap<Uid, (Uid, u32)>> {
     Ok(out)
 }
 
-/// `parse_marker_nodes(nodes)`; `assets` = `skeleton_asset_set(nodes)`.
-pub fn parse_marker_nodes(nodes: &[u8], assets: &HashSet<Uid>) -> Result<Vec<MarkerNode>> {
+#[derive(Debug)]
+pub(crate) struct MarkerNumber {
+    pub(crate) uid: Uid,
+    pub(crate) number: std::result::Result<Option<u32>, String>,
+}
+
+pub(crate) struct MarkerParse {
+    pub(crate) nodes: Vec<MarkerNode>,
+    pub(crate) numbers: Vec<MarkerNumber>,
+}
+
+pub(crate) fn marker_number(name: Option<&Value>, duplicate_node_name: bool, tail: &[u8]) -> std::result::Result<Option<u32>, String> {
+    if tail.len() < 68
+        || tail[..16] != [0; 16]
+        || tail[16..19] != [0x4b, 0x7d, 5]
+        || tail[35] != 6
+        || tail[44..48] != [0; 4]
+    {
+        return Err("invalid marker trailer".into());
+    }
+    // Positive binary32 sizes strictly below 0.1. The next word, 0x3dcccccd,
+    // is already above 0.1, so no floating-point operations are needed.
+    let size = u32::from_le_bytes(tail[36..40].try_into().expect("four size bytes"));
+    if !(1..0x3dcc_cccd).contains(&size) {
+        return Err("invalid marker size".into());
+    }
+    let name = name
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing marker name".to_owned())?;
+    if duplicate_node_name {
+        return Err("duplicate marker name".into());
+    }
+    if let Some(digits) = name.strip_prefix("Unlabeled ") {
+        if tail[48..68] == [0; 20]
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return digits.parse().map(Some).map_err(|_| "marker number overflow".into());
+        }
+    }
+    Ok(None)
+}
+
+/// `parse_marker_nodes` plus per-marker number validation for the compact manifest.
+pub(crate) fn parse_marker_nodes_with_numbers(nodes: &[u8], assets: &HashSet<Uid>) -> Result<MarkerParse> {
     if nodes.len() < 5 {
         return err("Truncated Nodes header");
     }
@@ -242,6 +296,7 @@ pub fn parse_marker_nodes(nodes: &[u8], assets: &HashSet<Uid>) -> Result<Vec<Mar
         return err("No Marker nodes found");
     }
     let mut rows = Vec::with_capacity(records.len());
+    let mut numbers = Vec::with_capacity(records.len());
     for (i, rec) in records.iter().enumerate() {
         let name = match rec.props.get("NodeName") {
             Some(Value::String(s)) => s.clone(),
@@ -252,6 +307,10 @@ pub fn parse_marker_nodes(nodes: &[u8], assets: &HashSet<Uid>) -> Result<Vec<Mar
             return err(format!("Truncated Marker UID at {}", rec.start));
         }
         let tail = &nodes[rec.end..(rec.end + 68).min(limit)];
+        numbers.push(MarkerNumber {
+            uid: rec.uid,
+            number: marker_number(rec.props.get("NodeName"), rec.duplicate_node_name, tail),
+        });
         let mut row = MarkerNode {
             uid: rec.uid,
             name,
@@ -276,7 +335,12 @@ pub fn parse_marker_nodes(nodes: &[u8], assets: &HashSet<Uid>) -> Result<Vec<Mar
         row.descriptor_sha256 = sha256_hex(&nodes[rec.start + rec.sig_len..descriptor_end]);
         rows.push(row);
     }
-    Ok(rows)
+    Ok(MarkerParse { nodes: rows, numbers })
+}
+
+/// `parse_marker_nodes(nodes)`; `assets` = `skeleton_asset_set(nodes)`.
+pub fn parse_marker_nodes(nodes: &[u8], assets: &HashSet<Uid>) -> Result<Vec<MarkerNode>> {
+    Ok(parse_marker_nodes_with_numbers(nodes, assets)?.nodes)
 }
 
 // ---------------------------------------------------------------------------------------------

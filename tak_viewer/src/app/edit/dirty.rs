@@ -2,6 +2,7 @@
 use super::*;
 use crate::model::action_source::{ActionSource, Via};
 use crate::ui::action_queue::widget_source;
+use tak_core::edit::{DocumentId, ReconstructRefusal};
 
 #[derive(Clone)]
 pub(in crate::app) enum PendingTransition {
@@ -48,7 +49,43 @@ pub(in crate::app) struct DirtyPrompt {
     pub(in crate::app) started: Instant,
 }
 
+/// A question before `Reconstruct` runs. Same window as `Unsaved changes`.
+pub(in crate::app) struct ReconstructPrompt {
+    pub(in crate::app) slot: usize,
+    pub(in crate::app) document: DocumentId,
+}
+
+/// The one confirm window look: centered, not resizable, same text size and button row as
+/// `Unsaved changes`. Returns the chosen button number and its source.
+fn confirm_window(ctx: &egui::Context, title: &str, lines: &[String], buttons: &[(u8, &str, bool)], grow: bool) -> Option<(u8, ActionSource)> {
+    let mut decision = None;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            for line in lines {
+                if grow { ui.add(egui::Label::new(line.as_str()).extend()); }
+                else { ui.label(line.as_str()); }
+            }
+            ui.horizontal(|ui| {
+                for &(choice, label, enabled) in buttons {
+                    let response = ui.add_enabled(enabled, egui::Button::new(label));
+                    if response.clicked() {
+                        decision = Some((choice, widget_source(&response, Via::Button)));
+                    }
+                }
+            });
+        });
+    decision
+}
+
 impl TakViewerApp {
+    /// A prompt window is open: `Unsaved changes` or `Reconstruct`.
+    pub(in crate::app) fn asking(&self) -> bool {
+        self.dirty_prompt.is_some() || self.reconstruct_prompt.is_some()
+    }
+
     pub(in crate::app) fn guard_dirty(&mut self, slot: usize, transition: PendingTransition) -> bool {
         if matches!(&transition, PendingTransition::Remote { .. }) {
             return self.guard_view_removal(slot, transition);
@@ -58,7 +95,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn guard_primary_dirty(&mut self, slot: usize, transition: PendingTransition) -> bool {
         if let Some(view) = self.views.get_mut(slot) { view.sync_shared(); }
-        if self.dirty_prompt.is_some() {
+        if self.asking() {
             return true;
         }
         if self.views.get(slot).is_some_and(View::marker_dirty)
@@ -87,6 +124,7 @@ impl TakViewerApp {
 
     pub(in crate::app) fn cancel_pending_marker_job(&mut self, slot: usize) {
         if let Some(ui) = self.marker_ui.get_mut(slot) {
+            if let Some(cancelled) = ui.reconstruct_cancel.take() { cancelled.store(true, std::sync::atomic::Ordering::Release); }
             ui.fail_edit(&self.action_log, "cancelled");
             drop_later(ui.job.take());
         }
@@ -103,7 +141,7 @@ impl TakViewerApp {
             self.takm_note = Some((history::watch::delete::BUSY.into(), ctx.input(|i| i.time)));
             return;
         }
-        if self.dirty_prompt.is_some() { return; }
+        if self.asking() { return; }
         if !self.leave_comment_edit(ctx) || !self.finish_strip_note(ctx) {
             self.updater.cancel_restart();
             return;
@@ -258,35 +296,79 @@ impl TakViewerApp {
             .and_then(Path::file_name)
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut decision = None;
-        egui::Window::new("Unsaved changes")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(format!("Save changes to {name}?"));
-                ui.label("Discard drops edits. Any save in progress may finish.");
-                if stalled { ui.label("Still saving after 10 seconds."); }
-                if saving {
-                    ui.label("Saving changes…");
-                } else if pending_comments {
-                    ui.label("Waiting for Comment writes…");
-                } else if computing {
-                    ui.label("Waiting for the edit. You can discard it.");
-                }
-                ui.horizontal(|ui| {
-                    for (choice, title) in [(1, "Save"), (2, "Discard"), (3, "Cancel")] {
-                        let enabled = choice != 1 || (!saving && !computing && !pending_comments);
-                        let response = ui.add_enabled(enabled, egui::Button::new(title));
-                        if response.clicked() {
-                            decision = Some((choice, widget_source(&response, Via::Button)));
-                        }
-                    }
-                });
-            });
+        let mut lines = vec![
+            format!("Save changes to {name}?"),
+            "Discard drops edits. Any save in progress may finish.".to_owned(),
+        ];
+        if stalled { lines.push("Still saving after 10 seconds.".to_owned()); }
+        if saving {
+            lines.push("Saving changes…".to_owned());
+        } else if pending_comments {
+            lines.push("Waiting for Comment writes…".to_owned());
+        } else if computing {
+            lines.push("Waiting for the edit. You can discard it.".to_owned());
+        }
+        let buttons = [
+            (1, "Save", !saving && !computing && !pending_comments),
+            (2, "Discard", true),
+            (3, "Cancel", true),
+        ];
+        let mut decision = confirm_window(ctx, "Unsaved changes", &lines, &buttons, false);
         if let Some(source) = esc { decision = Some((3, source)); }
         let Some((choice, source)) = decision else { return };
         self.with_source(source, |app| app.dirty_choice(ctx, slot, choice));
+    }
+
+    /// Ask before replacing every marker track. The question always comes first.
+    pub(in crate::app) fn request_reconstruct(&mut self, ctx: &egui::Context, slot: usize) {
+        if self.asking() { return; }
+        let Some(document) = self.views.get(slot).and_then(View::document_id) else { return; };
+        if !self.reconstruct_available(slot) { return; }
+        self.reconstruct_prompt = Some(ReconstructPrompt { slot, document });
+        ctx.request_repaint();
+    }
+
+    pub(in crate::app) fn reconstruct_dialog(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.reconstruct_prompt else { return; };
+        let (slot, document) = (prompt.slot, prompt.document);
+        if self.views.get(slot).and_then(View::document_id) != Some(document) {
+            self.reconstruct_prompt = None;
+            return;
+        }
+        let name = self.views[slot].path().and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let lines = vec![
+            format!("Reconstruct {name}?"),
+            "Replaces all points and removes all names. Ctrl+Z brings them back.".to_owned(),
+        ];
+        let buttons = [(1, "Reconstruct", true), (2, "Cancel", true)];
+        let esc = std::mem::take(&mut self.escape.cancel_reconstruct);
+        let mut decision = confirm_window(ctx, "Reconstruct", &lines, &buttons, true);
+        if let Some(source) = esc { decision = Some((2, source)); }
+        let Some((choice, source)) = decision else { return };
+        self.with_source(source, |app| app.reconstruct_choice(ctx, slot, document, choice));
+    }
+
+    fn reconstruct_choice(&mut self, ctx: &egui::Context, slot: usize, document: DocumentId, choice: u8) {
+        let Some(prompt) = self.reconstruct_prompt.take() else { return; };
+        if prompt.slot != slot || prompt.document != document { return; }
+        match choice {
+            1 => {
+                self.log_menu("Reconstruct", "Reconstruct");
+                if self.views.get(slot).and_then(View::document_id) == Some(document) {
+                    let Some(edit) = self.views.get(slot).and_then(|view| view.edit_document.clone()) else { return; };
+                    let points = self.reconstruct_points;
+                    let source = super::run::ReconstructSource::worker(move |cancelled| {
+                        // Clone and release the lock: the drawing thread needs the document while points load.
+                        let document = edit.lock().map_err(|_| ReconstructRefusal::UnsupportedOpen)?.clone();
+                        (points.load)(&document, cancelled)
+                    });
+                    self.start_marker_reconstruct(ctx, slot, source);
+                }
+            }
+            2 => self.log_menu("Reconstruct", "Cancel"),
+            _ => {}
+        }
     }
 
     fn dirty_choice(&mut self, ctx: &egui::Context, slot: usize, choice: u8) {
