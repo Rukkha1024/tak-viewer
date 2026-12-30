@@ -155,7 +155,7 @@ fn threshold_misses_and_point_grid_uses_first_analog_subsample() {
     samples[9] = [0.0, 0.0, -100.0, 0.0, 0.0, 0.0];
     samples[10] = [0.0, 0.0, 10.0, 0.0, 0.0, -2.0];
     samples[11] = [0.0, 0.0, 9.999, 0.0, 0.0, 0.0];
-    let result = compute(RANGE, &[input(1, CORNERS, &device(&samples))]).unwrap();
+    let result = compute(RANGE, &[input(1, CORNERS, &device(&samples))], None).unwrap();
     let owner = VariableOwner::Plate(1);
     let cop = series(&result, owner, "plate.cop.lab");
     let force = series(&result, owner, "plate.grf");
@@ -211,8 +211,8 @@ fn missing_blocks_keep_grids_aligned_and_report_unique_frames() {
         last_frame: 111,
         ..RANGE
     };
-    let baseline = compute(range, &[input(1, CORNERS, &complete)]).unwrap();
-    let result = compute(range, &[input(1, CORNERS, &sparse)]).unwrap();
+    let baseline = compute(range, &[input(1, CORNERS, &complete)], None).unwrap();
+    let result = compute(range, &[input(1, CORNERS, &sparse)], None).unwrap();
     assert_eq!(
         result.result.missing_plate_blocks,
         [MissingPlateBlocks {
@@ -266,7 +266,7 @@ fn nonfinite_values_in_present_blocks_only_invalidate_their_subsamples() {
     let mut raw = device(&[[0.0, 0.0, 100.0, 0.0, -10.0, 0.0]; 20]);
     raw.channels[3].values[3] = f32::NAN;
     raw.channels[2].values[STORAGE_WIDTH] = f32::INFINITY;
-    let result = compute(RANGE, &[input(1, CORNERS, &raw)]).unwrap();
+    let result = compute(RANGE, &[input(1, CORNERS, &raw)], None).unwrap();
     assert!(result.result.missing_plate_blocks.is_empty());
 
     for id in [
@@ -304,6 +304,7 @@ fn combined_grid_is_missing_only_at_the_gapped_contributor_frame() {
             input(1, CORNERS, &one),
             input(2, CORNERS.map(|point| add(point, [1.0, 0.0, 0.0])), &two),
         ],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -369,6 +370,7 @@ fn combined_requires_two_plates_and_lists_additional_plates_in_order() {
     let result = compute(
         RANGE,
         &[input(5, CORNERS, &raw), middle, input(1, CORNERS, &raw)],
+        None,
     )
     .unwrap();
     for id in [
@@ -393,12 +395,40 @@ fn combined_requires_two_plates_and_lists_additional_plates_in_order() {
 }
 
 #[test]
+fn chosen_plates_of_a_take_with_three_are_combined_as_if_they_were_alone() {
+    let raw = [100.0, 300.0, 200.0].map(|fz| device(&[[3.0, -4.0, fz, 1.0, -5.0, 2.0]; 20]));
+    let at = |x: f64| CORNERS.map(|point| add(point, [x, 0.0, 0.0]));
+    let plates = || [input(1, at(0.0), &raw[0]), input(3, at(1.0), &raw[1]), input(4, at(2.0), &raw[2])];
+    let ids = ["combined.cop.lab", "combined.cop.floor", "combined.grf", "combined.free_moment"];
+    let [one, _, four] = plates();
+    let alone = compute(RANGE, &[one, four], None).unwrap();
+    // The order of the numbers does not matter.
+    let chosen = compute(RANGE, &plates(), Some(&[4, 1])).unwrap();
+    let owner = VariableOwner::CombinedPlates;
+    for id in ids {
+        let values = |result| &series(result, owner, id).reference.analog.values;
+        assert!(values(&chosen).iter().all(|v| v.is_finite()) && values(&chosen) == values(&alone), "{id}");
+        let named: Vec<_> = variable(&chosen, owner, id).provenance.plates.iter().map(|p| p.order).collect();
+        assert_eq!(named, [1, 4]);
+    }
+    // All three: forces add up, and the center of pressure is weighted by them.
+    let all = compute(RANGE, &plates(), Some(&[1, 3, 4])).unwrap();
+    assert_row(&series(&all, owner, "combined.grf").reference.point, 0, [-9.0, 12.0, -600.0]);
+    let x = |order| f64::from(series(&all, VariableOwner::Plate(order), "plate.cop.lab").reference.point.values[0]);
+    let mean = (100.0 * x(1) + 300.0 * x(3) + 200.0 * x(4)) / 600.0;
+    let got = f64::from(series(&all, owner, "combined.cop.lab").reference.point.values[0]);
+    assert!((got - mean).abs() < 1e-6, "{got} {mean}");
+    let why = compute(RANGE, &plates(), Some(&[1, 2])).unwrap_err();
+    assert!(["Detected #1 ", ", #3 ", ", #4 "].iter().all(|part| why.contains(part)), "{why}");
+}
+
+#[test]
 fn combined_coplanar_cop_is_vertical_force_weighted_with_shear_and_skew() {
     let one = device(&[[7.0, 0.0, 100.0, 0.0, -5.0, 3.0]; 20]);
     let two = device(&[[0.0, 11.0, 300.0, 6.0, 0.0, -5.0]; 20]);
     let mut corners = CORNERS.map(|point| add(point, [1.0, 1.0, 0.0]));
     corners[1][0] += 0.03;
-    let result = compute(RANGE, &[input(2, corners, &two), input(1, CORNERS, &one)]).unwrap();
+    let result = compute(RANGE, &[input(2, corners, &two), input(1, CORNERS, &one)], None).unwrap();
     let combined = VariableOwner::CombinedPlates;
     let point = |owner, id| {
         let values: [f32; 3] = series(&result, owner, id)
@@ -482,7 +512,7 @@ fn combined_transports_gated_products_to_mean_height_and_clips_to_floor() {
     rows[2] = [0.0; 6];
     let two = device(&rows);
     let high = CORNERS.map(|point| add(point, [1.0, 0.0, 0.4]));
-    let result = compute(RANGE, &[input(1, CORNERS, &one), input(2, high, &two)]).unwrap();
+    let result = compute(RANGE, &[input(1, CORNERS, &one), input(2, high, &two)], None).unwrap();
     let owner = VariableOwner::CombinedPlates;
     let cop = &series(&result, owner, "combined.cop.lab").reference.analog;
     let floor = &series(&result, owner, "combined.cop.floor").reference.analog;
@@ -514,7 +544,7 @@ fn combined_two_subthreshold_offsets_are_unloaded() {
     let one = device(&[[1.0, 2.0, 6.0, 0.0, 0.0, 0.0]; 20]);
     let two = device(&[[0.0, 0.0, 6.0, 0.0, 0.0, 0.0]; 20]);
     let shifted = CORNERS.map(|point| add(point, [1.0, 0.0, 0.0]));
-    let result = compute(RANGE, &[input(1, CORNERS, &one), input(2, shifted, &two)]).unwrap();
+    let result = compute(RANGE, &[input(1, CORNERS, &one), input(2, shifted, &two)], None).unwrap();
     let owner = VariableOwner::CombinedPlates;
     for id in ["combined.cop.lab", "combined.cop.floor"] {
         let cop = &series(&result, owner, id).reference;
@@ -702,7 +732,7 @@ fn invalid_plate_returns_reasons_without_hiding_the_other_plate() {
     let raw = device(&[[0.0; 6]; 20]);
     let mut unknown = input(1, CORNERS, &raw);
     unknown.source.name = "Unknown plate".into();
-    let result = compute(RANGE, &[unknown, input(2, CORNERS, &raw)]).unwrap();
+    let result = compute(RANGE, &[unknown, input(2, CORNERS, &raw)], None).unwrap();
     assert!(variable(&result, VariableOwner::Plate(1), "plate.grf")
         .series
         .as_ref()
@@ -719,7 +749,7 @@ fn invalid_plate_returns_reasons_without_hiding_the_other_plate() {
 
     let mut invalid = raw.clone();
     invalid.channels[3].frames[1] = 101;
-    let result = compute(RANGE, &[input(1, CORNERS, &invalid)]).unwrap();
+    let result = compute(RANGE, &[input(1, CORNERS, &invalid)], None).unwrap();
     assert!(variable(&result, VariableOwner::Plate(1), "plate.grf")
         .series
         .as_ref()
@@ -730,7 +760,8 @@ fn invalid_plate_returns_reasons_without_hiding_the_other_plate() {
             rate_hz: 200.0,
             ..RANGE
         },
-        &[]
+        &[],
+        None,
     )
     .is_err());
 }
@@ -910,7 +941,7 @@ fn raw_stream_adapter_matches_uids_and_checks_descriptor_and_origin() {
     let stream = channel_stream(&[(a, &raw_a), (b, &raw_b)]);
     let mut nodes = node(b, "Bertec 0", "2", "N m", "true", "0,0,0");
     nodes.extend(node(a, "AMTI 10820M", "1", "N m", "True", "-0,0,0"));
-    let result = compute_from_streams(&nodes, &stream, RANGE).unwrap();
+    let result = compute_from_streams(&nodes, &stream, RANGE, None).unwrap();
     assert_row(
         &series(&result, VariableOwner::Plate(1), "plate.cop.lab")
             .reference
@@ -942,7 +973,7 @@ fn raw_stream_adapter_matches_uids_and_checks_descriptor_and_origin() {
         ("N m", "true", "0,0,.01", "zero electrical origin"),
     ] {
         let nodes = node(a, "AMTI 12361R", "1", unit, world, offset);
-        let result = compute_from_streams(&nodes, &stream, RANGE).unwrap();
+        let result = compute_from_streams(&nodes, &stream, RANGE, None).unwrap();
         assert!(variable(&result, VariableOwner::Plate(1), "plate.cop.lab")
             .series
             .as_ref()

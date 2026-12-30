@@ -19,6 +19,7 @@ mod channels;
 mod close;
 mod close_shortcuts;
 mod com;
+mod combined_plates;
 mod comment_bands;
 mod comment_edit;
 mod comment_hold;

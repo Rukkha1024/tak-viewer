@@ -57,6 +57,8 @@ pub struct Output {
     pub channels: Vec<Arc<SignalView>>,
     pub bands: Vec<Option<(Arc<SignalView>, Arc<SignalView>)>>,
     pub badge: String,
+    /// What the values went through.
+    pub steps: Vec<Step>,
     pub skipped_runs: usize,
 }
 #[derive(Clone, Default)]
@@ -244,6 +246,7 @@ fn process_device(
         channels,
         bands,
         badge: summary(steps),
+        steps: steps.to_vec(),
         skipped_runs,
     })
 }

@@ -20,7 +20,7 @@ fn row(take: &Take, frame: &str, extra: &[&str]) -> Value {
     input.extend(args(extra));
     let (_, opts) = parse(&input).unwrap();
     let mut out = Vec::new();
-    export(take, &opts, &mut out).unwrap();
+    export(take, &opts, None, &mut out).unwrap();
     serde_json::from_slice(&out).unwrap()
 }
 

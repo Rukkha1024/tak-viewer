@@ -183,6 +183,8 @@ pub struct Settings {
     pub graph_float: bool,
     /// AP and ML of the COM cell follow the walking direction (`auto dir`).
     pub com_auto_dir: bool,
+    /// Force plates ticked in the `Combine` column of GRAPH, also those of other files.
+    pub combined_plates: crate::model::plates::Ticks,
     /// Where each closed panel was; it opens there again. Not in settings before v0.104.1.
     #[serde(with = "crate::model::graph_cells::value_text", skip_serializing_if = "Option::is_none")]
     pub panel_places: Option<dock::Places>,
@@ -258,6 +260,7 @@ impl Default for Settings {
             speed: 1.0,
             graph_float: true,
             com_auto_dir: false,
+            combined_plates: Default::default(),
             panel_places: None,
             graph_place: None,
             graph_opacity: graph_float::DEFAULT_OPACITY,

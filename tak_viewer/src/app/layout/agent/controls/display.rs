@@ -2,6 +2,7 @@
 use super::{flag, graph, index, pair, scalar, TakViewerApp};
 use crate::anatomy::panel::JointFocus;
 use crate::model::graph_cells::{self as cells, Cell, Layout};
+use crate::model::plates;
 use graph::cells::Edit;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,12 @@ fn lanes(s: &str, offer: graph::float::LaneSet) -> Result<graph::float::LaneSet,
 }
 
 impl TakViewerApp {
+    /// Floor numbers of the ticked force plates of this file.
+    pub(super) fn combined_numbers(&self) -> Vec<u32> {
+        let Some(data) = &self.view().data else { return Vec::new() };
+        plates::ticked(data, &self.settings.combined_plates).into_iter().filter_map(|di| Some(plates::plate(data, di)?.number)).collect()
+    }
+
     /// How much of each list row the choice covers. Rows without any are left out.
     pub(super) fn checked_rows(&self) -> Vec<serde_json::Value> {
         let view = self.view();
@@ -160,7 +167,16 @@ impl TakViewerApp {
                     }
                 }
             }
-            "graph" | "list" | "shape" | "cell" | "enlarge" | "swap" | "lanes" => {
+            "combine" => {
+                if data.analog_pending { return Err("힘판 자료를 읽고 있어요.".into()); }
+                let numbers = if s == "none" { Vec::new() } else { tak_core::cli_args::plate_numbers(s).ok_or_else(bad)? };
+                let titles = plates::titles(data, &numbers)?;
+                let ticks = &mut self.settings.combined_plates;
+                // Ticks of plates that are not in this file stay.
+                for di in plates::usable(data) { ticks.remove(&data.devices[di].title); }
+                ticks.extend(titles);
+            }
+            "graph" | "list" | "shape" | "cell" | "enlarge" | "swap" | "lanes" | "cop" => {
                 let layout = v.graph.layout.as_ref();
                 let count = layout.map_or(0, |l| l.cells.len());
                 let edit = match k {
@@ -183,6 +199,12 @@ impl TakViewerApp {
                         let (di, _) = cell.resolve(data).ok_or_else(bad)?;
                         Edit::Lanes(at, lanes(names, graph::float::LaneSet::first(data.devices[di].channels.len()))?)
                     }
+                    "cop" => {
+                        let (a, name) = pair(s)?;
+                        let at = index(a, count)?;
+                        if !matches!(layout.unwrap().cells[at], Some(Cell::Cop { .. })) { return Err(bad()); }
+                        Edit::Cop(at, cells::CopView::parse(name).ok_or_else(bad)?)
+                    }
                     "cell" => {
                         let (a, name) = pair(s)?;
                         let at = index(a, count)?;
@@ -191,6 +213,9 @@ impl TakViewerApp {
                                 return Err(format!("이미 빈 칸이에요. {a}"));
                             }
                             Edit::Close(at)
+                        } else if let Some(cell) = cells::plates_cell(data, name) {
+                            if !cell.fits(data) { return Err("이 파일에는 그 힘판이 없어요.".into()); }
+                            Edit::Drop(at, vec![cell])
                         } else {
                             let i = crate::app::layout::live_view::unique_marker(data, name)?;
                             Edit::Drop(

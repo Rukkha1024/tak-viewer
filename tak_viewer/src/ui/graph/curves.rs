@@ -612,6 +612,8 @@ pub struct Drawn {
     /// A device cell: which curve set (0 = the lanes given to `paint`, k = `more[k - 1]`) is the
     /// signal itself. The others are its raw curve and envelopes: no hover, no value.
     pub(super) signal: Option<usize>,
+    /// Color of each lane's letter when it is not the curve's. Else empty.
+    pub(super) letter_colors: Vec<Color32>,
     /// Per lane, the hovered curve drawn thick (`HoverShapes`).
     pub(super) hover_shapes: Vec<Option<HoverShapes>>,
     pub(super) hover_jobs: Vec<Option<HoverJob>>,
@@ -879,6 +881,11 @@ impl Drawn {
     /// Which curve set is that signal (`Drawn::signal`).
     pub fn set_signal(&mut self, curve: usize) {
         self.signal = Some(curve);
+    }
+
+    /// Lane letters in other colors than their curves.
+    pub fn set_letter_colors(&mut self, colors: Vec<Color32>) {
+        self.letter_colors = colors;
     }
 
     /// The marker (its place in `names`' markers) whose value a pane shows at the current frame.

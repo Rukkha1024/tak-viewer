@@ -9,9 +9,10 @@ use crate::cli_args::{self, CommandError, CommandError::*, ValuePolicy};
 use crate::geom::{angle_at, distance_mm, Vec3};
 use crate::summary::COORDINATE_UNITS;
 use crate::tak::{self, MarkerKind, Take};
-use crate::view_data::{capture_xyz_mm, counts_for_occlusion, detect_unit_scale, selected_gaps};
+use crate::numbers_plates::Plates;
+use crate::view_data::{capture_xyz_mm, counts_for_occlusion, detect_unit_scale, selected_gaps, ViewData};
 
-pub const USAGE: &str = "tak_viewer --numbers FILE [--markers A,B] [--frames a:b] [--distance A,B] [--angle A,B,C] [--gap-from N] [--display-com [--skeleton NAME|UID]]";
+pub const USAGE: &str = "tak_viewer --numbers FILE [--markers A,B] [--frames a:b] [--distance A,B] [--angle A,B,C] [--gap-from N] [--display-com [--skeleton NAME|UID]] [--combine N[,N] [--minimum-force N]]";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -22,6 +23,9 @@ struct Options {
     skeleton: Option<String>,
     cursor: Option<i64>,
     com: bool,
+    /// Force plates added up. One number = that plate alone.
+    combine: Option<Vec<u32>>,
+    minimum_force: Option<f32>,
 }
 
 pub fn validate_args(args: &[String]) -> Result<(), String> {
@@ -45,6 +49,15 @@ fn parse(args: &[String]) -> Result<(&str, Options), String> {
             }
             "--gap-from" if o.cursor.is_none() => o.cursor = Some(frame(value()?)?),
             "--display-com" if !o.com => o.com = true,
+            "--combine" if o.combine.is_none() => {
+                let text = value()?;
+                o.combine = Some(cli_args::plate_numbers(text).ok_or_else(|| format!("서로 다른 힘판 번호를 쉼표로 나눠 써 주세요. ({text})"))?);
+            }
+            "--minimum-force" if o.minimum_force.is_none() => {
+                let text = value()?;
+                let force = text.parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0);
+                o.minimum_force = Some(force.ok_or_else(|| format!("0 이상의 숫자를 써 주세요. ({text})"))?);
+            }
             "--distance" if o.distance.is_none() => o.distance = Some(value()?.into()),
             "--angle" if o.angle.is_none() => o.angle = Some(value()?.into()),
             _ => return Err(format!("알 수 없거나 중복된 옵션이에요. ({flag})")),
@@ -52,6 +65,9 @@ fn parse(args: &[String]) -> Result<(&str, Options), String> {
     }
     if o.skeleton.is_some() && !o.com {
         return Err("--skeleton은 --display-com과 함께 써 주세요.".into());
+    }
+    if o.minimum_force.is_some() && o.combine.is_none() {
+        return Err("--minimum-force는 --combine과 함께 써 주세요.".into());
     }
     for (flag, names, n) in [("--distance", &o.distance, 2), ("--angle", &o.angle, 3)] {
         if let Some(text) = names {
@@ -63,7 +79,7 @@ fn parse(args: &[String]) -> Result<(&str, Options), String> {
     Ok((file, o))
 }
 
-fn export(take: &Take, o: &Options, mut out: impl Write) -> Result<i32, CommandError> {
+fn export(take: &Take, o: &Options, plates: Option<&Plates>, mut out: impl Write) -> Result<i32, CommandError> {
     let bounds = (take.start_frame, take.end_frame);
     let (first, last) = o.frames.or_else(|| o.cursor.map(|f| (f, f))).unwrap_or(bounds);
     for f in [first, last].into_iter().chain(o.cursor) {
@@ -126,6 +142,7 @@ fn export(take: &Take, o: &Options, mut out: impl Write) -> Result<i32, CommandE
         if let Some(s) = &series {
             s.write_row(frame, &mut row);
         }
+        if let Some(plates) = plates { plates.write_row(frame, &mut row); }
         serde_json::to_writer(&mut out, &row).map_err(|e| failure(e.into()))?;
         out.write_all(b"\n").map_err(failure)?;
     }
@@ -140,14 +157,23 @@ pub fn run(args: &[String], resolve: fn(&str) -> PathBuf) -> i32 {
         if !tak::is_take_path(&path) && !crate::takm::is_takm_path(&path) && !crate::c3d::command::is_c3d(&path) {
             return Err(Argument(format!(".tak, .takm 또는 .c3d 파일을 지정해 주세요. ({file})")));
         }
-        let take = tak::fast_read::read_take_fast(&path, false)
-            .map_err(|e| Failure(format!("파일을 읽지 못했어요. ({file}, {e})")))?.take;
-        export(&take, &options, io::BufWriter::new(io::stdout().lock()))
+        let unread = |e: tak::TakError| Failure(format!("파일을 읽지 못했어요. ({file}, {e})"));
+        // Force plate samples come with the full read only.
+        let (take, plates) = if let Some(numbers) = &options.combine {
+            let data = ViewData::build(tak::read_take(&path).map_err(unread)?);
+            let plates = crate::numbers_plates::prepare(&data, numbers, options.minimum_force)?;
+            (data.take, Some(plates))
+        } else {
+            (tak::fast_read::read_take_fast(&path, false).map_err(unread)?.take, None)
+        };
+        export(&take, &options, plates.as_ref(), io::BufWriter::new(io::stdout().lock()))
     })
 }
 
 #[cfg(test)]
 mod com_tests;
+#[cfg(test)]
+mod plate_tests;
 #[cfg(test)]
 mod selector_tests;
 
@@ -165,7 +191,7 @@ mod tests {
             .save(&Default::default(), &path, crate::c3d::Taken::Refuse).unwrap();
         let take = tak::fast_read::read_take_fast(&path, false).unwrap().take;
         let mut out = Vec::new();
-        export(&take, &Options { frames: Some((0, 0)), ..Default::default() }, &mut out).unwrap();
+        export(&take, &Options { frames: Some((0, 0)), ..Default::default() }, None, &mut out).unwrap();
         let row: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(row["frame"], 0);
         assert_eq!(row["markers"].as_array().unwrap().len(), take.trajectories.len());
@@ -184,7 +210,7 @@ mod tests {
         t.frames = vec![f as u32, f as u32 + 2].into();
         t.xyz = vec![[1., 2., f32::NAN], [1., 2., 3.]].into();
         let mut out = Vec::new();
-        export(&take, &Options { frames: Some((f, f + 2)), ..Default::default() }, &mut out).unwrap();
+        export(&take, &Options { frames: Some((f, f + 2)), ..Default::default() }, None, &mut out).unwrap();
         let rows = serde_json::Deserializer::from_slice(&out).into_iter::<serde_json::Value>()
             .collect::<Result<Vec<_>, _>>().unwrap();
         for row in &rows[..2] {
@@ -205,7 +231,10 @@ mod tests {
         let (_, o) = parse(&input).unwrap();
         assert_eq!(o.names.as_deref(), Some("a,b,c,d,e,f,g,h,i"));
         assert_eq!(o.frames, Some((0, 500)));
-        for bad in ["--angle A,B", "--distance A", "--bad", "--frames a:b", "--gap-from 1 --gap-from 2"] {
+        let input = args("a.takm --combine 2,1 --minimum-force 0");
+        let (_, o) = parse(&input).unwrap();
+        assert_eq!((o.combine, o.minimum_force), (Some(vec![1, 2]), Some(0.0)));
+        for bad in ["--combine 1,1", "--combine x", "--minimum-force 5", "--combine 1 --minimum-force -1", "--angle A,B", "--distance A", "--bad", "--frames a:b", "--gap-from 1 --gap-from 2"] {
             assert!(parse(&args(&format!("a.takm {bad}"))).is_err());
         }
     }

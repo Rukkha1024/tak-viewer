@@ -8,7 +8,7 @@ use super::{
 };
 use crate::ui::{
     graph,
-    graph_float::PLATE_LANES,
+    graph_float::{LaneSet, PLATE_LANES},
     key_focus::{self, Target},
     panels::{self, Action},
     theme,
@@ -16,7 +16,8 @@ use crate::ui::{
 use crate::{
     body_curves::Source,
     device_filter::{self, Display, SharedFilters},
-    graph_cells::{self as model, Axes, Cell, Joint, Layout, Open, Side},
+    graph_cells::{self as model, Axes, Cell, CopView, Joint, Layout, Open, Side},
+    model::plates,
 };
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke, Ui,
@@ -26,6 +27,13 @@ use std::{collections::HashSet, sync::Arc};
 /// Holds a whole Band-pass row with its ×.
 const FILTER_W: f32 = 356.0;
 const ROW_H: f32 = 17.0;
+/// A list narrower than this has smaller plate buttons.
+const NARROW_LIST_W: f32 = 220.0;
+/// Column of the ticks, and a `COP` button.
+const TICK_W: f32 = 15.0;
+const COP_W: f32 = 22.0;
+/// `Fx` … `Fz` of a plate in a list that is not narrow.
+const LETTER_W: f32 = 18.0;
 
 // ───────────────────────────── Toolbar ─────────────────────────────
 
@@ -225,6 +233,13 @@ pub(super) fn elided(painter: &egui::Painter, parts: &[(String, Color32)], size:
     painter.layout_job(theme::one_line(job, width.max(1.0)))
 }
 
+/// As many whole words of a name as fit: the number before a plate's name tells it from the others.
+/// All of it when not even one does.
+fn whole_words<'a>(painter: &egui::Painter, name: &'a str, width: f32) -> &'a str {
+    let fits = |text: &str| elided(painter, &[(text.to_owned(), theme::TEXT)], 11.0, f32::INFINITY).size().x <= width;
+    std::iter::successors(Some(name), |text| text.rsplit_once(' ').map(|(head, _)| head)).find(|text| fits(text)).unwrap_or(name)
+}
+
 /// Rows of the list, drawn by hand so a row of 190 pt holds a name and four buttons.
 struct Rows<'a, 'b> {
     ui: &'a mut Ui,
@@ -233,6 +248,8 @@ struct Rows<'a, 'b> {
     source: Option<ActionSource>,
     /// Lit cell under the pointer.
     outlined: Option<usize>,
+    /// Color of the names, when it does not tell whether their cell is open.
+    name_color: Option<Color32>,
 }
 
 /// A row being filled from the right.
@@ -302,6 +319,19 @@ impl Rows<'_, '_> {
         if response.clicked() { self.source = Some(widget_source(&response, Via::List)); *self.edit = Some(Edit::Click(control)); }
     }
 
+    /// Box at the right end of a row. `on` = `None`: nothing to tick here.
+    fn tick(&mut self, row: &mut Row, id: Id, on: Option<bool>) -> egui::Response {
+        let rect = Rect::from_center_size(pos2(row.right - 6.5, row.rect.center().y), vec2(11.0, 11.0));
+        row.right -= TICK_W;
+        let response = self.ui.interact(rect.expand(2.0), id, if on.is_some() { Sense::click() } else { Sense::hover() });
+        tick_box(self.ui.painter(), rect, on == Some(true));
+        if on != Some(true) {
+            let edge = if on.is_none() { 58 } else if response.hovered() { 160 } else { 106 };
+            self.ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_gray(edge)));
+        }
+        response
+    }
+
     /// The name of a row: a click adds or closes `control`, a drag carries `items` to a cell.
     fn name(&mut self, row: &Row, id: Id, left: f32, text: &str, control: Option<Cell>, items: impl FnOnce() -> Vec<Cell>) -> egui::Response {
         let on = control.as_ref().is_some_and(|c| self.layout.lit(c).is_some());
@@ -318,6 +348,7 @@ impl Rows<'_, '_> {
         let rect = Rect::from_min_max(pos2(row.rect.left() + left, row.rect.top()), pos2(row.right, row.rect.bottom()));
         let response = self.ui.interact(rect, id, Sense::click_and_drag());
         let color = if on { Color32::WHITE } else if response.hovered() { theme::TEXT } else { theme::TEXT_DIM.gamma_multiply(1.25) };
+        let color = self.name_color.unwrap_or(color);
         let galley = elided(self.ui.painter(), &[(text.to_owned(), color)], 11.0, rect.width());
         self.ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, color);
         if response.drag_started() {
@@ -351,11 +382,7 @@ impl Rows<'_, '_> {
         let row = self.row(id);
         let on = self.layout.lit(&control).is_some();
         let tick = Rect::from_center_size(pos2(row.rect.left() + left + 6.0, row.rect.center().y), vec2(11.0, 11.0));
-        self.ui.painter().rect_filled(tick, 2.0, if on { theme::ACTIVE_VIEW } else { BUTTON_BG });
-        if on {
-            let c = tick.center();
-            self.ui.painter().add(egui::Shape::line(vec![c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, Color32::WHITE)));
-        }
+        tick_box(self.ui.painter(), tick, on);
         let items = vec![control.clone()];
         // The box is part of the name's click area.
         let whole = Row { rect: row.rect.with_min_x(row.rect.left()), right: row.right };
@@ -363,6 +390,14 @@ impl Rows<'_, '_> {
         self.point(&square, &control);
         if square.clicked() { self.source = Some(widget_source(&square, Via::List)); *self.edit = Some(Edit::Click(control.clone())); }
         self.name(&whole, id, left + 17.0, text, Some(control), || items)
+    }
+}
+
+fn tick_box(painter: &egui::Painter, rect: Rect, on: bool) {
+    painter.rect_filled(rect, 2.0, if on { theme::ACTIVE_VIEW } else { BUTTON_BG });
+    if on {
+        let c = rect.center();
+        painter.add(egui::Shape::line(vec![c + vec2(-3.0, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.5_f32, Color32::WHITE)));
     }
 }
 
@@ -377,7 +412,7 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
     ui.spacing_mut().item_spacing.y = 0.0;
     let list = egui::ScrollArea::vertical().id_salt(("graph_list", p.file_id)).auto_shrink([false, false]).show(ui, |ui| {
         let base = ui.id().with("graph_rows");
-        let mut rows = Rows { ui, layout, edit, outlined: None, source: None };
+        let mut rows = Rows { ui, layout, edit, outlined: None, source: None, name_color: None };
 
         if header(&mut rows, st, base, 0, "Markers", None).0 {
             let marker_row = |rows: &mut Rows<'_, '_>, key: usize, name: &str, cell: &dyn Fn(Axes) -> Cell| {
@@ -414,27 +449,63 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
         }
         if !plates.is_empty() {
             let (open, mut row) = header(&mut rows, st, base, 1, "Force plates", None);
+            // Two plates that can be added up make the column.
+            let usable = plates::usable(data);
+            let combines = usable.len() > 1;
+            let narrow = row.rect.width() < NARROW_LIST_W;
+            let (letter_w, over_w) = if narrow { (17.0, 17.0) } else { (LETTER_W, 19.0) };
+            if combines {
+                let word = elided(rows.ui.painter(), &[("Combine".to_owned(), theme::TEXT_DIM)], 9.5, f32::INFINITY);
+                let at = pos2(row.right - word.size().x, row.rect.center().y - word.size().y / 2.0);
+                rows.ui.painter().galley(at, word, theme::TEXT_DIM);
+                row.right = at.x - 2.0;
+            }
             filter_button(&mut rows, &mut row, st, p, base.with("plate_filter"), &plates);
             for &di in plates.iter().filter(|_| open) {
                 let device = &data.devices[di];
                 let id = base.with(("device", di));
                 let mut row = rows.row(id);
                 let unfolded = st.expanded.contains(&di);
+                if combines {
+                    let on = usable.contains(&di).then(|| p.ticks.contains(&device.title));
+                    let tick = rows.tick(&mut row, id.with("combine"), on)
+                        .on_hover_text(if on.is_some() { "Add up this force plate with the other ticked ones" } else { plates::refusal(data, di).unwrap_or_default() });
+                    if let Some(on) = on.filter(|_| tick.clicked()) {
+                        let source = widget_source(&tick, Via::List);
+                        ui_action_from(rows.ui.ctx(), source, "graph_combine", "Changed combined force plates",
+                            || serde_json::json!({"device":di, "enabled":!on}));
+                        out.action_source = Some(source);
+                        out.combine = Some((device.title.clone(), !on));
+                    }
+                }
+                let cop = Cell::Cop { device: Some(device.title.clone()), view: CopView::Time };
+                if cop.fits(data) { rows.letter(&mut row, id.with("cop"), "COP", COP_W, theme::ACTIVE_VIEW, cop); }
                 for ci in (0..device.channels.len().min(3)).rev() {
                     let (letter, color) = PLATE_LANES[ci];
-                    if let Some(cell) = model::channel(data, di, ci) { rows.letter(&mut row, id.with(ci), letter, 19.0, color, cell); }
+                    if let Some(cell) = model::channel(data, di, ci) { rows.letter(&mut row, id.with(ci), letter, letter_w, color, cell); }
                 }
                 if let Some(plate) = device.plate {
                     let chosen = p.chosen_plate == Some(plate);
-                    row.right -= 2.0;
-                    let plate_button = rows.button(&mut row, id.with("3d"), "3D", 21.0, chosen.then_some(theme::ACTIVE_VIEW)).on_hover_text("Graph over the 3D view");
+                    let plate_button = rows.button(&mut row, id.with("3d"), "3D", over_w, chosen.then_some(theme::ACTIVE_VIEW)).on_hover_text("Graph over the 3D view");
                     if plate_button.clicked() {
                         out.action_source = Some(widget_source(&plate_button, Via::Button));
                         out.action = Some(Action::ChoosePlate(plate));
                     }
                 }
                 toggle(&mut st.expanded, di, &rows.fold(&row, id.with("fold"), 4.0, unfolded));
-                rows.name(&row, id, 18.0, &device_title(data, di), model::items(data, di).into_iter().next(), || model::items(data, di));
+                // Its number on the floor.
+                let mut left = 18.0;
+                if let Some(plate) = plates::plate(data, di) {
+                    let bold = FontId::new(11.0, theme::title_family(rows.ui.ctx()));
+                    let number = rows.ui.painter().layout_no_wrap(plate.number.to_string(), bold, Color32::WHITE);
+                    let width = number.size().x;
+                    rows.ui.painter().galley(pos2(row.rect.left() + left, row.rect.center().y - number.size().y / 2.0), number, Color32::WHITE);
+                    left += width + 4.0;
+                }
+                let title = device_title(data, di);
+                let short = whole_words(rows.ui.painter(), &title, row.right - row.rect.left() - left);
+                let name = rows.name(&row, id, left, short, model::items(data, di).into_iter().next(), || model::items(data, di));
+                if short.len() < title.len() { name.on_hover_text(&title); }
                 if unfolded {
                     let id = id.with("filter");
                     let mut row = rows.row(id);
@@ -446,6 +517,7 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
                 }
             }
         }
+        if !plates.is_empty() && !st.closed_groups[1] { combined_row(&mut rows, p, base.with("combined_plates")); }
         if !others.is_empty() {
             let one = (others.len() == 1).then(|| others[0]);
             // One device has no row of its own: its title carries all its channels.
@@ -485,6 +557,29 @@ pub(super) fn list(ui: &mut Ui, st: &mut State, p: &Pane<'_>, layout: &Layout, e
         st.list_scroll = list.state.offset.y;
     }
     list.inner
+}
+
+/// The ticked plates together, or what is missing for that. Its buttons lie under those of the plates.
+fn combined_row(rows: &mut Rows<'_, '_>, p: &Pane<'_>, id: Id) {
+    let ticked = plates::ticked(p.data, p.ticks);
+    if ticked.is_empty() || plates::usable(p.data).len() < 2 { return; }
+    let mut row = rows.row(id);
+    let narrow = row.rect.width() < NARROW_LIST_W;
+    let left = if narrow { 8.0 } else { 17.0 };
+    if ticked.len() == 1 {
+        let words = elided(rows.ui.painter(), &[("Choose one more plate".to_owned(), theme::TEXT_DIM)], 11.0, row.right - row.rect.left() - left);
+        rows.ui.painter().galley(pos2(row.rect.left() + left, row.rect.center().y - words.size().y / 2.0), words, theme::TEXT_DIM);
+        return;
+    }
+    row.right -= TICK_W;
+    rows.letter(&mut row, id.with("cop"), "COP", COP_W, theme::ACTIVE_VIEW, Cell::Cop { device: None, view: CopView::Time });
+    for (ci, &(letter, color)) in PLATE_LANES.iter().enumerate().take(3).rev() {
+        rows.letter(&mut row, id.with(ci), letter, if narrow { 17.0 } else { LETTER_W }, color, Cell::PlateSum { lanes: LaneSet::only(ci) });
+    }
+    let whole = Cell::PlateSum { lanes: LaneSet::first(3) };
+    rows.name_color = Some(theme::PLATE_SUM_TEXT);
+    rows.name(&row, id, left, &format!("Combined {}", plates::numbers(p.data, &ticked)), Some(whole.clone()), || vec![whole]);
+    rows.name_color = None;
 }
 
 /// `auto dir` of the COM cell, at the right end of `row`. Blue like its tag in the cell while on.

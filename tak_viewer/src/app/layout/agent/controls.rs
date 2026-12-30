@@ -59,7 +59,9 @@ const ACTIONS: &[(&str, &str)] = &[
     ("shape", "ROWS,COLS"),
     ("swap", "FROM,TO"),
     ("lanes", "CELL,Fx,Fy,Fz,Mx,My,Mz (subset)"),
-    ("cell", "N,MARKER|N,uid:HEX|N,name:TEXT|N,close"),
+    ("cell", "N,MARKER|N,uid:HEX|N,name:TEXT|N,plates[:0..2]|N,cop[:PLATE][:time|floor]|N,close"),
+    ("cop", "CELL,time|floor"),
+    ("combine", "PLATE_NUMBERS|none (force plates to add up)"),
     ("enlarge", "N|off"),
     ("list", "on|off"),
     ("time", "FIRST,LAST|range|all"),
@@ -120,7 +122,7 @@ impl TakViewerApp {
         let v = self.view();
         let single = self.single_pick();
         json!({"scene":self.settings.scene,"shown":v.shown,"overlays":v.overlays.each_ref().map(Option::is_some),
- "plate":v.plate.map(|i|i+1),"lines":self.settings.plate_channels.get(self.active),
+ "plate":v.plate.map(|i|i+1),"lines":self.settings.plate_channels.get(self.active),"combine":self.combined_numbers(),
  "panels":PANELS.iter().filter(|p|dock::has(&self.dock,p.1)).map(|p|p.0).collect::<Vec<_>>(),
  "float":self.graph_floats(),"opacity":self.settings.graph_opacity,"lock":v.graph_view.lock.is_some(),
  "list":v.graph.list_open,"enlarged":v.graph.enlarged.map(|i|i+1),"layout":v.graph.layout,

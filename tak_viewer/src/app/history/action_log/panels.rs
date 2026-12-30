@@ -29,6 +29,8 @@ pub(super) struct Panels {
     emg_map: [Vec<crate::model::activity::RecordedDevice>; MAX_VIEWS],
     graph_layouts: Vec<graph_cells::Layout>,
     com_auto_dir: bool,
+    /// Ticked force plates in the file of each view, as device indexes. No name leaves its take.
+    combined_plates: [Vec<usize>; MAX_VIEWS],
     filters: [BTreeMap<usize, Filter>; MAX_VIEWS],
     quick_label: bool,
     increment: IncrementMode,
@@ -191,6 +193,9 @@ pub(super) fn capture(app: &TakViewerApp, ctx: &egui::Context) -> Panels {
         }),
         graph_layouts: s.graph_layouts(),
         com_auto_dir: s.com_auto_dir,
+        combined_plates: app.views.each_ref().map(|view| {
+            view.data.as_ref().map_or_else(Vec::new, |data| crate::model::plates::ticked(data, &s.combined_plates))
+        }),
         filters: app.views.each_ref().map(|view| {
             let guard = view.filters.lock().unwrap_or_else(|e| e.into_inner());
             guard.devices.iter().map(|(&id, device)| (id, Filter(device.settings.clone()))).collect()
@@ -296,4 +301,17 @@ fn joint_scale_captures_only_the_active_take_and_not_a_stale_step() {
     app.settings.scene.anatomy_display.joint_scale = 0;
     app.view_mut().anatomy.as_mut().unwrap().file_id ^= 1;
     assert_eq!(capture(&app, &ctx).joint_auto_step, None);
+}
+
+#[cfg(test)]
+#[test]
+fn ticked_force_plates_are_recorded_without_their_names() {
+    use crate::model::plates::tests::{step, ticks, walk};
+    let ctx = egui::Context::default();
+    let mut app = TakViewerApp::build(&ctx, None, vec![], None, None);
+    app.settings.combined_plates = ticks(&["Right", "Elsewhere"]);
+    app.views[0].data = Some(Arc::new(walk("a.takm", &step())));
+    let panels = serde_json::to_value(capture(&app, &ctx)).unwrap();
+    assert_eq!(panels["combined_plates"][0], serde_json::json!([1]));
+    assert!(!panels.to_string().contains("Elsewhere") && !panels["combined_plates"].to_string().contains("Right"));
 }

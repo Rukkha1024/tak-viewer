@@ -11,7 +11,7 @@ Keep missing values and ratios over one. Zero means no signal. A clean silent tr
 
 ## Chain and input
 
-- Edit in the box behind `Filter` or the badge: GRAPH list group (all force plates / EMG) or a hovered device cell name. Badge names the finished chain. Devices of one group with different chains → `Mixed`; box picks the device. Esc or × closes the box.
+- Edit in the box behind `Filter` or the badge: GRAPH list group (all force plates / EMG) or a hovered device cell name. Badge names the finished chain. Devices of one group or of one [combined cell](device-grid.md#combined-force-plates-and-center-of-pressure) with different chains → `Mixed`; box picks the device. Esc or × closes the box.
 - One ordered chain per file/device; all channels, grid cells, views/tabs and floating plate graph share it. Initial empty/bypassed, Show raw enabled. Repeat/reorder/remove stages freely; committed edits calculate immediately without Apply. Display only: no file values, dirty state, saves or undo history changed; chains never persist in app.ron.
 - Stages: Demean, Low-pass, High-pass, Band-pass, Band-stop, Rectify, Moving RMS. Invalid fields retain last valid output with short English reason; pending computation retains previous curves. Visible explanation: `Display only · file values unchanged`.
 - Orchestrator choice, unconfirmed defaults on stage creation only: LP6 Hz, HP20 Hz, BP20–450 Hz, BS59–61 Hz, order4, Zero-lag enabled, RMS50 ms. Start below Nyquist by clamping new defaults; entered values never silently corrected.

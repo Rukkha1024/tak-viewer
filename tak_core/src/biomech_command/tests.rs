@@ -336,6 +336,24 @@ fn reads_exact_plate_samples_and_preserves_missing_rows() {
 }
 
 #[test]
+fn chosen_plates_give_the_output_of_a_take_with_only_those() {
+    let scratch = TempDir::new("biomech_combine");
+    fs::write(scratch.join("two.tak"), command_test_take_two_plates()).unwrap();
+    let json = |words: &[&str]| {
+        let mut out = Vec::new();
+        in_folder(&scratch, &[&["two.tak", "--vars", "combined.cop.lab,combined.grf"], words].concat(), &mut out).map(|()| out)
+    };
+    let plain = json(&[]).unwrap();
+    assert_eq!(json(&["--combine", "2,1"]).unwrap(), plain, "both plates of the take: the same bytes");
+    assert!(serde_json::from_slice::<Value>(&plain).unwrap()["series"][0]["reference"].is_object());
+    let Err(CommandError::Failure(why)) = json(&["--combine", "1,3"]) else { panic!("no plate 3") };
+    assert!(why.contains("Detected #1 ") && why.contains(", #2 "), "{why}");
+    for bad in ["1", "1,1", "0,1", "a,b", "1,,2"] {
+        assert!(matches!(json(&["--combine", bad]), Err(CommandError::Argument(_))), "{bad}");
+    }
+}
+
+#[test]
 fn exports_sparse_plate_rows_and_one_structured_warning() {
     let scratch = TempDir::new("biomech_missing_plate_blocks");
     fs::write(
@@ -485,7 +503,7 @@ fn a_new_registry_entry_appears_without_changing_the_command() {
         compute: VARIABLES[0].compute,
     });
     let selected = select_variables(&registry, Some("check.new_variable"), false).unwrap();
-    let calculation = backend::calculate(&file, BiomechInputs::default(), None, &selected).unwrap();
+    let calculation = backend::calculate(&file, BiomechInputs::default(), None, &selected, None).unwrap();
     let report = serde_json::to_value(report(&file, &calculation, &selected, Rate::Point)).unwrap();
     let reason = report["inputs"]["static_trial"]["reason"].as_str().unwrap();
     assert!(reason.contains("Cannot read subject and day"));
@@ -538,7 +556,7 @@ fn serializes_a_new_point_only_result_and_keeps_its_absolute_clock() {
         last: 101,
     };
     let mut calculation =
-        backend::calculate(&file, BiomechInputs::default(), Some(frames), &selected).unwrap();
+        backend::calculate(&file, BiomechInputs::default(), Some(frames), &selected, None).unwrap();
     let mut point = Series::with_capacity(
         SampleClock {
             rate_hz: 100.0,
@@ -1291,7 +1309,7 @@ fn synthetic_com_and_forceplate_series_match_legacy_values() {
         ),
         (plate, BiomechInputs::default()),
     ] {
-        let calculation = backend::calculate(&file, inputs, None, &selected).unwrap();
+        let calculation = backend::calculate(&file, inputs, None, &selected, None).unwrap();
         for spec in &selected {
             for result in calculation
                 .results

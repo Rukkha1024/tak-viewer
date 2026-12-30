@@ -100,6 +100,7 @@ fn option(cmd: &str, name: &str) -> Value {
         "--plate" => ("string","INDEX|NAME"),
         "--plates" | "--plate-light" | "--force-arrow" | "--plate-numbers" => ("enum","on|off"),
         "--arrow-size" => ("string","0..1000|file"),
+        "--minimum-force" if cmd == "--numbers" => ("number","NUMBER>=0"),
         "--minimum-force" => ("string","NUMBER>=0|file"),
         "--plate-settings" => ("boolean","flag"),
         "--timeout" | "--bench-window" | "--bench-select" | "--inject" | "--inject-at"
@@ -146,6 +147,7 @@ fn option(cmd: &str, name: &str) -> Value {
         "--device-pane-size" => ("dimensions","WxH, each 100..=4096"),
         "--graph-cells" => ("string","ROWSxCOLS:CELL,…"),
         "--graph-enlarge" => ("integer","zero-based cell index"),
+        "--combine" => ("list","PLATE,PLATE"),
         "--graph-layout" => { choices=crate::ui::graph::tracks::LAYOUTS.map(|p|p.0).join("|"); ("enum",choices.as_str()) },
         "--graph-open" => ("enum","shape|save|filter"),
         "--graph-zoom" => ("string","A-B"),
@@ -220,6 +222,10 @@ fn option(cmd: &str, name: &str) -> Value {
         ("--edit-recording", "--if-edit") => "requires --from without --dry-run",
         ("--edit-recording", "--dry-run") => "requires --from",
         ("--numbers", "--skeleton") => "requires --display-com",
+        ("--numbers", "--minimum-force") => "requires --combine",
+        ("--biomech", "--combine") => "two or more numbers on the floor",
+        ("--numbers", "--combine") => "numbers on the floor, also one",
+        ("--screenshot" | "--bench", "--combine") => "numbers on the floor, for plates and cop cells of --graph-cells",
         (_, "--graph-y-zoom" | "--graph-lock" | "--graph-fit-range" | "--graph-zoom") => "requires --graph-layout or --graph-cells",
         (_, "--bench-overlay") => "up to two existing files",
         (_, "--bench-play" | "--bench-window") if graph => "used by --bench-paging",
@@ -246,6 +252,7 @@ fn option(cmd: &str, name: &str) -> Value {
         (_, "--timeout") => &["--wait 1"],
         ("--summary","--envelope") => &["--json"],
         ("--numbers","--skeleton") => &["--display-com"],
+        ("--numbers","--minimum-force") => &["--combine 1"],
         ("--list-comments","--recursive") => &["--dir DIR"],
         ("--settings","--dry-run") => &["--from row.json"],
         ("--edit-recording","--dry-run"|"--if-edit") => &["--from rows.json"],
@@ -449,8 +456,8 @@ pub(crate) fn query(usage: &str, args: &[String]) -> Result<Value, String> {
             "--check" => extra("--roles --frames --views --select --top --no-pictures --size --fit --trail --no-names --no-sheet --ui"),
             "--bench-pan" | "--bench-value-zoom" | "--bench-time-zoom" | "--bench-paging" =>
                 super::headless::graph_gesture::OPTIONS.iter().for_each(|flag| extra(flag)),
-            "--bench" => extra("--static --com --com-auto-dir --graph-layout --graph-zoom --graph-cells --graph-list --graph-enlarge --graph-open --bench-c3d-export"),
-            "--screenshot" => extra("--frame --plate --overlay --pick-comment --static --select --comments --range --size --scale --headless --com --com-auto-dir --graph-layout --graph-zoom --graph-cells --graph-list --graph-enlarge --graph-open"),
+            "--bench" => extra("--static --com --com-auto-dir --graph-layout --graph-zoom --graph-cells --combine --graph-list --graph-enlarge --graph-open --bench-c3d-export"),
+            "--screenshot" => extra("--frame --plate --overlay --pick-comment --static --select --comments --range --size --scale --headless --com --com-auto-dir --graph-layout --graph-zoom --graph-cells --combine --graph-list --graph-enlarge --graph-open"),
             "--ssh-open" => extra("--ssh-timeline --ssh-milestone-shots --ssh-cancel-after-ms --ssh-stall-cancel-after-ms --ssh-dump --ssh-markers-only --ssh-comment --ssh-label --ssh-save"),
             _ => {}
         }

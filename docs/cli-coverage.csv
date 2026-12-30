@@ -99,7 +99,7 @@ B46,"Hide or show file 1, 2, 3 of an overlay","tak_viewer --send PID --set shown
 B47,"Compare takes in numbers: moved points, label changes, slots",tak_viewer --check FILE FILE2 --out DIR,full,Command only. The GUI shows the difference as overlay rings and dashed curves.,manual
 B48,See takes laid over each other in 3D and in graphs,tak_viewer --only FILE --overlay FILE2,full,Put second take in the same view.,manual
 B49,Marker X/Y/Z curve values over the take,"tak_viewer --numbers FILE --markers A,B",full,Streams positions across the whole take.,manual
-B50,"Graph arrangement: rows x columns, which cells, enlarge, list",tak_viewer --send PID --set graph=joints,full,"Use graph=joints or swap=1,2 or lanes=1,Fx,Fz in isolated windows. Existing grid and cell controls still apply",GraphEdit.Click|GraphEdit.Joint|GraphEdit.Close|GraphEdit.Reshape|GraphEdit.Fill|GraphEdit.FillJoints|GraphEdit.Drop|GraphEdit.Move|GraphEdit.Lanes|GraphEdit.Enlarge|GraphEdit.List
+B50,"Graph arrangement: rows x columns, which cells, enlarge, list",tak_viewer --send PID --set graph=joints,full,"Use graph=joints or swap=1,2 or lanes=1,Fx,Fz or cell=1,cop:floor or cop=1,time in isolated windows. Existing grid and cell controls still apply",GraphEdit.Click|GraphEdit.Joint|GraphEdit.Close|GraphEdit.Reshape|GraphEdit.Fill|GraphEdit.FillJoints|GraphEdit.Drop|GraphEdit.Move|GraphEdit.Lanes|GraphEdit.Cop|GraphEdit.Enlarge|GraphEdit.List
 B51,"Ready layouts: Channels, Combined, Tracks, Force plates, EMG",tak_viewer --send PID --set graph=combined,full,Channels or combined or tracks or plates or emg.,GraphEdit.Load|Layout.Channels|Layout.Combined|Layout.Tracks|Layout.Force plates|Layout.EMG
 B52,"Save, load and delete named graph layouts",tak_viewer --settings set layout --from REQUEST.json,full,"Save or remove by name. Set start to load a named layout on open",GraphPreset.Save|GraphPreset.Delete|Direct.shape_menu.Enter
 B52a,Load named graph layout on next open,tak_viewer --settings set start --from REQUEST.json,full,Use graph key with a saved layout name. Get returns current opening layout.,manual
@@ -113,7 +113,8 @@ B59,"Filter a device signal (7 step kinds, any order)",tak_viewer --dump-device-
 B60,Own names for channels,tak_viewer --settings set channel --from REQUEST.json,full,"Save or remove device channel name",Direct.channel_table.show.Escape
 B61,Choose a force plate and see its graph,tak_viewer --send PID --set plate=1,full,"",tak_viewer::ui::panels.ChoosePlate
 B62,Force plate names and corner positions,tak_viewer --dump FILE OUT.json,full,"",manual
-B63,Centre of pressure,tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,Command only. Also bin tak_biomech.,manual
+B63,Centre of pressure,tak_viewer --biomech FILE --vars cop --rate analog --json OUT.json,full,"--combine 1,3 adds chosen plates. Also bin tak_biomech. For the values of a COP cell use --numbers.",manual
+B63c,Combine force plates and read their force and centre of pressure,"tak_viewer --numbers FILE --combine 1,2",full,"Values of the combined and COP cells without a filter. One number gives one plate. Tick plates in a window with --send PID --set combine=1,2",manual
 B64,"Joint angle curves (hip, knee, ankle)",tak_viewer --biomech FILE --vars angles --json OUT,full,Same angle code. Equality with the drawn curve was not run.,manual
 B64a,Markers missing where a joint has no angle (amber joint buttons),tak_viewer --biomech FILE --vars angles --json OUT.json,full,missing_markers on the frames without values. Same calculation as the buttons.,manual
 B65,Centre of mass curve (eight markers),tak_viewer --numbers FILE --display-com,full,Eight-marker series used by the graph.,manual

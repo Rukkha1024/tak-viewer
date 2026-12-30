@@ -507,7 +507,7 @@ fn usage() -> String {
         "Graph gestures:\n  tak_viewer --bench-value-zoom FRAMES FILE\n  tak_viewer --bench-time-zoom FRAMES FILE\n  tak_viewer --bench-pan FRAMES FILE\n  tak_viewer --bench-paging FRAMES FILE [--bench-window FRAMES] [--bench-play SPEED] [--bench-overlay FILE] [--bench-size WxH]",
         "Graph gesture options: choose Channels or Combined, then use --bench-select N, --bench-detached, --bench-trace, --bench-screenshot out.png",
         "Headless playback: --working-range A-B and --reverse-playing",
-        "GRAPH cells, screenshot or benchmark: --graph-cells ROWSxCOLS:CELL,… --graph-list open --graph-enlarge N --graph-open shape|save|filter\n  Cells: sel[:xyz] marker:NAME[:xyz] com[:xyz] lhip lknee lankle rhip rknee rankle combined tracks plate:N[:LANE] ch:DEVICE:CHANNEL empty missing\n  --static FILE: the static for joint angles, instead of the one in the folder of the take",
+        "GRAPH cells, screenshot or benchmark: --graph-cells ROWSxCOLS:CELL,… --graph-list open --graph-enlarge N --graph-open shape|save|filter --combine N,N\n  Cells: sel[:xyz] marker:NAME[:xyz] com[:xyz] lhip lknee lankle rhip rknee rankle combined tracks plate:N[:LANE] plates[:LANE] cop[:N][:time|floor] ch:DEVICE:CHANNEL empty missing\n  --combine N,N: floor numbers of the force plates that plates and cop add up. cop:N and plate:N count plates from 0\n  --static FILE: the static for joint angles, instead of the one in the folder of the take",
         "GRAPH screenshot: --graph-fit-range, --graph-y-zoom N and --graph-lock NAME[,NAME…] with --graph-layout",
         "Headless drop preview: --drop-preview x,y <incoming files …> last, with --screenshot",
         BENCH_USAGE,

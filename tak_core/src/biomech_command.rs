@@ -28,7 +28,7 @@ use crate::frame_ranges::parse_colon;
 use crate::summary::FrameRange;
 use crate::{tak, takm};
 
-pub const USAGE: &str = "Usage: tak_viewer --biomech FILE [--skeleton NAME|UID] [--static STATIC] [--knee-width-l MM] [--knee-width-r MM] [--ankle-width-l MM] [--ankle-width-r MM] [--mass KG] [--height M] [--marker ROLE=NAME[,ROLE=NAME...]] [--extra-segment NAME=SEGMENT] [--frames START:END] [--vars ID,ID|GROUP] [--rate point|analog] [--internal] [--json [OUT.json]]";
+pub const USAGE: &str = "Usage: tak_viewer --biomech FILE [--skeleton NAME|UID] [--static STATIC] [--knee-width-l MM] [--knee-width-r MM] [--ankle-width-l MM] [--ankle-width-r MM] [--mass KG] [--height M] [--marker ROLE=NAME[,ROLE=NAME...]] [--extra-segment NAME=SEGMENT] [--frames START:END] [--vars ID,ID|GROUP] [--combine N,N] [--rate point|analog] [--internal] [--json [OUT.json]]";
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +55,8 @@ struct Command<'a> {
     inputs: BiomechInputs,
     frames: Option<FrameRange>,
     vars: Option<&'a str>,
+    /// Numbers of the plates the combined values add up.
+    combine: Option<Vec<u32>>,
     rate: Rate,
     internal: bool,
     output: Option<&'a str>,
@@ -81,6 +83,7 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
         inputs: BiomechInputs::default(),
         frames: None,
         vars: None,
+        combine: None,
         rate: Rate::default(),
         internal: false,
         output: None,
@@ -139,6 +142,12 @@ fn parse(args: &[String]) -> Result<Command<'_>, CommandError> {
             }
             "--frames" => command.frames = Some(parse_range(value()?)?),
             "--vars" => command.vars = Some(value()?),
+            "--combine" => {
+                let numbers = cli_args::plate_numbers(value()?).filter(|numbers| numbers.len() > 1);
+                command.combine = Some(numbers.ok_or_else(|| {
+                    CommandError::Argument("--combine 뒤에 서로 다른 힘판 번호를 둘 이상 써 주세요. 예: 1,2".into())
+                })?);
+            }
             "--internal" => command.internal = true,
             "--rate" => {
                 command.rate = match value()? {
@@ -674,7 +683,7 @@ fn execute(
         .as_deref()
         .map(check_output)
         .transpose()?;
-    let calculation = backend::calculate(&file, command.inputs, command.frames, &selected)?;
+    let calculation = backend::calculate(&file, command.inputs, command.frames, &selected, command.combine.as_deref())?;
     let report = report(&file, &calculation, &selected, command.rate);
     let write = |out: &mut dyn Write| -> io::Result<()> {
         let mut buffer = BufWriter::new(out);

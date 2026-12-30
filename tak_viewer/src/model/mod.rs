@@ -14,4 +14,5 @@ pub(crate) mod folder_browser;
 pub(crate) mod graph_cells;
 pub(crate) mod label_increment;
 pub(crate) mod marker_order;
+pub(crate) mod plates;
 pub(crate) mod views;

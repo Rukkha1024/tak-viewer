@@ -62,6 +62,7 @@ fn samples(flag: &str, opt: &Value) -> Vec<String> {
             (_, "DEVICE:CELL") => "0:0",
             (_, "CELLS") => "empty",
             (_, "ROWSxCOLS:CELL,…") => "1x1:sel",
+            (_, "PLATE,PLATE") => "1,2",
             (_, "ID1,ID2") => "IDS",
             (_, "REFERENCE,MOVING") => "pelvis,femur",
             (_, "SOURCE=TARGET") => "A=B",

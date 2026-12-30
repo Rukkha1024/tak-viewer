@@ -649,6 +649,20 @@ fn graph_probe_words_make_a_chosen_arrangement() {
     assert_eq!(marker_word("marker:A:B"), Some(("A:B", Axes::default())));
     let (probe, _) = parse("exe --graph-cells 1x2:com,com:y --bench a").unwrap();
     assert_eq!(filled(&probe.unwrap().layout(&data).unwrap()), [Cell::com(Axes::default(), None), Cell::com(Axes::only(1), None)]);
+    let (probe, rest) = parse("exe --combine 2,1 --graph-cells 4x2:plates,plates:2,cop,cop:floor,cop:1,cop:0:floor,cop:9 --bench a").unwrap();
+    assert_eq!(rest, "exe --bench a");
+    let plate = |di: usize| Some(data.devices[di].title.clone());
+    let cop = |device, view| Cell::Cop { device, view };
+    let cells = filled(&probe.as_ref().unwrap().layout(&data).unwrap());
+    assert_eq!(cells, [
+        Cell::PlateSum { lanes: LaneSet::first(3) }, Cell::PlateSum { lanes: LaneSet::only(2) }, cop(None, CopView::Time), cop(None, CopView::Floor),
+        cop(plate(1), CopView::Time), cop(plate(0), CopView::Floor), cop(Some("Missing device".into()), CopView::Time),
+    ]);
+    assert!(!cells[6].fits(&data) && cells[5].fits(&data));
+    // The plates of this file have no known place.
+    assert!(probe.unwrap().ticks(&data).unwrap().unwrap_err().contains("없음"));
+    let steps = crate::model::plates::tests::walk("steps", &crate::model::plates::tests::step());
+    assert_eq!(parse("exe --combine 2,1 --bench a").unwrap().0.unwrap().ticks(&steps), Some(Ok(crate::model::plates::tests::ticks(&["Left", "Right"]))));
     let (probe, _) = parse("exe --graph-cells 1x2:marker:NONE,missing --bench a").unwrap();
     assert!(probe.unwrap().layout(&data).unwrap().cells.iter().flatten().all(|c| !c.fits(&data)));
     for bad in [
@@ -656,8 +670,51 @@ fn graph_probe_words_make_a_chosen_arrangement() {
         "exe --screenshot --graph-cells 1x1:sel,sel", "exe --screenshot --graph-cells 1x1:sel:w",
         "exe --screenshot --graph-cells 1x1:sel:xx", "exe --screenshot --graph-cells 1x1:plate:a",
         "exe --screenshot --graph-cells 1x1:marker:", "exe --screenshot --graph-list shut",
+        "exe --screenshot --graph-cells 1x1:plates:3", "exe --screenshot --graph-cells 1x1:cop:map", "exe --screenshot --graph-cells 1x1:cop:0:side",
+        "exe --screenshot --combine", "exe --screenshot --combine 1,1", "exe --screenshot --combine a", "exe --combine 1,2",
         "exe --screenshot --graph-enlarge 0", "exe --screenshot --graph-cells 1x1:sel --graph-enlarge 1",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
+    }
+}
+#[test]
+fn plate_cells_follow_the_rules_of_the_list() {
+    let cop = |device: Option<&str>, view| Cell::Cop { device: device.map(str::to_owned), view };
+    let sum = |lanes| Cell::PlateSum { lanes };
+    let mut l = Layout::stacked(vec![]);
+    assert_eq!(l.click(&sum(LaneSet::first(3))), Ok(Clicked::Added(0)));
+    assert_eq!(l.click(&sum(LaneSet::only(2))), Ok(Clicked::Added(1)));
+    assert_eq!(l.click(&cop(None, CopView::Time)), Ok(Clicked::Added(2)));
+    assert_eq!(l.click(&cop(Some("A"), CopView::Time)), Ok(Clicked::Added(3)));
+    l.cells[2] = Some(cop(None, CopView::Floor));
+    assert_eq!(l.lit(&cop(None, CopView::Time)), Some(2), "`COP` is lit in either view");
+    assert_eq!(l.lit(&cop(Some("B"), CopView::Time)), None);
+    assert_eq!((l.lit(&sum(LaneSet::only(2))), l.lit(&sum(LaneSet::only(0)))), (Some(1), None));
+    assert!(matches!(l.click(&cop(None, CopView::Time)), Ok(Clicked::Closed(_))));
+    assert_eq!(filled(&l), [sum(LaneSet::first(3)), sum(LaneSet::only(2)), cop(Some("A"), CopView::Time)]);
+    // A cell stays the same one when only its view changes.
+    let (before, after) = ([Some(cop(None, CopView::Time)), Some(Cell::Tracks)], [Some(cop(None, CopView::Floor)), Some(Cell::Tracks)]);
+    assert_eq!(moved(&before, &after), [Some(0), Some(1)]);
+}
+#[test]
+fn a_file_opens_with_plate_cells_only_where_it_has_the_plates() {
+    use crate::model::plates::tests::{step, walk};
+    let (two, one) = (walk("two", &step()), walk("one", &step()[..1]));
+    let start = Layout::stacked(vec![Cell::PlateSum { lanes: LaneSet::first(3) }, Cell::Cop { device: None, view: CopView::Floor }]);
+    assert_eq!(Layout::first(&start, &two).map(|l| filled(&l).len()), Some(2));
+    assert_eq!(Layout::first(&start, &one).map(|l| filled(&l)), Some(vec![Cell::Selected { axes: Axes::default() }]), "nothing to add up here");
+    let own = Layout::stacked(vec![Cell::Cop { device: Some(two.devices[1].title.clone()), view: CopView::Time }]);
+    assert_eq!(Layout::first(&own, &two).map(|l| filled(&l)), Some(filled(&own)));
+    assert_eq!(Layout::first(&own, &one).map(|l| filled(&l)), Some(vec![Cell::Selected { axes: Axes::default() }]));
+    let mut waiting = one.clone();
+    waiting.analog_pending = true;
+    assert!(Layout::first(&start, &waiting).is_none(), "decided once the plates are there");
+}
+
+#[test]
+fn a_saved_plate_sum_shows_force_lines_only() {
+    for (saved, lanes) in [(8, 7), (0, 7), (12, 4), (2, 2), (255, 7)] {
+        let cell: Cell = serde_json::from_value(serde_json::json!({"PlateSum": {"lanes": saved}})).unwrap();
+        assert_eq!(cell, Cell::PlateSum { lanes: LaneSet(lanes) }, "{saved}");
     }
 }

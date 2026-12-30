@@ -824,6 +824,7 @@ fn action_jobs_keep_their_request() {
         ("app/layout/hidden_work.rs", "HiddenWork"), ("app/mod.rs", "TakViewerApp"),
         ("model/body/worker.rs", "Running"), ("model/comment_types.rs", "Store"),
         ("model/device_filter.rs", "Device"), ("model/views/load.rs", "CommentState"),
+        ("model/plates.rs", "Entry"), ("ui/graph/cells/cop.rs", "FloorMap"),
         ("model/views/load.rs", "Loaded"), // View.open_request
         ("pictures/capture.rs", "PendingImage"), // CaptureRun.request
         ("platform/desktop_drop.rs", "Hover"), ("platform/instances.rs", "Registration"),

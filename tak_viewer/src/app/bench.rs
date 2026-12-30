@@ -30,6 +30,9 @@ impl TakViewerApp {
         if let (Some(probe), Some(data)) = (crate::model::graph_cells::GRAPH_PROBE.get(), view.data.clone()) {
             view.graph.apply_probe(probe, &data);
         }
+        if let (Some(probe), Some(data)) = (crate::model::graph_cells::GRAPH_PROBE.get(), self.view().data.clone()) {
+            self.apply_combine_probe(probe, &data);
+        }
         self.set_graph_float(false);
         if detached {
             crate::app::dock::hide(&mut self.dock, Pane::Graph);

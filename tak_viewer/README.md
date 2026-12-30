@@ -109,6 +109,7 @@ Exact modifiers required; focused text/popup/edit/held-M/capture priority → in
 | `Zoom Fit` / `Lock Selection` | Fit yellow range / pin or release markers of `Selected` and `Combined` cells |
 | GRAPH ▶ / name, letter or checkbox in the list | Open the list / add a graph. Click a lit one or × to close it |
 | GRAPH shape button | Rows × columns, ready and saved layouts |
+| Tick force plates in the GRAPH list / `Time` `Floor` beside a COP name | Add plates up / lines over time or the path on the floor |
 | Drag a GRAPH name onto a cell / drag a cell name | Replace / swap or move |
 | Enlarge icon beside a cell name / Esc | One cell fills GRAPH / return |
 | GRAPH red gap bar drag | Seek |
@@ -349,7 +350,8 @@ WSL and Windows output paths work. Create the parent folder first. For paths pri
 | --hover NAME | Force marker hover, Y lane at cursor+12 pt; absent marker warns; screenshot only, not capture |
 | --graph-zoom A-B | Set graph time bounds with a graph layout |
 | --graph-layout channels\|tracks\|combined | Dock GRAPH with that one cell. Also works with `--bench` |
-| --graph-cells ROWSxCOLS:CELL,… | Dock GRAPH with these cells: `sel[:xyz]`, `marker:NAME[:xyz]`, `com[:xyz]` (file axes), `lhip` … `rankle` (joint angles), `combined`, `tracks`, `plate:0`, `plate:0:2` (Fz), `ch:3:0`, `empty`, `missing`. Also works with `--bench` |
+| --graph-cells ROWSxCOLS:CELL,… | Dock GRAPH with these cells: `sel[:xyz]`, `marker:NAME[:xyz]`, `com[:xyz]` (file axes), `lhip` … `rankle` (joint angles), `combined`, `tracks`, `plate:0`, `plate:0:2` (Fz), `plates`, `plates:2` (ticked plates added up), `cop[:time\|floor]`, `cop:0[:time\|floor]` (one plate), `ch:3:0`, `empty`, `missing`. Also works with `--bench` |
+| --combine N[,N] | Tick these force plates, by their number on the floor, for `plates` and `cop` cells: `--combine 1,2 --graph-cells 2x1:plates,cop:floor`. Also works with `--bench` |
 | --graph-list open / --graph-enlarge N | Open the GRAPH list / enlarge cell N (from 0) of `--graph-cells` |
 | --graph-open shape\|save\|filter | Screenshot with the shape menu, its name field or the filter box open |
 | --graph-fit-range / --graph-y-zoom N / --graph-lock NAME[,NAME…] | With `--graph-layout`, fit the yellow range, set value magnification for all plotted lanes, or pin named markers while `--select` sets scene selection. Lock and value zoom need Channels or Combined |
@@ -434,7 +436,7 @@ Use a fresh output file. For body numbers without `--static`, both filenames mus
 ### Read frame numbers and find takes
 
 ```text
-tak_viewer --numbers FILE [--markers A,B] [--frames a:b] [--distance A,B] [--angle A,B,C] [--gap-from N] [--display-com [--skeleton NAME|UID]]
+tak_viewer --numbers FILE [--markers A,B] [--frames a:b] [--distance A,B] [--angle A,B,C] [--gap-from N] [--display-com [--skeleton NAME|UID]] [--combine N[,N] [--minimum-force N]]
 tak_viewer --list-takes DIR [--find TEXT]
 ```
 
@@ -442,6 +444,8 @@ Optional `--headless` before either command. Stdout only. Coordinates for every 
 
 For `--markers`, a whole track name takes precedence over splitting at commas. Use `uid:HEX` from uid_hex to select individual tracks, including in measurements.
 Use `--skeleton` with display COM to choose one person. Check graph_facing for the graph category even when facing lacks pelvis data.
+
+Use `--combine 1,2` for the added force and center of pressure of force plates, by their number on the floor. One number gives one plate. These are the values of the GRAPH cells without a filter.
 
 List one folder. Add `--find` for recursive filename substring search ignoring case. Skip unreadable subfolders like Explorer. Pass paths literally, without extra quotes inside the argument.
 
@@ -569,8 +573,9 @@ Follows the layout of Motive 2.2.0. No option = our standard: every marker, Visu
 ### Calculate biomechanics
 
 ```text
-tak_viewer.exe --biomech FILE [--skeleton NAME|UID] [--static STATIC] [--knee-width-l MM] [--knee-width-r MM] [--ankle-width-l MM] [--ankle-width-r MM] [--mass KG] [--height M] [--marker ROLE=NAME[,ROLE=NAME...]] [--extra-segment NAME=SEGMENT] [--frames START:END] [--vars ID,ID|GROUP] [--rate point|analog] [--internal] [--json [OUT.json]]
+tak_viewer.exe --biomech FILE [--skeleton NAME|UID] [--static STATIC] [--knee-width-l MM] [--knee-width-r MM] [--ankle-width-l MM] [--ankle-width-r MM] [--mass KG] [--height M] [--marker ROLE=NAME[,ROLE=NAME...]] [--extra-segment NAME=SEGMENT] [--frames START:END] [--vars ID,ID|GROUP] [--rate point|analog] [--combine N,N] [--internal] [--json [OUT.json]]
 tak_viewer.exe --biomech file.takm --vars cop --frames 100:300 --rate analog
+tak_viewer.exe --biomech file.takm --vars combined.cop.lab,combined.grf --combine 1,3
 tak_viewer.exe --biomech file.takm --skeleton "Walking Skeleton"
 tak_biomech file.takm --vars combined.cop.lab --json result.json
 ```
@@ -587,6 +592,7 @@ Use `tak_viewer.exe --biomech --help` or `tak_biomech --help` for syntax. The st
 - A frame without a joint angle has `values: null` and names the markers it lacks in `missing_markers`, for example `["LHEE","LTOE"]`. The GRAPH list shows the same names on its amber joint buttons.
 - Stand with pelvis, knees and feet to the front in the static. A turned pelvis shifts hip and knee X of the whole day by some degrees.
 - `--biomech` center of mass uses all segments and takes knee and ankle widths from inner markers in the static, or typed.
+- `--combine 1,3` makes the `combined` variables of these plates. Without it they need a take with exactly two plates.
 - A path after `--json` saves outside repo input/. Take paths are refused. The command opens no window and reads takes without changing them.
 
 [Biomechanics fields](../docs/cli-outputs.md#biomechanics)

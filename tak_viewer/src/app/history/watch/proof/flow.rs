@@ -352,6 +352,7 @@ fn flow_embedded_screen() {
         let d = run.app.views[0].data.clone().unwrap();
         let mut layout = crate::model::graph_cells::Layout::channels();
         layout.fill_grid(&d, 0);
+        layout.add(crate::model::graph_cells::Cell::Cop { device: None, view: crate::model::graph_cells::CopView::Floor }).unwrap();
         run.app.views[0].graph.layout = Some(layout);
         { let f = run.app.views[0].filters.clone(); let mut f = f.lock().unwrap(); f.devices.entry(0).or_default().settings =
             crate::model::device_filter::Settings { enabled: true, show_raw: false, steps: vec![tak_core::signal::Step::Demean, tak_core::signal::Step::Rectify] }; }
@@ -389,6 +390,7 @@ fn flow_embedded_screen() {
         assert!(!app.settings.scene.force_arrow && !app.settings.scene.plate_numbers);
         assert_eq!(app.settings.scene.arrow_size, Some(0.25));
         assert_eq!(app.settings.scene.minimum_force, Some(27.0));
+        assert!(app.views[0].graph.layout.as_ref().unwrap().cells.iter().flatten().any(|cell| cell.is_floor()));
         assert_eq!(app.comment_sort.key, comment_list::SortKey::Frames);
         assert!(app.comment_sort.desc);
         let got = (stamp(app)[4].clone(), app.settings.scene.clone(), app.views[0].graph.layout.clone());

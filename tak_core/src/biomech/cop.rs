@@ -78,10 +78,12 @@ pub struct CopResult {
 
 /// Strict adapter for the existing TAK `Nodes.dat` and `Channels.dat` streams.
 /// Device order comes from the node. Each channel is bound by device UID and channel index.
+/// `combine`: orders of the plates to add up. `None` = both plates of a take with exactly two.
 pub fn compute_from_streams(
     nodes: &[u8],
     channels: &[u8],
     range: PointRange,
+    combine: Option<&[u32]>,
 ) -> Result<CopResult, String> {
     let clock = Clock::new(range)?;
     let devices = nodes::biomech_device_nodes(nodes).map_err(|err| err.0)?;
@@ -165,17 +167,22 @@ pub fn compute_from_streams(
             (source, plate)
         })
         .collect();
-    compute_prepared(clock, prepared)
+    compute_prepared(clock, prepared, combine)
 }
 
 /// Compute from immutable core plate data. Refusals accompany variables, and gaps accompany grids.
-pub fn compute(range: PointRange, inputs: &[PlateInput<'_>]) -> Result<CopResult, String> {
+/// `combine`: see `compute_from_streams`.
+pub fn compute(
+    range: PointRange,
+    inputs: &[PlateInput<'_>],
+    combine: Option<&[u32]>,
+) -> Result<CopResult, String> {
     let clock = Clock::new(range)?;
     let prepared = inputs
         .iter()
         .map(|input| (&input.source, prepare(clock, input)))
         .collect();
-    compute_prepared(clock, prepared)
+    compute_prepared(clock, prepared, combine)
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +332,7 @@ impl<'a> PreparedPlate<'a> {
 fn compute_prepared(
     clock: Clock,
     mut plates: Vec<(&PlateSource, Result<PreparedPlate<'_>, String>)>,
+    combine: Option<&[u32]>,
 ) -> Result<CopResult, String> {
     if plates.len() > 42 {
         return Err("The validated forceplate profile supports at most 42 plates".into());
@@ -341,39 +349,64 @@ fn compute_prepared(
         }
     }
 
-    let combined = match plates.as_slice() {
-        [(_, Ok(a)), (_, Ok(b))] => {
-            let (a, b) = (a.geometry, b.geometry);
-            FloorFrame::enclosing(
-                a.corners.into_iter().chain(b.corners),
-                sub(b.center, a.center),
-                (a.center[2] + b.center[2]) * 0.5,
-            )
-            .and_then(|floor| {
-                SurfaceFrame::rectangle(
-                    floor.origin_c3d_m,
-                    [floor.x_c3d, floor.y_c3d],
-                    floor.size_m,
-                )
-                .map(|surface| (floor, surface))
-            })
-        }
-        [_, _] => Err("Combined products require usable data from both forceplates".to_owned()),
-        [_, _, _, ..] => {
-            let detected = plates
-                .iter()
-                .map(|(source, _)| format!("#{} {}", source.order, source.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(format!(
-                "Combined products require exactly two forceplates. Detected {detected}."
-            ))
-        }
-        _ => Err("Combined products require exactly two forceplates".to_owned()),
+    let listed = || {
+        plates
+            .iter()
+            .map(|(source, _)| format!("#{} {}", source.order, source.name))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
+    // Places of the plates to add up, in plate order.
+    let picked = match (combine, plates.len()) {
+        (None, 2) => Ok(vec![0, 1]),
+        (None, 3..) => Err(format!(
+            "Combined products require exactly two forceplates. Detected {}.",
+            listed()
+        )),
+        (None, _) => Err("Combined products require exactly two forceplates".to_owned()),
+        (Some(orders), _) => {
+            let known = |order: &u32| plates.iter().any(|(source, _)| source.order == *order);
+            if orders.len() < 2 || !orders.iter().all(known) {
+                return Err(format!(
+                    "Choose two or more of the detected forceplates. Detected {}.",
+                    listed()
+                ));
+            }
+            Ok((0..plates.len())
+                .filter(|&at| orders.contains(&plates[at].0.order))
+                .collect::<Vec<_>>())
+        }
+    };
+    let combined = picked.as_ref().map_err(Clone::clone).and_then(|picked| {
+        let geometries = picked
+            .iter()
+            .map(|&at| plates[at].1.as_ref().ok().map(|plate| plate.geometry))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(match combine {
+                None => "Combined products require usable data from both forceplates",
+                Some(_) => "Combined products require usable data from every chosen forceplate",
+            })?;
+        let [first, .., last] = geometries.as_slice() else {
+            return Err("Combined products require two different forceplates".to_owned());
+        };
+        let heights = geometries[1..].iter().map(|plate| plate.center[2]);
+        let height = heights.fold(first.center[2], |sum, z| sum + z) / geometries.len() as f64;
+        let direction = sub(last.center, first.center);
+        let corners = geometries.iter().flat_map(|plate| plate.corners);
+        FloorFrame::enclosing(corners, direction, height).and_then(|floor| {
+            SurfaceFrame::rectangle(
+                floor.origin_c3d_m,
+                [floor.x_c3d, floor.y_c3d],
+                floor.size_m,
+            )
+            .map(|surface| (floor, surface))
+        })
+    });
     let combined_owner = VariableOwner::CombinedPlates;
+    // Without a choice every plate is named, also when they cannot be added up.
     let combined_sources = plates
         .iter()
+        .filter(|(source, _)| combine.is_none_or(|orders| orders.contains(&source.order)))
         .map(|(source, _)| (*source).clone())
         .collect::<Arc<_>>();
     let mut combined_output = Output::new(
@@ -402,10 +435,15 @@ fn compute_prepared(
             )
         })
         .collect::<Vec<_>>();
+    let picked = picked.unwrap_or_default();
     let ready = plates
         .iter_mut()
         .zip(&mut outputs)
-        .filter_map(|((_, plate), output)| plate.as_mut().ok().map(|plate| (plate, output)))
+        .enumerate()
+        .filter_map(|(at, ((_, plate), output))| {
+            let part = picked.iter().position(|&picked| picked == at);
+            plate.as_mut().ok().map(|plate| (plate, output, part))
+        })
         .collect::<Vec<_>>();
     fill_series(
         clock,
@@ -448,19 +486,21 @@ fn compute_prepared(
     Ok(CopResult { result, floors })
 }
 
+/// The last value of a plate is its place among those added up.
 fn fill_series(
     clock: Clock,
-    mut plates: Vec<(&mut PreparedPlate<'_>, &mut Output)>,
+    mut plates: Vec<(&mut PreparedPlate<'_>, &mut Output, Option<usize>)>,
     mut combined: Option<(&SurfaceFrame, &mut Output)>,
 ) {
     if plates.is_empty() {
         return;
     }
     let stride = clock.analog.samples_per_point_frame;
-    let mut contributors = vec![[Products::unloaded(); 2]; stride];
+    let parts = plates.iter().filter(|(_, _, part)| part.is_some()).count();
+    let mut contributors = vec![vec![Products::unloaded(); parts]; stride];
     for offset in 0..clock.frames {
         let frame = clock.first + offset as u32;
-        for (index, (plate, output)) in plates.iter_mut().enumerate() {
+        for (plate, output, part) in &mut plates {
             let blocks = plate.take_blocks(frame);
             if blocks.is_none() {
                 output.record_missing_frame(frame);
@@ -468,8 +508,8 @@ fn fill_series(
             for (subframe, row) in contributors.iter_mut().enumerate() {
                 let products =
                     blocks.map_or_else(Products::missing, |blocks| plate.sample(blocks, subframe));
-                if combined.is_some() {
-                    row[index] = products;
+                if let (true, Some(part)) = (combined.is_some(), *part) {
+                    row[part] = products;
                 }
                 output.push(products, subframe == 0);
             }
@@ -477,7 +517,7 @@ fn fill_series(
         if let Some((surface, output)) = &mut combined {
             for (subframe, row) in contributors.iter().enumerate() {
                 output.push(
-                    surface.combine(row.map(Products::for_combination)),
+                    surface.combine(row.iter().copied().map(Products::for_combination)),
                     subframe == 0,
                 );
             }
@@ -711,17 +751,67 @@ impl ArrowGeometry {
         })
     }
 
+    /// What this plate carries in one frame. `minimum`: least force straight up.
+    fn load(self, samples: [f32; 6], minimum: f32) -> Load {
+        // Guard division by the plate normal component, then gate on world up only.
+        let result = self.0.reaction(samples, -1e-6);
+        if !result.force.iter().all(|v| v.is_finite()) { return Load::Missing; }
+        if !minimum.is_finite() || minimum < 0.0
+            || result.force[1] <= 0.0 || result.force[1] < f64::from(minimum) { return Load::Light; }
+        Load::On { force: result.force, cop: result.cop }
+    }
+
     pub(crate) fn arrow(self, samples: [f32; 6], size: f32, minimum: f32)
         -> Option<(crate::geom::Vec3, crate::geom::Vec3)>
     {
-        if !size.is_finite() || size <= 0.0 || !minimum.is_finite() || minimum < 0.0 { return None; }
-        // Guard division by the plate normal component, then gate on world up only.
-        let result = self.0.reaction(samples, -1e-6);
-        if result.force[1] <= 0.0 || result.force[1] < f64::from(minimum) { return None; }
+        if !size.is_finite() || size <= 0.0 { return None; }
+        let Load::On { force, cop } = self.load(samples, minimum) else { return None };
         let scene = |p: Vector| crate::geom::Vec3::from_arr(p.map(|v| v as f32));
-        let start = scene(result.cop);
-        let head = scene(add(result.cop, scale(result.force, 0.0025 * f64::from(size))));
+        let start = scene(cop);
+        let head = scene(add(cop, scale(force, 0.0025 * f64::from(size))));
         (start.is_finite() && head.is_finite()).then_some((start, head))
+    }
+
+    /// A reaction force in the scene, as this plate would have recorded it.
+    fn recorded(self, force: Vector) -> Vector {
+        // The axes are at right angles, but only the first has length 1 on a skewed plate.
+        self.0.rotation.map(|axis| -dot(axis, force) / dot(axis, axis))
+    }
+}
+
+/// What one plate, or several added up, carries in one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Load {
+    /// A plate without all six values in this frame.
+    Missing,
+    /// No plate reaches its minimum force.
+    Light,
+    On { force: Vector, cop: Vector },
+}
+
+/// Plates added up in one frame: geometry, frame means and minimum force of each. The force comes in
+/// the recorded axes of the first plate, the center of pressure in the scene: the plates' own ones,
+/// weighted by the force straight up. A plate under its minimum adds nothing, one without its values
+/// leaves the whole frame without a result.
+pub(crate) fn add_up(plates: impl IntoIterator<Item = (ArrowGeometry, [f32; 6], f32)>) -> Load {
+    let (mut first, mut on, mut missing) = (None, false, false);
+    let (mut total, mut weighted) = ([0.0; 3], [0.0; 3]);
+    for (plate, samples, minimum) in plates {
+        first.get_or_insert(plate);
+        match plate.load(samples, minimum) {
+            Load::Missing => missing = true,
+            Load::Light => {}
+            Load::On { force, cop } => {
+                on = true;
+                total = add(total, force);
+                weighted = add(weighted, scale(cop, force[1]));
+            }
+        }
+    }
+    match first {
+        _ if missing => Load::Missing,
+        Some(first) if on => Load::On { force: first.recorded(total), cop: weighted.map(|v| v / total[1]) },
+        _ => Load::Light,
     }
 }
 
@@ -786,7 +876,7 @@ impl SurfaceFrame {
         })
     }
 
-    fn combine(&self, products: [Products; 2]) -> Products {
+    fn combine(&self, products: impl IntoIterator<Item = Products>) -> Products {
         let (mut total_force, mut total_moment) = ([0.0; 3], [0.0; 3]);
         for Products {
             force,

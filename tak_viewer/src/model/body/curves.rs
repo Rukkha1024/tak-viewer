@@ -1,5 +1,5 @@
-//! Curves of the Body cells of GRAPH. The worker that computes a body value makes them, so the
-//! app only moves a finished result and never walks the frames of a take.
+//! Curves of the Body cells of GRAPH and of added force plates. The worker that computes a value
+//! makes them, so the app only moves a finished result and never walks the frames of a take.
 use crate::model::graph_cells::Axes;
 use std::sync::Arc;
 use tak_core::biomech::{
@@ -37,7 +37,7 @@ pub struct Curves {
 
 /// Cuts frames into runs, at the same places in every lane. A frame without values ends a run,
 /// and so does another pass. Also the pass of each run.
-fn cut<P: PartialEq, const N: usize>(frames: impl Iterator<Item = (i64, Option<(P, [f64; N])>)>) -> ([Runs; N], Vec<P>) {
+pub(in crate::model) fn cut<P: PartialEq, const N: usize>(frames: impl Iterator<Item = (i64, Option<(P, [f64; N])>)>) -> ([Runs; N], Vec<P>) {
     let mut lanes = std::array::from_fn(|_| Runs::new());
     let mut passes = Vec::new();
     let mut open = false;

@@ -34,6 +34,7 @@ pub mod marker_sets;
 pub(crate) mod par;
 pub use par::for_each_cpu;
 mod numbers_com;
+mod numbers_plates;
 pub mod numbers_command;
 pub mod playback;
 /// Signal processing for device graphs and marker smoothing.

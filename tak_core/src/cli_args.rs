@@ -72,6 +72,15 @@ pub(crate) fn names(value: &str, flag: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// `1,2`: numbers of force plates as they stand on the floor, each once, lowest first.
+pub fn plate_numbers(value: &str) -> Option<Vec<u32>> {
+    let mut numbers = value.split(',').map(|n| n.parse().ok().filter(|&n| n > 0)).collect::<Option<Vec<u32>>>()?;
+    let count = numbers.len();
+    numbers.sort_unstable();
+    numbers.dedup();
+    (numbers.len() == count).then_some(numbers)
+}
+
 /// Lowercase x, no whitespace trimming. Also used for rows x columns.
 pub fn size(value: &str) -> Option<[usize; 2]> {
     let (w, h) = value.split_once('x')?;

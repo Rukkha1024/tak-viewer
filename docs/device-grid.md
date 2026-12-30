@@ -4,8 +4,8 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 
 ## Cells
 
-- Cell kinds: `Selected` (follows selection), one named marker, `Combined`, `Tracks`, `Center of Mass`, one joint angle, one force plate, one device channel. Marker, `Center of Mass` and plate cells hold any lines of X/Y/Z or Fx…Mz, at least one. Body cells show values computed from the markers on a worker.
-- List (▶, 190 pt, closed at first): Markers (`Selected`, each selected or shown marker, `Combined`, `Tracks`), Body (`Center of Mass`, `Hip`, `Knee`, `Ankle` with `L` `R`), Force plates, EMG. EMG = every device without plate structure, never by name. One such device → its channels directly; several → one row each.
+- Cell kinds: `Selected` (follows selection), one named marker, `Combined`, `Tracks`, `Center of Mass`, one joint angle, one force plate, [combined force plates, center of pressure](#combined-force-plates-and-center-of-pressure), one device channel. Marker, `Center of Mass` and plate cells hold any lines of X/Y/Z or Fx…Mz, at least one. Body cells show values computed from the markers on a worker.
+- List (▶, 190 to 232 pt with the pane width, closed at first): Markers (`Selected`, each selected or shown marker, `Combined`, `Tracks`), Body (`Center of Mass`, `Hip`, `Knee`, `Ankle` with `L` `R`), Force plates, EMG. EMG = every device without plate structure, never by name. One such device → its channels directly; several → one row each.
 - Click a name → one cell with all lines. Click a letter → one cell with that line. Click a channel → one cell. Click a lit one → its cell closes, same as ×. A whole cell lights the name, a one-line cell lights its letter, never both.
 - `L` `R` of a joint: amber while its markers are missing on this frame.
 - `Selected` row differs: letters show or hide lines of the one `Selected` cell. Last line off closes it. Point at a lit row → its cell gets an outline.
@@ -22,10 +22,23 @@ Standalone arrangement contract of GRAPH cells: markers, force plates, EMG. Nume
 - Toolbar stays one line; items without room move into `···` from the right.
 - Esc closes one thing per press: shape menu, list inside the filter box, filter box, enlarged cell. Yellow range stays.
 
+## Combined force plates and center of pressure
+
+- List, `Force plates`: floor number before each name, `COP` after `Fz`. Two or more plates of known place and direction in the file → column `Combine` with a tick per plate. Other plate there, or two of one name → dim box, reason on hover. One tick → row `Choose one more plate`. Two or more → row `Combined 1+3` with `Fx` `Fy` `Fz` `COP`. Click, light, close and drag rules as other rows. `COP` is lit in either view.
+- Ticks: `Settings.combined_plates`, device titles as in plate cells. Same for all files, views and restarts. Ticked plate missing in this file → stays ticked, does not count. Combined cells follow the ticks. Under two → the cell says what to do. No undo step.
+- Values: `view_data/plate.rs` `add_up` on `biomech/cop.rs`. Same frame means, upward force, `Minimum force` with equality and pressure center as the force arrow of the 3D view. Each plate decides alone whether it counts in a frame. Force = sum in the recorded axes of the ticked plate with the lowest number, every other plate turned into them first. COP = plate COPs weighted by upward force.
+- No plate reaches the minimum → gap, `—`, `No load`. A ticked plate without a complete sample → gap, `—`. Another minimum needs no restart.
+- `Filter`: these cells use the filtered frame means of the same device chains, before the minimum and the COP. Badge = the chain of these plates, or `Mixed` when any step or setting differs. No own filter.
+- One worker per choice of plates makes force and COP of the whole take, shared by all cells of that choice. Changes during its work start one more run after it. Another minimum keeps the old values until then, other plates or filters show `Calculating…`.
+- `COP` cell: `Time | Floor` beside its name, `Time` first. Under 200 pt: short name `1+2 COP`, `▼` menu with `Time`, `Floor`, `Enlarge`. Under about 80 pt the name gives way to the menu. `Time` = X above Y in mm.
+- `Floor` = seen from above. X = X of the 3D view to the right, Y = opposite of its Z upward, mm, one scale. Only the plates the cell is about, with floor numbers. Path of the frames in view, ringed dot at the current frame, values top right. Fit = these plates and the COP of the whole take, so playback and zoom move nothing. A COP far off (hardly any force) grows the map by the size of the plates at most. No time axis: clicks and drags on the map do nothing.
+- Row height: a row with a `Floor` cell weighs 2, any other 1. Unit = (height − time strip − 3 pt × (units − 1)) / units. Double row = 2 units + 3 pt. Neighbours and empty cells of the row are as high. Enlarged cell = whole pane.
+- Approved pictures: Figma section `1854:2116`. 3D shows nothing new.
+
 ## Shape menu, saved layouts, defaults
 
 - Menu: 4×4 squares, `Channels`, `Combined`, `Tracks`, `Force plates`, `EMG`, saved layouts with ×, `+ Save layout` with name field and `Save` inside the menu. Same name updates. Entries without a device in this file are disabled.
-- app.ron `graph_layouts` stores name, rows/cols, chosen, and per cell: marker group/name/UID with lines, device key + channel index, plate key + lines, `Center of Mass` file axes + front-back axis, or joint + side. Each layout is its own text, so an older viewer drops only layouts with a cell it does not know. Never put a new cell kind in `device_layouts`. Old `device_layouts` show in the menu until the first change in the new list; earlier versions keep reading their own field. Old name-based channel cells resolve by original file channel name. Absent identities retained. No filter chains, file addresses or samples. Saving/updating/deleting preset = undoable App action.
+- app.ron `graph_layouts` stores name, rows/cols, chosen, and per cell: marker group/name/UID with lines, device key + channel index, plate key + lines, `Center of Mass` file axes + front-back axis, joint + side, combined lines, or COP plate key + view. Each layout is its own text, so an older viewer drops only layouts with a cell it does not know. Never put a new cell kind in `device_layouts`. Old `device_layouts` show in the menu until the first change in the new list; earlier versions keep reading their own field. Old name-based channel cells resolve by original file channel name. Absent identities retained. No filter chains, file addresses or samples. Saving/updating/deleting preset = undoable App action.
 - `graph_start` = last arrangement chosen by the user; follows marker renames before the next file opens. Next file opens with it when every cell resolves there, else with `Selected`. Not a choice: automatic opening. Old app-wide `Combined`/`Tracks` setting becomes this first arrangement.
 - Each device chain affects every assigned cell and its floating plate graph; cell placement does not create separate processing state.
 

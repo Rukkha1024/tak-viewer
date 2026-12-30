@@ -23,7 +23,7 @@ fn row(flags: &[&str]) -> serde_json::Value {
     let input = args(&input);
     let (_, options) = parse(&input).unwrap();
     let mut out = Vec::new();
-    export(&fixture(), &options, &mut out).unwrap();
+    export(&fixture(), &options, None, &mut out).unwrap();
     serde_json::from_slice(&out).unwrap()
 }
 
@@ -50,7 +50,7 @@ fn uid_selects_one_duplicate_and_orders_measurements() {
     for bad in ["D,A", "uid:bad,A", "uid:00000000000000000000000000000000,A"] {
         let input = args(&["selectors.takm", "--distance", bad]);
         if let Ok((_, options)) = parse(&input) {
-            assert!(export(&fixture(), &options, std::io::sink()).is_err());
+            assert!(export(&fixture(), &options, None, std::io::sink()).is_err());
         }
     }
 }

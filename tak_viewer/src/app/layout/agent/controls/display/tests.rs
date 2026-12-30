@@ -147,3 +147,25 @@ fn pick_takes_one_muscle_or_a_list() {
     app.display_control("pick", "none").unwrap();
     assert_eq!(picked(&app).0, json!([]));
 }
+
+#[test]
+fn live_plate_ticks_cells_and_views() {
+    let mut app = sample();
+    let (_, rx) = std::sync::mpsc::channel();
+    app.views[0].show(crate::model::plates::tests::walk("steps.takm", &crate::model::plates::tests::step()), rx, 2, 1., 0.);
+    app.settings.combined_plates = crate::model::plates::tests::ticks(&["Elsewhere"]);
+    app.display_control("graph", "channels").unwrap();
+    app.display_control("combine", "2,1").unwrap();
+    assert_eq!(app.settings.combined_plates, crate::model::plates::tests::ticks(&["Elsewhere", "Left", "Right"]));
+    assert_eq!(app.combined_numbers(), [1, 2]);
+    for bad in ["1,3", "0", "1,1", "Left"] { assert!(app.display_control("combine", bad).is_err(), "{bad}"); }
+    app.display_control("shape", "2,2").unwrap();
+    for (at, word) in ["plates", "plates:2", "cop:floor", "cop:0"].iter().enumerate() { app.display_control("cell", &format!("{},{word}", at + 1)).unwrap(); }
+    app.display_control("cop", "3,time").unwrap();
+    app.display_control("cop", "4,floor").unwrap();
+    let floors: Vec<_> = app.views[0].graph.layout.as_ref().unwrap().cells.iter().flatten().map(Cell::is_floor).collect();
+    assert_eq!(floors, [false, false, false, true]);
+    for (name, bad) in [("cop", "1,floor"), ("cop", "3,map"), ("cop", "9,time"), ("cell", "1,cop:7")] { assert!(app.display_control(name, bad).is_err(), "{name}={bad}"); }
+    app.display_control("combine", "none").unwrap();
+    assert_eq!(app.settings.combined_plates, crate::model::plates::tests::ticks(&["Elsewhere"]));
+}

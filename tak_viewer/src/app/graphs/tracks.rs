@@ -29,9 +29,21 @@ impl TakViewerApp {
         }
         if let (Some(cells), Some(data)) = (cells, view.data.clone()) {
             view.graph.apply_probe(cells, &data);
+            self.apply_combine_probe(cells, &data);
         }
         if let Some(probe) = probe {
             self.apply_graph_convenience_probe(ctx, probe);
+        }
+    }
+}
+
+impl TakViewerApp {
+    /// `--combine`. Never written to the settings file: pictures and benches save nothing.
+    pub(in crate::app) fn apply_combine_probe(&mut self, probe: &crate::model::graph_cells::GraphProbe, data: &tak_core::view_data::ViewData) {
+        match probe.ticks(data) {
+            Some(Ok(ticks)) => self.settings.combined_plates = ticks,
+            Some(Err(why)) => eprintln!("--combine: {why}"),
+            None => {}
         }
     }
 }

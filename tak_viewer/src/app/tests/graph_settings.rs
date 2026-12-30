@@ -208,6 +208,59 @@ fn body_cells_cost_a_v0104_viewer_only_their_own_layouts() {
     assert_eq!((back.graph_layouts(), back.graph_start()), (s.graph_layouts(), s.graph_start()));
 }
 
+/// v0.104.2 to v0.157.0 know nine cell kinds and no ticks of force plates.
+#[test]
+fn combined_plates_cost_a_v0157_viewer_only_their_own_layouts() {
+    use crate::model::graph_cells::{Axes, Cell, CopView, Joint, Layout, Side};
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    enum OldCell {
+        Plate { device: String, lanes: LaneSet },
+        Channel { device: String, channel: String },
+        ChannelIndex { device: String, index: usize },
+        Selected { axes: Axes },
+        Marker { name: String, group: String, axes: Axes },
+        Combined,
+        Tracks,
+        Com { axes: Axes, front: Option<tak_core::biomech::direction::Horizontal> },
+        Joint { joint: Joint, side: Side },
+    }
+    #[derive(Deserialize)]
+    struct OldLayout { name: String, #[allow(dead_code)] cells: Vec<Option<OldCell>> }
+    #[derive(Serialize, Deserialize, Default)]
+    #[serde(default)]
+    struct Old { workspace_roots: Vec<String>, device_layouts: Vec<v098::Layout>, graph_layouts: Option<Vec<String>>, graph_start: Option<String>, com_auto_dir: bool }
+
+    // Settings of that version: no ticks, everything else as it was.
+    let mut s: Settings = ron::from_str(&ron::to_string(&v098::sample()).unwrap()).unwrap();
+    s.migrate();
+    assert!(s.combined_plates.is_empty());
+    let plate = |name: &str| format!("Force plate: {name}");
+    let all: Vec<_> = [None, Some(plate("A"))].into_iter().flat_map(|device| CopView::ALL.map(|view| Cell::Cop { device: device.clone(), view }))
+        .chain([LaneSet::first(3), LaneSet::only(1)].map(|lanes| Cell::PlateSum { lanes })).collect();
+    let mut grid = Layout::stacked(all.clone());
+    grid.reshape(4, 2);
+    s.change_graph_layouts(crate::ui::graph::cells::Preset::Save(Layout { name: "Plates".into(), ..grid }));
+    s.change_graph_layouts(crate::ui::graph::cells::Preset::Save(Layout { name: "Heels".into(), ..Layout::stacked(vec![Cell::Selected { axes: Axes::only(1) }]) }));
+    s.graph_start = Some(Layout::stacked(all.clone()));
+    s.combined_plates = [plate("A"), plate("B")].into();
+    s.com_auto_dir = true;
+    let text = ron::to_string(&s).unwrap();
+    let old: Old = ron::from_str(&text).unwrap();
+    assert_eq!((&old.workspace_roots, old.com_auto_dir), (&v098::sample().workspace_roots, true));
+    assert_eq!(old.device_layouts, v098::sample().device_layouts, "no new kind in the field v0.98.1 reads");
+    let known: Vec<_> = old.graph_layouts.iter().flatten().filter_map(|t| ron::from_str::<OldLayout>(t).ok()).map(|l| l.name).collect();
+    assert_eq!(known, ["Gait", "EMG 16", "Heels"]);
+    assert!(ron::from_str::<OldLayout>(old.graph_start.as_ref().unwrap()).is_err(), "it opens with `Selected`");
+    // Here every cell, its view and the ticks come back.
+    let back: Settings = ron::from_str(&text).unwrap();
+    assert_eq!((back.graph_layouts(), back.graph_start(), &back.combined_plates), (s.graph_layouts(), s.graph_start(), &s.combined_plates));
+    let cells = back.graph_start().cells;
+    assert!(cells.iter().flatten().count() == all.len() && all.iter().all(|cell| cells.contains(&Some(cell.clone()))));
+    let again: Settings = ron::from_str(&ron::to_string(&old).unwrap()).unwrap();
+    assert!(again.combined_plates.is_empty() && again.com_auto_dir, "saved by the older version");
+}
+
 #[test]
 fn a_cell_kind_from_a_later_version_costs_one_preset_not_the_folders() {
     let text = r#"(workspace_roots:["/example"],graph_layouts:Some(["(name:\"New\",rows:1,cols:1,cells:[Some(JointAngle(side:Left))])","(name:\"Known\",rows:1,cols:1,cells:[Some(Tracks)],later:3)"]),graph_start:Some("(cells:[Some(JointAngle)])"))"#;

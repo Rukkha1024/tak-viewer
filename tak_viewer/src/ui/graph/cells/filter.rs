@@ -354,6 +354,7 @@ mod tests {
             channels: vec![],
             bands: vec![],
             badge: String::new(),
+            steps: vec![],
             skipped_runs: 3,
         }));
         if let Step::BandPass { high_hz, .. } = &mut device.settings.steps[0] {

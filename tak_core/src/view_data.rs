@@ -92,7 +92,8 @@ pub struct StickView {
 }
 
 mod plate;
-pub use plate::PlateView;
+pub use plate::{add_up, floor_mm, PlateView};
+pub use crate::biomech::cop::Load as PlateLoad;
 
 #[derive(Clone, Debug)]
 pub struct ChannelView {

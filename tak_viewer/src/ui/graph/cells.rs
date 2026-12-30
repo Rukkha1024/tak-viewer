@@ -11,11 +11,13 @@
 //! Only a visible cell asks for EMG samples or prepares curves. The list reads metadata only.
 mod content;
 mod controls;
+mod cop;
 mod filter;
 
 pub(super) use self::content::CellGraph;
 
-use self::content::{cell_name, chip_text, device_title, display_badge, Content, CurveGraph, Shown};
+use self::content::{cell_name, chip_text, common_badge, device_title, display_badge, Content, CurveGraph, PlateLoads, Shown};
+use self::cop::FloorMap;
 use crate::model::action_source::{ActionSource, Via};
 use crate::ui::action_queue::{ui_action_from, view_source, widget_source};
 use self::controls::{elided, filter_box, list, toolbar};
@@ -29,7 +31,8 @@ use crate::ui::{
 use crate::{
     body_curves::{Curves, Joints, Source},
     device_filter::{Display, SharedFilters},
-    graph_cells::{self as model, Cell, ChannelNames, Clicked, Joint, Layout, MarkerLookup, Open, Side},
+    graph_cells::{self as model, Cell, ChannelNames, Clicked, CopView, Joint, Layout, MarkerLookup, Open, Side},
+    model::plates::{self, Ticks},
 };
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Id, Rect, RichText, Sense, Stroke, Ui,
@@ -51,7 +54,8 @@ use crate::{device_filter, graph_cells::Axes};
 /// Name row above each plot.
 const CHIP_H: f32 = 18.0;
 const GAP: egui::Vec2 = vec2(4.0, 3.0);
-const LIST_W: f32 = 190.0;
+/// The list is this wide, and wider in a wide pane: the names of force plates lie beside six columns.
+const LIST_W: std::ops::RangeInclusive<f32> = 190.0..=232.0;
 /// A button beside a cell name without its word, and the least a name keeps.
 const MARK_W: f32 = 16.0;
 const MIN_NAME_W: f32 = 14.0;
@@ -111,8 +115,10 @@ pub struct State {
     pub angles_shown: bool,
     /// Joint selected by its graph chip for the anatomy display.
     pub joint_focus: Option<(Joint, Side)>,
-    /// A visible Body cell has no result yet.
+    /// A visible Body cell, or one of added plates, has no result yet.
     body_waiting: bool,
+    /// Values of the combined and COP cells.
+    plates: plates::Cache,
     /// The file's front-back axis, once COM told it (`Cell::Com`).
     pub front: Option<Horizontal>,
     /// `--hover`, `--bench-hover`: as if the pointer were on this marker's curve.
@@ -149,6 +155,7 @@ enum Body {
     Markers(Box<LaneCache>),
     Device(Option<Box<CellGraph>>),
     Curves(Option<Box<CurveGraph>>),
+    Floor(Box<FloorMap>),
     Tracks,
 }
 impl Runtime {
@@ -159,7 +166,8 @@ impl Runtime {
             body: match cell {
                 Cell::Selected { .. } | Cell::Marker { .. } | Cell::Combined => Body::Markers(Default::default()),
                 Cell::Tracks => Body::Tracks,
-                Cell::Com { .. } | Cell::Joint { .. } => Body::Curves(None),
+                Cell::Cop { view: CopView::Floor, .. } => Body::Floor(Default::default()),
+                Cell::Com { .. } | Cell::Joint { .. } | Cell::PlateSum { .. } | Cell::Cop { .. } => Body::Curves(None),
                 _ => Body::Device(None),
             },
         }
@@ -189,6 +197,8 @@ pub enum Edit {
     Drop(usize, Vec<Cell>),
     Move(usize, usize),
     Lanes(usize, LaneSet),
+    /// `Time | Floor` of a COP cell.
+    Cop(usize, CopView),
     Enlarge(Option<usize>),
     List(bool),
 }
@@ -198,7 +208,7 @@ pub enum Edit {
 const _: fn(Edit) = |action| match action {
     Edit::Click { .. } | Edit::Joint { .. } | Edit::Close { .. } | Edit::Reshape { .. }
     | Edit::Load { .. } | Edit::Fill { .. } | Edit::FillJoints { .. } | Edit::Drop { .. }
-    | Edit::Move { .. } | Edit::Lanes { .. } | Edit::Enlarge { .. } | Edit::List { .. } => (),
+    | Edit::Move { .. } | Edit::Lanes { .. } | Edit::Cop { .. } | Edit::Enlarge { .. } | Edit::List { .. } => (),
 };
 
 #[derive(Clone)]
@@ -250,6 +260,10 @@ pub struct Pane<'a> {
     pub missing: Option<&'a [[MissingMarkers; 3]; 2]>,
     pub focus_joints: bool,
     pub filters: &'a SharedFilters,
+    /// Force plates ticked in the `Combine` column.
+    pub ticks: &'a Ticks,
+    /// `Minimum force` of the settings.
+    pub minimum_force: Option<f32>,
     pub names: &'a ChannelNames,
     pub recording: bool,
     /// No held M and no open Comment edit.
@@ -273,6 +287,8 @@ pub struct Out {
     pub pick_static: bool,
     /// `auto dir` was clicked: on or off now.
     pub auto_dir: Option<bool>,
+    /// A tick of the `Combine` column was clicked: device title, on or off now.
+    pub combine: Option<(String, bool)>,
 }
 
 impl State {
@@ -352,6 +368,7 @@ impl State {
             Body::Markers(cache) => cache.preparing(),
             Body::Device(graph) => graph.as_ref().is_some_and(|g| g.drawn.background_pending()),
             Body::Curves(graph) => graph.as_ref().is_some_and(|g| g.drawn.background_pending()),
+            Body::Floor(map) => map.preparing(),
             Body::Tracks => false,
         })
     }
@@ -440,6 +457,10 @@ impl State {
                 if let Some(Some(Cell::Plate { lanes, .. })) = next.cells.get_mut(at) { *lanes = set; }
                 "Lines changed"
             }
+            Edit::Cop(at, shown) => {
+                if let Some(Some(Cell::Cop { view, .. })) = next.cells.get_mut(at) { *view = shown; }
+                "View changed"
+            }
             Edit::List(_) | Edit::Enlarge(_) => return,
         };
         if next == *before { return; }
@@ -470,6 +491,9 @@ impl State {
             let mut runtime = from.and_then(|from| old[from].take()).unwrap_or_else(|| Runtime::new(cell));
             if runtime.cell != *cell {
                 runtime.zoom.follow_lines(&runtime.cell.lines(), &cell.lines());
+                if runtime.cell.is_floor() != cell.is_floor() {
+                    crate::platform::work_queue::drop_later(Some(std::mem::replace(&mut runtime.body, Runtime::new(cell).body)));
+                }
                 runtime.cell = cell.clone();
             }
             Some(runtime)
@@ -546,24 +570,35 @@ struct Grid {
     area: Rect,
     rows: usize,
     cols: usize,
+    /// Heights of the rows in units (`Layout::row_units`). Two units have the gap between them too.
+    units: [usize; model::SIDE],
     /// The one cell shown, enlarged.
     alone: Option<usize>,
 }
 impl Grid {
-    fn size(&self) -> egui::Vec2 {
-        let (rows, cols) = (self.rows as f32, self.cols as f32);
-        vec2(
-            ((self.area.width() - GAP.x * (cols - 1.0)) / cols).max(1.0),
-            ((self.area.height() - graph::NAV_H - GAP.y * (rows - 1.0)) / rows).max(1.0),
-        )
+    fn new(area: Rect, layout: &Layout, alone: Option<usize>) -> Self {
+        let (rows, cols) = if alone.is_some() { (1, 1) } else { (layout.rows, layout.cols) };
+        Self { area, alone, rows, cols, units: if alone.is_some() { [1; model::SIDE] } else { layout.row_units() } }
+    }
+    fn column_width(&self) -> f32 {
+        let cols = self.cols as f32;
+        ((self.area.width() - GAP.x * (cols - 1.0)) / cols).max(1.0)
+    }
+    /// Top and height of a row, from the top of the area.
+    fn row(&self, row: usize) -> (f32, f32) {
+        let sum = |rows: &[usize]| rows.iter().sum::<usize>() as f32;
+        let units = sum(&self.units[..self.rows]);
+        let unit = ((self.area.height() - graph::NAV_H - GAP.y * (units - 1.0)) / units).max(1.0);
+        let own = self.units[row] as f32;
+        (sum(&self.units[..row]) * (unit + GAP.y), own * unit + (own - 1.0) * GAP.y)
     }
     fn spot(&self, at: usize) -> (usize, usize) {
         if self.alone.is_some() { (0, 0) } else { (at / self.cols, at % self.cols) }
     }
     fn rect(&self, at: usize) -> Rect {
         let (row, col) = self.spot(at);
-        let size = self.size();
-        Rect::from_min_size(self.area.min + vec2(col as f32 * (size.x + GAP.x), row as f32 * (size.y + GAP.y)), size)
+        let (width, (top, height)) = (self.column_width(), self.row(row));
+        Rect::from_min_size(self.area.min + vec2(col as f32 * (width + GAP.x), top), vec2(width, height))
     }
 }
 
@@ -598,7 +633,7 @@ pub fn show(ui: &mut Ui, st: &mut State, p: Pane<'_>) -> Out {
     let mut grid_area = Rect::from_min_max(pos2(area.left(), ui.cursor().top()), area.max);
     let mut outlined = None;
     if st.list_open {
-        let width = LIST_W.min((grid_area.width() - 80.0).max(100.0));
+        let width = (grid_area.width() * 0.42).clamp(*LIST_W.start(), *LIST_W.end()).min((grid_area.width() - 80.0).max(100.0));
         let rect = Rect::from_min_size(grid_area.min, vec2(width, grid_area.height()));
         ui.allocate_new_ui(egui::UiBuilder::new().id_salt("graph_list").max_rect(rect), |ui| {
             if !p.enabled || !ready { ui.disable(); }
@@ -625,11 +660,7 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
     let Pane { data, frame, file_id, slot, .. } = p;
     let filled = layout.cells.iter().flatten().count();
     let alone = st.enlarged.filter(|&at| filled > 1 && layout.cells.get(at).is_some_and(Option::is_some));
-    let grid = Grid {
-        area, alone,
-        rows: if alone.is_some() { 1 } else { layout.rows },
-        cols: if alone.is_some() { 1 } else { layout.cols },
-    };
+    let grid = Grid::new(area, layout, alone);
     st.sync(&layout.cells);
     let places: Vec<usize> = alone.map_or_else(|| (0..layout.cells.len()).collect(), |at| vec![at]);
     let extent = tracks::graph_id(file_id);
@@ -645,6 +676,13 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         let Some(cell) = &layout.cells[at] else { continue };
         let rect = grid.rect(at);
         if !ui.is_rect_visible(rect) { continue; }
+        let mut display = |di: usize| displays.entry(di).or_insert_with(|| {
+            let mut guard = p.filters.lock().unwrap();
+            let filter = guard.devices.entry(di).or_default();
+            if drawing { filter.update(data, di, ui.ctx()); }
+            filter.display()
+        }).clone();
+        let mut plates = None;
         let content = match cell {
             Cell::Tracks => Content::Tracks,
             Cell::Selected { .. } | Cell::Combined if p.graphed.0.is_empty() => Content::Text(NOTHING_PICKED),
@@ -665,28 +703,44 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
                 Content::body(source, "Calculating joint angles…", |_| cell.lines())
             }
             _ if data.analog_pending => Content::Text("Loading force plates…"),
+            Cell::PlateSum { .. } | Cell::Cop { .. } => match plates::of_cell(data, p.ticks, cell) {
+                Err(text) => Content::Text(text),
+                Ok(devices) => {
+                    let shown: Vec<_> = devices.iter().map(|&di| display(di)).collect();
+                    let start = drawing.then(|| (ui.ctx(), &shown[..], p.minimum_force));
+                    let loads = st.plates.get(data, &devices, start);
+                    body_waiting |= st.plates.waiting(&devices);
+                    let content = match (&loads, cell) {
+                        (None, _) => Content::Text("Calculating…"),
+                        (Some(loads), Cell::Cop { view: CopView::Floor, .. }) => Content::Floor(loads.clone()),
+                        (Some(loads), Cell::Cop { .. }) => Content::Curves { curves: loads.cop.clone(), places: cell.lines() },
+                        (Some(loads), _) => Content::Curves { curves: loads.force.clone(), places: cell.lines() },
+                    };
+                    plates = Some(PlateLoads { devices, badge: common_badge(&shown), loads });
+                    content
+                }
+            },
             _ => match cell.resolve(data) {
                 None => Content::Text("Not in this file"),
                 Some((di, _)) if data.devices[di].plate.is_none() && data.emg_pending => {
                     if p.emg_failure.is_none() && drawing { st.request_emg = true; }
                     Content::Text(if p.emg_failure.is_some() { "장치 자료를 읽지 못했어요." } else { "Loading EMG…" })
                 }
-                Some((di, channels)) => Content::Device { di, channels, display: displays.entry(di).or_insert_with(|| {
-                    let mut guard = p.filters.lock().unwrap();
-                    let filter = guard.devices.entry(di).or_default();
-                    if drawing { filter.update(data, di, ui.ctx()); }
-                    filter.display()
-                }).clone() },
+                Some((di, channels)) => Content::Device { di, channels, display: display(di) },
             },
         };
         if drawing { st.prepare(ui, &p, at, cell, &content); }
-        shown.push(Shown { at, cell: cell.clone(), rect, content });
+        shown.push(Shown { at, cell: cell.clone(), rect, content, plates });
     }
     st.visible = shown.iter().map(|s| s.at).collect();
     if drawing {
         // The app starts the workers in its next frame.
         if com_shown && !st.com_shown || angles_shown && !st.angles_shown { ui.ctx().request_repaint(); }
         (st.com_shown, st.angles_shown, st.body_waiting) = (com_shown, angles_shown, body_waiting);
+        // Also of cells behind an enlarged one, which come back at once.
+        st.plates.keep(|devices| layout.cells.iter().flatten().any(|cell| {
+            matches!(cell, Cell::PlateSum { .. } | Cell::Cop { .. }) && plates::of_cell(data, p.ticks, cell).is_ok_and(|of| of == devices)
+        }));
     }
 
     let columns = columns(&grid, &shown);
@@ -706,7 +760,8 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         let column = &columns[grid.spot(s.at).1];
         let mut rows = None;
         let place = match &s.content {
-            Content::Text(_) | Content::NoStatic(_) => None,
+            // The floor has no time axis: the mouse changes nothing there.
+            Content::Text(_) | Content::NoStatic(_) | Content::Floor(_) => None,
             Content::Tracks => {
                 let (body, band) = tracks_rects(s, &grid);
                 rows = ui.add_enabled_ui(p.enabled && payload.is_none(), |ui| {
@@ -785,6 +840,8 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
             key_focus::region(ui, band, Target::Graph(slot, s.at));
             if rows.click.is_some() { out.action_source = Some(mouse); out.click = rows.click; }
             tracks::paint(ui, p.tracks, rows, data, file_id, frame, p.selected, *p.range, p.comments, p.picked);
+        } else if let Content::Floor(loads) = &s.content {
+            st.paint_floor(ui, s, loads, &p, extent);
         } else if let Content::Text(text) = s.content {
             ui.painter().rect_filled(s.body(), 0.0, theme::GRAPH_BG);
             message(ui, s.body(), text);
@@ -796,6 +853,9 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
                 out.action_source = Some(widget_source(&pick, Via::Button));
                 out.pick_static = true;
             }
+        }
+        if s.plates.as_ref().and_then(|plates| plates.loads.as_ref()).is_some_and(|loads| loads.no_load(frame)) {
+            values.push(("No load".to_owned(), theme::TEXT_DIM));
         }
         chip_row(ui, st, s, &p, &values, filled > 1, alone.is_some(), ready && p.enabled, edit, out);
     }
@@ -822,8 +882,8 @@ fn cells(ui: &mut Ui, st: &mut State, p: Pane<'_>, layout: &Layout, ready: bool,
         }
     }
     if st.open == Some(Open::Filter) {
-        let devices: Vec<_> = shown.iter().filter_map(|s| match s.content { Content::Device { di, .. } => Some(di), _ => None }).take(1).collect();
-        if !devices.is_empty() { st.toggle_filter(&devices, area.min + vec2(20.0, 24.0)); }
+        let devices = shown.iter().map(Shown::devices).find(|devices| !devices.is_empty()).map(<[usize]>::to_vec);
+        if let Some(devices) = devices { st.toggle_filter(&devices, area.min + vec2(20.0, 24.0)); }
     }
     // Opened by an option, not by a click on a badge.
     if let Some(open) = st.filter.as_mut().filter(|open| open.at == egui::Pos2::ZERO) { open.at = area.min + vec2(20.0, 24.0); }
@@ -838,12 +898,12 @@ fn cell_id(extent: Id, at: usize) -> Id {
 }
 
 fn columns(grid: &Grid, shown: &[Shown<'_>]) -> Vec<Column> {
-    let size = grid.size();
+    let width = grid.column_width();
     (0..grid.cols).map(|col| {
         let mut inside = shown.iter().filter(|s| grid.spot(s.at).1 == col && matches!(s.content, Content::Tracks)).peekable();
         let tracks = inside.peek().is_some();
         Column {
-            gutter: if tracks { tracks::name_width(size.x) } else { graph::gutter(size.x) },
+            gutter: if tracks { tracks::name_width(width) } else { graph::gutter(width) },
             inset: if tracks { tracks::scroll_width() } else { 0.0 },
             bottom_tracks: inside.any(|s| grid.spot(s.at).0 + 1 == grid.rows),
         }
@@ -923,14 +983,26 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
     let id = ui.id().with(("graph_chip", s.at));
     // The buttons beside the name have their room before the name gets the rest. What does not fit
     // as a word there is a mark of `MARK_W`.
-    let badge = if let Content::Device { display, .. } = &s.content { display_badge(display) } else { None };
-    let device = matches!(s.content, Content::Device { .. });
+    let badge = match (&s.content, &s.plates) {
+        (Content::Device { display, .. }, _) => display_badge(display),
+        (_, Some(plates)) => plates.badge.as_deref(),
+        _ => None,
+    };
+    let devices = s.devices();
     let enlarges = ready && several && (hovered || enlarged);
-    let filters = badge.is_some() || device && hovered;
+    let filters = badge.is_some() || !devices.is_empty() && hovered;
+    let narrow = row.width() < cop::NARROW_W;
+    let switch = if let Cell::Cop { view, .. } = s.cell { Some(view) } else { None };
     let plate_lines = ready && hovered && matches!(&s.content, Content::Device { di, .. } if p.data.devices[*di].plate.is_some() && p.data.devices[*di].channels.len() > 1);
     let turned = matches!(&s.content, Content::Curves { curves, .. } if curves.turned);
     let marks = [enlarges, filters, plate_lines, turned].iter().filter(|on| **on).count() as f32 * (MARK_W + 4.0);
-    let mut right = row.right() - 4.0;
+    // The switch must not move when the pointer comes: its neighbours always have their room.
+    let marks = match switch {
+        Some(_) if narrow => MARK_W + 4.0,
+        Some(_) => cop::SWITCH_W + 4.0 + 2.0 * (MARK_W + 4.0),
+        None => marks,
+    };
+    let mut right = row.right() - if switch.is_some() && narrow { 0.0 } else { 4.0 };
     if s.cell == Cell::Tracks {
         right = merge_buttons(ui, st, row, p, out);
     } else if !values.is_empty() {
@@ -948,7 +1020,9 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
     }
 
     let (mut head, mut tail, about) = chip_text(s, p);
-    let room = right - row.left() - 13.0 - 16.0 - marks;
+    // A narrow COP cell has no room for a dot.
+    let lead = if switch.is_some() && narrow { 4.0 } else { 13.0 };
+    let room = right - row.left() - lead - 16.0 - marks;
     if let ([(name, color)], true, Cell::Channel { .. } | Cell::ChannelIndex { .. }) = (&mut head[..], tail.is_empty(), &s.cell) {
         // `AnalogChannel12` in a narrow cell: its number tells it from the others.
         let number = name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
@@ -957,10 +1031,13 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
         }
     }
     let tail = elided(&painter, &tail, 10.5, f32::INFINITY);
+    // The menu of a narrow COP cell comes before its name, which stays on hover.
+    let bare = switch.is_some() && narrow && tail.size().x > room;
+    let tail = if bare { elided(&painter, &[], 10.5, 0.0) } else { tail };
     let room = room - tail.size().x;
     // The number alone when nothing of the name fits.
-    let head = if room < 12.0 && !tail.is_empty() { elided(&painter, &[], 10.5, 0.0) } else { elided(&painter, &head, 10.5, room.max(12.0)) };
-    let chip = Rect::from_min_size(row.min + vec2(0.0, 0.5), vec2((13.0 + head.size().x + tail.size().x + 16.0).min(row.width()), CHIP_H - 1.5));
+    let head = if room < 12.0 && (bare || !tail.is_empty()) { elided(&painter, &[], 10.5, 0.0) } else { elided(&painter, &head, 10.5, room.max(12.0)) };
+    let chip = Rect::from_min_size(row.min + vec2(0.0, 0.5), vec2((lead + head.size().x + tail.size().x + 16.0).min(row.width()), CHIP_H - 1.5));
     let joint = match &s.cell {
         Cell::Joint { joint, side } if p.focus_joints => Some((*joint, *side)),
         _ => None,
@@ -968,16 +1045,18 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
     let focused = joint.is_some() && joint == st.joint_focus;
     painter.rect_filled(chip, 2.0, if focused { theme::ACTIVE_VIEW } else { Color32::from_gray(18) });
     let dot = match &s.cell {
-        Cell::Plate { .. } => theme::ACCENT,
+        Cell::PlateSum { .. } | Cell::Cop { device: None, .. } => theme::PLATE_SUM,
+        Cell::Plate { .. } | Cell::Cop { .. } => theme::ACCENT,
         Cell::Channel { .. } | Cell::ChannelIndex { .. } => EMG_DOT,
         Cell::Com { .. } | Cell::Joint { .. } => BODY_DOT,
         _ => MARKER_DOT,
     };
-    painter.circle_filled(chip.left_center() + vec2(6.0, 0.0), 2.5, dot);
+    if lead > 6.0 { painter.circle_filled(chip.left_center() + vec2(6.0, 0.0), 2.5, dot); }
     let text_y = |galley: &egui::Galley| chip.center().y - galley.size().y / 2.0;
     let head_w = head.size().x;
-    painter.galley(pos2(chip.left() + 12.0, text_y(&head)), head, theme::TEXT);
-    painter.galley(pos2(chip.left() + 12.0 + head_w, text_y(&tail)), tail, theme::TEXT);
+    let text_x = chip.left() + lead - 1.0;
+    painter.galley(pos2(text_x, text_y(&head)), head, theme::TEXT);
+    painter.galley(pos2(text_x + head_w, text_y(&tail)), tail, theme::TEXT);
     let cross = Rect::from_min_max(pos2(chip.right() - 16.0, chip.top()), chip.max);
     let sense = if joint.is_some() { Sense::click_and_drag() } else { Sense::drag() };
     let grip = ui.interact(Rect::from_min_max(chip.min, cross.left_bottom()), id, if ready { sense } else { Sense::hover() });
@@ -989,7 +1068,11 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
         ui.ctx().request_repaint();
     }
     if ready && grip.drag_started() {
-        let label = if matches!(s.cell, Cell::Com { .. } | Cell::Joint { .. }) { s.cell.saved_name().to_owned() } else { about.clone() };
+        let label = match s.cell {
+            Cell::Com { .. } | Cell::Joint { .. } => s.cell.saved_name().to_owned(),
+            Cell::PlateSum { .. } | Cell::Cop { .. } => cell_name(&s.cell, p),
+            _ => about.clone(),
+        };
         grip.dnd_set_drag_payload(Payload { label, items: vec![s.cell.clone()], from: Some(s.at) });
     }
     let grip = if ready { grip.on_hover_cursor(egui::CursorIcon::Grab) } else { grip };
@@ -1005,6 +1088,20 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
         x.set(x.get() + width + 4.0);
         rect
     });
+    if let Some(view) = switch {
+        let words = !narrow && right - x.get() >= cop::SWITCH_W;
+        if let Some(rect) = place(if words { cop::SWITCH_W } else { MARK_W }) {
+            #[cfg(test)] st.marks.push((s.at, "view", rect));
+            let choice = if words { cop::switch(ui, id, rect, view) } else { cop::menu(ui, st, p, id, rect, view, several.then_some(enlarged)) };
+            if let (Some((choice, source)), true) = (choice, ready) {
+                out.action_source = Some(source);
+                *edit = Some(match choice {
+                    cop::Choice::View(view) => Edit::Cop(s.at, view),
+                    cop::Choice::Enlarge(on) => Edit::Enlarge(on.then_some(s.at)),
+                });
+            }
+        }
+    }
     if enlarges {
         if let Some(rect) = place(MARK_W) {
             #[cfg(test)] st.marks.push((s.at, "enlarge", rect));
@@ -1019,8 +1116,7 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
         let _rect = auto_dir_tag(ui, &painter, id.with("auto_dir"), right - x.get(), place);
         #[cfg(test)] if let Some(rect) = _rect { st.marks.push((s.at, AUTO_DIR, rect)); }
     }
-    let Content::Device { di, .. } = &s.content else { return };
-    if let (Cell::Plate { lanes, .. }, true) = (&s.cell, ready) {
+    if let (Cell::Plate { lanes, .. }, Content::Device { di, .. }, true) = (&s.cell, &s.content, ready) {
         let list_id = id.with("lanes");
         let open = ui.memory(|m| m.is_popup_open(list_id));
         if plate_lines || open {
@@ -1063,9 +1159,9 @@ fn chip_row(ui: &mut Ui, st: &mut State, s: &Shown<'_>, p: &Pane<'_>, values: &g
             }
         }
         if response.clicked() {
-            st.toggle_filter(&[*di], rect.left_bottom() + vec2(0.0, 2.0));
+            st.toggle_filter(devices, rect.left_bottom() + vec2(0.0, 2.0));
             ui_action_from(ui.ctx(), widget_source(&response, Via::Button), "graph_filter", "Toggled filter box",
-                || serde_json::json!({"slot":p.slot, "device":di, "open":st.filter.is_some()}));
+                || serde_json::json!({"slot":p.slot, "devices":devices, "open":st.filter.is_some()}));
         }
     }
 }

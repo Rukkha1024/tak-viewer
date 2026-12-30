@@ -1,5 +1,17 @@
 # 변경 사항
 
+## v0.160.0 — 2026-12-30
+
+- Add force plates up. Open the list in GRAPH (▶) and tick two or more plates under `Combine`. A new row such as `Combined 1+2` opens their force together in one graph. Click `Fx`, `Fy` or `Fz` for one line. The numbers are the ones on the floor.
+- See the center of pressure. Press `COP` beside one plate or beside `Combined`. `Time` shows X and Y as lines in mm. `Floor` shows the plates from above, the path of the frames in view and a dot at the current frame.
+- A row with a floor map is twice as high. Every line graph keeps one height.
+- Your ticks stay for the next file and the next start. A ticked plate that is not in a file waits for the next one.
+- A plate counts when its upward force reaches `Minimum force` in View → Settings → Force plates, as for the red arrows. No plate reaches it → `No load`. Plates that stand turned to each other are turned into the axes of the lowest number first.
+- `Filter` works here too. The blue badge names it.
+- The list is a little wider in a wide GRAPH, so plate names fit beside the new buttons.
+- Commands: `--graph-cells 2x1:plates,cop:floor --combine 1,2` for pictures, `--numbers FILE --combine 1,2` for the values of every frame, `--biomech FILE --combine 1,3` for two chosen plates of a take with three, and `combine`, `cop` and `cell` in `--send PID --set`.
+- An older viewer opens your settings as before. It drops only saved layouts that hold one of the new graphs.
+
 ## v0.159.0 — 2026-12-30
 
 - In the GRAPH list, the L or R button of Hip, Knee or Ankle turns amber on a frame where the joint has no angle because markers are missing. Point at it to read which ones, for example `L Ankle · Frame 472 · Missing LHEE, LTOE`. A button whose graph is open keeps its own color inside the amber edge.

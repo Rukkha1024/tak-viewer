@@ -23,7 +23,7 @@ pub(super) fn nice_step(span: f64, target: f64) -> f64 {
     10.0 * mag
 }
 
-type FontAtlas = egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>;
+pub(super) type FontAtlas = egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct DecorationGeometry {

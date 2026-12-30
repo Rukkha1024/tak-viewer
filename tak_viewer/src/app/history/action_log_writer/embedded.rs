@@ -215,7 +215,7 @@ fn normalize_owner(value: &mut Value, owner: &str, resolved: &Path) {
 fn anonymous_grid(grid: &mut Value) -> bool {
     let mut removed = false;
     for cell in grid.get_mut("cells").and_then(Value::as_array_mut).into_iter().flatten() {
-        if ["Marker","Channel","ChannelIndex","Plate"].iter().any(|k| cell.get(*k).is_some()) {
+        if ["Marker","Channel","ChannelIndex","Plate"].iter().any(|k| cell.get(*k).is_some()) || cell["Cop"]["device"].is_string() {
             *cell = Value::Null;
             removed = true;
         }
@@ -300,7 +300,7 @@ const ACTIONS: &[&str] = &[
     "explorer_menu", "export_c3d", "export_c3d_done", "file_clipboard", "file_close",
     "file_open", "file_replace", "file_request", "file_result", "fit_request",
     "fit_view", "folder_find", "folder_found", "folder_scope", "frame",
-    "graph_auto_dir", "graph_cells", "graph_filter", "graph_fold", "graph_follow",
+    "graph_auto_dir", "graph_cells", "graph_combine", "graph_filter", "graph_fold", "graph_follow",
     "graph_joint", "graph_lock", "graph_opacity", "graph_scroll", "graph_scroll_end",
     "graph_scroll_start", "graph_time", "graph_time_end", "graph_time_start", "graph_value",
     "graph_value_end", "graph_value_start", "hotkey_back", "hotkey_edit", "hotkey_record",
@@ -646,7 +646,7 @@ fn safe_key(k: &str) -> bool {
         "strip" | "minimized" | "maximized" | "outer" | "inner" | "pixels_per_point" |
         "open_by_path" | "updates" | "read_warnings" | "captures_saved" | "notice" | "error" |
         "scene_marker_menu" | "explorer_menu" | "popup" | "capturing" | "graph_float" | "graph_opacity" |
-        "graph_boxes" | "plate_boxes" | "plate_channels" | "com_auto_dir" | "state" | "format" | "version" | "active_view" | "active" | "layout_tab" | "frame" |
+        "graph_boxes" | "plate_boxes" | "plate_channels" | "com_auto_dir" | "combined_plates" | "state" | "format" | "version" | "active_view" | "active" | "layout_tab" | "frame" |
         "camera" | "selection" | "indices" | "comment" | "comments" | "views" | "hidden_views" |
         "file" | "path" | "file_id" | "progress" | "unsaved" | "loading" | "shown" | "overlays" |
         "cursor" | "range" | "working_range" | "playing" | "reverse" | "speed" | "preset" | "follow" |
@@ -826,13 +826,14 @@ fn flow_private_graph_deltas_and_picks() {
         "selection":{"primary":"secret","markers":["secret"],"indices":[42]}}});
     screen_privacy(&mut start,"owner",&mut slots);
     assert_eq!(start["details"]["selection"],json!({"markers":[null]}));
-    let grid = json!({"rows":1,"cols":2,"name":"","cells":[
-        {"Marker":{"name":"secret","group":"g","axes":1}},{"ChannelIndex":{"device":"sensor","index":0}}]});
+    let grid = json!({"rows":1,"cols":4,"name":"","cells":[
+        {"Marker":{"name":"secret","group":"g","axes":1}},{"ChannelIndex":{"device":"sensor","index":0}},
+        {"Cop":{"device":"plate","view":"Time"}},{"Cop":{"device":null,"view":"Floor"}}]});
     let mut delta = json!({"kind":"state","details":{"state":{"views":{"0":{"graph":grid},"1":{"graph":grid}}}}});
     screen_privacy(&mut delta,"owner",&mut slots);
     let views = &delta["details"]["state"]["views"];
     assert_eq!(views["0"]["graph"],grid);
-    assert_eq!(views["1"]["graph"]["cells"],json!([null,null]));
+    assert_eq!(views["1"]["graph"]["cells"],json!([null,null,null,{"Cop":{"device":null,"view":"Floor"}}]));
     assert_eq!(views["1"]["omitted_cells"],true);
     let mut pick = json!({"kind":"selection","text":"Selection: secret","details":{"data":{"parts":[
         {"kind":"selection","text":"Selection: secret","data":{"file":"other","change":{

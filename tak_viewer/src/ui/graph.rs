@@ -989,7 +989,7 @@ pub(crate) fn paint(ui: &mut Ui, place: &Place, input: &Input, drawn: &mut Drawn
         };
         let (lo, hi) = ranges[li];
         // The signal's color, not that of the faint raw curve under it.
-        let letter_color = drawn.signal.and_then(|k| curve_color(drawn, lanes, k, li)).unwrap_or(lane.color);
+        let letter_color = drawn.letter_colors.get(li).copied().or_else(|| drawn.signal.and_then(|k| curve_color(drawn, lanes, k, li))).unwrap_or(lane.color);
         drawn.decorations.paint_lane(&painter, LaneDecorationKey {
             geometry: decoration_geometry(lr), index: li, lane_h,
             range: (lo.to_bits(), hi.to_bits()), values: look.values && (range.is_none() || gutter > 0.0),

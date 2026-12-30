@@ -93,6 +93,14 @@ pub const UNKNOWN_KIND: Color32 = Color32::from_rgb(0xa0, 0xa0, 0xa0);
 // Force plates.
 pub const PLATE_FILL: Color32 = Color32::from_rgba_premultiplied(0x28, 0x30, 0x3a, 0x70);
 pub const PLATE_EDGE: Color32 = Color32::from_rgb(0x7a, 0x8a, 0x9e);
+/// Force plates added up: curves and path, and their name in GRAPH.
+pub const PLATE_SUM: Color32 = ASSET_COLORS[1];
+pub const PLATE_SUM_TEXT: Color32 = Color32::from_rgb(0xee, 0x86, 0xee);
+/// Plates in the floor map of GRAPH.
+pub const FLOOR_PLATE_FILL: Color32 = Color32::from_rgba_premultiplied(0x1f, 0x23, 0x29, 0x8c);
+pub const FLOOR_PLATE_EDGE: Color32 = Color32::from_rgb(0x9a, 0xa6, 0xb4);
+pub const FLOOR_NUMBER: Color32 = Color32::from_rgb(0xe8, 0xe8, 0xe8);
+pub const FLOOR_GRID: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
 pub const PLATE_ACTIVE: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
 /// Edge of the plate chosen in a view (its graph floats over the 3D) and the mark on that
 /// graph's name tag (implementation choice: the primary-selection cyan).

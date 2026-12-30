@@ -208,6 +208,7 @@ fn mass(take: &Take) -> Option<f64> {
             first_frame: take.start_frame,
             last_frame: take.end_frame,
         },
+        None,
     )
     .ok()?;
     let rows: Vec<_> = results

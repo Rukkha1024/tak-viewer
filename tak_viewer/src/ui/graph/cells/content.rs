@@ -10,6 +10,7 @@ use crate::{
     body_curves::{Curves, Source},
     device_filter::Display,
     graph_cells::{self as model, Axes, Cell, ChannelNames},
+    model::plates::{self, Loads},
 };
 use eframe::egui::{vec2, Color32, Id, Rect, Ui};
 use std::sync::Arc;
@@ -22,6 +23,8 @@ pub(super) enum Content<'a> {
     Device { di: usize, channels: Vec<usize>, display: Display },
     /// Lanes `places` of a computed value.
     Curves { curves: Arc<Curves>, places: Vec<usize> },
+    /// Center of pressure on the floor, seen from above.
+    Floor(Arc<Loads>),
     Tracks,
     Text(&'a str),
     /// Why there are no angles, with a way to pick the static.
@@ -38,13 +41,32 @@ impl<'a> Content<'a> {
     }
 }
 
+/// What a combined or COP cell is made of.
+pub(super) struct PlateLoads {
+    /// Lowest floor number first.
+    pub(super) devices: Vec<usize>,
+    /// Filter of these devices, which the values follow.
+    pub(super) badge: Option<String>,
+    pub(super) loads: Option<Arc<Loads>>,
+}
+
 pub(super) struct Shown<'a> {
     pub(super) at: usize,
     pub(super) cell: Cell,
     pub(super) rect: Rect,
     pub(super) content: Content<'a>,
+    /// Of a combined or COP cell that knows its plates.
+    pub(super) plates: Option<PlateLoads>,
 }
 impl Shown<'_> {
+    /// Devices whose samples it shows: those its `Filter` is about.
+    pub(super) fn devices(&self) -> &[usize] {
+        match (&self.content, &self.plates) {
+            (Content::Device { di, .. }, _) => std::slice::from_ref(di),
+            (_, Some(plates)) => &plates.devices,
+            _ => &[],
+        }
+    }
     pub(super) fn chip_row(&self) -> Rect {
         Rect::from_min_size(self.rect.min, vec2(self.rect.width(), CHIP_H))
     }
@@ -95,7 +117,9 @@ impl State {
             }
             (Body::Curves(graph), Content::Curves { curves, places }) => {
                 if graph.as_ref().is_some_and(|g| Arc::ptr_eq(&g.curves, curves) && g.places == *places) { return; }
-                let mut next = CurveGraph::new(curves, places, cell.saved_name());
+                let color = matches!(cell, Cell::PlateSum { .. } | Cell::Cop { device: None, .. }).then_some(theme::PLATE_SUM);
+                let name = if color.is_some() { "Combined" } else { cell.saved_name() };
+                let mut next = CurveGraph::new(curves, places, name, color);
                 if let Some(old) = graph.as_mut() {
                     let mut drawn = std::mem::take(&mut old.drawn);
                     drawn.retarget_background(std::mem::take(&mut next.drawn));
@@ -103,6 +127,7 @@ impl State {
                 }
                 crate::platform::work_queue::drop_later(graph.replace(Box::new(next)));
             }
+            (Body::Floor(map), Content::Text(_)) => map.clear(),
             (Body::Curves(graph), Content::Text(_) | Content::NoStatic(_)) => crate::platform::work_queue::drop_later(graph.take()),
             _ => {}
         }
@@ -214,6 +239,7 @@ pub(super) fn chip_text(s: &Shown<'_>, p: &Pane<'_>) -> (Vec<(String, Color32)>,
             (vec![plain(cell.saved_name())], tail, about.join("\n"))
         }
         (cell @ Cell::Joint { joint, side }, _) => (vec![plain(cell.saved_name())], vec![], model::joint_about(*joint, *side)),
+        (Cell::PlateSum { .. } | Cell::Cop { .. }, _) => plate_text(&s.cell, p, s.rect.width() < super::cop::NARROW_W),
         (cell, _) => {
             let Some((di, channels)) = cell.resolve(data) else {
                 let name = if let Cell::Channel { channel, .. } = cell { channel } else { cell.saved_name() };
@@ -232,7 +258,39 @@ pub(super) fn chip_text(s: &Shown<'_>, p: &Pane<'_>) -> (Vec<(String, Color32)>,
     }
 }
 
+/// `chip_text` of a combined or COP cell. A narrow COP cell keeps the numbers of its plates.
+fn plate_text(cell: &Cell, p: &Pane<'_>, narrow: bool) -> (Vec<(String, Color32)>, Vec<(String, Color32)>, String) {
+    let data = p.data;
+    let devices = plates::of_cell(data, p.ticks, cell);
+    let one = cell.device().is_some();
+    let color = if one { theme::TEXT } else { theme::PLATE_SUM_TEXT };
+    let numbers = devices.as_ref().map(|devices| plates::numbers(data, devices)).unwrap_or_default();
+    let name = match cell.resolve(data) {
+        Some((di, _)) => device_title(data, di),
+        None if one || devices.is_err() => cell.saved_name().to_owned(),
+        None => format!("Combined {numbers}"),
+    };
+    let line = match cell {
+        Cell::PlateSum { lanes } if lanes.len() == 1 => lanes.iter().next().map(|lane| PLATE_LANES[lane].0),
+        Cell::Cop { .. } => Some("COP"),
+        _ => None,
+    };
+    let mut about = vec![line.map_or_else(|| name.clone(), |line| format!("{name} · {line}"))];
+    if let (Ok(devices), false) = (&devices, one) {
+        about.push(devices.iter().map(|&di| device_title(data, di)).collect::<Vec<_>>().join(" + "));
+        about.push("Only plates with the minimum force count.".into());
+    }
+    if matches!(cell, Cell::Cop { .. }) { about.push("Seen from above, in mm: X of the 3D view, Y opposite of its Z.".into()); }
+    let about = about.join("\n");
+    if narrow && line == Some("COP") && !numbers.is_empty() { return (vec![(numbers, color)], vec![(" COP".into(), color)], about); }
+    (vec![(name, color)], line.map_or_else(Vec::new, |line| vec![(format!(" · {line}"), color)]), about)
+}
+
 pub(super) fn cell_name(cell: &Cell, p: &Pane<'_>) -> String {
+    if matches!(cell, Cell::PlateSum { .. } | Cell::Cop { .. }) {
+        let (head, tail, _) = plate_text(cell, p, false);
+        return head.into_iter().chain(tail).map(|(text, _)| text).collect();
+    }
     match cell.resolve(p.data) {
         Some((di, channels)) => cell_title(p.data, cell, di, &channels, p.names),
         None => cell.saved_name().to_owned(),
@@ -241,7 +299,8 @@ pub(super) fn cell_name(cell: &Cell, p: &Pane<'_>) -> String {
 
 // ───────────────────────────── Body curves ─────────────────────────────
 
-/// Drawing state of a Body cell. Its curves come finished (`model/body/curves.rs`).
+/// Drawing state of a Body cell or one of added plates. Its curves come finished
+/// (`model/body/curves.rs`).
 pub(super) struct CurveGraph {
     pub(super) curves: Arc<Curves>,
     places: Vec<usize>,
@@ -249,14 +308,16 @@ pub(super) struct CurveGraph {
     pub(super) drawn: graph::Drawn,
 }
 impl CurveGraph {
-    fn new(curves: &Arc<Curves>, places: &[usize], name: &str) -> Self {
+    /// `color`: one for all curves. Their letters keep the axis colors.
+    fn new(curves: &Arc<Curves>, places: &[usize], name: &str, color: Option<Color32>) -> Self {
         let lanes = places.iter().map(|&at| {
             let lane = &curves.lanes[at];
-            Lane { letter: lane.letter.to_owned(), color: AXES[lane.axis].1, runs: lane.runs.clone(), unit: curves.unit }
+            Lane { letter: lane.letter.to_owned(), color: color.unwrap_or(AXES[lane.axis].1), runs: lane.runs.clone(), unit: curves.unit }
         }).collect();
         let mut drawn = graph::Drawn::default();
         drawn.set_signal(0);
         drawn.set_signal_name(name);
+        if color.is_some() { drawn.set_letter_colors(places.iter().map(|&at| AXES[curves.lanes[at].axis].1).collect()); }
         Self { curves: curves.clone(), places: places.to_vec(), lanes, drawn }
     }
 }
@@ -430,4 +491,11 @@ pub(super) fn display_badge(display: &Display) -> Option<&str> {
         .as_ref()
         .map(|o| o.badge.as_str())
         .filter(|s| !s.is_empty())
+}
+/// The badge of several devices together, `Mixed` when their filters differ. The badge alone does
+/// not tell an order or a direction.
+pub(super) fn common_badge(displays: &[Display]) -> Option<String> {
+    let steps = |display: &Display| display.output.as_ref().map_or_else(Vec::new, |output| output.steps.clone());
+    let first = displays.first()?;
+    if displays.iter().all(|display| steps(display) == steps(first)) { display_badge(first).map(str::to_owned) } else { Some("Mixed".into()) }
 }

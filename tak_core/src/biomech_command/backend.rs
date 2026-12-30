@@ -196,6 +196,7 @@ pub(super) fn calculate(
     inputs: BiomechInputs,
     requested: Option<FrameRange>,
     selected: &[&VariableSpec],
+    combine: Option<&[u32]>,
 ) -> Result<Calculation, CommandError> {
     let mut read_warnings = Vec::new();
     let FastRead { take, analog, .. } =
@@ -267,7 +268,7 @@ pub(super) fn calculate(
         };
         match streams {
             Ok((nodes, channels)) => {
-                calculation.results = calculate_plates(&nodes, &channels, take.frame_rate, frames)?;
+                calculation.results = calculate_plates(&nodes, &channels, take.frame_rate, frames, combine)?;
             }
             Err(reason) => calculation.plate_reason = Some(reason),
         }
@@ -467,13 +468,14 @@ fn calculate_plates(
     channels: &[u8],
     rate_hz: f64,
     frames: FrameRange,
+    combine: Option<&[u32]>,
 ) -> Result<BiomechResult, CommandError> {
     let range = PointRange {
         rate_hz,
         first_frame: frames.first,
         last_frame: frames.last,
     };
-    cop::compute_from_streams(nodes, channels, range)
+    cop::compute_from_streams(nodes, channels, range, combine)
         .map(|cop| cop.result)
         .map_err(|error| CommandError::Failure(format!("힘판 값을 계산할 수 없어요. ({error})")))
 }

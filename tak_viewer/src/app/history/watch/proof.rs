@@ -739,6 +739,21 @@ fn joint_scale_replay_seeks_between_auto_pending_manual_and_legacy() {
 }
 
 #[test]
+fn ticked_force_plates_come_back_by_their_place_in_the_file() {
+    use crate::model::plates::tests::{step, ticks, walk};
+    let root = TempDir::new("ticks");
+    let dir = root.join("w");
+    takes(&dir);
+    let mut run = begin(&dir, "a.takm");
+    run.app.views[0].data = Some(std::sync::Arc::new(walk("a.takm", &step())));
+    let mut previous = Value::Null;
+    for (devices, names) in [(json!([[0, 1]]), &["Left", "Right"][..]), (json!([[1]]), &["Right"]), (json!([[7]]), &[]), (Value::Null, &[])] {
+        restore::apply(&run.ctx, &mut run.app, &json!({"panels":{"combined_plates":devices}}), &mut previous, &Default::default(), 0);
+        assert_eq!(run.app.settings.combined_plates, ticks(names), "{devices}");
+    }
+}
+
+#[test]
 fn z3_windows_and_bones() {
     let root = TempDir::new("bones");
     let dir = root.join("w");

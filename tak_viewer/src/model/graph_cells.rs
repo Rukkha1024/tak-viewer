@@ -112,6 +112,33 @@ pub enum Cell {
     Com { axes: Axes, #[serde(default)] front: Option<Horizontal> },
     /// Angle of one joint, X / Y / Z.
     Joint { joint: Joint, side: Side },
+    /// Force of the ticked plates added up (`plates::Ticks`): some of Fx, Fy, Fz. Follows the
+    /// ticks as `Selected` follows the selection.
+    PlateSum {
+        #[serde(deserialize_with = "force_lanes")]
+        lanes: LaneSet,
+    },
+    /// Center of pressure of one plate, or with `None` of the ticked plates together.
+    Cop { device: Option<String>, #[serde(default)] view: CopView },
+}
+
+/// How a COP cell shows its values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopView {
+    /// X above Y, over time.
+    #[default]
+    Time,
+    /// Seen from above, with the plates. Its row is twice as high.
+    Floor,
+}
+impl CopView {
+    pub const ALL: [Self; 2] = [Self::Time, Self::Floor];
+    pub fn name(self) -> &'static str {
+        match self { Self::Time => "Time", Self::Floor => "Floor" }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.name().eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +184,12 @@ pub fn joint_about(joint: Joint, side: Side) -> String {
 
 pub const COM: &str = "Center of Mass";
 
+/// Force only: a saved set with other lines keeps its force lines, or shows all three.
+fn force_lanes<'de, D: serde::Deserializer<'de>>(from: D) -> Result<LaneSet, D::Error> {
+    let saved: LaneSet = Deserialize::deserialize(from)?;
+    Ok(saved.shown(LaneSet::first(3)))
+}
+
 impl Cell {
     /// COM lanes on these file axes, picked while the file's front-back axis was `front`.
     pub fn com(axes: Axes, front: Option<Horizontal>) -> Self {
@@ -181,6 +214,7 @@ impl Cell {
             Self::Tracks => "Tracks",
             Self::Com { .. } => COM,
             Self::Joint { joint, side } => joint_name(*joint, *side),
+            Self::PlateSum { .. } | Self::Cop { device: None, .. } => "Combined plates",
             _ => self.device().unwrap_or_default(),
         }
     }
@@ -189,11 +223,20 @@ impl Cell {
             Self::Plate { device, .. }
             | Self::Channel { device, .. }
             | Self::ChannelIndex { device, .. } => Some(device),
+            Self::Cop { device, .. } => device.as_deref(),
             Self::Selected { .. } | Self::Marker { .. } | Self::Combined | Self::Tracks
-            | Self::Com { .. } | Self::Joint { .. } => None,
+            | Self::Com { .. } | Self::Joint { .. } | Self::PlateSum { .. } => None,
         }
     }
-    /// Device and channels of a device cell. Marker cells: `marker`.
+    /// It shows samples of force plates or other devices, which arrive after the markers.
+    fn needs_devices(&self) -> bool {
+        matches!(self, Self::PlateSum { .. } | Self::Cop { .. }) || self.device().is_some()
+    }
+    /// The floor seen from above.
+    pub fn is_floor(&self) -> bool {
+        matches!(self, Self::Cop { view: CopView::Floor, .. })
+    }
+    /// Device and channels of a device cell, no channels for a COP cell. Marker cells: `marker`.
     pub fn resolve(&self, data: &ViewData) -> Option<(usize, Vec<usize>)> {
         let device = self.device()?;
         // Ambiguous names must not silently bind to an unrelated device/channel.
@@ -230,8 +273,12 @@ impl Cell {
                 }
                 vec![ci]
             }
+            Self::Cop { .. } => {
+                d.plate?;
+                vec![]
+            }
             Self::Selected { .. } | Self::Marker { .. } | Self::Combined | Self::Tracks
-            | Self::Com { .. } | Self::Joint { .. } => {
+            | Self::Com { .. } | Self::Joint { .. } | Self::PlateSum { .. } => {
                 return None
             }
         };
@@ -289,6 +336,7 @@ impl Cell {
             Self::Marker { .. } => self.marker(data).is_some(),
             // Body values need a Skeleton. The cell itself says what else is missing.
             Self::Com { .. } | Self::Joint { .. } => !data.take.assets.is_empty(),
+            Self::PlateSum { .. } | Self::Cop { device: None, .. } => crate::model::plates::usable(data).len() > 1,
             _ => self.resolve(data).is_some(),
         }
     }
@@ -300,6 +348,8 @@ impl Cell {
             (Self::Plate { device: a, lanes: x }, Self::Plate { device: b, lanes: y }) => {
                 a == b && if y.len() == 1 { x == y } else { x.len() != 1 }
             }
+            (Self::PlateSum { lanes: x }, Self::PlateSum { lanes: y }) => if y.len() == 1 { x == y } else { x.len() != 1 },
+            (Self::Cop { device: a, .. }, Self::Cop { device: b, .. }) => a == b,
             (
                 Self::Marker { name: an, group: ag, uid: au, axes: x, binding: ab },
                 Self::Marker { name: bn, group: bg, uid: bu, axes: y, binding: bb },
@@ -330,14 +380,16 @@ impl Cell {
         match self {
             Self::Selected { axes } | Self::Marker { axes, .. } | Self::Com { axes, .. } => axes.iter().collect(),
             Self::Joint { .. } => vec![0, 1, 2],
-            Self::Plate { lanes, .. } => lanes.iter().collect(),
+            Self::Plate { lanes, .. } | Self::PlateSum { lanes } => lanes.iter().collect(),
+            Self::Cop { .. } => vec![0, 1],
             _ => vec![0],
         }
     }
     /// The same thing, maybe with other lines.
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Selected { .. }, Self::Selected { .. }) => true,
+            (Self::Selected { .. }, Self::Selected { .. }) | (Self::PlateSum { .. }, Self::PlateSum { .. }) => true,
+            (Self::Cop { device: a, .. }, Self::Cop { device: b, .. }) => a == b,
             (Self::Plate { device: a, .. }, Self::Plate { device: b, .. }) => a == b,
             (Self::Marker { name: an, group: ag, uid: au, binding: ab, .. }, Self::Marker { name: bn, group: bg, uid: bu, binding: bb, .. }) => {
                 an == bn && ag == bg && au == bu && ab == bb
@@ -482,6 +534,13 @@ fn stack_order(rows: usize, cols: usize) -> impl Iterator<Item = usize> {
 }
 /// The arrangement rules of the GRAPH pane. Each call is one user gesture, so one undo step.
 impl Layout {
+    /// How many cells high each row is: a floor seen from above takes two.
+    pub fn row_units(&self) -> [usize; SIDE] {
+        std::array::from_fn(|row| {
+            let cells = self.cells.iter().skip(row * self.cols).take(self.cols);
+            1 + usize::from(row < self.rows && cells.flatten().any(Cell::is_floor))
+        })
+    }
     /// Cells without a chosen shape; the first sixteen.
     pub fn stacked(cells: Vec<Cell>) -> Self {
         let rows = cells.len().clamp(1, SIDE);
@@ -536,7 +595,7 @@ impl Layout {
             layout.canonicalize(data);
             return Some(layout);
         }
-        if data.is_preview() || data.analog_pending && missing.any(|c| c.device().is_some()) {
+        if data.is_preview() || data.analog_pending && missing.any(Cell::needs_devices) {
             return None;
         }
         if layout.cells.iter().flatten().any(|cell| cell.uncertain(data) && !cell.fits(data)) {
@@ -1064,10 +1123,13 @@ fn device_word(data: &ViewData, word: &str) -> Cell {
     })
 }
 
-/// `--graph-cells 4x1:sel:y,plate:0:2,ch:3:0`, `--graph-list open`, `--graph-enlarge N`.
+/// `--graph-cells 4x1:sel:y,plate:0:2,ch:3:0`, `--graph-list open`, `--graph-enlarge N`,
+/// `--combine 1,2`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphProbe {
     cells: Option<(usize, usize, Vec<String>)>,
+    /// Floor numbers of the ticked plates.
+    combine: Option<Vec<u32>>,
     pub list_open: bool,
     /// Cell to enlarge, counted from 0 in reading order.
     pub enlarge: Option<usize>,
@@ -1084,11 +1146,11 @@ pub enum Open {
 pub static GRAPH_PROBE: std::sync::OnceLock<GraphProbe> = std::sync::OnceLock::new();
 /// Take the cell options out of `args`; `None` when there are none.
 pub fn take_graph_probe(args: &mut Vec<String>) -> Result<Option<GraphProbe>, String> {
-    const CELLS: &str = "Cells: ROWSxCOLS:cell,... with sel[:xyz], marker:NAME[:xyz], com[:xyz], combined, tracks, plate:N[:lane], ch:device:channel, empty, missing";
+    const CELLS: &str = "Cells: ROWSxCOLS:cell,... with sel[:xyz], marker:NAME[:xyz], com[:xyz], combined, tracks, plate:N[:lane], plates[:lane], cop[:N][:time|floor], ch:device:channel, empty, missing";
     let mut probe = GraphProbe::default();
     let mut i = 1;
     while i < args.len() {
-        if !matches!(args[i].as_str(), "--graph-cells" | "--graph-list" | "--graph-enlarge" | "--graph-open") {
+        if !matches!(args[i].as_str(), "--graph-cells" | "--graph-list" | "--graph-enlarge" | "--graph-open" | "--combine") {
             i += 1;
             continue;
         }
@@ -1107,6 +1169,10 @@ pub fn take_graph_probe(args: &mut Vec<String>) -> Result<Option<GraphProbe>, St
                     return Err(CELLS.into());
                 }
                 probe.cells = Some((rows, cols, words));
+            }
+            "--combine" => {
+                let numbers = tak_core::cli_args::plate_numbers(value);
+                probe.combine = Some(numbers.ok_or("--combine 뒤에 서로 다른 힘판 번호를 써 주세요. 예: 1,2")?);
             }
             "--graph-list" if value == "open" => probe.list_open = true,
             "--graph-list" => return Err("Use --graph-list open".into()),
@@ -1161,14 +1227,48 @@ fn marker_word(word: &str) -> Option<(&str, Axes)> {
 fn joint_word(word: &str) -> Option<Cell> {
     Joint::ALL.into_iter().flat_map(Joint::sides).find(|cell| cell.saved_name().replace(' ', "").eq_ignore_ascii_case(word))
 }
+/// `plates`, `plates:2`: force of the ticked plates or one line of it. `cop`, `cop:floor`: their
+/// center of pressure. `cop:0`, `cop:0:floor`: that of one plate, counted as in `plate:0`.
+enum PlateWord {
+    Sum(LaneSet),
+    Cop(Option<usize>, CopView),
+}
+fn plates_word(word: &str) -> Option<PlateWord> {
+    let mut parts = word.split(':');
+    let first = parts.next()?;
+    let rest: Vec<_> = parts.collect();
+    Some(match (first, &rest[..]) {
+        ("plates", []) => PlateWord::Sum(LaneSet::first(3)),
+        ("plates", [lane]) => PlateWord::Sum(LaneSet::only(lane.parse().ok().filter(|&lane| lane < 3)?)),
+        ("cop", []) => PlateWord::Cop(None, CopView::Time),
+        ("cop", [one]) => CopView::parse(one).map_or_else(|| Some(PlateWord::Cop(Some(one.parse().ok()?), CopView::Time)), |view| Some(PlateWord::Cop(None, view)))?,
+        ("cop", [plate, name]) => PlateWord::Cop(Some(plate.parse().ok()?), CopView::parse(name)?),
+        _ => return None,
+    })
+}
+/// The cell of such a word in this file.
+pub fn plates_cell(data: &ViewData, word: &str) -> Option<Cell> {
+    Some(match plates_word(word)? {
+        PlateWord::Sum(lanes) => Cell::PlateSum { lanes },
+        PlateWord::Cop(plate, view) => Cell::Cop { view, device: plate.map(|plate| {
+            let device = data.devices.iter().find(|d| d.plate == Some(plate));
+            device.map_or("Missing device".into(), |d| d.title.clone())
+        }) },
+    })
+}
 fn is_graph_word(word: &str) -> bool {
     matches!(word, "sel" | "com" | "combined" | "tracks" | "empty" | "missing")
         || joint_word(word).is_some()
         || word.strip_prefix("sel:").or(word.strip_prefix("com:")).is_some_and(|a| axes_word(a).is_some())
         || marker_word(word).is_some()
+        || plates_word(word).is_some()
         || is_device_word(word)
 }
 impl GraphProbe {
+    /// The plates `--combine` ticks in this file.
+    pub fn ticks(&self, data: &ViewData) -> Option<Result<crate::model::plates::Ticks, String>> {
+        Some(crate::model::plates::titles(data, self.combine.as_ref()?))
+    }
     pub fn has_cells(&self) -> bool {
         self.cells.is_some()
     }
@@ -1192,6 +1292,8 @@ impl GraphProbe {
                     Cell::com(axes, None)
                 } else if let Some((name, axes)) = marker_word(word) {
                     Cell::Marker { name: name.into(), group: String::new(), uid: None, binding: None, axes }
+                } else if let Some(cell) = plates_cell(data, word) {
+                    cell
                 } else {
                     device_word(data, word)
                 }),

@@ -308,6 +308,10 @@ pub(super) fn apply(ctx: &egui::Context, app: &mut TakViewerApp, state: &Value, 
         .unwrap_or(anatomy::Picks::Parts(Vec::new()));
     app.anatomy.recorded = Some(anatomy::Recorded { picks, list: read(&panels["anatomy_list"]) });
     setting!(graph_float, graph_opacity, com_auto_dir);
+    // Not in older recordings.
+    let ticked = read::<Vec<Vec<usize>>>(&panels["combined_plates"]).unwrap_or_default();
+    s.combined_plates = app.views.iter().zip(ticked).filter_map(|(view, devices)| Some((view.data.as_ref()?, devices)))
+        .flat_map(|(data, devices)| devices.into_iter().filter_map(|di| Some(data.devices.get(di)?.title.clone())).collect::<Vec<_>>()).collect();
     // The player owns a separate read-only app. Rebuild on seeks too, including empty and legacy states.
     s.channel_names = read(&panels["channel_names"]).unwrap_or_default();
     s.emg_bindings = Default::default();

@@ -52,6 +52,8 @@ impl TakViewerApp {
             missing,
             focus_joints: settings.scene.anatomy,
             filters: &view.filters,
+            ticks: &settings.combined_plates,
+            minimum_force: settings.scene.minimum_force,
             names: &settings.channel_names,
             recording: self.action_log.on(),
             enabled: self.hold.is_none() && self.comment_edit.is_none(),
@@ -102,6 +104,12 @@ impl TakViewerApp {
         }
         if let Some(on) = out.auto_dir {
             self.settings.com_auto_dir = on;
+            self.remember_app_source("options", source);
+            ui.ctx().request_repaint();
+        }
+        if let Some((device, on)) = out.combine {
+            let ticks = &mut self.settings.combined_plates;
+            if on { ticks.insert(device); } else { ticks.remove(&device); }
             self.remember_app_source("options", source);
             ui.ctx().request_repaint();
         }

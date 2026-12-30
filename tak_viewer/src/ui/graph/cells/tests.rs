@@ -1,40 +1,43 @@
 use super::*;
 
 /// The pane alone, at any size.
-struct Bench {
-    ctx: egui::Context,
-    data: Arc<ViewData>,
-    st: State,
-    tracks: tracks::State,
-    size: egui::Vec2,
-    range: Option<(i64, i64)>,
-    filters: SharedFilters,
-    pointer: Option<egui::Pos2>,
-    enabled: bool,
-    flow: graph::Flow,
+pub(super) struct Bench {
+    pub(super) ctx: egui::Context,
+    pub(super) data: Arc<ViewData>,
+    pub(super) st: State,
+    pub(super) tracks: tracks::State,
+    pub(super) size: egui::Vec2,
+    pub(super) range: Option<(i64, i64)>,
+    pub(super) filters: SharedFilters,
+    pub(super) pointer: Option<egui::Pos2>,
+    pub(super) enabled: bool,
+    pub(super) flow: graph::Flow,
     /// `None` = still being computed.
-    com: Option<Arc<Curves>>,
-    angles: Option<Arc<Curves>>,
+    pub(super) com: Option<Arc<Curves>>,
+    pub(super) angles: Option<Arc<Curves>>,
     missing: Option<[[MissingMarkers; 3]; 2]>,
-    frame: i64,
-    no_static: Option<&'static str>,
+    pub(super) no_static: Option<&'static str>,
     /// Mouse buttons of the next frame.
-    events: Vec<egui::Event>,
+    pub(super) events: Vec<egui::Event>,
     /// `Pick Static…` was clicked.
-    asked: bool,
+    pub(super) asked: bool,
     /// `auto dir`, kept as the app keeps it.
-    auto_dir: bool,
+    pub(super) auto_dir: bool,
+    /// Force plates of the `Combine` column, kept as the app keeps them.
+    pub(super) ticks: Ticks,
+    pub(super) minimum_force: Option<f32>,
+    pub(super) frame: i64,
 }
 
 impl Bench {
-    fn new(size: egui::Vec2, layout: Layout) -> Self {
+    pub(super) fn new(size: egui::Vec2, layout: Layout) -> Self {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let st = State { layout: Some(layout), ..Default::default() };
-        Self { ctx, data: Arc::new(model::tests::gait()), st, tracks: Default::default(), size, range: None, filters: Default::default(), pointer: None, enabled: true, flow: Default::default(), com: None, angles: None, missing: None, frame: 3, no_static: None, events: vec![], asked: false, auto_dir: false }
+        Self { ctx, data: Arc::new(model::tests::gait()), st, tracks: Default::default(), size, range: None, filters: Default::default(), pointer: None, enabled: true, flow: Default::default(), com: None, angles: None, missing: None, no_static: None, events: vec![], asked: false, auto_dir: false, ticks: Ticks::new(), minimum_force: None, frame: 3 }
     }
-    fn draw(&mut self) -> egui::FullOutput {
-        let Self { ctx, data, st, tracks, size, range, filters, pointer, enabled, flow, com, angles, missing, frame, no_static, events, asked, auto_dir } = self;
+    pub(super) fn draw(&mut self) -> egui::FullOutput {
+        let Self { ctx, data, st, tracks, size, range, filters, pointer, enabled, flow, com, angles, missing, no_static, events, asked, auto_dir, ticks, minimum_force, frame } = self;
         let events = pointer.map(egui::Event::PointerMoved).into_iter().chain(std::mem::take(events)).collect();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
         ctx.run(input, |ctx| {
@@ -48,27 +51,29 @@ impl Bench {
                     com: com.as_ref().map_or(Source::Waiting, Source::Ready), auto_dir: *auto_dir,
                     joints: [[no_static.map_or(angles.as_ref().map_or(Source::Waiting, Source::Ready), Source::NoStatic); 3]; 2],
                     missing: missing.as_ref(), focus_joints: false,
-                    filters, names: &Default::default(), recording: false, enabled: *enabled,
+                    filters, ticks, minimum_force: *minimum_force, names: &Default::default(), recording: false, enabled: *enabled,
                     start: &Layout::channels, presets: &Vec::new,
                 });
                 *asked |= out.pick_static;
                 *auto_dir = out.auto_dir.unwrap_or(*auto_dir);
+                if let Some((device, on)) = out.combine { if on { ticks.insert(device); } else { ticks.remove(&device); } }
+                if let Some(edit) = out.edit { st.apply(data, edit); }
             });
         })
     }
-    fn plot(&self, at: usize) -> Rect {
+    pub(super) fn plot(&self, at: usize) -> Rect {
         self.ctx.read_response(cell_id(tracks::graph_id(1), at).with("plot")).unwrap().rect
     }
 }
 
-fn text_rects(out: &egui::FullOutput, text: &str) -> Vec<Rect> {
+pub(super) fn text_rects(out: &egui::FullOutput, text: &str) -> Vec<Rect> {
     out.shapes.iter().filter_map(|s| match &s.shape {
         egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
         _ => None,
     }).collect()
 }
 
-fn texts(out: &egui::FullOutput) -> Vec<String> {
+pub(super) fn texts(out: &egui::FullOutput) -> Vec<String> {
     out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
 }
 
