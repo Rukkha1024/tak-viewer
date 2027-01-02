@@ -215,7 +215,7 @@ fn main() -> eframe::Result<()> {
             let result = instances::write_wait(dir.as_deref(), pid, timeout, std::io::stdout().lock());
             match result {
                 Ok(instances::Wait::Ready) => return Ok(()),
-                Ok(instances::Wait::Failed) => cli_exit(1, "뷰어에서 파일을 읽지 못했어요."),
+                Ok(instances::Wait::Failed) => cli_exit(1, "뷰어에서 파일을 읽지 못했거나 볼 구간이 촬영 밖이에요. 출력의 error를 확인해 주세요."),
                 Ok(instances::Wait::Timeout) => cli_exit(1, "뷰어가 파일을 여는 동안 기다리는 시간이 지나갔어요."),
                 Ok(instances::Wait::Missing) => cli_exit(2, "해당 PID의 뷰어 창을 찾을 수 없어요."),
                 Err(error) => cli_exit(1, &format!("뷰어 창 목록을 읽을 수 없어요. {error}")),

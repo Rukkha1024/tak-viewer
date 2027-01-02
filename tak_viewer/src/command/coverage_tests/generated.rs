@@ -92,8 +92,9 @@ fn call(cmd:&str, flag:&str, v:&str, example:&str) -> String {
         "--bench-edit" if matches!(flag,"--most-gaps"|"--set-markers") => "--bench-edit pattern FILE",
         "--bench-edit" => "--bench-edit pattern FILE --markers LKNE",
         "--only" if flag=="--from" => "--only",
-        "--only" if flag=="--name" => "--only --tab",
-        "--only" if flag=="--tab" => "--only",
+        "--only" if flag=="--name" => "--only --span all --tab",
+        "--only" if flag=="--tab" => "--only --span all",
+        "--only" if flag=="--span" => "--only FILE",
         "--send" => "--send 1",
         "--list-comments" if matches!(flag,"--dir"|"--recursive") => "--list-comments",
         "--settings" => "--settings remove order",
@@ -207,6 +208,10 @@ fn generated_calls() {
                         check(&line.replace("--markers LKNE","--most-gaps 1"),false),
                     ("--settings","--dry-run") => check(&line.replace("remove order","get order"),false),
                     ("--only","--name") => check(&line.replace("--tab ",""),false),
+                    ("--only","--span") => {
+                        check("tak_viewer --only FILE",false);
+                        check("tak_viewer --only --span 20-10 FILE",false);
+                    }
                     ("--add-comments"|"--edit-comments"|"--delete-comments","--envelope") =>
                         check(&line.replace("--from","FILE --from"),false),
                     ("--edit-recording","--if-edit") => check(&format!("{line} --dry-run"),false),

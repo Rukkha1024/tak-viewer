@@ -18,7 +18,7 @@ pub use self::load::{CommentState, CommentsLoad, FirstPaint, LoadMsg, C3D_NO_COM
 #[cfg(test)]
 pub use self::load::HeldMarkers;
 pub use self::overlay::{overlay_mismatch, Overlay, OverlayLoad, FILE_SLOTS, OVERLAY_LIMIT};
-pub use self::selection::{recall, remember, MarkerIdentity, Range, Restore, Selection, Spot, UNCERTAIN_PICK};
+pub use self::selection::{recall, remember, FitTo, MarkerIdentity, Range, Restore, Selection, Spot, UNCERTAIN_PICK};
 
 // Shared by the parts through `use super::*`. A name with one user is imported there.
 use crate::model::camera::{Camera, Preset};
@@ -254,6 +254,8 @@ pub struct View {
     pub analog_ms: Option<f64>,
     /// Frame the whole take once the 3D size is known (new file without a remembered spot).
     pub fit_pending: bool,
+    /// What the pending fit frames. Back to the whole take with every file shown.
+    pub fit_to: FitTo,
     /// User fit survives hidden tabs and the preview → full-data handoff.
     pub(crate) fit_source: Option<crate::model::action_source::Request>,
     /// The camera that framed the local preview on screen, or that was left on a file with nothing
@@ -353,6 +355,7 @@ impl Default for View {
             markers_ms: None,
             analog_ms: None,
             fit_pending: false,
+            fit_to: FitTo::default(),
             fit_source: None,
             preview_fit: None,
             scene_rect: egui::Rect::NOTHING,

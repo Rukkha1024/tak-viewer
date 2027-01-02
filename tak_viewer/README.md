@@ -172,16 +172,18 @@ Use `tak_viewer.exe --headless --screenshot OUT.png --frame N --anatomy --anatom
 ### Show named files in a window
 
 ```text
-tak_viewer.exe --only [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …] [--overlay FILE …]
+tak_viewer.exe --only --span A-B|all [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …] [--overlay FILE …]
 tak_viewer.exe --only [shared options] [files …] [--overlay FILE …] --tab [--name NAME] [tab options] <file> … [--overlay FILE …] [--tab …]
 tak_viewer.exe --only --from tabs.json
 tak_viewer.exe --list-windows [--envelope]
 tak_viewer.exe --list-windows --wait PID [--timeout SECONDS]
 ```
 
+Give every tab the frames to look at. `--span A-B` opens paused at the middle frame (or `--frame N`), at 0.5x, with yellow = A-B. Green and GRAPH time add 100 frames on each side, inside the take. The camera goes close to the selected markers and the markers joined to them. Names, trails, body and measurements off, sticks on, for the whole window. `--span all` shows the whole take with the saved view options. A tab without a span → exit 2 before a window opens. A span outside the take → that tab shows the whole take and `--list-windows --wait` exits 1 with the reason. Read [the guide](../docs/agent-windows.md) with `tak_viewer.exe --commands only`.
+
 One to four primary TAK/TAKM files per tab. Max 30 distinct canonical files across primaries and overlays. Place shared options before the first `--tab` and overrides inside each tab. Shared options also apply to files before the first separator. Omit names for unused `tabN` names. Names must be unique. `--no-comments` cancels inherited foregrounding. An explicit frame or selection overrides the Comment jump's frame or selection.
 
-Repeat `--overlay FILE` in view order within each tab. Second pass fills slot 3, same as `--screenshot`. Each view needs a primary, up to two overlays, and distinct sources. One-view comparison: `--only raw.takm --overlay copy.takm --overlay agent.takm`.
+Repeat `--overlay FILE` in view order within each tab. Second pass fills slot 3, same as `--screenshot`. Each view needs a primary, up to two overlays, and distinct sources. One-view comparison: `--only --span 590-610 raw.takm --overlay copy.takm --overlay agent.takm`.
 
 For a WSL desktop example, set `VIEWER` to the exe, `RAW` and `EDITED` to two takes, and `TAK_VIEWER_DATA_DIR` to an existing empty absolute directory. Use the directory's Windows spelling, e.g. `$(wslpath -w "$TEMP_DIR")`. Both commands use the same exported value.
 
@@ -189,7 +191,7 @@ For a WSL desktop example, set `VIEWER` to the exe, `RAW` and `EDITED` to two ta
 export TAK_VIEWER_DATA_DIR
 export WSLENV="TAK_VIEWER_DATA_DIR${WSLENV:+:$WSLENV}"
 coproc REVIEW_WINDOW {
-  exec "$VIEWER" --only --tab --name Raw --frame 1 "$RAW" --tab --name Review --frame 1 "$EDITED"
+  exec "$VIEWER" --only --span 590-610 --select LASI --tab --name Raw "$RAW" --tab --name Review "$EDITED"
 }
 if IFS= read -r VIEWER_PID <&"${REVIEW_WINDOW[0]}"; then
   "$VIEWER" --list-windows --wait "$VIEWER_PID"
@@ -202,8 +204,8 @@ Manifest example. Relative paths start at the JSON file's folder.
 
 ```json
 [
-  {"name":"비교","files":["raw.tak"],"overlays":["copy.takm","agent.takm"],"frame":600,"select":"LASI,LKNE"},
-  {"name":"편집","files":["edited.takm"],"comments":true,"pick_comment":3}
+  {"name":"비교","files":["raw.tak"],"overlays":["copy.takm","agent.takm"],"span":"590-610","select":"LASI,LKNE"},
+  {"name":"편집","files":["edited.takm"],"span":"all","comments":true,"pick_comment":3}
 ]
 ```
 

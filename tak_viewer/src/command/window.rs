@@ -1,16 +1,19 @@
 //! Interactive launch arguments and startup view options.
 
-use crate::model::views::{View, MAX_OPEN_FILES, MAX_VIEWS, OVERLAY_LIMIT};
+use crate::model::camera::Camera;
+use crate::model::views::{FitTo, View, MAX_OPEN_FILES, MAX_VIEWS, OVERLAY_LIMIT};
+use crate::ui::scene::SceneOptions;
 use crate::storage::workspace;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tak_core::{tak, takm};
+use tak_core::{frame_ranges, tak, takm};
 
-pub const USAGE: &str = "tak_viewer --only [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …] [--overlay FILE …]
+pub const USAGE: &str = "tak_viewer --only --span A-B|all [--frame N] [--select A,B] [--comments | --no-comments] [--pick-comment K] <file> [<file2> …] [--overlay FILE …]
 tak_viewer --only [공통 옵션] [file …] [--overlay FILE …] --tab [--name 이름] [탭 옵션] <file> … [--overlay FILE …] [--tab …] (탭마다 기본 파일 최대 4개, 전체에서 서로 다른 파일 최대 30개)
 tak_viewer --only --from <tabs.json>
+  --span: 탭마다 꼭 써요. A-B는 그 프레임을 가까이 보여 줘요. all은 촬영 전체를 보여 줘요. 여는 방법은 --commands only로 보세요.
   --overlay FILE: 화면 순서대로 파일을 하나씩 얹어요. 한 번 더 쓰면 각 화면의 3번 파일이 돼요.
 tak_viewer --list-windows [--envelope]
 tak_viewer --list-windows --wait <pid> [--timeout 초]
@@ -34,8 +37,39 @@ tak_viewer --send PID --from actions.json";
 pub const NO_DESKTOP: &str =
     "지금 실행한 곳은 Windows 0번 세션이에요. 화면이 없어 뷰어 창을 열 수 없어요.";
 
+/// The frames a tab is opened to show.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "String")]
+pub enum Span {
+    /// The whole take, without any of the span defaults.
+    #[default]
+    All,
+    /// First and last frame, both counted.
+    Frames(i64, i64),
+}
+
+impl TryFrom<String> for Span {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        if text == "all" {
+            return Ok(Self::All);
+        }
+        match frame_ranges::parse_dashed(&text) {
+            Some((first, last)) if first <= last => Ok(Self::Frames(first, last)),
+            Some(_) => Err(format!("--span은 앞 프레임부터 써 주세요. {text}")),
+            None => Err(format!("--span 뒤에 A-B나 all을 써 주세요. {text}")),
+        }
+    }
+}
+
+/// Defaults of a tab opened on a span, and of the window around it.
+const SPAN_MARGIN: i64 = 100;
+const SPAN_SPEED: f64 = 0.5;
+
 #[derive(Clone, Debug, Default)]
 pub struct StartupView {
+    pub span: Span,
     pub frame: Option<i64>,
     pub select: Option<String>,
     pub comments: bool,
@@ -43,14 +77,39 @@ pub struct StartupView {
 }
 
 impl StartupView {
-    pub fn apply(&self, view: &mut View, now: f64) {
+    /// Does this tab show a part of the take?
+    pub fn narrows(&self) -> bool {
+        self.span != Span::All
+    }
+
+    /// The scene switches belong to the whole window: one span tab sets them for every tab.
+    pub fn set_scene(&self, scene: &mut SceneOptions) {
+        if self.narrows() {
+            scene.names = false;
+            scene.sticks = true;
+            scene.history = false;
+            scene.anatomy = false;
+            scene.measurements = false;
+        }
+    }
+
+    /// The frames GRAPH and playback take for a span, None for the whole take.
+    /// Err: the span is not inside the take, and the view shows the whole take.
+    pub fn apply(&self, view: &mut View, now: f64) -> Result<Option<(i64, i64)>, String> {
         let picked = self
             .pick_comment
             .filter(|id| view.comments.list.get(*id).is_some());
         if let Some(id) = picked {
             view.goto_comment(id, now);
         }
-        if let Some(frame) = self.frame {
+        let (first, last) = (view.pb.first, view.pb.last);
+        let inside = |(a, b): &(i64, i64)| first <= *a && *b <= last;
+        let asked = match self.span {
+            Span::All => None,
+            Span::Frames(a, b) => Some((a, b)),
+        };
+        let span = asked.filter(inside);
+        if let Some(frame) = self.frame.or(span.map(|(a, b)| a + (b - a) / 2)) {
             if !(view.pb.first..=view.pb.last).contains(&frame) {
                 eprintln!("--frame {frame}: {}~{} 안에서 골라 주세요.", view.pb.first, view.pb.last);
             }
@@ -62,6 +121,17 @@ impl StartupView {
             view.picked = Some(id);
             view.comment_selection.single(id);
         }
+        let Some((a, b)) = asked else { return Ok(None) };
+        if span.is_none() {
+            return Err(format!("--span {a}-{b} 구간이 촬영 밖이에요. 이 촬영은 {first}~{last}프레임이에요. 촬영 전체를 보여 주고 있어요. 구간을 고쳐 다시 열어 주세요."));
+        }
+        view.pb.pause();
+        view.pb.set_speed(SPAN_SPEED, now);
+        view.set_range(a, b);
+        // A remembered camera can follow a marker or look along an axis.
+        view.cam = Camera::default();
+        view.request_fit(FitTo::Segment);
+        Ok(Some(frame_ranges::ordered_range(a.saturating_sub(SPAN_MARGIN), b.saturating_add(SPAN_MARGIN), first, last)))
     }
 }
 
@@ -85,6 +155,8 @@ pub struct TabSpec {
     files: Vec<PathBuf>,
     #[serde(default)]
     overlays: Vec<PathBuf>,
+    /// Required. Optional here so that the refusal can say what to write.
+    span: Option<Span>,
     frame: Option<i64>,
     select: Option<String>,
     comments: Option<bool>,
@@ -199,6 +271,7 @@ fn parse_tabs(rest: &[String]) -> Result<Vec<TabSpec>, String> {
                         .map_err(|_| "--frame 뒤에 프레임 번호를 써 주세요.")?,
                 );
             }
+            "--span" => tab.span = Some(Span::try_from(value()?.to_owned())?),
             "--select" => {
                 let names = value()?;
                 validate_selection(names)?;
@@ -221,6 +294,7 @@ fn parse_tabs(rest: &[String]) -> Result<Vec<TabSpec>, String> {
     }
 
     for group in &mut groups {
+        group.span = group.span.or(defaults.span);
         group.frame = group.frame.or(defaults.frame);
         group.select = group.select.take().or_else(|| defaults.select.clone());
         group.comments = group.comments.or(defaults.comments);
@@ -311,6 +385,12 @@ fn validate_tabs(mut tabs: Vec<TabSpec>) -> Result<Vec<TabSpec>, String> {
             }
         }
     }
+    if let Some(tab) = tabs.iter().find(|tab| tab.span.is_none()) {
+        return Err(format!(
+            "{} 탭에 볼 구간이 없어요. 볼 프레임을 --span A-B로 써 주세요. 촬영 전체를 봐야 하면 --span all을 써 주세요. 탭 목록 파일에서는 \"span\":\"A-B\"예요. 여는 방법은 tak_viewer --commands only에 있어요.",
+            tab.name.as_deref().unwrap_or_default()
+        ));
+    }
     Ok(tabs)
 }
 
@@ -358,6 +438,7 @@ pub fn resolve_tabs(tabs: Vec<TabSpec>) -> Result<Vec<StartupTab>, (i32, String)
                 files,
                 overlays,
                 options: StartupView {
+                    span: tab.span.unwrap_or_default(),
                     frame: tab.frame,
                     select: tab.select,
                     comments: tab.comments.unwrap_or_default(),

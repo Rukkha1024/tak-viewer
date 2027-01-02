@@ -85,7 +85,7 @@ pub(super) fn parse_example(command: &str) -> Result<(),String> {
         "FILE2" | "FILE3" | "FILE4" => fixture(&format!("{s}.takm"),""),
         "MAP" => fixture("map.json","[]"),
         "COPY.ron" => fixture("copy.ron",&format!(r#"{{"{0}":"()"}}"#,eframe::APP_KEY)),
-        "TABS.json" => fixture("tabs.json",r#"[{"files":["sample.takm"]}]"#),
+        "TABS.json" => fixture("tabs.json",r#"[{"files":["sample.takm"],"span":"10-20"}]"#),
         "REQUESTS.json" => fixture("requests.json",r#"[{"frame":1}]"#),
         "EDITS.json" => fixture("edits.json",r#"[{"op":"delete","tracks":["LKNE"],"range":[4,6]}]"#),
         "A" if command.contains("--range ") => "1".into(),

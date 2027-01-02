@@ -524,6 +524,7 @@ impl TakViewerApp {
             incoming.fresh = false;
             // Never drawn, or nothing in it to fit: the camera is not one of this file yet.
             incoming.fit_pending = old.fit_pending;
+            incoming.fit_to = old.fit_to;
             incoming.fit_source = old.fit_source.clone();
             incoming.preview_fit = old.preview_fit;
             incoming.overlays = std::mem::take(&mut old.overlays);

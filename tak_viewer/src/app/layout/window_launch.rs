@@ -8,6 +8,8 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(in crate::app) struct LaunchProgress {
     tabs: Vec<LaunchTab>,
+    /// The personal playback speed, when a span tab gives its own to the window.
+    speed: Option<f64>,
     started: Instant,
     first_tab_draw_ms: Option<f64>,
     first_primary_frame_finished: bool,
@@ -52,8 +54,11 @@ impl TakViewerApp {
         started: Instant,
     ) {
         self.layout_tabs = Default::default();
+        let narrow = tabs.iter().map(|tab| &tab.options).find(|options| options.narrows());
+        if let Some(options) = narrow { options.set_scene(&mut self.settings.scene); }
         let mut launch = LaunchProgress {
             tabs: Vec::with_capacity(tabs.len()),
+            speed: narrow.map(|_| self.settings.speed),
             started,
             first_tab_draw_ms: None,
             first_primary_frame_finished: false,
@@ -204,7 +209,7 @@ impl TakViewerApp {
         }
     }
 
-    pub(in crate::app) fn apply_startup_views(&mut self, now: f64) {
+    pub(in crate::app) fn apply_startup_views(&mut self, ctx: &egui::Context, now: f64) {
         self.show_launch_comments();
         let Some(launch) = &mut self.window.launch else {
             return;
@@ -253,15 +258,24 @@ impl TakViewerApp {
                         continue;
                     }
                 }
-                tab.options.apply(view, now);
+                let shown = tab.options.apply(view, now);
+                match &shown {
+                    Ok(Some(range)) => crate::app::graphs::pane::fit_graph_range(view, ctx, *range),
+                    // Files open with the speed of the active view, here that of a span tab.
+                    _ => if let Some(speed) = launch.speed { view.pb.set_speed(speed, now); },
+                }
                 if self.action_log.on() {
                     self.action_log.emit(crate::model::action_source::ActionSource::program(), "startup_view",
                         "Applied startup view", serde_json::json!({
                             "layout_tab":tab.id,"view":slot+1,"file_id":view.file_id,"frame":view.pb.frame,"range":view.range,
                         }));
                 }
-                file.entry.state = Some(LoadState::Ready);
                 file.entry.markers_ms = view.markers_ms;
+                match shown {
+                    Ok(_) => file.entry.state = Some(LoadState::Ready),
+                    // The command that waits for this window ends with this reason.
+                    Err(reason) => file.fail(&reason),
+                }
             }
         }
     }
@@ -324,7 +338,8 @@ impl TakViewerApp {
                     .and_then(|tab| tab.layout.as_mut()).map(|runtime| &mut runtime.views)
             };
             for (slot, file) in tab.files.iter_mut().enumerate() {
-                let host_failed = file.entry.state == Some(LoadState::Failed);
+                // A span outside the take fails the launch, but the file is open.
+                let host_failed = file.entry.state == Some(LoadState::Failed) && !file.markers_received;
                 for load in &mut file.entry.overlay_loads {
                     if load.state != LoadState::Loading { continue; }
                     let index = load.slot - 2;

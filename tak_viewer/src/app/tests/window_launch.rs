@@ -75,7 +75,7 @@ pub(super) fn startup_tab(name: &str, files: &[PathBuf], options: StartupView) -
     }
 }
 
-fn launch_state(app: &TakViewerApp, tab: usize, slot: usize) -> Option<LoadState> {
+pub(super) fn launch_state(app: &TakViewerApp, tab: usize, slot: usize) -> Option<LoadState> {
     app.window_loads().tabs[tab].views[slot].state
 }
 
@@ -359,6 +359,7 @@ fn only_picks_a_loaded_comment_once_and_explicit_frame_and_marker_win() {
                 select: Some("N".into()),
                 comments: true,
                 pick_comment: Some(2),
+                ..Default::default()
             },
         )]),
     );
@@ -372,7 +373,7 @@ fn only_picks_a_loaded_comment_once_and_explicit_frame_and_marker_win() {
         1.0,
         0.0,
     ));
-    app.apply_startup_views(0.0);
+    app.apply_startup_views(&ctx, 0.0);
     assert_eq!(launch_state(&app, 0, 0), Some(LoadState::Loading));
     assert_eq!(app.views[0].picked, None);
 
@@ -380,14 +381,14 @@ fn only_picks_a_loaded_comment_once_and_explicit_frame_and_marker_win() {
     // This test consumes the comments without requesting a writable ID pool.
     loaded.target = Err("fixture".into());
     app.views[0].comments.take_load(loaded);
-    app.apply_startup_views(0.0);
+    app.apply_startup_views(&ctx, 0.0);
     assert_eq!(launch_state(&app, 0, 0), Some(LoadState::Ready));
     let view = &mut app.views[0];
     assert_eq!(view.picked, Some(2));
     assert_eq!(view.pb.frame, 6);
     assert_eq!(view.selected, BTreeSet::from([1]));
     view.pb.set_frame(7, 0.0);
-    app.apply_startup_views(0.0);
+    app.apply_startup_views(&ctx, 0.0);
     assert_eq!(app.views[0].pb.frame, 7);
 }
 
@@ -422,6 +423,7 @@ fn only_stages_hidden_tabs_and_applies_their_startup_state_without_switching() {
                     select: Some("N".into()),
                     pick_comment: Some(2),
                     comments: true,
+                    ..Default::default()
                 },
             ),
             startup_tab("마지막", &files[1..], StartupView::default()),

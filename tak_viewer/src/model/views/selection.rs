@@ -66,6 +66,17 @@ pub struct Selection {
 /// A frame range of a view's band strip (`View::range`).
 pub type Range = Option<(i64, i64)>;
 
+/// What the fit that waits for the 3D size frames (`View::fit_pending`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FitTo {
+    #[default]
+    Take,
+    /// The selected markers at the current frame.
+    Selected,
+    /// The selected markers with the connected markers around them (`View::segment_bounds`).
+    Segment,
+}
+
 /// Where a file was being viewed. Saved with the settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spot {
@@ -540,7 +551,55 @@ impl View {
     /// Shift+F, done when the view is drawn next. Without marker positions there is nothing to
     /// fit, and a view turned by hand must not count as an untouched one.
     pub fn fit_all(&mut self) {
-        if self.data.as_ref().is_some_and(|d| d.is_preview() || d.bounds.is_some()) { self.fit_pending = true; }
+        if self.data.as_ref().is_some_and(|d| d.is_preview() || d.bounds.is_some()) { self.request_fit(FitTo::Take); }
+    }
+
+    /// Fit once the 3D size is known, when the view is drawn next. A hidden tab keeps it.
+    pub fn request_fit(&mut self, to: FitTo) {
+        self.fit_pending = true;
+        self.fit_to = to;
+    }
+
+    fn bounds_of(&self, markers: impl IntoIterator<Item = usize>) -> Option<(Vec3, Vec3)> {
+        let data = self.data.as_ref()?;
+        let mut positions = markers.into_iter().filter_map(|index| data.markers.get(index)?.position(self.pb.frame));
+        let first = positions.next()?;
+        Some(positions.fold((first, first), |(lo, hi), point| (
+            v3(lo.x.min(point.x), lo.y.min(point.y), lo.z.min(point.z)),
+            v3(hi.x.max(point.x), hi.y.max(point.y), hi.z.max(point.z)),
+        )))
+    }
+
+    /// Box of the selected points at the current frame.
+    pub(crate) fn selected_bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.bounds_of(self.selected.iter().copied())
+    }
+
+    /// Box of the selected markers and the markers joined to them by sticks at the current frame,
+    /// with room around it. One marker alone would fill the picture without telling what it
+    /// belongs to. A marker that is missing here still leads to its neighbors. None: no marker of
+    /// the group is at this frame.
+    pub(crate) fn segment_bounds(&self) -> Option<(Vec3, Vec3)> {
+        /// Diagonal in meters, about a foot with its shank. Smaller groups take in more neighbors.
+        const SEGMENT: f32 = 0.45;
+        const ROOM: f32 = 0.15;
+        let data = self.data.as_ref()?;
+        let mut group = self.selected.clone();
+        let mut bounds;
+        loop {
+            let joined: Vec<usize> = data.sticks.iter().flat_map(|stick| {
+                let meets = |end: &[usize]| end.iter().any(|index| group.contains(index));
+                let (a, b) = (meets(&stick.a), meets(&stick.b));
+                let other = if a == b { &[][..] } else if a { &stick.b } else { &stick.a };
+                other.iter().copied()
+            }).collect();
+            let grown = !joined.is_empty();
+            group.extend(joined);
+            bounds = self.bounds_of(group.iter().copied());
+            if !grown || bounds.is_some_and(|(lo, hi)| (hi - lo).length() >= SEGMENT) { break; }
+        }
+        let room = v3(ROOM, ROOM, ROOM);
+        bounds.map(|(lo, hi)| (lo - room, hi + room))
     }
 
     /// Fit all selected points visible at the current frame.
@@ -550,16 +609,9 @@ impl View {
 
     pub(crate) fn try_focus_selected(&mut self) -> bool {
         if self.has_overlays() && !self.shown[0] { return false; }
-        let Some(data) = &self.data else { return false };
-        let mut positions = self.selected.iter().filter_map(|&index| {
-            data.markers.get(index)?.position(self.pb.frame)
-        });
-        let Some(first) = positions.next() else { return false };
-        let (mut lo, mut hi) = (first, first);
-        for point in positions {
-            lo = v3(lo.x.min(point.x), lo.y.min(point.y), lo.z.min(point.z));
-            hi = v3(hi.x.max(point.x), hi.y.max(point.y), hi.z.max(point.z));
-        }
+        let Some((lo, hi)) = self.selected_bounds() else { return false };
+        // Not drawn yet: the first fit replaces this camera, so it has to frame the same markers.
+        if self.fit_pending { self.fit_to = FitTo::Selected; }
         let aspect = if self.scene_rect.is_positive() {
             self.scene_rect.width() / self.scene_rect.height().max(1.0)
         } else { 1.0 };

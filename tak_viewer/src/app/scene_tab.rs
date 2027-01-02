@@ -2,6 +2,7 @@
 use super::*;
 use crate::ui::playback::CommentBar;
 use crate::model::action_source::{ActionSource, By, Via, unknown_source};
+use crate::model::views::FitTo;
 
 // During a paused right drag only one scene changes. Keep the rest of the paint
 // lists, including shapes in front of that scene (tags, graphs, and selection border).
@@ -149,8 +150,19 @@ impl TakViewerApp {
         let mut camera_source = None;
         let v = &mut self.views[slot];
         if v.fit_pending {
+            let fit_to = std::mem::take(&mut v.fit_to);
             if let Some((lo, hi)) = v.data.as_ref().and_then(|d| d.bounds) {
-                v.cam.frame_box(v3(lo.x, 0.0_f32.min(lo.y), lo.z), hi, rect.width() / rect.height().max(1.0));
+                let aspect = rect.width() / rect.height().max(1.0);
+                // The whole take sets the side to look from. A closer fit moves in from there.
+                v.cam.frame_box(v3(lo.x, 0.0_f32.min(lo.y), lo.z), hi, aspect);
+                let closer = match fit_to {
+                    FitTo::Take => None,
+                    FitTo::Selected => v.selected_bounds(),
+                    FitTo::Segment => v.segment_bounds().or_else(|| {
+                        capture::fit_bounds(v.data.as_deref()?, v.pb.frame, Fit::Frame, &[])
+                    }),
+                };
+                if let Some((lo, hi)) = closer { v.cam.fit_box(lo, hi, aspect); }
                 if self.action_log.on() {
                     let source = v.fit_source.as_ref().map_or_else(ActionSource::program, |ticket| self.action_log.result_source(ticket));
                     self.action_log.emit(source, "fit_view", "Framed view",

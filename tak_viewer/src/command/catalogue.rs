@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const TABLE: &str = include_str!("../../../docs/cli-coverage.csv");
 const OUTPUTS: &str = include_str!("../../../docs/cli-outputs.md");
+pub(super) const WINDOW_GUIDE: &str = include_str!("../../../docs/agent-windows.md");
 
 // One record per line. Quoted cells may contain commas and doubled quotes.
 pub(super) fn cells(line: &str) -> Vec<String> {
@@ -116,6 +117,7 @@ fn option(cmd: &str, name: &str) -> Value {
         | "--view" | "--trail" | "--top" | "--pick-comment" => ("integer","N"),
         "--range" if cmd == "--send" => ("integer pair","FIRST LAST"),
         "--range" | "--working-range" => ("range","A-B"),
+        "--span" => ("range or word","A-B|all"),
         "--from" | "--edit" | "--save-as" | "--open" | "--overlay" | "--out" | "--dir" | "--out-dir"
         | "--static" | "--ssh-path" | "--screenshot" => ("path","path"),
         "--set" => ("string","NAME=VALUE (see controls)"),
@@ -203,6 +205,7 @@ fn option(cmd: &str, name: &str) -> Value {
             "remote only, use --ssh-open and --ssh-path instead of local file",
         ("--bench-edit","--inject-at") => "requires --markers and --inject",
         ("--only","--name") => "after --tab",
+        ("--only","--span") => "required for every tab, before the first --tab for all of them",
         ("--ssh-test-progress","--ssh-platform"|"--ssh-python") =>
             "both required, folder tak_viewer_agent_test_* directly under platform root",
         ("--send","--discard") => "close, exit or supported setting",
@@ -377,6 +380,7 @@ fn request_details(name: &str, entry: &mut Value) {
                 {"task":"emg","command":"--settings set emg --from row.json","request":emg}]);
             entry["groups"]["layout"]["save"] = json!("Copy result from get start with key graph. Match name to key. Saving pins the shape (chosen=true).");
         }
+        "--only" => entry["guide"] = json!(WINDOW_GUIDE),
         "--edit-recording" => {
             entry["retry"] = json!("Wait for recording to end. Read the recording again. Check clips, repeat --dry-run and verify output_ms. Only then replace --dry-run with --if-edit and the preview token.");
             entry["request_examples"] = json!([{"task":"recording",
@@ -505,7 +509,7 @@ pub(crate) fn query(usage: &str, args: &[String]) -> Result<Value, String> {
         let example = match name {
             "open" => "tak_viewer example.takm",
             "--send" => "tak_viewer --send 1234 --state",
-            "--only" => "tak_viewer --only example.takm",
+            "--only" => "tak_viewer --only --span 100-200 example.takm",
             "--settings" => "tak_viewer --settings list order",
             "--to-takm" => "tak_viewer --to-takm example.c3d --out-dir output --verify",
             "--screenshot" => "tak_viewer --headless --screenshot shot.png example.takm",

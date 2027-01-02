@@ -75,6 +75,7 @@ mod scene_modes;
 mod scene_selection;
 mod settings;
 mod small_windows;
+mod span_launch;
 mod shortcut_fields;
 mod shortcut_files;
 mod shortcut_routes;

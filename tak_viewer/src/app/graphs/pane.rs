@@ -299,12 +299,16 @@ fn playback_flow(pb: &tak_core::playback::Playback) -> crate::ui::graph::Flow {
 pub(in crate::app) fn fit_graph(view: &mut View, ctx: &egui::Context, whole: bool) {
     let Some(data) = &view.data else { return };
     let range = if whole { Some((data.start_frame, data.end_frame)) } else { view.range };
-    if let Some(range) = range {
-        tracks::set_zoom(ctx, view.file_id, range, data);
-        view.pb.set_working_range(range.0, range.1, ctx.input(|input| input.time));
-        view.graph.reset_zoom();
-        ctx.request_repaint();
-    }
+    if let Some(range) = range { fit_graph_range(view, ctx, range); }
+}
+
+/// GRAPH time and the green working range take these frames.
+pub(in crate::app) fn fit_graph_range(view: &mut View, ctx: &egui::Context, range: (i64, i64)) {
+    let Some(data) = &view.data else { return };
+    tracks::set_zoom(ctx, view.file_id, range, data);
+    view.pb.set_working_range(range.0, range.1, ctx.input(|input| input.time));
+    view.graph.reset_zoom();
+    ctx.request_repaint();
 }
 
 impl crate::app::Settings {

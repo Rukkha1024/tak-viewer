@@ -1,5 +1,14 @@
 # 변경 사항
 
+## v0.161.0 — 2027-01-02
+
+- Agents open a window on the frames to judge with one command. `--only` now needs `--span A-B` or `--span all` for every tab, and `span` in `tabs.json`. Without it the command stops before a window opens.
+- A span tab opens paused in the middle, at 0.5x, with the span in yellow. The green range and GRAPH show 100 more frames on each side. The camera is close to the selected markers and the markers joined to them, also in tabs you have not opened yet. Names, trails, body and measurements are off, sticks are on.
+- A span outside the take is never cut to fit. The tab shows the whole take and `--list-windows --wait` ends with the reason.
+- `--commands only` prints a short guide for opening a window for someone.
+- `--set fit=selection` sent before the first picture of a tab is kept.
+- Windows you open yourself and your saved settings stay as they were.
+
 ## v0.160.1 — 2026-12-31
 
 - The body is sharp and smooth from the first moment you play or turn, on Windows with a graphics card. Before, a viewer on a busy computer could show rough edges, or a blurred body with a much simpler shape, for seconds or until you closed the window.

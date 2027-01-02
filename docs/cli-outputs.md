@@ -8,7 +8,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 
 | Output | Shape | Schema | Exit |
 |---|---|---|---|
-| `--commands [NAME ...]` | JSON producer, schema, defaults, commands. No names → index (name, purpose, effects, needs_window, details). Names → full entries (syntax, options, effects, systems, output, exit_codes, example, rows). Edit, recording edit and settings add request_examples with task, command, request and optional requires. `all` → every entry, controls, edit_example, help | 1 | 0 success, 2 unknown name or mixed all |
+| `--commands [NAME ...]` | JSON producer, schema, defaults, commands. No names → index (name, purpose, effects, needs_window, details). Names → full entries (syntax, options, effects, systems, output, exit_codes, example, rows). `only` adds `guide`, the Markdown text of [agent-windows.md](agent-windows.md). Edit, recording edit and settings add request_examples with task, command, request and optional requires. `all` → every entry, controls, edit_example, help | 1 | 0 success, 2 unknown name or mixed all |
 | `--headless --save-c3d` | Fresh OUT.c3d only. JSON object with producer, schema, dry_run, output, frames, markers | 1 | 0 saved or previewed, 1 read/write failure, 2 arguments |
 | `--help`, `--version` | Help text or one version line to stdout | — | 0 |
 | `--settings` | JSON producer, schema, group, op, saved and result. Changes return result.old and result.value. Requests | 1 | 0 success, 1 file or window conflict, 2 request |
@@ -53,7 +53,7 @@ Syntax → [Agent commands](../tak_viewer/README.md#agent-commands).
 | `--convert-folder` | `dry_run` and `items` with source, output, `imported` and `dropped` CSV row counts (zero on skip or failure), nullable error and status `would_convert`, `converted`, `skipped` or `failed` | 1 | 0 complete including skips, 1 dropped rows, folder or file failure, 2 arguments |
 | `--headless --export-c3d-batch` | `items` with `origin: disk`, source, output, status `planned` or `saved` and counts (frames, markers, plates, analog_channels), or `failed` and error | 1 | 0 complete, 1 any file failure, 2 arguments |
 | `--list-windows` | PID-sorted array, optional envelope. `--wait` prints one unwrapped window object | 1 in envelope | List: 0 listed, 1 I/O failure, 2 bad args or settings root. Wait: 0 ready, 1 file failure/timeout/I/O, 2 absent PID or bad args/settings root |
-| `--only` | Decimal PID line when the window initializes | — | 0 normal close, 1 file/registration failure, 2 arguments or Session 0 |
+| `--only` | Decimal PID line when the window initializes | — | 0 normal close, 1 file/registration failure, 2 arguments (also a tab without a span) or Session 0 |
 | `--dump-device-signal` | Signal object in requested file | Unversioned | 0 exported, 1 error (including arguments) |
 | `--bench` | Timing text and optional `bench-trace-json:` line | Trace 1 | 0 done, 1 failure, 2 arguments |
 | `--bench-value-zoom`, `--bench-time-zoom`, `--bench-pan`, `--bench-paging` | Gesture timing and final extent text, per lane a `PRESENT cell= lane= whole= exact= part= none=` line (share of frames with the curve in all, part or none of the view), `MEMORY pictures_peak_mb= process_peak_mb=` (process 0 on Windows), optional `bench-trace-json:` line and settled PNG | Trace 1 | 0 done, 1 failure, 2 arguments |
@@ -457,7 +457,7 @@ Camera pivot includes active follow. Display includes `pick_ids`, `hidden_ids` a
 | View `state`, `error`, `markers_ms` | Omitted | Omitted when unavailable. State = `loading`, `ready`, `failed`. Failed view carries reason. Marker time is ms from that view's open start |
 | `first_tab_draw_ms` | Omitted | Present after the first marker frame. Milliseconds from app build start, excluding OS/GPU presentation |
 
-Ready means primary marker data and startup controls applied, and requested overlay markers installed. Deferred analog is outside this wait. Timeout or file failure uses the same object shape. A failed primary or overlay makes wait exit 1.
+Ready means primary marker data and startup controls applied, and requested overlay markers installed. Deferred analog is outside this wait. Timeout or file failure uses the same object shape. A failed primary or overlay makes wait exit 1. So does a span outside the take: the view is open on the whole take, `state` is `failed` and `error` names the span and the take's frames.
 
 ## Diagnostic outputs
 

@@ -1,6 +1,15 @@
 use super::*;
 use tak_core::test_support::args;
 
+/// A command line that shows whole takes, so that each test checks its own rule.
+fn spanned(values: &[&str]) -> Vec<String> {
+    let mut all = args(values);
+    if all[0] == "--only" && all.get(1).is_none_or(|next| next != "--from") {
+        all.splice(1..1, args(&["--span", "all"]));
+    }
+    all
+}
+
 #[test]
 fn v2c_12_old_window_command_still_selects_unique_names_only() {
     let tabs = only(&["--only", "--select", "Heel,Toe", "walk.takm"]);
@@ -14,11 +23,11 @@ fn v2c_12_old_window_command_still_selects_unique_names_only() {
 
 #[test]
 fn c3d_primary_and_overlay_accept_view_options_but_not_comment_selection() {
-    let Some(Command::Only(tabs)) = parse(&args(&["--only", "--frame", "7", "a.C3D",
+    let Some(Command::Only(tabs)) = parse(&spanned(&["--only", "--frame", "7", "a.C3D",
         "--overlay", "b.c3d"])).unwrap() else { panic!("only") };
     assert_eq!(tabs[0].frame, Some(7));
     assert_eq!(tabs[0].overlays[0], PathBuf::from("b.c3d"));
-    assert!(parse(&args(&["--only", "--pick-comment", "1", "a.c3d"])).err().unwrap().contains("C3D"));
+    assert!(parse(&spanned(&["--only", "--pick-comment", "1", "a.c3d"])).err().unwrap().contains("C3D"));
 }
 
 #[test]
@@ -37,7 +46,7 @@ fn parses_only_options_and_four_files_in_order() {
         "c.tak",
         "d.tak",
     ];
-    let Some(Command::Only(tabs)) = parse(&args(&values)).unwrap() else {
+    let Some(Command::Only(tabs)) = parse(&spanned(&values)).unwrap() else {
         panic!("only")
     };
     assert_eq!(
@@ -73,12 +82,12 @@ fn rejects_bad_window_arguments() {
         vec!["--only", "a.tak", "--pick-comment", "-1"],
         vec!["--list-windows", "a.tak"],
     ] {
-        assert!(parse(&args(&values)).is_err(), "{values:?}");
+        assert!(parse(&spanned(&values)).is_err(), "{values:?}");
     }
 }
 
 fn only(values: &[&str]) -> Vec<TabSpec> {
-    let Some(Command::Only(tabs)) = parse(&args(values)).unwrap() else {
+    let Some(Command::Only(tabs)) = parse(&spanned(values)).unwrap() else {
         panic!("only")
     };
     tabs
@@ -112,7 +121,7 @@ fn only_refuses_overlay_counts_and_missing_primaries() {
         (vec!["--only", "a.tak", "--overlay", "b.tak", "--overlay", "c.tak", "--overlay", "d.tak"], "두 개"),
         (vec!["--only", "a.tak", "--overlay", "--comments"], "값"),
     ] {
-        assert!(parse(&args(&values)).err().unwrap().contains(reason), "{values:?}");
+        assert!(parse(&spanned(&values)).err().unwrap().contains(reason), "{values:?}");
     }
 }
 
@@ -125,6 +134,7 @@ fn only_refuses_repeated_overlay_sources_per_view() {
     let resolve = |overlays| resolve_tabs(validate_tabs(vec![TabSpec {
         files: vec![primary.clone()],
         overlays,
+        span: Some(Span::All),
         ..Default::default()
     }]).unwrap());
     assert_eq!(resolve(vec![overlay.clone()]).unwrap()[0].overlays[0].path, overlay);
@@ -214,9 +224,9 @@ fn reads_manifest_relative_to_its_folder_and_checks_schema() {
     std::fs::write(
         &manifest,
         r#"[
-            {"name":"비교", "files":["한 글.tak"], "overlays":["another.takm"], "frame":-7,"select":"A,B",
+            {"name":"비교", "span":"all", "files":["한 글.tak"], "overlays":["another.takm"], "frame":-7,"select":"A,B",
              "comments":true,"pick_comment":3},
-            {"files":["./한 글.tak"]}
+            {"files":["./한 글.tak"], "span":"12-40"}
         ]"#,
     )
     .unwrap();
@@ -228,17 +238,23 @@ fn reads_manifest_relative_to_its_folder_and_checks_schema() {
     assert!(tabs[1].overlays.is_empty());
     assert_eq!(tabs[0].files[0].identity, tabs[1].files[0].identity);
     assert_eq!(tabs[0].options.frame, Some(-7));
+    assert_eq!([tabs[0].options.span, tabs[1].options.span], [Span::All, Span::Frames(12, 40)]);
     assert_eq!(tabs[0].options.select.as_deref(), Some("A,B"));
     assert!(tabs[0].options.comments);
     assert_eq!(tabs[0].options.pick_comment, Some(3));
     for invalid in [
         "{}",
         "[]",
-        r#"[{"files":[]}]"#,
-        r#"[{"file":["a.tak"]}]"#,
-        r#"[{"files":["a.tak"],"frames":2}]"#,
-        r#"[{"files":["a.tak"],"select":"A,,B"}]"#,
-        r#"[{"name":"A","files":["a.tak"]},{"name":"A","files":["b.tak"]}]"#,
+        r#"[{"files":[],"span":"all"}]"#,
+        r#"[{"file":["a.tak"],"span":"all"}]"#,
+        r#"[{"files":["a.tak"],"span":"all","frames":2}]"#,
+        r#"[{"files":["a.tak"],"span":"all","select":"A,,B"}]"#,
+        r#"[{"name":"A","files":["a.tak"],"span":"all"},{"name":"A","files":["b.tak"],"span":"all"}]"#,
+        r#"[{"files":["a.tak"]}]"#,
+        r#"[{"files":["a.tak"],"span":"all"},{"files":["b.tak"]}]"#,
+        r#"[{"files":["a.tak"],"span":"40-12"}]"#,
+        r#"[{"files":["a.tak"],"span":12}]"#,
+        r#"[{"files":["a.tak"],"span":[12,40]}]"#,
     ] {
         std::fs::write(&manifest, invalid).unwrap();
         assert!(
@@ -266,7 +282,7 @@ fn rejects_mixed_groups_and_wait_errors() {
         vec!["--list-windows", "--timeout", "4"],
         vec!["--list-windows", "--wait", "5", "a.tak"],
     ] {
-        assert!(parse(&args(&bad)).is_err(), "{bad:?}");
+        assert!(parse(&spanned(&bad)).is_err(), "{bad:?}");
     }
     for (extra, seconds) in [(vec![], 120), (vec!["--timeout", "0"], 0)] {
         let values = [vec!["--list-windows", "--wait", "31"], extra].concat();
@@ -294,6 +310,7 @@ fn resolves_files_and_caps_distinct_sources_across_tab_groups() {
                 .chunks(MAX_VIEWS)
                 .map(|files| TabSpec {
                     files: files.to_vec(),
+                    span: Some(Span::All),
                     ..Default::default()
                 })
                 .collect(),
@@ -317,4 +334,92 @@ fn resolves_files_and_caps_distinct_sources_across_tab_groups() {
     let folder = dir.join("folder.tak");
     std::fs::create_dir(&folder).unwrap();
     assert_eq!(resolve_tabs(groups(&[folder])).unwrap_err().0, 1);
+}
+
+#[test]
+fn every_tab_needs_a_span() {
+    for (values, tab) in [
+        (vec!["--only", "a.takm"], "tab1"),
+        (vec!["--only", "--frame", "5", "--select", "A", "a.takm", "b.takm"], "tab1"),
+        (vec!["--only", "--tab", "--span", "3-9", "a.takm", "--tab", "--name", "Heel", "b.takm"], "Heel"),
+        // A span inside a tab belongs to that tab only.
+        (vec!["--only", "a.takm", "--tab", "--span", "all", "b.takm"], "tab1"),
+    ] {
+        let why = parse(&args(&values)).err().unwrap();
+        assert!(why.contains("--span A-B") && why.contains("--span all") && why.contains(tab), "{values:?} {why}");
+    }
+    let Some(Command::Only(tabs)) = parse(&args(&["--only", "--span", "3-9", "a.takm",
+        "--tab", "b.takm", "--tab", "--span", "all", "c.takm", "--tab", "--span", "7-7", "d.takm"])).unwrap()
+        else { panic!("only") };
+    assert_eq!(tabs.iter().map(|tab| tab.span.unwrap()).collect::<Vec<_>>(),
+        [Span::Frames(3, 9), Span::Frames(3, 9), Span::All, Span::Frames(7, 7)]);
+}
+
+#[test]
+fn reversed_and_malformed_spans_are_refused() {
+    for span in ["20-10", "10", "10-", "-10", "a-b", "10:20", "10-20-30", "All", "working"] {
+        let why = parse(&args(&["--only", "--span", span, "a.takm"])).err().unwrap();
+        assert!(why.contains("--span") && why.contains(span), "{span} {why}");
+    }
+    assert!(parse(&args(&["--only", "a.takm", "--span"])).is_err());
+}
+
+/// Markers A and B on frames 0 to 999.
+fn long_view() -> View {
+    let mut take = crate::model::views::sample_take("walk.takm", &["A", "B"]);
+    take.end_frame = 999;
+    for (k, track) in take.trajectories.iter_mut().enumerate() {
+        track.frames = (0..1000).collect();
+        track.xyz = (0..1000).map(|f| [k as f32 * 0.1, 1.0, f as f32 * 0.001]).collect();
+    }
+    let mut view = View::default();
+    let (_, rx) = std::sync::mpsc::channel();
+    view.show(tak_core::view_data::ViewData::build(take), rx, 1, 1.5, 0.);
+    view
+}
+
+#[test]
+fn a_span_opens_paused_at_its_middle_with_100_frames_around_it() {
+    for ((first, last), middle, around) in [
+        ((400, 500), 450, (300, 600)),
+        ((401, 500), 450, (301, 600)),
+        ((20, 40), 30, (0, 140)),
+        ((980, 990), 985, (880, 999)),
+        ((0, 999), 499, (0, 999)),
+        ((7, 7), 7, (0, 107)),
+    ] {
+        let mut view = long_view();
+        view.pb.play(0.);
+        let options = StartupView { span: Span::Frames(first, last), select: Some("B".into()), ..Default::default() };
+        assert_eq!(options.apply(&mut view, 0.), Ok(Some(around)));
+        assert_eq!(view.range, Some((first, last)), "yellow is the span itself");
+        assert_eq!((view.pb.frame, view.pb.playing, view.pb.speed), (middle, false, 0.5));
+        assert_eq!(view.selected_names(), ["B"]);
+    }
+    let mut view = long_view();
+    let options = StartupView { span: Span::Frames(400, 500), frame: Some(410), ..Default::default() };
+    options.apply(&mut view, 0.).unwrap();
+    assert_eq!((view.pb.frame, view.range), (410, Some((400, 500))), "a frame given by name wins");
+}
+
+#[test]
+fn all_leaves_range_speed_and_camera_alone() {
+    let mut view = long_view();
+    let before = view.cam;
+    let options = StartupView { frame: Some(12), select: Some("A".into()), ..Default::default() };
+    assert_eq!(options.apply(&mut view, 0.), Ok(None));
+    assert_eq!((view.pb.frame, view.range, view.pb.speed), (12, None, 1.5));
+    assert_eq!((view.pb.working_range(), view.cam, view.fit_to), ((0, 999), before, crate::model::views::FitTo::Take));
+}
+
+#[test]
+fn a_span_outside_the_take_says_so_and_narrows_nothing() {
+    for (first, last) in [(990, 1010), (1000, 1100), (5000, 5001)] {
+        let mut view = long_view();
+        let options = StartupView { span: Span::Frames(first, last), select: Some("B".into()), ..Default::default() };
+        let why = options.apply(&mut view, 0.).unwrap_err();
+        assert!(why.contains(&format!("{first}-{last}")) && why.contains("0~999"), "{why}");
+        assert_eq!((view.range, view.pb.working_range(), view.pb.frame, view.pb.speed), (None, (0, 999), 0, 1.5));
+        assert_eq!(view.selected_names(), ["B"]);
+    }
 }

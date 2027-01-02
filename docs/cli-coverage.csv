@@ -49,11 +49,11 @@ A42,Check for a new version,tak_viewer --check-update --json,full,Check the same
 A43,Install update,tak_viewer --install-update --dry-run --json,partial,pending: Preview only. The command cannot rule out running copies across folders during replacement. Install from Help.,tak_viewer::platform::update.Build|tak_viewer::platform::update.Decline
 A44,Restart into installed version,"",gap,user: The user chooses when to leave the current session. Installation never restarts a window.,tak_viewer::platform::update.Restart|tak_viewer::platform::update.Later
 A45,List remote comments,tak_viewer --list-comments --ssh-open ALIAS --ssh-path FILE,full,Return live rows including markers and types.,manual
-B01,"Open a take in a window (dialog, path, recent, drop)",tak_viewer --only FILE,full,Starts a fresh window and prints its PID. Recent marker identities belong to normal window settings. Isolated commands skip that history and --select skips ambiguous names.,WsAction.EnterPath|Key.Open File|Key.Open by Path|Menu.Open File…|Menu.Open by Path…|Menu.Recent Files|WindowCommand.Only|Direct.small_windows.Enter
+B01,"Open a take in a window (dialog, path, recent, drop)",tak_viewer --only --span all FILE,full,Starts a fresh window and prints its PID. Every tab needs a span. Recent marker identities belong to normal window settings. Isolated commands skip that history and --select skips ambiguous names.,WsAction.EnterPath|Key.Open File|Key.Open by Path|Menu.Open File…|Menu.Open by Path…|Menu.Recent Files|WindowCommand.Only|Direct.small_windows.Enter
 B02,Open or replace a file in a window that is already open,tak_viewer --send PID --open FILE,full,Open local take in active view.,WsAction.Open|Explorer.Open
-B03,Show 2-4 takes side by side,tak_viewer --only FILE FILE2 FILE3 FILE4,full,New window only.,WsAction.OpenSide|Explorer.Beside|Key.Open Beside|Menu.Open Beside…
-B04,Open several layout tabs with names,tak_viewer --only --tab --name FIRST FILE --tab --name SECOND FILE2,full,New window only.,manual
-B05,"Lay one or two takes over a view (menu, picked view tags)",tak_viewer --only FILE --overlay FILE2 --overlay FILE3,full,New window only. Overlay files go to views in order.,WsAction.Overlay|Explorer.Overlay|Menu.VIEW_OVERLAY_MENU
+B03,Show 2-4 takes side by side,tak_viewer --only --span all FILE FILE2 FILE3 FILE4,full,New window only.,WsAction.OpenSide|Explorer.Beside|Key.Open Beside|Menu.Open Beside…
+B04,Open several layout tabs with names,tak_viewer --only --span A-B --tab --name FIRST FILE --tab --name SECOND FILE2,full,New window only.,manual
+B05,"Lay one or two takes over a view (menu, picked view tags)",tak_viewer --only --span A-B FILE --overlay FILE2 --overlay FILE3,full,New window only. Overlay files go to views in order.,WsAction.Overlay|Explorer.Overlay|Menu.VIEW_OVERLAY_MENU
 B06,"Next / previous take in the folder (PageDown, PageUp)",tak_viewer --send PID --next,full,Use --previous for reverse Explorer order.,Key.Next File|Key.Previous File
 B07,Drag a file onto a view,"",gesture,pointer: Mouse equivalent of opening a file. Preview only draws the drop target.,manual
 B08,List open windows with their tabs and files (OPEN EDITORS),tak_viewer --list-windows --envelope,full,Lists PID and tabs with files and overlays. Use --send PID --state for active view details.,WindowCommand.List
@@ -74,7 +74,8 @@ B23,"Selected Marker / Marker Info: kind, UID, slot, gaps, XYZ at a frame",tak_v
 B24,Gap list of chosen markers,"tak_viewer --summary FILE --markers A,B --json",full,All ranges when --markers is given. Otherwise the worst --top.,manual
 B25,How many markers are missing over time (red timeline heat),tak_viewer --numbers FILE,full,Missing counts per frame across the take.,manual
 B26,Distance of two / angle of three selected markers,"tak_viewer --numbers FILE --distance A,B --angle A,B,C",full,Scene measurements per frame.,manual
-B27,Go to a frame when opening,tak_viewer --only --frame F FILE,full,Out-of-range frames are clamped. Requires window launch mode.,manual
+B27,Go to a frame when opening,tak_viewer --only --span all --frame F FILE,full,Out-of-range frames are clamped. Requires window launch mode.,manual
+B27a,Open a window on the frames to judge,"tak_viewer --only --span A-B --select A,B FILE",full,"Yellow is the span. Green and GRAPH add 100 frames on each side. Paused in the middle at half speed, camera close on the selection. A span outside the take fails the wait and shows the whole take.",manual
 B28,"Go to or step a frame in an open window (keys, ruler, frame box, graph click)",tak_viewer --send PID --frame F,full,Absolute frame in --only windows. For a step read --state first and add the offset. Playback continues.,tak_viewer::ui::panels.GotoFrame|Key.Next Frame|Key.Previous Frame|Key.Next 10 Frames|Key.Previous 10 Frames|Key.First Frame|Key.Last Frame|MotionKind.Scrub|MotionKind.Step|Direct.frame_field.Escape
 B29,Play / pause,tak_viewer --send PID --set playing=on,full,"",Key.Play or Stop|MotionKind.Playback
 B30,Playback speed 0.1x-8x,tak_viewer --send PID --set speed=2,full,Live speed with --send PID --set speed=2.,manual
@@ -82,12 +83,12 @@ B31,Play in reverse,tak_viewer --send PID --set reverse=on,full,"",manual
 B32,Working range (green),"tak_viewer --send PID --set working-range=10,30",full,"",Key.Set Work Start|Key.Set Work End|Key.Reset Work Range|Direct.owns_escape.Escape|Direct.field.Escape
 B33,"Edit range (yellow): V, B, Shift+V, Shift+B, drag",tak_viewer --send PID --range A B,full,Inclusive yellow range in --only windows. Use --clear-range to clear.,Key.Set Edit Start|Key.Set Edit End|Key.Clear Edit Range|Key.Select Full Edit Range
 B34,"Jump to the next / previous gap of the selection (Z, Shift+Z)",tak_viewer --send PID --set gap=next,full,"",Key.Next Gap|Key.Previous Gap
-B35,Select markers by name when opening,"tak_viewer --only --select A,B FILE",full,Unknown names are skipped without a message.,manual
+B35,Select markers by name when opening,"tak_viewer --only --span all --select A,B FILE",full,Unknown names are skipped without a message.,manual
 B36,"Change the selection in an open window (click, Ctrl, Shift, box, list, Esc)","tak_viewer --send PID --select A,B",full,Use uid:HEX in --only for duplicate names. Bare numbers remain names. Read selected_uids. Also works in cell settings and live edits. Empty selection clears.,LabelingAction.SelectLabel|LabelingAction.SelectUnlabeled|LabelingAction.SelectTracks|Key.Clear or Cancel
 B37,Select every visible marker (Ctrl+A in 3D),tak_viewer --send PID --set select=visible,full,"",Key.Select All
 B38,"View direction: perspective, front, back, left, right, top, bottom",tak_viewer --send PID --set preset=top,full,"",Camera.Perspective|Camera.Front|Camera.Back|Camera.Left|Camera.Right|Camera.Top|Camera.Bottom|Menu.View Direction
 B39,"Free turn, move and zoom","tak_viewer --send PID --set orbit=10,20",full,"Live --send PID --set orbit=10,20 or pan by pixel deltas. Zoom by scroll points.",MotionKind.Camera
-B40,"Fit the 3D view to all, to this frame or to the selection",tak_viewer --headless --capture FILE --fit selected --select NAME --out DIR,full,Live --send PID --set fit=frame or fit all or selection.,LabelingAction.FrameSelected|Menu.Fit View
+B40,"Fit the 3D view to all, to this frame or to the selection",tak_viewer --headless --capture FILE --fit selected --select NAME --out DIR,full,Live --send PID --set fit=frame or fit all or selection. A selection fit sent before the first picture is kept.,LabelingAction.FrameSelected|Menu.Fit View
 B41,Follow the selected marker (G),tak_viewer --send PID --set follow=on,full,"",Key.Follow Selected|Menu.Follow Selected
 B42,Marker names on / off (L),tak_viewer --send PID --set names=on,full,"",Key.Show Marker Names|Menu.Marker Names
 B43,Marker trails,tak_viewer --send PID --set history=on,full,Live view uses a fixed 250-frame trail for up to eight selected markers.,Menu.Marker Trails
@@ -97,7 +98,7 @@ B44b,Show Force plates settings,tak_viewer --headless --screenshot out.png --pla
 B45,Centre of mass ball,tak_viewer --send PID --set com=on,full,Use --numbers --display-com for coordinates.,Menu.Center of Mass
 B46,"Hide or show file 1, 2, 3 of an overlay","tak_viewer --send PID --set shown=2,off",full,"",EditorAction.ToggleShown|Key.Show or Hide Take|Key.Show or Hide File 2|Key.Show or Hide File 3
 B47,"Compare takes in numbers: moved points, label changes, slots",tak_viewer --check FILE FILE2 --out DIR,full,Command only. The GUI shows the difference as overlay rings and dashed curves.,manual
-B48,See takes laid over each other in 3D and in graphs,tak_viewer --only FILE --overlay FILE2,full,Put second take in the same view.,manual
+B48,See takes laid over each other in 3D and in graphs,tak_viewer --only --span A-B FILE --overlay FILE2,full,Put second take in the same view.,manual
 B49,Marker X/Y/Z curve values over the take,"tak_viewer --numbers FILE --markers A,B",full,Streams positions across the whole take.,manual
 B50,"Graph arrangement: rows x columns, which cells, enlarge, list",tak_viewer --send PID --set graph=joints,full,"Use graph=joints or swap=1,2 or lanes=1,Fx,Fz or cell=1,cop:floor or cop=1,time in isolated windows. Existing grid and cell controls still apply",GraphEdit.Click|GraphEdit.Joint|GraphEdit.Close|GraphEdit.Reshape|GraphEdit.Fill|GraphEdit.FillJoints|GraphEdit.Drop|GraphEdit.Move|GraphEdit.Lanes|GraphEdit.Cop|GraphEdit.Enlarge|GraphEdit.List
 B51,"Ready layouts: Channels, Combined, Tracks, Force plates, EMG",tak_viewer --send PID --set graph=combined,full,Channels or combined or tracks or plates or emg.,GraphEdit.Load|Layout.Channels|Layout.Combined|Layout.Tracks|Layout.Force plates|Layout.EMG

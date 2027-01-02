@@ -350,3 +350,57 @@ fn sampled_declarations() {
         assert!(!TABLE.lines().find(|s| s.starts_with(id)).unwrap().ends_with(",manual"), "{id}");
     }
 }
+
+/// Commands, settings and JSON blocks of the guide that no longer work.
+fn guide_errors(guide: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let help: std::collections::BTreeSet<_> = super::super::catalogue::flags(&crate::usage()).map(str::to_owned).collect();
+    for flag in super::super::catalogue::flags(guide).filter(|flag| !help.contains(*flag)) {
+        errors.push(format!("missing flag {flag}"));
+    }
+    for line in guide.lines().flat_map(|line| line.split('`')).filter(|part| part.starts_with("tak_viewer ")) {
+        // Parsing reads the manifest and looks for the files of its example.
+        let line = line.replace("tabs.json", "TABS.json");
+        if let Err(why) = commands::parse_example(&line) { errors.push(format!("{line}: {why}")); }
+    }
+    let controls = crate::app::layout::control_catalog();
+    for setting in guide.split("--set ").skip(1).filter_map(|rest| rest.split(['`', ' ', '\n']).next()) {
+        let (name, value) = setting.split_once('=').unwrap_or((setting, ""));
+        let switch = controls["on_off"].as_array().unwrap().iter().any(|known| known == name);
+        if !(switch && matches!(value, "on" | "off") || controls["values"][name].is_string() && !value.is_empty()) {
+            errors.push(format!("missing setting {setting}"));
+        }
+    }
+    let dir = tak_core::test_support::TempDir::new("agent_window_guide");
+    let blocks: Vec<_> = guide.split("```json\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
+    if blocks.is_empty() { errors.push("no tabs example".into()); }
+    for block in blocks {
+        let file = dir.join("tabs.json");
+        std::fs::write(&file, block).unwrap();
+        let args = ["--only", "--from", file.to_str().unwrap()].map(str::to_owned);
+        if let Err(why) = crate::command::window::parse(&args) { errors.push(format!("tabs example: {why}")); }
+    }
+    errors
+}
+
+#[test]
+fn the_window_guide_names_only_what_works() {
+    let guide = super::super::catalogue::WINDOW_GUIDE;
+    assert_eq!(guide_errors(guide), Vec::<String>::new());
+    assert_eq!(entry("--only")["guide"], guide, "printed by --commands only");
+    for word in ["--span", "--list-windows --wait", "\"span\"", "\"overlays\"", "`all`", "Yellow", "Green", "Comments"] {
+        assert!(guide.contains(word), "{word}");
+    }
+    for (from, to, expected) in [
+        ("--timeout 120", "--time-out 120", "missing flag --time-out"),
+        ("names=on", "name=on", "missing setting name=on"),
+        ("names=on", "names=yes", "missing setting names=yes"),
+        ("\"span\": \"1200-1250\",", "", "tabs example"),
+        ("\"span\": \"600-640\"", "\"span\": \"640-600\"", "tabs example"),
+        ("\"select\": \"LKNE\"", "\"marker\": \"LKNE\"", "tabs example"),
+        ("--only --span 600-640 --select", "--only --select", "tak_viewer --only --select"),
+    ] {
+        let errors = guide_errors(&guide.replacen(from, to, 1));
+        assert!(errors.iter().any(|error| error.contains(expected)), "{from} → {to}: {errors:?}");
+    }
+}

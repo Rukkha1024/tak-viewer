@@ -630,6 +630,7 @@ impl View {
         let old = self.data.replace(data);
         self.preview_fit = None;
         self.fit_source = None;
+        self.fit_to = FitTo::Take;
         match restore.spot {
             Some(spot) => self.apply_spot(&spot, now),
             None => self.fit_pending = true,

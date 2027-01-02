@@ -335,7 +335,7 @@ fn full_examples_use_their_own_command_options() {
     }
     assert!(errors.is_empty(),"{}",errors.join("\n"));
     for bad in ["--edit FILE --from x", "--summary FILE --orbit x","--summary FILE --undo",
-                "--biomech FILE --rate typo","--only --frame typo FILE","--commands extra",
+                "--biomech FILE --rate typo","--only --span all --frame typo FILE","--only FILE","--commands extra",
                 "--summary FILE --markers A,B --frames 1,2 --json", "--settings list order --dry-run",
                 "--bench-pan 8 FILE --graph-layout tracks", "--verify-takm FILE --json",
                 "--list-comments FILE --json"] {

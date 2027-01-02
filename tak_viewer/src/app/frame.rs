@@ -478,7 +478,7 @@ impl TakViewerApp {
         self.poll_overlay_marker_work(ctx);
         self.poll_hidden_marker_work(ctx);
         for slot in self.open_views() { self.views[slot].sync_shared(); }
-        self.apply_startup_views(now);
+        self.apply_startup_views(ctx, now);
         self.update_body_values(ctx);
 
         self.apply_ssh_demo(ctx);
